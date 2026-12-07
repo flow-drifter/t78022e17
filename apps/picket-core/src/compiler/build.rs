@@ -779,11 +779,20 @@ impl BuildJob {
                 .started
                 .map(|s| picket_api::duration::as_millis_u64(s.elapsed()));
             let lock = Arc::clone(&self.cx.lock);
+            #[cfg(feature = "testkit")]
+            let inject_up_to_date_err = self
+                .cx
+                .compiler
+                .take_injected_up_to_date_write_failure(&self.bundle);
             let pending = match self
                 .cx
                 .db
                 .write(move |c| {
                     let _held = &lock;
+                    #[cfg(feature = "testkit")]
+                    if let Some(err) = inject_up_to_date_err {
+                        anyhow::bail!(err);
+                    }
                     let tx = c.transaction()?;
                     let pending = store::record_up_to_date(
                         &tx,
@@ -805,9 +814,19 @@ impl BuildJob {
                     tracing::warn!(
                         bundle = %self.bundle,
                         error = %format!("{e:#}"),
-                        "cannot record up-to-date build attempt"
+                        "cannot record up-to-date build attempt; scheduling retry"
                     );
-                    store::AttemptPending::default()
+                    let mut carry = std::mem::take(&mut self.attempt_retry_work);
+                    if carry.owned.as_ref().is_some_and(|(id, _)| *id != incarnation) {
+                        carry.owned = None;
+                    }
+                    self.cx.compiler.schedule_retry_work(
+                        &self.bundle,
+                        Some(incarnation),
+                        self.cx.clock.instant(),
+                        carry,
+                    );
+                    return Ok(None);
                 }
             };
             if pending.more_requests {
@@ -816,7 +835,6 @@ impl BuildJob {
                     &self.bundle,
                     Request {
                         reasons: ["build now (UI)".to_string()].into(),
-                        force: true,
                         ..Request::default()
                     },
                     crate::scheduler::Priority::P0,
@@ -2199,7 +2217,7 @@ impl HeavyJob for BuildJob {
                     self.phase = Phase::Done;
                     self.cx
                         .compiler
-                        .schedule_retry_work(&self.bundle, self.cx.clock.instant(), carry);
+                        .schedule_retry_work(&self.bundle, None, self.cx.clock.instant(), carry);
                     self.cx.compiler.announce(super::BuildEvent::Failed {
                         bundle: self.bundle.clone(),
                         error: msg.clone(),

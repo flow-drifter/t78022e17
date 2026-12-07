@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { formatRelative } from "@/lib/format";
 import { ROLLOUT_REASON, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FOLLOW_MAX_MS, dismissFollow, startFollow, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "./follow";
+import { FOLLOW_MAX_MS, dismissFollow, startFollow, useFollow, useFollowClock, useFollowPending, type BundleBuildBaseline, type Follow } from "./follow";
 
 // Where a change is on its way to the edges (DESIGN §6.4), as core states it (API-NEEDS A-3): each
 // edge's status carries its rollout items (published, applied, state and why not), the same items
@@ -244,8 +244,10 @@ export function publishedStage(list: EdgeRollout[], publishedCount: number): Sta
  */
 export function ConfigRollout({ followKey, title = "Delivery to edges" }: { followKey: string; title?: string }) {
   const follow = useFollow(followKey);
+  const followPending = useFollowPending(followKey);
+  const pendingWrite = Boolean(follow?.pendingWrite) || followPending;
   const followId = follow ? (follow.id ?? follow.since) : null;
-  const noDelivery = follow !== null && !follow.pendingWrite && follow.effects?.none === true;
+  const noDelivery = follow !== null && !pendingWrite && follow.effects?.none === true;
   // Read once without the follow's clock to know whether the rollout settled, then poll while it has not.
   const [track, setTrack] = React.useState<{ followId: number | null; settled: boolean }>({ followId: null, settled: false });
   const reset = track.followId !== followId;
@@ -254,7 +256,7 @@ export function ConfigRollout({ followKey, title = "Delivery to edges" }: { foll
   const s = useEdgeStatuses(clock.interval);
   if (!follow) return null;
   const list = configRollout(s, follow, clock.late);
-  const now = noDelivery || (!follow.pendingWrite && rolloutSettled(list));
+  const now = noDelivery || (!pendingWrite && rolloutSettled(list));
   if (reset || now !== track.settled) setTrack({ followId, settled: now });
   const applied = appliedStage(list);
   const published = list.filter((e) => e.state === "applied" || e.state === "pending" || e.state === "failed").length;

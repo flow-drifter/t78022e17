@@ -5,7 +5,7 @@ import type { EdgeStatusView, EdgeView } from "@/api/types";
 import { appliedStage } from "@/components/patterns/rollout";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
-import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, dismissFollow, endFollow, followEffects, reserveFollow, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
+import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, dismissFollow, endFollow, followEffects, reserveFollow, startFollow, useFollow, useFollowClock, useFollowPending, type Follow } from "./follow";
 import { bundleRollout, configBaseline, configRollout, edgeVersions, followConfigChange, publishedStage, rolloutSettled, type EdgeStatuses, type RolloutItem } from "./rollout";
 
 // Where a saved change is on its way to the edges (DESIGN §6.4): what is said about each edge
@@ -396,20 +396,50 @@ describe("following a change", () => {
       });
       expect(here.result.current).toMatchObject({ id: a, what: "Edge save A", effects: effA });
 
-      // Dismissing a newer unconfirmed follow clears older superseded history without cancelling a newer reservation.
+      // Dismissing a newer unconfirmed follow clears older superseded history AND older reservations
+      // without cancelling a newer reservation (`c > b`).
       let c = 0;
+      let olderRes = 0;
       act(() => {
         clearFollows();
+        olderRes = reserveFollow(key);
         a = followConfigChange(key, "Historical A", empty);
-        b = followConfigChange(key, "Displayed B", empty);
+        b = followConfigChange(key, "Displayed B", empty, { pendingWrite: true });
         c = reserveFollow(key);
         dismissFollow(key, b);
+      });
+      expect(here.result.current).toBeNull();
+      act(() => {
+        // Older reservation `olderRes < b` completing after dismissing `b` must NOT revive it.
+        startFollow(key, { what: "Stale reserved A", since: SAVED + 4_000, effects: effA }, olderRes);
       });
       expect(here.result.current).toBeNull();
       act(() => {
         startFollow(key, { what: "Newer C", since: SAVED + 5_000, effects: effB }, c);
       });
       expect(here.result.current).toMatchObject({ id: c, what: "Newer C", effects: effB });
+    }
+
+    // 4. Confirming follow 2 while earlier write 1 is still in flight keeps follow 2 displayed
+    //    AND keeps pending/polling state active until write 1 finishes.
+    {
+      const key = "clients:list";
+      const here = renderHook(() => ({ follow: useFollow(key), pending: useFollowPending(key) }));
+      let a = 0;
+      let b = 0;
+      act(() => {
+        clearFollows();
+        a = startFollow(key, { what: "Earlier save A", pendingWrite: true });
+        b = startFollow(key, { what: "Newer save B", pendingWrite: true });
+      });
+      expect(here.result.current.follow).toMatchObject({ id: b, what: "Newer save B", pendingWrite: true });
+      expect(here.result.current.pending).toBe(true);
+      act(() => followEffects(key, { builds: [], edges: [], none: true }, b));
+      expect(here.result.current.follow).toMatchObject({ id: b, what: "Newer save B", pendingWrite: false });
+      expect(here.result.current.pending).toBe(true);
+      act(() => endFollow(key, a));
+      expect(here.result.current.follow).toMatchObject({ id: b, what: "Newer save B", pendingWrite: false });
+      expect(here.result.current.pending).toBe(false);
     }
   });
 
@@ -538,9 +568,13 @@ describe("following a change", () => {
 
       if (order === "delete-then-order") {
         await act(async () => finishDelete());
+        const region = await screen.findByRole("region", { name: "The client list's way to the edges" }, T);
+        expect(region).toHaveTextContent("Client entry tablet deleted");
         await act(async () => finishOrder());
+        expect(await screen.findByText(/order failed 503/i, undefined, T)).toBeInTheDocument();
       } else {
         await act(async () => finishOrder());
+        expect(await screen.findByText(/order failed 503/i, undefined, T)).toBeInTheDocument();
         await act(async () => finishDelete());
       }
 

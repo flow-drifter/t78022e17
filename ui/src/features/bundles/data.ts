@@ -63,15 +63,9 @@ export type BuildRequestResult =
  * - returns `{ kind: "evicted" }` when the sequence completed earlier and aged out of the bounded
  *   64-attempt retention window (`want.seq < minFromSeq` for the same incarnation).
  */
-export function buildRequestResult(
-  askId: string | null | undefined,
-  status: BundleDetail | undefined,
-  answeredAt?: number | null,
-): BuildRequestResult | null {
-  if (!askId || !status) return null;
-  const want = parseBuildRequestId(askId);
-  if (!want) return null;
-  const outcomes = status.request_outcomes ?? [];
+type RequestOutcomeList = NonNullable<BundleDetail["request_outcomes"]>;
+
+function findMatchingOutcome(outcomes: RequestOutcomeList, want: { inc: string; seq: number }): BuildRequestResult | null {
   for (const o of outcomes) {
     if (o.incarnation === want.inc && o.from_seq <= want.seq && want.seq <= o.to_seq) {
       return {
@@ -81,22 +75,46 @@ export function buildRequestResult(
       };
     }
   }
-  const postAnswer = answeredAt == null || readOrder(status) > answeredAt;
-  if (!postAnswer) return null;
-  if (status.incarnation && status.incarnation !== want.inc) {
-    return { kind: "replaced" };
-  }
-  if (outcomes.length > 0) {
-    let minFromSeq = Infinity;
-    for (const o of outcomes) {
-      if (o.incarnation !== want.inc) continue;
-      if (o.from_seq < minFromSeq) minFromSeq = o.from_seq;
-    }
-    if (Number.isFinite(minFromSeq) && want.seq < minFromSeq) {
-      return { kind: "evicted" };
-    }
-  }
   return null;
+}
+
+function isEvictedFromOutcomes(outcomes: RequestOutcomeList, want: { inc: string; seq: number }): boolean {
+  let minFromSeq = Infinity;
+  for (const o of outcomes) {
+    if (o.incarnation === want.inc && o.from_seq < minFromSeq) minFromSeq = o.from_seq;
+  }
+  return Number.isFinite(minFromSeq) && want.seq < minFromSeq;
+}
+
+export function buildRequestResult(
+  askId: string | null | undefined,
+  status: BundleDetail | undefined,
+  answeredAt?: number | null,
+): BuildRequestResult | null {
+  if (!askId || !status) return null;
+  const want = parseBuildRequestId(askId);
+  if (!want) return null;
+  const outcomes = status.request_outcomes ?? [];
+  const matched = findMatchingOutcome(outcomes, want);
+  if (matched) return matched;
+  if (answeredAt != null && readOrder(status) <= answeredAt) return null;
+  if (status.incarnation && status.incarnation !== want.inc) return { kind: "replaced" };
+  return isEvictedFromOutcomes(outcomes, want) ? { kind: "evicted" } : null;
+}
+
+function legacyBuildOver(ask: BuildAsk, report: JobReport | undefined, status: BundleDetail | undefined): boolean {
+  if (report?.phase === "end" && (report.outcome === "failed" || report.outcome === "superseded")) return true;
+  if (!status || ask.answered === null) return false;
+  const read = readOrder(status);
+  const sameAttempt = status.attempt !== undefined && ask.baseline?.attempt != null && status.attempt === ask.baseline.attempt;
+  if (sameAttempt) return false;
+  if (report?.phase === "end") {
+    const staleRead = report.seen > 0 && read <= report.seen;
+    const stillPriorBuild = status.building && ask.baseline?.building === true;
+    return !staleRead && !stillPriorBuild;
+  }
+  if (read <= ask.answered) return false;
+  return report ? reportOver(report, read, status.building) : !status.building;
 }
 
 /**
@@ -116,19 +134,7 @@ export function buildOver(ask: BuildAsk, report: JobReport | undefined, status: 
     // frames carry no request identity and must never settle a request waiting in retry backoff.
     return buildRequestResult(ask.requestId, status, ask.answered) !== null;
   }
-  if (report?.phase === "end" && (report.outcome === "failed" || report.outcome === "superseded")) return true;
-  if (!status) return false;
-  const read = readOrder(status);
-  const sameAttempt = status.attempt !== undefined && ask.baseline?.attempt != null && status.attempt === ask.baseline.attempt;
-  if (report?.phase === "end") {
-    if (report.seen > 0 && read <= report.seen) return false;
-    if (sameAttempt) return false;
-    if (status.building && ask.baseline?.building === true) return false;
-    return true;
-  }
-  if (read <= ask.answered) return false;
-  if (sameAttempt) return false;
-  return report ? reportOver(report, read, status.building) : !status.building;
+  return legacyBuildOver(ask, report, status);
 }
 
 /** What became of the build asked for: waiting, running, or how it ended. */
@@ -142,38 +148,46 @@ export type BuildProgress =
   | { state: "evicted" }
   | { state: "removed" };
 
+function requestIdBuildProgress(
+  askId: string,
+  answered: number,
+  report: JobReport | undefined,
+  status: BundleDetail | undefined,
+): BuildProgress {
+  const result = buildRequestResult(askId, status, answered);
+  if (result !== null) {
+    if (result.kind === "replaced") return { state: "replaced" };
+    if (result.kind === "evicted") return { state: "evicted" };
+    // Attribute elapsed time strictly from core's outcome record (`duration_ms`), never from
+    // WebSocket `job end` reports which carry no request/attempt identity and may belong to a
+    // delayed unrelated build.
+    return result.kind === "failed"
+      ? { state: "failed", ms: result.durationMs }
+      : { state: "done", ms: result.durationMs };
+  }
+  const read = status ? readOrder(status) : 0;
+  const want = parseBuildRequestId(askId);
+  const sameOrFreshStatus =
+    status !== undefined && (read > answered || !status.incarnation || status.incarnation === want?.inc);
+  const buildingNow = sameOrFreshStatus && status.building;
+  const startActive = report?.phase === "start" && !(sameOrFreshStatus && reportOver(report, read, status.building));
+  return buildingNow || startActive ? { state: "running" } : { state: "queued" };
+}
+
+function endReportBuildProgress(report: JobReport, over: boolean, status: BundleDetail | undefined): BuildProgress {
+  if (report.outcome === "failed") return { state: "failed", ms: report.ms ?? null };
+  if (report.outcome === "superseded") return { state: "superseded" };
+  // Scheduler `end`/`ok` also fires when the compiler caught an error and recorded `status = "failed"`.
+  if (!over || !status) return { state: "running" };
+  return status.status === "failed" ? { state: "failed", ms: report.ms ?? null } : { state: "done", ms: report.ms ?? null };
+}
+
 export function buildProgress(ask: BuildAsk, report: JobReport | undefined, status: BundleDetail | undefined): BuildProgress {
   if (ask.settled) return ask.settled;
   if (ask.answered === null) return report?.phase === "start" ? { state: "running" } : { state: "queued" };
+  if (ask.requestId) return requestIdBuildProgress(ask.requestId, ask.answered, report, status);
   const over = buildOver(ask, report, status);
-  if (ask.requestId) {
-    const result = buildRequestResult(ask.requestId, status, ask.answered);
-    if (result !== null) {
-      if (result.kind === "replaced") return { state: "replaced" };
-      if (result.kind === "evicted") return { state: "evicted" };
-      // Attribute elapsed time strictly from core's outcome record (`duration_ms`), never from
-      // WebSocket `job end` reports which carry no request/attempt identity and may belong to a
-      // delayed unrelated build.
-      return result.kind === "failed"
-        ? { state: "failed", ms: result.durationMs }
-        : { state: "done", ms: result.durationMs };
-    }
-    const read = status ? readOrder(status) : 0;
-    const want = parseBuildRequestId(ask.requestId);
-    const sameOrFreshStatus =
-      status !== undefined && (read > ask.answered || !status.incarnation || status.incarnation === want?.inc);
-    const running =
-      (sameOrFreshStatus && status.building) ||
-      (report?.phase === "start" && !(sameOrFreshStatus && reportOver(report, read, status.building)));
-    return running ? { state: "running" } : { state: "queued" };
-  }
-  if (report?.phase === "end") {
-    if (report.outcome === "failed") return { state: "failed", ms: report.ms ?? null };
-    if (report.outcome === "superseded") return { state: "superseded" };
-    // Scheduler `end`/`ok` also fires when the compiler caught an error and recorded `status = "failed"`.
-    if (!over || !status) return { state: "running" };
-    return status.status === "failed" ? { state: "failed", ms: report.ms ?? null } : { state: "done", ms: report.ms ?? null };
-  }
+  if (report?.phase === "end") return endReportBuildProgress(report, over, status);
   if (report && !over) return { state: "running" };
   if (status && over) return status.status === "failed" ? { state: "failed", ms: null } : { state: "done", ms: null };
   return { state: "queued" };
@@ -202,7 +216,7 @@ export function useBundleBuild(bundleId: string) {
       ask !== null &&
       !ask.settled &&
       !isFresh404(q.state.error, ask.answered) &&
-      (!live || (report?.phase === "end" && q.state.status === "error")) &&
+      (!live || q.state.status === "error") &&
       !buildOver(ask, report, q.state.data)
         ? 3000
         : false,
@@ -223,11 +237,10 @@ export function useBundleBuild(bundleId: string) {
     },
   });
   const deletedBundle = !ask?.settled && isFresh404(detail.error, ask?.answered ?? null);
-  const progress = ask
-    ? deletedBundle
-      ? { state: "removed" as const }
-      : buildProgress(ask, report, detail.data)
-    : null;
+  let progress: BuildProgress | null = null;
+  if (ask) {
+    progress = deletedBundle ? { state: "removed" } : buildProgress(ask, report, detail.data);
+  }
   // Latch the terminal result once this request settles so later automatic retries or events never rewrite it.
   if (
     ask &&

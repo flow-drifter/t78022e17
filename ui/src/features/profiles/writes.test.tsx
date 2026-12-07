@@ -109,7 +109,10 @@ describe("writes to one profile", () => {
       });
 
       await act(async () => hold1.release());
-      await waitFor(() => expect(c1.profile("kids")).toMatchObject({ name: "Kids renamed late" }), T);
+      // Wait for the client-side profile save to finish (heading updates and Save profile exits busy state) before asserting ownership.
+      await waitFor(() => expect(screen.getByRole("heading", { name: "Kids renamed late", level: 1 })).toBeInTheDocument(), T);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Save profile" })).toBeEnabled(), T);
+      expect(screen.queryByText(/Saving/)).toBeNull();
       // Late-succeeding profile-form save must NOT overwrite the newer trial follow.
       expect(renderHook(() => useFollow("profile:kids")).result.current).toMatchObject({ what: "block-new enforced" });
       view1.unmount();
@@ -136,7 +139,8 @@ describe("writes to one profile", () => {
       });
 
       await act(async () => hold2.release());
-      await waitFor(() => expect(puts(c2.calls)).toHaveLength(1), T);
+      // Wait for the client-side trial Enforce action to finish before asserting newer follow still owns the key.
+      expect(await screen.findByText("block-new now blocks for this profile", undefined, T)).toBeInTheDocument();
       // Late-succeeding trial Enforce must NOT replace the newer profile-form follow.
       expect(renderHook(() => useFollow("profile:kids")).result.current).toMatchObject({ id: newerId, what: "Profile saved" });
     } finally {

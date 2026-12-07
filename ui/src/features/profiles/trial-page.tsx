@@ -30,7 +30,7 @@ import { describeRange } from "@/lib/time-range";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
 import { stageText } from "@/features/queries/reason";
-import { endFollow, reserveFollow, startFollow, type Follow } from "@/features/rollout/follow";
+import { endFollow, extractEffects, reserveFollow, startFollow } from "@/features/rollout/follow";
 import { ConfigRollout, configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { CHANGES_READ, TRIAL_SERIES, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
 import { endpointLine, reachConsumers, reachLines } from "./impact";
@@ -88,8 +88,8 @@ function ensureCacheWatch(qc: QueryClient, s: ConflictStore) {
   s.unsubscribeCache = qc.getQueryCache().subscribe((ev) => {
     if (ev.type !== "updated" || ev.action.type !== "success") return;
     const key = ev.query.queryKey as readonly unknown[];
-    if (key.length !== 3 || key[0] !== "config" || key[1] !== "profiles" || typeof key[2] !== "string") return;
-    const id = key[2];
+    if (key.length !== 4 || key[0] !== "config" || key[1] !== "profiles" || key[2] !== "item" || typeof key[3] !== "string") return;
+    const id = key[3];
     const pending = s.entries.get(id);
     if (!pending) return;
     if (queryReadOrder(ev.query) > pending.conflictAt) {
@@ -195,7 +195,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         try {
           // Sent only while the profile is still the one this page showed: never merged here.
           const outcome = await save.mutateAsync({ id, body: next, base: profile });
-          const effects = (outcome as { effects?: Follow["effects"] }).effects;
+          const effects = extractEffects(outcome);
           startFollow(key, { what: what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, since, baseline, effects }, followId);
           return null;
         } catch (e) {
@@ -258,9 +258,9 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
             </ul>
             <p className="text-small text-muted-foreground">{who.join(" ")}</p>
             {reloading && (
-              <p role="status" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
+              <output className="block rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
                 The profile was changed elsewhere after this page read it, so nothing was saved. Reading it again…
-              </p>
+              </output>
             )}
             {!unresolvedConflict && !reloading && reloaded && (
               <p role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">

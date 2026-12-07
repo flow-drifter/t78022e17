@@ -18,7 +18,7 @@ import { formatCompact } from "@/lib/format";
 import { CATEGORY, RULE_TYPE, TIER, label } from "@/lib/terms";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { devicesUsingProfile } from "@/features/devices/protection";
-import { endFollow, reserveFollow, startFollow, type Follow } from "@/features/rollout/follow";
+import { endFollow, extractEffects, reserveFollow, startFollow } from "@/features/rollout/follow";
 import { bundleBaseline } from "@/features/rollout/rollout";
 import { bundleFollowKey, profilesUsing } from "./delivery";
 
@@ -236,7 +236,7 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
         }
         setAdded([]);
         setRemoved([]);
-        const effects = ok ? (ok as { effects?: Follow["effects"] }).effects : undefined;
+        const effects = extractEffects(ok);
         startFollow(key, { what: "Feeds saved", since, effects, bundle: before }, followId);
       });
   };

@@ -71,6 +71,7 @@ pub mod store;
 pub mod tier;
 pub mod warn;
 
+use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -143,7 +144,9 @@ struct Inner {
     queued: HashSet<String>,
     requests: HashMap<String, Request>,
     priorities: HashMap<String, Priority>,
-    retry_at: HashMap<String, tokio::time::Instant>,
+    /// `(owning_incarnation, due_at)`: deadlines stay scoped to the incarnation that failed so an
+    /// older incarnation's retirement never deletes a live replacement's retry timer.
+    retry_at: HashMap<String, (Option<i64>, tokio::time::Instant)>,
     retry_work: HashMap<String, RetryWork>,
 }
 
@@ -313,6 +316,14 @@ pub struct Compiler {
     /// an unknown owner).
     #[cfg(feature = "testkit")]
     inject_setup_read_failure: Mutex<HashMap<String, String>>,
+    /// Per bundle, an error its next `record_up_to_date` DB write fails with (tests: retry without
+    /// falsely announcing `UpToDate`).
+    #[cfg(feature = "testkit")]
+    inject_up_to_date_write_failure: Mutex<HashMap<String, String>>,
+    /// Awaited inside the next [`retire_inner`] right before its DB write (tests: hold retirement
+    /// deterministically across status reads or replacement failures).
+    #[cfg(feature = "testkit")]
+    retire_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     /// One-shot blocking barrier run inside `bundle_status` / `statuses` right after reading
     /// `bundles.incarnation` and before reading `bundle_builds` (tests: proves single SQLite read
     /// snapshot prevents tearing across a concurrent delete that seals an unowned row).
@@ -389,6 +400,39 @@ impl Compiler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(bundle)
+    }
+
+    /// Makes the next `record_up_to_date` DB write for `bundle` fail with `error` (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn fail_next_up_to_date_write(&self, bundle: &str, error: &str) {
+        self.inject_up_to_date_write_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(bundle.to_string(), error.to_string());
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_injected_up_to_date_write_failure(&self, bundle: &str) -> Option<String> {
+        self.inject_up_to_date_write_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bundle)
+    }
+
+    /// Awaits `pause` once inside the next [`retire_inner`] right before its DB write (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn pause_next_retire(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
+        *self.retire_pause.lock().unwrap_or_else(|p| p.into_inner()) = Some(pause);
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_retire_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        self.retire_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Runs `pause` once inside the next `bundle_status` or `statuses` SQLite read snapshot right
@@ -500,7 +544,7 @@ impl Compiler {
                 requested: sorted(&mut g.requests.keys()),
                 retrying: {
                     let mut v: Vec<(String, tokio::time::Instant)> =
-                        g.retry_at.iter().map(|(b, at)| (b.clone(), *at)).collect();
+                        g.retry_at.iter().map(|(b, (_, at))| (b.clone(), *at)).collect();
                     v.sort();
                     v
                 },
@@ -725,9 +769,16 @@ impl Compiler {
         None
     }
 
-    pub(crate) fn schedule_retry_work(&self, bundle: &str, now: tokio::time::Instant, work: RetryWork) {
+    pub(crate) fn schedule_retry_work(
+        &self,
+        bundle: &str,
+        owner_inc: Option<i64>,
+        now: tokio::time::Instant,
+        work: RetryWork,
+    ) {
         if let Ok(mut g) = self.inner.lock() {
-            g.retry_at.insert(bundle.to_string(), now + RETRY_AFTER);
+            g.retry_at
+                .insert(bundle.to_string(), (owner_inc, now + RETRY_AFTER));
             if !work.is_empty() {
                 g.retry_work
                     .entry(bundle.to_string())
@@ -738,14 +789,15 @@ impl Compiler {
         self.touch();
     }
 
-    /// Drops any retry timer and carried retry maintenance flags for a retired bundle without
-    /// discarding queued requests or retries owned by a newly recreated bundle with the same id.
+    /// Drops any retry timer and carried retry maintenance flags owned by a retired bundle
+    /// incarnation without discarding queued requests or retry timers owned by a newly recreated
+    /// bundle with the same id.
     fn clear_retired(&self, bundle: &str, retiring_inc: Option<i64>) {
         if let Ok(mut g) = self.inner.lock() {
-            let keep_other = match retiring_inc {
+            match retiring_inc {
                 None => {
                     g.retry_work.remove(bundle);
-                    false
+                    g.retry_at.remove(bundle);
                 }
                 Some(old_inc) => {
                     if let Some(w) = g.retry_work.get_mut(bundle) {
@@ -755,17 +807,16 @@ impl Compiler {
                         w.unidentified = None;
                         if w.is_empty() {
                             g.retry_work.remove(bundle);
-                            false
-                        } else {
-                            true
                         }
-                    } else {
-                        false
+                    }
+                    let remove_timer = g
+                        .retry_at
+                        .get(bundle)
+                        .is_some_and(|(owner, _)| owner.is_none() || *owner == Some(old_inc));
+                    if remove_timer {
+                        g.retry_at.remove(bundle);
                     }
                 }
-            };
-            if !keep_other {
-                g.retry_at.remove(bundle);
             }
         }
     }
@@ -903,6 +954,9 @@ pub(crate) async fn fail_attempt(
             };
             store::clear_work(&tx, &b)?;
             let row_after = store::build_row(&tx, &b)?;
+            let purpose: Option<String> = tx
+                .query_row("SELECT purpose FROM bundles WHERE id = ?1", [&b], |r| r.get(0))
+                .optional()?;
             let has_published_version = row_after.as_ref().is_some_and(|r| r.head_id.is_some());
             let has_previous_version =
                 has_published_version || row_after.as_ref().is_some_and(|r| r.built_at.is_some());
@@ -913,18 +967,22 @@ pub(crate) async fn fail_attempt(
             } else {
                 format!("Bundle {b} failed to build; there is no built version yet")
             };
+            let mut details = json!({
+                "bundle": b,
+                "error": msg,
+                "has_previous_version": has_previous_version,
+                "has_published_version": has_published_version,
+            });
+            if let (Some(obj), Some(purpose)) = (details.as_object_mut(), purpose) {
+                obj.insert("purpose".into(), json!(purpose));
+            }
             let mut ch = Changes::default();
             let spec = RaiseSpec::new(
                 "bundle_build_failed",
                 Severity::Warning,
                 format!("bundle_build_failed:{b}"),
                 title,
-                json!({
-                    "bundle": b,
-                    "error": msg,
-                    "has_previous_version": has_previous_version,
-                    "has_published_version": has_published_version,
-                }),
+                details,
             )
             .bundle(b.clone());
             alerts.raise_in(&tx, &spec, &mut ch)?;
@@ -959,7 +1017,6 @@ pub(crate) async fn fail_attempt(
             bundle,
             Request {
                 reasons: ["build now (UI)".to_string()].into(),
-                force: true,
                 ..Request::default()
             },
             Priority::P0,
@@ -981,7 +1038,7 @@ pub(crate) async fn fail_attempt(
         );
     }
     cx.compiler
-        .schedule_retry_work(bundle, cx.clock.instant(), retry_work);
+        .schedule_retry_work(bundle, expected_incarnation, cx.clock.instant(), retry_work);
     cx.compiler.announce(BuildEvent::Failed {
         bundle: bundle.to_string(),
         error: error.to_string(),
@@ -1022,7 +1079,61 @@ pub(crate) async fn retire_incarnation(
     retire_inner(cx, bundle, mode).await
 }
 
+fn retire_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    swaps: &mut crate::store::publish::Swaps,
+    alerts: &crate::alerts::Alerts,
+    keys: &keyset::Keys,
+    b: &str,
+    retiring_inc: Option<i64>,
+    force: bool,
+) -> anyhow::Result<crate::store::publish::Decision<RetireOutcome>> {
+    let live_inc = store::incarnation(tx, b)?;
+    let row_belongs_to_live = if force {
+        false
+    } else {
+        // Untargeted retire (from `derive_pending` seeing a deleted bundle): if a live
+        // replacement now exists, leave it alone; its own setup/build owns its state.
+        if (retiring_inc.is_none() && live_inc.is_some())
+            || (retiring_inc.is_some() && live_inc == retiring_inc)
+        {
+            return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
+        }
+        let row_state = store::build_state(tx, b)?;
+        let belongs = live_inc.is_some() && row_state.as_ref().and_then(|s| s.incarnation) == live_inc;
+        if belongs && row_state.as_ref().is_some_and(|s| s.attempt > 0) {
+            return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
+        }
+        belongs
+    };
+    let mut ch = Changes::default();
+    guard::retire_public_suffix(tx, alerts, b, &mut ch)?;
+    let retired = keys.retire(tx, b)?;
+    swaps.then(move || retired.install());
+    for t in ["bundle_shards", "bundle_ip_shards"] {
+        tx.execute(&format!("DELETE FROM {t} WHERE bundle_id = ?1"), [b])?;
+    }
+    // Preserve `bundle_builds` and `tier_dry_runs` when a replacement incarnation
+    // already recorded durable state (e.g. accepted `Build now` requests or a new dry
+    // run waiting to finish), and keep a live bundle's `tier_dry_runs` across an
+    // explicit `retire` of its compiled state.
+    if !row_belongs_to_live {
+        tx.execute("DELETE FROM bundle_builds WHERE bundle_id = ?1", [b])?;
+        if !(force && live_inc.is_some()) {
+            tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [b])?;
+        }
+    }
+    store::clear_work(tx, b)?;
+    Ok(crate::store::publish::Decision::Publish(RetireOutcome::Retired(
+        ch,
+    )))
+}
+
 async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::Result<()> {
+    #[cfg(feature = "testkit")]
+    if let Some(p) = cx.compiler.take_retire_pause() {
+        p.await;
+    }
     let b = bundle.to_string();
     let alerts = cx.alerts.clone();
     let keys = cx.keys.clone();
@@ -1031,52 +1142,13 @@ async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::R
         RetireMode::Force | RetireMode::IfDeleted => None,
     };
     let force = matches!(mode, RetireMode::Force);
+    let lock = Arc::clone(&cx.lock);
     let outcome = cx
         .db
         .write(move |c| {
+            let _held = &lock;
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
-                let live_inc = store::incarnation(tx, &b)?;
-                let row_belongs_to_live = if force {
-                    false
-                } else {
-                    // Untargeted retire (from `derive_pending` seeing a deleted bundle): if a live
-                    // replacement now exists, leave it alone; its own setup/build owns its state.
-                    if retiring_inc.is_none() && live_inc.is_some() {
-                        return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
-                    }
-                    if retiring_inc.is_some() && live_inc == retiring_inc {
-                        return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
-                    }
-                    let row_state = store::build_state(tx, &b)?;
-                    let belongs =
-                        live_inc.is_some() && row_state.as_ref().and_then(|s| s.incarnation) == live_inc;
-                    let live_already_committed = belongs && row_state.as_ref().is_some_and(|s| s.attempt > 0);
-                    if live_already_committed {
-                        return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
-                    }
-                    belongs
-                };
-                let mut ch = Changes::default();
-                guard::retire_public_suffix(tx, &alerts, &b, &mut ch)?;
-                let retired = keys.retire(tx, &b)?;
-                swaps.then(move || retired.install());
-                for t in ["bundle_shards", "bundle_ip_shards"] {
-                    tx.execute(&format!("DELETE FROM {t} WHERE bundle_id = ?1"), [&b])?;
-                }
-                // Preserve `bundle_builds` and `tier_dry_runs` when a replacement incarnation
-                // already recorded durable state (e.g. accepted `Build now` requests or a new dry
-                // run waiting to finish), and keep a live bundle's `tier_dry_runs` across an
-                // explicit `retire` of its compiled state.
-                if !row_belongs_to_live {
-                    tx.execute("DELETE FROM bundle_builds WHERE bundle_id = ?1", [&b])?;
-                    if !(force && live_inc.is_some()) {
-                        tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&b])?;
-                    }
-                }
-                store::clear_work(tx, &b)?;
-                Ok(crate::store::publish::Decision::Publish(RetireOutcome::Retired(
-                    ch,
-                )))
+                retire_in_tx(tx, swaps, &alerts, &keys, &b, retiring_inc, force)
             })?;
             if let RetireOutcome::Retired(ref ch) = published.value {
                 alerts.committed(ch);
@@ -1088,9 +1160,6 @@ async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::R
         RetireOutcome::Skipped => {
             if retiring_inc.is_some() {
                 cx.compiler.clear_retired(bundle, retiring_inc);
-                cx.compiler.announce(BuildEvent::Retired {
-                    bundle: bundle.to_string(),
-                });
             }
             return Ok(());
         }
@@ -1390,7 +1459,7 @@ fn spawn_sweep(cx: BuildCx, shutdown: tokio_util::sync::CancellationToken) {
                 let retry: Vec<String> = g
                     .retry_at
                     .iter()
-                    .filter(|(_, at)| **at <= now)
+                    .filter(|(_, (_, at))| *at <= now)
                     .map(|(b, _)| b.clone())
                     .collect();
                 for b in &retry {
@@ -1620,4 +1689,24 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
             )
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_retired_keeps_replacement_incarnation_retry_deadline() {
+        let compiler = Compiler::default();
+        let now = tokio::time::Instant::now();
+        // Replacement incarnation 200 fails a plain Build now (no RetryWork flags).
+        compiler.schedule_retry_work("b", Some(200), now, RetryWork::default());
+        assert_eq!(compiler.pending().retrying.len(), 1);
+        // Old incarnation 100 finishes retiring: must NOT remove incarnation 200's timer.
+        compiler.clear_retired("b", Some(100));
+        assert_eq!(compiler.pending().retrying.len(), 1);
+        // Retiring incarnation 200 itself DOES clear its timer.
+        compiler.clear_retired("b", Some(200));
+        assert!(compiler.pending().retrying.is_empty());
+    }
 }

@@ -573,7 +573,6 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             bundle,
             super::build::Request {
                 reasons: ["build now (UI)".to_string()].into(),
-                force: true,
                 ..super::build::Request::default()
             },
             crate::scheduler::Priority::P0,

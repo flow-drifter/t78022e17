@@ -681,80 +681,19 @@ fn apply_kind<H: Handler>(
         set_off.push(SetOff::FeedSource(feed.clone()));
         set_off.push(SetOff::FeedEpoch(feed.clone()));
     }
-    let mut candidate_bundles: BTreeSet<&str> = BTreeSet::new();
-    let mut touched_feeds: HashSet<&str> = HashSet::new();
-    if kind == EntityKind::Bundle {
-        if after.bundles.contains_key(&id) {
-            candidate_bundles.insert(id.as_str());
-        }
-    } else if kind == EntityKind::Feed {
-        touched_feeds.insert(id.as_str());
-    }
-    for (k, other) in &cascade.rewritten {
-        if *k == EntityKind::Bundle && after.bundles.contains_key(other) {
-            candidate_bundles.insert(other.as_str());
-        } else if *k == EntityKind::Feed {
-            touched_feeds.insert(other.as_str());
-        }
-    }
-    for f in cascade.unselected.iter().chain(&selected.added).chain(&retried) {
-        touched_feeds.insert(f.as_str());
-    }
-    let meta_changed_feeds: HashSet<&str> = touched_feeds
-        .into_iter()
-        .filter(|fid| !crate::compiler::spec::same_feed_meta(&before, &after, fid))
-        .collect();
-    if !meta_changed_feeds.is_empty() {
-        for (bid, def) in &after.bundles {
-            if def
-                .feeds
-                .iter()
-                .any(|f| meta_changed_feeds.contains(f.feed.as_str()))
-            {
-                candidate_bundles.insert(bid.as_str());
-            }
-        }
-    }
-    let mut builds = Vec::new();
-    let mut build_definitions = BTreeMap::new();
-    let mut build_revisions = BTreeMap::new();
-    for bundle_id in candidate_bundles {
-        let def = &after.bundles[bundle_id];
-        let unchanged = before.bundles.get(bundle_id).is_some_and(|old| {
-            crate::compiler::spec::Spec::same_bundle_def(old, def)
-                && (meta_changed_feeds.is_empty()
-                    || !def
-                        .feeds
-                        .iter()
-                        .any(|f| meta_changed_feeds.contains(f.feed.as_str())))
-        });
-        if unchanged {
-            continue;
-        }
-        let spec = crate::compiler::spec::Spec::of(def, &after);
-        builds.push(bundle_id.to_string());
-        build_definitions.insert(bundle_id.to_string(), spec.def_hash);
-        if stamp_revisions {
-            let tier_changed = def.purpose == crate::config::model::BundlePurpose::Block
-                && before
-                    .bundles
-                    .get(bundle_id)
-                    .is_none_or(|old| !crate::compiler::tier::same_proposal(old, def));
-            if let Some((inc, seq)) =
-                crate::compiler::store::record_config_change_with_tier(tx, bundle_id, tier_changed)
-                    .map_err(|e| CoreError::Other(e.into()))?
-            {
-                build_revisions.insert(
-                    bundle_id.to_string(),
-                    crate::compiler::store::format_request_id(inc, seq),
-                );
-            }
-        }
-    }
-    let build_delta = Some(BuildDelta {
-        builds,
-        build_definitions,
-    });
+    let (build_delta, build_revisions) = compute_build_delta(
+        tx,
+        BuildDeltaInput {
+            kind,
+            id: &id,
+            before: &before,
+            after: &after,
+            cascade: &cascade,
+            selected: &selected,
+            retried: &retried,
+            stamp_revisions,
+        },
+    )?;
 
     let mut warnings = warnings_for(&after, kind, &id);
     warnings.extend(cx.notes.into_iter().map(|n| Issue {
@@ -805,6 +744,122 @@ fn apply_kind<H: Handler>(
         build_revisions,
         build_delta,
     })
+}
+
+struct BuildDeltaInput<'a> {
+    kind: EntityKind,
+    id: &'a str,
+    before: &'a Model,
+    after: &'a Model,
+    cascade: &'a Cascade,
+    selected: &'a Selected,
+    retried: &'a [String],
+    stamp_revisions: bool,
+}
+
+fn collect_candidate_bundles<'a>(inp: &BuildDeltaInput<'a>) -> (BTreeSet<&'a str>, HashSet<&'a str>) {
+    let mut candidate_bundles: BTreeSet<&'a str> = BTreeSet::new();
+    let mut touched_feeds: HashSet<&'a str> = HashSet::new();
+    if inp.kind == EntityKind::Bundle {
+        if inp.after.bundles.contains_key(inp.id) {
+            candidate_bundles.insert(inp.id);
+        }
+    } else if inp.kind == EntityKind::Feed {
+        touched_feeds.insert(inp.id);
+    }
+    for (k, other) in &inp.cascade.rewritten {
+        if *k == EntityKind::Bundle && inp.after.bundles.contains_key(other) {
+            candidate_bundles.insert(other.as_str());
+        } else if *k == EntityKind::Feed {
+            touched_feeds.insert(other.as_str());
+        }
+    }
+    let freshly_created: HashSet<&'a str> = inp
+        .selected
+        .added
+        .iter()
+        .chain(inp.retried)
+        .map(String::as_str)
+        .collect();
+    for f in inp
+        .cascade
+        .unselected
+        .iter()
+        .chain(&inp.selected.added)
+        .chain(inp.retried)
+    {
+        touched_feeds.insert(f.as_str());
+    }
+    let meta_changed_feeds: HashSet<&'a str> = touched_feeds
+        .into_iter()
+        .filter(|fid| {
+            freshly_created.contains(fid)
+                || !crate::compiler::spec::same_feed_meta(inp.before, inp.after, fid)
+        })
+        .collect();
+    if !meta_changed_feeds.is_empty() {
+        for (bid, def) in &inp.after.bundles {
+            if def
+                .feeds
+                .iter()
+                .any(|f| meta_changed_feeds.contains(f.feed.as_str()))
+            {
+                candidate_bundles.insert(bid.as_str());
+            }
+        }
+    }
+    (candidate_bundles, meta_changed_feeds)
+}
+
+fn compute_build_delta(
+    tx: &Transaction<'_>,
+    inp: BuildDeltaInput<'_>,
+) -> CoreResult<(Option<BuildDelta>, BTreeMap<String, String>)> {
+    let (candidate_bundles, meta_changed_feeds) = collect_candidate_bundles(&inp);
+    let mut builds = Vec::new();
+    let mut build_definitions = BTreeMap::new();
+    let mut build_revisions = BTreeMap::new();
+    for bundle_id in candidate_bundles {
+        let def = &inp.after.bundles[bundle_id];
+        let unchanged = inp.before.bundles.get(bundle_id).is_some_and(|old| {
+            crate::compiler::spec::Spec::same_bundle_def(old, def)
+                && (meta_changed_feeds.is_empty()
+                    || !def
+                        .feeds
+                        .iter()
+                        .any(|f| meta_changed_feeds.contains(f.feed.as_str())))
+        });
+        if unchanged {
+            continue;
+        }
+        let spec = crate::compiler::spec::Spec::of(def, inp.after);
+        builds.push(bundle_id.to_string());
+        build_definitions.insert(bundle_id.to_string(), spec.def_hash);
+        if inp.stamp_revisions {
+            let tier_changed = def.purpose == crate::config::model::BundlePurpose::Block
+                && inp
+                    .before
+                    .bundles
+                    .get(bundle_id)
+                    .is_none_or(|old| !crate::compiler::tier::same_proposal(old, def));
+            if let Some((inc, seq)) =
+                crate::compiler::store::record_config_change_with_tier(tx, bundle_id, tier_changed)
+                    .map_err(|e| CoreError::Other(e.into()))?
+            {
+                build_revisions.insert(
+                    bundle_id.to_string(),
+                    crate::compiler::store::format_request_id(inc, seq),
+                );
+            }
+        }
+    }
+    Ok((
+        Some(BuildDelta {
+            builds,
+            build_definitions,
+        }),
+        build_revisions,
+    ))
 }
 
 fn warnings_for(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {

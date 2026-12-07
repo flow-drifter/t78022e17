@@ -3,10 +3,12 @@ import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { buildProgress, buildRequestResult } from "./data";
+import { qk } from "@/api/queries";
+import type { BundleDetail } from "@/api/types";
 import { mockApi, reply } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { jobFrame } from "@/test/events";
-import { socket, openSocket, sleep } from "@/test/sockets";
+import { socket, openSocket, reconnect, sleep } from "@/test/sockets";
 import { buildCore } from "@/test/build-core";
 // The pages these tests open (routes load them lazily), loaded with the file: vitest transforms a
 // page's module on its first use, which took most of a first test's 8 s step (T, J1's "Build now")
@@ -88,8 +90,7 @@ describe("Build now follows a build whose events come before its request's answe
     expect(progress).toHaveTextContent(/the reason is under Delivery to edges/i);
   }, 20000);
 
-  it("stops polling once the build's end was reported", async () => {
-    const user = userEvent.setup();
+  async function startMockedBuildNow(user: ReturnType<typeof userEvent.setup>) {
     const { fixtures } = mockApi();
     const b = buildCore(fixtures);
     const { calls } = mockApi(b.routes);
@@ -97,34 +98,53 @@ describe("Build now follows a build whose events come before its request's answe
     const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
     openSocket();
     await user.click(buildNow);
+    return { calls };
+  }
+
+  async function expectNoMoreStatusPolls(calls: { method: string; path: string }[]) {
+    const reads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length;
+    await sleep(500);
+    const before = reads();
+    await sleep(3500);
+    expect(reads()).toBe(before);
+  }
+
+  function setupDurableBuildNow(opts: { inc: string; building: boolean; firstDurationMs: number; requestId: string }) {
+    const { fixtures } = mockApi();
+    const st: Record<string, unknown> = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      building: opts.building,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: opts.inc,
+      attempt: 1,
+      request_outcomes: [{ incarnation: opts.inc, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: opts.firstDurationMs }],
+    };
+    const { calls } = mockApi([
+      { method: "POST", path: "/bundles/block-common/build", status: 202, body: () => ({ queued: true, request_id: opts.requestId }) },
+      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...st }) },
+    ]);
+    return { st, calls };
+  }
+
+  it("stops polling once the build's end was reported", async () => {
+    const user = userEvent.setup();
+    const { calls } = await startMockedBuildNow(user);
     act(() => socket().emit(job("bundle_build", "block-common", "start")));
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500 })));
     expect(await within(await screen.findByLabelText("Build progress", undefined, T)).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
     // The socket drops before a status read showed the end (the build still holds the bundle busy).
     act(() => socket().onclose?.());
-    const reads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length;
-    await sleep(500);
-    const before = reads();
-    await sleep(3500);
-    expect(reads()).toBe(before);
+    await expectNoMoreStatusPolls(calls);
   }, 20000);
 
   it("doesn't poll while the event socket is open", async () => {
     const user = userEvent.setup();
-    const { fixtures } = mockApi();
-    const b = buildCore(fixtures);
-    const { calls } = mockApi(b.routes);
-    renderApp("/bundles/block-common");
-    const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
-    openSocket();
-    await user.click(buildNow);
+    const { calls } = await startMockedBuildNow(user);
     act(() => socket().emit(job("bundle_build", "block-common", "start")));
     expect(await within(await screen.findByLabelText("Build progress", undefined, T)).findByText("Building now", undefined, T)).toBeInTheDocument();
-    const reads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length;
-    await sleep(500);
-    const before = reads();
-    await sleep(3500);
-    expect(reads()).toBe(before);
+    await expectNoMoreStatusPolls(calls);
   }, 20000);
 
   it("doesn't take a status read made while the request is unanswered as the build's end", async () => {
@@ -239,28 +259,9 @@ describe("Build now follows a build whose events come before its request's answe
 
   it("binds Build now to its durable request_id so an older run's end cannot settle it and a later retry cannot rewrite its failure", async () => {
     const user = userEvent.setup();
-    const { fixtures } = mockApi();
     // Incarnation > Number.MAX_SAFE_INTEGER to exercise string-preserving parsing of 64-bit SQLite random().
     const inc = "9007199254740993";
-    const st: Record<string, unknown> = {
-      ...(fixtures["/bundles/block-common/status"] as object),
-      building: true,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      incarnation: inc,
-      attempt: 1,
-      request_outcomes: [{ incarnation: inc, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: 600 }],
-    };
-    const { calls } = mockApi([
-      {
-        method: "POST",
-        path: "/bundles/block-common/build",
-        status: 202,
-        body: () => ({ queued: true, request_id: `${inc}:2` }),
-      },
-      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...st }) },
-    ]);
+    const { st, calls } = setupDurableBuildNow({ inc, building: true, firstDurationMs: 600, requestId: `${inc}:2` });
     renderApp("/bundles/block-common");
     const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
     openSocket();
@@ -585,27 +586,8 @@ describe("Build now follows a build whose events come before its request's answe
 
   it("does not let a late unrelated WebSocket end/failed settle a durable Build now waiting in backoff, and settles once its own outcome arrives", async () => {
     const user = userEvent.setup();
-    const { fixtures } = mockApi();
     const inc = "9007199254740993";
-    const st: Record<string, unknown> = {
-      ...(fixtures["/bundles/block-common/status"] as object),
-      building: false,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      incarnation: inc,
-      attempt: 1,
-      request_outcomes: [{ incarnation: inc, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: 400 }],
-    };
-    const { calls } = mockApi([
-      {
-        method: "POST",
-        path: "/bundles/block-common/build",
-        status: 202,
-        body: () => ({ queued: true, request_id: `${inc}:2` }),
-      },
-      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...st }) },
-    ]);
+    const { st, calls } = setupDurableBuildNow({ inc, building: false, firstDurationMs: 400, requestId: `${inc}:2` });
     renderApp("/bundles/block-common");
     const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
     openSocket();
@@ -625,13 +607,13 @@ describe("Build now follows a build whose events come before its request's answe
     expect(within(progress).getByText("Waiting for its turn")).toBeInTheDocument();
 
     // After a retry (or core restart + reconnect) durably completes `inc:2`, its exact outcome settles cleanly.
-    st.attempt = 2;
-    st.request_outcomes = [
-      { incarnation: inc, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: 400 },
-      { incarnation: inc, from_seq: 2, to_seq: 2, attempt: 2, outcome: "ok", duration_ms: 2100 },
-    ];
-    act(() => socket().onclose?.());
-    openSocket();
+    await reconnect(() => {
+      st.attempt = 2;
+      st.request_outcomes = [
+        { incarnation: inc, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: 400 },
+        { incarnation: inc, from_seq: 2, to_seq: 2, attempt: 2, outcome: "ok", duration_ms: 2100 },
+      ];
+    });
     expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
   }, 20000);
 
@@ -754,7 +736,7 @@ describe("Build now follows a build whose events come before its request's answe
     ]);
     const statusReads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length;
 
-    renderApp("/bundles/block-common");
+    const { queryClient } = renderApp("/bundles/block-common");
     const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
     openSocket();
     await user.click(buildNow);
@@ -798,19 +780,70 @@ describe("Build now follows a build whose events come before its request's answe
     expect(within(progress).queryByText(/Edges keep the previous version/)).toBeNull();
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
 
-    // 3. Bundle is deleted & recreated (`inc2`) and succeeds: banner STILL keeps the factual
-    //    historical request failure until dismissed, while Delivery shows `Built: done`.
+    // 3. Bundle is deleted & recreated (`inc2`) and succeeds: wait for `inc2` to reach query cache,
+    //    then verify banner keeps the factual historical request failure until dismissed while Delivery shows `Built: done`.
     st.incarnation = inc2;
     st.status = "ok";
     st.error = null;
     st.attempt = 1;
     st.head = "h-replacement-ok";
     st.request_outcomes = [];
-    const beforeReplace = statusReads();
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 150, outcome: "ok" })));
-    await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeReplace), T);
+    await waitFor(
+      () => expect(queryClient.getQueryData<BundleDetail>(qk.bundle("block-common", "status"))?.incarnation).toBe(inc2),
+      T,
+    );
     expect(within(progress).getByText("Failed after 2 s")).toBeInTheDocument();
     expect(within(progress).queryByText(/the reason is under Delivery to edges/i)).toBeNull();
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  }, 20000);
+
+  it("keeps fallback polling active when a later start event replaces end while status reads are failing", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup();
+      const inc = "9007199254740993";
+      const { fixtures } = mockApi();
+      const st: Record<string, unknown> = {
+        ...(fixtures["/bundles/block-common/status"] as Record<string, unknown>),
+        building: false,
+        status: "ok",
+        incarnation: inc,
+        attempt: 1,
+        request_outcomes: [],
+      };
+      let failStatus = false;
+      mockApi([
+        {
+          method: "GET",
+          path: "/bundles/block-common/status",
+          refuses: true,
+          body: () => (failStatus ? reply(503, { error: { code: "unavailable", message: "status down" } }) : { ...st }),
+        },
+        { method: "POST", path: "/bundles/block-common/build", status: 202, body: () => ({ queued: true, request_id: `${inc}:1` }) },
+      ]);
+      renderApp("/bundles/block-common");
+      const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+      openSocket();
+      failStatus = true;
+      await user.click(buildNow);
+      const progress = await screen.findByLabelText("Build progress", undefined, T);
+      // Original build finishes while status reads fail, then a newer build's `start` replaces `end`.
+      act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 500, outcome: "ok" })));
+      act(() => socket().emit(job("bundle_build", "block-common", "start")));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      // Status recovers without any further WebSocket event: fallback polling fetches the durable outcome.
+      st.attempt = 2;
+      st.request_outcomes = [{ incarnation: inc, from_seq: 1, to_seq: 1, attempt: 2, outcome: "ok", duration_ms: 1400 }];
+      failStatus = false;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3200);
+      });
+      expect(await within(progress).findByText("Finished in 1 s", undefined, T)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   }, 20000);
 });

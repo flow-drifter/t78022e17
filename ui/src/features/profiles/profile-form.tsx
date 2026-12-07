@@ -14,7 +14,7 @@ import { getEntity } from "@/api/entities";
 import { qk, useEntities, useSaveEntity } from "@/api/queries";
 import type { Issue, ProfileDef } from "@/api/types";
 import { COUPLED_FIELDS, mergeKeepingMine } from "@/lib/merge";
-import { endFollow, reserveFollow, startFollow, type Follow } from "@/features/rollout/follow";
+import { endFollow, extractEffects, reserveFollow, startFollow } from "@/features/rollout/follow";
 import { configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { profileFollowKey } from "./data";
 import { FIELDS, bodyOf, changeLines, changedFields, defaultOf, fieldOf, hiddenWhy, provenanceOf, validateProfile, valueWords, valuesOf, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
@@ -106,7 +106,7 @@ export function useProfileForm({
         const followId = reserveFollow(key);
         try {
           const outcome = await save.mutateAsync(args);
-          const effects = (outcome as { effects?: Follow["effects"] }).effects;
+          const effects = extractEffects(outcome);
           startFollow(key, { what, since, baseline, effects }, followId);
           setWarnings(((outcome as { warnings?: Issue[] }).warnings ?? []).filter((w) => w.severity !== "error"));
         } catch (e) {

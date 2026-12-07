@@ -8,7 +8,7 @@ import { Field } from "@/components/patterns/field";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { Explain, Facts, Figure, Panel } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
-import { StatusBadge, StatusText } from "@/components/patterns/status";
+import { StatusBadge, StatusText, type Tone } from "@/components/patterns/status";
 import { JsonBlock, Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -21,7 +21,7 @@ import { BROWSER_LIST_NOTE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "@/features/profiles/copy";
 import { profileFollowKey } from "@/features/profiles/data";
-import { endFollow, reserveFollow, startFollow, type Follow } from "@/features/rollout/follow";
+import { endFollow, extractEffects, reserveFollow, startFollow } from "@/features/rollout/follow";
 import { configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { buildRequestResult, stat, type BuildAsk, type BuildProgress, type useBundleBuild } from "./data";
 import { profilesUsing } from "./delivery";
@@ -47,7 +47,7 @@ export function buildWords(p: BuildProgress, showDeliveryFailureHint = true): st
     case "done":
       return `Finished${took(p.ms)}`;
     case "failed": {
-      const base = `Failed${p.ms === null ? "" : ` after ${formatSeconds(p.ms / 1000)}`}`;
+      const base = p.ms === null ? "Failed" : `Failed after ${formatSeconds(p.ms / 1000)}`;
       return showDeliveryFailureHint ? `${base}. The reason is under Delivery to edges` : base;
     }
     case "superseded":
@@ -59,6 +59,13 @@ export function buildWords(p: BuildProgress, showDeliveryFailureHint = true): st
     case "removed":
       return "Bundle was removed; its build outcome is no longer available";
   }
+}
+
+function buildProgressTone(state: BuildProgress["state"]): Tone {
+  if (state === "failed") return "critical";
+  if (state === "done") return "ok";
+  if (state === "replaced" || state === "evicted" || state === "removed") return "neutral";
+  return "info";
 }
 
 /** The build asked for with Build now, kept on the page until dismissed (DESIGN §6.13): never a toast. */
@@ -76,14 +83,7 @@ export function BuildNote({ build }: { build: ReturnType<typeof useBundleBuild> 
   const p = build.progress;
   const showDeliveryFailureHint =
     p.state !== "failed" || failureShownInDelivery(build.ask, build.detail.data, Boolean(build.detail.error));
-  const tone =
-    p.state === "failed"
-      ? "critical"
-      : p.state === "done"
-        ? "ok"
-        : p.state === "replaced" || p.state === "evicted" || p.state === "removed"
-          ? "neutral"
-          : "info";
+  const tone = buildProgressTone(p.state);
   return (
     <div role="status" aria-label="Build progress" className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/40 p-3 text-body">
       <span>
@@ -274,7 +274,7 @@ export function TryOnProfile({ bundle }: { bundle: BundleDef }) {
                     }
                     return;
                   }
-                  const effects = (ok as { effects?: Follow["effects"] }).effects;
+                  const effects = extractEffects(ok);
                   startFollow(key, { what: `Trial of ${id} started`, since, baseline, effects }, followId);
                   setStarted(profile);
                   setPicked(null);

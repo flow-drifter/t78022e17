@@ -313,12 +313,14 @@ describe("deciding a trial", () => {
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
-  it("does not reopen confirmation using stale data when refetch fails after a trial conflict, and requires a successful fresh read", async () => {
-    const user = userEvent.setup();
+  function setupKidsConflictCore(
+    kidsInit: Rec = { ...KIDS, trial_bundles: ["block-new", "block-extra"] },
+    defInit: Rec = { ...DEFAULT, trial_bundles: ["block-new"] },
+  ) {
     let failRefetch = false;
     let conflictReadSeen = false;
-    let currentKids: Rec = { ...KIDS };
-    const c = core([DEFAULT, VALIDATOR, currentKids], [
+    let currentKids: Rec = { ...kidsInit };
+    const c = core([defInit, VALIDATOR, currentKids], [
       {
         method: "GET",
         path: "/profiles/kids",
@@ -336,14 +338,28 @@ describe("deciding a trial", () => {
         },
       },
     ]);
+    return {
+      c,
+      setFailRefetch: (v: boolean) => {
+        failRefetch = v;
+      },
+      mutateKidsElsewhere: (patch: Rec) => {
+        currentKids = { ...currentKids, ...patch };
+        c.elsewhere("kids", () => currentKids);
+      },
+    };
+  }
+
+  it("does not reopen confirmation using stale data when refetch fails after a trial conflict, and requires a successful fresh read", async () => {
+    const user = userEvent.setup();
+    const { c, setFailRefetch, mutateKidsElsewhere } = setupKidsConflictCore(KIDS, DEFAULT);
     renderApp(TRIAL);
     await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
     const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
 
     // Profile changed elsewhere and refetching it for the page then fails.
-    currentKids = { ...KIDS, name: "Children", block: ["block-extra", "block-common"] };
-    c.elsewhere("kids", () => currentKids);
-    failRefetch = true;
+    mutateKidsElsewhere({ name: "Children", block: ["block-extra", "block-common"] });
+    setFailRefetch(true);
     await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
 
     const alert = await screen.findByRole("alert", undefined, T);
@@ -356,7 +372,7 @@ describe("deciding a trial", () => {
     expect(puts(c.calls)).toHaveLength(0);
 
     // Once the fresh read succeeds, confirmation can open again using the refreshed profile.
-    failRefetch = false;
+    setFailRefetch(false);
     await user.click(screen.getByRole("button", { name: "Read profile again" }));
     expect(await screen.findByText(/It has been read again: check the page, then decide again\./, undefined, T)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("button", { name: "Enforce…" })).toBeEnabled(), T);
@@ -370,26 +386,7 @@ describe("deciding a trial", () => {
 
   it("keeps a trial conflict fresh-read guard across cached navigation away and back while reads fail, while resetting action UI", async () => {
     const user = userEvent.setup();
-    let failRefetch = false;
-    let conflictReadSeen = false;
-    let currentKids: Rec = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
-    const def: Rec = { ...DEFAULT, trial_bundles: ["block-new"] };
-    const c = core([def, VALIDATOR, currentKids], [
-      {
-        method: "GET",
-        path: "/profiles/kids",
-        body: () => {
-          if (failRefetch) {
-            if (!conflictReadSeen) {
-              conflictReadSeen = true;
-              return currentKids;
-            }
-            return reply(503, { error: { code: "unavailable", message: "core is busy" } });
-          }
-          return currentKids;
-        },
-      },
-    ]);
+    const { c, setFailRefetch, mutateKidsElsewhere } = setupKidsConflictCore();
     // Pre-cache default's trial view, then open kids/block-new.
     const { router } = renderApp("/profiles/default/trials/block-new");
     await screen.findByRole("button", { name: "Enforce…" }, T);
@@ -400,9 +397,8 @@ describe("deciding a trial", () => {
     const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
 
     // Conflict occurs and refetching kids fails.
-    currentKids = { ...currentKids, name: "Children", block: ["block-extra", "block-common"] };
-    c.elsewhere("kids", () => currentKids);
-    failRefetch = true;
+    mutateKidsElsewhere({ name: "Children", block: ["block-extra", "block-common"] });
+    setFailRefetch(true);
     await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
     expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
     expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
@@ -431,7 +427,7 @@ describe("deciding a trial", () => {
     expect(puts(c.calls)).toHaveLength(0);
 
     // Once GET /profiles/kids recovers and succeeds, confirmation reopens against the fresh profile.
-    failRefetch = false;
+    setFailRefetch(false);
     await user.click(screen.getByRole("button", { name: "Read profile again" }));
     expect(await screen.findByText(/It has been read again: check the page, then decide again\./, undefined, T)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("button", { name: "Enforce…" })).toBeEnabled(), T);
@@ -444,39 +440,28 @@ describe("deciding a trial", () => {
 
   it("does not release a trial conflict guard on a pre-conflict read, and releases cleanly after cache GC", async () => {
     const user = userEvent.setup();
-    let failRefetch = false;
-    let conflictReadSeen = false;
     let holdPreConflict = false;
     let preConflictStarted = false;
     let releasePreConflict!: () => void;
     const preConflictGate = new Promise<void>((r) => (releasePreConflict = r));
-    let currentKids: Rec = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
-    const def: Rec = { ...DEFAULT, trial_bundles: ["block-new"] };
-    const c = core([def, VALIDATOR, currentKids], [
-      {
-        method: "GET",
-        path: "/profiles/kids",
-        body: () => {
-          if (failRefetch) {
-            if (!conflictReadSeen) {
-              conflictReadSeen = true;
-              return currentKids;
-            }
-            return reply(503, { error: { code: "unavailable", message: "core is busy" } });
-          }
-          return currentKids;
-        },
-      },
-    ]);
+    const { c, setFailRefetch, mutateKidsElsewhere } = setupKidsConflictCore();
+    let releasePreConflictOnCheck = false;
     vi.stubGlobal("fetch", async (req: Request) => {
       if (holdPreConflict && req.method === "GET" && new URL(req.url).pathname.endsWith("/profiles/kids")) {
         holdPreConflict = false;
         preConflictStarted = true;
-        const staleSnapshot = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
+        const staleSnapshot = { ...KIDS, name: "Kids pre-conflict", trial_bundles: ["block-new", "block-extra"] };
         await preConflictGate;
         return new Response(JSON.stringify(staleSnapshot), { status: 200, headers: { "content-type": "application/json" } });
       }
-      return c.fetchMock(req);
+      const res = await c.fetchMock(req);
+      if (releasePreConflictOnCheck && req.method === "GET" && new URL(req.url).pathname.endsWith("/profiles/kids")) {
+        releasePreConflictOnCheck = false;
+        // Release after useSaveEntity's check GET returns (and StaleEntity constructs `conflictAt`),
+        // allowing the earlier GET (started before the conflict) to publish into the QueryCache.
+        queueMicrotask(() => queueMicrotask(() => releasePreConflict()));
+      }
+      return res;
     });
     try {
       const { router, queryClient } = renderApp(TRIAL);
@@ -495,18 +480,17 @@ describe("deciding a trial", () => {
       await user.click(screen.getByRole("button", { name: "Enforce…" }));
       const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
 
-      // Profile changed elsewhere and post-conflict refetches fail.
-      currentKids = { ...currentKids, name: "Children", block: ["block-extra", "block-common"] };
-      c.elsewhere("kids", () => currentKids);
-      failRefetch = true;
+      // Profile changed elsewhere and post-conflict refetches fail; let the pre-conflict GET
+      // actually publish its payload into the QueryCache after conflict detection.
+      mutateKidsElsewhere({ name: "Children", block: ["block-extra", "block-common"] });
+      setFailRefetch(true);
+      releasePreConflictOnCheck = true;
       await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
       expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
 
-      // Releasing the pre-conflict GET (which started before StaleEntity) must NOT release the conflict guard.
-      await act(async () => {
-        releasePreConflict();
-        await new Promise((r) => setTimeout(r, 50));
-      });
+      // Verify the pre-conflict GET genuinely published its payload into the QueryCache, yet
+      // because it started before StaleEntity, both decisions stay disabled.
+      expect(queryClient.getQueryData<Record<string, unknown>>(qk.entity("profiles", "kids"))?.name).toBe("Kids pre-conflict");
       expect(screen.getByRole("alert")).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
       expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
       expect(screen.getByRole("button", { name: "Stop trial…" })).toBeDisabled();
@@ -521,7 +505,7 @@ describe("deciding a trial", () => {
 
       // Once core recovers and we navigate back after cache GC, the single fresh post-conflict GET
       // (dataUpdateCount === 1) must cleanly release the guard instead of staying wedged.
-      failRefetch = false;
+      setFailRefetch(false);
       await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "kids", bundleId: "block-new" } }));
       await waitFor(() => expect(screen.getByRole("link", { name: "Profile: kids" })).toBeInTheDocument(), T);
       await waitFor(() => expect(screen.getByRole("button", { name: "Enforce…" })).toBeEnabled(), T);
@@ -537,56 +521,58 @@ describe("deciding a trial", () => {
 
   it("binds entity read ordering to the live QueryCache lifecycle and clears resolved conflicts even while unmounted", async () => {
     const user = userEvent.setup();
-    let failRefetch = false;
-    let conflictReadSeen = false;
-    let currentKids: Rec = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
-    const def: Rec = { ...DEFAULT, trial_bundles: ["block-new"] };
-    const c = core([def, VALIDATOR, currentKids], [
-      {
-        method: "GET",
-        path: "/profiles/kids",
-        body: () => {
-          if (failRefetch) {
-            if (!conflictReadSeen) {
-              conflictReadSeen = true;
-              return currentKids;
-            }
-            return reply(503, { error: { code: "unavailable", message: "core is busy" } });
-          }
-          return currentKids;
-        },
-      },
-    ]);
-    const { router, queryClient } = renderApp(TRIAL);
-    await screen.findByRole("button", { name: "Enforce…" }, T);
-    expect(latestEntityReadOrder(queryClient, "profiles", "kids")).toBeGreaterThan(0);
-
-    // Trigger a conflict whose immediate refetch fails.
-    await user.click(screen.getByRole("button", { name: "Enforce…" }));
-    const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
-    currentKids = { ...currentKids, name: "Children", block: ["block-extra", "block-common"] };
-    c.elsewhere("kids", () => currentKids);
-    failRefetch = true;
-    await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
-    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again/);
-
-    // Navigate away from TrialPage to the profile's own page (Decide is unmounted) and let a fresh GET succeed.
-    failRefetch = false;
-    await act(() => router.navigate({ to: "/profiles/$profileId", params: { profileId: "kids" } }));
-    await screen.findByRole("heading", { name: "Children", level: 1 }, T);
-
-    // Navigate away and GC the cached query: read order is tied strictly to the live QueryCache entry (drops to 0 on removal).
-    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "default", bundleId: "block-new" } }));
-    await waitFor(() => expect(screen.getByRole("link", { name: "Profile: default" })).toBeInTheDocument(), T);
-    act(() => {
-      queryClient.removeQueries({ queryKey: qk.entity("profiles", "kids") });
+    const { c, setFailRefetch, mutateKidsElsewhere } = setupKidsConflictCore();
+    let holdReturnGet = false;
+    let releaseReturnGet!: () => void;
+    const returnGetGate = new Promise<void>((r) => (releaseReturnGet = r));
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (holdReturnGet && req.method === "GET" && new URL(req.url).pathname.endsWith("/profiles/kids")) {
+        await returnGetGate;
+      }
+      return c.fetchMock(req);
     });
-    expect(latestEntityReadOrder(queryClient, "profiles", "kids")).toBe(0);
+    try {
+      const { router, queryClient } = renderApp(TRIAL);
+      await screen.findByRole("button", { name: "Enforce…" }, T);
+      expect(latestEntityReadOrder(queryClient, "profiles", "kids")).toBeGreaterThan(0);
 
-    // Returning to kids' trial shows no lingering conflict (it was cleared eagerly when /profiles/kids read fresh).
-    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "kids", bundleId: "block-new" } }));
-    await waitFor(() => expect(screen.getByRole("link", { name: "Profile: kids" })).toBeInTheDocument(), T);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Enforce…" })).toBeEnabled(), T);
-    expect(screen.queryByText(/It could not be read again/)).toBeNull();
+      // Trigger a conflict whose immediate refetch fails.
+      await user.click(screen.getByRole("button", { name: "Enforce…" }));
+      const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
+      mutateKidsElsewhere({ name: "Children", block: ["block-extra", "block-common"] });
+      setFailRefetch(true);
+      await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+      expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again/);
+
+      // Navigate away from TrialPage to the profile's own page (Decide is unmounted) and let a fresh GET succeed.
+      setFailRefetch(false);
+      await act(() => router.navigate({ to: "/profiles/$profileId", params: { profileId: "kids" } }));
+      await screen.findByRole("heading", { name: "Children", level: 1 }, T);
+      const offPageProfile = queryClient.getQueryData(qk.entity("profiles", "kids"));
+      expect(offPageProfile).toBeDefined();
+
+      // Navigate away and GC the cached query: read order is tied strictly to the live QueryCache entry (drops to 0 on removal).
+      await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "default", bundleId: "block-new" } }));
+      await waitFor(() => expect(screen.getByRole("link", { name: "Profile: default" })).toBeInTheDocument(), T);
+      act(() => {
+        queryClient.removeQueries({ queryKey: qk.entity("profiles", "kids") });
+      });
+      expect(latestEntityReadOrder(queryClient, "profiles", "kids")).toBe(0);
+
+      // Seed the cache with the off-page profile WITHOUT a read order, and hold any return GET so
+      // Enforce can only be enabled if the off-page watcher cleared the guard while unmounted.
+      holdReturnGet = true;
+      act(() => {
+        queryClient.setQueryData(qk.entity("profiles", "kids"), offPageProfile);
+      });
+      await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "kids", bundleId: "block-new" } }));
+      await waitFor(() => expect(screen.getByRole("link", { name: "Profile: kids" })).toBeInTheDocument(), T);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Enforce…" })).toBeEnabled(), T);
+      expect(screen.queryByText(/It could not be read again/)).toBeNull();
+      releaseReturnGet();
+    } finally {
+      releaseReturnGet();
+      vi.stubGlobal("fetch", c.fetchMock);
+    }
   });
 });

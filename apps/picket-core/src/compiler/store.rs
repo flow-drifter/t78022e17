@@ -340,23 +340,15 @@ pub fn build_rows(c: &Connection) -> rusqlite::Result<BTreeMap<String, BuildRow>
     Ok(out)
 }
 
-/// Durably allocates the next restart-safe `Build now` request identity `(incarnation, seq)`
-/// for a live bundle, returning `None` if the bundle does not exist.
-///
-/// When taking over a stale or absent `bundle_builds` row for a new never-built incarnation,
-/// also clears any unretired shard bookkeeping (`bundle_shards`, `bundle_ip_shards`) in the
-/// same transaction so stale shards from an older incarnation never surface under the new one.
-pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Result<Option<(i64, u64)>> {
-    let Some(inc) = incarnation(tx, bundle)? else {
-        return Ok(None);
-    };
-    let existing = build_state(tx, bundle)?;
-    let is_new_row = existing.is_none();
-    let mut st = existing.unwrap_or_default();
-    let reset = reset_if_stale_incarnation(&mut st, inc, !is_new_row);
-    st.next_request_id = st.next_request_id.saturating_add(1);
-    let seq = st.next_request_id;
-    let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+fn upsert_state_row(
+    tx: &Transaction<'_>,
+    bundle: &str,
+    st: &BuildState,
+    inc: i64,
+    is_new_row: bool,
+    reset: bool,
+) -> rusqlite::Result<()> {
+    let state_s = serde_json::to_string(st).unwrap_or_else(|_| "{}".into());
     if reset || is_new_row {
         tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
         tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
@@ -381,6 +373,26 @@ pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
             params![bundle, state_s],
         )?;
     }
+    Ok(())
+}
+
+/// Durably allocates the next restart-safe `Build now` request identity `(incarnation, seq)`
+/// for a live bundle, returning `None` if the bundle does not exist.
+///
+/// When taking over a stale or absent `bundle_builds` row for a new never-built incarnation,
+/// also clears any unretired shard bookkeeping (`bundle_shards`, `bundle_ip_shards`) in the
+/// same transaction so stale shards from an older incarnation never surface under the new one.
+pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Result<Option<(i64, u64)>> {
+    let Some(inc) = incarnation(tx, bundle)? else {
+        return Ok(None);
+    };
+    let existing = build_state(tx, bundle)?;
+    let is_new_row = existing.is_none();
+    let mut st = existing.unwrap_or_default();
+    let reset = reset_if_stale_incarnation(&mut st, inc, !is_new_row);
+    st.next_request_id = st.next_request_id.saturating_add(1);
+    let seq = st.next_request_id;
+    upsert_state_row(tx, bundle, &st, inc, is_new_row, reset)?;
     Ok(Some((inc, seq)))
 }
 
@@ -414,31 +426,7 @@ pub fn record_config_change_with_tier(
         st.tier_proposal_seq = st.tier_proposal_seq.saturating_add(1);
     }
     let seq = st.config_seq;
-    let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
-    if reset || is_new_row {
-        tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
-        tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
-        if reset {
-            tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
-        } else {
-            super::tier::purge_unowned_row(tx, bundle, inc)?;
-        }
-    }
-    if reset {
-        tx.execute(
-            "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error, failed_at, stats_json, state_json)
-             VALUES (?1, '{}', '', NULL, NULL, 'never', NULL, NULL, NULL, ?2)
-             ON CONFLICT(bundle_id) DO UPDATE SET feed_runs_json = '{}', definition_hash = '', head_id = NULL,
-                 built_at = NULL, status = 'never', error = NULL, failed_at = NULL, stats_json = NULL, state_json = ?2",
-            params![bundle, state_s],
-        )?;
-    } else {
-        tx.execute(
-            "INSERT INTO bundle_builds(bundle_id, status, state_json) VALUES (?1, 'never', ?2)
-             ON CONFLICT(bundle_id) DO UPDATE SET state_json = ?2",
-            params![bundle, state_s],
-        )?;
-    }
+    upsert_state_row(tx, bundle, &st, inc, is_new_row, reset)?;
     Ok(Some((inc, seq)))
 }
 
@@ -779,9 +767,10 @@ pub fn current_head(c: &Connection, bundle: &str) -> rusqlite::Result<Option<Str
     }))
 }
 
-/// Every live bundle's current head (`bundle_builds.head_id`), scoped to its current
-/// `bundles.incarnation`: what core names for each bundle before per-edge budgets (bundles.md §7).
-pub fn current_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+fn query_bundle_heads(
+    c: &Connection,
+    include: impl Fn(&BuildState, i64) -> bool,
+) -> rusqlite::Result<BTreeMap<String, String>> {
     let mut st = c.prepare(
         "SELECT b.bundle_id, b.head_id, b.state_json, bn.incarnation
          FROM bundle_builds b
@@ -803,11 +792,27 @@ pub fn current_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
-        if row_matches_incarnation(&state, Some(live_inc)) {
+        if include(&state, live_inc) {
             out.insert(id, head_id);
         }
     }
     Ok(out)
+}
+
+/// Every live bundle's current head (`bundle_builds.head_id`), scoped to its current
+/// `bundles.incarnation`: what core names for each bundle before per-edge budgets (bundles.md §7).
+pub fn current_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    query_bundle_heads(c, |state, live_inc| {
+        row_matches_incarnation(state, Some(live_inc))
+    })
+}
+
+/// Pre-upgrade (`state.incarnation IS NULL`) bundle heads that still exist in `bundle_versions`
+/// for live configured bundles. Used strictly for per-edge manifest continuity across startup
+/// while conservative post-upgrade rebuilds produce owned heads; never exposed to new edges or
+/// recreated bundles (whose deleted rows are sealed with their old incarnation).
+pub fn unstamped_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    query_bundle_heads(c, |state, _| state.incarnation.is_none())
 }
 
 /// A version's in-memory size on an edge and its overlays (edge.md §17), from its stats.

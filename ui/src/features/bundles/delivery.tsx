@@ -13,7 +13,7 @@ import { qk, useEntities } from "@/api/queries";
 import type { BundleDef, BundleDetail, ProfileDef } from "@/api/types";
 import { formatRelative } from "@/lib/format";
 import { BUNDLE_PURPOSE, label } from "@/lib/terms";
-import { FOLLOW_MAX_MS, endFollow, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
+import { FOLLOW_MAX_MS, endFollow, useFollow, useFollowClock, useFollowPending, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
 import { bundleBaseline, bundleRollout, configRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
 import { parseBuildRequestId, type BuildAsk, type BuildProgress } from "./data";
 
@@ -85,6 +85,240 @@ export interface BuildFollowState {
   running?: boolean;
   /** The newly requested build itself failed (distinct from an earlier failed build). */
   failed?: boolean;
+  /** The followed revision already has a retained successful build (even if a later attempt failed). */
+  done?: boolean;
+}
+
+type ParsedBuildRev = { inc: string; seq: number };
+
+interface FollowTargetCheck {
+  targetDefHash: string | null;
+  targetRev: ParsedBuildRev | null;
+  failedSaveHash: string | null;
+  revAttempted: boolean;
+  revBuilt: boolean;
+}
+
+function buildTargetCheck(id: string, d: BundleDetail, follow: Follow | null): FollowTargetCheck {
+  const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
+  const targetRev = parseBuildRequestId(follow?.effects?.build_revisions?.[id]);
+  const failedSaveHash = d.attempt_saved_definition_hash ?? d.attempt_definition_hash ?? null;
+  const revSameInc = targetRev === null || !d.incarnation || d.incarnation === targetRev.inc;
+  return {
+    targetDefHash,
+    targetRev,
+    failedSaveHash,
+    revAttempted: targetRev !== null && revSameInc && (d.attempt_config_seq ?? 0) >= targetRev.seq,
+    revBuilt: targetRev !== null && revSameInc && (d.built_config_seq ?? 0) >= targetRev.seq,
+  };
+}
+
+function isRequestFailedDismissed(ask: BuildAsk, d: BundleDetail, target: FollowTargetCheck): boolean {
+  if (target.targetDefHash !== null && target.failedSaveHash !== target.targetDefHash) return true;
+  if (target.targetRev !== null && !target.revAttempted) return true;
+  if (!ask.requestId) return false;
+  const want = parseBuildRequestId(ask.requestId);
+  const outcomes = d.request_outcomes ?? [];
+  const replaced = want !== null && !!d.incarnation && d.incarnation !== want.inc;
+  const evicted =
+    want !== null &&
+    outcomes.some((o) => o.incarnation === want.inc && o.from_seq > want.seq) &&
+    !outcomes.some((o) => o.incarnation === want.inc && o.from_seq <= want.seq && want.seq <= o.to_seq);
+  return replaced || evicted || d.building || d.status === "ok";
+}
+
+function followStateFromBuildAsk(
+  build: { ask: BuildAsk | null; progress: BuildProgress | null } | undefined,
+  follow: Follow | null,
+  d: BundleDetail,
+  target: FollowTargetCheck,
+): BuildFollowState | undefined {
+  if (!build?.ask || !build.progress) return undefined;
+  if (follow && build.ask.at <= follow.since) return undefined;
+  if (build.progress.state === "running") return { waiting: true, running: true };
+  if (build.progress.state === "queued") return { waiting: true };
+  if (build.progress.state === "failed") {
+    return isRequestFailedDismissed(build.ask, d, target) ? undefined : { waiting: false, failed: true };
+  }
+  return undefined;
+}
+
+function isSamePreSaveOk(d: BundleDetail, baseline: BundleBuildBaseline | null, fromPreSave: boolean): boolean {
+  if (!fromPreSave || baseline === null || baseline.status !== "ok") return false;
+  return (
+    (d.head ?? null) === baseline.head &&
+    (d.built_at ?? null) === baseline.builtAt &&
+    sameFeedRuns(d.feed_runs, baseline.feedRuns)
+  );
+}
+
+function followStateFromReport(
+  report: JobReport | undefined,
+  read: number,
+  d: BundleDetail,
+  unbuilt: boolean,
+  target: FollowTargetCheck,
+  baseline: BundleBuildBaseline | null,
+  fromPreSave: boolean,
+): BuildFollowState | undefined {
+  if (report?.phase === "start") {
+    return reportOver(report, read, d.building) ? undefined : { waiting: true, running: true };
+  }
+  if (report?.phase !== "end") return undefined;
+  // Use WebSocket `end` notifications to trigger and await a post-event status read; judge the
+  // actual outcome from refreshed status so a late unrelated `end`/`failed` or `end`/`superseded`
+  // never overrides a fresh matching status (or misattributes another build's failure).
+  if (read > 0 && read <= report.seen) return { waiting: true };
+  if (report.outcome === "superseded") {
+    return target.targetDefHash === null && target.targetRev === null ? { waiting: true } : undefined;
+  }
+  if (report.outcome !== "failed" || target.targetDefHash !== null || target.targetRev !== null) return undefined;
+  // Legacy mocks without `effects.build_definitions`: keep WS `end`/`failed` support unless
+  // refreshed status already shows a fresh successful build.
+  const freshLegacyOk = d.status === "ok" && !unbuilt && d.built_at != null && !isSamePreSaveOk(d, baseline, fromPreSave);
+  return freshLegacyOk ? undefined : { waiting: false, failed: true };
+}
+
+function hasFailureBaselineHashChanged(
+  baseline: BundleBuildBaseline | null,
+  targetDefHash: string,
+  attemptHash: string | null,
+): boolean {
+  if (baseline === null) return false;
+  if (baseline.attemptSavedDefinitionHash !== undefined) {
+    return baseline.attemptSavedDefinitionHash !== targetDefHash;
+  }
+  return baseline.attemptDefinitionHash !== (attemptHash ?? targetDefHash);
+}
+
+function failedBuildFollowState(
+  d: BundleDetail,
+  target: FollowTargetCheck,
+  baseline: BundleBuildBaseline | null,
+  attemptAdvanced: boolean,
+  sameAttempt: boolean,
+  failedAtChanged: boolean,
+  endedFromRunning: boolean,
+): BuildFollowState {
+  if (target.targetRev !== null) {
+    // Durable causal proof from core's per-incarnation `config_seq`: only a failed attempt that
+    // observed at least this save's revision (and matches its saved definition hash when known)
+    // settles this follow, even when pre-save baselines were absent, delayed, or stale.
+    if (!target.revAttempted) return { waiting: true };
+    if (target.targetDefHash !== null && target.failedSaveHash !== target.targetDefHash) return { waiting: true };
+    return { waiting: false, failed: true };
+  }
+  const errorOrStatusChanged = baseline !== null && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error);
+  const freshUnmatchedAttempt = !sameAttempt && (endedFromRunning || errorOrStatusChanged);
+  if (target.targetDefHash !== null) {
+    // With a write-bound definition hash, attribute to `attempt_saved_definition_hash` when
+    // present (falling back to `attempt_definition_hash` for older servers/mocks) and require
+    // fresh-attempt evidence so an unchanged pre-save failure never settles a new follow.
+    if (target.failedSaveHash !== target.targetDefHash) return { waiting: true };
+    const hashChanged = hasFailureBaselineHashChanged(baseline, target.targetDefHash, d.attempt_definition_hash ?? null);
+    const isNew = attemptAdvanced || failedAtChanged || baseline === null || hashChanged || freshUnmatchedAttempt;
+    return isNew ? { waiting: false, failed: true } : { waiting: true };
+  }
+  const firstNeverBuiltFailure = baseline === null && !d.built_at && !d.head;
+  const isNew = attemptAdvanced || failedAtChanged || firstNeverBuiltFailure || freshUnmatchedAttempt;
+  return isNew ? { waiting: false, failed: true } : { waiting: true };
+}
+
+function hasWrongDefinitionHash(d: BundleDetail, targetDefHash: string | null): boolean {
+  if (targetDefHash === null) return false;
+  const builtHash = d.built_definition_hash ?? null;
+  const attemptHash = d.attempt_definition_hash ?? null;
+  const attemptSavedHash = d.attempt_saved_definition_hash ?? null;
+  // When `attempt_saved_definition_hash` is present, a build originating from a different saved
+  // definition (e.g. saved B built on held effective tier A) must never settle a follow for A.
+  return (
+    builtHash !== targetDefHash ||
+    (attemptHash !== null && attemptHash !== targetDefHash) ||
+    (attemptSavedHash !== null && attemptSavedHash !== targetDefHash)
+  );
+}
+
+interface AttemptDeltas {
+  attemptAdvanced: boolean;
+  sameAttempt: boolean;
+  failedAtChanged: boolean;
+  endedFromRunning: boolean;
+}
+
+function computeAttemptDeltas(
+  d: BundleDetail,
+  baseline: BundleBuildBaseline | null,
+  sawBuilding: boolean,
+  buildingSeenAt: number,
+  read: number,
+  report: JobReport | undefined,
+): AttemptDeltas {
+  const curAttempt = d.attempt;
+  const baseAttempt = baseline?.attempt;
+  const hasAttempt = curAttempt !== undefined && baseAttempt != null;
+  const attemptAdvanced = hasAttempt && curAttempt > baseAttempt;
+  const sameAttempt = hasAttempt && curAttempt === baseAttempt;
+  let failedAtChanged = false;
+  if (d.failed_at != null && baseline !== null) {
+    failedAtChanged = baseline.failedAt != null ? d.failed_at !== baseline.failedAt : baseline.status !== "failed";
+  }
+  const finishedAfterBuilding = sawBuilding && (read === 0 || read > buildingSeenAt);
+  const finishedStartReport = report?.phase === "start" && reportOver(report, read, d.building);
+  return {
+    attemptAdvanced,
+    sameAttempt,
+    failedAtChanged,
+    endedFromRunning: finishedAfterBuilding || finishedStartReport,
+  };
+}
+
+function isPreSaveStatusRead(target: FollowTargetCheck, baseline: BundleBuildBaseline | null, read: number): boolean {
+  return target.targetRev === null && baseline !== null && baseline.readAt > 0 && read > 0 && read <= baseline.readAt;
+}
+
+function hasSatisfiedBuiltRevision(
+  d: BundleDetail,
+  unbuilt: boolean,
+  target: FollowTargetCheck,
+): boolean {
+  if (target.targetRev === null || !target.revBuilt || !d.built_at || unbuilt) return false;
+  return target.targetDefHash === null || (d.built_definition_hash ?? null) === target.targetDefHash;
+}
+
+function postReportFollowState(
+  d: BundleDetail,
+  unbuilt: boolean,
+  target: FollowTargetCheck,
+  baseline: BundleBuildBaseline | null,
+  fromPreSave: boolean,
+  deltas: AttemptDeltas,
+): BuildFollowState {
+  if (hasSatisfiedBuiltRevision(d, unbuilt, target)) {
+    return d.status === "failed" ? { waiting: false, done: true } : { waiting: false };
+  }
+  if (d.status === "failed") {
+    return failedBuildFollowState(
+      d,
+      target,
+      baseline,
+      deltas.attemptAdvanced,
+      deltas.sameAttempt,
+      deltas.failedAtChanged,
+      deltas.endedFromRunning,
+    );
+  }
+  if (d.status === "never" || !d.built_at || unbuilt || hasWrongDefinitionHash(d, target.targetDefHash)) {
+    return { waiting: true };
+  }
+  if (target.targetRev !== null) {
+    // Durable causal proof from core's `built_config_seq`: an older success of a reusable
+    // definition hash (or a held-tier build whose effective split didn't match the saved
+    // definition) has `built_config_seq < targetRev.seq` and never settles this follow.
+    return target.revBuilt ? { waiting: false } : { waiting: true };
+  }
+  const unchangedAttempt = !deltas.attemptAdvanced && (!deltas.endedFromRunning || deltas.sameAttempt);
+  const samePreviousOk = unchangedAttempt && isSamePreSaveOk(d, baseline, fromPreSave);
+  return samePreviousOk ? { waiting: true } : { waiting: false };
 }
 
 /**
@@ -97,6 +331,7 @@ export function followBuildState(opts: {
   bundle: BundleDef;
   d: BundleDetail;
   follow: Follow | null;
+  hasPendingWrite?: boolean;
   baseline: BundleBuildBaseline | null;
   fromPreSave: boolean;
   sawBuilding: boolean;
@@ -104,182 +339,30 @@ export function followBuildState(opts: {
   report: JobReport | undefined;
   build?: { ask: BuildAsk | null; progress: BuildProgress | null };
 }): BuildFollowState | undefined {
-  const { id, bundle, d, follow, baseline, fromPreSave, sawBuilding, buildingSeenAt, report, build } = opts;
-  const unbuilt = feedsUnbuilt(bundle, d);
-  const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
-  const targetRev = parseBuildRequestId(follow?.effects?.build_revisions?.[id]);
-  const failedSaveHash = d.attempt_saved_definition_hash ?? d.attempt_definition_hash;
-  const revSameInc = targetRev === null || !d.incarnation || d.incarnation === targetRev.inc;
-  const revAttempted = targetRev !== null && revSameInc && (d.attempt_config_seq ?? 0) >= targetRev.seq;
-  const revBuilt = targetRev !== null && revSameInc && (d.built_config_seq ?? 0) >= targetRev.seq;
-
-  // A Build now request newer than (or without) a followed save governs the built stage while it
-  // is in flight or failed for this target; once it succeeds (or fails/recovers for a different
-  // definition hash than an active follow), fall through to `follow` so neither a held-tier build
-  // nor an unrelated failure can settle the wrong saved rollout.
-  if (build?.ask && build.progress && (!follow || build.ask.at > follow.since)) {
-    switch (build.progress.state) {
-      case "running":
-        return { waiting: true, running: true };
-      case "queued":
-        return { waiting: true };
-      case "failed": {
-        // Keep the historical failed `Build now` ask latched in `BuildNote`, but let the `Built`
-        // stage reflect current refreshed status (`d`) whenever an active follow targets another
-        // saved definition hash, the live incarnation changed, the request aged out of retention,
-        // a newer build is running, or current status already succeeded (`ok`).
-        if (targetDefHash !== null && failedSaveHash !== targetDefHash) {
-          break;
-        }
-        if (targetRev !== null && !revAttempted) {
-          break;
-        }
-        if (build.ask.requestId) {
-          const want = parseBuildRequestId(build.ask.requestId);
-          const replaced = want !== null && !!d.incarnation && d.incarnation !== want.inc;
-          const evicted =
-            want !== null &&
-            (d.request_outcomes ?? []).some((o) => o.incarnation === want.inc && o.from_seq > want.seq) &&
-            !(d.request_outcomes ?? []).some(
-              (o) => o.incarnation === want.inc && o.from_seq <= want.seq && want.seq <= o.to_seq,
-            );
-          if (replaced || evicted || d.building || d.status === "ok") {
-            break;
-          }
-        }
-        return { waiting: false, failed: true };
-      }
-      case "done":
-      case "superseded":
-      case "replaced":
-      case "evicted":
-      case "removed":
-        break;
-    }
-  }
-
+  const { id, bundle, d, follow, hasPendingWrite, baseline, fromPreSave, sawBuilding, buildingSeenAt, report, build } = opts;
+  const target = buildTargetCheck(id, d, follow);
+  const fromAsk = followStateFromBuildAsk(build, follow, d, target);
+  if (fromAsk) return fromAsk;
   if (!follow) return undefined;
-  if (follow.pendingWrite) return { waiting: true };
-  const expectsBuild = follow.effects ? follow.effects.builds.includes(id) : true;
-  if (!expectsBuild) return undefined;
+  if (hasPendingWrite ?? follow.pendingWrite) return { waiting: true };
+  if (follow.effects && !follow.effects.builds.includes(id)) return undefined;
   if (d.building) return { waiting: true, running: true };
 
   const read = readOrder(d);
   // Without a save-bound causal revision (`build_revisions`), a status read sent before (or at)
   // the pre-save baseline cannot report the new build's outcome. With `build_revisions`, any
   // pre-save read already fails the `attempt_config_seq` / `built_config_seq` floor.
-  if (targetRev === null && baseline && baseline.readAt > 0 && read > 0 && read <= baseline.readAt) {
-    if (report?.phase === "start" && !reportOver(report, read, d.building)) return { waiting: true, running: true };
-    return { waiting: true };
+  if (isPreSaveStatusRead(target, baseline, read)) {
+    const running = report?.phase === "start" && !reportOver(report, read, d.building);
+    return running ? { waiting: true, running: true } : { waiting: true };
   }
 
-  // Bind to THIS write's definition hash from `Outcome.effects.build_definitions`, never a later
-  // superseding edit's hash: a newer change with the same feed IDs must not settle this follow.
-  // For failures during a tiering dry-run hold, `attempt_saved_definition_hash` associates the
-  // failed effective-tier attempt with its originating saved definition so first-build failures
-  // stay visible; successful proposal delivery still checks `built_definition_hash` so held builds
-  // remain distinct from the actual proposed split.
-  const builtHash = d.built_definition_hash ?? null;
-  const attemptHash = d.attempt_definition_hash ?? null;
-  const attemptSavedHash = d.attempt_saved_definition_hash ?? null;
-  const wrongAttemptDef = targetDefHash !== null && attemptHash !== null && attemptHash !== targetDefHash;
-  const wrongBuiltDef = targetDefHash !== null && builtHash !== targetDefHash;
-  // When `attempt_saved_definition_hash` is present, a build originating from a different saved
-  // definition (e.g. saved B built on held effective tier A) must never settle a follow for A.
-  const wrongSavedDef = targetDefHash !== null && attemptSavedHash !== null && attemptSavedHash !== targetDefHash;
+  const unbuilt = feedsUnbuilt(bundle, d);
+  const fromReport = followStateFromReport(report, read, d, unbuilt, target, baseline, fromPreSave);
+  if (fromReport) return fromReport;
 
-  if (report?.phase === "start") {
-    if (!reportOver(report, read, d.building)) return { waiting: true, running: true };
-  } else if (report?.phase === "end") {
-    if (report.outcome === "superseded") return { waiting: true };
-    // Use WebSocket `end` notifications to trigger and await a post-event status read; judge the
-    // actual outcome from refreshed status so a late unrelated `end`/`failed` never overrides a
-    // fresh success for our saved hash (or misattributes another build's failure).
-    if (read > 0 && read <= report.seen) return { waiting: true };
-    if (report.outcome === "failed" && targetDefHash === null && targetRev === null) {
-      // Legacy mocks without `effects.build_definitions`: keep WS `end`/`failed` support unless
-      // refreshed status already shows a fresh successful build.
-      const freshLegacyOk =
-        d.status === "ok" &&
-        !unbuilt &&
-        d.built_at != null &&
-        !(
-          fromPreSave &&
-          baseline !== null &&
-          baseline.status === "ok" &&
-          (d.head ?? null) === baseline.head &&
-          (d.built_at ?? null) === baseline.builtAt &&
-          sameFeedRuns(d.feed_runs, baseline.feedRuns)
-        );
-      if (!freshLegacyOk) return { waiting: false, failed: true };
-    }
-  }
-
-  const attemptAdvanced = d.attempt !== undefined && baseline?.attempt != null && d.attempt > baseline.attempt;
-  const sameAttempt = d.attempt !== undefined && baseline?.attempt != null && d.attempt === baseline.attempt;
-  const failedAtChanged =
-    d.failed_at != null &&
-    baseline !== null &&
-    (baseline.failedAt != null ? d.failed_at !== baseline.failedAt : baseline.status !== "failed");
-  const endedFromRunning =
-    (sawBuilding && (read === 0 || read > buildingSeenAt)) ||
-    (report?.phase === "start" && reportOver(report, read, d.building));
-
-  if (d.status === "failed") {
-    if (targetRev !== null) {
-      // Durable causal proof from core's per-incarnation `config_seq`: only a failed attempt that
-      // observed at least this save's revision (and matches its saved definition hash when known)
-      // settles this follow, even when pre-save baselines were absent, delayed, or stale.
-      if (!revAttempted) return { waiting: true };
-      if (targetDefHash !== null && failedSaveHash !== targetDefHash) return { waiting: true };
-      return { waiting: false, failed: true };
-    }
-    if (targetDefHash !== null) {
-      // With a write-bound definition hash, attribute to `attempt_saved_definition_hash` when
-      // present (falling back to `attempt_definition_hash` for older servers/mocks) and require
-      // fresh-attempt evidence so an unchanged pre-save failure never settles a new follow.
-      if (failedSaveHash !== targetDefHash) return { waiting: true };
-      const baselineFailedHashChanged =
-        baseline !== null &&
-        (baseline.attemptSavedDefinitionHash !== undefined
-          ? baseline.attemptSavedDefinitionHash !== targetDefHash
-          : baseline.attemptDefinitionHash !== (attemptHash ?? targetDefHash));
-      const isNewFailure =
-        attemptAdvanced ||
-        failedAtChanged ||
-        baseline === null ||
-        baselineFailedHashChanged ||
-        (!sameAttempt && endedFromRunning) ||
-        (!sameAttempt && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error));
-      return isNewFailure ? { waiting: false, failed: true } : { waiting: true };
-    }
-    const isNewFailure =
-      attemptAdvanced ||
-      failedAtChanged ||
-      (baseline === null && !d.built_at && !d.head) ||
-      (!sameAttempt && endedFromRunning) ||
-      (!sameAttempt && baseline !== null && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error));
-    return isNewFailure ? { waiting: false, failed: true } : { waiting: true };
-  }
-  if (d.status === "never" || !d.built_at) return { waiting: true };
-  if (unbuilt || wrongBuiltDef || wrongAttemptDef || wrongSavedDef) return { waiting: true };
-  if (targetRev !== null) {
-    // Durable causal proof from core's `built_config_seq`: an older success of a reusable
-    // definition hash (or a held-tier build whose effective split didn't match the saved
-    // definition) has `built_config_seq < targetRev.seq` and never settles this follow.
-    return revBuilt ? { waiting: false } : { waiting: true };
-  }
-
-  const samePreviousOk =
-    !attemptAdvanced &&
-    (!endedFromRunning || sameAttempt) &&
-    fromPreSave &&
-    baseline !== null &&
-    baseline.status === "ok" &&
-    (d.head ?? null) === baseline.head &&
-    (d.built_at ?? null) === baseline.builtAt &&
-    sameFeedRuns(d.feed_runs, baseline.feedRuns);
-  return samePreviousOk ? { waiting: true } : { waiting: false };
+  const deltas = computeAttemptDeltas(d, baseline, sawBuilding, buildingSeenAt, read, report);
+  return postReportFollowState(d, unbuilt, target, baseline, fromPreSave, deltas);
 }
 
 /** The built stage of a bundle, from its status, whether the saved feeds are in the built version, and any newly requested build being followed. */
@@ -292,6 +375,7 @@ export function builtStage(bundle: BundleDef, d: BundleDetail, following?: Build
     if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
     return { id: "built", state: "waiting", detail: "Waiting for the new build" };
   }
+  if (following?.done && d.built_at) return { id: "built", state: "done", detail: formatRelative(d.built_at) };
   if (d.status === "failed") return { id: "built", state: "failed", detail: "The last build failed" };
   if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
   if (unbuilt) return { id: "built", state: "waiting", detail: "The saved feeds are not in a built version yet" };
@@ -301,88 +385,156 @@ export function builtStage(bundle: BundleDef, d: BundleDetail, following?: Build
 /** The key a bundle's change is followed under (features/rollout/follow.ts). */
 export const bundleFollowKey = (id: string) => `bundle:${id}`;
 
-/**
- * Where the bundle is on its way to the edges (DESIGN §6.4): saved, built, published, applied,
- * with each edge's state. While a change made to the bundle is followed, the bundle's status and
- * the edges are read again until the change is applied or only offline edges are left.
- */
-export function BundleDelivery({
-  bundle,
-  d,
-  build,
-}: {
+function isOwnOutcomeWithoutBaseline(d: BundleDetail, target: FollowTargetCheck): boolean {
+  if (target.targetRev !== null) {
+    if (d.incarnation && d.incarnation !== target.targetRev.inc) return false;
+    if (d.status === "failed") {
+      return target.revAttempted && (target.targetDefHash === null || target.failedSaveHash === target.targetDefHash);
+    }
+    return d.status === "ok" && target.revBuilt && !hasWrongDefinitionHash(d, target.targetDefHash);
+  }
+  if (target.targetDefHash !== null) {
+    if (d.status === "failed") return target.failedSaveHash === target.targetDefHash;
+    const savedMatches = d.attempt_saved_definition_hash == null || d.attempt_saved_definition_hash === target.targetDefHash;
+    return d.attempt_definition_hash === target.targetDefHash && savedMatches;
+  }
+  return d.status === "failed" && !d.built_at && !d.head;
+}
+
+function isNoDeliveryFollow(id: string, follow: Follow | null, hasPendingWrite: boolean): boolean {
+  if (!follow || hasPendingWrite || follow.effects === undefined) return false;
+  return follow.effects.none || (!follow.effects.builds.includes(id) && follow.effects.edges.length === 0);
+}
+
+function computeFallbackBaseline(
+  reset: boolean,
+  prev: BundleBuildBaseline | null,
+  follow: Follow | null,
+  d: BundleDetail,
+  target: FollowTargetCheck,
+): BundleBuildBaseline | null {
+  if (!reset) return prev;
+  if (!follow || follow.bundle || isOwnOutcomeWithoutBaseline(d, target)) return null;
+  return bundleBaseline(d) ?? null;
+}
+
+function computeBuildingSeenAt(
+  follow: Follow | null,
+  d: BundleDetail,
+  isPostBaselineRead: boolean,
+  reset: boolean,
+  prev: number,
+  read: number,
+): number {
+  const base = reset ? 0 : prev;
+  return follow !== null && d.building && isPostBaselineRead ? Math.max(base, read) : base;
+}
+
+function buildDeliveryStages(opts: {
+  feedCount: number;
+  built: Stage;
+  showEdgeStages: boolean;
+  edgeOnlyFollow: boolean;
+  settledBuild: boolean;
+  total: number;
+  publishedTo: number;
+  edges: ReturnType<typeof bundleRollout>;
+  configEdges: ReturnType<typeof configRollout>;
+  configPublished: number;
+}): Stage[] {
+  const { feedCount, built, showEdgeStages, edgeOnlyFollow, settledBuild, total, publishedTo, edges, configEdges, configPublished } = opts;
+  const saved: Stage = { id: "saved", state: "done", detail: `${feedCount} ${feedCount === 1 ? "feed" : "feeds"}` };
+  if (!showEdgeStages) return [saved, built];
+  if (edgeOnlyFollow) {
+    const applied: Stage =
+      configPublished === configEdges.length ? appliedStage(configEdges) : { id: "applied", state: "waiting", detail: "After it is published" };
+    return [saved, built, publishedStage(configEdges, configPublished), applied];
+  }
+  const published: Stage = settledBuild
+    ? publishedStage(edges, publishedTo)
+    : { id: "published", state: "waiting", detail: total ? "Waiting for the build" : "No edge uses it" };
+  const applied: Stage =
+    settledBuild && publishedTo === total
+      ? appliedStage(edges)
+      : { id: "applied", state: "waiting", detail: total ? "After it is published" : "No edge uses it" };
+  return [saved, built, published, applied];
+}
+
+function failedBuildEffect(d: BundleDetail): string {
+  if (d.head) return "This build did not update the published version.";
+  if (d.built_at) return "This build did not update the previous version.";
+  return "There is no built version to deliver.";
+}
+
+interface DeliveryViewModel {
+  delivered: boolean;
+  showEdgeStages: boolean;
+  visibleEdges: ReturnType<typeof bundleRollout>;
+  stages: Stage[];
+  nextSettled: boolean;
+}
+
+function buildConfigEdges(
+  effectEdges: string[],
+  statuses: ReturnType<typeof useEdgeStatuses>,
+  follow: Follow | null,
+  late: boolean,
+): ReturnType<typeof configRollout> {
+  if (effectEdges.length === 0) return [];
+  const byEdge = new Map(
+    configRollout(statuses, follow, late)
+      .filter((e) => effectEdges.includes(e.edge))
+      .map((e) => [e.edge, e] as const),
+  );
+  return effectEdges.map(
+    (edgeId) => byEdge.get(edgeId) ?? { edge: edgeId, name: edgeId, state: "unconfirmed" as const, reason: "Reading its status…" },
+  );
+}
+
+function mergeVisibleEdges(
+  edgeOnlyFollow: boolean,
+  edges: ReturnType<typeof bundleRollout>,
+  configEdges: ReturnType<typeof configRollout>,
+): ReturnType<typeof bundleRollout> {
+  if (!edgeOnlyFollow) return edges;
+  const configByEdge = new Map(configEdges.map((e) => [e.edge, e] as const));
+  const extra = configEdges.filter((e) => !edges.some((b) => b.edge === e.edge));
+  return [...edges.map((e) => configByEdge.get(e.edge) ?? e), ...extra];
+}
+
+function isBundleDeliveryDone(
+  delivered: boolean,
+  expectsBuild: boolean,
+  builtState: Stage["state"],
+  total: number,
+  publishedTo: number,
+  edges: ReturnType<typeof bundleRollout>,
+  edgeConfigSettled: boolean,
+): boolean {
+  if (!expectsBuild) return edgeConfigSettled;
+  if (builtState === "failed") return true;
+  if (builtState !== "done") return false;
+  if (!delivered) return true;
+  if (total === 0) return edgeConfigSettled;
+  return publishedTo === total && rolloutSettled(edges);
+}
+
+function computeDeliveryView(opts: {
+  id: string;
   bundle: BundleDef;
   d: BundleDetail;
+  follow: Follow | null;
+  hasPendingWrite: boolean;
+  noDelivery: boolean;
+  baseline: BundleBuildBaseline | null;
+  sawBuilding: boolean;
+  buildingSeenAt: number;
+  report: JobReport | undefined;
   build?: { ask: BuildAsk | null; progress: BuildProgress | null };
-}) {
-  const qc = useQueryClient();
-  const id = bundle.id ?? "";
-  const follow = useFollow(bundleFollowKey(id));
-  const followId = follow ? (follow.id ?? follow.since) : null;
-  const report = useJobReports(followId, (j) => j.kind === JOB_KIND.build && j.target === id).at(-1);
-  const [track, setTrack] = React.useState<{
-    followId: number | null;
-    settled: boolean;
-    sawBuilding: boolean;
-    buildingSeenAt: number;
-    fallbackBaseline: BundleBuildBaseline | null;
-  }>({ followId: null, settled: false, sawBuilding: false, buildingSeenAt: 0, fallbackBaseline: null });
-  const reset = track.followId !== followId;
-  const noDelivery =
-    follow !== null &&
-    !follow.pendingWrite &&
-    follow.effects !== undefined &&
-    (follow.effects.none || (!follow.effects.builds.includes(id) && follow.effects.edges.length === 0));
-  const settled = noDelivery || (reset ? false : track.settled);
-  const noDeliveryFollowId = noDelivery ? follow.id : undefined;
-  React.useEffect(() => {
-    if (noDeliveryFollowId === undefined) return;
-    endFollow(bundleFollowKey(id), noDeliveryFollowId);
-  }, [id, noDeliveryFollowId]);
-  // Never adopt a first-build failure recorded before navigation (or an outcome causally proven
-  // to satisfy this write's own revision / definition hash) as a pre-save baseline.
-  const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
-  const targetRev = parseBuildRequestId(follow?.effects?.build_revisions?.[id]);
-  const isOwnOutcomeWithoutBaseline =
-    targetRev !== null
-      ? (!d.incarnation || d.incarnation === targetRev.inc) &&
-        (d.status === "failed"
-          ? (d.attempt_config_seq ?? 0) >= targetRev.seq &&
-            (targetDefHash === null || (d.attempt_saved_definition_hash ?? d.attempt_definition_hash) === targetDefHash)
-          : d.status === "ok" &&
-            (d.built_config_seq ?? 0) >= targetRev.seq &&
-            (targetDefHash === null ||
-              (d.built_definition_hash === targetDefHash &&
-                (d.attempt_definition_hash == null || d.attempt_definition_hash === targetDefHash) &&
-                (d.attempt_saved_definition_hash == null || d.attempt_saved_definition_hash === targetDefHash))))
-      : targetDefHash !== null
-        ? d.status === "failed"
-          ? (d.attempt_saved_definition_hash ?? d.attempt_definition_hash) === targetDefHash
-          : d.attempt_definition_hash === targetDefHash &&
-            (d.attempt_saved_definition_hash == null || d.attempt_saved_definition_hash === targetDefHash)
-        : d.status === "failed" && !d.built_at && !d.head;
-  const fallbackBaseline = reset
-    ? follow && !follow.bundle && !isOwnOutcomeWithoutBaseline
-      ? (bundleBaseline(d) ?? null)
-      : null
-    : track.fallbackBaseline;
-  const baseline = follow?.bundle ?? fallbackBaseline;
-  const read = readOrder(d);
-  const isPostBaselineRead = baseline === null || baseline.readAt === 0 || read === 0 || read > baseline.readAt;
-  const sawBuilding = (reset ? false : track.sawBuilding) || (follow !== null && d.building && isPostBaselineRead);
-  const buildingSeenAt =
-    follow !== null && d.building && isPostBaselineRead
-      ? Math.max(reset ? 0 : track.buildingSeenAt, read)
-      : reset
-        ? 0
-        : track.buildingSeenAt;
-  const clock = useFollowClock(follow, settled);
-  const statuses = useEdgeStatuses(clock.interval);
-  React.useEffect(() => {
-    if (!clock.interval) return;
-    const t = window.setInterval(() => void qc.invalidateQueries({ queryKey: qk.bundle(id, "status") }), clock.interval);
-    return () => window.clearInterval(t);
-  }, [clock.interval, id, qc]);
+  statuses: ReturnType<typeof useEdgeStatuses>;
+  late: boolean;
+}): DeliveryViewModel {
+  const { id, bundle, d, follow, hasPendingWrite, noDelivery, baseline, sawBuilding, buildingSeenAt, report, build, statuses, late } = opts;
   const purpose = bundle.purpose ?? "block";
   const delivered = purpose === "block" || purpose === "allow";
   const following = followBuildState({
@@ -390,6 +542,7 @@ export function BundleDelivery({
     bundle,
     d,
     follow,
+    hasPendingWrite,
     baseline,
     fromPreSave: follow?.bundle !== undefined,
     sawBuilding,
@@ -400,103 +553,149 @@ export function BundleDelivery({
   const built = builtStage(bundle, d, following);
   const edges = bundleRollout(statuses, d.head, d.edges);
   const total = Object.keys(d.edges).length;
-  const publishedTo = Object.values(d.edges).filter((h) => d.head && h.published === d.head).length;
-  const settledBuild = built.state === "done";
+  const publishedTo = Object.values(d.edges).filter((h) => Boolean(d.head) && h.published === d.head).length;
   const expectsBuild = follow?.effects ? follow.effects.builds.includes(id) : true;
   const effectEdges = follow?.effects?.edges ?? [];
-  const edgeOnlyFollow =
-    follow !== null &&
-    !follow.pendingWrite &&
-    follow.effects !== undefined &&
-    !follow.effects.none &&
-    !expectsBuild &&
-    effectEdges.length > 0;
-  const configRolloutByEdge = new Map(
-    effectEdges.length > 0
-      ? configRollout(statuses, follow, clock.late)
-          .filter((e) => effectEdges.includes(e.edge))
-          .map((e) => [e.edge, e] as const)
-      : [],
-  );
-  const configEdges = effectEdges.map(
-    (edgeId) => configRolloutByEdge.get(edgeId) ?? { edge: edgeId, name: edgeId, state: "unconfirmed" as const, reason: "Reading its status…" },
-  );
-  const configByEdge = new Map(configEdges.map((e) => [e.edge, e] as const));
-  const configPublished = configEdges.filter((e) => e.state === "applied" || e.state === "pending" || e.state === "failed").length;
+  const edgeOnlyFollow = !noDelivery && follow !== null && !hasPendingWrite && !expectsBuild && effectEdges.length > 0;
+  const configEdges = buildConfigEdges(effectEdges, statuses, follow, late);
+  const configPublished = configEdges.filter((e) => e.state !== "unconfirmed").length;
   const edgeConfigSettled = effectEdges.length === 0 || rolloutSettled(configEdges);
-  const bundleEdgesSettled =
-    !delivered || (total === 0 ? edgeConfigSettled : publishedTo === total && rolloutSettled(edges));
-  // The followed change is through when core says it has nothing to deliver, once edge-only
-  // effects without a rebuild of this bundle have applied, or once its build is in (or failed)
-  // and the edges that can apply it have.
-  const through =
-    noDelivery ||
-    (!follow?.pendingWrite &&
-      (!expectsBuild
-        ? edgeConfigSettled
-        : built.state === "failed" || (settledBuild && bundleEdgesSettled)));
-  const nextSettled = follow ? through : false;
-  if (reset || nextSettled !== track.settled || sawBuilding !== track.sawBuilding || buildingSeenAt !== track.buildingSeenAt) {
-    setTrack({ followId, settled: nextSettled, sawBuilding, buildingSeenAt, fallbackBaseline });
-  }
+  const done = isBundleDeliveryDone(delivered, expectsBuild, built.state, total, publishedTo, edges, edgeConfigSettled);
+  const through = noDelivery || (!hasPendingWrite && done);
   const showEdgeStages = delivered || edgeOnlyFollow;
-  const visibleEdges = edgeOnlyFollow
-    ? [...edges.map((e) => configByEdge.get(e.edge) ?? e), ...configEdges.filter((e) => !edges.some((b) => b.edge === e.edge))]
-    : edges;
-  const stages: Stage[] = [
-    { id: "saved", state: "done", detail: `${(bundle.feeds ?? []).length} ${(bundle.feeds ?? []).length === 1 ? "feed" : "feeds"}` },
+  const visibleEdges = mergeVisibleEdges(edgeOnlyFollow, edges, configEdges);
+  const stages = buildDeliveryStages({
+    feedCount: (bundle.feeds ?? []).length,
     built,
-    ...(showEdgeStages
-      ? edgeOnlyFollow
-        ? [
-            publishedStage(configEdges, configPublished),
-            configPublished === configEdges.length
-              ? appliedStage(configEdges)
-              : ({ id: "applied", state: "waiting", detail: "After it is published" } as Stage),
-          ]
-        : [
-            settledBuild ? publishedStage(edges, publishedTo) : ({ id: "published", state: "waiting", detail: total ? "Waiting for the build" : "No edge uses it" } as Stage),
-            settledBuild && publishedTo === total ? appliedStage(edges) : ({ id: "applied", state: "waiting", detail: total ? "After it is published" : "No edge uses it" } as Stage),
-          ]
-      : []),
-  ];
+    showEdgeStages,
+    edgeOnlyFollow,
+    settledBuild: built.state === "done",
+    total,
+    publishedTo,
+    edges,
+    configEdges,
+    configPublished,
+  });
+  return { delivered, showEdgeStages, visibleEdges, stages, nextSettled: follow !== null && through };
+}
+
+function useStatusPollEffect(interval: number | undefined, id: string, qc: ReturnType<typeof useQueryClient>) {
+  React.useEffect(() => {
+    if (!interval) return;
+    const t = window.setInterval(() => void qc.invalidateQueries({ queryKey: qk.bundle(id, "status") }), interval);
+    return () => window.clearInterval(t);
+  }, [interval, id, qc]);
+}
+
+function isPostBaselineStatusRead(baseline: BundleBuildBaseline | null, read: number): boolean {
+  return baseline === null || baseline.readAt === 0 || read === 0 || read > baseline.readAt;
+}
+
+/**
+ * Where the bundle is on its way to the edges (DESIGN §6.4): saved, built, published, applied,
+ * with each edge's state. While a change made to the bundle is followed, the bundle's status and
+ * the edges are read again until the change is applied or only offline edges are left.
+ */
+export function BundleDelivery({
+  bundle,
+  d,
+  build,
+}: Readonly<{
+  bundle: BundleDef;
+  d: BundleDetail;
+  build?: { ask: BuildAsk | null; progress: BuildProgress | null };
+}>) {
+  const qc = useQueryClient();
+  const id = bundle.id ?? "";
+  const followKey = bundleFollowKey(id);
+  const follow = useFollow(followKey);
+  const followPending = useFollowPending(followKey);
+  const hasPendingWrite = Boolean(follow?.pendingWrite) || followPending;
+  const followId = follow ? (follow.id ?? follow.since) : null;
+  const report = useJobReports(followId, (j) => j.kind === JOB_KIND.build && j.target === id).at(-1);
+  const [track, setTrack] = React.useState<{
+    followId: number | null;
+    settled: boolean;
+    sawBuilding: boolean;
+    buildingSeenAt: number;
+    fallbackBaseline: BundleBuildBaseline | null;
+  }>({ followId: null, settled: false, sawBuilding: false, buildingSeenAt: 0, fallbackBaseline: null });
+  const reset = track.followId !== followId;
+  const noDelivery = isNoDeliveryFollow(id, follow, hasPendingWrite);
+  const settled = noDelivery || (!reset && track.settled);
+  const noDeliveryFollowId = noDelivery ? follow?.id : undefined;
+  React.useEffect(() => {
+    if (noDeliveryFollowId !== undefined) endFollow(followKey, noDeliveryFollowId);
+  }, [followKey, noDeliveryFollowId]);
+
+  const target = buildTargetCheck(id, d, follow);
+  const fallbackBaseline = computeFallbackBaseline(reset, track.fallbackBaseline, follow, d, target);
+  const baseline = follow?.bundle ?? fallbackBaseline;
+  const read = readOrder(d);
+  const postBaseline = isPostBaselineStatusRead(baseline, read);
+  const sawBuilding = (!reset && track.sawBuilding) || (follow !== null && d.building && postBaseline);
+  const buildingSeenAt = computeBuildingSeenAt(follow, d, postBaseline, reset, track.buildingSeenAt, read);
+  const clock = useFollowClock(follow, settled);
+  const statuses = useEdgeStatuses(clock.interval);
+  useStatusPollEffect(clock.interval, id, qc);
+
+  const view = computeDeliveryView({
+    id,
+    bundle,
+    d,
+    follow,
+    hasPendingWrite,
+    noDelivery,
+    baseline,
+    sawBuilding,
+    buildingSeenAt,
+    report,
+    build,
+    statuses,
+    late: clock.late,
+  });
+  const trackChanged =
+    reset || view.nextSettled !== track.settled || sawBuilding !== track.sawBuilding || buildingSeenAt !== track.buildingSeenAt;
+  if (trackChanged) {
+    setTrack({ followId, settled: view.nextSettled, sawBuilding, buildingSeenAt, fallbackBaseline });
+  }
+  const purpose = bundle.purpose ?? "block";
+  const hiddenEdgesCount = statuses.edges ? Math.max(0, statuses.edges.length - view.visibleEdges.length) : 0;
   return (
     <Panel
       title="Delivery to edges"
       description={
-        delivered
+        view.delivered
           ? "A change reaches devices when the bundle is built with it, core publishes that version, and each edge applies it."
           : `A ${label(BUNDLE_PURPOSE, purpose).toLowerCase()} bundle is used by core and is not delivered to edges as a filter.`
       }
     >
       <div className="space-y-3">
-        <RolloutChain stages={stages} />
+        <RolloutChain stages={view.stages} />
         {clock.stopped && (
-          <p role="status" className="text-small text-muted-foreground">
+          <output className="block text-small text-muted-foreground">
             This page stopped checking after {Math.round(FOLLOW_MAX_MS / 60_000)} minutes. The build and edges above show their last known state.
-          </p>
+          </output>
         )}
         {d.error && (
           <AttentionCallout
             item={{
               tone: "critical",
               title: "The last build failed",
-              effect: d.head
-                ? "This build did not update the published version."
-                : d.built_at
-                  ? "This build did not update the previous version."
-                  : "There is no built version to deliver.",
-              next: "The build is tried again when its feeds change, or with Build now.",
+              effect: failedBuildEffect(d),
+              next: view.delivered
+                ? "The build is tried again when its feeds change, or with Build now."
+                : "The build is tried again when its feeds change.",
             }}
             actions={<SafeText multiline className="block w-full font-mono text-small">{d.error}</SafeText>}
           />
         )}
-        {showEdgeStages && (
+        {view.showEdgeStages && (
           <>
-            <EdgeRolloutList edges={visibleEdges} />
-            {statuses.edges && statuses.edges.length > visibleEdges.length && (
+            <EdgeRolloutList edges={view.visibleEdges} />
+            {hiddenEdgesCount > 0 && statuses.edges && (
               <Explain>
-                {statuses.edges.length - visibleEdges.length} of {statuses.edges.length} edges serve no profile that uses this bundle, so they do not receive it.
+                {hiddenEdgesCount} of {statuses.edges.length} edges serve no profile that uses this bundle, so they do not receive it.
               </Explain>
             )}
           </>

@@ -22,6 +22,21 @@ export interface BundleBuildBaseline {
   readAt: number;
 }
 
+export interface FollowEffects {
+  builds: string[];
+  build_definitions?: Record<string, string>;
+  build_revisions?: Record<string, string>;
+  edges: string[];
+  none: boolean;
+}
+
+/** Extracts `Outcome.effects` from an API write response when present. */
+export function extractEffects(outcome: unknown): FollowEffects | undefined {
+  if (!outcome || typeof outcome !== "object" || !("effects" in outcome)) return undefined;
+  const effects = (outcome as { effects?: FollowEffects | null }).effects;
+  return effects ?? undefined;
+}
+
 export interface Follow {
   /** Monotonic identity for this follow, preserved when `followEffects` attaches effects. */
   id?: number;
@@ -35,13 +50,7 @@ export interface Follow {
    */
   baseline?: Map<string, string | null>;
   /** What core said the save sets in motion (`Outcome.effects`), once its answer is in. */
-  effects?: {
-    builds: string[];
-    build_definitions?: Record<string, string>;
-    build_revisions?: Record<string, string>;
-    edges: string[];
-    none: boolean;
-  };
+  effects?: FollowEffects;
   /** For a bundle change: the bundle's build status read just before the save. */
   bundle?: BundleBuildBaseline;
   /** True while a prestarted follow's write is still in flight (cleared by `followEffects`). */
@@ -57,6 +66,8 @@ export const FOLLOW_POLL_MS = 3_000;
 interface KeyState {
   /** Cached displayed follow for `useSyncExternalStore` referential stability. */
   current: Follow | null;
+  /** True while the displayed follow or any earlier write on this key is still in flight. */
+  hasPending: boolean;
   /** Monotonic ids of in-flight writes reserved via `reserveFollow` (no Follow object yet). */
   reserved: Set<number>;
   /** In-flight pre-started follows (`pendingWrite: true`), keyed by id. */
@@ -76,7 +87,7 @@ let nextFollowId = 0;
 function stateOf(key: string): KeyState {
   let st = states.get(key);
   if (!st) {
-    st = { current: null, reserved: new Set(), pending: new Map(), committed: new Map(), confirmed: new Set() };
+    st = { current: null, hasPending: false, reserved: new Set(), pending: new Map(), committed: new Map(), confirmed: new Set() };
     states.set(key, st);
   }
   return st;
@@ -103,35 +114,43 @@ function pruneCommittedBelow(st: KeyState, id: number) {
   }
 }
 
-function recompute(key: string, st: KeyState) {
-  const maxPending = maxIdOf(st.pending);
-  const maxReserved = maxIdIn(st.reserved);
-  const maxInFlight = Math.max(maxPending, maxReserved);
-  const maxCommitted = maxIdOf(st.committed);
-
-  let next: Follow | null = null;
+function selectDisplayedFollow(st: KeyState, maxPending: number, maxCommitted: number, maxInFlight: number): Follow | null {
   if (maxPending > 0 && maxPending >= maxCommitted) {
-    next = st.pending.get(maxPending) ?? null;
-  } else if (maxCommitted > maxInFlight) {
-    next = st.committed.get(maxCommitted) ?? null;
-    if (next && st.confirmed.has(maxCommitted) && !next.effects?.none) {
+    return st.pending.get(maxPending) ?? null;
+  }
+  if (maxCommitted > maxInFlight) {
+    const latest = st.committed.get(maxCommitted) ?? null;
+    if (latest && st.confirmed.has(maxCommitted) && !latest.effects?.none) {
       pruneCommittedBelow(st, maxCommitted);
     }
-  } else {
-    const curId = st.current?.id;
-    if (curId !== undefined && st.committed.has(curId)) {
-      next = st.committed.get(curId) ?? null;
-    } else if (curId !== undefined && st.pending.has(curId)) {
-      next = st.pending.get(curId) ?? null;
-    } else if (maxPending > 0) {
-      next = st.pending.get(maxPending) ?? null;
-    } else if (maxCommitted > 0) {
-      next = st.committed.get(maxCommitted) ?? null;
-    }
+    return latest;
   }
+  const curId = st.current?.id;
+  if (curId !== undefined) {
+    const keep = st.committed.get(curId) ?? st.pending.get(curId);
+    if (keep) return keep;
+  }
+  if (maxPending > 0) return st.pending.get(maxPending) ?? null;
+  return maxCommitted > 0 ? (st.committed.get(maxCommitted) ?? null) : null;
+}
 
-  const changed = next !== st.current;
+function hasEarlierInFlight(st: KeyState, displayed: Follow | null): boolean {
+  const displayedId = displayed?.id;
+  if (displayedId === undefined) return false;
+  for (const k of st.pending.keys()) if (k < displayedId) return true;
+  for (const k of st.reserved) if (k < displayedId) return true;
+  return false;
+}
+
+function recompute(key: string, st: KeyState) {
+  const maxPending = maxIdOf(st.pending);
+  const maxInFlight = Math.max(maxPending, maxIdIn(st.reserved));
+  const maxCommitted = maxIdOf(st.committed);
+  const next = selectDisplayedFollow(st, maxPending, maxCommitted, maxInFlight);
+  const nextPending = Boolean(next?.pendingWrite) || hasEarlierInFlight(st, next);
+  const changed = next !== st.current || nextPending !== st.hasPending;
   st.current = next;
+  st.hasPending = nextPending;
   if (st.current === null && st.reserved.size === 0 && st.pending.size === 0 && st.committed.size === 0) {
     states.delete(key);
   }
@@ -145,7 +164,9 @@ function recompute(key: string, st: KeyState) {
  */
 export function reserveFollow(key: string): number {
   const id = ++nextFollowId;
-  stateOf(key).reserved.add(id);
+  const st = stateOf(key);
+  st.reserved.add(id);
+  recompute(key, st);
   return id;
 }
 
@@ -207,11 +228,12 @@ export function endFollow(key: string, id?: number) {
   const st = states.get(key);
   if (!st) return;
   if (id === undefined) {
-    const had = st.current !== null;
+    const had = st.current !== null || st.hasPending;
     st.pending.clear();
     st.committed.clear();
     st.confirmed.clear();
     st.current = null;
+    st.hasPending = false;
     if (st.reserved.size === 0) states.delete(key);
     if (had) emit();
     return;
@@ -233,13 +255,19 @@ export function dismissFollow(key: string, id?: number) {
   const st = states.get(key);
   if (!st) return;
   let removed = false;
-  for (const k of [...st.pending.keys()]) {
+  for (const k of st.reserved) {
+    if (k <= id) {
+      st.reserved.delete(k);
+      removed = true;
+    }
+  }
+  for (const k of st.pending.keys()) {
     if (k <= id) {
       st.pending.delete(k);
       removed = true;
     }
   }
-  for (const k of [...st.committed.keys()]) {
+  for (const k of st.committed.keys()) {
     if (k <= id) {
       st.committed.delete(k);
       st.confirmed.delete(k);
@@ -264,6 +292,18 @@ export function useFollow(key: string): Follow | null {
     },
     () => states.get(key)?.current ?? null,
     () => null,
+  );
+}
+
+/** True while the displayed follow or any earlier write on `key` is still in flight. */
+export function useFollowPending(key: string): boolean {
+  return React.useSyncExternalStore(
+    (fn) => {
+      listeners.add(fn);
+      return () => void listeners.delete(fn);
+    },
+    () => states.get(key)?.hasPending ?? false,
+    () => false,
   );
 }
 

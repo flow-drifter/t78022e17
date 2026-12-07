@@ -137,23 +137,33 @@ function skippedCount(a: Alert): number | null {
   return typeof n === "number" && n > 0 ? n : null;
 }
 
-const FIRST_BUILD_FAILED = {
-  effect: "There is no built version to deliver yet.",
-  next: "The build is tried again when its feeds change, or with Build now.",
-};
-
-const HEADLESS_BUILD_FAILED = {
-  effect: "This bundle keeps its last built version. Newer feed content is not included yet.",
-  next: "The build is tried again when its feeds change, or with Build now.",
-};
+const RETRY_WITH_BUILD_NOW = "The build is tried again when its feeds change, or with Build now.";
+const RETRY_AUTO_ONLY = "The build is tried again when its feeds change.";
 
 function bundleBuildFailedEffect(alert: Pick<Alert, "details" | "title">): { effect: string; next?: string } | null {
   const details = alert.details && typeof alert.details === "object"
-    ? (alert.details as { has_previous_version?: unknown; has_published_version?: unknown })
+    ? (alert.details as { has_previous_version?: unknown; has_published_version?: unknown; purpose?: unknown })
     : null;
-  if (details?.has_previous_version === false) return FIRST_BUILD_FAILED;
-  if (details?.has_previous_version === true && details.has_published_version === false) return HEADLESS_BUILD_FAILED;
-  if (details?.has_previous_version === undefined && /no built version/i.test(alert.title)) return FIRST_BUILD_FAILED;
+  const noBuildNow = details?.purpose === "reference" || details?.purpose === "lookup_scope";
+  const next = noBuildNow ? RETRY_AUTO_ONLY : RETRY_WITH_BUILD_NOW;
+  if (details?.has_previous_version === false || (details?.has_previous_version === undefined && /no built version/i.test(alert.title))) {
+    return {
+      effect: noBuildNow ? "There is no built version yet." : "There is no built version to deliver yet.",
+      next,
+    };
+  }
+  if (details?.has_previous_version === true && details.has_published_version === false) {
+    return {
+      effect: "This bundle keeps its last built version. Newer feed content is not included yet.",
+      next: RETRY_AUTO_ONLY,
+    };
+  }
+  if (noBuildNow) {
+    return {
+      effect: EFFECT.bundle_build_failed?.effect ?? AREA_EFFECT.health,
+      next: RETRY_AUTO_ONLY,
+    };
+  }
   return null;
 }
 

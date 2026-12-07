@@ -765,30 +765,41 @@ async fn effective_spec_inner(cx: &BuildCx, spec: Spec, expected_inc: Option<i64
         .await?;
     if release {
         let (b, p) = (spec.id.clone(), proposed(&spec).to_string());
-        cx.db
+        let lock = std::sync::Arc::clone(&cx.lock);
+        let release_write = cx
+            .db
             .write(move |c| {
+                let _held = &lock;
                 let tx = c.transaction()?;
                 if let Some(inc) = live_inc {
-                    if super::store::incarnation(&tx, &b)? != Some(inc) {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    let build = live_build_ownership(&tx, &b, inc)?;
-                    if build.proposal_seq != observed_seq {
-                        return Ok(());
-                    }
-                    let detail: Option<Option<String>> = tx
+                    let row: Option<(Option<String>, Option<String>)> = tx
                         .query_row(
-                            "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+                            "SELECT detail_json, released_json FROM tier_dry_runs WHERE bundle_id = ?1",
                             [&b],
-                            |r| r.get(0),
+                            |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .optional()?;
-                    let Some(detail_json) = detail else {
-                        return Ok(());
+                    if super::store::incarnation(&tx, &b)? != Some(inc) {
+                        return Ok::<_, anyhow::Error>(Err(None));
+                    }
+                    let build = live_build_ownership(&tx, &b, inc)?;
+                    let fallback = row.as_ref().and_then(|(detail_json, released_json)| {
+                        (!matches!(
+                            classify_with_build(inc, build, detail_json.as_deref()),
+                            RowOwnership::Unowned
+                        ))
+                        .then(|| released_json.clone())
+                        .flatten()
+                    });
+                    if build.proposal_seq != observed_seq {
+                        return Ok(Err(fallback));
+                    }
+                    let Some((detail_json, _)) = row else {
+                        return Ok(Err(None));
                     };
                     match classify_with_build(inc, build, detail_json.as_deref()) {
                         RowOwnership::CurrentProposal(cur_owner) if cur_owner == observed_owner => {}
-                        _ => return Ok(()),
+                        _ => return Ok(Err(fallback)),
                     }
                 }
                 tx.execute(
@@ -796,9 +807,14 @@ async fn effective_spec_inner(cx: &BuildCx, spec: Spec, expected_inc: Option<i64
                     params![b, p],
                 )?;
                 tx.commit()?;
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, anyhow::Error>(Ok(()))
             })
             .await?;
+        if let Err(last_released) = release_write {
+            let eff = held(&spec, last_released.as_deref());
+            tracing::info!(bundle = %spec.id, "a proposed split waits for its tiering dry run");
+            return Ok(eff);
+        }
     }
     if eff.def_hash != spec.def_hash {
         tracing::info!(bundle = %spec.id, "a proposed split waits for its tiering dry run");
@@ -966,8 +982,10 @@ const RELEASE_REPORTED_SQL: &str =
 /// (deleted, or gone in an instance recovery) or whose persisted row lacks proven ownership for
 /// the live bundle incarnation. Reads only retained `tier_dry_runs` rows (no bundle scan when empty).
 async fn forget_unconfigured(cx: &BuildCx) -> Result<()> {
+    let lock = std::sync::Arc::clone(&cx.lock);
     cx.db
-        .write(|c| {
+        .write(move |c| {
+            let _held = &lock;
             let tx = c.transaction()?;
             let candidates = {
                 let mut st = tx.prepare(FORGET_UNCONFIGURED_SQL)?;
@@ -1445,6 +1463,7 @@ enum DryRunStepOutcome {
 /// returns the finished one), and stores it.
 pub async fn dry_run(cx: &BuildCx, spec: &Spec, now: jiff::Timestamp) -> Result<DryRun> {
     let id = spec.id.clone();
+    let want_proposal = proposed(spec);
     let Some(target) = cx
         .db
         .read(move |c| {
@@ -1452,6 +1471,15 @@ pub async fn dry_run(cx: &BuildCx, spec: &Spec, now: jiff::Timestamp) -> Result<
             let Some(inc) = super::store::incarnation(&tx, &id)? else {
                 return Ok::<_, anyhow::Error>(None);
             };
+            let model = crate::config::store::load_model(&tx)?;
+            let Some(def) = model.bundles.get(&id) else {
+                return Ok(None);
+            };
+            if def.purpose != crate::config::model::BundlePurpose::Block
+                || proposed(&Spec::of(def, &model)) != want_proposal
+            {
+                return Ok(None);
+            }
             let seq = live_build_ownership(&tx, &id, inc)?.proposal_seq;
             Ok(Some(TargetProposal {
                 incarnation: inc,
@@ -1481,6 +1509,89 @@ struct LiveRow {
     progress: Option<String>,
 }
 
+enum LiveDryRun {
+    Stale,
+    Live(Option<LiveRow>),
+}
+
+fn decode_dry_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(DryRun, Option<String>)> {
+    let detail_json: Option<String> = r.get(9)?;
+    let run = DryRun {
+        definition_hash: r.get(0)?,
+        proposed: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
+        status: r.get(2)?,
+        started_at: r.get(3)?,
+        finished_at: r.get(4)?,
+        window_from: r.get(5)?,
+        window_to: r.get(6)?,
+        blocks: r.get(7)?,
+        cold_blocks: r.get(8)?,
+        detail: public_detail(detail_json.as_deref()),
+        error: r.get(10)?,
+    };
+    Ok((run, detail_json))
+}
+
+async fn load_live_dry_run(
+    cx: &BuildCx,
+    id: String,
+    target: TargetProposal,
+    pinned: Option<DryRunOwner>,
+) -> Result<LiveDryRun> {
+    cx.db
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            if super::store::incarnation(&tx, &id)? != Some(target.incarnation) {
+                return Ok::<_, anyhow::Error>(LiveDryRun::Stale);
+            }
+            let build = live_build_ownership(&tx, &id, target.incarnation)?;
+            if build.proposal_seq != target.proposal_seq {
+                return Ok(LiveDryRun::Stale);
+            }
+            let raw: Option<(DryRun, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT definition_hash, proposed_json, status, started_at, finished_at, window_from,
+                            window_to, blocks, cold_blocks, detail_json, error, progress_json
+                     FROM tier_dry_runs WHERE bundle_id = ?1",
+                    [&id],
+                    |r| {
+                        let (d, detail_json) = decode_dry_run_row(r)?;
+                        Ok((d, detail_json, r.get(11)?))
+                    },
+                )
+                .optional()?;
+            let Some((d, detail_json, prog)) = raw else {
+                return Ok(if pinned.is_some() {
+                    LiveDryRun::Stale
+                } else {
+                    LiveDryRun::Live(None)
+                });
+            };
+            match classify_with_build(target.incarnation, build, detail_json.as_deref()) {
+                RowOwnership::CurrentProposal(cur_owner) => {
+                    if let Some(pin) = &pinned
+                        && cur_owner.as_ref() != Some(pin)
+                    {
+                        return Ok(LiveDryRun::Stale);
+                    }
+                    Ok(LiveDryRun::Live(Some(LiveRow {
+                        run: Box::new(d),
+                        owner: cur_owner,
+                        progress: prog,
+                    })))
+                }
+                RowOwnership::SameIncarnationOlderProposal | RowOwnership::Unowned => {
+                    Ok(if pinned.is_some() {
+                        LiveDryRun::Stale
+                    } else {
+                        LiveDryRun::Live(None)
+                    })
+                }
+            }
+        })
+        .await
+}
+
 /// One step of `spec`'s dry run for `target` (and `pinned_owner` once registered/started).
 /// A first step that finds a finished dry run for the same proposal ownership returns it; one
 /// that finds a running one resumes it; otherwise it starts a new one over the window ending `now`.
@@ -1492,88 +1603,13 @@ async fn dry_run_step(
     now: jiff::Timestamp,
     first: bool,
 ) -> Result<DryRunStepOutcome> {
-    let expected_inc = target.incarnation;
-    let expected_seq = target.proposal_seq;
     let lock = cx.compiler.dry_run_lock(&spec.id);
     let _g = lock.lock().await;
     let id = spec.id.clone();
     let p = proposed(spec).to_string();
     let pinned = pinned_owner.cloned();
-    // The run's row, strictly scoped to `(expected_inc, expected_seq)` and `pinned_owner`.
-    enum LiveDryRun {
-        Stale,
-        Live(Option<LiveRow>),
-    }
-    let row = {
-        let id = id.clone();
-        let pinned = pinned.clone();
-        cx.db
-            .read(move |c| {
-                let tx = c.unchecked_transaction()?;
-                if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
-                    return Ok::<_, anyhow::Error>(LiveDryRun::Stale);
-                }
-                let build = live_build_ownership(&tx, &id, expected_inc)?;
-                if build.proposal_seq != expected_seq {
-                    return Ok(LiveDryRun::Stale);
-                }
-                let raw: Option<(DryRun, Option<String>, Option<String>)> = tx
-                    .query_row(
-                        "SELECT definition_hash, proposed_json, status, started_at, finished_at, window_from,
-                                window_to, blocks, cold_blocks, detail_json, error, progress_json
-                         FROM tier_dry_runs WHERE bundle_id = ?1",
-                        [&id],
-                        |r| {
-                            let detail_json: Option<String> = r.get(9)?;
-                            let d = DryRun {
-                                definition_hash: r.get(0)?,
-                                proposed: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
-                                status: r.get(2)?,
-                                started_at: r.get(3)?,
-                                finished_at: r.get(4)?,
-                                window_from: r.get(5)?,
-                                window_to: r.get(6)?,
-                                blocks: r.get(7)?,
-                                cold_blocks: r.get(8)?,
-                                detail: public_detail(detail_json.as_deref()),
-                                error: r.get(10)?,
-                            };
-                            Ok((d, detail_json, r.get(11)?))
-                        },
-                    )
-                    .optional()?;
-                let Some((d, detail_json, prog)) = raw else {
-                    return Ok(if pinned.is_some() {
-                        LiveDryRun::Stale
-                    } else {
-                        LiveDryRun::Live(None)
-                    });
-                };
-                match classify_with_build(expected_inc, build, detail_json.as_deref()) {
-                    RowOwnership::CurrentProposal(cur_owner) => {
-                        if let Some(pin) = &pinned
-                            && cur_owner.as_ref() != Some(pin)
-                        {
-                            return Ok(LiveDryRun::Stale);
-                        }
-                        Ok(LiveDryRun::Live(Some(LiveRow {
-                            run: Box::new(d),
-                            owner: cur_owner,
-                            progress: prog,
-                        })))
-                    }
-                    RowOwnership::SameIncarnationOlderProposal | RowOwnership::Unowned => {
-                        if pinned.is_some() {
-                            Ok(LiveDryRun::Stale)
-                        } else {
-                            Ok(LiveDryRun::Live(None))
-                        }
-                    }
-                }
-            })
-            .await?
-    };
-    let LiveDryRun::Live(row) = row else {
+    // The run's row, strictly scoped to `target` and `pinned_owner`.
+    let LiveDryRun::Live(row) = load_live_dry_run(cx, id.clone(), target, pinned.clone()).await? else {
         // Bundle deleted, recreated under another incarnation, or proposal superseded.
         return Ok(DryRunStepOutcome::Done(Box::default()));
     };
@@ -1721,9 +1757,11 @@ async fn start_run(
     let prog_json = serde_json::to_string(&prog)?;
     let pinned = pinned_owner.cloned();
     let run_write = run.clone();
+    let lock = std::sync::Arc::clone(&cx.lock);
     let stored = cx
         .db
         .write(move |c| {
+            let _held = &lock;
             let tx = c.transaction()?;
             if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
                 return Ok::<_, anyhow::Error>(None);
@@ -1822,6 +1860,29 @@ async fn start_run(
     Ok(Some((run, owner, prog)))
 }
 
+fn verify_owned_row(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    expected: &DryRunOwner,
+) -> rusqlite::Result<bool> {
+    if super::store::incarnation(tx, id)? != Some(expected.incarnation) {
+        return Ok(false);
+    }
+    let build = live_build_ownership(tx, id, expected.incarnation)?;
+    if build.proposal_seq != expected.proposal_seq {
+        return Ok(false);
+    }
+    let cur_detail: Option<Option<String>> = tx
+        .query_row(
+            "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let cur_owner = cur_detail.flatten().and_then(|d| parse_owner(Some(&d)));
+    Ok(cur_owner.as_ref() == Some(expected))
+}
+
 async fn store_completed_run(
     cx: &BuildCx,
     bundle: &str,
@@ -1832,26 +1893,13 @@ async fn store_completed_run(
     let id = bundle.to_string();
     let expected = expected_owner.clone();
     let detail = encode_detail(o.detail.as_ref(), &expected)?;
+    let lock = std::sync::Arc::clone(&cx.lock);
     cx.db
         .write(move |c| {
+            let _held = &lock;
             let tx = c.transaction()?;
-            if super::store::incarnation(&tx, &id)? != Some(expected.incarnation) {
+            if !verify_owned_row(&tx, &id, &expected)? {
                 return Ok::<_, anyhow::Error>(false);
-            }
-            let build = live_build_ownership(&tx, &id, expected.incarnation)?;
-            if build.proposal_seq != expected.proposal_seq {
-                return Ok(false);
-            }
-            let cur_detail: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let cur_owner = cur_detail.flatten().and_then(|d| parse_owner(Some(&d)));
-            if cur_owner.as_ref() != Some(&expected) {
-                return Ok(false);
             }
             let updated = tx.execute(
                 "UPDATE tier_dry_runs SET definition_hash = ?2, proposed_json = ?3, status = ?4,
@@ -1892,26 +1940,13 @@ async fn store_progress(
         serde_json::to_string(prog)?,
     );
     let expected = expected_owner.clone();
+    let lock = std::sync::Arc::clone(&cx.lock);
     cx.db
         .write(move |c| {
+            let _held = &lock;
             let tx = c.transaction()?;
-            if super::store::incarnation(&tx, &id)? != Some(expected.incarnation) {
+            if !verify_owned_row(&tx, &id, &expected)? {
                 return Ok::<_, anyhow::Error>(false);
-            }
-            let build = live_build_ownership(&tx, &id, expected.incarnation)?;
-            if build.proposal_seq != expected.proposal_seq {
-                return Ok(false);
-            }
-            let cur_detail: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let cur_owner = cur_detail.flatten().and_then(|d| parse_owner(Some(&d)));
-            if cur_owner.as_ref() != Some(&expected) {
-                return Ok(false);
             }
             let updated = tx.execute(
                 "UPDATE tier_dry_runs SET progress_json = ?3 WHERE bundle_id = ?1 AND proposed_json = ?2 AND status = 'running'",
@@ -2114,25 +2149,7 @@ fn last_dry_run_inner(
             "SELECT definition_hash, proposed_json, status, started_at, finished_at, window_from, window_to, blocks,
                     cold_blocks, detail_json, error FROM tier_dry_runs WHERE bundle_id = ?1",
             [bundle],
-            |r| {
-                let detail_json: Option<String> = r.get(9)?;
-                Ok((
-                    DryRun {
-                        definition_hash: r.get(0)?,
-                        proposed: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
-                        status: r.get(2)?,
-                        started_at: r.get(3)?,
-                        finished_at: r.get(4)?,
-                        window_from: r.get(5)?,
-                        window_to: r.get(6)?,
-                        blocks: r.get(7)?,
-                        cold_blocks: r.get(8)?,
-                        detail: public_detail(detail_json.as_deref()),
-                        error: r.get(10)?,
-                    },
-                    detail_json,
-                ))
-            },
+            decode_dry_run_row,
         )
         .optional()?;
     let Some((dry_run, detail_json)) = raw else {

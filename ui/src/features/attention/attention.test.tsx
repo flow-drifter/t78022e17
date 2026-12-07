@@ -198,8 +198,16 @@ describe("bundle_build_failed attention and delivery sync", () => {
       }),
       mkAlert(103, "b-ref", "Bundle b-ref failed to build; the previous version stays", {
         bundle: "b-ref",
+        purpose: "reference",
         error: "ref boom",
         has_previous_version: true,
+        has_published_version: false,
+      }),
+      mkAlert(104, "b-ref-first", "Bundle b-ref-first failed to build; there is no built version yet", {
+        bundle: "b-ref-first",
+        purpose: "reference",
+        error: "ref first boom",
+        has_previous_version: false,
         has_published_version: false,
       }),
     ];
@@ -244,7 +252,15 @@ describe("bundle_build_failed attention and delivery sync", () => {
 
     const refRow = screen.getByText("Bundle b-ref failed to build; the previous version stays").closest("li") as HTMLElement;
     expect(refRow).toHaveTextContent("This bundle keeps its last built version. Newer feed content is not included yet.");
+    expect(refRow).toHaveTextContent("The build is tried again when its feeds change.");
+    expect(refRow).not.toHaveTextContent(/Build now/);
     expect(refRow.querySelector("a")).toHaveAttribute("href", "/bundles/b-ref");
+
+    const refFirstRow = screen.getByText("Bundle b-ref-first failed to build; there is no built version yet").closest("li") as HTMLElement;
+    expect(refFirstRow).toHaveTextContent("There is no built version yet.");
+    expect(refFirstRow).toHaveTextContent("The build is tried again when its feeds change.");
+    expect(refFirstRow).not.toHaveTextContent(/Build now/);
+    expect(refFirstRow.querySelector("a")).toHaveAttribute("href", "/bundles/b-ref-first");
 
     // Following Attention's action link to the first-build-failed bundle shows matching Delivery copy.
     await user.click(firstLink);

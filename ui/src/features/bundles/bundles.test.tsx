@@ -19,6 +19,154 @@ type Rec = Record<string, unknown>;
 
 afterEach(() => clearFollows());
 
+function makeAdsBundle(overrides: Rec = {}): Rec {
+  return {
+    purpose: "block",
+    feeds: [{ feed: "manual-block" }],
+    hot_max_mib: null,
+    id: "b-ads",
+    max_shard_keys: 1_000_000,
+    name: "Ads",
+    ...overrides,
+  };
+}
+
+function makeAdsStatus(overrides: Rec = {}): Rec {
+  const baseStatus = mockApi().fixtures["/bundles/block-common/status"] as Rec;
+  return {
+    ...baseStatus,
+    bundle: "b-ads",
+    building: false,
+    status: "ok",
+    error: null,
+    failed_at: null,
+    attempt: 1,
+    head: "h-old",
+    built_at: "2026-11-23T09:00:00Z",
+    feed_runs: { "manual-block": 7 },
+    edges: {},
+    ...overrides,
+  };
+}
+
+function setupAdsBundle(opts: {
+  doc?: Rec;
+  status?: Rec;
+  putEffects?: Rec | ((doc: Rec, call: Call) => Rec);
+  buildRequestId?: string;
+  delayFirstStatus?: boolean;
+  extraRoutes?: Route[];
+}) {
+  let bundleDoc: Rec = makeAdsBundle(opts.doc);
+  let statusBody: Rec = makeAdsStatus(opts.status);
+  let releaseFirstStatus: (() => void) | null = null;
+  const firstStatusGate = opts.delayFirstStatus
+    ? new Promise<void>((resolve) => {
+        releaseFirstStatus = resolve;
+      })
+    : null;
+  let statusReadCount = 0;
+  const routes: Route[] = [
+    { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+    {
+      method: "PUT",
+      path: "/bundles/b-ads",
+      body: (c: Call) => {
+        bundleDoc = c.body as Rec;
+        const effects =
+          typeof opts.putEffects === "function"
+            ? opts.putEffects(bundleDoc, c)
+            : (opts.putEffects ?? { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false });
+        return { id: "b-ads", entity: bundleDoc, warnings: [], effects };
+      },
+    },
+    ...(opts.buildRequestId
+      ? [
+          {
+            method: "POST",
+            path: "/bundles/b-ads/build",
+            status: 202,
+            body: () => {
+              statusBody = { ...statusBody, building: true };
+              return { queued: true, request_id: opts.buildRequestId };
+            },
+          } satisfies Route,
+        ]
+      : []),
+    {
+      method: "GET",
+      path: "/bundles/b-ads/status",
+      body: async () => {
+        statusReadCount += 1;
+        if (firstStatusGate && statusReadCount === 1) await firstStatusGate;
+        return { ...statusBody };
+      },
+    },
+    ...(opts.extraRoutes ?? []),
+  ];
+  const { calls, fetchMock } = core(routes);
+  const statusReads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+  return {
+    calls,
+    fetchMock,
+    statusReads,
+    getStatus: () => statusBody,
+    setStatus: (patch: Rec) => {
+      statusBody = { ...statusBody, ...patch };
+    },
+    replaceStatus: (next: Rec) => {
+      statusBody = next;
+    },
+    releaseFirstStatus: () => releaseFirstStatus?.(),
+  };
+}
+
+async function saveBundleNameToOverview(
+  user: ReturnType<typeof userEvent.setup>,
+  calls: Call[],
+  name: string,
+  expectedMutations = 1,
+) {
+  await user.click(screen.getByRole("tab", { name: "Settings" }));
+  const nameInput = await screen.findByLabelText("Name", undefined, T);
+  await user.clear(nameInput);
+  await user.type(nameInput, name);
+  await user.click(screen.getByRole("button", { name: "Save bundle" }));
+  await waitFor(() => expect(mutations(calls)).toHaveLength(expectedMutations), T);
+  await user.click(screen.getByRole("tab", { name: "Overview" }));
+}
+
+async function saveManualFeedTierToOverview(
+  user: ReturnType<typeof userEvent.setup>,
+  calls: Call[],
+  tierOption: "On disk" | "In memory",
+  expectedMutations = 1,
+) {
+  await screen.findByRole("form", { name: "Edit bundle" }, T);
+  await user.click(screen.getByLabelText("Where manual-block's entries live on an edge"));
+  await user.click(await screen.findByRole("option", { name: tierOption }, T));
+  await user.click(screen.getByRole("button", { name: "Save bundle" }));
+  await waitFor(() => expect(mutations(calls)).toHaveLength(expectedMutations), T);
+  await user.click(screen.getByRole("tab", { name: "Overview" }));
+}
+
+async function emitBuildEndAndWaitRead(
+  statusReads: () => number,
+  payload: { ms: number; outcome: "ok" | "failed" },
+) {
+  const before = statusReads();
+  act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", payload)));
+  await waitFor(() => expect(statusReads()).toBeGreaterThan(before), T);
+}
+
+async function assertPollingStopped(statusReads: () => number) {
+  const settledReads = statusReads();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+  });
+  expect(statusReads()).toBe(settledReads);
+}
+
 function core(extra: Route[] = []) {
   let bundle: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
   const base = mockApi().fixtures;
@@ -239,11 +387,7 @@ describe("adding feeds to a bundle", () => {
         await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
       });
       await waitFor(() => expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done"), T);
-      const settledReads = statusReads();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
-      });
-      expect(statusReads()).toBe(settledReads);
+      await assertPollingStopped(statusReads);
     } finally {
       vi.useRealTimers();
     }
@@ -253,19 +397,7 @@ describe("adding feeds to a bundle", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const user = userEvent.setup();
-      const base = mockApi().fixtures;
-      const baseStatus = base["/bundles/block-common/status"] as Rec;
-      let statusBody: Rec = {
-        ...baseStatus,
-        bundle: "b-ads",
-        building: false,
-        status: "failed",
-        error: "out of memory",
-        head: "h-old",
-        built_at: "2026-11-23T09:00:00Z",
-        feed_runs: { "manual-block": 7 },
-        edges: {},
-      };
+      let statusBody: Rec = makeAdsStatus({ status: "failed", error: "out of memory", attempt: undefined });
       const { calls } = core([{ method: "GET", path: "/bundles/b-ads/status", body: () => statusBody }]);
       renderApp("/bundles/b-ads");
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
@@ -681,15 +813,19 @@ describe("adding feeds to a bundle", () => {
       attempt_saved_definition_hash: "saved-B",
       failed_at: "2026-11-23T10:02:00Z",
     };
-    expect(
+    const checkHeldFail = (
+      id: number,
+      d: BundleDetail,
+      baselineOverrides: Partial<NonNullable<Parameters<typeof followBuildState>[0]["baseline"]>> = {},
+    ) =>
       followBuildState({
         id: "b-ads",
         bundle: sameFeeds,
-        d: heldPreSaveFailed,
+        d,
         follow: {
-          id: 10,
+          id,
           what: "Bundle saved",
-          since: 10_000,
+          since: id * 1_000,
           effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-B" }, edges: [], none: false },
         },
         baseline: {
@@ -704,77 +840,24 @@ describe("adding feeds to a bundle", () => {
           attemptSavedDefinitionHash: "saved-B",
           feedRuns: { "manual-block": 7 },
           readAt: 0,
+          ...baselineOverrides,
         },
         fromPreSave: true,
         sawBuilding: false,
         buildingSeenAt: 0,
         report: undefined,
-      }),
-    ).toEqual({ waiting: true });
+      });
+
+    expect(checkHeldFail(10, heldPreSaveFailed)).toEqual({ waiting: true });
 
     // Even if a hand-crafted baseline omitted `attempt` and `attemptSavedDefinitionHash`, an
     // unchanged pre-save failure under a tier hold (`attempt_definition_hash === "eff-A"`) waits.
     expect(
-      followBuildState({
-        id: "b-ads",
-        bundle: sameFeeds,
-        d: { ...heldPreSaveFailed, attempt: undefined },
-        follow: {
-          id: 11,
-          what: "Bundle saved",
-          since: 11_000,
-          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-B" }, edges: [], none: false },
-        },
-        baseline: {
-          status: "failed",
-          head: failedPrev.head ?? null,
-          builtAt: failedPrev.built_at ?? null,
-          error: failedPrev.error ?? null,
-          failedAt: "2026-11-23T10:02:00Z",
-          building: false,
-          attempt: null,
-          attemptDefinitionHash: "eff-A",
-          feedRuns: { "manual-block": 7 },
-          readAt: 0,
-        },
-        fromPreSave: true,
-        sawBuilding: false,
-        buildingSeenAt: 0,
-        report: undefined,
-      }),
+      checkHeldFail(11, { ...heldPreSaveFailed, attempt: undefined }, { attempt: null, attemptSavedDefinitionHash: undefined }),
     ).toEqual({ waiting: true });
 
     // A fresh attempt (`attempt: 3 > 2`) failing for saved B under held effective A DOES settle failed.
-    expect(
-      followBuildState({
-        id: "b-ads",
-        bundle: sameFeeds,
-        d: { ...heldPreSaveFailed, attempt: 3 },
-        follow: {
-          id: 12,
-          what: "Bundle saved",
-          since: 12_000,
-          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-B" }, edges: [], none: false },
-        },
-        baseline: {
-          status: "failed",
-          head: failedPrev.head ?? null,
-          builtAt: failedPrev.built_at ?? null,
-          error: failedPrev.error ?? null,
-          failedAt: "2026-11-23T10:02:00Z",
-          building: false,
-          attempt: 2,
-          attemptDefinitionHash: "eff-A",
-          attemptSavedDefinitionHash: "saved-B",
-          feedRuns: { "manual-block": 7 },
-          readAt: 0,
-        },
-        fromPreSave: true,
-        sawBuilding: false,
-        buildingSeenAt: 0,
-        report: undefined,
-      }),
-    ).toEqual({ waiting: false, failed: true });
+    expect(checkHeldFail(12, { ...heldPreSaveFailed, attempt: 3 })).toEqual({ waiting: false, failed: true });
 
     // Finding (3): a successful build from saved B on held effective tier A (`built_definition_hash: "A"`,
     // `attempt_definition_hash: "A"`, `attempt_saved_definition_hash: "B"`) MUST NOT complete a follow for A.
@@ -861,41 +944,10 @@ describe("adding feeds to a bundle", () => {
 
   it("refetches status on scheduler end/ok and reports compiler failure in BundleDelivery", async () => {
     const user = userEvent.setup();
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Rec;
-    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
-    let statusBody: Rec = {
-      ...baseStatus,
-      bundle: "b-ads",
-      building: false,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      attempt: 1,
-      built_definition_hash: "def-1",
-      attempt_definition_hash: "def-1",
-      head: "h-old",
-      built_at: "2026-11-23T09:00:00Z",
-      feed_runs: { "manual-block": 7 },
-      edges: {},
-    };
-    const { fetchMock } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
-          };
-        },
-      },
-      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
-    ]);
+    const env = setupAdsBundle({
+      status: { built_definition_hash: "def-1", attempt_definition_hash: "def-1" },
+      putEffects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+    });
     let holdPostEnd = false;
     let postEndStarted = false;
     let releasePostEnd!: () => void;
@@ -905,7 +957,7 @@ describe("adding feeds to a bundle", () => {
         postEndStarted = true;
         await postEndGate;
       }
-      return fetchMock(req);
+      return env.fetchMock(req);
     });
     try {
       renderApp("/bundles/b-ads");
@@ -922,15 +974,14 @@ describe("adding feeds to a bundle", () => {
       await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "active"), T);
 
       // Compiler failed and persisted status="failed", then BuildJob returned Ok(Step::Done) so scheduler emitted end/ok.
-      statusBody = {
-        ...statusBody,
+      env.setStatus({
         building: false,
         status: "failed",
         error: "budget exceeded",
         failed_at: "2026-11-23T10:00:00.000000Z",
         attempt: 2,
         attempt_definition_hash: "def-2",
-      };
+      });
       holdPostEnd = true;
       act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 700, outcome: "ok" })));
       await waitFor(() => expect(postEndStarted).toBe(true), T);
@@ -940,72 +991,31 @@ describe("adding feeds to a bundle", () => {
       await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
       expect(screen.getByText("budget exceeded")).toBeInTheDocument();
     } finally {
-      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("fetch", env.fetchMock);
     }
   });
 
   it("does not let a delayed prior scheduler end/ok settle a newer saved bundle config with unchanged baseline", async () => {
     const user = userEvent.setup();
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Rec;
-    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
-    let statusBody: Rec = {
-      ...baseStatus,
-      bundle: "b-ads",
-      building: false,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      attempt: 1,
-      built_definition_hash: "def-1",
-      attempt_definition_hash: "def-1",
-      head: "h-old",
-      built_at: "2026-11-23T09:00:00Z",
-      feed_runs: { "manual-block": 7 },
-      edges: {},
-    };
-    const { calls } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
-          };
-        },
-      },
-      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
-    ]);
+    const env = setupAdsBundle({
+      status: { built_definition_hash: "def-1", attempt_definition_hash: "def-1" },
+      putEffects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+    });
     renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
     openSocket();
 
     // Edit bundle settings (same feed list) and save.
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    const nameInput = await screen.findByLabelText("Name", undefined, T);
-    await user.clear(nameInput);
-    await user.type(nameInput, "Ads and trackers updated");
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveBundleNameToOverview(user, env.calls, "Ads and trackers updated");
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 
     // Delayed prior end/ok arrives while core still reports the pre-save build (attempt 1, def-1).
-    const beforeDelayed = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 300, outcome: "ok" })));
-    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeDelayed), T);
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 300, outcome: "ok" });
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
     // Once the newer definition's build actually finishes, delivery settles.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       building: false,
       status: "ok",
       attempt: 2,
@@ -1013,67 +1023,28 @@ describe("adding feeds to a bundle", () => {
       built_at: "2026-11-23T11:00:00Z",
       built_definition_hash: "def-2",
       attempt_definition_hash: "def-2",
-    };
+    });
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 500, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
 
   it("does not let a superseding build with the same feed list settle an earlier followed save", async () => {
     const user = userEvent.setup();
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Rec;
-    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
-    let statusBody: Rec = {
-      ...baseStatus,
-      bundle: "b-ads",
-      building: false,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      attempt: 1,
-      built_definition_hash: "def-0",
-      attempt_definition_hash: "def-0",
-      head: "h-v0",
-      built_at: "2026-11-23T09:00:00Z",
-      feed_runs: { "manual-block": 7 },
-      edges: {},
-    };
-    const { calls } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-v1" }, edges: [], none: false },
-          };
-        },
-      },
-      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
-    ]);
-    renderApp("/bundles/b-ads");
+    const env = setupAdsBundle({
+      status: { built_definition_hash: "def-0", attempt_definition_hash: "def-0", head: "h-v0" },
+      putEffects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-v1" }, edges: [], none: false },
+    });
+    const { queryClient } = renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
     openSocket();
 
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    const nameInput = await screen.findByLabelText("Name", undefined, T);
-    await user.clear(nameInput);
-    await user.type(nameInput, "Ads v1");
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveBundleNameToOverview(user, env.calls, "Ads v1");
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 
     // Another writer supersedes with V2 (same feed list!) and core builds def-v2 instead of def-v1:
     // this follow is bound to def-v1 from its own Outcome.effects.build_definitions, so def-v2 must not settle it.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       building: false,
       status: "ok",
       attempt: 2,
@@ -1081,10 +1052,12 @@ describe("adding feeds to a bundle", () => {
       built_at: "2026-11-23T11:00:00Z",
       built_definition_hash: "def-v2",
       attempt_definition_hash: "def-v2",
-    };
-    const beforeSuperseding = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 400, outcome: "ok" })));
-    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeSuperseding), T);
+    });
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 400, outcome: "ok" });
+    await waitFor(
+      () => expect(queryClient.getQueryData<BundleDetail>(qk.bundle("b-ads", "status"))?.built_definition_hash).toBe("def-v2"),
+      T,
+    );
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
   });
 
@@ -1146,11 +1119,7 @@ describe("adding feeds to a bundle", () => {
       expect(screen.getByText("bad rule")).toBeInTheDocument();
 
       const statusReads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/new-broken/status").length;
-      const settledReads = statusReads();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
-      });
-      expect(statusReads()).toBe(settledReads);
+      await assertPollingStopped(statusReads);
     } finally {
       vi.useRealTimers();
     }
@@ -1160,43 +1129,19 @@ describe("adding feeds to a bundle", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const user = userEvent.setup();
-      const base = mockApi().fixtures;
-      const baseStatus = base["/bundles/block-common/status"] as Rec;
       const frozenFailedAt = "2026-11-23T09:00:00.000000Z";
-      let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
-      let statusBody: Rec = {
-        ...baseStatus,
-        bundle: "b-ads",
-        building: false,
-        status: "failed",
-        error: "out of memory",
-        failed_at: frozenFailedAt,
-        attempt: 1,
-        built_definition_hash: "def-0",
-        attempt_definition_hash: "def-1",
-        head: "h-old",
-        built_at: "2026-11-23T08:00:00Z",
-        feed_runs: { "manual-block": 7 },
-        edges: {},
-      };
       // Socket intentionally never opened (closed socket / polling-only path).
-      const { calls } = core([
-        { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-        {
-          method: "PUT",
-          path: "/bundles/b-ads",
-          body: (c: Call) => {
-            bundleDoc = c.body as Rec;
-            return {
-              id: "b-ads",
-              entity: bundleDoc,
-              warnings: [],
-              effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
-            };
-          },
+      const env = setupAdsBundle({
+        status: {
+          status: "failed",
+          error: "out of memory",
+          failed_at: frozenFailedAt,
+          built_definition_hash: "def-0",
+          attempt_definition_hash: "def-1",
+          built_at: "2026-11-23T08:00:00Z",
         },
-        { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
-      ]);
+        putEffects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+      });
       renderApp("/bundles/b-ads");
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
       await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
@@ -1214,27 +1159,21 @@ describe("adding feeds to a bundle", () => {
 
       // Between polls, the replacement build for def-2 runs and fails with the exact same error
       // and exact same frozen timestamp, without building: true ever being observed on a poll.
-      statusBody = {
-        ...statusBody,
+      env.setStatus({
         building: false,
         status: "failed",
         error: "out of memory",
         failed_at: frozenFailedAt,
         attempt: 2,
         attempt_definition_hash: "def-2",
-      };
+      });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
       });
       await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
 
       // Once settled on the replacement's failure, polling stops.
-      const reads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-      const settledReads = reads();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
-      });
-      expect(reads()).toBe(settledReads);
+      await assertPollingStopped(env.statusReads);
     } finally {
       vi.useRealTimers();
     }
@@ -1242,60 +1181,30 @@ describe("adding feeds to a bundle", () => {
 
   it("shows first-build failure during a tiering dry-run hold via attempt_saved_definition_hash while keeping proposal delivery distinct", async () => {
     const user = userEvent.setup();
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Rec;
-    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
-    let statusBody: Rec = {
-      ...baseStatus,
-      bundle: "b-ads",
-      building: false,
-      status: "never",
-      error: null,
-      failed_at: null,
-      attempt: 0,
-      built_definition_hash: null,
-      attempt_definition_hash: null,
-      attempt_saved_definition_hash: null,
-      head: null,
-      built_at: null,
-      feed_runs: {},
-      edges: {},
-    };
-    const { calls } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-cold-split" }, edges: [], none: false },
-          };
-        },
+    const env = setupAdsBundle({
+      status: {
+        status: "never",
+        attempt: 0,
+        built_definition_hash: null,
+        attempt_definition_hash: null,
+        attempt_saved_definition_hash: null,
+        head: null,
+        built_at: null,
+        feed_runs: {},
       },
-      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
-    ]);
+      putEffects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-cold-split" }, edges: [], none: false },
+    });
     renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
     openSocket();
 
     // Save a tiering change whose dry run holds the split (effective hash = eff-hot, saved hash = saved-cold-split).
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    const nameInput = await screen.findByLabelText("Name", undefined, T);
-    await user.clear(nameInput);
-    await user.type(nameInput, "Ads tiered");
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveBundleNameToOverview(user, env.calls, "Ads tiered");
 
     // 1. First-build failure under the dry-run hold: attempt_definition_hash is eff-hot (!= saved-cold-split),
     //    but attempt_saved_definition_hash is saved-cold-split, so the failure is visible immediately.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       building: false,
       status: "failed",
       error: "held first build failed",
@@ -1303,15 +1212,14 @@ describe("adding feeds to a bundle", () => {
       attempt: 1,
       attempt_definition_hash: "eff-hot",
       attempt_saved_definition_hash: "saved-cold-split",
-    };
+    });
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 200, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
     expect(screen.getByText("held first build failed")).toBeInTheDocument();
 
     // 2. When the held build succeeds with eff-hot (proposal still waiting for dry run),
     //    actual proposal delivery stays distinct (Built remains waiting until saved-cold-split builds).
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       building: false,
       status: "ok",
       error: null,
@@ -1323,97 +1231,52 @@ describe("adding feeds to a bundle", () => {
       built_definition_hash: "eff-hot",
       attempt_definition_hash: "eff-hot",
       attempt_saved_definition_hash: "saved-cold-split",
-    };
-    const beforeHeldOk = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 200, outcome: "ok" })));
-    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeHeldOk), T);
+    });
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 200, outcome: "ok" });
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
     // 3. Once the dry run releases the proposed split and core builds saved-cold-split, Built settles as done.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       attempt: 3,
       head: "h-cold-split",
       built_at: "2026-11-23T10:10:00Z",
       built_definition_hash: "saved-cold-split",
       attempt_definition_hash: "saved-cold-split",
       attempt_saved_definition_hash: "saved-cold-split",
-    };
+    });
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 250, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
 
   it("does not let an explicit Build now succeeding on a held effective tier settle a followed saved proposal", async () => {
     const user = userEvent.setup();
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Rec;
     const inc = "9007199254740993";
-    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
-    let statusBody: Rec = {
-      ...baseStatus,
-      bundle: "b-ads",
-      building: false,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      incarnation: inc,
-      attempt: 1,
-      built_definition_hash: "eff-hot",
-      attempt_definition_hash: "eff-hot",
-      attempt_saved_definition_hash: "eff-hot",
-      request_outcomes: [],
-      head: "h-initial",
-      built_at: "2026-11-23T09:00:00Z",
-      feed_runs: { "manual-block": 7 },
-      edges: {},
-    };
-    const { calls } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-cold-split" }, edges: [], none: false },
-          };
-        },
+    const env = setupAdsBundle({
+      status: {
+        incarnation: inc,
+        built_definition_hash: "eff-hot",
+        attempt_definition_hash: "eff-hot",
+        attempt_saved_definition_hash: "eff-hot",
+        request_outcomes: [],
+        head: "h-initial",
       },
-      {
-        method: "POST",
-        path: "/bundles/b-ads/build",
-        status: 202,
-        body: () => {
-          statusBody = { ...statusBody, building: true };
-          return { queued: true, request_id: `${inc}:1` };
-        },
-      },
-      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
-    ]);
+      putEffects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-cold-split" }, edges: [], none: false },
+      buildRequestId: `${inc}:1`,
+    });
     renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
     openSocket();
 
     // Save a tiering change whose proposed split is held by dry run (`saved-cold-split`).
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    const nameInput = await screen.findByLabelText("Name", undefined, T);
-    await user.clear(nameInput);
-    await user.type(nameInput, "Ads held");
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveBundleNameToOverview(user, env.calls, "Ads held");
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 
     // Click explicit `Build now` while the tiering dry-run hold is still active; core builds the
     // held effective tier (`eff-hot`) and succeeds.
     await user.click(await screen.findByRole("button", { name: /Build now/ }, T));
     const progress = await screen.findByLabelText("Build progress", undefined, T);
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       building: false,
       status: "ok",
       attempt: 2,
@@ -1423,96 +1286,53 @@ describe("adding feeds to a bundle", () => {
       attempt_definition_hash: "eff-hot",
       attempt_saved_definition_hash: "saved-cold-split",
       request_outcomes: [{ incarnation: inc, from_seq: 1, to_seq: 1, attempt: 2, outcome: "ok", duration_ms: 1500 }],
-    };
+    });
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 1500, outcome: "ok" })));
     // Build now itself finished, yet Delivery to edges MUST remain waiting because saved-cold-split has not built yet.
     expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
     // Once the dry run releases the proposed split and core commits `saved-cold-split`, Built settles as done.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       attempt: 3,
       head: "h-cold-split",
       built_at: "2026-11-23T10:10:00Z",
       built_definition_hash: "saved-cold-split",
       attempt_definition_hash: "saved-cold-split",
       attempt_saved_definition_hash: "saved-cold-split",
-    };
+    });
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 250, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
 
   it("does not let an unrelated failure after a succeeded Build now settle a followed saved definition", async () => {
     const user = userEvent.setup();
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Rec;
     const inc = "9007199254740993";
-    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
-    let statusBody: Rec = {
-      ...baseStatus,
-      bundle: "b-ads",
-      building: false,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      incarnation: inc,
-      attempt: 1,
-      built_definition_hash: "eff-A",
-      attempt_definition_hash: "eff-A",
-      attempt_saved_definition_hash: "eff-A",
-      request_outcomes: [],
-      head: "h-initial",
-      built_at: "2026-11-23T09:00:00Z",
-      feed_runs: { "manual-block": 7 },
-      edges: {},
-    };
-    const { calls } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-def-A" }, edges: [], none: false },
-          };
-        },
+    const env = setupAdsBundle({
+      status: {
+        incarnation: inc,
+        built_definition_hash: "eff-A",
+        attempt_definition_hash: "eff-A",
+        attempt_saved_definition_hash: "eff-A",
+        request_outcomes: [],
+        head: "h-initial",
       },
-      {
-        method: "POST",
-        path: "/bundles/b-ads/build",
-        status: 202,
-        body: () => {
-          statusBody = { ...statusBody, building: true };
-          return { queued: true, request_id: `${inc}:1` };
-        },
-      },
-      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
-    ]);
+      putEffects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-def-A" }, edges: [], none: false },
+      buildRequestId: `${inc}:1`,
+    });
     renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
     openSocket();
 
     // Save a change tracked under `saved-def-A`.
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    const nameInput = await screen.findByLabelText("Name", undefined, T);
-    await user.clear(nameInput);
-    await user.type(nameInput, "Ads A");
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveBundleNameToOverview(user, env.calls, "Ads A");
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 
     // Explicit `Build now` succeeds on held `eff-A` (follow stays waiting for `saved-def-A`).
     await user.click(await screen.findByRole("button", { name: /Build now/ }, T));
     const progress = await screen.findByLabelText("Build progress", undefined, T);
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       building: false,
       status: "ok",
       attempt: 2,
@@ -1522,15 +1342,14 @@ describe("adding feeds to a bundle", () => {
       attempt_definition_hash: "eff-A",
       attempt_saved_definition_hash: "saved-def-A",
       request_outcomes: [{ incarnation: inc, from_seq: 1, to_seq: 1, attempt: 2, outcome: "ok", duration_ms: 1500 }],
-    };
+    });
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 1500, outcome: "ok" })));
     expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
     // Later, an unrelated build for `def-B` fails (`status = "failed"`, hashes = `def-B` != `saved-def-A`):
     // Delivery to edges MUST stay waiting rather than letting `def-B`'s failure bypass `saved-def-A` and settle the follow.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       building: false,
       status: "failed",
       error: "unrelated build B failed",
@@ -1538,19 +1357,13 @@ describe("adding feeds to a bundle", () => {
       attempt: 3,
       attempt_definition_hash: "def-B",
       attempt_saved_definition_hash: "def-B",
-    };
-    const beforeFailRead = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 400, outcome: "ok" })));
-    await waitFor(
-      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeFailRead),
-      T,
-    );
+    });
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 400, outcome: "ok" });
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
     expect(within(progress).getByText("Finished in 2 s")).toBeInTheDocument();
 
     // Once `saved-def-A` itself builds and commits, Built settles cleanly to `done`.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       status: "ok",
       error: null,
       failed_at: null,
@@ -1560,68 +1373,34 @@ describe("adding feeds to a bundle", () => {
       built_definition_hash: "saved-def-A",
       attempt_definition_hash: "saved-def-A",
       attempt_saved_definition_hash: "saved-def-A",
-    };
+    });
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 300, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
 
   it("does not let a late WebSocket end/failed override fresh success for the saved hash or misattribute a missing-hash failure", async () => {
     const user = userEvent.setup();
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Rec;
-    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
-    let statusBody: Rec = {
-      ...baseStatus,
-      bundle: "b-ads",
-      building: false,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      attempt: 1,
-      built_definition_hash: "def-1",
-      attempt_definition_hash: "def-1",
-      attempt_saved_definition_hash: "def-1",
-      head: "h-def-1",
-      built_at: "2026-11-23T09:00:00Z",
-      feed_runs: { "manual-block": 7 },
-      edges: {},
-    };
-    const { calls } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
-          };
-        },
+    const env = setupAdsBundle({
+      status: {
+        built_definition_hash: "def-1",
+        attempt_definition_hash: "def-1",
+        attempt_saved_definition_hash: "def-1",
+        head: "h-def-1",
       },
-      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
-    ]);
+      putEffects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+    });
     renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
     openSocket();
 
     // Save change bound to `def-2`.
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    const nameInput = await screen.findByLabelText("Name", undefined, T);
-    await user.clear(nameInput);
-    await user.type(nameInput, "Ads v2");
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveBundleNameToOverview(user, env.calls, "Ads v2");
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 
     // 1. A failure missing attempt hashes (`attempt_definition_hash: null`, `attempt_saved_definition_hash: null`)
     //    even with advanced `attempt`/`failed_at` + WS `end`/`failed` MUST NOT be attributed to `def-2`.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       building: false,
       status: "failed",
       error: "unattributed error",
@@ -1629,19 +1408,15 @@ describe("adding feeds to a bundle", () => {
       attempt: 2,
       attempt_definition_hash: null,
       attempt_saved_definition_hash: null,
-    };
-    const beforeMissingHash = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 400, outcome: "failed" })));
-    await waitFor(
-      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeMissingHash),
-      T,
-    );
+    });
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 400, outcome: "failed" });
+    // Wait for the unattributed failure payload to render in the UI before asserting Built stays waiting.
+    expect(await screen.findByText("unattributed error", undefined, T)).toBeInTheDocument();
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
     // 2. Fresh success commits `def-2`: Built settles to `done`, and a late WS `end`/`failed`
     //    must NOT override that fresh success back to `failed`.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       building: false,
       status: "ok",
       error: null,
@@ -1652,13 +1427,8 @@ describe("adding feeds to a bundle", () => {
       built_definition_hash: "def-2",
       attempt_definition_hash: "def-2",
       attempt_saved_definition_hash: "def-2",
-    };
-    const beforeLateFail = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 500, outcome: "failed" })));
-    await waitFor(
-      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeLateFail),
-      T,
-    );
+    });
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 500, outcome: "failed" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
 
@@ -1739,224 +1509,125 @@ describe("adding feeds to a bundle", () => {
       readAt: 0,
     };
 
-    // Old failure with matching reusable hash MUST wait when baseline is absent OR stale.
-    expect(
+    const checkCausal = (d: BundleDetail, baseline: typeof staleBaseline | null = null) =>
       followBuildState({
         id: "b-ads",
         bundle: coldBundle,
-        d: oldFailureSameHash,
+        d,
         follow: causalFollow,
-        baseline: null,
-        fromPreSave: false,
+        baseline,
+        fromPreSave: baseline !== null,
         sawBuilding: false,
         buildingSeenAt: 0,
         report: undefined,
-      }),
-    ).toEqual({ waiting: true });
-    expect(
-      followBuildState({
-        id: "b-ads",
-        bundle: coldBundle,
-        d: oldFailureSameHash,
-        follow: causalFollow,
-        baseline: staleBaseline,
-        fromPreSave: true,
-        sawBuilding: false,
-        buildingSeenAt: 0,
-        report: undefined,
-      }),
-    ).toEqual({ waiting: true });
+      });
 
-    // Old success with matching reusable hash MUST wait when baseline is absent OR stale.
-    expect(
-      followBuildState({
-        id: "b-ads",
-        bundle: coldBundle,
-        d: oldSuccessSameHash,
-        follow: causalFollow,
-        baseline: null,
-        fromPreSave: false,
-        sawBuilding: false,
-        buildingSeenAt: 0,
-        report: undefined,
-      }),
-    ).toEqual({ waiting: true });
-    expect(
-      followBuildState({
-        id: "b-ads",
-        bundle: coldBundle,
-        d: oldSuccessSameHash,
-        follow: causalFollow,
-        baseline: staleBaseline,
-        fromPreSave: true,
-        sawBuilding: false,
-        buildingSeenAt: 0,
-        report: undefined,
-      }),
-    ).toEqual({ waiting: true });
+    // Old failure and old success with matching reusable hash MUST wait when baseline is absent OR stale.
+    expect(checkCausal(oldFailureSameHash)).toEqual({ waiting: true });
+    expect(checkCausal(oldFailureSameHash, staleBaseline)).toEqual({ waiting: true });
+    expect(checkCausal(oldSuccessSameHash)).toEqual({ waiting: true });
+    expect(checkCausal(oldSuccessSameHash, staleBaseline)).toEqual({ waiting: true });
 
     // Held ok attempt (`attempt_config_seq = 4`, `built_config_seq = 3 < 4`) stays waiting.
     expect(
-      followBuildState({
-        id: "b-ads",
-        bundle: coldBundle,
-        d: {
-          ...oldSuccessSameHash,
-          attempt: 4,
-          built_definition_hash: "H_hot",
-          attempt_definition_hash: "H_hot",
-          attempt_saved_definition_hash: "H_cold",
-          attempt_config_seq: 4,
-          built_config_seq: 3,
-        },
-        follow: causalFollow,
-        baseline: null,
-        fromPreSave: false,
-        sawBuilding: false,
-        buildingSeenAt: 0,
-        report: undefined,
+      checkCausal({
+        ...oldSuccessSameHash,
+        attempt: 4,
+        built_definition_hash: "H_hot",
+        attempt_definition_hash: "H_hot",
+        attempt_saved_definition_hash: "H_cold",
+        attempt_config_seq: 4,
+        built_config_seq: 3,
       }),
     ).toEqual({ waiting: true });
 
     // Fresh failure (`attempt_config_seq = 4 >= 4`) and fresh completion (`built_config_seq = 4 >= 4`)
     // both settle even without a pre-save baseline; a different incarnation stays waiting.
+    expect(checkCausal({ ...oldFailureSameHash, attempt: 4, attempt_config_seq: 4 })).toEqual({ waiting: false, failed: true });
+    expect(checkCausal({ ...oldSuccessSameHash, attempt: 5, attempt_config_seq: 4, built_config_seq: 4 })).toEqual({ waiting: false });
+    expect(
+      checkCausal({ ...oldSuccessSameHash, incarnation: "9007199254740994", attempt: 5, attempt_config_seq: 4, built_config_seq: 4 }),
+    ).toEqual({ waiting: true });
+    // Fresh matching status after an unrelated `end/superseded` report settles instead of hanging in waiting.
+    const postSuperseded = { ...oldSuccessSameHash, attempt: 5, attempt_config_seq: 4, built_config_seq: 4 };
     expect(
       followBuildState({
         id: "b-ads",
         bundle: coldBundle,
-        d: { ...oldFailureSameHash, attempt: 4, attempt_config_seq: 4 },
+        d: postSuperseded,
         follow: causalFollow,
         baseline: null,
         fromPreSave: false,
         sawBuilding: false,
         buildingSeenAt: 0,
-        report: undefined,
-      }),
-    ).toEqual({ waiting: false, failed: true });
-    expect(
-      followBuildState({
-        id: "b-ads",
-        bundle: coldBundle,
-        d: { ...oldSuccessSameHash, attempt: 5, attempt_config_seq: 4, built_config_seq: 4 },
-        follow: causalFollow,
-        baseline: null,
-        fromPreSave: false,
-        sawBuilding: false,
-        buildingSeenAt: 0,
-        report: undefined,
+        report: { job: "bundle_build:b-ads", kind: "bundle_build", target: "b-ads", phase: "end", outcome: "superseded", ms: 20, seen: 1 } as never,
       }),
     ).toEqual({ waiting: false });
-    expect(
-      followBuildState({
-        id: "b-ads",
-        bundle: coldBundle,
-        d: { ...oldSuccessSameHash, incarnation: "9007199254740994", attempt: 5, attempt_config_seq: 4, built_config_seq: 4 },
-        follow: causalFollow,
-        baseline: null,
-        fromPreSave: false,
-        sawBuilding: false,
-        buildingSeenAt: 0,
-        report: undefined,
-      }),
-    ).toEqual({ waiting: true });
+    // Retained successful build satisfying rev 4 (`built_config_seq: 4`, matching `built_definition_hash`)
+    // keeps Built `done` even if a later Build now attempt fails on the same definition.
+    const laterTabFailed: BundleDetail = {
+      ...oldSuccessSameHash,
+      status: "failed",
+      error: "transient later build now failure",
+      failed_at: "2026-12-06T00:02:00Z",
+      attempt: 6,
+      attempt_config_seq: 4,
+      built_config_seq: 4,
+    };
+    const preserved = checkCausal(laterTabFailed);
+    expect(preserved).toEqual({ waiting: false, done: true });
+    expect(builtStage(coldBundle, laterTabFailed, preserved)).toMatchObject({ id: "built", state: "done" });
 
     // Routed Settings flow (1): delayed first `GET /bundles/b-ads/status` + resaving previously
     // FAILED cold-tier definition (`attempt: 3`, same hash `H_cold`, `attempt_config_seq: 2 < 4`),
     // followed by post-restart completion at `attempt: 5` (`built_config_seq: 4`).
-    let releaseFirstStatus: (() => void) | null = null;
-    const firstStatusGate = new Promise<void>((resolve) => {
-      releaseFirstStatus = resolve;
+    const env = setupAdsBundle({
+      status: { ...oldFailureSameHash },
+      delayFirstStatus: true,
+      putEffects: (doc) => {
+        const feeds = doc.feeds as Rec[];
+        const isCold = (feeds[0]?.tier ?? null) === "cold";
+        return {
+          builds: ["b-ads"],
+          build_definitions: { "b-ads": isCold ? "H_cold" : "H_hot" },
+          build_revisions: { "b-ads": isCold ? `${inc}:4` : `${inc}:5` },
+          edges: [],
+          none: false,
+        };
+      },
     });
-    let statusReadCount = 0;
-    let bundleDoc: Rec = {
-      purpose: "block",
-      feeds: [{ feed: "manual-block" }],
-      hot_max_mib: null,
-      id: "b-ads",
-      max_shard_keys: 1_000_000,
-      name: "Ads",
-    };
-    let statusBody: Rec = { ...oldFailureSameHash };
-    const { calls } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          const feeds = bundleDoc.feeds as Rec[];
-          const isCold = (feeds[0]?.tier ?? null) === "cold";
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: {
-              builds: ["b-ads"],
-              build_definitions: { "b-ads": isCold ? "H_cold" : "H_hot" },
-              build_revisions: { "b-ads": isCold ? `${inc}:4` : `${inc}:5` },
-              edges: [],
-              none: false,
-            },
-          };
-        },
-      },
-      {
-        method: "GET",
-        path: "/bundles/b-ads/status",
-        body: async () => {
-          statusReadCount += 1;
-          if (statusReadCount === 1) await firstStatusGate;
-          return { ...statusBody };
-        },
-      },
-    ]);
 
     renderApp("/bundles/b-ads?tab=settings");
-    await screen.findByRole("form", { name: "Edit bundle" }, T);
     // Save cold-tier definition BEFORE the first `/status` request resolves (no pre-save baseline).
-    await user.click(screen.getByLabelText("Where manual-block's entries live on an edge"));
-    await user.click(await screen.findByRole("option", { name: "On disk" }, T));
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveManualFeedTierToOverview(user, env.calls, "On disk", 1);
 
     // Now release the delayed first status read carrying old pre-save failure (`attempt: 3`,
     // matching reusable hash `H_cold`, `attempt_config_seq: 2 < 4`): MUST stay waiting!
-    releaseFirstStatus!();
+    env.releaseFirstStatus();
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
     expect(within(chain()).getByText("Waiting for the new build")).toBeInTheDocument();
 
     // Simulate restart completing `attempt: 5` (`built_config_seq: 4`, `built_definition_hash: H_cold`).
     openSocket();
-    statusBody = {
+    env.replaceStatus({
       ...oldSuccessSameHash,
       attempt: 5,
       head: "h-cold-restart-5",
       built_at: "2026-12-06T00:05:00Z",
       attempt_config_seq: 4,
       built_config_seq: 4,
-    };
-    const readsBeforeRestartDone = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 250, outcome: "ok" })));
-    await waitFor(
-      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(readsBeforeRestartDone),
-      T,
-    );
+    });
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 250, outcome: "ok" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
 
     // Current-baseline control: switching back to hot (`seq: 5`) waits while `attempt: 5` (`seq: 4`)
     // remains, then settles `done` once `attempt: 6` (`built_config_seq: 5`, `H_hot`) arrives.
     await user.click(screen.getByRole("tab", { name: "Settings" }));
-    await screen.findByRole("form", { name: "Edit bundle" }, T);
-    await user.click(screen.getByLabelText("Where manual-block's entries live on an edge"));
-    await user.click(await screen.findByRole("option", { name: "In memory" }, T));
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveManualFeedTierToOverview(user, env.calls, "In memory", 2);
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 
-    statusBody = {
+    env.replaceStatus({
       ...oldSuccessSameHash,
       attempt: 6,
       head: "h-hot-6",
@@ -1966,182 +1637,94 @@ describe("adding feeds to a bundle", () => {
       attempt_saved_definition_hash: "H_hot",
       attempt_config_seq: 5,
       built_config_seq: 5,
-    };
+    });
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 180, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
 
   it("blocks an old success of a repeated cold-tier definition (A -> B -> A) when the first status read is delayed", async () => {
     const user = userEvent.setup();
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Rec;
     const inc = "9007199254740995";
-
-    let releaseFirstStatus: (() => void) | null = null;
-    const firstStatusGate = new Promise<void>((resolve) => {
-      releaseFirstStatus = resolve;
+    const env = setupAdsBundle({
+      delayFirstStatus: true,
+      status: {
+        incarnation: inc,
+        attempt: 3,
+        head: "h-cold-prev",
+        built_at: "2026-12-06T00:00:00Z",
+        built_definition_hash: "H_cold",
+        attempt_definition_hash: "H_cold",
+        attempt_saved_definition_hash: "H_cold",
+        attempt_config_seq: 2,
+        built_config_seq: 2,
+      },
+      putEffects: {
+        builds: ["b-ads"],
+        build_definitions: { "b-ads": "H_cold" },
+        build_revisions: { "b-ads": `${inc}:4` },
+        edges: [],
+        none: false,
+      },
     });
-    let statusReadCount = 0;
-    let bundleDoc: Rec = {
-      purpose: "block",
-      feeds: [{ feed: "manual-block" }],
-      hot_max_mib: null,
-      id: "b-ads",
-      max_shard_keys: 1_000_000,
-      name: "Ads",
-    };
-    let statusBody: Rec = {
-      ...baseStatus,
-      bundle: "b-ads",
-      building: false,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      incarnation: inc,
-      attempt: 3,
-      head: "h-cold-prev",
-      built_at: "2026-12-06T00:00:00Z",
-      built_definition_hash: "H_cold",
-      attempt_definition_hash: "H_cold",
-      attempt_saved_definition_hash: "H_cold",
-      attempt_config_seq: 2,
-      built_config_seq: 2,
-      feed_runs: { "manual-block": 7 },
-      edges: {},
-    };
-    const { calls } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: {
-              builds: ["b-ads"],
-              build_definitions: { "b-ads": "H_cold" },
-              build_revisions: { "b-ads": `${inc}:4` },
-              edges: [],
-              none: false,
-            },
-          };
-        },
-      },
-      {
-        method: "GET",
-        path: "/bundles/b-ads/status",
-        body: async () => {
-          statusReadCount += 1;
-          if (statusReadCount === 1) await firstStatusGate;
-          return { ...statusBody };
-        },
-      },
-    ]);
 
     renderApp("/bundles/b-ads?tab=settings");
-    await screen.findByRole("form", { name: "Edit bundle" }, T);
-    await user.click(screen.getByLabelText("Where manual-block's entries live on an edge"));
-    await user.click(await screen.findByRole("option", { name: "On disk" }, T));
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveManualFeedTierToOverview(user, env.calls, "On disk", 1);
 
     // Delayed first status read arrives with OLD pre-save success (`attempt: 3`, matching reusable
     // `H_cold`, `built_config_seq: 2 < 4`): MUST stay waiting rather than settling done!
-    releaseFirstStatus!();
+    env.releaseFirstStatus();
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 
     // Fresh completion (`attempt: 5`, `built_config_seq: 4`) settles Built cleanly to `done`.
     openSocket();
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       attempt: 5,
       head: "h-cold-fresh-5",
       built_at: "2026-12-06T00:05:00Z",
       attempt_config_seq: 4,
       built_config_seq: 4,
-    };
-    const readsBeforeDone = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 200, outcome: "ok" })));
-    await waitFor(
-      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(readsBeforeDone),
-      T,
-    );
+    });
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 200, outcome: "ok" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
 
   it("blocks an old pre-save failure when Settings saves against a stale cached baseline", async () => {
     const user = userEvent.setup();
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Rec;
     const inc = "9007199254740996";
-    let bundleDoc: Rec = {
-      purpose: "block",
-      feeds: [{ feed: "manual-block" }],
-      hot_max_mib: null,
-      id: "b-ads",
-      max_shard_keys: 1_000_000,
-      name: "Ads",
-    };
-    let statusBody: Rec = {
-      ...baseStatus,
-      bundle: "b-ads",
-      building: false,
-      status: "ok",
-      error: null,
-      failed_at: null,
-      incarnation: inc,
-      attempt: 1,
-      head: "h-hot-1",
-      built_at: "2026-12-05T20:00:00Z",
-      built_definition_hash: "H_hot",
-      attempt_definition_hash: "H_hot",
-      attempt_saved_definition_hash: "H_hot",
-      attempt_config_seq: 1,
-      built_config_seq: 1,
-      feed_runs: { "manual-block": 7 },
-      edges: {},
-    };
-    const { calls } = core([
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
-      {
-        method: "PUT",
-        path: "/bundles/b-ads",
-        body: (c: Call) => {
-          bundleDoc = c.body as Rec;
-          // Before this save's build starts, server still holds an earlier pre-save cold failure
-          // (`attempt: 3 > stale baseline attempt: 1`, `attempt_config_seq: 2 < 4`).
-          statusBody = {
-            ...statusBody,
-            status: "failed",
-            error: "earlier cold failure",
-            failed_at: "2026-12-06T00:00:00Z",
-            attempt: 3,
-            attempt_definition_hash: "H_hot",
-            attempt_saved_definition_hash: "H_cold",
-            attempt_config_seq: 2,
-            built_config_seq: 1,
-          };
-          return {
-            id: "b-ads",
-            entity: bundleDoc,
-            warnings: [],
-            effects: {
-              builds: ["b-ads"],
-              build_definitions: { "b-ads": "H_cold" },
-              build_revisions: { "b-ads": `${inc}:4` },
-              edges: [],
-              none: false,
-            },
-          };
-        },
+    const env = setupAdsBundle({
+      status: {
+        incarnation: inc,
+        head: "h-hot-1",
+        built_at: "2026-12-05T20:00:00Z",
+        built_definition_hash: "H_hot",
+        attempt_definition_hash: "H_hot",
+        attempt_saved_definition_hash: "H_hot",
+        attempt_config_seq: 1,
+        built_config_seq: 1,
       },
-      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
-    ]);
+      putEffects: () => {
+        // Before this save's build starts, server still holds an earlier pre-save cold failure
+        // (`attempt: 3 > stale baseline attempt: 1`, `attempt_config_seq: 2 < 4`).
+        env.setStatus({
+          status: "failed",
+          error: "earlier cold failure",
+          failed_at: "2026-12-06T00:00:00Z",
+          attempt: 3,
+          attempt_definition_hash: "H_hot",
+          attempt_saved_definition_hash: "H_cold",
+          attempt_config_seq: 2,
+          built_config_seq: 1,
+        });
+        return {
+          builds: ["b-ads"],
+          build_definitions: { "b-ads": "H_cold" },
+          build_revisions: { "b-ads": `${inc}:4` },
+          edges: [],
+          none: false,
+        };
+      },
+    });
 
     renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
@@ -2149,26 +1732,15 @@ describe("adding feeds to a bundle", () => {
     openSocket();
 
     await user.click(screen.getByRole("tab", { name: "Settings" }));
-    await screen.findByRole("form", { name: "Edit bundle" }, T);
-    await user.click(screen.getByLabelText("Where manual-block's entries live on an edge"));
-    await user.click(await screen.findByRole("option", { name: "On disk" }, T));
-    await user.click(screen.getByRole("button", { name: "Save bundle" }));
-    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await saveManualFeedTierToOverview(user, env.calls, "On disk", 1);
 
     // Trigger a fresh status read returning the pre-save `attempt: 3` failure (`attempt_config_seq: 2 < 4`):
     // MUST stay waiting despite `attempt: 3 > baseline attempt: 1` and matching reusable hash `H_cold`.
-    const beforeStaleCheck = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
-    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 100, outcome: "failed" })));
-    await waitFor(
-      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeStaleCheck),
-      T,
-    );
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 100, outcome: "failed" });
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
     // Once the post-save build (`attempt: 5`, `built_config_seq: 4`) finishes, Built settles `done`.
-    statusBody = {
-      ...statusBody,
+    env.setStatus({
       status: "ok",
       error: null,
       failed_at: null,
@@ -2180,7 +1752,7 @@ describe("adding feeds to a bundle", () => {
       attempt_saved_definition_hash: "H_cold",
       attempt_config_seq: 4,
       built_config_seq: 4,
-    };
+    });
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 200, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
@@ -2312,7 +1884,7 @@ describe("adding feeds to a bundle", () => {
       await waitFor(() => expect(screen.getByRole("list", { name: "Delivery to edges" })).toBeInTheDocument(), T);
       await waitFor(() => expect(followSnap.current).toBeNull(), T);
       expect(edgePolling()).toBe(false);
-      expect(setIntervalSpy.mock.calls.filter(([, ms]) => ms === FOLLOW_POLL_MS).length).toBe(pollsBeforeOverview);
+      expect(setIntervalSpy.mock.calls.filter(([, ms]) => ms === FOLLOW_POLL_MS)).toHaveLength(pollsBeforeOverview);
 
       // 3. Save with `effects.edges` non-empty (no rebuild of this bundle) keeps polling at 3s
       //    AND reflects actual edge config rollout stages & edge rows (unconfirmed -> pending ->

@@ -706,29 +706,55 @@ async fn build_now(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<impl IntoResponse> {
-    let b = id.clone();
-    let accepted =
-        s.db.write(move |c| {
-            let tx = c.transaction()?;
-            let req = super::store::accept_build_request(&tx, &b)?;
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(req)
-        })
-        .await?;
+    // Run durable acceptance and compiler wake-up in a detached task that retains `dir_lock`
+    // through the SQLite write so cancelling or dropping the HTTP handler after queueing the write
+    // can neither release the directory lock early nor strand an accepted request unqueued.
+    // Omit `force: true` on the wake-up: `BuildJob::setup` already forces a build whenever the
+    // live incarnation has an unserved durable request, avoiding forced rebuilds of replacements.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let s_bg = s.clone();
+    let id_bg = id.clone();
+    tokio::spawn(async move {
+        let b = id_bg.clone();
+        let lock = std::sync::Arc::clone(&s_bg.dir_lock);
+        let accepted = s_bg
+            .db
+            .write(move |c| {
+                let _held = &lock;
+                let tx = c.transaction()?;
+                let req = super::store::accept_build_request(&tx, &b)?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(req)
+            })
+            .await;
+        if let Ok(Some(_)) = accepted {
+            s_bg.compiler.request(
+                &super::BuildCx::of(&s_bg),
+                &id_bg,
+                super::Request {
+                    reasons: ["build now (UI)".into()].into(),
+                    ..super::Request::default()
+                },
+                Priority::P0,
+            );
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "HTTP caller may have disconnected before response send"
+        )]
+        let _ = tx.send(accepted);
+    });
+    let accepted = rx.await.map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "build acceptance task ended unexpectedly",
+        )
+    })??;
     let Some((incarnation, seq)) = accepted else {
         return Err(ApiError::not_found("no such bundle"));
     };
     let request_id = super::store::format_request_id(incarnation, seq);
-    s.compiler.request(
-        &super::BuildCx::of(&s),
-        &id,
-        super::Request {
-            reasons: ["build now (UI)".into()].into(),
-            force: true,
-            ..super::Request::default()
-        },
-        Priority::P0,
-    );
     Ok((
         StatusCode::ACCEPTED,
         Json(BuildQueued {

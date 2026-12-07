@@ -596,7 +596,9 @@ impl Publisher {
             .hello
             .as_ref()
             .filter(|_| live.hello_key.as_ref() == Some(&def.key));
-        let bundle_heads = shared.bundle_heads.clone();
+        let bundle_heads =
+            effective_edge_heads(shared, self.current(edge).as_ref().map(|p| &p.manifest.bundles))
+                .into_owned();
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
             bundle_heads,
@@ -642,6 +644,7 @@ impl Publisher {
             // Bundle heads within the edge's budget (bundles.md §2 Budget).
             let current = self.current(edge);
             let named = current.as_ref().map(|p| &p.manifest.bundles);
+            let effective_heads = effective_edge_heads(&shared, named);
             // Both budgets, against what the edge would run (bundles.md §2 Budget, §5).
             let resolved = crate::compiler::budget::resolve(
                 &crate::compiler::budget::Budgets {
@@ -653,7 +656,7 @@ impl Publisher {
                     )
                 },
                 &shared.needed,
-                &shared.bundle_heads,
+                effective_heads.as_ref(),
                 named,
                 &shared.head_sizes,
                 &shared.overlay_parts,
@@ -1198,6 +1201,9 @@ pub struct SharedInputs {
     pub keys: BTreeMap<String, EdgeKey>,
     /// Each bundle's current head (before per-edge budgets).
     pub bundle_heads: BTreeMap<String, String>,
+    /// Pre-upgrade unstamped heads (`state.incarnation IS NULL`) kept solely for continuity on
+    /// edges whose restored manifest already serves the exact same `(bundle, head)` pair.
+    pub legacy_continuity_heads: BTreeMap<String, String>,
     /// The in-memory sizes of the current heads and of the heads the edges' configs name now
     /// (bundles.md §2 Budget).
     pub head_sizes: BTreeMap<String, crate::compiler::store::HeadSize>,
@@ -1261,6 +1267,7 @@ impl SharedInputs {
         let sync: BTreeSet<_> = crate::lookups::sync_providers(model).into_iter().collect();
         let (
             bundle_heads,
+            legacy_continuity_heads,
             verdict_sets,
             head_sizes,
             overlay_parts,
@@ -1272,6 +1279,7 @@ impl SharedInputs {
             .read(move |c| {
                 let tx = c.unchecked_transaction()?;
                 let heads = current_bundle_heads(&tx)?;
+                let legacy_heads = crate::compiler::store::unstamped_heads(&tx)?;
                 let mut all = named;
                 all.extend(heads.iter().map(|(b, h)| (b.clone(), h.clone())));
                 let sizes = crate::compiler::store::head_sizes(&tx, &all)?;
@@ -1296,6 +1304,7 @@ impl SharedInputs {
                 }
                 Ok::<_, CoreError>((
                     heads,
+                    legacy_heads,
                     sets,
                     sizes,
                     parts,
@@ -1312,12 +1321,44 @@ impl SharedInputs {
             overlay_parts,
             head_sizes,
             bundle_heads,
+            legacy_continuity_heads,
             verdict_sets,
             verdict_overlays,
             verdict_directories,
             release: state.edges.releases.offer(),
             lanca_root: state.lanca.load().fingerprint(),
         })
+    }
+}
+
+/// Preserves pre-upgrade unstamped bundle heads (`state.incarnation IS NULL`) that an edge's
+/// restored manifest already serves, preventing an initial post-upgrade render from dropping
+/// active blocking rules before conservative rebuilds produce owned heads. Never exposes an
+/// unstamped head to a new edge or a post-upgrade deleted/recreated bundle.
+fn effective_edge_heads<'a>(
+    shared: &'a SharedInputs,
+    named: Option<&BTreeMap<String, String>>,
+) -> std::borrow::Cow<'a, BTreeMap<String, String>> {
+    let Some(named) = named else {
+        return std::borrow::Cow::Borrowed(&shared.bundle_heads);
+    };
+    if shared.legacy_continuity_heads.is_empty() {
+        return std::borrow::Cow::Borrowed(&shared.bundle_heads);
+    }
+    let mut merged: Option<BTreeMap<String, String>> = None;
+    for (b, h) in named {
+        if shared.needed.contains(b)
+            && !shared.bundle_heads.contains_key(b)
+            && shared.legacy_continuity_heads.get(b) == Some(h)
+        {
+            merged
+                .get_or_insert_with(|| shared.bundle_heads.clone())
+                .insert(b.clone(), h.clone());
+        }
+    }
+    match merged {
+        Some(m) => std::borrow::Cow::Owned(m),
+        None => std::borrow::Cow::Borrowed(&shared.bundle_heads),
     }
 }
 

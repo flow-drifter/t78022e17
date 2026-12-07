@@ -8,7 +8,7 @@
 // and a save sends the managed fields and the paths set here only. The other kinds keep the
 // fallback of DESIGN §6.3: a value equal to the document's default reads as Default.
 import * as React from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useHeldText, usePageDraftGuard } from "@/components/patterns/drafts";
 import type { SectionNote } from "@/components/patterns/form";
 import { useFormState, type FormApi } from "@/components/patterns/form-shell";
@@ -20,11 +20,31 @@ import type { BundleDetail, Issue, Outcome, ResolvedView } from "@/api/types";
 import { humanize } from "@/lib/format";
 import { deepEqual, mergeKeepingMine } from "@/lib/merge";
 import { schemaDefault, schemaProvenance } from "@/lib/provenance";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects, type BundleBuildBaseline } from "@/features/rollout/follow";
 import { bundleBaseline, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { OVERRIDES, at, byPath, changedLeaves, intentOf, leafPaths, leafRoot, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, tallyOf, tallyWords, under as inside, type Layers, type Origin } from "./inherit";
 
 export type ListsKind = "bundles" | "feeds" | "feed-providers" | "lookup-providers";
+
+function captureBundleBaseline(kind: ListsKind, id: string, creating: boolean, qc: QueryClient): BundleBuildBaseline | undefined {
+  if (kind !== "bundles" || !id) return undefined;
+  if (creating) {
+    return {
+      status: "never",
+      head: null,
+      builtAt: null,
+      error: null,
+      failedAt: null,
+      building: false,
+      attempt: 0,
+      builtDefinitionHash: null,
+      attemptDefinitionHash: null,
+      feedRuns: {},
+      readAt: 0,
+    };
+  }
+  return bundleBaseline(qc.getQueryData<BundleDetail>(qk.bundle(id, "status")));
+}
 
 /** The value at a dot-separated path of an entity. */
 export function valueAt(v: unknown, path: string): unknown {
@@ -310,24 +330,7 @@ export function useListsForm<K extends ListsKind>({
       const id = (values as { id?: string }).id ?? "";
       const key = followKey(id);
       const send = async (args: WriteArgs<K>) => {
-        const beforeBundle =
-          kind === "bundles" && id
-            ? creating
-              ? {
-                  status: "never",
-                  head: null,
-                  builtAt: null,
-                  error: null,
-                  failedAt: null,
-                  building: false,
-                  attempt: 0,
-                  builtDefinitionHash: null,
-                  attemptDefinitionHash: null,
-                  feedRuns: {},
-                  readAt: 0,
-                }
-              : bundleBaseline(qc.getQueryData<BundleDetail>(qk.bundle(id, "status")))
-            : undefined;
+        const beforeBundle = captureBundleBaseline(kind, id, creating, qc);
         const followId = followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges, {
           ...(beforeBundle ? { bundle: beforeBundle } : {}),
           pendingWrite: true,
@@ -335,7 +338,7 @@ export function useListsForm<K extends ListsKind>({
         try {
           const write = (a: WriteArgs<K>) => mutation.mutateAsync(a);
           const outcome = saveOver ? await saveOver(args, write) : await write(args);
-          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
+          followEffects(key, extractEffects(outcome), followId);
           setWarnings(outcome.warnings.filter((w) => w.severity !== "error"));
           // A save that made or deleted feeds changed more than this entity: core also takes a
           // deleted feed out of its bundles, and no event says so. Everything configured is read again.
