@@ -117,7 +117,8 @@ pub enum ProxyError {
     /// closed mid-handshake).
     #[error("proxy protocol: {0}")]
     Protocol(String),
-    /// The handshake didn't finish by the caller's deadline.
+    /// A proxy that was reached (TCP, and an HTTPS proxy's TLS) didn't finish the CONNECT or
+    /// SOCKS5 exchange by the caller's deadline: it answered, so it isn't unreachable.
     #[error("proxy handshake timed out")]
     Timeout,
 }
@@ -320,21 +321,15 @@ impl HttpConnect {
     ) -> Result<Tunnel, ProxyError> {
         let deadline = deadline.into();
         let authority = destination.authority()?;
+        // Each phase's timeout is that phase's failure: TCP and the proxy's own TLS are the
+        // proxy (unreachable, as [`HttpConnect::reach`] finds it), the CONNECT exchange after
+        // them a proxy that answered and didn't open the tunnel in time.
         let tcp = dial(self.address, deadline).await?;
-        let handshake = async {
-            let mut stream = match &self.tls {
-                None => Tunnel::Plain(tcp),
-                Some(tls) => {
-                    let s = tokio_rustls::TlsConnector::from(Arc::clone(&tls.config))
-                        .connect(tls.name.clone(), tcp)
-                        .await
-                        .map_err(|e| ProxyError::ProxyTls {
-                            proxy: self.address,
-                            detail: e.to_string(),
-                        })?;
-                    Tunnel::Tls(Box::new(s))
-                }
-            };
+        let mut stream = match &self.tls {
+            None => Tunnel::Plain(tcp),
+            Some(tls) => Tunnel::Tls(Box::new(self.tls_handshake(tls, tcp, deadline).await?)),
+        };
+        let exchange = async {
             let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
             if let Some(auth) = &self.authorization {
                 request.push_str("Proxy-Authorization: ");
@@ -348,12 +343,35 @@ impl HttpConnect {
                 .map_err(ProxyError::io)?;
             stream.flush().await.map_err(ProxyError::io)?;
             let head = read_head(&mut stream).await?;
-            check_reply(&head, destination.port(), self.authorization.is_some())?;
-            Ok(stream)
+            check_reply(&head, destination.port(), self.authorization.is_some())
         };
-        tokio::time::timeout_at(deadline, handshake)
+        tokio::time::timeout_at(deadline, exchange)
             .await
-            .map_err(|_| ProxyError::Timeout)?
+            .map_err(|_| ProxyError::Timeout)??;
+        Ok(stream)
+    }
+
+    /// The HTTPS proxy's TLS handshake by `deadline`, checked against its trust: a failure or a
+    /// timeout is the proxy itself ([`ProxyError::ProxyTls`]).
+    async fn tls_handshake(
+        &self,
+        tls: &ProxyTls,
+        tcp: TcpStream,
+        deadline: Instant,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ProxyError> {
+        let handshake =
+            tokio_rustls::TlsConnector::from(Arc::clone(&tls.config)).connect(tls.name.clone(), tcp);
+        match tokio::time::timeout_at(deadline, handshake).await {
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(e)) => Err(ProxyError::ProxyTls {
+                proxy: self.address,
+                detail: e.to_string(),
+            }),
+            Err(_) => Err(ProxyError::ProxyTls {
+                proxy: self.address,
+                detail: "the TLS handshake timed out".into(),
+            }),
+        }
     }
 }
 
@@ -364,23 +382,7 @@ impl HttpConnect {
         let deadline = deadline.into();
         let tcp = dial(self.address, deadline).await?;
         if let Some(tls) = &self.tls {
-            let handshake =
-                tokio_rustls::TlsConnector::from(Arc::clone(&tls.config)).connect(tls.name.clone(), tcp);
-            match tokio::time::timeout_at(deadline, handshake).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    return Err(ProxyError::ProxyTls {
-                        proxy: self.address,
-                        detail: e.to_string(),
-                    });
-                }
-                Err(_) => {
-                    return Err(ProxyError::ProxyTls {
-                        proxy: self.address,
-                        detail: "the TLS handshake timed out".into(),
-                    });
-                }
-            }
+            self.tls_handshake(tls, tcp, deadline).await?;
         }
         Ok(())
     }

@@ -325,6 +325,97 @@ async fn the_deadline_bounds_the_whole_handshake() {
     silent.abort();
 }
 
+/// #66: an HTTPS proxy whose TLS handshake doesn't finish by the deadline couldn't be reached,
+/// as its reach check finds it; one that finished TLS and then doesn't answer the CONNECT in
+/// time was reached (a timeout of the exchange), and so was one refusing the credentials.
+#[tokio::test]
+async fn a_timeout_counts_against_the_proxy_only_before_its_tls_finished() {
+    let (cert, key) = cert(&["proxy.test"]);
+    let root = cert.clone();
+    let tls_config = client(&root);
+    let route = |addr: SocketAddr, credentials: Option<(&str, &str)>| {
+        HttpConnect::new(
+            addr,
+            Some(ProxyTls::new(addr, Some("proxy.test"), &tls_config).unwrap()),
+            credentials.map(|(u, p)| (u.to_owned(), p.to_owned())),
+        )
+        .unwrap()
+    };
+    let dest = Destination::Address("192.0.2.53:443".parse().unwrap());
+    let shortly = || Instant::now() + Duration::from_millis(200);
+
+    // Takes TCP and never says a TLS word.
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = stalled.local_addr().unwrap();
+    let hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((conn, _)) = stalled.accept().await {
+            held.push(conn);
+        }
+    });
+    let err = route(stalled_addr, None)
+        .connect(dest, shortly())
+        .await
+        .unwrap_err();
+    assert!(err.proxy_unreachable(), "{err}");
+    assert!(
+        matches!(&err, ProxyError::ProxyTls { detail, .. } if detail.contains("timed out")),
+        "{err}"
+    );
+    let probe = route(stalled_addr, None).reach(shortly()).await.unwrap_err();
+    assert!(probe.proxy_unreachable(), "the reach check agrees: {probe}");
+    hold.abort();
+
+    // Finishes TLS, reads the CONNECT, and never answers it; or refuses the credentials.
+    let tls = acceptor((cert, key));
+    let quiet = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let quiet_addr = quiet.local_addr().unwrap();
+    let serve = tokio::spawn(async move {
+        let mut held = tokio::task::JoinSet::new();
+        while let Ok((tcp, _)) = quiet.accept().await {
+            let tls = tls.clone();
+            held.spawn(async move {
+                // A reach check closes right after TLS: nothing to read then.
+                let Ok(mut conn) = tls.accept(tcp).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(b) = conn.read_u8().await else {
+                        return;
+                    };
+                    head.push(b);
+                }
+                if String::from_utf8_lossy(&head).contains("Proxy-Authorization") {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "test proxy; the client may hang up"
+                    )]
+                    let _ = conn
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                        .await;
+                }
+                // Holds the connection, never answering a CONNECT without credentials.
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    let err = route(quiet_addr, None)
+        .connect(dest, shortly())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ProxyError::Timeout), "{err}");
+    assert!(!err.proxy_unreachable(), "it was reached");
+    route(quiet_addr, None).reach(shortly()).await.unwrap();
+    let err = route(quiet_addr, Some(("user", "wrong")))
+        .connect(dest, soon())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ProxyError::Authentication(_)), "{err}");
+    assert!(!err.proxy_unreachable());
+    serve.abort();
+}
+
 #[tokio::test]
 async fn an_unreachable_proxy_is_reported_as_the_proxy() {
     let gone = TcpListener::bind("127.0.0.1:0")
