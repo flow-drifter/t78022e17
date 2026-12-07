@@ -2545,6 +2545,7 @@ mod saved_at_tests {
         stop.cancel();
         drop(state);
 
+        let log = fsync_hook::ScopedRootLog::new(root_dir.clone());
         let (state2, stop2) = start_core(dir.path()).await;
         // Startup sweep_unregistered deleted all 64 orphan novel files while keeping m1's blob.
         for p in &orphan_paths {
@@ -2564,11 +2565,11 @@ mod saved_at_tests {
         })
         .await;
 
-        // Post-restart identical save still syncs full directory chain through data_dir and stays
-        // a truthful no-op with zero extra runs.
-        let log = fsync_hook::ScopedRootLog::new(root_dir.clone());
+        // Post-restart identical save still makes the blob durable (syncing its prefix dir, plus
+        // any higher directory in the chain not yet synced by restarted core #2) and stays a
+        // truthful no-op with zero extra runs.
         let runs_after_restart = run_count(&state2, "m1").await;
-        let _ = log.take();
+        let startup_synced = log.take();
         let after_res = save(
             &state2,
             "m1",
@@ -2579,7 +2580,18 @@ mod saved_at_tests {
         )
         .await
         .unwrap();
-        assert_eq!(log.take(), chain);
+        let save_synced = log.take();
+        assert!(
+            save_synced.contains(&prefix_dir),
+            "post-restart identical save must sync prefix dir: {save_synced:?}"
+        );
+        for dir_in_chain in &chain {
+            assert!(
+                startup_synced.contains(dir_in_chain) || save_synced.contains(dir_in_chain),
+                "restarted core must sync {} across startup + identical save (startup={startup_synced:?}, save={save_synced:?})",
+                dir_in_chain.display()
+            );
+        }
         assert!(!after_res.changed);
         assert_eq!(run_count(&state2, "m1").await, runs_after_restart);
         assert_eq!(state2.feeds.repair_tracker().pending_blob_repair_count(), 0);
