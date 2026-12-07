@@ -112,28 +112,36 @@ export function followConfigChange(key: string, what: string, before: EdgeStatus
   return startFollow(key, { what, baseline: configBaseline(before), pendingWrite: true, ...extra });
 }
 
+/** Whether `follow` and `status` belong to the same Core process epoch (or epoch is omitted). */
+function sameConfigEpoch(follow: Follow, status: EdgeStatusView): boolean {
+  const followEpoch = follow.effects?.config_epoch;
+  const statusEpoch = status.config_epoch;
+  return !followEpoch || !statusEpoch || followEpoch === statusEpoch;
+}
+
+function targetConfigRelation(follow: Follow, targetConfig: string, item: RolloutItem, status: EdgeStatusView): "exact" | "superseded" | "waiting" {
+  if (item.published === targetConfig) return "exact";
+  if (sameConfigEpoch(follow, status)) {
+    const targetGen = follow.effects?.config_generation;
+    const publishedGen = status.config_generation;
+    const newerGen = typeof targetGen === "number" && typeof publishedGen === "number" && publishedGen >= targetGen;
+    return newerGen ? "superseded" : "waiting";
+  }
+  const at = Date.parse(item.published_at);
+  return Number.isFinite(at) && at >= follow.since ? "superseded" : "waiting";
+}
+
 /** How the configuration core names for an edge relates to the followed save. */
 function configRelation(follow: Follow | null | undefined, edge: string, item: RolloutItem, status: EdgeStatusView): "exact" | "superseded" | "waiting" {
   if (!follow) return "exact";
   // When core reported the exact configuration id produced by this save, confirm that exact id
-  // OR a causally newer published configuration whose generation incorporates this save (so a
-  // later save D that supersedes C before publication settles when D applies, while an older
-  // pre-save configuration B is still rejected).
+  // OR a causally newer published configuration (within the same process epoch via monotonic
+  // generation, or across a Core restart via post-save publication timestamp) so a later save
+  // that supersedes this target settles when the newer configuration applies without claiming
+  // the superseded settings remained untouched. Do not reject an already-published successor
+  // (`publishedGen >= targetGen`) when a still-later configuration is held.
   const targetConfig = follow.effects?.edge_configs?.[edge];
-  if (targetConfig) {
-    if (item.published === targetConfig) return "exact";
-    const targetGen = follow.effects?.config_generation;
-    const publishedGen = status.config_generation;
-    if (
-      typeof targetGen === "number" &&
-      typeof publishedGen === "number" &&
-      publishedGen >= targetGen &&
-      !status.config_held
-    ) {
-      return "superseded";
-    }
-    return "waiting";
-  }
+  if (targetConfig) return targetConfigRelation(follow, targetConfig, item, status);
   // Known before the save: any other configuration is the new one. Not read by then (the save
   // came before the rollout did): a configuration published after the save is.
   if (follow.baseline?.has(edge)) {
@@ -146,10 +154,12 @@ function configRelation(follow: Follow | null | undefined, edge: string, item: R
 /** Core's hold reason for `edge` when evaluated at or after `follow`'s configuration generation. */
 function heldForFollow(follow: Follow | null | undefined, status: EdgeStatusView) {
   if (!follow || !status.config_held) return null;
-  const targetGen = follow.effects?.config_generation;
-  const heldGen = status.config_held_generation;
-  if (typeof targetGen === "number" && typeof heldGen === "number" && heldGen < targetGen) {
-    return null;
+  if (sameConfigEpoch(follow, status)) {
+    const targetGen = follow.effects?.config_generation;
+    const heldGen = status.config_held_generation;
+    if (typeof targetGen === "number" && typeof heldGen === "number" && heldGen < targetGen) {
+      return null;
+    }
   }
   return status.config_held;
 }
@@ -170,7 +180,7 @@ function heldOrUnconfirmed(
   held: { message: string } | null,
   fallbackReason: string,
 ): EdgeRollout {
-  if (held) return { ...base, state: "failed", offline: !online, reason: held.message };
+  if (held) return { ...base, state: "failed", held: true, offline: !online, reason: held.message };
   return { ...base, state: "unconfirmed", offline: !online, reason: fallbackReason };
 }
 
@@ -197,7 +207,7 @@ function edgeConfigRollout(e: EdgeView, s: EdgeStatuses, follow: Follow | null |
   }
   const out = itemRollout(c, st);
   if (relation === "superseded" && out.state === "applied") {
-    return { ...base, ...out, reason: "Superseded by a newer configuration that includes this change." };
+    return { ...base, ...out, reason: "Superseded by a newer configuration." };
   }
   return { ...base, ...out };
 }
@@ -292,7 +302,11 @@ export function edgeVersions(st: EdgeStatusView): EdgeVersion[] {
 export function publishedStage(list: EdgeRollout[], publishedCount: number): Stage {
   if (list.length === 0) return { id: "published", state: "waiting", detail: "No edge uses it" };
   const detail = `To ${publishedCount} of ${list.length} ${list.length === 1 ? "edge" : "edges"}`;
-  return { id: "published", state: publishedCount === list.length ? "done" : publishedCount > 0 ? "active" : "waiting", detail };
+  let state: Stage["state"] = "waiting";
+  if (publishedCount === list.length) state = "done";
+  else if (list.some((e) => e.held)) state = "failed";
+  else if (publishedCount > 0) state = "active";
+  return { id: "published", state, detail };
 }
 
 /**
@@ -317,7 +331,7 @@ export function ConfigRollout({ followKey, title = "Delivery to edges" }: { foll
   const now = noDelivery || (!pendingWrite && rolloutSettled(list));
   if (reset || now !== track.settled) setTrack({ followId, settled: now });
   const applied = appliedStage(list);
-  const published = list.filter((e) => e.state === "applied" || e.state === "pending" || e.state === "failed").length;
+  const published = list.filter((e) => !e.held && (e.state === "applied" || e.state === "pending" || e.state === "failed")).length;
   const stages: Stage[] = [{ id: "saved", state: "done", detail: follow.what }, publishedStage(list, published), applied];
   return (
     <section className="space-y-3 rounded-lg border bg-card p-4" data-slot="config-rollout" aria-label={title}>

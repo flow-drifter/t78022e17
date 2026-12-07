@@ -717,6 +717,8 @@ async fn build_now(
     tokio::spawn(async move {
         let b = id_bg.clone();
         let lock = std::sync::Arc::clone(&s_bg.dir_lock);
+        #[cfg(feature = "testkit")]
+        s_bg.compiler.signal_build_accept_queued();
         let accepted = s_bg
             .db
             .write(move |c| {
@@ -763,6 +765,14 @@ async fn build_now(
             request_id: Some(request_id),
         }),
     ))
+}
+
+/// Calls [`build_now`] directly in-process so integration tests can synchronize on queued
+/// acceptance and explicitly drop the handler future before releasing SQLite.
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
+pub async fn test_build_now(s: SharedState, id: String) {
+    build_now(State(s), ApiPath(id)).await.ok();
 }
 
 async fn explain(

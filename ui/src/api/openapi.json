@@ -4379,8 +4379,15 @@
               "null"
             ]
           },
+          "config_epoch": {
+            "description": "Process-unique epoch scoping `config_generation` and `config_held_generation`; generations\nfrom different epochs (across a Core restart) are not directly ordered against each other.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "config_generation": {
-            "description": "Highest configuration generation incorporated in `config` (null before first render).",
+            "description": "Highest configuration generation within `config_epoch` served by `config` (null before\nfirst render after startup).",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -4400,7 +4407,7 @@
             "description": "Why core's latest render held a newer configuration back for this edge, if held."
           },
           "config_held_generation": {
-            "description": "Configuration generation at which `config_held` was evaluated (when `config_held` is set).",
+            "description": "Configuration generation within `config_epoch` at which `config_held` was evaluated (when\n`config_held` is set).",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -4826,8 +4833,15 @@
             },
             "type": "array"
           },
+          "config_epoch": {
+            "description": "Process-unique epoch scoping `config_generation`; generations from different epochs (across\na Core restart) are not directly ordered against each other.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "config_generation": {
-            "description": "Monotonic configuration generation committed by this write when known, allowing rollout\ntracking to accept a causally newer edge configuration that incorporates this save if a\nlater write supersedes `edge_configs` before publication.",
+            "description": "Monotonic configuration generation committed by this write within `config_epoch`, allowing\nrollout tracking to settle when a causally newer published configuration supersedes\n`edge_configs` before publication.",
             "format": "uint64",
             "minimum": 0,
             "type": [

@@ -134,6 +134,10 @@ pub struct Outcome {
     #[serde(skip)]
     #[schemars(skip)]
     pub build_delta: Option<BuildDelta>,
+    /// Process-unique epoch scoping `config_generation` across Core restarts.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub config_epoch: Option<String>,
     /// Monotonic configuration generation published by this write for [`crate::edges::effects::fill`].
     #[serde(skip)]
     #[schemars(skip)]
@@ -164,9 +168,13 @@ pub struct Effects {
     /// observed this save rather than a prior attempt of a reusable definition hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub build_revisions: BTreeMap<String, String>,
-    /// Monotonic configuration generation committed by this write when known, allowing rollout
-    /// tracking to accept a causally newer edge configuration that incorporates this save if a
-    /// later write supersedes `edge_configs` before publication.
+    /// Process-unique epoch scoping `config_generation`; generations from different epochs (across
+    /// a Core restart) are not directly ordered against each other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_epoch: Option<String>,
+    /// Monotonic configuration generation committed by this write within `config_epoch`, allowing
+    /// rollout tracking to settle when a causally newer published configuration supersedes
+    /// `edge_configs` before publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_generation: Option<u64>,
     /// For each edge whose rendered configuration object (`config_id`) changes in this write, the
@@ -761,6 +769,7 @@ fn apply_kind<H: Handler>(
         set_off,
         build_revisions,
         build_delta,
+        config_epoch: None,
         config_generation: None,
     })
 }

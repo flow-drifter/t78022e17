@@ -1763,13 +1763,19 @@ pub struct EdgeStatusView {
     pub conditions: Vec<Value>,
     /// The config core serves the edge now (its id: what the edge reports running).
     pub config: Option<String>,
-    /// Highest configuration generation incorporated in `config` (null before first render).
+    /// Process-unique epoch scoping `config_generation` and `config_held_generation`; generations
+    /// from different epochs (across a Core restart) are not directly ordered against each other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_epoch: Option<String>,
+    /// Highest configuration generation within `config_epoch` served by `config` (null before
+    /// first render after startup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_generation: Option<u64>,
     /// Why core's latest render held a newer configuration back for this edge, if held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_held: Option<crate::edges::publish::Held>,
-    /// Configuration generation at which `config_held` was evaluated (when `config_held` is set).
+    /// Configuration generation within `config_epoch` at which `config_held` was evaluated (when
+    /// `config_held` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_held_generation: Option<u64>,
     /// When core first published that config.
@@ -1956,6 +1962,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .filter_map(|c| serde_json::to_value(c).ok())
             .collect(),
         config: published.as_ref().map(|p| p.config_id.clone()),
+        config_epoch: Some(state.config.epoch().to_owned()),
         config_generation: published.as_ref().and_then(|p| p.config_generation),
         config_held: decision.held.clone(),
         config_held_generation: decision.held.as_ref().and(decision.held_generation),

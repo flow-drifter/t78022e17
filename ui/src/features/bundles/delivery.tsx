@@ -564,7 +564,7 @@ function computeDeliveryView(opts: {
   const configEffectEdges = expectsBuild ? Object.keys(follow?.effects?.edge_configs ?? {}) : effectEdges;
   const edgeOnlyFollow = !noDelivery && follow !== null && !hasPendingWrite && !expectsBuild && effectEdges.length > 0;
   const configEdges = buildConfigEdges(configEffectEdges, statuses, follow, late);
-  const configPublished = configEdges.filter((e) => e.state !== "unconfirmed").length;
+  const configPublished = configEdges.filter((e) => e.state !== "unconfirmed" && !e.held).length;
   const edgeConfigSettled = configEffectEdges.length === 0 || rolloutSettled(configEdges);
   const done = isBundleDeliveryDone(delivered, expectsBuild, built.state, total, publishedTo, edges, edgeConfigSettled);
   const through = noDelivery || (!hasPendingWrite && done);

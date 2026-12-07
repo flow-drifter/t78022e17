@@ -2029,6 +2029,47 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         .unwrap();
     assert_eq!(seeded_head.as_deref(), Some(h_pub_old.as_str()));
     assert_eq!(seeded_inc, Some(old_pub_inc));
+
+    // Repeat edge publication, `current_heads`, and trial reads WITH the stale old-owned row still
+    // pointing to `h_pub_old` (while retirement and replacement build are still paused) to verify
+    // incarnation ownership itself gates publication and trial coverage rather than a NULL head_id.
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(
+        c.state
+            .edges
+            .publisher
+            .current(&edge.id)
+            .unwrap()
+            .manifest
+            .bundles
+            .get("b-pub"),
+        None,
+        "edge publication must ignore stale old-owned head_id while retirement is paused"
+    );
+    let (heads_seeded, trial_head_seeded, cov_seeded) = c
+        .state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>((
+                picket_core::compiler::store::current_heads(db)?,
+                picket_core::logs::trial::current_head(db, "b-pub")?,
+                picket_core::logs::trial::coverage_rows(db, "p-pub", "b-pub", from, to)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(
+        !heads_seeded.contains_key("b-pub"),
+        "current_heads must ignore stale old-owned head_id: {heads_seeded:?}"
+    );
+    assert_eq!(
+        trial_head_seeded, None,
+        "trial::current_head must ignore stale old-owned head_id"
+    );
+    assert!(
+        !cov_seeded.has_build,
+        "trial coverage must ignore stale old-owned head_id"
+    );
     let ret_job = picket_core::compiler::retention::BundleRetention::of(&c.state);
     while picket_core::retention::RetentionHook::step(
         &ret_job,
@@ -2481,16 +2522,52 @@ async fn retry_retains_owned_compaction_across_queued_rerank_setup_failure_and_r
         &c,
         "bundles",
         "b-comp",
-        json!({"id": "b-comp", "name": "Comp", "feeds": [{"feed": "f"}]}),
+        json!({
+            "id": "b-comp",
+            "name": "Comp",
+            "hot_max_mib": 1,
+            "feeds": [{"feed": "f", "tier": "auto"}]
+        }),
     )
     .await;
+    // Complete and release the initial auto-tier dry run so the cold-capable auto split is active
+    // and rerank (`Phase::Rank`) actually runs on retry.
+    let cx = picket_core::compiler::BuildCx::of(&c.state);
+    picket_core::compiler::tier::submit_dry_runs(&cx).await;
     let _ = settle(&c, "b-comp").await;
     idle(&c).await;
 
-    // Seed a delta on `hot/0` so we can verify compaction actually rebases it (`base_seq` advances).
+    // Seed a delta on `hot/0` so we can verify compaction actually rebases it (`base_seq` advances),
+    // and seed a sentinel `state.tier` (`hot_tier_over: true`) so we can prove rerank (`Phase::Rank`)
+    // also executed on retry separately from compaction.
     save(&c, "f", "||a.example^\n||b.example^\n||c.example^\n").await;
     let _ = settle(&c, "b-comp").await;
     idle(&c).await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE bundle_builds SET state_json = json_set(state_json, '$.tier', json('{\"enter\":null,\"stay\":null,\"hot_tier_over\":true}')) WHERE bundle_id = 'b-comp'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let tier_before = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(
+                picket_core::compiler::store::build_state(db, "b-comp")?.and_then(|s| s.tier),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        tier_before.as_ref().is_some_and(|t| t.hot_tier_over),
+        "sentinel tier cutoffs seeded before rerank retry: {tier_before:?}"
+    );
     let base_seq_before: i64 = c
         .state
         .db
@@ -2571,6 +2648,24 @@ async fn retry_retains_owned_compaction_across_queued_rerank_setup_failure_and_r
     assert!(
         base_seq_after > base_seq_before && deltas_after == 0,
         "preserved compaction must rebase hot/0 (before={base_seq_before}, after={base_seq_after}, deltas={deltas_after})"
+    );
+    let tier_after = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(
+                picket_core::compiler::store::build_state(db, "b-comp")?.and_then(|s| s.tier),
+            )
+        })
+        .await
+        .unwrap();
+    assert_ne!(
+        tier_after, tier_before,
+        "preserved rerank flag must execute Phase::Rank and recompute tier cutoffs (before={tier_before:?}, after={tier_after:?})"
+    );
+    assert!(
+        tier_after.as_ref().is_none_or(|t| !t.hot_tier_over),
+        "recomputed cutoffs must clear sentinel hot_tier_over: {tier_after:?}"
     );
 
     // 4. Repeat owned compaction failure + queued rerank setup failure, then delete & recreate as a
@@ -2718,8 +2813,18 @@ async fn causal_build_revisions_survive_repeated_cold_definitions_inflight_and_r
         .unwrap();
     assert!(preview.status().is_success());
     let preview_body: serde_json::Value = preview.json().await.unwrap();
+    assert_eq!(
+        preview_body["accepted"], true,
+        "impact preview must accept the cold-tier edit: {preview_body}"
+    );
     assert!(
-        preview_body["effects"].get("build_revisions").is_none(),
+        preview_body["affected"]["builds"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("b-causal"))),
+        "impact preview must exercise the cold-tier build delta for b-causal: {preview_body}"
+    );
+    assert!(
+        preview_body["affected"].get("build_revisions").is_none(),
         "preview must not mint build_revisions: {preview_body}"
     );
 
@@ -3996,6 +4101,33 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         .await
         .unwrap();
 
+    // Before restarting (and BEFORE any owned startup build commits while `bundle_builds.head_id`
+    // is NULL and `legacy_continuity == true`), run a fresh `Publisher::restore` + `render` and
+    // verify `e1` still names the exact restored budget-held head `h_cont_v1` while `e2` stays isolated.
+    let pre_commit_pub = picket_core::edges::publish::Publisher::new(picket_core::edges::publish::DEBOUNCE);
+    pre_commit_pub.restore(&c.state).await.unwrap();
+    pre_commit_pub.render(&c.state, None).await.unwrap();
+    assert_eq!(
+        pre_commit_pub
+            .current(&e1_id)
+            .unwrap()
+            .manifest
+            .bundles
+            .get("b-cont"),
+        Some(&h_cont_v1),
+        "startup restore+render before owned commit must keep exact restored head h_cont_v1"
+    );
+    assert_eq!(
+        pre_commit_pub
+            .current(&edge2.id)
+            .unwrap()
+            .manifest
+            .bundles
+            .get("b-cont"),
+        None,
+        "newly added edge must remain isolated before owned commit"
+    );
+
     c.stop.cancel();
     let dir = tempfile::tempdir().unwrap();
     common::snapshot_dir(c.dir.path(), dir.path());
@@ -4029,6 +4161,18 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         "owned commit must clear legacy_continuity"
     );
 
+    let h_cont_owned: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT head_id FROM bundle_builds WHERE bundle_id = 'b-cont'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap();
     let e1_manifests: Vec<String> = c
         .state
         .db
@@ -4052,13 +4196,28 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         v["bundles"].get("b-cont").is_some()
     });
     let first_idx = seen_with_b_cont.expect("e1 published b-cont before restart");
+    let mut switched_to_owned = false;
     for (idx, body) in e1_manifests.iter().enumerate().skip(first_idx) {
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert!(
-            v["bundles"].get("b-cont").is_some(),
-            "post-upgrade manifest #{idx} must never drop restored/budget-held b-cont across failed rebuild: {v}"
+        let head = v["bundles"].get("b-cont").and_then(|x| x.as_str());
+        if !switched_to_owned && head == Some(h_cont_owned.as_str()) {
+            switched_to_owned = true;
+        }
+        let expected = if switched_to_owned {
+            h_cont_owned.as_str()
+        } else {
+            h_cont_v1.as_str()
+        };
+        assert_eq!(
+            head,
+            Some(expected),
+            "post-upgrade manifest #{idx} must keep exact budget-held head h_cont_v1 until owned build h_cont_owned commits: {v}"
         );
     }
+    assert!(
+        switched_to_owned,
+        "e1 must converge to owned head {h_cont_owned} after startup rebuild"
+    );
 
     // Verify `Effects::edge_configs` distinguishes bundle-only saves from edge-config changes:
     // - A bundle-only save (`max_shard_keys`) lists consuming edges in `effects.edges` (bundle head
@@ -4095,6 +4254,76 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
     );
     idle(&c).await;
 
+    // Held-render check: create an over-budget bundle (`b-huge`), snapshot `e1`'s served config
+    // and generation, then attach `b-huge` to `p-cont` so Core holds `e1` on its prior config and
+    // verify `config` and `config_generation` stay UNCHANGED while `config_held` and
+    // `config_held_generation` advance to the held render's generation.
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "CREATE TRIGGER inflate_b_huge AFTER INSERT ON bundle_versions
+                 WHEN NEW.bundle_id = 'b-huge'
+                 BEGIN UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.edge_mem_bytes', 1073741824)
+                   WHERE bundle_id = NEW.bundle_id AND head_id = NEW.head_id; END",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    put_entity(
+        &c,
+        "bundles",
+        "b-huge",
+        json!({"id": "b-huge", "name": "Huge", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    let _ = settle(&c, "b-huge").await;
+    idle(&c).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (st_before_hold_code, st_before_hold) = get(&c, &format!("/edges/{e1_id}/status")).await;
+    assert_eq!(st_before_hold_code, reqwest::StatusCode::OK, "{st_before_hold}");
+    let cfg_before_hold = st_before_hold["config"]
+        .as_str()
+        .expect("e1 config before hold")
+        .to_string();
+    let gen_before_hold = st_before_hold["config_generation"]
+        .as_u64()
+        .expect("e1 config_generation before hold");
+    let held_save_res = ui(&c, Method::PUT, "/profiles/p-cont")
+        .json(&json!({"id": "p-cont", "name": "ContProfile", "block": ["b-cont", "b-huge"]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(held_save_res.status().is_success());
+    let held_save_body: serde_json::Value = held_save_res.json().await.unwrap();
+    let held_save_gen = held_save_body["effects"]["config_generation"]
+        .as_u64()
+        .expect("held save config_generation");
+    assert!(held_save_gen > gen_before_hold);
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (st_held_code, st_held) = get(&c, &format!("/edges/{e1_id}/status")).await;
+    assert_eq!(st_held_code, reqwest::StatusCode::OK, "{st_held}");
+    assert_eq!(
+        st_held["config"].as_str(),
+        Some(cfg_before_hold.as_str()),
+        "held render must keep previous config id: {st_held}"
+    );
+    assert_eq!(
+        st_held["config_generation"].as_u64(),
+        Some(gen_before_hold),
+        "held render must NOT advance served config_generation to live model generation: {st_held}"
+    );
+    assert_eq!(st_held["config_held"]["reason"], "over_budget", "{st_held}");
+    assert!(
+        st_held["config_held_generation"]
+            .as_u64()
+            .is_some_and(|g| g >= held_save_gen),
+        "held render must advance config_held_generation >= {held_save_gen}: {st_held}"
+    );
+
+    // Release the hold (`block: []`) and verify `config_held` clears while `config` & `config_generation` advance.
     let edge_cfg_res = ui(&c, Method::PUT, "/profiles/p-cont")
         .json(&json!({"id": "p-cont", "name": "ContProfile", "block": []}))
         .send()
@@ -4108,6 +4337,9 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
     let target_cfg_gen = edge_cfg_body["effects"]["config_generation"]
         .as_u64()
         .expect("edge-config save must report monotonic config_generation");
+    let target_cfg_epoch = edge_cfg_body["effects"]["config_epoch"]
+        .as_str()
+        .expect("edge-config save must report process config_epoch");
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     assert_eq!(
         c.state
@@ -4123,6 +4355,8 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
     );
     let (edge_st_code, edge_st_body) = get(&c, &format!("/edges/{e1_id}/status")).await;
     assert_eq!(edge_st_code, reqwest::StatusCode::OK, "{edge_st_body}");
+    assert_eq!(edge_st_body["config_epoch"].as_str(), Some(target_cfg_epoch));
+    assert!(edge_st_body.get("config_held").is_none(), "{edge_st_body}");
     assert!(
         edge_st_body["config_generation"]
             .as_u64()
@@ -4161,10 +4395,21 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         .unwrap();
 
     let mut events = c.state.compiler.events();
-    let req_future = ui(&c, Method::POST, "/bundles/b-ref/build").send();
-    let aborted = tokio::time::timeout(std::time::Duration::from_millis(150), req_future).await;
-    assert!(aborted.is_err(), "HTTP client timed out while DB writer was held");
-    // Drop the client request, then release the SQLite writer: detached task still dispatches build.
+    let (accept_queued_tx, accept_queued_rx) = tokio::sync::oneshot::channel();
+    c.state.compiler.notify_next_build_accept_queued(accept_queued_tx);
+    let mut handler_fut = Box::pin(picket_core::compiler::api::test_build_now(
+        c.state.clone(),
+        "b-ref".into(),
+    ));
+    // Poll the server handler future in-process until the detached acceptance task enters and
+    // queues its SQLite write, then explicitly drop the handler future BEFORE releasing SQLite.
+    let queued = tokio::select! {
+        _ = &mut handler_fut => panic!("build_now handler completed while SQLite writer was held"),
+        res = tokio::time::timeout(common::wait::LIMIT, accept_queued_rx) => res,
+    };
+    queued.expect("build acceptance queued").unwrap();
+    drop(handler_fut);
+    tokio::task::yield_now().await;
     write_release_tx.send(()).unwrap();
     hold_task.await.unwrap();
     assert!(matches!(
@@ -4666,7 +4911,9 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
     );
 
     // 3. Stored legacy `bundle_build_failed` alerts lacking `details.purpose` are backfilled from
-    //    the live bundle's purpose on `GET /alerts` and `GET /alerts/{id}`.
+    //    the live bundle's purpose ONLY while core can prove the live bundle owns that open failure;
+    //    deleting and recreating the ID with a different purpose must NEVER backfill the replacement's
+    //    purpose onto the retained alert.
     put_entity(
         &c,
         "bundles",
@@ -4675,10 +4922,16 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
     )
     .await;
     settled(&c).await;
+    idle(&c).await;
     let alert_id: i64 = c
         .state
         .db
         .write(|db| {
+            db.execute(
+                "UPDATE bundle_builds SET status = 'failed', error = 'boom', failed_at = '2026-12-06T00:00:00Z'
+                 WHERE bundle_id = 'b-legacy-ref'",
+                [],
+            )?;
             db.execute(
                 "INSERT INTO alerts(type, kind, severity, state, dedupe_key, title, count, first_seen, last_seen, details_json, bundle_id)
                  VALUES ('operational', 'bundle_build_failed', 'warning', 'open', 'bundle_build_failed:b-legacy-ref',
@@ -4692,7 +4945,8 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
         })
         .await
         .unwrap();
-    let (_, list_body) = get(&c, "/alerts?state=open").await;
+    let (list_code, list_body) = get(&c, "/alerts?state=open").await;
+    assert_eq!(list_code, reqwest::StatusCode::OK, "{list_body}");
     let listed = list_body["items"]
         .as_array()
         .unwrap()
@@ -4700,10 +4954,59 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
         .find(|a| a["id"].as_i64() == Some(alert_id))
         .expect("legacy alert listed");
     assert_eq!(listed["details"]["purpose"], "reference", "{listed}");
-    let (_, detail_body) = get(&c, &format!("/alerts/{alert_id}")).await;
+    let (detail_code, detail_body) = get(&c, &format!("/alerts/{alert_id}")).await;
+    assert_eq!(detail_code, reqwest::StatusCode::OK, "{detail_body}");
     assert_eq!(
         detail_body["alert"]["details"]["purpose"], "reference",
         "{detail_body}"
+    );
+
+    // Delete `b-legacy-ref` (resolving its build-failure alert on retirement) and recreate the ID
+    // as a `block` bundle: the retained alert must NOT be backfilled with `"purpose": "block"`.
+    let del_legacy = ui(&c, Method::DELETE, "/bundles/b-legacy-ref")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del_legacy.status().is_success());
+    settled(&c).await;
+    idle(&c).await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-legacy-ref",
+        json!({"id": "b-legacy-ref", "name": "LegacyBlockReplacement", "purpose": "block", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    settled(&c).await;
+    idle(&c).await;
+    let (after_detail_code, after_detail_body) = get(&c, &format!("/alerts/{alert_id}")).await;
+    assert_eq!(after_detail_code, reqwest::StatusCode::OK, "{after_detail_body}");
+    assert!(
+        after_detail_body["alert"]["details"].get("purpose").is_none(),
+        "replacement block bundle must never backfill purpose onto retained predecessor alert: {after_detail_body}"
+    );
+    let (after_open_code, after_open_body) = get(&c, "/alerts?state=open").await;
+    assert_eq!(after_open_code, reqwest::StatusCode::OK, "{after_open_body}");
+    assert!(
+        after_open_body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["id"].as_i64() != Some(alert_id)),
+        "deleted bundle's build-failure alert must be resolved on retirement: {after_open_body}"
+    );
+    let (after_list_code, after_list_body) = get(&c, "/alerts?state=resolved").await;
+    assert_eq!(after_list_code, reqwest::StatusCode::OK, "{after_list_body}");
+    let listed_after = after_list_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"].as_i64() == Some(alert_id))
+        .expect("retained alert listed under state=resolved");
+    assert!(
+        listed_after["details"].get("purpose").is_none(),
+        "list endpoint must also keep historical predecessor alert purpose unknown: {listed_after}"
     );
 }
 

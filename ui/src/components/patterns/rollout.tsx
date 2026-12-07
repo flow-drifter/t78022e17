@@ -90,6 +90,8 @@ export interface EdgeRollout {
   link?: React.ReactNode;
   /** The edge is not connected: it cannot apply anything until it is, and is not "in progress". */
   offline?: boolean;
+  /** Core held the target configuration back and did not publish it to this edge. */
+  held?: boolean;
 }
 
 const EDGE_TONE: Record<EdgeRolloutState, Tone> = { applied: "ok", pending: "info", failed: "critical", unconfirmed: "attention" };

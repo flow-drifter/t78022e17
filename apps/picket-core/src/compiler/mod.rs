@@ -343,6 +343,10 @@ pub struct Compiler {
     /// snapshot prevents tearing across a concurrent delete that seals an unowned row).
     #[cfg(feature = "testkit")]
     status_read_pause: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot signal fired by `compiler::api::build_now` once its detached acceptance task has
+    /// entered and is queueing `accept_build_request` on the SQLite writer (tests).
+    #[cfg(feature = "testkit")]
+    build_accept_queued: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     signals: Signals,
 }
 
@@ -490,6 +494,26 @@ impl Compiler {
     #[doc(hidden)]
     pub fn pause_next_status_read<F: FnOnce() + Send + 'static>(&self, pause: F) {
         *self.status_read_pause.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(pause));
+    }
+
+    /// Registers a one-shot notification fired when the next `POST /bundles/{id}/build` detached
+    /// task has started and is queueing durable acceptance on the SQLite writer (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn notify_next_build_accept_queued(&self, tx: tokio::sync::oneshot::Sender<()>) {
+        *self.build_accept_queued.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn signal_build_accept_queued(&self) {
+        if let Some(tx) = self
+            .build_accept_queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            tx.send(()).ok();
+        }
     }
 
     /// Awaits `pause` once inside the next `tier::dry_run_step` right before persisting dry-run
@@ -1199,6 +1223,12 @@ fn retire_in_tx(
     // run waiting to finish), and keep a live bundle's `tier_dry_runs` across an
     // explicit `retire` of its compiled state.
     if !row_belongs_to_live {
+        alerts.resolve_in(
+            tx,
+            &format!("bundle_build_failed:{b}"),
+            Some(&json!({"bundle_deleted": true})),
+            &mut ch,
+        )?;
         tx.execute("DELETE FROM bundle_builds WHERE bundle_id = ?1", [b])?;
         if !(force && live_inc.is_some()) {
             tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [b])?;

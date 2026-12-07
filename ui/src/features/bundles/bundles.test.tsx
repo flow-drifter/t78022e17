@@ -970,6 +970,7 @@ describe("adding feeds to a bundle", () => {
       await user.click(screen.getByRole("button", { name: "Save feeds" }));
       await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 
+      env.setStatus({ building: true });
       act(() => socket().emit(jobFrame("bundle_build", "b-ads", "start")));
       await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "active"), T);
 
@@ -1233,7 +1234,10 @@ describe("adding feeds to a bundle", () => {
       attempt_saved_definition_hash: "saved-cold-split",
     });
     await emitBuildEndAndWaitRead(env.statusReads, { ms: 200, outcome: "ok" });
-    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+    await waitFor(() => {
+      expect(screen.queryByText("held first build failed")).toBeNull();
+      expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+    }, T);
 
     // 3. Once the dry run releases the proposed split and core builds saved-cold-split, Built settles as done.
     env.setStatus({
@@ -1736,8 +1740,10 @@ describe("adding feeds to a bundle", () => {
     await saveManualFeedTierToOverview(user, env.calls, "On disk", 1);
 
     // Trigger a fresh status read returning the pre-save `attempt: 3` failure (`attempt_config_seq: 2 < 4`):
-    // MUST stay waiting despite `attempt: 3 > baseline attempt: 1` and matching reusable hash `H_cold`.
+    // wait until the response actually renders `"earlier cold failure"` on the page, then assert
+    // Built is STILL waiting despite `attempt: 3 > baseline attempt: 1` and matching reusable hash `H_cold`.
     await emitBuildEndAndWaitRead(env.statusReads, { ms: 100, outcome: "failed" });
+    expect(await screen.findByText("earlier cold failure", undefined, T)).toBeInTheDocument();
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
     // Once the post-save build (`attempt: 5`, `built_config_seq: 4`) finishes, Built settles `done`.
@@ -2502,9 +2508,11 @@ describe("adding feeds to a bundle", () => {
       });
       const { unmount, queryClient } = renderApp("/bundles/b-ads");
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
-      // While the new bundle head is still pending on edge-1, follow polling stays active.
+      // Wait until the pending `h-new` status has actually rendered (`Published` done, `Applied`
+      // active), then verify follow polling remains live while delivery is still in flight.
       await waitFor(() => {
-        expect(within(chain()).getByText("Applied").closest("li")).not.toHaveAttribute("data-state", "done");
+        expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
+        expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "active");
         expect(activePolls.size).toBeGreaterThanOrEqual(1);
       }, T);
 
@@ -2637,6 +2645,102 @@ describe("adding feeds to a bundle", () => {
     await waitFor(() => {
       expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
       expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done");
+    }, T);
+    unmount();
+  });
+
+  it("does not count a Core-held edge configuration as Published on an edge-only bundle save", async () => {
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
+    const bundleDef = {
+      id: "b-ads",
+      name: "Ads",
+      purpose: "block",
+      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
+      max_shard_keys: 1_000_000,
+      hot_max_mib: null,
+    };
+    mockApi([
+      { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      {
+        method: "GET",
+        path: "/bundles/b-ads/status",
+        body: {
+          ...baseStatus,
+          bundle: "b-ads",
+          status: "ok",
+          building: false,
+          head: "h-1",
+          edges: {
+            "edge-1": {
+              published: "h-1",
+              published_at: "2026-11-23T10:15:01Z",
+              applied: "h-1",
+              applied_at: "2026-11-23T10:15:02Z",
+              state: "applied",
+              reason: null,
+              detail: null,
+              mixed: false,
+            },
+          },
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/edge-1/status",
+        body: {
+          edge: "edge-1",
+          name: "edge-1",
+          online: true,
+          last_seen: "2026-11-23T10:15:06Z",
+          config_epoch: "epoch-1",
+          config_generation: 9,
+          config_held: { reason: "over_budget", message: "Bundle b-ads doesn't fit the edge's memory budgets." },
+          config_held_generation: 10,
+          activation: null,
+          rollout: {
+            config: {
+              kind: "config",
+              target: "",
+              published: "cfg-old",
+              published_at: "2026-11-23T10:15:00Z",
+              applied: "cfg-old",
+              applied_at: "2026-11-23T10:15:01Z",
+              state: "applied",
+              reason: null,
+              detail: null,
+              mixed: false,
+            },
+            bundles: [],
+            verdict_sets: [],
+            secrets: null,
+          },
+        },
+      },
+    ]);
+
+    clearFollows();
+    startFollow("bundle:b-ads", {
+      what: "Bundle saved",
+      baseline: new Map([["edge-1", "cfg-old"]]),
+      effects: {
+        builds: [],
+        config_epoch: "epoch-1",
+        config_generation: 10,
+        edge_configs: { "edge-1": "cfg-new" },
+        edges: ["edge-1"],
+        none: false,
+      },
+    });
+    const { unmount } = renderApp("/bundles/b-ads");
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => {
+      expect(screen.getByText(/Bundle b-ads doesn't fit the edge's memory budgets\./i)).toBeInTheDocument();
+      const publishedLi = within(chain()).getByText("Published").closest("li");
+      expect(publishedLi).toHaveAttribute("data-state", "failed");
+      expect(publishedLi).toHaveTextContent("To 0 of 1 edge");
+      expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
     }, T);
     unmount();
   });

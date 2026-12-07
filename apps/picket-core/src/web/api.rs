@@ -1465,21 +1465,57 @@ pub struct AlertQuery {
     pub limit: Option<usize>,
 }
 
-fn enrich_bundle_build_failed_purpose(model: &crate::config::Model, alert: &mut Alert) {
-    if alert.kind != "bundle_build_failed" {
+/// Backfills missing `details.purpose` on a legacy open `bundle_build_failed` alert ONLY when
+/// core can establish the live bundle owns that failure (same live failed build row and error,
+/// never inferring a replacement bundle's purpose for a historical or predecessor alert).
+async fn enrich_bundle_build_failed_purposes(s: &SharedState, alerts: &mut [Alert]) {
+    let needed = alerts.iter().any(|a| {
+        a.kind == "bundle_build_failed"
+            && a.state == crate::alerts::AlertState::Open
+            && a.details.get("purpose").is_none()
+    });
+    if !needed {
         return;
     }
-    let Some(bundle_id) = alert.bundle.as_deref() else {
+    let Ok((model, incs, rows)) =
+        s.db.read(|c| {
+            let tx = c.unchecked_transaction()?;
+            let model = crate::config::store::load_model(&tx)?;
+            let incs = crate::compiler::store::incarnations(&tx)?;
+            let rows = crate::compiler::store::build_rows(&tx)?;
+            Ok::<_, anyhow::Error>((model, incs, rows))
+        })
+        .await
+    else {
         return;
     };
-    let Some(def) = model.bundles.get(bundle_id) else {
-        return;
-    };
-    let Some(obj) = alert.details.as_object_mut() else {
-        return;
-    };
-    if !obj.contains_key("purpose") {
-        obj.insert("purpose".into(), serde_json::json!(def.purpose.as_str()));
+    for alert in alerts {
+        if alert.kind != "bundle_build_failed" || alert.state != crate::alerts::AlertState::Open {
+            continue;
+        }
+        let Some(bundle_id) = alert.bundle.as_deref() else {
+            continue;
+        };
+        let Some(def) = model.bundles.get(bundle_id) else {
+            continue;
+        };
+        let Some(live_inc) = incs.get(bundle_id).copied() else {
+            continue;
+        };
+        let Some(row) = rows.get(bundle_id) else {
+            continue;
+        };
+        let owned_or_legacy = crate::compiler::store::row_matches_incarnation(&row.state, Some(live_inc))
+            || row.state.incarnation.is_none();
+        let alert_error = alert.details.get("error").and_then(Value::as_str);
+        if row.status != "failed" || !owned_or_legacy || row.error.as_deref() != alert_error {
+            continue;
+        }
+        if let Some(obj) = alert.details.as_object_mut()
+            && !obj.contains_key("purpose")
+        {
+            obj.insert("purpose".into(), serde_json::json!(def.purpose.as_str()));
+        }
     }
 }
 
@@ -1516,15 +1552,7 @@ async fn list_alerts(
     } else {
         None
     };
-    if items
-        .iter()
-        .any(|a| a.kind == "bundle_build_failed" && a.details.get("purpose").is_none())
-        && let Ok(model) = s.config.model().await
-    {
-        for alert in &mut items {
-            enrich_bundle_build_failed_purpose(&model, alert);
-        }
-    }
+    enrich_bundle_build_failed_purposes(&s, &mut items).await;
     // Alerts are kept until deleted: nothing older is gone, so retained_from is null.
     Ok(Json(RangedPage {
         items,
@@ -1545,12 +1573,7 @@ pub struct AlertDetail {
 
 async fn get_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<AlertDetail>> {
     let (mut alert, history, history_dropped) = s.alerts.get(id).await?;
-    if alert.kind == "bundle_build_failed"
-        && alert.details.get("purpose").is_none()
-        && let Ok(model) = s.config.model().await
-    {
-        enrich_bundle_build_failed_purpose(&model, &mut alert);
-    }
+    enrich_bundle_build_failed_purposes(&s, std::slice::from_mut(&mut alert)).await;
     Ok(Json(AlertDetail {
         alert,
         history,

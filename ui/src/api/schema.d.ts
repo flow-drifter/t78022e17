@@ -4462,15 +4462,22 @@ export interface components {
             /** @description The config core serves the edge now (its id: what the edge reports running). */
             config?: string | null;
             /**
+             * @description Process-unique epoch scoping `config_generation` and `config_held_generation`; generations
+             *     from different epochs (across a Core restart) are not directly ordered against each other.
+             */
+            config_epoch?: string | null;
+            /**
              * Format: uint64
-             * @description Highest configuration generation incorporated in `config` (null before first render).
+             * @description Highest configuration generation within `config_epoch` served by `config` (null before
+             *     first render after startup).
              */
             config_generation?: number | null;
             /** @description Why core's latest render held a newer configuration back for this edge, if held. */
             config_held?: components["schemas"]["EdgeConfigHeld"] | null;
             /**
              * Format: uint64
-             * @description Configuration generation at which `config_held` was evaluated (when `config_held` is set).
+             * @description Configuration generation within `config_epoch` at which `config_held` was evaluated (when
+             *     `config_held` is set).
              */
             config_held_generation?: number | null;
             /** @description When core first published that config. */
@@ -4703,10 +4710,15 @@ export interface components {
              */
             builds: string[];
             /**
+             * @description Process-unique epoch scoping `config_generation`; generations from different epochs (across
+             *     a Core restart) are not directly ordered against each other.
+             */
+            config_epoch?: string | null;
+            /**
              * Format: uint64
-             * @description Monotonic configuration generation committed by this write when known, allowing rollout
-             *     tracking to accept a causally newer edge configuration that incorporates this save if a
-             *     later write supersedes `edge_configs` before publication.
+             * @description Monotonic configuration generation committed by this write within `config_epoch`, allowing
+             *     rollout tracking to settle when a causally newer published configuration supersedes
+             *     `edge_configs` before publication.
              */
             config_generation?: number | null;
             /**

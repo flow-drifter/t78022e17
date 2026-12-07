@@ -101,6 +101,8 @@ pub struct ConfigStore {
     /// The shared references as they run (core's resolver, the cross-check's group, the web
     /// port's allow lists), published with the settings after each commit (#11, [`shared`]).
     refs: Arc<ArcSwap<shared::Refs>>,
+    /// Process-unique epoch scoping [`Self::generation`] across Core restarts.
+    epoch: Arc<str>,
     generation: Arc<watch::Sender<u64>>,
     /// Reads the shared references again after a publication failed to ([`Publisher`]).
     refs_retry: Arc<RefsRetry>,
@@ -231,6 +233,7 @@ impl ConfigStore {
             sources,
             settings: settings.clone(),
             refs: Default::default(),
+            epoch: Arc::from(crate::util::random_hex(16)),
             generation: Arc::new(tx),
             refs_retry: Arc::new(RefsRetry {
                 rt: tokio::runtime::Handle::try_current().ok(),
@@ -298,7 +301,12 @@ impl ConfigStore {
         self.generation.subscribe()
     }
 
-    /// Current monotonic configuration generation published by this store.
+    /// Process-unique epoch identifying this store's [`Self::generation`] sequence across restarts.
+    pub fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    /// Current monotonic configuration generation published by this store within [`Self::epoch`].
     pub fn generation(&self) -> u64 {
         *self.generation.borrow()
     }
@@ -430,6 +438,7 @@ impl ConfigStore {
         read: impl FnOnce(&rusqlite::Transaction<'_>, &Outcome) -> CoreResult<T> + Send + 'static,
     ) -> CoreResult<(Outcome, T)> {
         let p = self.publisher();
+        let epoch = self.epoch.clone();
         let modules = self.modules.clone();
         self.db
             .write(move |c| {
@@ -443,6 +452,7 @@ impl ConfigStore {
                 let read = read(&tx, &out)?;
                 tx.commit()?;
                 let config_gen = p.publish(c, None);
+                out.config_epoch = Some(epoch.to_string());
                 out.config_generation = Some(config_gen);
                 out.models = Some(std::sync::Arc::new((before, after)));
                 Ok::<_, CoreError>((out, read))
