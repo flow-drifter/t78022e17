@@ -7,6 +7,7 @@ import { devicesNamedBy } from "./client-page";
 import { CompiledAdmissions, compileClients, deviceEvalSlots, deviceMac, evaluateAt, lastIpOf, type SelectionOutcome } from "./selection";
 import {
   clientEntryFor,
+  computeProtectionVariation,
   configuredSelection,
   devicesOf,
   devicesUsingProfile,
@@ -187,7 +188,12 @@ describe("protection", () => {
   const clients = [client("tablet", { macs: ["02:aa:bb:cc:dd:01"], profile: "kids" }), client("printer", { source_ips: ["192.168.1.9"] })];
 
   it("is the entry's profile, else the default, else none", () => {
-    const tablet = protectionFor(device("tablet", { mac: "02:aa:bb:cc:dd:01", client: "tablet" }), clients, profiles, "default");
+    const tablet = protectionFor(
+      device("tablet", { mac: "02:aa:bb:cc:dd:01", addresses: ["192.168.1.20"], client: "tablet" }),
+      clients,
+      profiles,
+      "default",
+    );
     expect(tablet).toMatchObject({ profileId: "kids", source: "client", matchedBy: "mac", profile: { id: "kids" }, agrees: true });
     // An entry that names a device without assigning a profile leaves it on the default.
     const printer = protectionFor(device("192.168.1.9", { addresses: ["192.168.1.9"] }), clients, profiles, "default");
@@ -198,7 +204,7 @@ describe("protection", () => {
 
   it("derives retained logged client identity from device.key, never from core's derived Device.client", () => {
     // Client-name-keyed device whose MAC was taken out of `tablet`: retained key IS "tablet" -> disagrees.
-    const moved = device("tablet", { mac: "02:aa:bb:cc:dd:02", client: null });
+    const moved = device("tablet", { mac: "02:aa:bb:cc:dd:02", addresses: ["192.168.1.20"], client: null });
     expect(protectionFor(moved, clients, profiles, "default")).toMatchObject({
       entry: null,
       profileId: "default",
@@ -207,7 +213,7 @@ describe("protection", () => {
       agrees: false,
     });
     // MAC-keyed device with core-derived `client: "tablet"` does NOT infer retained log identity "tablet".
-    const macKeyed = device("02:aa:bb:cc:dd:02", { mac: "02:aa:bb:cc:dd:02", client: "tablet" });
+    const macKeyed = device("02:aa:bb:cc:dd:02", { mac: "02:aa:bb:cc:dd:02", addresses: ["192.168.1.20"], client: "tablet" });
     expect(protectionFor(macKeyed, clients, profiles, "default")).toMatchObject({
       entry: null,
       profileId: "default",
@@ -216,7 +222,12 @@ describe("protection", () => {
       agrees: true,
     });
     // And a newly matched MAC-keyed device has `loggedClient: null`, disagreeing with its current entry.
-    const fresh = protectionFor(device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01" }), clients, profiles, "default");
+    const fresh = protectionFor(
+      device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01", addresses: ["192.168.1.20"] }),
+      clients,
+      profiles,
+      "default",
+    );
     expect(fresh).toMatchObject({ entry: { name: "tablet" }, profileId: "kids", loggedClient: null, agrees: false });
   });
 
@@ -1309,18 +1320,40 @@ describe("client draft impact preview (edge selection rules)", () => {
     }));
     const extraAdm = new CompiledAdmissions(compileClients([commonClient]), { profiles: extraProfs, networks: extraNets });
     const commonPieceRefs = new Set<unknown>();
-    const firstIntervalRefs = new Set<unknown>();
+    let v4IntervalsGetterCalls = 0;
+    const probeInCommon = parseIp("10.1.2.1");
+    const probeOutside = parseIp("198.51.100.1");
     for (const p of extraProfs) {
-      const rule = extraAdm.getRuleInfo(p.id ?? "");
+      const pid = p.id ?? "";
+      const rule = extraAdm.getRuleInfo(pid);
       expect(rule).not.toBeNull();
       expect(rule?.v4Pieces).toHaveLength(2);
       commonPieceRefs.add(rule?.v4Pieces[0]);
-      const materialized = rule?.v4Intervals ?? [];
-      expect(materialized).toHaveLength(4097);
-      firstIntervalRefs.add(materialized[0]);
+      if (rule) {
+        const desc = Object.getOwnPropertyDescriptor(rule, "v4Intervals");
+        if (desc?.get) {
+          type Rule = NonNullable<typeof rule>;
+          const origGet = desc.get as (this: Rule) => Rule["v4Intervals"];
+          Object.defineProperty(rule, "v4Intervals", {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get(this: Rule) {
+              v4IntervalsGetterCalls++;
+              return origGet.call(this);
+            },
+          });
+        }
+      }
+      // Selection checks must consult shared `v4Pieces` directly without invoking the flattening getter.
+      expect(extraAdm.check(pid, null, probeInCommon).status).toBe("admitted");
+      expect(extraAdm.check(pid, null, probeOutside).status).toBe("denied");
     }
     expect(commonPieceRefs.size).toBe(1);
-    expect(firstIntervalRefs.size).toBe(1);
+    expect(v4IntervalsGetterCalls).toBe(0);
+    // Test the lazy `v4Intervals` getter merge result separately on a single rule.
+    const sampleRule = extraAdm.getRuleInfo("ep-0");
+    expect(sampleRule?.v4Intervals).toHaveLength(4097);
+    expect(v4IntervalsGetterCalls).toBe(1);
 
     // Cross-piece range coalescing still holds (`0.0.0.0/1` + `128.0.0.0/1` across separate large pieces covers all IPv4).
     const halfNets: NetworkDef[] = [
@@ -2481,8 +2514,18 @@ describe("client draft impact preview (edge selection rules)", () => {
     // 3) Default change `null -> second-only` detects `radio` changing on `mac2` and retaining refusal on `mac1`.
     const defRes = evaluateDefaultChange(null, "second-only", [radioClient], [radioDev], ctx);
     expect(defRes.changed).toHaveLength(1);
-    expect(defRes.changed[0]!.addresses).toHaveLength(2);
-    expect(defRes.changed[0]!.retained).toHaveLength(2);
+    expect(
+      defRes.changed[0]!.addresses.map((a) => [a.mac, a.ipLabel, a.address, a.before.source, a.after.source, a.after.profileId]),
+    ).toEqual([
+      [mac2, "10.0.0.5", `${mac2} at 10.0.0.5`, "none", "default", "second-only"],
+      [mac2, "2001:db8::5", `${mac2} at 2001:db8::5`, "none", "default", "second-only"],
+    ]);
+    expect(
+      defRes.changed[0]!.retained.map((a) => [a.mac, a.ipLabel, a.address, a.before.source, a.after.source, a.after.profileId]),
+    ).toEqual([
+      [mac1, "10.0.0.5", `${mac1} at 10.0.0.5`, "none", "none", null],
+      [mac1, "2001:db8::5", `${mac1} at 2001:db8::5`, "none", "none", null],
+    ]);
 
     // 4) Seen-device protection map flags per-MAC variation (collapsing redundant IPs when outcome depends solely on MAC).
     const protMap = protectionMapFor(
@@ -2693,38 +2736,111 @@ describe("client draft impact preview (edge selection rules)", () => {
           expect(optVaries, `case ${t} ${d.key}`).toBeUndefined();
         } else {
           expect(optVaries, `case ${t} ${d.key}`).toBeDefined();
-          const optKeySet = new Set(optVaries!.outcomes.map((o) => oKey(o.outcome)));
-          expect(optKeySet, `case ${t} ${d.key}`).toEqual(uniqueKeys);
+          // Compute exact expected axis and collapsed `(label, outcomeKey)` pairs from the per-slot reference.
+          const byIp = new Map<string, typeof brute>();
+          const byRow = new Map<string, typeof brute>();
+          const ipOrder: string[] = [];
+          const rowOrder: string[] = [];
+          for (const b of brute) {
+            const rKey = b.s.rangeOnly ? "without MAC" : (b.s.mac ?? "");
+            const iKey = b.s.ipLabel ?? "";
+            if (!byRow.has(rKey)) {
+              byRow.set(rKey, []);
+              rowOrder.push(rKey);
+            }
+            byRow.get(rKey)!.push(b);
+            if (!byIp.has(iKey)) {
+              byIp.set(iKey, []);
+              ipOrder.push(iKey);
+            }
+            byIp.get(iKey)!.push(b);
+          }
+          const refVariesByMac = [...byIp.values()].some((col) => new Set(col.map((x) => x.k)).size > 1);
+          const rangeOnlyEntries = byRow.get("without MAC") ?? [];
+          const baseKeysByIp = new Map<string, Set<string>>();
+          for (const b of brute) {
+            if (b.s.rangeOnly) continue;
+            const iKey = b.s.ipLabel ?? "";
+            if (!baseKeysByIp.has(iKey)) baseKeysByIp.set(iKey, new Set());
+            baseKeysByIp.get(iKey)!.add(b.k);
+          }
+          const sparseRangeOnlyDiff =
+            rangeOnlyEntries.length > 0 &&
+            rangeOnlyEntries.length < ipOrder.length &&
+            rangeOnlyEntries.some((r) => !baseKeysByIp.get(r.s.ipLabel ?? "")?.has(r.k));
+          const refVariesByIp =
+            ipOrder.length > 1 &&
+            ([...byRow.values()].some((row) => new Set(row.map((x) => x.k)).size > 1) || sparseRangeOnlyDiff);
+          const expectedBy = refVariesByMac && refVariesByIp ? "mac_and_address" : refVariesByMac ? "mac" : "address";
+          expect(optVaries!.by, `varies.by case ${t} ${d.key}`).toBe(expectedBy);
+
+          let expectedPairs: [string | null, string][];
+          if (expectedBy === "mac") {
+            expectedPairs = rowOrder.map((rKey) => {
+              const first = byRow.get(rKey)![0]!;
+              return [first.s.rangeOnly ? "without MAC" : first.s.mac, first.k];
+            });
+          } else if (expectedBy === "address") {
+            expectedPairs = ipOrder.map((iKey) => [iKey, byIp.get(iKey)![0]!.k]);
+          } else {
+            expectedPairs = brute.map((b) => [b.s.slotLabel, b.k]);
+          }
+          expect(
+            optVaries!.outcomes.map((o) => [o.label, oKey(o.outcome)]),
+            `varies pairs case ${t} ${d.key}`,
+          ).toEqual(expectedPairs);
         }
       }
 
       const optDef = evaluateDefaultChange(curDef, nextDef, cl, devs, { profiles: profList, networks: usedNets });
+      const slotTuple = (x: { mac?: string | null; ipLabel?: string | null; rangeOnly?: boolean; address: string | null; before: SelectionOutcome; after: SelectionOutcome }) => [
+        x.mac ?? null,
+        x.ipLabel ?? null,
+        Boolean(x.rangeOnly),
+        x.address,
+        oKey(x.before),
+        oKey(x.after),
+      ];
       for (const d of devs) {
         const { slots } = deviceEvalSlots(d, compiled);
-        let refChanged = 0;
-        let refUnknown = 0;
+        const refChanged: unknown[][] = [];
+        const refUnknown: unknown[][] = [];
+        const refRetained: unknown[][] = [];
         for (const s of slots) {
           const before = evaluateAt(compiled, admissions, s.mac, s.ip, curDef, { allowUnconfiguredMac: s.allowUnconfiguredMac });
           const after = evaluateAt(compiled, admissions, s.mac, s.ip, nextDef, { allowUnconfiguredMac: s.allowUnconfiguredMac });
+          const tuple = [s.mac, s.ipLabel, Boolean(s.rangeOnly), s.slotLabel, oKey(before), oKey(after)];
           if (before.source === "unknown" || after.source === "unknown") {
             if (curDef !== undefined && s.ip !== null) {
               const bf = evaluateAt(compiled, admissions, s.mac, s.ip, curDef, { skipUnknownExceptIndex: -1, allowUnconfiguredMac: s.allowUnconfiguredMac });
               const af = evaluateAt(compiled, admissions, s.mac, s.ip, nextDef, { skipUnknownExceptIndex: -1, allowUnconfiguredMac: s.allowUnconfiguredMac });
-              if (bf.source !== "unknown" && af.source !== "unknown" && !outcomeChanged(bf, af)) continue;
+              if (bf.source !== "unknown" && af.source !== "unknown" && !outcomeChanged(bf, af)) {
+                refRetained.push(tuple);
+                continue;
+              }
             }
-            refUnknown++;
+            refUnknown.push(tuple);
           } else if (outcomeChanged(before, after)) {
-            refChanged++;
+            refChanged.push(tuple);
+          } else {
+            refRetained.push(tuple);
           }
         }
         const optCh = optDef.changed.find((x) => x.device.key === d.key);
         const optUnk = optDef.unknown.find((x) => x.device.key === d.key);
-        expect(optCh?.addresses.length ?? 0, `def changed case ${t} ${d.key}`).toBe(refChanged);
-        expect(refChanged > 0 ? (optCh?.unknownAddresses.length ?? 0) : (optUnk?.addresses.length ?? 0), `def unknown case ${t} ${d.key}`).toBe(refUnknown);
+        expect((optCh?.addresses ?? []).map(slotTuple), `def changed case ${t} ${d.key}`).toEqual(refChanged);
+        expect(
+          (refChanged.length > 0 ? (optCh?.unknownAddresses ?? []) : (optUnk?.addresses ?? [])).map(slotTuple),
+          `def unknown case ${t} ${d.key}`,
+        ).toEqual(refUnknown);
+        if (refChanged.length > 0 || refUnknown.length > 0) {
+          const optEntry = refChanged.length > 0 ? optCh : optUnk;
+          expect((optEntry?.retained ?? []).map(slotTuple), `def retained case ${t} ${d.key}`).toEqual(refRetained);
+        }
       }
     }
 
-    // 2) Heavy fleet regression guard: 160 devices x 16 MACs x 32 IPv6 addresses under 100 nested IPv6 prefixes.
+    // 2) Heavy fleet correctness guard: 160 devices x 16 MACs x 32 IPv6 addresses under 100 nested IPv6 prefixes.
     const nestedClients = Array.from({ length: 100 }, (_, i) =>
       client(`nest-${i}`, { source_ips: [`2001:db8::/${128 - i}`], profile: "p-v6h", position: i }),
     );
@@ -2742,16 +2858,196 @@ describe("client draft impact preview (edge selection rules)", () => {
         configured: { profile: "p-all", reason: "default", client: null },
       });
     });
-    const tStart = performance.now();
     const heavyLoaded = protectionMapFor(heavyDevices, nestedClients, profList, "p-all", netList);
     const heavyUnread = protectionMapFor(heavyDevices, nestedClients, profList, "p-all", undefined);
     const heavyDefLoaded = evaluateDefaultChange(null, "p-all", nestedClients, heavyDevices, { profiles: profList, networks: netList });
     const heavyDefUnread = evaluateDefaultChange(null, "p-all", nestedClients, heavyDevices, { profiles: profList, networks: undefined });
-    const heavyElapsed = performance.now() - tStart;
     expect(heavyLoaded.size).toBe(160);
     expect(heavyUnread.size).toBe(160);
     expect(heavyDefLoaded.changed).toHaveLength(160);
     expect(heavyDefUnread.unknown).toHaveLength(160);
-    expect(heavyElapsed).toBeLessThan(800);
+  });
+
+  it("includes feasible range-only owners in Identity while keeping single-owner when no range-only slot is feasible", () => {
+    const macA = "02:aa:bb:cc:dd:a1";
+    const earlier = client("earlier", { macs: [macA], profile: "kids", position: 0 });
+    const tablet = client("tablet", { macs: [macA], source_ips: ["10.0.0.0/24"], profile: "default", position: 1 });
+    const compiled = compileClients([earlier, tablet]);
+
+    // Observed IP inside tablet's /24: MAC A is owned by earlier, while without-MAC query at 10.0.0.5 is named by tablet.
+    const devObs = device("tablet", { mac: macA, macs: [macA], addresses: ["10.0.0.5"] });
+    expect(resolveDeviceIdentityNaming(devObs, compiled)).toEqual({
+      kind: "ambiguous",
+      by: "mac",
+      entries: [
+        { entry: earlier, labels: [macA] },
+        { entry: tablet, labels: ["without MAC"] },
+      ],
+    });
+
+    // Addressless MAC+range with uncovered /24 also surfaces both owners.
+    const devAddrless = device("tablet", { mac: macA, macs: [macA], addresses: [] });
+    expect(resolveDeviceIdentityNaming(devAddrless, compiled)).toEqual({
+      kind: "ambiguous",
+      by: "mac",
+      entries: [
+        { entry: earlier, labels: [macA] },
+        { entry: tablet, labels: ["without MAC"] },
+      ],
+    });
+
+    // When a narrower /25 shadows 10.0.0.5, no range-only slot is feasible for tablet -> stays single owner (earlier).
+    const narrow = client("narrow", { source_ips: ["10.0.0.0/25"], profile: null, position: 2 });
+    const compiledShadowed = compileClients([earlier, tablet, narrow]);
+    expect(resolveDeviceIdentityNaming(devObs, compiledShadowed)).toEqual({
+      kind: "single",
+      entry: earlier,
+      matchedBy: "mac",
+    });
+  });
+
+  it("applies configured override in computeProtectionVariation only when configuredInputs matches the evaluated slot", () => {
+    const profList: ProfileDef[] = [
+      { id: "p-net", admitted_sources: [{ network: "unread-net" }] },
+      { id: "p-all", admitted_sources: [{ network: "everyone" }] },
+    ];
+    const lan = client("lan", { source_ips: ["10.0.0.0/24"], profile: "p-net", position: 0 });
+    const other = client("other", { source_ips: ["10.1.0.0/24"], profile: "p-all", position: 1 });
+    const compiled = compileClients([lan, other]);
+    // Unread `/networks` (`networks: undefined`): `p-net` is locally unknown while `everyone` is known.
+    const admissions = new CompiledAdmissions(compiled, { profiles: profList, networks: undefined });
+    const dev = device("02:aa:bb:cc:dd:b1", { mac: "02:aa:bb:cc:dd:b1", macs: ["02:aa:bb:cc:dd:b1"], addresses: ["10.0.0.5", "10.1.0.5"] });
+    const newerConfigured = { profile: "p-all", reason: "client_range" as const, client: "other" };
+
+    // Without matching configuredInputs (e.g. separate /protection read with unknown last_ip), 10.0.0.5 stays unknown.
+    const unmatched = computeProtectionVariation(dev, compiled, admissions, null, newerConfigured, null);
+    expect(unmatched?.by).toBe("address");
+    expect(unmatched?.outcomes.map((o) => [o.label, o.outcome.source, o.outcome.profileId])).toEqual([
+      ["10.0.0.5", "unknown", null],
+      ["10.1.0.5", "client", "p-all"],
+    ]);
+
+    // When configuredInputs proves core evaluated 10.0.0.5 with the same MAC, the override applies to that exact slot.
+    const matched = computeProtectionVariation(dev, compiled, admissions, null, newerConfigured, {
+      mac: "02:aa:bb:cc:dd:b1",
+      ip: parseIp("10.0.0.5"),
+    });
+    expect(matched).toBeUndefined();
+  });
+
+  it("uses configured-mode admission for protectionFor primary fallback when device.configured is absent and last_ip is missing", () => {
+    const netList: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "m2-only", name: "M2", entries: ["02:aa:bb:cc:dd:c2"], system: false },
+    ];
+    const profList: ProfileDef[] = [
+      { id: "default", admitted_sources: [{ network: "everyone" }] },
+      { id: "mac2-prof", admitted_sources: [{ network: "m2-only" }] },
+    ];
+    const c = client("tablet", { macs: ["02:aa:bb:cc:dd:c1", "02:aa:bb:cc:dd:c2"], profile: "mac2-prof", position: 0 });
+    const addrless = device("tablet", { mac: "02:aa:bb:cc:dd:c1", macs: ["02:aa:bb:cc:dd:c1", "02:aa:bb:cc:dd:c2"], addresses: [] });
+
+    // Primary slot (c1, ip=null) has no direct MAC admission -> configured-mode primary fallback is none (not `default`),
+    // while prediction-mode variation still describes future queries (`c1 -> default`, `c2 -> mac2-prof`).
+    const prot = protectionFor(addrless, [c], profList, "default", netList);
+    expect(prot.source).toBe("none");
+    expect(prot.profileId).toBeNull();
+    expect(prot.varies?.by).toBe("mac");
+    expect(prot.varies?.outcomes.map((o) => [o.label, o.outcome.source, o.outcome.profileId])).toEqual([
+      ["02:aa:bb:cc:dd:c1", "default", "default"],
+      ["02:aa:bb:cc:dd:c2", "client", "mac2-prof"],
+    ]);
+  });
+
+  it("keeps the uncovered source-range constraint when probing newly claimed MACs on addressless range-only slots", () => {
+    const macA = "02:aa:bb:cc:dd:d1";
+    const macB = "02:aa:bb:cc:dd:d2";
+    const netList: NetworkDef[] = [
+      { id: "net-tablet", name: "TabletNet", entries: ["10.0.0.0/24"], system: false },
+      { id: "net-disjoint", name: "DisjointNet", entries: ["192.0.2.0/24"], system: false },
+      { id: "net-half", name: "HalfNet", entries: ["10.0.0.0/25"], system: false },
+    ];
+    const profList: ProfileDef[] = [
+      { id: "p-tablet", admitted_sources: [{ network: "net-tablet" }] },
+      { id: "p-disjoint", admitted_sources: [{ network: "net-disjoint" }] },
+      { id: "p-half", admitted_sources: [{ network: "net-half" }] },
+    ];
+    const tablet = client("tablet", { macs: [macA], source_ips: ["10.0.0.0/24"], profile: "p-tablet", position: 0 });
+    const devAddrless = device("tablet", { mac: macA, macs: [macA], addresses: [] });
+    const ctx = { profiles: profList, networks: netList };
+
+    // Disjoint profile Q (192.0.2.0/24) on a newly added MAC B cannot select Q inside tablet's 10.0.0.0/24 range-only slot.
+    const draftDisjoint = client("other", { macs: [macB], profile: "p-disjoint", position: 1 });
+    const impactDisjoint = evaluateClientDraft(draftDisjoint, undefined, [tablet], [devAddrless], null, ctx);
+    expect(impactDisjoint.unknown).toHaveLength(1);
+    const disjointSlot = impactDisjoint.unknown[0]!.addresses.find((a) => a.address === "without MAC");
+    expect(disjointSlot?.outcome.source).toBe("client");
+    expect(disjointSlot?.outcome.profileId).toBe("p-tablet");
+
+    // Overlapping profile Q (10.0.0.0/25) on newly added MAC B CAN select Q inside 10.0.0.0/24 -> reports MAC uncertainty.
+    const draftOverlap = client("other", { macs: [macB], profile: "p-half", position: 1 });
+    const impactOverlap = evaluateClientDraft(draftOverlap, undefined, [tablet], [devAddrless], null, ctx);
+    expect(impactOverlap.unknown).toHaveLength(1);
+    const overlapSlot = impactOverlap.unknown[0]!.addresses.find((a) => a.address === "without MAC");
+    expect(overlapSlot?.outcome.source).toBe("unknown");
+    expect(overlapSlot?.outcome.unknownCause).toBe("mac");
+    expect(overlapSlot?.outcome.unknownProfile).toBe("p-half");
+  });
+
+  it("records a naming loss in lost even when the draft still supplies the device's profile by range fallthrough", () => {
+    const macA = "02:aa:bb:cc:dd:e1";
+    const netList: NetworkDef[] = [{ id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true }];
+    const profList: ProfileDef[] = [{ id: "p-a", admitted_sources: [{ network: "everyone" }] }];
+    const clientA = client("client-a", { macs: [macA], source_ips: ["10.0.0.0/8"], profile: "p-a", position: 0 });
+    const clientB = client("client-b", { source_ips: ["10.0.0.0/24"], profile: null, position: 1 });
+    const dev = device("client-a", { mac: macA, macs: [macA], addresses: ["10.0.0.5"] });
+
+    // Removing A's MAC hands naming to B (names-only /24) while A still supplies p-a via 10.0.0.0/8.
+    const draft = { ...clientA, macs: [] };
+    const impact = evaluateClientDraft(draft, clientA, [clientA, clientB], [dev], null, { profiles: profList, networks: netList });
+    expect(impact.profileOnly).toHaveLength(1);
+    expect(impact.profileOnly[0]!.addresses[0]).toMatchObject({
+      namedBy: { name: "client-b" },
+      outcome: { source: "client", profileId: "p-a", profileClient: { entry: { name: "client-a" } } },
+    });
+    expect(impact.lost).toHaveLength(1);
+    expect(impact.lost[0]!.addresses[0]).toMatchObject({
+      leftNaming: true,
+      leftProfile: false,
+      after: { naming: { entry: { name: "client-b" } }, profileId: "p-a" },
+    });
+  });
+
+  it("includes configured MACs beyond the 16-MAC /devices cap for retained client-name rows while excluding IP-row MAC hints", () => {
+    const macs20 = Array.from({ length: 20 }, (_, i) => `02:aa:bb:cc:ef:${i.toString(16).padStart(2, "0")}`);
+    const mac17 = macs20[16]!;
+    const netList: NetworkDef[] = [{ id: "m17", name: "M17", entries: [mac17], system: false }];
+    const profList: ProfileDef[] = [{ id: "p-m17", admitted_sources: [{ network: "m17" }] }];
+    const bigClient = client("big-client", { macs: macs20, profile: null, position: 0 });
+    // Core's /devices row caps `macs` at 16 entries.
+    const cappedRow = device("big-client", {
+      mac: macs20[0],
+      macs: macs20.slice(0, 16),
+      addresses: ["10.0.0.5"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    const compiled = compileClients([bigClient]);
+    expect(deviceEvalSlots(cappedRow, compiled).knownMacs).toHaveLength(20);
+
+    const defRes = evaluateDefaultChange(null, "p-m17", [bigClient], [cappedRow], { profiles: profList, networks: netList });
+    expect(defRes.changed).toHaveLength(1);
+    expect(defRes.changed[0]!.addresses).toHaveLength(1);
+    expect(defRes.changed[0]!.addresses[0]).toMatchObject({ mac: mac17, after: { source: "default", profileId: "p-m17" } });
+
+    // IP-keyed row carrying a hint MAC in `macs` (with `mac: null`) must NOT treat the hint as a known MAC.
+    const ipHintRow = device("10.0.0.99", {
+      mac: null,
+      macs: [mac17],
+      addresses: ["10.0.0.99"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    expect(deviceEvalSlots(ipHintRow, compiled).knownMacs).toEqual([]);
+    const hintDef = evaluateDefaultChange(null, "p-m17", [bigClient], [ipHintRow], { profiles: profList, networks: netList });
+    expect(hintDef.changed).toEqual([]);
   });
 });

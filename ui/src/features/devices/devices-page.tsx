@@ -38,48 +38,135 @@ import {
 
 type DeviceList = components["schemas"]["DeviceList"];
 
+export type SeenDeviceList = DeviceList & {
+  /** Error from a failed subsequent page; earlier pages remain usable while marked incomplete. */
+  pageError?: unknown;
+  /** True when the list was assembled from more than one cursor request (core has no cross-page config snapshot). */
+  multiPage?: boolean;
+  /** True when observed `configured` default profiles conflicted across pages even after a restart. */
+  configDrifted?: boolean;
+};
+
 /** Bounded cursor follow for `/devices` (core caps at 5,000 devices across pages of up to 1,000). */
 const MAX_DEVICE_PAGES = 10;
 
-export async function fetchAllSeenDevices(signal?: AbortSignal): Promise<DeviceList> {
-  const items: SeenDevice[] = [];
-  const seenKeys = new Set<string>();
-  const seenCursors = new Set<string>();
-  let cursor: string | undefined;
-  let total = 0;
-  let complete = true;
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return err instanceof Error && err.name === "AbortError";
+}
+
+function fetchDevicePage(cursor: string | undefined, signal?: AbortSignal): Promise<DeviceList> {
+  return unwrap(
+    cursor
+      ? client.GET("/api/ui/v1/devices", { params: { query: { cursor } }, signal })
+      : client.GET("/api/ui/v1/devices", { signal }),
+  );
+}
+
+function mergeDevicePageItems(
+  pageItems: readonly SeenDevice[],
+  items: SeenDevice[],
+  seenKeys: Set<string>,
+  defaultProfilesSeen: Set<string>,
+): boolean {
   let sawDuplicate = false;
-  let range: DeviceList["range"] = undefined;
-  let nextCursor: string | null = null;
-  for (let i = 0; i < MAX_DEVICE_PAGES; i++) {
-    const page = await unwrap(
-      cursor
-        ? client.GET("/api/ui/v1/devices", { params: { query: { cursor } }, signal })
-        : client.GET("/api/ui/v1/devices", { signal }),
-    );
-    for (const d of page.items) {
-      if (seenKeys.has(d.key)) {
-        // Offset pagination over changing last-seen order overlapped: rows may have been skipped.
-        sawDuplicate = true;
-      } else {
-        seenKeys.add(d.key);
-        items.push(d);
-      }
+  for (const d of pageItems) {
+    if (d.configured.reason === "default" && d.configured.profile) {
+      defaultProfilesSeen.add(d.configured.profile);
     }
-    if (typeof page.total === "number" && page.total > total) total = page.total;
-    if (Object.is(page.complete, false)) complete = false;
-    if (range === undefined && page.range !== undefined) range = page.range;
-    nextCursor = page.next_cursor ?? null;
-    if (!nextCursor) break;
-    if (seenCursors.has(nextCursor)) {
-      complete = false;
+    if (seenKeys.has(d.key)) {
+      // Offset pagination over changing last-seen order overlapped: rows may have been skipped.
+      sawDuplicate = true;
+    } else {
+      seenKeys.add(d.key);
+      items.push(d);
+    }
+  }
+  return sawDuplicate;
+}
+
+interface PageFetchAcc {
+  items: SeenDevice[];
+  seenKeys: Set<string>;
+  seenCursors: Set<string>;
+  defaultProfilesSeen: Set<string>;
+  total: number;
+  complete: boolean;
+  sawDuplicate: boolean;
+  pageError: unknown;
+  pagesFetched: number;
+  range: DeviceList["range"];
+  nextCursor: string | null;
+}
+
+function applyFetchedDevicePage(page: DeviceList, acc: PageFetchAcc): string | null {
+  acc.pagesFetched += 1;
+  if (mergeDevicePageItems(page.items, acc.items, acc.seenKeys, acc.defaultProfilesSeen)) acc.sawDuplicate = true;
+  if (typeof page.total === "number" && page.total > acc.total) acc.total = page.total;
+  if (Object.is(page.complete, false)) acc.complete = false;
+  acc.range ??= page.range;
+  const next = page.next_cursor ?? null;
+  acc.nextCursor = next;
+  if (!next) return null;
+  if (acc.seenCursors.has(next)) {
+    acc.complete = false;
+    return null;
+  }
+  acc.seenCursors.add(next);
+  return next;
+}
+
+async function fetchSeenDevicePagesOnce(signal?: AbortSignal): Promise<SeenDeviceList> {
+  const acc: PageFetchAcc = {
+    items: [],
+    seenKeys: new Set(),
+    seenCursors: new Set(),
+    defaultProfilesSeen: new Set(),
+    total: 0,
+    complete: true,
+    sawDuplicate: false,
+    pageError: undefined,
+    pagesFetched: 0,
+    range: undefined,
+    nextCursor: null,
+  };
+  let cursor: string | undefined;
+  for (let i = 0; i < MAX_DEVICE_PAGES; i++) {
+    let page: DeviceList;
+    try {
+      page = await fetchDevicePage(cursor, signal);
+    } catch (err) {
+      if (i === 0 || isAbortError(err, signal)) throw err;
+      acc.pageError = err;
+      acc.complete = false;
       break;
     }
-    seenCursors.add(nextCursor);
-    cursor = nextCursor;
+    const next = applyFetchedDevicePage(page, acc);
+    if (!next) break;
+    cursor = next;
   }
-  if (nextCursor || sawDuplicate || items.length < total) complete = false;
-  return { items, next_cursor: nextCursor, total: Math.max(total, items.length), complete, range };
+  const configDrifted = acc.pagesFetched > 1 && acc.defaultProfilesSeen.size > 1;
+  if (acc.nextCursor || acc.sawDuplicate || acc.items.length < acc.total || configDrifted) acc.complete = false;
+  return {
+    items: acc.items,
+    next_cursor: acc.nextCursor,
+    total: Math.max(acc.total, acc.items.length),
+    complete: acc.complete,
+    range: acc.range,
+    ...(acc.pageError !== undefined ? { pageError: acc.pageError } : {}),
+    ...(acc.pagesFetched > 1 ? { multiPage: true } : {}),
+    ...(configDrifted ? { configDrifted: true } : {}),
+  };
+}
+
+export async function fetchAllSeenDevices(signal?: AbortSignal): Promise<SeenDeviceList> {
+  const first = await fetchSeenDevicePagesOnce(signal);
+  // Core reads configuration separately per page; if conflicting default profiles appeared across
+  // pages without a page error, restart once to try reading a consistent snapshot.
+  if (first.configDrifted && first.pageError === undefined) {
+    return fetchSeenDevicePagesOnce(signal);
+  }
+  return first;
 }
 
 /** Whether the loaded seen-devices list is incomplete (cap, remaining cursor, overlap, or fewer unique items than total). */
@@ -142,39 +229,64 @@ function visibleSlotOutcomes(outcomes: ProtectionSlotOutcome[]): ProtectionSlotO
     if (first.size === 3) break;
   }
   const selected = new Set(first.values());
-  for (let index = 0; selected.size < 3; index++) selected.add(index);
-  return outcomes.filter((_, index) => selected.has(index));
+  let index = 0;
+  while (selected.size < 3) {
+    selected.add(index);
+    index++;
+  }
+  return outcomes.filter((_, idx) => selected.has(idx));
+}
+
+function variesHeading(by: "mac" | "address" | "mac_and_address"): string {
+  if (by === "mac") return "Depends on MAC";
+  if (by === "address") return "Depends on source address";
+  return "Depends on MAC and address";
+}
+
+function LoggedClientNote({ p }: { p: Protection }) {
+  if (p.loggedClient === null || p.agrees) return null;
+  return (
+    <span className="text-caption text-attention-foreground">
+      its last queries were logged as client <SafeText>{p.loggedClient}</SafeText>
+    </span>
+  );
+}
+
+function profileSourceCaption(p: Protection, defaultProfile: string | null | undefined): React.ReactNode {
+  if (p.source === "client") {
+    return (
+      <>
+        from the client entry <SafeText>{p.entry?.name}</SafeText>
+      </>
+    );
+  }
+  if (p.source === "default") return "the default profile";
+  if (p.entry?.profile || defaultProfile) return "no assigned or default profile admits it";
+  if (p.entry) return "its client entry assigns none and no default is set";
+  return "no entry names it and no default is set";
+}
+
+function VariesProfileCell({ p, varies }: { p: Protection; varies: NonNullable<Protection["varies"]> }) {
+  const shown = visibleSlotOutcomes(varies.outcomes);
+  const hidden = varies.outcomes.length - shown.length;
+  const summary = shown
+    .map((s) => (s.label ? `${s.label}: ${describeCompactSlotOutcome(s.outcome)}` : describeCompactSlotOutcome(s.outcome)))
+    .join("; ");
+  return (
+    <span className="flex flex-col items-start gap-0.5">
+      <span className="text-small font-medium text-attention-foreground">{variesHeading(varies.by)}</span>
+      <span className="text-caption text-muted-foreground">
+        <SafeText>{hidden > 0 ? `${summary}; and ${hidden} more` : summary}</SafeText>
+      </span>
+      <LoggedClientNote p={p} />
+    </span>
+  );
 }
 
 /** The profile a device gets and how, by the configuration as it is now (features/devices/protection.ts). */
 export function ProfileCell({ p, known, defaultProfile }: { p: Protection; known: boolean; defaultProfile?: string | null }) {
   if (!known) return <span className="text-small text-muted-foreground">Not known yet</span>;
-  if (p.varies) {
-    const variesLabel =
-      p.varies.by === "mac"
-        ? "Depends on MAC"
-        : p.varies.by === "address"
-          ? "Depends on source address"
-          : "Depends on MAC and address";
-    const shown = visibleSlotOutcomes(p.varies.outcomes);
-    const hidden = p.varies.outcomes.length - shown.length;
-    const summary = shown
-      .map((s) => (s.label ? `${s.label}: ${describeCompactSlotOutcome(s.outcome)}` : describeCompactSlotOutcome(s.outcome)))
-      .join("; ");
-    return (
-      <span className="flex flex-col items-start gap-0.5">
-        <span className="text-small font-medium text-attention-foreground">{variesLabel}</span>
-        <span className="text-caption text-muted-foreground">
-          <SafeText>{hidden > 0 ? `${summary}; and ${hidden} more` : summary}</SafeText>
-        </span>
-        {p.loggedClient !== null && !p.agrees && (
-          <span className="text-caption text-attention-foreground">
-            its last queries were logged as client <SafeText>{p.loggedClient}</SafeText>
-          </span>
-        )}
-      </span>
-    );
-  }
+  if (p.varies) return <VariesProfileCell p={p} varies={p.varies} />;
   return (
     <span className="flex flex-col items-start gap-0.5">
       {p.profileId ? (
@@ -184,63 +296,31 @@ export function ProfileCell({ p, known, defaultProfile }: { p: Protection; known
       ) : (
         <span className="text-small font-medium text-attention-foreground">No profile: queries refused</span>
       )}
-      <span className="text-caption text-muted-foreground">
-        {p.source === "client" ? (
-          <>
-            from the client entry <SafeText>{p.entry?.name}</SafeText>
-          </>
-        ) : p.source === "default" ? (
-          "the default profile"
-        ) : p.entry?.profile || defaultProfile ? (
-          "no assigned or default profile admits it"
-        ) : p.entry ? (
-          "its client entry assigns none and no default is set"
-        ) : (
-          "no entry names it and no default is set"
-        )}
-      </span>
-      {p.loggedClient !== null && !p.agrees && (
-        <span className="text-caption text-attention-foreground">
-          its last queries were logged as client <SafeText>{p.loggedClient}</SafeText>
-        </span>
-      )}
+      <span className="text-caption text-muted-foreground">{profileSourceCaption(p, defaultProfile)}</span>
+      <LoggedClientNote p={p} />
     </span>
   );
 }
 
-function SeenDevices() {
-  const devices = useSeenDevices();
-  const clients = useEntities("clients");
-  const profiles = useEntities("profiles");
-  const networks = useEntities("networks");
-  const settings = useSettings();
-  // Without the client list or the settings the profile column would be a guess: it says so.
-  const known = clients.data !== undefined && settings.data !== undefined;
-  const deviceItems = devices.data?.items;
-  const defaultProfile = settings.data?.settings.default_profile;
-  // Compile client ranges once per list and calculate each row's protection once, not per cell.
-  const protections = React.useMemo(
-    () =>
-      deviceItems
-        ? protectionMapFor(deviceItems, clients.data ?? [], profiles.data, defaultProfile, networks.data)
-        : new Map<string, Protection>(),
-    [deviceItems, clients.data, profiles.data, defaultProfile, networks.data],
-  );
-  const fallbackProtection = (dev: SeenDevice): Protection => {
-    const logged = retainedLoggedClient(dev.key);
-    return {
-      entry: null,
-      matchedBy: null,
-      profileId: null,
-      profile: null,
-      source: "none",
-      loggedClient: logged,
-      agrees: logged === null,
-    };
+function fallbackProtection(dev: SeenDevice): Protection {
+  const logged = retainedLoggedClient(dev.key);
+  return {
+    entry: null,
+    matchedBy: null,
+    profileId: null,
+    profile: null,
+    source: "none",
+    loggedClient: logged,
+    agrees: logged === null,
   };
-  const of = (dev: SeenDevice) => protections.get(dev.key) ?? fallbackProtection(dev);
-  const partial = isDeviceListPartial(devices.data);
-  const columns: Column<SeenDevice>[] = [
+}
+
+function buildSeenDeviceColumns(
+  of: (dev: SeenDevice) => Protection,
+  known: boolean,
+  defaultProfile: string | null | undefined,
+): Column<SeenDevice>[] {
+  return [
     {
       id: "device",
       header: "Device",
@@ -282,6 +362,79 @@ function SeenDevices() {
         ) : null,
     },
   ];
+}
+
+function SeenDevicesFooterNotice({
+  data,
+  partial,
+  onRetry,
+}: {
+  data: SeenDeviceList;
+  partial: boolean;
+  onRetry: () => void;
+}) {
+  if (data.pageError !== undefined) {
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <Explain>
+          Showing the first {formatCompact(data.items.length)} seen devices loaded from core; loading a later page failed, so the list is incomplete.
+        </Explain>
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          Retry loading all pages
+        </Button>
+      </div>
+    );
+  }
+  if (data.configDrifted) {
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <Explain>
+          Configuration changed while loading pages from core, so rows may reflect different snapshots.
+        </Explain>
+        <Button size="sm" variant="outline" onClick={onRetry}>
+          Reload
+        </Button>
+      </div>
+    );
+  }
+  if (partial) {
+    return (
+      <Explain>
+        Showing the first {formatCompact(data.items.length)} seen devices loaded from core; more exist in the retained query log.
+      </Explain>
+    );
+  }
+  if (data.multiPage) {
+    return (
+      <Explain>
+        Loaded across multiple pages from core; each page reflects the configuration when that page was read.
+      </Explain>
+    );
+  }
+  return null;
+}
+
+function SeenDevices() {
+  const devices = useSeenDevices();
+  const clients = useEntities("clients");
+  const profiles = useEntities("profiles");
+  const networks = useEntities("networks");
+  const settings = useSettings();
+  // Without the client list or the settings the profile column would be a guess: it says so.
+  const known = clients.data !== undefined && settings.data !== undefined;
+  const deviceItems = devices.data?.items;
+  const defaultProfile = settings.data?.settings.default_profile;
+  // Compile client ranges once per list and calculate each row's protection once, not per cell.
+  const protections = React.useMemo(
+    () =>
+      deviceItems
+        ? protectionMapFor(deviceItems, clients.data ?? [], profiles.data, defaultProfile, networks.data)
+        : new Map<string, Protection>(),
+    [deviceItems, clients.data, profiles.data, defaultProfile, networks.data],
+  );
+  const of = (dev: SeenDevice) => protections.get(dev.key) ?? fallbackProtection(dev);
+  const partial = isDeviceListPartial(devices.data);
+  const columns = buildSeenDeviceColumns(of, known, defaultProfile);
   return (
     <Panel
       title="Devices the edges have seen"
@@ -297,11 +450,7 @@ function SeenDevices() {
         {(d) => (
           <div className="space-y-2">
             <CollectionTable label="Seen devices" columns={columns} rows={d.items} rowKey={(dev) => dev.key} rowLabel={deviceLabel} />
-            {partial && (
-              <Explain>
-                Showing the first {formatCompact(d.items.length)} seen devices loaded from core; more exist in the retained query log.
-              </Explain>
-            )}
+            <SeenDevicesFooterNotice data={d} partial={partial} onRetry={() => void devices.refetch()} />
           </div>
         )}
       </QueryView>
@@ -367,8 +516,78 @@ interface TaggedDefaultSlot {
 interface DefaultAxisClassification {
   dependsOnMac: boolean;
   dependsOnIp: boolean;
+  /** Whether the changed/retained/unknown status itself (not retained-profile differences) varies by MAC. */
+  scopeDependsOnMac: boolean;
+  /** Whether the changed/retained/unknown status itself (not retained-profile differences) varies by observed address. */
+  scopeDependsOnIp: boolean;
   all: TaggedDefaultSlot[];
   distinctIpCount: number;
+}
+
+function resolveSlotMacIndex(slot: EntryAddressChange, knownMacCount: number, macOrder: ReadonlyMap<string, number>): number {
+  if (slot.rangeOnly) return knownMacCount;
+  if (slot.mac != null) return macOrder.get(slot.mac) ?? knownMacCount + 1;
+  return 0;
+}
+
+function tagDefaultSlots(
+  kind: "retained" | "changed" | "unknown",
+  list: readonly EntryAddressChange[],
+  knownMacCount: number,
+  macOrder: ReadonlyMap<string, number>,
+  ipOrder: ReadonlyMap<string, number>,
+  ipStride: number,
+  out: TaggedDefaultSlot[],
+): void {
+  for (const slot of list) {
+    const macKey = slot.rangeOnly ? "without MAC" : (slot.mac ?? "");
+    const ipKey = slot.ipLabel ?? (slot.mac === undefined && !slot.rangeOnly ? (slot.address ?? "") : "");
+    const mIdx = resolveSlotMacIndex(slot, knownMacCount, macOrder);
+    const iIdx = ipKey !== "" ? (ipOrder.get(ipKey) ?? ipStride - 1) : 0;
+    out.push({
+      kind,
+      slot,
+      sig: `${kind}\0${defaultOutcomeSig(slot.before)}\0${defaultOutcomeSig(slot.after)}`,
+      macKey,
+      ipKey,
+      order: mIdx * ipStride + iIdx,
+    });
+  }
+}
+
+function addToMapSet(map: Map<string, Set<string>>, key: string, value: string): void {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(value);
+}
+
+function hasMultiValueSet(map: ReadonlyMap<string, ReadonlySet<string>>): boolean {
+  for (const set of map.values()) {
+    if (set.size > 1) return true;
+  }
+  return false;
+}
+
+function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const value of a) {
+    if (!b.has(value)) return false;
+  }
+  return true;
+}
+
+function ipSignatureSetsDiffer(sigsByIp: ReadonlyMap<string, ReadonlySet<string>>): boolean {
+  const sets = [...sigsByIp.values()];
+  const base = sets[0];
+  if (!base || sets.length <= 1) return false;
+  for (let i = 1; i < sets.length; i++) {
+    const other = sets[i];
+    if (other && !setsEqual(base, other)) return true;
+  }
+  return false;
 }
 
 /**
@@ -379,94 +598,35 @@ interface DefaultAxisClassification {
 function classifyDefaultDeviceAxes(c: DefaultDeviceChange): DefaultAxisClassification {
   const knownMacs = deviceKnownMacs(c.device);
   const canonicalIps = canonicalDeviceIps(c.device);
-  const macOrder = new Map<string, number>();
-  knownMacs.forEach((m, idx) => macOrder.set(m, idx));
-  const ipOrder = new Map<string, number>();
-  canonicalIps.forEach((x, idx) => ipOrder.set(x.label, idx));
+  const macOrder = new Map(knownMacs.map((m, idx) => [m, idx]));
+  const ipOrder = new Map(canonicalIps.map((x, idx) => [x.label, idx]));
   const ipStride = Math.max(canonicalIps.length, 1) + 1;
 
   const all: TaggedDefaultSlot[] = [];
-  const push = (kind: "retained" | "changed" | "unknown", list: readonly EntryAddressChange[]) => {
-    for (const slot of list) {
-      const macKey = slot.rangeOnly ? "without MAC" : (slot.mac ?? "");
-      const ipKey = slot.ipLabel ?? (slot.mac === undefined && !slot.rangeOnly ? (slot.address ?? "") : "");
-      const mIdx = slot.rangeOnly
-        ? knownMacs.length
-        : slot.mac != null
-          ? (macOrder.get(slot.mac) ?? knownMacs.length + 1)
-          : 0;
-      const iIdx = ipKey !== "" ? (ipOrder.get(ipKey) ?? ipStride - 1) : 0;
-      all.push({
-        kind,
-        slot,
-        sig: `${kind}\0${defaultOutcomeSig(slot.before)}\0${defaultOutcomeSig(slot.after)}`,
-        macKey,
-        ipKey,
-        order: mIdx * ipStride + iIdx,
-      });
-    }
-  };
-  push("retained", c.retained);
-  push("changed", c.addresses);
-  push("unknown", c.unknownAddresses);
+  tagDefaultSlots("retained", c.retained, knownMacs.length, macOrder, ipOrder, ipStride, all);
+  tagDefaultSlots("changed", c.addresses, knownMacs.length, macOrder, ipOrder, ipStride, all);
+  tagDefaultSlots("unknown", c.unknownAddresses, knownMacs.length, macOrder, ipOrder, ipStride, all);
   all.sort((a, b) => a.order - b.order);
 
   const sigsByIp = new Map<string, Set<string>>();
   const sigsByMac = new Map<string, Set<string>>();
+  const kindsByIp = new Map<string, Set<string>>();
+  const kindsByMac = new Map<string, Set<string>>();
   for (const item of all) {
-    let ipSet = sigsByIp.get(item.ipKey);
-    if (!ipSet) {
-      ipSet = new Set();
-      sigsByIp.set(item.ipKey, ipSet);
-    }
-    ipSet.add(item.sig);
-    let macSet = sigsByMac.get(item.macKey);
-    if (!macSet) {
-      macSet = new Set();
-      sigsByMac.set(item.macKey, macSet);
-    }
-    macSet.add(item.sig);
+    addToMapSet(sigsByIp, item.ipKey, item.sig);
+    addToMapSet(sigsByMac, item.macKey, item.sig);
+    addToMapSet(kindsByIp, item.ipKey, item.kind);
+    addToMapSet(kindsByMac, item.macKey, item.kind);
   }
 
-  let dependsOnMac = false;
-  for (const set of sigsByIp.values()) {
-    if (set.size > 1) {
-      dependsOnMac = true;
-      break;
-    }
-  }
-  let dependsOnIp = false;
-  for (const set of sigsByMac.values()) {
-    if (set.size > 1) {
-      dependsOnIp = true;
-      break;
-    }
-  }
+  const dependsOnMac = hasMultiValueSet(sigsByIp);
   // Sparse grid (e.g. a range-only `without MAC` path feasible on a strict subset of IPs): if
   // the set of transitions differs across IPs, the outcome also depends on the observed address.
-  if (!dependsOnIp && sigsByIp.size > 1) {
-    const sets = [...sigsByIp.values()];
-    const base = sets[0];
-    if (base) {
-      for (let i = 1; i < sets.length; i++) {
-        const other = sets[i];
-        if (!other) continue;
-        if (other.size !== base.size) {
-          dependsOnIp = true;
-          break;
-        }
-        for (const s of base) {
-          if (!other.has(s)) {
-            dependsOnIp = true;
-            break;
-          }
-        }
-        if (dependsOnIp) break;
-      }
-    }
-  }
+  const dependsOnIp = hasMultiValueSet(sigsByMac) || ipSignatureSetsDiffer(sigsByIp);
+  const scopeDependsOnMac = hasMultiValueSet(kindsByIp);
+  const scopeDependsOnIp = hasMultiValueSet(kindsByMac) || ipSignatureSetsDiffer(kindsByIp);
 
-  return { dependsOnMac, dependsOnIp, all, distinctIpCount: sigsByIp.size };
+  return { dependsOnMac, dependsOnIp, scopeDependsOnMac, scopeDependsOnIp, all, distinctIpCount: sigsByIp.size };
 }
 
 function formatTaggedDefaultSlot(item: TaggedDefaultSlot, label: string | null): string {
@@ -482,48 +642,203 @@ function formatTaggedDefaultSlot(item: TaggedDefaultSlot, label: string | null):
     : `${prefix}goes from ${describeShortDefaultOutcome(item.slot.before)} to ${describeShortDefaultOutcome(item.slot.after)}`;
 }
 
+function formatDistinctAxisSlots(
+  items: readonly TaggedDefaultSlot[],
+  pickKey: (item: TaggedDefaultSlot) => string,
+): string[] {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const key = pickKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    parts.push(formatTaggedDefaultSlot(item, key || item.slot.address));
+  }
+  return parts;
+}
+
+function singleAxisLabel(axes: DefaultAxisClassification, first: TaggedDefaultSlot): string | null {
+  if (axes.all.length === 1) return first.slot.address;
+  if (axes.distinctIpCount === 1 && first.ipKey) return first.ipKey;
+  return null;
+}
+
+function renderDefaultDeviceEffect(device: SeenDevice, axes: DefaultAxisClassification): string {
+  let parts: string[];
+  if (axes.dependsOnMac && !axes.dependsOnIp) {
+    parts = formatDistinctAxisSlots(axes.all, (item) => item.macKey);
+  } else if (!axes.dependsOnMac && axes.dependsOnIp) {
+    parts = formatDistinctAxisSlots(axes.all, (item) => item.ipKey);
+  } else if (!axes.dependsOnMac && !axes.dependsOnIp) {
+    const first = axes.all[0];
+    parts = first ? [formatTaggedDefaultSlot(first, singleAxisLabel(axes, first))] : [];
+  } else {
+    parts = axes.all.map((item) => formatTaggedDefaultSlot(item, item.slot.address));
+  }
+  return `${deviceLabel(device)}: ${parts.join("; ")}`;
+}
+
+function defaultEffectHeading(anyMacDep: boolean, anyIpDep: boolean): string {
+  if (anyMacDep && anyIpDep) return "Per-MAC and address effect";
+  if (anyMacDep) return "Per-MAC effect";
+  return "Per-address effect";
+}
+
 function formatPerAddressDefaultEffect(items: DefaultDeviceChange[]): string {
   const shown = items.slice(0, 4);
   const classified = shown.map((c) => ({ device: c.device, axes: classifyDefaultDeviceAxes(c) }));
   const anyMacDep = classified.some((x) => x.axes.dependsOnMac);
   const anyIpDep = classified.some((x) => x.axes.dependsOnIp);
-  const rendered = classified.map(({ device, axes }) => {
-    const parts: string[] = [];
-    if (axes.dependsOnMac && !axes.dependsOnIp) {
-      const seenMac = new Set<string>();
-      for (const item of axes.all) {
-        if (seenMac.has(item.macKey)) continue;
-        seenMac.add(item.macKey);
-        parts.push(formatTaggedDefaultSlot(item, item.macKey || item.slot.address));
-      }
-    } else if (!axes.dependsOnMac && axes.dependsOnIp) {
-      const seenIp = new Set<string>();
-      for (const item of axes.all) {
-        if (seenIp.has(item.ipKey)) continue;
-        seenIp.add(item.ipKey);
-        parts.push(formatTaggedDefaultSlot(item, item.ipKey || item.slot.address));
-      }
-    } else if (!axes.dependsOnMac && !axes.dependsOnIp) {
-      const first = axes.all[0];
-      if (first) {
-        const lbl = axes.all.length === 1 ? first.slot.address : axes.distinctIpCount === 1 && first.ipKey ? first.ipKey : null;
-        parts.push(formatTaggedDefaultSlot(first, lbl));
-      }
-    } else {
-      for (const item of axes.all) {
-        parts.push(formatTaggedDefaultSlot(item, item.slot.address));
-      }
-    }
-    return `${deviceLabel(device)}: ${parts.join("; ")}`;
-  });
+  const rendered = classified.map(({ device, axes }) => renderDefaultDeviceEffect(device, axes));
   const suffix = items.length > 4 ? `; and ${items.length - 4} more` : "";
-  const heading =
-    anyMacDep && anyIpDep
-      ? "Per-MAC and address effect"
-      : anyMacDep
-        ? "Per-MAC effect"
-        : "Per-address effect";
-  return `${heading}: ${rendered.join("; ")}${suffix}.`;
+  return `${defaultEffectHeading(anyMacDep, anyIpDep)}: ${rendered.join("; ")}${suffix}.`;
+}
+
+const UNKNOWN_CAUSE_LABELS: Record<string, string> = {
+  networks: "networks are not known yet",
+  profiles: "profiles are not known yet",
+  settings: "the current default profile is not known yet",
+  address: "source addresses are not known yet",
+  mac: "MAC addresses are not known yet",
+};
+
+function summarizeUnknownCauses(unknown: readonly DefaultDeviceChange[]): string {
+  if (unknown.length === 0) return "";
+  const causes = new Set<string>();
+  for (const item of unknown) {
+    for (const a of item.addresses) {
+      const cause = a.after.source === "unknown" ? a.after.unknownCause : a.before.unknownCause;
+      const text = cause ? UNKNOWN_CAUSE_LABELS[cause] : undefined;
+      if (text) causes.add(text);
+    }
+  }
+  return causes.size > 0 ? [...causes].join("; ") : "admission is not known yet";
+}
+
+function partialScopeLabel(items: readonly DefaultDeviceChange[]): string {
+  let anyJoint = false;
+  let anyMacOnly = false;
+  let anyIpOnly = false;
+  for (const c of items) {
+    const axes = classifyDefaultDeviceAxes(c);
+    if (axes.scopeDependsOnMac && axes.scopeDependsOnIp) anyJoint = true;
+    else if (axes.scopeDependsOnMac) anyMacOnly = true;
+    else if (axes.scopeDependsOnIp) anyIpOnly = true;
+  }
+  if (anyJoint) return "some MACs and observed addresses";
+  if (anyMacOnly && anyIpOnly) return "some MACs or observed addresses";
+  if (anyMacOnly) return "some MAC addresses";
+  return "some observed addresses";
+}
+
+function seenDeviceNoun(count: number): string {
+  return count === 1 ? "device" : "devices";
+}
+
+function buildDefaultSummaryLine(
+  defaultImpact: ReturnType<typeof evaluateDefaultChange> | null,
+  next: string | null,
+  partial: boolean,
+  partialAddressChanges: readonly DefaultDeviceChange[],
+  fullChanges: readonly DefaultDeviceChange[],
+  unknownCauseSummary: string,
+): string | false {
+  if (!defaultImpact) return false;
+  if (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0) {
+    const partialUnk = defaultImpact.unknown.filter((c) => c.retained.length > 0);
+    const scopePrefix = partialUnk.length > 0 ? `on ${partialScopeLabel(partialUnk)} of ` : "of ";
+    const atLeastPrefix = partial ? "at least " : "";
+    const count = defaultImpact.unknown.length;
+    return `Whether this changes the profile ${scopePrefix}${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} is not known yet (${unknownCauseSummary}).`;
+  }
+  const atLeast = partial || defaultImpact.unknown.length > 0 ? "at least " : "";
+  const totalCount = defaultImpact.changed.length;
+  if (partialAddressChanges.length === 0) {
+    const refusalSuffix = next === null && totalCount > 0 ? ": their queries will be refused" : "";
+    return `This changes the profile of ${atLeast}${totalCount} seen ${seenDeviceNoun(totalCount)} that no client entry gives one${refusalSuffix}.`;
+  }
+  const scope = partialScopeLabel(partialAddressChanges);
+  if (fullChanges.length === 0) {
+    const partialCount = partialAddressChanges.length;
+    return `This changes the profile on ${scope} of ${atLeast}${partialCount} seen ${seenDeviceNoun(partialCount)}.`;
+  }
+  const refusalNote = next === null ? ": those queries will be refused" : "";
+  return `This changes the profile of ${atLeast}${totalCount} seen ${seenDeviceNoun(totalCount)} (${fullChanges.length} on all observed addresses${refusalNote}; ${partialAddressChanges.length} on ${scope} only).`;
+}
+
+function buildOtherUnknownDefaultLine(
+  defaultImpact: ReturnType<typeof evaluateDefaultChange> | null,
+  partial: boolean,
+  unknownCauseSummary: string,
+): string | false {
+  if (!defaultImpact || defaultImpact.changed.length === 0 || defaultImpact.unknown.length === 0) return false;
+  const atLeast = partial ? "at least " : "";
+  const count = defaultImpact.unknown.length;
+  return `Whether ${atLeast}${count} other seen ${seenDeviceNoun(count)} also change is not known yet (${unknownCauseSummary}).`;
+}
+
+function toProfileOptions(profiles: readonly { id?: string; name?: string }[] | undefined) {
+  return (profiles ?? []).map((p) => ({ value: p.id ?? "", label: p.name ? `${p.name} (${p.id})` : p.id }));
+}
+
+function DefaultProfileImpact({
+  defaultImpact,
+  next,
+  partial,
+  loadedCount,
+  actionBusy,
+  onSubmit,
+  onCancel,
+}: {
+  defaultImpact: ReturnType<typeof evaluateDefaultChange> | null;
+  next: string | null;
+  partial: boolean;
+  loadedCount: number | undefined;
+  actionBusy: boolean;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  const partialAddressChanges = defaultImpact ? defaultImpact.changed.filter(isPartialAddressDefaultChange) : [];
+  const fullChanges = defaultImpact ? defaultImpact.changed.filter((c) => !isPartialAddressDefaultChange(c)) : [];
+  const perAddressDetails = defaultImpact ? defaultImpact.changed.filter((c) => needsPerAddressDefaultDetail(c, next)) : [];
+  const unknownCauseSummary = defaultImpact ? summarizeUnknownCauses(defaultImpact.unknown) : "";
+  const futureDefault = next === null
+    ? "Future queries that reach the default will be refused."
+    : "Future queries that reach the default will use the selected profile only if it admits their source.";
+  const summaryLine = buildDefaultSummaryLine(defaultImpact, next, partial, partialAddressChanges, fullChanges, unknownCauseSummary);
+  const otherUnknownLine = buildOtherUnknownDefaultLine(defaultImpact, partial, unknownCauseSummary);
+  const partialLoadedLine =
+    partial && loadedCount !== undefined
+      ? `Only the first ${loadedCount} seen devices were loaded from core; more devices in the retained log may also change.`
+      : false;
+  const keepLine =
+    partialAddressChanges.length > 0
+      ? "Devices and addresses a client entry gives a profile keep it."
+      : "Devices a client entry gives a profile keep it.";
+  return (
+    <>
+      <ImpactNote
+        unknown={defaultImpact === null ? `The number of affected devices is not known yet. ${futureDefault}` : null}
+        lines={[
+          summaryLine,
+          futureDefault,
+          perAddressDetails.length > 0 && formatPerAddressDefaultEffect(perAddressDetails),
+          otherUnknownLine,
+          partialLoadedLine,
+          keepLine,
+          "Edges use it once they apply the change; an offline edge follows when it reconnects.",
+        ]}
+      />
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={actionBusy} onClick={onSubmit}>
+          Save default profile
+        </Button>
+        <Button variant="ghost" onClick={onCancel} disabled={actionBusy}>
+          Cancel
+        </Button>
+      </div>
+    </>
+  );
 }
 
 function DefaultProfile() {
@@ -549,24 +864,6 @@ function DefaultProfile() {
     [changed, devices.data, clients.data, current, next, profiles.data, networks.data],
   );
   const partial = isDeviceListPartial(devices.data);
-  const partialAddressChanges = defaultImpact ? defaultImpact.changed.filter(isPartialAddressDefaultChange) : [];
-  const fullChanges = defaultImpact ? defaultImpact.changed.filter((c) => !isPartialAddressDefaultChange(c)) : [];
-  const perAddressDetails = defaultImpact ? defaultImpact.changed.filter((c) => needsPerAddressDefaultDetail(c, next)) : [];
-  const unknownCauseSummary = (() => {
-    if (!defaultImpact || defaultImpact.unknown.length === 0) return "";
-    const causes = new Set<string>();
-    for (const item of defaultImpact.unknown) {
-      for (const a of item.addresses) {
-        const c = a.after.source === "unknown" ? a.after.unknownCause : a.before.unknownCause;
-        if (c === "networks") causes.add("networks are not known yet");
-        else if (c === "profiles") causes.add("profiles are not known yet");
-        else if (c === "settings") causes.add("the current default profile is not known yet");
-        else if (c === "address") causes.add("source addresses are not known yet");
-        else if (c === "mac") causes.add("MAC addresses are not known yet");
-      }
-    }
-    return causes.size > 0 ? [...causes].join("; ") : "admission is not known yet";
-  })();
   const submit = () =>
     void action
       .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, () => {
@@ -574,97 +871,62 @@ function DefaultProfile() {
         return save.mutateAsync({ patch: { default_profile: next } });
       })
       .then((ok) => ok !== undefined && setChoice(undefined));
-  const futureDefault = next === null
-    ? "Future queries that reach the default will be refused."
-    : "Future queries that reach the default will use the selected profile only if it admits their source.";
-  const summaryLine = (() => {
-    if (!defaultImpact) return false;
-    const partialScopeLabel = (items: readonly DefaultDeviceChange[]): string => {
-      let anyJoint = false;
-      let anyMacOnly = false;
-      let anyIpOnly = false;
-      for (const c of items) {
-        const axes = classifyDefaultDeviceAxes(c);
-        if (axes.dependsOnMac && axes.dependsOnIp) anyJoint = true;
-        else if (axes.dependsOnMac) anyMacOnly = true;
-        else if (axes.dependsOnIp) anyIpOnly = true;
-      }
-      if (anyJoint) return "some MACs and observed addresses";
-      if (anyMacOnly && anyIpOnly) return "some MACs or observed addresses";
-      if (anyMacOnly) return "some MAC addresses";
-      return "some observed addresses";
-    };
-    if (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0) {
-      const partialUnk = defaultImpact.unknown.filter((c) => c.retained.length > 0);
-      return `Whether this changes the profile ${partialUnk.length > 0 ? `on ${partialScopeLabel(partialUnk)} of ` : "of "}${partial ? "at least " : ""}${defaultImpact.unknown.length} seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} is not known yet (${unknownCauseSummary}).`;
-    }
-    const atLeast = partial || defaultImpact.unknown.length > 0 ? "at least " : "";
-    if (partialAddressChanges.length === 0) {
-      return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} that no client entry gives one${next === null && defaultImpact.changed.length > 0 ? ": their queries will be refused" : ""}.`;
-    }
-    const scope = partialScopeLabel(partialAddressChanges);
-    if (fullChanges.length === 0) {
-      return `This changes the profile on ${scope} of ${atLeast}${partialAddressChanges.length} seen ${partialAddressChanges.length === 1 ? "device" : "devices"}.`;
-    }
-    return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} (${fullChanges.length} on all observed addresses${next === null ? ": those queries will be refused" : ""}; ${partialAddressChanges.length} on ${scope} only).`;
-  })();
+  const options = toProfileOptions(profiles.data);
+  const settingsPending = settings.data === undefined;
+  const noneLabel = settingsPending ? "Loading…" : "None (refuse)";
+  if (settings.error && settingsPending) {
+    return (
+      <Panel title="Default profile" description="For devices that no listener endpoint and no client entry gives a profile, when its admitted sources allow them. With none, their queries are refused.">
+        <div className="max-w-xl space-y-3">
+          <RefetchError error={settings.error} onRetry={() => void settings.refetch()} />
+        </div>
+      </Panel>
+    );
+  }
   return (
     <Panel title="Default profile" description="For devices that no listener endpoint and no client entry gives a profile, when its admitted sources allow them. With none, their queries are refused.">
       <div className="max-w-xl space-y-3">
-        {settings.error && settings.data === undefined ? (
-          <RefetchError error={settings.error} onRetry={() => void settings.refetch()} />
-        ) : (
-          <>
-            <Field label="Default profile" id="default-profile">
-              {(control) => (
-                <IdSelect
-                  {...control}
-                  value={next}
-                  nullable
-                  noneLabel={settings.data === undefined ? "Loading…" : "None (refuse)"}
-                  disabled={action.busy || settings.data === undefined}
-                  options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.name ? `${p.name} (${p.id})` : p.id }))}
-                  onChange={(v) => {
-                    setChoice(v);
-                    action.clear();
-                  }}
-                />
-              )}
-            </Field>
-            {changed && (
-              <>
-                <ImpactNote
-                  unknown={defaultImpact === null ? `The number of affected devices is not known yet. ${futureDefault}` : null}
-                  lines={[
-                    summaryLine,
-                    futureDefault,
-                    perAddressDetails.length > 0 && formatPerAddressDefaultEffect(perAddressDetails),
-                    defaultImpact &&
-                      defaultImpact.changed.length > 0 &&
-                      defaultImpact.unknown.length > 0 &&
-                      `Whether ${partial ? "at least " : ""}${defaultImpact.unknown.length} other seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} also change is not known yet (${unknownCauseSummary}).`,
-                    partial && devices.data && `Only the first ${devices.data.items.length} seen devices were loaded from core; more devices in the retained log may also change.`,
-                    partialAddressChanges.length > 0 ? "Devices and addresses a client entry gives a profile keep it." : "Devices a client entry gives a profile keep it.",
-                    "Edges use it once they apply the change; an offline edge follows when it reconnects.",
-                  ]}
-                />
-                <div className="flex flex-wrap gap-2">
-                  <Button disabled={action.busy} onClick={submit}>
-                    Save default profile
-                  </Button>
-                  <Button variant="ghost" onClick={() => setChoice(undefined)} disabled={action.busy}>
-                    Cancel
-                  </Button>
-                </div>
-              </>
-            )}
-            <OutcomeNote outcome={action.outcome} onDismiss={action.clear} />
-            {!changed && <ConfigRollout followKey={DEFAULT_PROFILE_FOLLOW} title="The default profile's way to the edges" />}
-          </>
+        <Field label="Default profile" id="default-profile">
+          {(control) => (
+            <IdSelect
+              {...control}
+              value={next}
+              nullable
+              noneLabel={noneLabel}
+              disabled={action.busy || settingsPending}
+              options={options}
+              onChange={(v) => {
+                setChoice(v);
+                action.clear();
+              }}
+            />
+          )}
+        </Field>
+        {changed && (
+          <DefaultProfileImpact
+            defaultImpact={defaultImpact}
+            next={next}
+            partial={partial}
+            loadedCount={devices.data?.items.length}
+            actionBusy={action.busy}
+            onSubmit={submit}
+            onCancel={() => setChoice(undefined)}
+          />
         )}
+        <OutcomeNote outcome={action.outcome} onDismiss={action.clear} />
+        {!changed && <ConfigRollout followKey={DEFAULT_PROFILE_FOLLOW} title="The default profile's way to the edges" />}
       </div>
     </Panel>
   );
+}
+
+function formatDefaultProfileFootnote(defaultProfile: string | null | undefined, data: DeviceList): string {
+  if (!defaultProfile) return "No default profile is set.";
+  const partial = isDeviceListPartial(data);
+  const count = devicesUsingProfile(defaultProfile, data.items).length;
+  const atLeast = partial ? "At least " : "";
+  const loadedNote = partial ? ` (of the first ${data.items.length} loaded)` : "";
+  return `${atLeast}${count} seen devices${loadedNote} get the default profile.`;
 }
 
 function ClientTable({ clients }: { clients: ClientDef[] }) {
@@ -787,9 +1049,7 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
       {devices.data && settings.data && clients.length > 0 && (
         <Explain>
           {clients.filter((c) => c.profile).length} of {clients.length} entries assign a profile.{" "}
-          {settings.data.settings.default_profile
-            ? `${isDeviceListPartial(devices.data) ? "At least " : ""}${devicesUsingProfile(settings.data.settings.default_profile, devices.data.items).length} seen devices${isDeviceListPartial(devices.data) ? ` (of the first ${devices.data.items.length} loaded)` : ""} get the default profile.`
-            : "No default profile is set."}
+          {formatDefaultProfileFootnote(settings.data.settings.default_profile, devices.data)}
         </Explain>
       )}
     </div>

@@ -18,6 +18,26 @@ import { CompiledAdmissions, compileClients, configuredForCompiled } from "../sr
 
 const MAX_DEVICE_MACS = 16;
 
+function resolveDemoDeviceMacs(
+  d: Pick<SeenDevice, "key" | "macs">,
+  clientByName: ReadonlyMap<string, ClientDef>,
+): { mac: string | null; macs: string[] } {
+  const keyMac = normalizeMacKey(d.key);
+  if (keyMac) return { mac: keyMac, macs: [keyMac] };
+  if (parseIpRaw(d.key) !== null) return { mac: null, macs: d.macs };
+  const named = clientByName.get(d.key);
+  const seen = new Set<string>();
+  const macs: string[] = [];
+  for (const raw of named?.macs ?? []) {
+    const norm = normalizeMac(raw);
+    if (norm && !seen.has(norm) && macs.length < MAX_DEVICE_MACS) {
+      seen.add(norm);
+      macs.push(norm);
+    }
+  }
+  return { mac: macs[0] ?? null, macs };
+}
+
 /**
  * Compiles the demo's client list and profile admissions once per request and derives each seen
  * device's current MAC identity, owning client, and `configured` selection the way core does
@@ -55,31 +75,8 @@ function buildDemoDeviceSnapshot(s: DemoState) {
     if (n && !clientByName.has(n)) clientByName.set(n, client);
   }
   const items: SeenDevice[] = s.devices.map((d) => {
-    const keyMac = normalizeMacKey(d.key);
     const keyLower = d.key.toLowerCase();
-    const byAddress = parseIpRaw(d.key) !== null;
-    let macs: string[];
-    let mac: string | null;
-    if (keyMac) {
-      macs = [keyMac];
-      mac = keyMac;
-    } else if (byAddress) {
-      macs = d.macs;
-      mac = null;
-    } else {
-      // Client-named device: authoritative MACs come from the current client entry of that name.
-      const named = clientByName.get(d.key);
-      const seen = new Set<string>();
-      macs = [];
-      for (const raw of named?.macs ?? []) {
-        const norm = normalizeMac(raw);
-        if (norm && !seen.has(norm) && macs.length < MAX_DEVICE_MACS) {
-          seen.add(norm);
-          macs.push(norm);
-        }
-      }
-      mac = macs[0] ?? null;
-    }
+    const { mac, macs } = resolveDemoDeviceMacs(d, clientByName);
     const rawAddrs = d.addresses.map(parseIpRaw).filter((x): x is ParsedIp => x !== null);
     // Mirror core `logs::query::devices` (apps/picket-core/src/logs/query.rs:1750-1763): exact
     // client-name match on `key`, else the first entry in list order matching `key` (ASCII-case-
@@ -132,6 +129,81 @@ function demoScope(q: URLSearchParams, now: number) {
   };
 }
 
+interface LogOrderTuple {
+  ts: string;
+  edge: string;
+  boot: string;
+  seq: number;
+}
+
+function isNewerLogTuple(next: LogOrderTuple, prev: LogOrderTuple | null): boolean {
+  if (prev === null) return true;
+  if (next.ts !== prev.ts) return next.ts > prev.ts;
+  if (next.edge !== prev.edge) return next.edge > prev.edge;
+  if (next.boot !== prev.boot) return next.boot > prev.boot;
+  return next.seq > prev.seq;
+}
+
+function compareObservedRows(
+  a: { last_seen: string; queries: number },
+  b: { last_seen: string; queries: number },
+): number {
+  if (a.last_seen !== b.last_seen) return a.last_seen < b.last_seen ? 1 : -1;
+  return b.queries - a.queries;
+}
+
+function resolveDemoAddresses(key: string, lastIp: string | null): string[] {
+  if (parseIpExact(key) !== null) return [key];
+  return lastIp ? [lastIp] : [];
+}
+
+interface ObservedGroupRow {
+  profile: string | null;
+  selected: string | null;
+  edge: string;
+  listener: string;
+  queries: number;
+  last_seen: string;
+}
+
+function recordObservedRow(groups: Map<string, ObservedGroupRow>, r: LogRecord): void {
+  const profile = r.profile ?? null;
+  const selected = (r as LogRecord & { selected?: string | null }).selected ?? null;
+  const edge = r.edge ?? "";
+  const listener = r.listener ?? "";
+  const gk = `${profile ?? "\0"}\t${selected ?? "\0"}\t${edge}\t${listener}`;
+  const g = groups.get(gk);
+  if (g) {
+    g.queries += 1;
+    if (r.ts > g.last_seen) g.last_seen = r.ts;
+  } else {
+    groups.set(gk, { profile, selected, edge, listener, queries: 1, last_seen: r.ts });
+  }
+}
+
+function collectDemoObserved(
+  logs: readonly LogRecord[],
+  key: string,
+  inScope: (r: LogRecord) => boolean,
+): { observed: ObservedGroupRow[]; lastIp: string | null } {
+  const groups = new Map<string, ObservedGroupRow>();
+  let lastIp: string | null = null;
+  let newestIpTuple: LogOrderTuple | null = null;
+  for (const r of logs) {
+    const matchesKey = r.device === key || (!r.device && r.source_addr === key);
+    if (!matchesKey || !inScope(r)) continue;
+    if (r.source_addr) {
+      const candidate: LogOrderTuple = { ts: r.ts, edge: r.edge, boot: r.boot ?? "", seq: r.seq ?? 0 };
+      if (isNewerLogTuple(candidate, newestIpTuple)) {
+        newestIpTuple = candidate;
+        lastIp = r.source_addr;
+      }
+    }
+    recordObservedRow(groups, r);
+  }
+  return { observed: [...groups.values()].sort(compareObservedRows), lastIp };
+}
+
 function demoProtectionAnswer(s: DemoState, path: string, q: URLSearchParams, now: number): Answer | null {
   const m = /^\/devices\/([^/]+)\/protection$/.exec(path);
   if (!m) return null;
@@ -141,47 +213,14 @@ function demoProtectionAnswer(s: DemoState, path: string, q: URLSearchParams, no
 
   // Compute historical observed rows and newest logged IP from `s.logs`, matching core
   // `logs::protection::observed`, independent of live `configured` changes.
-  const groups = new Map<string, { profile: string | null; selected: string | null; edge: string; listener: string; queries: number; last_seen: string }>();
-  let lastIp: string | null = null;
-  let newestIpTuple: { ts: string; edge: string; boot: string; seq: number } | null = null;
-  for (const r of s.logs) {
-    const matchesKey = r.device === key || (!r.device && r.source_addr === key);
-    if (!matchesKey || !scope.inScope(r)) continue;
-    if (r.source_addr) {
-      const boot = r.boot ?? "";
-      const seq = r.seq ?? 0;
-      if (
-        newestIpTuple === null ||
-        r.ts > newestIpTuple.ts ||
-        (r.ts === newestIpTuple.ts &&
-          (r.edge > newestIpTuple.edge ||
-            (r.edge === newestIpTuple.edge && (boot > newestIpTuple.boot || (boot === newestIpTuple.boot && seq > newestIpTuple.seq)))))
-      ) {
-        newestIpTuple = { ts: r.ts, edge: r.edge, boot, seq };
-        lastIp = r.source_addr;
-      }
-    }
-    const profile = r.profile ?? null;
-    const selected = (r as LogRecord & { selected?: string | null }).selected ?? null;
-    const edge = r.edge ?? "";
-    const listener = r.listener ?? "";
-    const gk = `${profile ?? "\0"}\t${selected ?? "\0"}\t${edge}\t${listener}`;
-    const g = groups.get(gk);
-    if (g) {
-      g.queries += 1;
-      if (r.ts > g.last_seen) g.last_seen = r.ts;
-    } else {
-      groups.set(gk, { profile, selected, edge, listener, queries: 1, last_seen: r.ts });
-    }
-  }
-  const observed = [...groups.values()].sort((a, b) => (a.last_seen < b.last_seen ? 1 : a.last_seen > b.last_seen ? -1 : b.queries - a.queries));
+  const { observed, lastIp } = collectDemoObserved(s.logs, key, scope.inScope);
 
   // Mirror core `logs::protection::identity`: top-level `client` matches by client name or MAC
   // ownership only (never by source range for an address-only key like `10.0.20.5`).
   const entry = clientByName.get(key);
   const keyMac = normalizeMacKey(key);
   const mac = keyMac ?? (entry?.macs?.[0] ? normalizeMac(entry.macs[0]) : null);
-  const addresses = parseIpExact(key) !== null ? [key] : lastIp ? [lastIp] : [];
+  const addresses = resolveDemoAddresses(key, lastIp);
   const macClientIdx = mac !== null ? compiled.macOwner.get(mac) : undefined;
   const client = entry?.name ?? (macClientIdx !== undefined ? (compiled.clients[macClientIdx]?.name ?? null) : null);
   const configured = configuredForCompiled({ key, mac, addresses }, compiled, admissions, s.defaultProfile);
@@ -196,18 +235,20 @@ function demoProtectionAnswer(s: DemoState, path: string, q: URLSearchParams, no
   });
 }
 
-function demoReachAnswer(s: DemoState, path: string, q: URLSearchParams, now: number): Answer | null {
-  const m = /^\/profiles\/([^/]+)\/reach$/.exec(path);
-  if (!m) return null;
-  const id = decodeURIComponent(m[1]);
-  if (!s.profiles.some((p) => p.id === id)) return notFound("profile");
-  const scope = demoScope(q, now);
+function compareReachDevices(a: { queries: number; device: string }, b: { queries: number; device: string }): number {
+  if (b.queries !== a.queries) return b.queries - a.queries;
+  if (a.device < b.device) return -1;
+  return a.device > b.device ? 1 : 0;
+}
 
-  // Compute historical reach from `s.logs` (mirroring core `logs::protection::{reach, by_reason}`),
-  // independent of live client/default config edits.
+function collectDemoReachGroups(
+  logs: readonly LogRecord[],
+  id: string,
+  inScope: (r: LogRecord) => boolean,
+): { device: string; selected: string | null; queries: number; last_seen: string }[] {
   const groups = new Map<string, { device: string; selected: string | null; queries: number; last_seen: string }>();
-  for (const r of s.logs) {
-    if (r.profile !== id || !scope.inScope(r)) continue;
+  for (const r of logs) {
+    if (r.profile !== id || !inScope(r)) continue;
     const dev = r.device ?? r.source_addr;
     if (!dev) continue;
     const selected = (r as LogRecord & { selected?: string | null }).selected ?? null;
@@ -220,7 +261,19 @@ function demoReachAnswer(s: DemoState, path: string, q: URLSearchParams, now: nu
       groups.set(gk, { device: dev, selected, queries: 1, last_seen: r.ts });
     }
   }
-  const devices = [...groups.values()].sort((a, b) => b.queries - a.queries || (a.device < b.device ? -1 : a.device > b.device ? 1 : 0));
+  return [...groups.values()].sort(compareReachDevices);
+}
+
+function demoReachAnswer(s: DemoState, path: string, q: URLSearchParams, now: number): Answer | null {
+  const m = /^\/profiles\/([^/]+)\/reach$/.exec(path);
+  if (!m) return null;
+  const id = decodeURIComponent(m[1]);
+  if (!s.profiles.some((p) => p.id === id)) return notFound("profile");
+  const scope = demoScope(q, now);
+
+  // Compute historical reach from `s.logs` (mirroring core `logs::protection::{reach, by_reason}`),
+  // independent of live client/default config edits.
+  const devices = collectDemoReachGroups(s.logs, id, scope.inScope);
   const perReason = new Map<string, Set<string>>();
   const allDevices = new Set<string>();
   for (const row of devices) {

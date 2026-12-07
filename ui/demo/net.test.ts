@@ -226,41 +226,18 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
       { name: "mapped-lan", macs: [], source_ips: ["::ffff:192.168.1.0/120"], profile: "kids", tags: [], position: 0 },
       { name: "v4-lan", macs: [], source_ips: ["192.168.2.0/24"], profile: "kids", tags: [], position: 1 },
     ];
-    state.devices = [
-      {
-        key: "192.168.1.5",
-        mac: null,
-        macs: [],
-        addresses: ["192.168.1.5"],
-        edge: "e-home",
-        queries: 1,
-        blocked: 0,
-        last_seen: "2026-11-25T00:00:00Z",
-        configured: { profile: null, reason: "none", client: null },
-      },
-      {
-        key: "::ffff:192.168.2.5",
-        mac: null,
-        macs: [],
-        addresses: ["::ffff:192.168.2.5"],
-        edge: "e-home",
-        queries: 1,
-        blocked: 0,
-        last_seen: "2026-11-25T00:00:00Z",
-        configured: { profile: null, reason: "none", client: null },
-      },
-      {
-        key: "::ffff:192.168.1.9",
-        mac: null,
-        macs: [],
-        addresses: ["::ffff:192.168.1.9"],
-        edge: "e-home",
-        queries: 1,
-        blocked: 0,
-        last_seen: "2026-11-25T00:00:00Z",
-        configured: { profile: null, reason: "none", client: null },
-      },
-    ];
+    const rawDevice = (key: string) => ({
+      key,
+      mac: null,
+      macs: [],
+      addresses: [key],
+      edge: "e-home",
+      queries: 1,
+      blocked: 0,
+      last_seen: "2026-11-25T00:00:00Z",
+      configured: { profile: null, reason: "none" as const, client: null },
+    });
+    state.devices = ["192.168.1.5", "::ffff:192.168.2.5", "::ffff:192.168.1.9"].map(rawDevice);
     const items = (
       handle(state, "GET", "/devices", new URLSearchParams(), undefined).body as {
         items: { key: string; name?: string | null; client?: string | null; configured: { profile?: string | null; reason: string; client?: string | null } }[];

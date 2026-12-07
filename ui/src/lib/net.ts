@@ -60,6 +60,18 @@ function parseV4(a: string): number | null {
   return n;
 }
 
+function expandEmbeddedV4(halves: string[], head: string[], tail: string[]): boolean {
+  let lastList: string[] | null = head;
+  if (halves.length === 2) lastList = tail.length > 0 ? tail : null;
+  const lastSeg = lastList && lastList.length > 0 ? lastList[lastList.length - 1] : undefined;
+  if (!lastList || lastSeg === undefined || !lastSeg.includes(".")) return true;
+  lastList.pop();
+  const v4 = parseV4(lastSeg);
+  if (v4 === null) return false;
+  lastList.push(((v4 >>> 16) & 0xffff).toString(16), (v4 & 0xffff).toString(16));
+  return true;
+}
+
 function parseV6(a: string): bigint | null {
   if (!/^[0-9a-f:.]+$/i.test(a) || !a.includes(":")) return null;
   const halves = a.split("::");
@@ -67,17 +79,12 @@ function parseV6(a: string): bigint | null {
   const head = halves[0] ? halves[0].split(":") : [];
   const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
   // Optional embedded IPv4 is only valid in the final segment (never before `::`).
-  const lastList = halves.length === 2 ? (tail.length > 0 ? tail : null) : head;
-  const lastSeg = lastList && lastList.length > 0 ? lastList[lastList.length - 1] : undefined;
-  if (lastList && lastSeg !== undefined && lastSeg.includes(".")) {
-    lastList.pop();
-    const v4 = parseV4(lastSeg);
-    if (v4 === null) return null;
-    lastList.push(((v4 >>> 16) & 0xffff).toString(16), (v4 & 0xffff).toString(16));
-  }
+  if (!expandEmbeddedV4(halves, head, tail)) return null;
   const missing = 8 - head.length - tail.length;
-  if (halves.length === 1 ? head.length !== 8 : missing < 1) return null;
-  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...tail];
+  const invalidLength = halves.length === 1 ? head.length !== 8 : missing < 1;
+  if (invalidLength) return null;
+  const zeros = halves.length === 2 ? Array<string>(missing).fill("0") : [];
+  const groups = [...head, ...zeros, ...tail];
   let n = 0n;
   for (const g of groups) {
     if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
@@ -114,6 +121,25 @@ export function parseIp(address: string): ParsedIp | null {
   return parseIpExact(address.trim());
 }
 
+function parseV4RangeRaw(v4: number, len: string | undefined): ParsedRange | null {
+  // Matches ipnet 2.12.3 `read_ipv4_net`: `read_number(10, 2, 33)` (accepts `/08`, `/00`; rejects `/024`, `/000`).
+  if (len !== undefined && !/^\d{1,2}$/.test(len)) return null;
+  const bits = len === undefined ? 32 : Number(len);
+  if (bits > 32) return null;
+  const network = bits === 0 ? 0 : (v4 & ((0xffffffff << (32 - bits)) >>> 0)) >>> 0;
+  return { family: 4, network, prefixLen: bits, key: `4:${network}/${bits}` };
+}
+
+function parseV6RangeRaw(v6: bigint, len: string | undefined): ParsedRange | null {
+  // Matches ipnet 2.12.3 `read_ipv6_net`: `read_number(10, 3, 129)` (accepts `/064`, `/000`; rejects `/0064`, `/0000`).
+  if (len !== undefined && !/^\d{1,3}$/.test(len)) return null;
+  const bits = len === undefined ? 128 : Number(len);
+  if (bits > 128) return null;
+  const shift = BigInt(128 - bits);
+  const network = bits === 0 ? 0n : (v6 >> shift) << shift;
+  return { family: 6, network, prefixLen: bits, key: `6:${network}/${bits}` };
+}
+
 /**
  * Parses a CIDR prefix or bare IP address WITHOUT trimming or folding IPv4-mapped IPv6 to IPv4,
  * matching Rust `str::parse::<ipnet::IpNet>()` / `str::parse::<IpAddr>()` in core `logs::query::devices`.
@@ -124,24 +150,9 @@ export function parseRangeRaw(range: string): ParsedRange | null {
   const [addr = "", len] = parts;
   if (!addr) return null;
   const v4 = parseV4(addr);
-  if (v4 !== null) {
-    // Matches ipnet 2.12.3 `read_ipv4_net`: `read_number(10, 2, 33)` (accepts `/08`, `/00`; rejects `/024`, `/000`).
-    if (len !== undefined && !/^\d{1,2}$/.test(len)) return null;
-    const bits = len === undefined ? 32 : Number(len);
-    if (bits > 32) return null;
-    const network = bits === 0 ? 0 : (v4 & ((0xffffffff << (32 - bits)) >>> 0)) >>> 0;
-    return { family: 4, network, prefixLen: bits, key: `4:${network}/${bits}` };
-  }
+  if (v4 !== null) return parseV4RangeRaw(v4, len);
   const v6 = parseV6(addr);
-  if (v6 !== null) {
-    // Matches ipnet 2.12.3 `read_ipv6_net`: `read_number(10, 3, 129)` (accepts `/064`, `/000`; rejects `/0064`, `/0000`).
-    if (len !== undefined && !/^\d{1,3}$/.test(len)) return null;
-    const bits = len === undefined ? 128 : Number(len);
-    if (bits > 128) return null;
-    const shift = BigInt(128 - bits);
-    const network = bits === 0 ? 0n : (v6 >> shift) << shift;
-    return { family: 6, network, prefixLen: bits, key: `6:${network}/${bits}` };
-  }
+  if (v6 !== null) return parseV6RangeRaw(v6, len);
   return null;
 }
 
@@ -219,7 +230,8 @@ export function compareParsedIp(a: ParsedIp, b: ParsedIp): number {
   if (a.family !== b.family) return a.family - b.family;
   if (a.family === 4) return a.value - (b.value as number);
   const bv = b.value as bigint;
-  return a.value < bv ? -1 : a.value > bv ? 1 : 0;
+  if (a.value < bv) return -1;
+  return a.value > bv ? 1 : 0;
 }
 
 export interface V4Interval {
@@ -292,7 +304,9 @@ export function isAllNativeV6(intervals: readonly V6Interval[]): boolean {
 /** Closed `[lo, hi]` interval for an IPv4 `ParsedRange`. */
 export function v4IntervalOf(r: ParsedRange): V4Interval {
   const lo = typeof r.network === "number" ? r.network : Number(r.network);
-  const hostMask = r.prefixLen === 0 ? 0xffffffff : r.prefixLen === 32 ? 0 : 0xffffffff >>> r.prefixLen;
+  let hostMask = 0xffffffff >>> r.prefixLen;
+  if (r.prefixLen === 0) hostMask = 0xffffffff;
+  else if (r.prefixLen === 32) hostMask = 0;
   return { lo, hi: lo + hostMask };
 }
 
@@ -308,79 +322,67 @@ export function v6NativeIntervalsOf(r: ParsedRange): V6Interval[] {
   return excludeMappedV6([v6IntervalOf(r)]);
 }
 
-/** Coalesces overlapping and adjacent IPv4 intervals into sorted, disjoint intervals, preserving object identity for unmerged entries. */
-export function mergeV4Intervals(intervals: readonly V4Interval[]): V4Interval[] {
+interface IntervalRange<V extends number | bigint> {
+  lo: V;
+  hi: V;
+}
+
+function compareIntervalOrder<V extends number | bigint>(a: IntervalRange<V>, b: IntervalRange<V>): number {
+  if (a.lo < b.lo) return -1;
+  if (a.lo > b.lo) return 1;
+  if (a.hi < b.hi) return -1;
+  return a.hi > b.hi ? 1 : 0;
+}
+
+function pushMergedInterval<V extends number | bigint>(
+  out: IntervalRange<V>[],
+  iv: IntervalRange<V>,
+  lastOwned: boolean,
+  inc: (v: V) => V,
+): boolean {
+  const last = out[out.length - 1];
+  if (!last || iv.lo > inc(last.hi)) {
+    out.push(iv);
+    return false;
+  }
+  if (iv.hi <= last.hi) return lastOwned;
+  if (lastOwned) {
+    last.hi = iv.hi;
+    return true;
+  }
+  out[out.length - 1] = { lo: last.lo, hi: iv.hi };
+  return true;
+}
+
+function mergeGenericIntervals<V extends number | bigint>(
+  intervals: readonly IntervalRange<V>[],
+  inc: (v: V) => V,
+): IntervalRange<V>[] {
   if (intervals.length <= 1) return intervals.slice();
-  const sorted = intervals.slice().sort((a, b) => a.lo - b.lo || a.hi - b.hi);
+  const sorted = intervals.slice().sort(compareIntervalOrder);
   const first = sorted[0];
   if (!first) return [];
-  const out: V4Interval[] = [first];
+  const out: IntervalRange<V>[] = [first];
   let lastOwned = false;
   for (let i = 1; i < sorted.length; i++) {
     const cur = sorted[i];
-    const last = out[out.length - 1];
-    if (!cur || !last) continue;
-    if (cur.lo <= last.hi + 1) {
-      if (cur.hi > last.hi) {
-        if (lastOwned) {
-          last.hi = cur.hi;
-        } else {
-          out[out.length - 1] = { lo: last.lo, hi: cur.hi };
-          lastOwned = true;
-        }
-      }
-    } else {
-      out.push(cur);
-      lastOwned = false;
-    }
+    if (cur) lastOwned = pushMergedInterval(out, cur, lastOwned, inc);
   }
   return out;
+}
+
+/** Coalesces overlapping and adjacent IPv4 intervals into sorted, disjoint intervals, preserving object identity for unmerged entries. */
+export function mergeV4Intervals(intervals: readonly V4Interval[]): V4Interval[] {
+  return mergeGenericIntervals(intervals, (v) => v + 1);
 }
 
 /** Coalesces overlapping and adjacent IPv6 intervals into sorted, disjoint intervals, preserving object identity for unmerged entries. */
 export function mergeV6Intervals(intervals: readonly V6Interval[]): V6Interval[] {
-  if (intervals.length <= 1) return intervals.slice();
-  const sorted = intervals.slice().sort((a, b) => (a.lo < b.lo ? -1 : a.lo > b.lo ? 1 : a.hi < b.hi ? -1 : a.hi > b.hi ? 1 : 0));
-  const first = sorted[0];
-  if (!first) return [];
-  const out: V6Interval[] = [first];
-  let lastOwned = false;
-  for (let i = 1; i < sorted.length; i++) {
-    const cur = sorted[i];
-    const last = out[out.length - 1];
-    if (!cur || !last) continue;
-    if (cur.lo <= last.hi + 1n) {
-      if (cur.hi > last.hi) {
-        if (lastOwned) {
-          last.hi = cur.hi;
-        } else {
-          out[out.length - 1] = { lo: last.lo, hi: cur.hi };
-          lastOwned = true;
-        }
-      }
-    } else {
-      out.push(cur);
-      lastOwned = false;
-    }
-  }
-  return out;
+  return mergeGenericIntervals(intervals, (v) => v + 1n);
 }
 
 /** Binary search for the first interval with `hi >= targetLo`. */
-function lowerBoundV4(sorted: readonly V4Interval[], targetLo: number): number {
-  let lo = 0;
-  let hi = sorted.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    const item = sorted[mid];
-    if (item && item.hi < targetLo) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
-/** Binary search for the first IPv6 interval with `hi >= targetLo`. */
-function lowerBoundV6(sorted: readonly V6Interval[], targetLo: bigint): number {
+function lowerBoundInterval<V extends number | bigint>(sorted: readonly IntervalRange<V>[], targetLo: V): number {
   let lo = 0;
   let hi = sorted.length;
   while (lo < hi) {
@@ -393,48 +395,47 @@ function lowerBoundV6(sorted: readonly V6Interval[], targetLo: bigint): number {
 }
 
 export function v4IntervalsContainPoint(sorted: readonly V4Interval[], value: number): boolean {
-  const idx = lowerBoundV4(sorted, value);
+  const idx = lowerBoundInterval(sorted, value);
   const item = sorted[idx];
   return item !== undefined && item.lo <= value && value <= item.hi;
 }
 
 export function v6IntervalsContainPoint(sorted: readonly V6Interval[], value: bigint): boolean {
-  const idx = lowerBoundV6(sorted, value);
+  const idx = lowerBoundInterval(sorted, value);
   const item = sorted[idx];
   return item !== undefined && item.lo <= value && value <= item.hi;
 }
 
 export function v4IntervalsContainRange(sorted: readonly V4Interval[], target: V4Interval): boolean {
-  const idx = lowerBoundV4(sorted, target.lo);
+  const idx = lowerBoundInterval(sorted, target.lo);
   const item = sorted[idx];
   return item !== undefined && item.lo <= target.lo && item.hi >= target.hi;
 }
 
 export function v6IntervalsContainRange(sorted: readonly V6Interval[], target: V6Interval): boolean {
-  const idx = lowerBoundV6(sorted, target.lo);
+  const idx = lowerBoundInterval(sorted, target.lo);
   const item = sorted[idx];
   return item !== undefined && item.lo <= target.lo && item.hi >= target.hi;
 }
 
-export function v4IntervalsIntersect(a: readonly V4Interval[], b: readonly V4Interval[]): boolean {
+function smallIntersectsLarge<V extends number | bigint>(
+  small: readonly IntervalRange<V>[],
+  large: readonly IntervalRange<V>[],
+): boolean {
+  for (const x of small) {
+    const y = large[lowerBoundInterval(large, x.lo)];
+    if (y && y.lo <= x.hi) return true;
+  }
+  return false;
+}
+
+function intervalsIntersectGeneric<V extends number | bigint>(
+  a: readonly IntervalRange<V>[],
+  b: readonly IntervalRange<V>[],
+): boolean {
   if (a.length === 0 || b.length === 0) return false;
-  // When one side is much smaller, binary-search each element of the smaller side into the larger.
-  if (a.length * 8 < b.length) {
-    for (const x of a) {
-      const idx = lowerBoundV4(b, x.lo);
-      const y = b[idx];
-      if (y && y.lo <= x.hi) return true;
-    }
-    return false;
-  }
-  if (b.length * 8 < a.length) {
-    for (const y of b) {
-      const idx = lowerBoundV4(a, y.lo);
-      const x = a[idx];
-      if (x && x.lo <= y.hi) return true;
-    }
-    return false;
-  }
+  if (a.length * 8 < b.length) return smallIntersectsLarge(a, b);
+  if (b.length * 8 < a.length) return smallIntersectsLarge(b, a);
   let i = 0;
   let j = 0;
   while (i < a.length && j < b.length) {
@@ -448,35 +449,60 @@ export function v4IntervalsIntersect(a: readonly V4Interval[], b: readonly V4Int
   return false;
 }
 
+export function v4IntervalsIntersect(a: readonly V4Interval[], b: readonly V4Interval[]): boolean {
+  return intervalsIntersectGeneric(a, b);
+}
+
 export function v6IntervalsIntersect(a: readonly V6Interval[], b: readonly V6Interval[]): boolean {
-  if (a.length === 0 || b.length === 0) return false;
-  if (a.length * 8 < b.length) {
-    for (const x of a) {
-      const idx = lowerBoundV6(b, x.lo);
-      const y = b[idx];
-      if (y && y.lo <= x.hi) return true;
+  return intervalsIntersectGeneric(a, b);
+}
+
+function splitSingleInterval<V extends number | bigint>(
+  r: IntervalRange<V>,
+  sub: readonly IntervalRange<V>[],
+  startJ: number,
+  inc: (v: V) => V,
+  dec: (v: V) => V,
+  admitted: IntervalRange<V>[],
+  remaining: IntervalRange<V>[],
+): number {
+  let j = startJ;
+  let curLo = r.lo;
+  const curHi = r.hi;
+  while (j < sub.length) {
+    const s = sub[j];
+    if (!s || s.lo > curHi) break;
+    if (s.hi < curLo) {
+      j++;
+      continue;
     }
-    return false;
+    if (s.lo > curLo) remaining.push({ lo: curLo, hi: dec(s.lo) });
+    admitted.push({ lo: s.lo > curLo ? s.lo : curLo, hi: s.hi < curHi ? s.hi : curHi });
+    if (s.hi >= curHi) return j;
+    curLo = inc(s.hi);
+    j++;
   }
-  if (b.length * 8 < a.length) {
-    for (const y of b) {
-      const idx = lowerBoundV6(a, y.lo);
-      const x = a[idx];
-      if (x && x.lo <= y.hi) return true;
-    }
-    return false;
+  remaining.push({ lo: curLo, hi: curHi });
+  return j;
+}
+
+function splitGenericIntervals<V extends number | bigint>(
+  rem: readonly IntervalRange<V>[],
+  sub: readonly IntervalRange<V>[],
+  inc: (v: V) => V,
+  dec: (v: V) => V,
+): { intersected: boolean; admitted: IntervalRange<V>[]; remaining: IntervalRange<V>[] } {
+  const firstRem = rem[0];
+  if (!firstRem || sub.length === 0) {
+    return { intersected: false, admitted: [], remaining: rem.slice() };
   }
-  let i = 0;
-  let j = 0;
-  while (i < a.length && j < b.length) {
-    const x = a[i];
-    const y = b[j];
-    if (!x || !y) break;
-    if (x.hi < y.lo) i++;
-    else if (y.hi < x.lo) j++;
-    else return true;
+  const admitted: IntervalRange<V>[] = [];
+  const remaining: IntervalRange<V>[] = [];
+  let j = lowerBoundInterval(sub, firstRem.lo);
+  for (const r of rem) {
+    j = splitSingleInterval(r, sub, j, inc, dec, admitted, remaining);
   }
-  return false;
+  return { intersected: admitted.length > 0, admitted, remaining };
 }
 
 /**
@@ -487,45 +513,7 @@ export function v4SplitIntervals(
   rem: readonly V4Interval[],
   sub: readonly V4Interval[],
 ): { intersected: boolean; admitted: V4Interval[]; remaining: V4Interval[] } {
-  const firstRem = rem[0];
-  if (!firstRem || sub.length === 0) {
-    return { intersected: false, admitted: [], remaining: rem.slice() };
-  }
-  const admitted: V4Interval[] = [];
-  const remaining: V4Interval[] = [];
-  let j = lowerBoundV4(sub, firstRem.lo);
-  for (let i = 0; i < rem.length; i++) {
-    const r = rem[i];
-    if (!r) continue;
-    let curLo = r.lo;
-    const curHi = r.hi;
-    let exhausted = false;
-    while (j < sub.length) {
-      const s = sub[j];
-      if (!s) break;
-      if (s.hi < curLo) {
-        j++;
-        continue;
-      }
-      if (s.lo > curHi) break;
-      if (s.lo > curLo) {
-        remaining.push({ lo: curLo, hi: s.lo - 1 });
-      }
-      const ovLo = s.lo > curLo ? s.lo : curLo;
-      const ovHi = s.hi < curHi ? s.hi : curHi;
-      admitted.push({ lo: ovLo, hi: ovHi });
-      if (s.hi >= curHi) {
-        exhausted = true;
-        break;
-      }
-      curLo = s.hi + 1;
-      j++;
-    }
-    if (!exhausted) {
-      remaining.push({ lo: curLo, hi: curHi });
-    }
-  }
-  return { intersected: admitted.length > 0, admitted, remaining };
+  return splitGenericIntervals(rem, sub, (v) => v + 1, (v) => v - 1);
 }
 
 /** IPv6 counterpart of `v4SplitIntervals`. */
@@ -533,139 +521,60 @@ export function v6SplitIntervals(
   rem: readonly V6Interval[],
   sub: readonly V6Interval[],
 ): { intersected: boolean; admitted: V6Interval[]; remaining: V6Interval[] } {
-  const firstRem = rem[0];
-  if (!firstRem || sub.length === 0) {
-    return { intersected: false, admitted: [], remaining: rem.slice() };
+  return splitGenericIntervals(rem, sub, (v) => v + 1n, (v) => v - 1n);
+}
+
+function appendTailIntervals<V extends number | bigint>(
+  out: IntervalRange<V>[],
+  src: readonly IntervalRange<V>[],
+  start: number,
+  lastOwned: boolean,
+  inc: (v: V) => V,
+): boolean {
+  let owned = lastOwned;
+  for (let idx = start; idx < src.length; idx++) {
+    const item = src[idx];
+    if (item) owned = pushMergedInterval(out, item, owned, inc);
   }
-  const admitted: V6Interval[] = [];
-  const remaining: V6Interval[] = [];
-  let j = lowerBoundV6(sub, firstRem.lo);
-  for (let i = 0; i < rem.length; i++) {
-    const r = rem[i];
-    if (!r) continue;
-    let curLo = r.lo;
-    const curHi = r.hi;
-    let exhausted = false;
-    while (j < sub.length) {
-      const s = sub[j];
-      if (!s) break;
-      if (s.hi < curLo) {
-        j++;
-        continue;
-      }
-      if (s.lo > curHi) break;
-      if (s.lo > curLo) {
-        remaining.push({ lo: curLo, hi: s.lo - 1n });
-      }
-      const ovLo = s.lo > curLo ? s.lo : curLo;
-      const ovHi = s.hi < curHi ? s.hi : curHi;
-      admitted.push({ lo: ovLo, hi: ovHi });
-      if (s.hi >= curHi) {
-        exhausted = true;
-        break;
-      }
-      curLo = s.hi + 1n;
+  return owned;
+}
+
+function unionSortedGeneric<V extends number | bigint>(
+  a: readonly IntervalRange<V>[],
+  b: readonly IntervalRange<V>[],
+  inc: (v: V) => V,
+): IntervalRange<V>[] {
+  if (a.length === 0) return b.slice();
+  if (b.length === 0) return a.slice();
+  const out: IntervalRange<V>[] = [];
+  let lastOwned = false;
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const x = a[i];
+    const y = b[j];
+    if (!x || !y) break;
+    if (x.lo <= y.lo) {
+      lastOwned = pushMergedInterval(out, x, lastOwned, inc);
+      i++;
+    } else {
+      lastOwned = pushMergedInterval(out, y, lastOwned, inc);
       j++;
     }
-    if (!exhausted) {
-      remaining.push({ lo: curLo, hi: curHi });
-    }
   }
-  return { intersected: admitted.length > 0, admitted, remaining };
+  lastOwned = appendTailIntervals(out, a, i, lastOwned, inc);
+  appendTailIntervals(out, b, j, lastOwned, inc);
+  return out;
 }
 
 /** Merges and coalesces two already-sorted disjoint IPv4 interval lists in `O(|a| + |b|)`, preserving unmerged interval object identity. */
 export function v4UnionSorted(a: readonly V4Interval[], b: readonly V4Interval[]): V4Interval[] {
-  if (a.length === 0) return b.slice();
-  if (b.length === 0) return a.slice();
-  const out: V4Interval[] = [];
-  let lastOwned = false;
-  let i = 0;
-  let j = 0;
-  const push = (iv: V4Interval) => {
-    const last = out[out.length - 1];
-    if (last && iv.lo <= last.hi + 1) {
-      if (iv.hi > last.hi) {
-        if (lastOwned) {
-          last.hi = iv.hi;
-        } else {
-          out[out.length - 1] = { lo: last.lo, hi: iv.hi };
-          lastOwned = true;
-        }
-      }
-    } else {
-      out.push(iv);
-      lastOwned = false;
-    }
-  };
-  while (i < a.length && j < b.length) {
-    const x = a[i];
-    const y = b[j];
-    if (!x || !y) break;
-    if (x.lo <= y.lo) {
-      push(x);
-      i++;
-    } else {
-      push(y);
-      j++;
-    }
-  }
-  while (i < a.length) {
-    const x = a[i++];
-    if (x) push(x);
-  }
-  while (j < b.length) {
-    const y = b[j++];
-    if (y) push(y);
-  }
-  return out;
+  return unionSortedGeneric(a, b, (v) => v + 1);
 }
 
 /** Merges and coalesces two already-sorted disjoint IPv6 interval lists in `O(|a| + |b|)`, preserving unmerged interval object identity. */
 export function v6UnionSorted(a: readonly V6Interval[], b: readonly V6Interval[]): V6Interval[] {
-  if (a.length === 0) return b.slice();
-  if (b.length === 0) return a.slice();
-  const out: V6Interval[] = [];
-  let lastOwned = false;
-  let i = 0;
-  let j = 0;
-  const push = (iv: V6Interval) => {
-    const last = out[out.length - 1];
-    if (last && iv.lo <= last.hi + 1n) {
-      if (iv.hi > last.hi) {
-        if (lastOwned) {
-          last.hi = iv.hi;
-        } else {
-          out[out.length - 1] = { lo: last.lo, hi: iv.hi };
-          lastOwned = true;
-        }
-      }
-    } else {
-      out.push(iv);
-      lastOwned = false;
-    }
-  };
-  while (i < a.length && j < b.length) {
-    const x = a[i];
-    const y = b[j];
-    if (!x || !y) break;
-    if (x.lo <= y.lo) {
-      push(x);
-      i++;
-    } else {
-      push(y);
-      j++;
-    }
-  }
-  while (i < a.length) {
-    const x = a[i++];
-    if (x) push(x);
-  }
-  while (j < b.length) {
-    const y = b[j++];
-    if (y) push(y);
-  }
-  return out;
+  return unionSortedGeneric(a, b, (v) => v + 1n);
 }
 
 /**

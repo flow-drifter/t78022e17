@@ -57,13 +57,85 @@ export interface Consumer {
 }
 
 export type Consumers =
-  | { state: "known"; items: Consumer[]; /** Set when the source list was truncated/incomplete (e.g. core's 5,000-device cap). */ incomplete?: string }
+  | {
+      state: "known";
+      items: Consumer[];
+      /** Objects whose effect could not be confirmed (e.g. unread admission data), shown separately from confirmed changes. */
+      possible?: Consumer[];
+      /** Set when the source list was truncated/incomplete (e.g. core's 5,000-device cap). */
+      incomplete?: string;
+    }
   /** Still being read. The action waits. */
   | { state: "loading" }
   /** Could not be read: the dialog says so, and the action is still possible, knowingly. */
   | { state: "unknown"; why: string };
 
 const SHOWN = 8;
+
+function ConsumerList({ items, label }: { items: readonly Consumer[]; label: string }) {
+  return (
+    <ul className="mt-1 max-h-56 space-y-1 overflow-y-auto" aria-label={label}>
+      {items.slice(0, SHOWN).map((c) => (
+        <li key={`${c.kind}:${c.label}`} className="flex flex-wrap items-baseline gap-x-1.5">
+          <span className="text-small text-muted-foreground">{c.kind}</span>
+          {c.to ? (
+            <Link to={c.to} params={c.params as never} search={c.search as never} className="font-medium underline underline-offset-2">
+              <SafeText>{c.label}</SafeText>
+            </Link>
+          ) : (
+            <span className="font-medium">
+              <SafeText>{c.label}</SafeText>
+            </span>
+          )}
+          {c.effect && <span className="text-small">{c.effect}</span>}
+        </li>
+      ))}
+      {items.length > SHOWN && <li className="text-small text-muted-foreground">and {items.length - SHOWN} more</li>}
+    </ul>
+  );
+}
+
+function KnownConsumersBody({
+  items,
+  possible,
+  incomplete,
+  none,
+}: {
+  items: readonly Consumer[];
+  possible: readonly Consumer[];
+  incomplete: string | undefined;
+  none: string;
+}) {
+  const atLeastConfirmed = Boolean(incomplete) || possible.length > 0;
+  const confirmedNoun = items.length === 1 ? "other object:" : "other objects:";
+  const possibleNoun = possible.length === 1 ? "other object" : "other objects";
+  const possiblePrefix = items.length > 0 ? "May also affect" : "May affect";
+  const possibleAtLeast = incomplete ? " at least" : "";
+  return (
+    <>
+      {items.length === 0 && possible.length === 0 && <p className="text-muted-foreground">{none}</p>}
+      {items.length > 0 && (
+        <div>
+          <p className="font-medium">
+            {`${atLeastConfirmed ? "This affects at least" : "This affects"} ${items.length} ${confirmedNoun}`}
+          </p>
+          <ConsumerList items={items} label="Affected objects" />
+        </div>
+      )}
+      {possible.length > 0 && (
+        <div>
+          <p className="font-medium text-muted-foreground">
+            {`${possiblePrefix}${possibleAtLeast} ${possible.length} ${possibleNoun} (admission is not fully known yet):`}
+          </p>
+          <ConsumerList items={possible} label="Possibly affected objects" />
+        </div>
+      )}
+      {incomplete && (
+        <p className="rounded-md border border-attention/50 bg-attention-surface p-2 text-small text-attention-foreground">{incomplete}</p>
+      )}
+    </>
+  );
+}
 
 /**
  * Confirms a delete, a rename or another change to something other objects use, listing what
@@ -94,7 +166,6 @@ export function ConfirmImpact({
   destructive?: boolean;
   onConfirm: () => void;
 }) {
-  const items = consumers.state === "known" ? consumers.items : [];
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent data-slot="confirm-impact">
@@ -109,42 +180,13 @@ export function ConfirmImpact({
                   What uses it could not be read ({consumers.why}), so the effect on other objects is not known. You can still go on.
                 </p>
               )}
-              {consumers.state === "known" &&
-                (items.length === 0 ? (
-                  <p className="text-muted-foreground">{none}</p>
-                ) : (
-                  <div>
-                    <p className="font-medium">
-                      {consumers.incomplete
-                        ? items.length === 1
-                          ? "This affects at least 1 other object:"
-                          : `This affects at least ${items.length} other objects:`
-                        : items.length === 1
-                          ? "This affects 1 other object:"
-                          : `This affects ${items.length} other objects:`}
-                    </p>
-                    <ul className="mt-1 max-h-56 space-y-1 overflow-y-auto" aria-label="Affected objects">
-                      {items.slice(0, SHOWN).map((c) => (
-                        <li key={`${c.kind}:${c.label}`} className="flex flex-wrap items-baseline gap-x-1.5">
-                          <span className="text-small text-muted-foreground">{c.kind}</span>
-                          {c.to ? (
-                            <Link to={c.to} params={c.params as never} search={c.search as never} className="font-medium underline underline-offset-2">
-                              <SafeText>{c.label}</SafeText>
-                            </Link>
-                          ) : (
-                            <span className="font-medium">
-                              <SafeText>{c.label}</SafeText>
-                            </span>
-                          )}
-                          {c.effect && <span className="text-small">{c.effect}</span>}
-                        </li>
-                      ))}
-                      {items.length > SHOWN && <li className="text-small text-muted-foreground">and {items.length - SHOWN} more</li>}
-                    </ul>
-                  </div>
-                ))}
-              {consumers.state === "known" && consumers.incomplete && (
-                <p className="rounded-md border border-attention/50 bg-attention-surface p-2 text-small text-attention-foreground">{consumers.incomplete}</p>
+              {consumers.state === "known" && (
+                <KnownConsumersBody
+                  items={consumers.items}
+                  possible={consumers.possible ?? []}
+                  incomplete={consumers.incomplete}
+                  none={none}
+                />
               )}
             </div>
           </AlertDialogDescription>

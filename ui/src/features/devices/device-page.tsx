@@ -42,6 +42,7 @@ import {
   rangeMatchesForIp,
   resolveDeviceIdentityNaming,
   retainedLoggedClient,
+  type ConfiguredSlotInputs,
   type DeviceIdentityNaming,
   type Protection,
   type ProtectionVariation,
@@ -117,6 +118,12 @@ function formatIdentityLabels(labels: readonly string[]): string {
   return hidden > 0 ? `${shown.join(", ")} and ${hidden} more` : shown.join(", ");
 }
 
+function variationAxisPhrase(by: "mac" | "address" | "mac_and_address"): string {
+  if (by === "mac") return "MAC address";
+  if (by === "address") return "source address";
+  return "MAC and source address";
+}
+
 function IdentityClientEntry({
   naming,
   loading,
@@ -130,15 +137,9 @@ function IdentityClientEntry({
   if (loading || !naming) return <>Reading…</>;
   if (naming.kind === "none") return <>None</>;
   if (naming.kind === "single") return <ClientLink name={naming.entry.name ?? ""} />;
-  const prefix =
-    naming.by === "mac"
-      ? "Depends on MAC address: "
-      : naming.by === "address"
-        ? "Depends on source address: "
-        : "Depends on MAC and source address: ";
   return (
     <span>
-      {prefix}
+      {`Depends on ${variationAxisPhrase(naming.by)}: `}
       {naming.entries.map((item, idx) => (
         <React.Fragment key={item.entry ? `c:${item.entry.name ?? idx}` : "none"}>
           {idx > 0 && "; "}
@@ -150,49 +151,348 @@ function IdentityClientEntry({
   );
 }
 
+function describeVariationSlotOutcome(o: SelectionOutcome): React.ReactNode {
+  if (o.source === "client" && o.profileId && o.profileClient) {
+    return (
+      <>
+        profile <ProfileLink id={o.profileId} /> (from <ClientLink name={o.profileClient.entry.name ?? ""} />)
+      </>
+    );
+  }
+  if (o.source === "default" && o.profileId) {
+    return (
+      <>
+        the default profile (<ProfileLink id={o.profileId} />)
+      </>
+    );
+  }
+  if (o.source === "unknown") {
+    if (o.unknownCause === "networks") return <>not known yet (networks unread)</>;
+    if (o.unknownCause === "address") return <>depends on source address</>;
+    if (o.unknownCause === "mac") return <>depends on MAC address</>;
+    return <>not known yet</>;
+  }
+  return <>no profile (refused)</>;
+}
+
 function DescribeVariationClause({ variation }: { variation: ProtectionVariation }) {
-  const describeSlotOutcome = (o: SelectionOutcome): React.ReactNode => {
-    if (o.source === "client" && o.profileId && o.profileClient) {
-      return (
-        <>
-          profile <ProfileLink id={o.profileId} /> (from <ClientLink name={o.profileClient.entry.name ?? ""} />)
-        </>
-      );
-    }
-    if (o.source === "default" && o.profileId) {
-      return (
-        <>
-          the default profile (<ProfileLink id={o.profileId} />)
-        </>
-      );
-    }
-    if (o.source === "unknown") {
-      if (o.unknownCause === "networks") return <>not known yet (networks unread)</>;
-      if (o.unknownCause === "address") return <>depends on source address</>;
-      if (o.unknownCause === "mac") return <>depends on MAC address</>;
-      return <>not known yet</>;
-    }
-    return <>no profile (refused)</>;
-  };
-  const groups = new Map<string, { outcome: SelectionOutcome; labels: string[] }>();
+  const groups = new Map<string, { key: string; outcome: SelectionOutcome; labels: string[] }>();
   for (const item of variation.outcomes) {
     const k = `${item.outcome.source}\0${item.outcome.profileId ?? ""}\0${item.outcome.profileClient?.entry.name ?? ""}\0${item.outcome.unknownCause ?? ""}\0${item.outcome.unknownProfile ?? ""}`;
     const existing = groups.get(k);
     const lbl = item.label ?? "default";
     if (existing) existing.labels.push(lbl);
-    else groups.set(k, { outcome: item.outcome, labels: [lbl] });
+    else groups.set(k, { key: k, outcome: item.outcome, labels: [lbl] });
   }
   const list = [...groups.values()];
   return (
     <>
       {list.map((g, idx) => (
-        <React.Fragment key={idx}>
+        <React.Fragment key={g.key}>
           {idx > 0 && "; "}
           <SafeText mono>{formatIdentityLabels(g.labels)}</SafeText>{" "}
-          {g.labels.length === 1 ? "gets" : "get"} {describeSlotOutcome(g.outcome)}
+          {g.labels.length === 1 ? "gets" : "get"} {describeVariationSlotOutcome(g.outcome)}
         </React.Fragment>
       ))}
     </>
+  );
+}
+
+type NonUseReason = "missing" | "denied" | "mismatch" | "unknown_address" | "unknown_networks" | "unknown_mac" | "unknown";
+
+interface NonUseContext {
+  profileIds: ReadonlySet<string>;
+  admissions: CompiledAdmissions | null;
+  primaryMac: string | null;
+  lastIp: ReturnType<typeof lastIpOf>;
+  allowUnconfiguredMac: boolean;
+  networksFailed: boolean;
+}
+
+function checkNonUse(profileId: string, ctx: NonUseContext): NonUseReason {
+  if (!ctx.profileIds.has(profileId)) return "missing";
+  if (!ctx.admissions) return "denied";
+  const res = ctx.admissions.check(profileId, ctx.primaryMac, ctx.lastIp, { allowUnconfiguredMac: ctx.allowUnconfiguredMac });
+  if (res.status === "denied") return "denied";
+  if (res.status === "unknown") {
+    if (res.cause === "networks") return "unknown_networks";
+    if (res.cause === "address") return "unknown_address";
+    if (res.cause === "mac") return "unknown_mac";
+    return "unknown";
+  }
+  return ctx.lastIp === null ? "unknown_address" : "mismatch";
+}
+
+function isConditionalReason(reason: NonUseReason): boolean {
+  return reason !== "missing" && reason !== "denied";
+}
+
+function renderReasonText(reason: NonUseReason, networksFailed: boolean): string {
+  if (reason === "missing") return "does not exist";
+  if (reason === "denied") return "does not admit this device";
+  if (reason === "mismatch") return "admits this device by the current configuration preview, which differs from core's last protection snapshot";
+  if (reason === "unknown_address") return "depends on the device's source address (not yet seen)";
+  if (reason === "unknown_networks") {
+    return networksFailed
+      ? "is not known yet because network definitions could not be read"
+      : "is not known yet while network definitions are loading";
+  }
+  if (reason === "unknown_mac") return "depends on the device's MAC address (not recorded)";
+  return "is not known yet";
+}
+
+function describeAssignedReason(entry: ClientDef, ctx: NonUseContext) {
+  const assigned = entry.profile ?? null;
+  if (!assigned) return { conditional: false, reason: null as NonUseReason | null, node: <>names this device but assigns no profile</> };
+  const reason = checkNonUse(assigned, ctx);
+  if (reason === "missing") {
+    return {
+      conditional: false,
+      reason,
+      node: (
+        <>
+          names this device and assigns the profile <SafeText mono>{assigned}</SafeText>, which does not exist
+        </>
+      ),
+    };
+  }
+  if (reason === "denied") {
+    return {
+      conditional: false,
+      reason,
+      node: (
+        <>
+          names this device and assigns the profile <ProfileLink id={assigned} />, which does not admit this device
+        </>
+      ),
+    };
+  }
+  if (reason === "mismatch") {
+    return {
+      conditional: true,
+      reason,
+      node: (
+        <>
+          names this device and assigns the profile <ProfileLink id={assigned} />, which {renderReasonText(reason, ctx.networksFailed)}
+        </>
+      ),
+    };
+  }
+  return {
+    conditional: true,
+    reason,
+    node: (
+      <>
+        names this device and assigns the profile <ProfileLink id={assigned} />, whose admission {renderReasonText(reason, ctx.networksFailed)}
+      </>
+    ),
+  };
+}
+
+function describePassedRange(entry: ClientDef, ctx: NonUseContext): React.ReactNode {
+  const assigned = entry.profile ?? "";
+  const reason = checkNonUse(assigned, ctx);
+  if (reason === "missing") {
+    return (
+      <>
+        <ClientLink name={entry.name ?? ""} /> assigns <SafeText mono>{assigned}</SafeText>, which does not exist
+      </>
+    );
+  }
+  if (reason === "denied") {
+    return (
+      <>
+        <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, which does not admit this device
+      </>
+    );
+  }
+  if (reason === "mismatch") {
+    return (
+      <>
+        <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, which {renderReasonText(reason, ctx.networksFailed)}
+      </>
+    );
+  }
+  return (
+    <>
+      <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, whose admission {renderReasonText(reason, ctx.networksFailed)}
+    </>
+  );
+}
+
+function PassedRangesClause({ entries, ctx }: { entries: readonly ClientDef[]; ctx: NonUseContext }) {
+  if (entries.length === 0) return null;
+  const shown = entries.slice(0, 3);
+  const hidden = entries.length - shown.length;
+  return (
+    <>
+      , and matching source {entries.length === 1 ? "range" : "ranges"}{" "}
+      {shown.map((entry, idx) => (
+        <React.Fragment key={entry.name ?? idx}>
+          {idx > 0 && "; "}
+          {describePassedRange(entry, ctx)}
+        </React.Fragment>
+      ))}
+      {hidden > 0 && ` (and ${hidden} more)`}
+    </>
+  );
+}
+
+function formatRangeFallbackClause(
+  rangeFallback: ReturnType<CompiledAdmissions["checkMissingAddressRangeFallback"]>,
+  networksFailed: boolean,
+): string | null {
+  if (rangeFallback === null) return null;
+  if (rangeFallback.kind === "possible") {
+    return "; once it sends queries from an IP address, a matching source range may supply another profile";
+  }
+  if (rangeFallback.cause === "networks") {
+    const why = networksFailed ? "because network definitions could not be read" : "while network definitions are loading";
+    return `; once it sends queries from an IP address, whether a matching source range supplies another profile is not known yet (${why})`;
+  }
+  return "; once it sends queries from an IP address, whether a matching source range supplies another profile is not known yet";
+}
+
+function DefaultFallbackLead({
+  profileId,
+  conditional,
+  isAddressConditional,
+}: {
+  profileId: string;
+  conditional: boolean;
+  isAddressConditional: boolean;
+}) {
+  if (!conditional) {
+    return (
+      <>
+        By the current configuration it gets the profile <ProfileLink id={profileId} /> because it is the default profile
+      </>
+    );
+  }
+  if (isAddressConditional) {
+    return (
+      <>
+        Without a seen source address, this device currently falls back to the default profile <ProfileLink id={profileId} />
+      </>
+    );
+  }
+  return (
+    <>
+      By the current configuration preview it falls back to the default profile <ProfileLink id={profileId} />, though whether that applies is not fully known yet
+    </>
+  );
+}
+
+function WhyDefaultFallback({
+  p,
+  ctx,
+  noAddress,
+  passedOverRangeEntries,
+}: {
+  p: Protection;
+  ctx: NonUseContext;
+  noAddress: boolean;
+  passedOverRangeEntries: readonly ClientDef[];
+}) {
+  const profileId = p.profileId ?? "";
+  const entryInfo = p.entry ? describeAssignedReason(p.entry, ctx) : null;
+  const anyPassedRangeConditional = passedOverRangeEntries.some((e) => e.profile != null && isConditionalReason(checkNonUse(e.profile, ctx)));
+  const anyPassedRangeUnknownAddress = passedOverRangeEntries.some((e) => e.profile != null && checkNonUse(e.profile, ctx) === "unknown_address");
+  const rangeFallback =
+    noAddress && ctx.admissions
+      ? ctx.admissions.checkMissingAddressRangeFallback(ctx.primaryMac, ctx.allowUnconfiguredMac, profileId, undefined)
+      : null;
+  const conditional = (entryInfo?.conditional ?? false) || anyPassedRangeConditional || rangeFallback !== null;
+  const isAddressConditional =
+    entryInfo?.reason === "unknown_address" ||
+    (!entryInfo?.conditional && anyPassedRangeUnknownAddress) ||
+    (!entryInfo?.conditional && !anyPassedRangeConditional && rangeFallback !== null);
+  const rangeFallbackClause = formatRangeFallbackClause(rangeFallback, ctx.networksFailed);
+  return (
+    <p className="text-body">
+      <DefaultFallbackLead profileId={profileId} conditional={conditional} isAddressConditional={isAddressConditional} />
+      {p.entry && entryInfo ? (
+        <>
+          : the client entry <ClientLink name={p.entry.name ?? ""} /> {entryInfo.node}
+          <PassedRangesClause entries={passedOverRangeEntries} ctx={ctx} />
+          {rangeFallbackClause}.
+        </>
+      ) : (
+        <>
+          : no client entry names this device{rangeFallbackClause}.
+        </>
+      )}
+    </p>
+  );
+}
+
+function DefaultNonUseClause({
+  defaultProfile,
+  defaultReason,
+  networksFailed,
+}: {
+  defaultProfile: string | null | undefined;
+  defaultReason: NonUseReason | null;
+  networksFailed: boolean;
+}) {
+  if (!defaultProfile) return <>and no default profile is set</>;
+  if (defaultReason === "missing") {
+    return (
+      <>
+        and the default profile <SafeText mono>{defaultProfile}</SafeText> does not exist
+      </>
+    );
+  }
+  if (defaultReason === "denied") {
+    return (
+      <>
+        and the default profile <ProfileLink id={defaultProfile} /> does not admit this device
+      </>
+    );
+  }
+  if (defaultReason === "mismatch") {
+    return (
+      <>
+        and the default profile <ProfileLink id={defaultProfile} /> {renderReasonText(defaultReason, networksFailed)}
+      </>
+    );
+  }
+  return (
+    <>
+      and admission for the default profile <ProfileLink id={defaultProfile} /> {renderReasonText(defaultReason ?? "unknown", networksFailed)}
+    </>
+  );
+}
+
+function WhyNoProfileWithCandidate({
+  p,
+  ctx,
+  defaultProfile,
+  passedOverRangeEntries,
+}: {
+  p: Protection;
+  ctx: NonUseContext;
+  defaultProfile: string | null | undefined;
+  passedOverRangeEntries: readonly ClientDef[];
+}) {
+  const entryInfo = p.entry ? describeAssignedReason(p.entry, ctx) : null;
+  const defaultReason = defaultProfile ? checkNonUse(defaultProfile, ctx) : null;
+  const anyPassedConditional = passedOverRangeEntries.some((e) => e.profile != null && isConditionalReason(checkNonUse(e.profile, ctx)));
+  const anyConditional = Boolean(entryInfo?.conditional) || (defaultReason !== null && isConditionalReason(defaultReason)) || anyPassedConditional;
+  return (
+    <p className={anyConditional ? "text-body text-muted-foreground" : "text-body text-critical-foreground"}>
+      {anyConditional ? "Whether a profile applies is not fully known yet: " : "No profile applies by the current configuration: "}
+      {p.entry && entryInfo ? (
+        <>
+          the client entry <ClientLink name={p.entry.name ?? ""} /> {entryInfo.node}
+          <PassedRangesClause entries={passedOverRangeEntries} ctx={ctx} />
+        </>
+      ) : (
+        <>no client entry names this device</>
+      )}
+      , <DefaultNonUseClause defaultProfile={defaultProfile} defaultReason={defaultReason} networksFailed={ctx.networksFailed} />.
+      {!anyConditional && " Its queries are refused."}
+    </p>
   );
 }
 
@@ -225,194 +525,29 @@ function Why({
   passedOverRangeEntries: readonly ClientDef[];
 }) {
   const profileIds = React.useMemo(() => new Set(profiles.map((x) => x.id ?? "")), [profiles]);
-  type NonUseReason = "missing" | "denied" | "unknown_address" | "unknown_networks" | "unknown_mac" | "unknown";
-  const checkNonUse = (profileId: string): NonUseReason => {
-    if (!profileIds.has(profileId)) return "missing";
-    if (!admissions) return "denied";
-    const res = admissions.check(profileId, primaryMac, lastIp, { allowUnconfiguredMac });
-    if (res.status === "denied") return "denied";
-    if (res.status === "unknown") {
-      if (res.cause === "networks") return "unknown_networks";
-      if (res.cause === "address") return "unknown_address";
-      if (res.cause === "mac") return "unknown_mac";
-      return "unknown";
-    }
-    return lastIp === null ? "unknown_address" : "denied";
-  };
-  const renderReasonText = (reason: NonUseReason): string => {
-    if (reason === "missing") return "does not exist";
-    if (reason === "denied") return "does not admit this device";
-    if (reason === "unknown_address") return "depends on the device's source address (not yet seen)";
-    if (reason === "unknown_networks") {
-      return networksFailed
-        ? "is not known yet because network definitions could not be read"
-        : "is not known yet while network definitions are loading";
-    }
-    if (reason === "unknown_mac") return "depends on the device's MAC address (not recorded)";
-    return "is not known yet";
-  };
-  const describeAssignedReason = (entry: ClientDef) => {
-    const assigned = entry.profile ?? null;
-    if (!assigned) return { conditional: false, reason: null as NonUseReason | null, node: <>names this device but assigns no profile</> };
-    const reason = checkNonUse(assigned);
-    if (reason === "missing") {
-      return {
-        conditional: false,
-        reason,
-        node: (
-          <>
-            names this device and assigns the profile <SafeText mono>{assigned}</SafeText>, which does not exist
-          </>
-        ),
-      };
-    }
-    if (reason === "denied") {
-      return {
-        conditional: false,
-        reason,
-        node: (
-          <>
-            names this device and assigns the profile <ProfileLink id={assigned} />, which does not admit this device
-          </>
-        ),
-      };
-    }
-    return {
-      conditional: true,
-      reason,
-      node: (
-        <>
-          names this device and assigns the profile <ProfileLink id={assigned} />, whose admission {renderReasonText(reason)}
-        </>
-      ),
-    };
-  };
-  const describePassedRange = (entry: ClientDef) => {
-    const assigned = entry.profile ?? "";
-    const reason = checkNonUse(assigned);
-    if (reason === "missing") {
-      return (
-        <>
-          <ClientLink name={entry.name ?? ""} /> assigns <SafeText mono>{assigned}</SafeText>, which does not exist
-        </>
-      );
-    }
-    if (reason === "denied") {
-      return (
-        <>
-          <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, which does not admit this device
-        </>
-      );
-    }
-    return (
-      <>
-        <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, whose admission {renderReasonText(reason)}
-      </>
-    );
-  };
-  const renderPassedRangesClause = () => {
-    if (passedOverRangeEntries.length === 0) return null;
-    const shown = passedOverRangeEntries.slice(0, 3);
-    const hidden = passedOverRangeEntries.length - shown.length;
-    return (
-      <>
-        , and matching source {passedOverRangeEntries.length === 1 ? "range" : "ranges"}{" "}
-        {shown.map((entry, idx) => (
-          <React.Fragment key={entry.name ?? idx}>
-            {idx > 0 && "; "}
-            {describePassedRange(entry)}
-          </React.Fragment>
-        ))}
-        {hidden > 0 && ` (and ${hidden} more)`}
-      </>
-    );
-  };
+  const ctx: NonUseContext = { profileIds, admissions, primaryMac, lastIp, allowUnconfiguredMac, networksFailed };
 
-  if (p.source === "client" && p.entry && p.profileId)
+  if (p.source === "client" && p.entry && p.profileId) {
     return (
       <p className="text-body">
         By the current configuration it gets the profile <ProfileLink id={p.profileId} /> because the client entry <ClientLink name={p.entry.name ?? ""} />, {MATCHED_BY[p.matchedBy ?? "mac"]}, assigns it.
         {variation && (
           <>
-            {" "}Selection varies by{" "}
-            {variation.by === "mac"
-              ? "MAC address"
-              : variation.by === "address"
-                ? "source address"
-                : "MAC and source address"}
-            : <DescribeVariationClause variation={variation} />.
+            {" "}Selection varies by {variationAxisPhrase(variation.by)}: <DescribeVariationClause variation={variation} />.
           </>
         )}
       </p>
     );
+  }
   if (variation) {
     return (
       <p className="text-body">
-        Protection depends on the device&apos;s{" "}
-        {variation.by === "mac"
-          ? "MAC address"
-          : variation.by === "address"
-            ? "source address"
-            : "MAC and source address"}
-        : <DescribeVariationClause variation={variation} />.
+        Protection depends on the device&apos;s {variationAxisPhrase(variation.by)}: <DescribeVariationClause variation={variation} />.
       </p>
     );
   }
   if (p.source === "default" && p.profileId) {
-    const entryInfo = p.entry ? describeAssignedReason(p.entry) : null;
-    const anyPassedRangeConditional = passedOverRangeEntries.some((e) => {
-      const r = e.profile ? checkNonUse(e.profile) : "denied";
-      return r !== "missing" && r !== "denied";
-    });
-    const rangeFallback =
-      noAddress && admissions
-        ? admissions.checkMissingAddressRangeFallback(primaryMac, allowUnconfiguredMac, p.profileId, undefined)
-        : null;
-    const conditional = (entryInfo?.conditional ?? false) || anyPassedRangeConditional || rangeFallback !== null;
-    const isAddressConditional =
-      entryInfo?.reason === "unknown_address" ||
-      (!entryInfo?.conditional && passedOverRangeEntries.some((e) => e.profile && checkNonUse(e.profile) === "unknown_address")) ||
-      (!entryInfo?.conditional && !anyPassedRangeConditional && rangeFallback !== null);
-    const rangeFallbackClause =
-      rangeFallback === null
-        ? null
-        : rangeFallback.kind === "possible"
-          ? "; once it sends queries from an IP address, a matching source range may supply another profile"
-          : rangeFallback.cause === "networks"
-            ? `; once it sends queries from an IP address, whether a matching source range supplies another profile is not known yet (${
-                networksFailed ? "because network definitions could not be read" : "while network definitions are loading"
-              })`
-            : "; once it sends queries from an IP address, whether a matching source range supplies another profile is not known yet";
-    return (
-      <p className="text-body">
-        {conditional ? (
-          isAddressConditional ? (
-            <>
-              Without a seen source address, this device currently falls back to the default profile <ProfileLink id={p.profileId} />
-            </>
-          ) : (
-            <>
-              By the current configuration preview it falls back to the default profile <ProfileLink id={p.profileId} />, though whether that applies is not fully known yet
-            </>
-          )
-        ) : (
-          <>
-            By the current configuration it gets the profile <ProfileLink id={p.profileId} /> because it is the default profile
-          </>
-        )}
-        {p.entry && entryInfo ? (
-          <>
-            : the client entry <ClientLink name={p.entry.name ?? ""} /> {entryInfo.node}
-            {renderPassedRangesClause()}
-            {rangeFallbackClause}.
-          </>
-        ) : (
-          <>
-            : no client entry names this device{rangeFallbackClause}.
-          </>
-        )}
-      </p>
-    );
+    return <WhyDefaultFallback p={p} ctx={ctx} noAddress={noAddress} passedOverRangeEntries={passedOverRangeEntries} />;
   }
   if (!noAddress && prediction?.unknownCause === "mac") {
     return (
@@ -434,46 +569,7 @@ function Why({
     );
   }
   if (p.entry?.profile || defaultProfile || passedOverRangeEntries.length > 0) {
-    const entryInfo = p.entry ? describeAssignedReason(p.entry) : null;
-    const defaultReason = defaultProfile ? checkNonUse(defaultProfile) : null;
-    const anyConditional =
-      Boolean(entryInfo?.conditional) ||
-      (defaultReason !== null && defaultReason !== "missing" && defaultReason !== "denied") ||
-      passedOverRangeEntries.some((e) => {
-        const r = e.profile ? checkNonUse(e.profile) : "denied";
-        return r !== "missing" && r !== "denied";
-      });
-    const defaultClause = defaultProfile ? (
-      defaultReason === "missing" ? (
-        <>
-          and the default profile <SafeText mono>{defaultProfile}</SafeText> does not exist
-        </>
-      ) : defaultReason === "denied" ? (
-        <>
-          and the default profile <ProfileLink id={defaultProfile} /> does not admit this device
-        </>
-      ) : (
-        <>
-          and admission for the default profile <ProfileLink id={defaultProfile} /> {renderReasonText(defaultReason ?? "unknown")}
-        </>
-      )
-    ) : (
-      <>and no default profile is set</>
-    );
-    return (
-      <p className={anyConditional ? "text-body text-muted-foreground" : "text-body text-critical-foreground"}>
-        {anyConditional ? "Whether a profile applies is not fully known yet: " : "No profile applies by the current configuration: "}
-        {p.entry && entryInfo ? (
-          <>
-            the client entry <ClientLink name={p.entry.name ?? ""} /> {entryInfo.node}
-            {renderPassedRangesClause()}
-          </>
-        ) : (
-          <>no client entry names this device</>
-        )}
-        , {defaultClause}.{!anyConditional && " Its queries are refused."}
-      </p>
-    );
+    return <WhyNoProfileWithCandidate p={p} ctx={ctx} defaultProfile={defaultProfile} passedOverRangeEntries={passedOverRangeEntries} />;
   }
   return (
     <p className="text-body text-critical-foreground">
@@ -531,6 +627,208 @@ function Observed({ answer, p }: { answer: ProtectionAnswer; p: Protection }) {
 /** The key a device's profile change is followed under: its client entry's (features/devices/client-page.tsx). */
 const followKey = (entry: string) => `client:${entry}`;
 
+function describeUnknownDeviceOutcome(cause: SelectionOutcome["unknownCause"], unknownProfile: string | undefined): string {
+  if (cause === "address") {
+    return unknownProfile
+      ? `an unknown outcome (whether ${unknownProfile} admits this device depends on its source address, which is not known yet)`
+      : "an unknown fallback profile (the device's source address is not known yet, so a matching source range may apply)";
+  }
+  if (cause === "mac") {
+    return unknownProfile
+      ? `an unknown outcome (whether ${unknownProfile} admits this device depends on its MAC address, which is not known yet)`
+      : "an unknown fallback profile (the device's MAC address is not known yet)";
+  }
+  return unknownProfile
+    ? `an unknown outcome (whether ${unknownProfile} admits this device is not known yet)`
+    : "an unknown fallback profile (not known yet)";
+}
+
+function describeDeviceOutcome(o: SelectionOutcome, entryName: string | undefined, isBefore: boolean): string {
+  if (o.source === "client" && o.profileClient) {
+    return o.profileClient.entry.name !== entryName ? `profile ${o.profileId} (from ${o.profileClient.entry.name})` : `profile ${o.profileId}`;
+  }
+  if (o.source === "default" && o.profileId) return `the default profile (${o.profileId})`;
+  if (o.source === "unknown") return describeUnknownDeviceOutcome(o.unknownCause, o.unknownProfile);
+  return isBefore ? "no profile (its queries are refused)" : "no profile: its queries will be refused";
+}
+
+function formatOwnSlots(slots: readonly { address: string | null; text: string }[]): string {
+  const distinct = new Set(slots.map((x) => x.text));
+  if (distinct.size <= 1) return slots[0]?.text ?? "no profile: its queries will be refused";
+  return slots.map((x) => (x.address ? `${x.address} → ${x.text}` : x.text)).join("; ");
+}
+
+function buildOwnChangeLine(
+  ownSlots: ReturnType<typeof evaluateEntryChangeWithSubject>["subject"],
+  next: string | null,
+  entryName: string | undefined,
+): string {
+  if (!ownSlots || ownSlots.length === 0) return "";
+  const anyChanged = ownSlots.some((s) => outcomeChanged(s.before, s.after));
+  const afterSummary = formatOwnSlots(ownSlots.map((s) => ({ address: s.address, text: describeDeviceOutcome(s.after, entryName, !anyChanged) })));
+  if (!anyChanged) {
+    const nextUnused =
+      next !== null &&
+      ownSlots.every(
+        (s) => s.after.profileClient?.entry.name !== entryName && !(s.after.source === "unknown" && s.after.unknownProfile === next),
+      );
+    if (nextUnused) {
+      return `Profile ${next} does not apply to this device, so its protection does not change: it stays on ${afterSummary}.`;
+    }
+    return `This device's protection does not change: it stays on ${afterSummary}.`;
+  }
+  const beforeSummary = formatOwnSlots(ownSlots.map((s) => ({ address: s.address, text: describeDeviceOutcome(s.before, entryName, true) })));
+  return `This device goes from ${beforeSummary} to ${afterSummary}.`;
+}
+
+function formatOtherChangeLabel(
+  c: ReturnType<typeof evaluateEntryChangeWithSubject>["changes"][number],
+  compiledClientsForSlots: ReturnType<typeof compileClients>,
+): string {
+  const totalSlots = deviceEvalSlots(c.device, compiledClientsForSlots).slots.length;
+  if (totalSlots > 1 && c.addresses.length < totalSlots) {
+    const addrs = c.addresses.map((a) => a.address).filter((a): a is string => a !== null);
+    if (addrs.length > 0) return `${deviceLabel(c.device)} (${addrs.join(", ")})`;
+  }
+  return deviceLabel(c.device);
+}
+
+function selectNoneProfileLabel(defaultProfile: string | null | undefined): string {
+  if (defaultProfile === undefined) return "None: use the default profile";
+  if (defaultProfile) return `None: use the default profile (${defaultProfile})`;
+  return "None: only names its devices (no default profile is set)";
+}
+
+function formatOtherDeviceList(labels: readonly string[]): string {
+  const head = labels.slice(0, 5).join(", ");
+  return labels.length > 5 ? `${head} and ${labels.length - 5} more` : head;
+}
+
+function buildNoOtherChangesLine(entryName: string | undefined, otherNamedCount: number, devicesCount: number, partial: boolean): string {
+  if (otherNamedCount > 0) {
+    const noun = otherNamedCount === 1 ? "device" : "devices";
+    if (partial) {
+      return `No other loaded device changes protection (the entry ${entryName} also names at least ${otherNamedCount} other seen ${noun} among the first ${devicesCount} loaded; more exist in the retained log).`;
+    }
+    return `No other seen device changes protection (the entry ${entryName} also names ${otherNamedCount} other seen ${noun}, whose protection stays the same).`;
+  }
+  if (partial) {
+    return `The entry ${entryName} names no other device among the first ${devicesCount} seen devices loaded (more exist in the retained log).`;
+  }
+  return `The entry ${entryName} names no other seen device.`;
+}
+
+function buildOtherDevicesImpactLine(
+  entryName: string | undefined,
+  otherChanges: ReturnType<typeof evaluateEntryChangeWithSubject>["changes"],
+  otherNamedCount: number,
+  devicesCount: number,
+  partial: boolean,
+  otherLabels: readonly string[],
+): string {
+  if (otherChanges.length === 0) {
+    return buildNoOtherChangesLine(entryName, otherNamedCount, devicesCount, partial);
+  }
+  const allOthersNamedByEntry = otherChanges.every((c) => c.addresses.every((a) => a.before.naming?.entry.name === entryName));
+  const anyOtherUnknown = otherChanges.some((c) => c.addresses.some((a) => a.before.source === "unknown" || a.after.source === "unknown"));
+  const allOthersUnknown = otherChanges.every((c) => c.addresses.every((a) => a.before.source === "unknown" || a.after.source === "unknown"));
+  const atLeast = partial ? "at least " : "";
+  const count = otherChanges.length;
+  const noun = count === 1 ? "device" : "devices";
+  const labelList = formatOtherDeviceList(otherLabels);
+  if (allOthersUnknown) {
+    const verb = allOthersNamedByEntry ? "name" : "affect";
+    return `The entry ${entryName} may also ${verb} ${atLeast}${count} other seen ${noun} (admission is not fully known yet): ${labelList}.`;
+  }
+  const verb = allOthersNamedByEntry ? "names" : "affects";
+  const detail = anyOtherUnknown ? " (admission for some is not fully known yet)" : ", which change with it";
+  return `The entry ${entryName} also ${verb} ${atLeast}${count} other seen ${noun}${detail}: ${labelList}.`;
+}
+
+function toProfileSelectOptions(profiles: readonly ProfileDef[]) {
+  return profiles.map((x) => ({ value: x.id ?? "", label: x.name ? `${x.name} (${x.id})` : x.id }));
+}
+
+function NoClientEntryNotice({ deviceKey }: { deviceKey: string }) {
+  return (
+    <div className="space-y-2">
+      <Explain>
+        No client entry names this device, so it falls back to the default profile (when its admitted sources allow it). To give it its own profile, add a client entry for it; changing the default profile instead affects other devices without an entry whose source it admits (
+        <Link to="/devices" search={{ tab: "clients" }} className="underline underline-offset-2">
+          Clients
+        </Link>
+        ).
+      </Explain>
+      <Button asChild variant="outline">
+        <Link to="/new/client" search={{ device: deviceKey }}>
+          <UserPlusIcon /> Add a client entry for this device
+        </Link>
+      </Button>
+    </div>
+  );
+}
+
+function ChangeProfileImpactSection({
+  device,
+  entry,
+  next,
+  evaluation,
+  compiledClientsForSlots,
+  devicesCount,
+  partial,
+  busy,
+  onSubmit,
+  onCancel,
+}: {
+  device: SeenDevice;
+  entry: ClientDef;
+  next: string | null;
+  evaluation: ReturnType<typeof evaluateEntryChangeWithSubject> | null;
+  compiledClientsForSlots: ReturnType<typeof compileClients>;
+  devicesCount: number;
+  partial: boolean;
+  busy: boolean;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  const otherChanges = (evaluation?.changes ?? []).filter((c) => c.device.key !== device.key);
+  const otherNamedCount = evaluation?.otherNamedCount ?? 0;
+  const ownLine = buildOwnChangeLine(evaluation?.subject ?? [], next, entry.name);
+  const otherLabels = otherChanges.map((c) => formatOtherChangeLabel(c, compiledClientsForSlots));
+  const otherLine = buildOtherDevicesImpactLine(entry.name, otherChanges, otherNamedCount, devicesCount, partial, otherLabels);
+  return (
+    <>
+      <ImpactNote
+        title="What this change does"
+        lines={[
+          ownLine,
+          otherLine,
+          partial && `Only the first ${devicesCount} seen devices were loaded from core, so more devices in the retained log may also change.`,
+          "Edges use the new profile once they apply the change; an offline edge keeps the old one until it reconnects. Answers already cached on devices are not recalled.",
+        ]}
+        action={<QueryPreviewTrigger key={device.key} device={device.key} edge={device.edge ?? undefined} proposedChange={{ kind: "client", op: "put", id: entry.name ?? "", body: { ...entry, profile: next } }} />}
+      />
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={busy} onClick={onSubmit}>
+          {busy ? "Saving…" : "Save change"}
+        </Button>
+        <Button variant="ghost" onClick={onCancel} disabled={busy}>
+          Cancel
+        </Button>
+      </div>
+    </>
+  );
+}
+
+function buildProfileSaveMessages(entryName: string, next: string | null) {
+  return {
+    followMessage: next ? `Profile ${next} assigned` : "Profile assignment removed",
+    doneMessage: next
+      ? `Profile ${next} assigned to the client entry ${entryName}`
+      : `The client entry ${entryName} assigns no profile now`,
+  };
+}
+
 function ChangeProfile({
   device,
   p,
@@ -546,142 +844,62 @@ function ChangeProfile({
   devices: SeenDevice[];
   partial: boolean;
 }) {
-  const [choice, setChoice] = React.useState<string | null | undefined>(undefined);
+  const [draft, setDraft] = React.useState<{ entryKey: string; value: string | null } | null>(null);
   const save = useModifyEntity("clients");
   const statuses = useEdgeStatuses();
   const action = useOutcome();
   const settings = useSettings();
   const networks = useEntities("networks");
   const defaultProfile = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
-  const options = profiles.map((x) => ({ value: x.id ?? "", label: x.name ? `${x.name} (${x.id})` : x.id }));
+  const options = toProfileSelectOptions(profiles);
   const entry = p.entry;
+  const entryScopeKey = entry ? `${device.key}\0${entry.name ?? ""}` : "";
+  const choice = draft !== null && draft.entryKey === entryScopeKey ? draft.value : undefined;
   const current = entry?.profile ?? null;
   const next = choice === undefined ? current : choice;
   const changed = entry !== null && choice !== undefined && choice !== current;
-  const evaluation = React.useMemo(() => {
-    if (!changed) return null;
-    return evaluateEntryChangeWithSubject(
-      entry,
-      { ...entry, profile: next },
-      clients,
-      devices,
-      defaultProfile,
-      { profiles, networks: networks.data },
-      device,
-    );
-  }, [changed, entry, next, clients, devices, defaultProfile, profiles, networks.data, device]);
+  const evaluation = React.useMemo(
+    () =>
+      changed
+        ? evaluateEntryChangeWithSubject(
+            entry,
+            { ...entry, profile: next },
+            clients,
+            devices,
+            defaultProfile,
+            { profiles, networks: networks.data },
+            device,
+          )
+        : null,
+    [changed, entry, next, clients, devices, defaultProfile, profiles, networks.data, device],
+  );
   const compiledClientsForSlots = React.useMemo(() => compileClients(clients), [clients]);
 
-  if (!entry) {
-    return (
-      <div className="space-y-2">
-        <Explain>
-          No client entry names this device, so it falls back to the default profile (when its admitted sources allow it). To give it its own profile, add a client entry for it; changing the default profile instead affects other devices without an entry whose source it admits (
-          <Link to="/devices" search={{ tab: "clients" }} className="underline underline-offset-2">
-            Clients
-          </Link>
-          ).
-        </Explain>
-        <Button asChild variant="outline">
-          <Link to="/new/client" search={{ device: device.key }}>
-            <UserPlusIcon /> Add a client entry for this device
-          </Link>
-        </Button>
-      </div>
-    );
-  }
-  const otherChanges = (evaluation?.changes ?? []).filter((c) => c.device.key !== device.key);
-  const otherNamedCount = evaluation?.otherNamedCount ?? 0;
-  const allOthersNamedByEntry = otherChanges.every((c) => c.addresses.every((a) => a.before.naming?.entry.name === entry.name));
-  const anyOtherUnknown = otherChanges.some((c) => c.addresses.some((a) => a.before.source === "unknown" || a.after.source === "unknown"));
-  const allOthersUnknown =
-    otherChanges.length > 0 && otherChanges.every((c) => c.addresses.every((a) => a.before.source === "unknown" || a.after.source === "unknown"));
-  const ownSlots = evaluation?.subject ?? [];
+  if (!entry) return <NoClientEntryNotice deviceKey={device.key} />;
 
-  const describeDeviceOutcome = (o: SelectionOutcome, isBefore: boolean): string => {
-    if (o.source === "client" && o.profileClient) {
-      return o.profileClient.entry.name !== entry.name ? `profile ${o.profileId} (from ${o.profileClient.entry.name})` : `profile ${o.profileId}`;
-    }
-    if (o.source === "default" && o.profileId) return `the default profile (${o.profileId})`;
-    if (o.source === "unknown") {
-      if (o.unknownCause === "address") {
-        return o.unknownProfile
-          ? `an unknown outcome (whether ${o.unknownProfile} admits this device depends on its source address, which is not known yet)`
-          : "an unknown fallback profile (the device's source address is not known yet, so a matching source range may apply)";
-      }
-      if (o.unknownCause === "mac") {
-        return o.unknownProfile
-          ? `an unknown outcome (whether ${o.unknownProfile} admits this device depends on its MAC address, which is not known yet)`
-          : "an unknown fallback profile (the device's MAC address is not known yet)";
-      }
-      return o.unknownProfile
-        ? `an unknown outcome (whether ${o.unknownProfile} admits this device is not known yet)`
-        : "an unknown fallback profile (not known yet)";
-    }
-    return isBefore ? "no profile (its queries are refused)" : "no profile: its queries will be refused";
-  };
-
-  const formatOwnSlots = (slots: { address: string | null; text: string }[]): string => {
-    const distinct = new Set(slots.map((x) => x.text));
-    if (distinct.size <= 1) return slots[0]?.text ?? "no profile: its queries will be refused";
-    return slots.map((x) => (x.address ? `${x.address} → ${x.text}` : x.text)).join("; ");
-  };
-
-  const ownLine = (() => {
-    if (ownSlots.length === 0) return "";
-    const anyChanged = ownSlots.some((s) => outcomeChanged(s.before, s.after));
-    const afterSummary = formatOwnSlots(ownSlots.map((s) => ({ address: s.address, text: describeDeviceOutcome(s.after, !anyChanged) })));
-    if (!anyChanged) {
-      const nextUnused =
-        next !== null &&
-        ownSlots.every(
-          (s) => s.after.profileClient?.entry.name !== entry.name && !(s.after.source === "unknown" && s.after.unknownProfile === next),
-        );
-      if (nextUnused) {
-        return `Profile ${next} does not apply to this device, so its protection does not change: it stays on ${afterSummary}.`;
-      }
-      return `This device's protection does not change: it stays on ${afterSummary}.`;
-    }
-    const beforeSummary = formatOwnSlots(ownSlots.map((s) => ({ address: s.address, text: describeDeviceOutcome(s.before, true) })));
-    return `This device goes from ${beforeSummary} to ${afterSummary}.`;
-  })();
-
-  const otherLabels = otherChanges.map((c) => {
-    const totalSlots = deviceEvalSlots(c.device, compiledClientsForSlots).slots.length;
-    if (totalSlots > 1 && c.addresses.length < totalSlots) {
-      const addrs = c.addresses.map((a) => a.address).filter((a): a is string => a !== null);
-      if (addrs.length > 0) return `${deviceLabel(c.device)} (${addrs.join(", ")})`;
-    }
-    return deviceLabel(c.device);
-  });
-
+  const entryName = entry.name ?? "";
+  const { followMessage, doneMessage } = buildProfileSaveMessages(entryName, next);
   const submit = () => {
-    const key = followKey(entry.name ?? "");
-    followConfigChange(key, next ? `Profile ${next} assigned` : "Profile assignment removed", statuses);
+    const key = followKey(entryName);
+    followConfigChange(key, followMessage, statuses);
     void action
-      .run({ doing: "Saving the profile…", done: next ? `Profile ${next} assigned to the client entry ${entry.name}` : `The client entry ${entry.name} assigns no profile now`, failed: "The profile was not changed" }, () =>
-        save.mutateAsync({ id: entry.name ?? "", change: (c) => ({ ...c, profile: next }) }),
+      .run({ doing: "Saving the profile…", done: doneMessage, failed: "The profile was not changed" }, () =>
+        save.mutateAsync({ id: entryName, change: (c) => ({ ...c, profile: next }) }),
       )
-      .then((ok) => (ok === undefined ? endFollow(key) : setChoice(undefined)));
+      .then((ok) => (ok === undefined ? endFollow(key) : setDraft(null)));
   };
   return (
     <div className="space-y-3">
-      <Field label={`Profile assigned by the client entry ${entry.name}`} id="device-profile" className="max-w-xl">
+      <Field label={`Profile assigned by the client entry ${entryName}`} id="device-profile" className="max-w-xl">
         {(control) => (
           <IdSelect
             {...control}
             value={next}
             nullable
-            noneLabel={
-              defaultProfile === undefined
-                ? "None: use the default profile"
-                : defaultProfile
-                  ? `None: use the default profile (${defaultProfile})`
-                  : "None: only names its devices (no default profile is set)"
-            }
+            noneLabel={selectNoneProfileLabel(defaultProfile)}
             options={options}
             onChange={(v) => {
-              setChoice(v);
+              setDraft({ entryKey: entryScopeKey, value: v });
               action.clear();
             }}
             disabled={action.busy}
@@ -689,43 +907,21 @@ function ChangeProfile({
         )}
       </Field>
       {changed && (
-        <>
-          <ImpactNote
-            title="What this change does"
-            lines={[
-              ownLine,
-              otherChanges.length === 0
-                ? otherNamedCount > 0
-                  ? partial
-                    ? `No other loaded device changes protection (the entry ${entry.name} also names at least ${otherNamedCount} other seen ${otherNamedCount === 1 ? "device" : "devices"} among the first ${devices.length} loaded; more exist in the retained log).`
-                    : `No other seen device changes protection (the entry ${entry.name} also names ${otherNamedCount} other seen ${otherNamedCount === 1 ? "device" : "devices"}, whose protection stays the same).`
-                  : partial
-                    ? `The entry ${entry.name} names no other device among the first ${devices.length} seen devices loaded (more exist in the retained log).`
-                    : `The entry ${entry.name} names no other seen device.`
-                : allOthersUnknown
-                  ? `The entry ${entry.name} may also ${allOthersNamedByEntry ? "name" : "affect"} ${partial ? "at least " : ""}${otherChanges.length} other seen ${otherChanges.length === 1 ? "device" : "devices"} (admission is not fully known yet): ${otherLabels
-                      .slice(0, 5)
-                      .join(", ")}${otherLabels.length > 5 ? ` and ${otherLabels.length - 5} more` : ""}.`
-                  : `The entry ${entry.name} also ${allOthersNamedByEntry ? "names" : "affects"} ${partial ? "at least " : ""}${otherChanges.length} other seen ${otherChanges.length === 1 ? "device" : "devices"}${anyOtherUnknown ? " (admission for some is not fully known yet)" : ", which change with it"}: ${otherLabels
-                      .slice(0, 5)
-                      .join(", ")}${otherLabels.length > 5 ? ` and ${otherLabels.length - 5} more` : ""}.`,
-              partial && `Only the first ${devices.length} seen devices were loaded from core, so more devices in the retained log may also change.`,
-              "Edges use the new profile once they apply the change; an offline edge keeps the old one until it reconnects. Answers already cached on devices are not recalled.",
-            ]}
-            action={<QueryPreviewTrigger key={device.key} device={device.key} edge={device.edge ?? undefined} proposedChange={{ kind: "client", op: "put", id: entry.name ?? "", body: { ...entry, profile: next } }} />}
-          />
-          <div className="flex flex-wrap gap-2">
-            <Button disabled={action.busy} onClick={submit}>
-              {action.busy ? "Saving…" : "Save change"}
-            </Button>
-            <Button variant="ghost" onClick={() => setChoice(undefined)} disabled={action.busy}>
-              Cancel
-            </Button>
-          </div>
-        </>
+        <ChangeProfileImpactSection
+          device={device}
+          entry={entry}
+          next={next}
+          evaluation={evaluation}
+          compiledClientsForSlots={compiledClientsForSlots}
+          devicesCount={devices.length}
+          partial={partial}
+          busy={action.busy}
+          onSubmit={submit}
+          onCancel={() => setDraft(null)}
+        />
       )}
       <OutcomeNote outcome={action.outcome} onDismiss={action.clear} />
-      {!changed && <ConfigRollout followKey={followKey(entry.name ?? "")} title="The change's way to the edges" />}
+      {!changed && <ConfigRollout followKey={followKey(entryName)} title="The change's way to the edges" />}
     </div>
   );
 }
@@ -816,12 +1012,42 @@ export function DevicePage() {
       allowUnconfiguredMac,
     });
   }, [compiledClients, compiledAdmissions, primaryMac, lastIp, defaultProfile, allowUnconfiguredMac]);
+  const variationOverride = React.useMemo((): { configured: SeenDevice["configured"] | undefined; inputs: ConfiguredSlotInputs | null } => {
+    if (!prot.data || !compiledClients) return { configured: undefined, inputs: null };
+    const keyIp = parseIpExact(device.key);
+    if (keyIp !== null) return { configured: prot.data.configured, inputs: { mac: null, ip: keyIp } };
+    if (!seen && prot.data.observed.length === 0) {
+      const keyMac = normalizeMacKey(device.key);
+      const namedIdx = keyMac === null ? compiledClients.indexByName.get(device.key) : undefined;
+      const firstNamedMac = namedIdx !== undefined ? compiledClients.clients[namedIdx]?.macs?.[0] : undefined;
+      return {
+        configured: prot.data.configured,
+        inputs: { mac: keyMac ?? (firstNamedMac ? normalizeMac(firstNamedMac) : null), ip: null },
+      };
+    }
+    if (
+      seen?.configured &&
+      (seen.configured.profile ?? null) === (prot.data.configured.profile ?? null) &&
+      seen.configured.reason === prot.data.configured.reason &&
+      (seen.configured.client ?? null) === (prot.data.configured.client ?? null)
+    ) {
+      return { configured: seen.configured, inputs: { mac: deviceMac(seen), ip: lastIpOf(seen) } };
+    }
+    return { configured: undefined, inputs: null };
+  }, [prot.data, compiledClients, device.key, seen]);
   const variation = React.useMemo(
     () =>
       compiledClients && compiledAdmissions
-        ? computeProtectionVariation(device, compiledClients, compiledAdmissions, defaultProfile, prot.data?.configured)
+        ? computeProtectionVariation(
+            device,
+            compiledClients,
+            compiledAdmissions,
+            defaultProfile,
+            variationOverride.configured,
+            variationOverride.inputs,
+          )
         : undefined,
-    [device, compiledClients, compiledAdmissions, defaultProfile, prot.data?.configured],
+    [device, compiledClients, compiledAdmissions, defaultProfile, variationOverride],
   );
   const name = deviceLabel(device);
   return (
@@ -883,7 +1109,15 @@ export function DevicePage() {
             </div>
             <div className="border-t pt-3">
               <h3 className="mb-2 text-body font-semibold">Change the profile</h3>
-              <ChangeProfile device={device} p={p} clients={clients.data ?? []} profiles={profiles.data ?? []} devices={devices.data?.items ?? []} partial={partial} />
+              <ChangeProfile
+                key={`${device.key}:${p.entry?.name ?? ""}`}
+                device={device}
+                p={p}
+                clients={clients.data ?? []}
+                profiles={profiles.data ?? []}
+                devices={devices.data?.items ?? []}
+                partial={partial}
+              />
             </div>
           </div>
         )}
@@ -892,10 +1126,10 @@ export function DevicePage() {
         <Panel title="Identity" description="How the edges tell this device from others.">
           <Facts
             items={[
-              ["MAC addresses", <DeviceMacs device={seen} />],
-              ["Source addresses", seen.addresses.length ? <SafeText mono>{seen.addresses.join(", ")}</SafeText> : "—"],
-              ["Client entry", <IdentityClientEntry naming={identityNaming} loading={clients.isPending} error={Boolean(clients.error)} />],
-              ["Seen by", seen.edge ? <SafeText>{seen.edge}</SafeText> : "—"],
+              ["MAC addresses", <DeviceMacs key="macs" device={seen} />],
+              ["Source addresses", seen.addresses.length ? <SafeText key="addresses" mono>{seen.addresses.join(", ")}</SafeText> : "—"],
+              ["Client entry", <IdentityClientEntry key="client" naming={identityNaming} loading={clients.isPending} error={Boolean(clients.error)} />],
+              ["Seen by", seen.edge ? <SafeText key="edge">{seen.edge}</SafeText> : "—"],
             ]}
           />
         </Panel>

@@ -62,6 +62,23 @@ export function profileChangesSince(changes: ConfigChange[], profile: string, ts
   };
 }
 
+function passedNotAdmittedText(x: PassedOver): string {
+  if (!x.conditionalOnMac) return "does not admit it.";
+  if (x.conditionalReason === "bypassed_by_mac") {
+    return "does not admit this address (reached unless an earlier MAC match supplies the profile).";
+  }
+  return "does not admit this address without a matching MAC.";
+}
+
+function passedProfileReason(x: PassedOver): string {
+  if (x.why === "profile_missing") {
+    return x.conditionalOnMac
+      ? "does not exist (reached unless an earlier MAC match supplies the profile)."
+      : "does not exist.";
+  }
+  return passedNotAdmittedText(x);
+}
+
 /** Why a matching entry was passed over during profile selection. */
 function passedWords(x: PassedOver): React.ReactNode {
   if (x.conditionalReason === "mac_entry_only") {
@@ -78,16 +95,7 @@ function passedWords(x: PassedOver): React.ReactNode {
   }
   return (
     <>
-      sets the profile <SafeText mono>{x.profile ?? ""}</SafeText>, which{" "}
-      {x.why === "profile_missing"
-        ? x.conditionalOnMac
-          ? "does not exist (reached unless an earlier MAC match supplies the profile)."
-          : "does not exist."
-        : x.conditionalOnMac
-          ? x.conditionalReason === "bypassed_by_mac"
-            ? "does not admit this address (reached unless an earlier MAC match supplies the profile)."
-            : "does not admit this address without a matching MAC."
-          : "does not admit it."}
+      sets the profile <SafeText mono>{x.profile ?? ""}</SafeText>, which {passedProfileReason(x)}
     </>
   );
 }
@@ -139,22 +147,49 @@ function samePathOutcomeList(a: readonly PathOutcome[], b: readonly PathOutcome[
   return a.length === b.length && a.every((x, i) => b[i] !== undefined && samePathOutcome(x, b[i]));
 }
 
-function joinOrNodes(nodes: React.ReactNode[], overflowLabel?: string): React.ReactNode {
-  if (nodes.length === 0) return null;
-  if (nodes.length === 1 && !overflowLabel) return nodes[0];
-  if (nodes.length === 2 && !overflowLabel) {
+interface KeyedNode {
+  key: string;
+  node: React.ReactNode;
+}
+
+function singleThroughKey(through: SingleThrough): string {
+  if (through.kind === "mac_entry") return `mac:${through.entry}`;
+  if (through.kind === "range_entry") return `range:${through.entry}:${through.range}`;
+  if (through.kind === "mac_or_range_entry") return `mor:${through.entry}:${through.range}`;
+  return through.kind;
+}
+
+function pathOutcomeKey(outcome: PathOutcome): string {
+  return `${outcome.profile ?? "none"}:${outcome.byUnconfiguredMac ? "u" : "c"}:${singleThroughKey(outcome.through)}`;
+}
+
+function uniqueKeyed<T>(items: readonly T[], baseKey: (item: T) => string, render: (item: T, key: string) => React.ReactNode): KeyedNode[] {
+  const counts = new Map<string, number>();
+  return items.map((item) => {
+    const base = baseKey(item);
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    const key = seen === 0 ? base : `${base}#${seen}`;
+    return { key, node: render(item, key) };
+  });
+}
+
+function joinOrNodes(items: readonly KeyedNode[], overflowLabel?: string): React.ReactNode {
+  if (items.length === 0) return null;
+  if (items.length === 1 && !overflowLabel) return items[0]?.node ?? null;
+  if (items.length === 2 && !overflowLabel) {
     return (
       <>
-        {nodes[0]} or {nodes[1]}
+        {items[0]?.node} or {items[1]?.node}
       </>
     );
   }
   return (
     <>
-      {nodes.map((node, i) => (
-        <span key={i}>
-          {i > 0 && (i === nodes.length - 1 && !overflowLabel ? ", or " : ", ")}
-          {node}
+      {items.map((item, i) => (
+        <span key={item.key}>
+          {i > 0 && (i === items.length - 1 && !overflowLabel ? ", or " : ", ")}
+          {item.node}
         </span>
       ))}
       {overflowLabel && `, or ${overflowLabel}`}
@@ -185,6 +220,20 @@ function DescribePathOutcome({ outcome }: { outcome: PathOutcome }) {
   );
 }
 
+function prioritizeAppliedProfile(
+  nonRefusals: readonly PathOutcome[],
+  appliedProfile: string | null | undefined,
+  budget: number,
+): readonly PathOutcome[] {
+  if (!appliedProfile) return nonRefusals;
+  const firstMatchIdx = nonRefusals.findIndex((o) => o.profile === appliedProfile);
+  if (firstMatchIdx < budget) return nonRefusals;
+  return [
+    ...nonRefusals.filter((o) => o.profile === appliedProfile),
+    ...nonRefusals.filter((o) => o.profile !== appliedProfile),
+  ];
+}
+
 function DescribePathOutcomeList({
   outcomes,
   appliedProfile,
@@ -195,36 +244,24 @@ function DescribePathOutcomeList({
   maxShown?: number;
 }) {
   if (outcomes.length <= maxShown) {
-    return joinOrNodes(outcomes.map((o, idx) => <DescribePathOutcome key={idx} outcome={o} />));
+    return joinOrNodes(uniqueKeyed(outcomes, pathOutcomeKey, (o) => <DescribePathOutcome outcome={o} />));
   }
   const refusals = outcomes.filter((o) => o.profile === null);
   const nonRefusals = outcomes.filter((o) => o.profile !== null);
   const nonRefusalBudget = Math.max(0, maxShown - refusals.length);
-  let orderedNonRefusals = nonRefusals;
-  if (appliedProfile) {
-    const firstMatchIdx = nonRefusals.findIndex((o) => o.profile === appliedProfile);
-    if (firstMatchIdx >= nonRefusalBudget) {
-      orderedNonRefusals = [
-        ...nonRefusals.filter((o) => o.profile === appliedProfile),
-        ...nonRefusals.filter((o) => o.profile !== appliedProfile),
-      ];
-    }
-  }
+  const orderedNonRefusals = prioritizeAppliedProfile(nonRefusals, appliedProfile, nonRefusalBudget);
   const shownNonRefusals = orderedNonRefusals.slice(0, nonRefusalBudget);
   const hidden = nonRefusals.length - shownNonRefusals.length;
   if (refusals.length > 0) {
-    const nodes: React.ReactNode[] = shownNonRefusals.map((o, idx) => <DescribePathOutcome key={`p-${idx}`} outcome={o} />);
+    const items = uniqueKeyed(shownNonRefusals, (o) => `p:${pathOutcomeKey(o)}`, (o) => <DescribePathOutcome outcome={o} />);
     if (hidden > 0) {
-      nodes.push(`${hidden} more ${hidden === 1 ? "alternative" : "alternatives"}`);
+      items.push({ key: `hidden:${hidden}`, node: `${hidden} more ${hidden === 1 ? "alternative" : "alternatives"}` });
     }
-    for (let i = 0; i < refusals.length; i++) {
-      const r = refusals[i];
-      if (r) nodes.push(<DescribePathOutcome key={`r-${i}`} outcome={r} />);
-    }
-    return joinOrNodes(nodes);
+    items.push(...uniqueKeyed(refusals, (r) => `r:${pathOutcomeKey(r)}`, (r) => <DescribePathOutcome outcome={r} />));
+    return joinOrNodes(items);
   }
   return joinOrNodes(
-    shownNonRefusals.map((o, idx) => <DescribePathOutcome key={idx} outcome={o} />),
+    uniqueKeyed(shownNonRefusals, pathOutcomeKey, (o) => <DescribePathOutcome outcome={o} />),
     hidden > 0 ? `${hidden} more` : undefined,
   );
 }
@@ -236,7 +273,7 @@ function DescribeRangeOutcomesClause({
 }: {
   outcomes: readonly PathOutcome[];
   appliedProfile?: string | null;
-  prefix: string;
+  prefix: React.ReactNode;
 }) {
   if (outcomes.length === 0) return null;
   const unconf = outcomes.filter((o) => o.byUnconfiguredMac);
@@ -333,6 +370,29 @@ function DescribeMacOverride({ override }: { override: MacOverride }) {
   );
 }
 
+function DescribeMacOverrideItem({ override }: { override: MacOverride }) {
+  if (override.entry && override.entry === override.macClient) {
+    return (
+      <>
+        <SafeText mono>{override.entry}</SafeText> (profile <SafeText mono>{override.profile}</SafeText>)
+      </>
+    );
+  }
+  if (override.entry) {
+    return (
+      <>
+        <SafeText mono>{override.macClient}</SafeText> (giving profile <SafeText mono>{override.profile}</SafeText> through{" "}
+        <SafeText mono>{override.entry}</SafeText>)
+      </>
+    );
+  }
+  return (
+    <>
+      <SafeText mono>{override.macClient}</SafeText> (admitted by profile <SafeText mono>{override.profile}</SafeText>)
+    </>
+  );
+}
+
 function DescribeMacOverrides({
   overrides,
   appliedProfile,
@@ -355,26 +415,498 @@ function DescribeMacOverrides({
     <>
       listed on another client entry such as{" "}
       {joinOrNodes(
-        shown.map((o, idx) =>
-          o.entry && o.entry === o.macClient ? (
-            <span key={idx}>
-              <SafeText mono>{o.entry}</SafeText> (profile <SafeText mono>{o.profile}</SafeText>)
-            </span>
-          ) : o.entry ? (
-            <span key={idx}>
-              <SafeText mono>{o.macClient}</SafeText> (giving profile <SafeText mono>{o.profile}</SafeText> through{" "}
-              <SafeText mono>{o.entry}</SafeText>)
-            </span>
-          ) : (
-            <span key={idx}>
-              <SafeText mono>{o.macClient}</SafeText> (admitted by profile <SafeText mono>{o.profile}</SafeText>)
-            </span>
-          ),
-        ),
+        uniqueKeyed(shown, (o) => `${o.macClient}:${o.entry}:${o.profile}`, (o) => <DescribeMacOverrideItem override={o} />),
         hidden > 0 ? `${hidden} more configured MAC alternatives` : undefined,
       )}
     </>
   );
+}
+
+type ChosenNow = ReturnType<typeof chooseProfile>;
+type PossibleRangeFallback = NonNullable<ChosenNow["possibleRangeFallback"]>;
+
+function resolveMacOverrides(now: ChosenNow | null): readonly MacOverride[] {
+  if (!now) return [];
+  if (now.possibleMacOverrides && now.possibleMacOverrides.length > 0) return now.possibleMacOverrides;
+  return now.possibleMacOverride ? [now.possibleMacOverride] : [];
+}
+
+function MacOrRangeDependsClause({
+  entry,
+  profile,
+  otherOwnedMacOutcomes,
+  rangeOutcomes,
+  appliedProfile,
+}: {
+  entry: string;
+  profile: string;
+  otherOwnedMacOutcomes: readonly PathOutcome[];
+  rangeOutcomes: readonly PathOutcome[] | undefined;
+  appliedProfile: string;
+}) {
+  const sharedOtherAndRange = otherOwnedMacOutcomes.length > 0 && rangeOutcomes && samePathOutcomeList(otherOwnedMacOutcomes, rangeOutcomes);
+  return (
+    <>
+      Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{entry}</SafeText> matches both by MAC and by source range, and the profile{" "}
+      <SafeText mono>{profile}</SafeText> admits by MAC.
+      {sharedOtherAndRange ? (
+        <>
+          {" "}Without an admitted MAC of <SafeText mono>{entry}</SafeText>, it gets{" "}
+          <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={appliedProfile} />.
+        </>
+      ) : (
+        <>
+          {otherOwnedMacOutcomes.length > 0 && (
+            <>
+              {" "}Another MAC of <SafeText mono>{entry}</SafeText> gets{" "}
+              <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={appliedProfile} />.
+            </>
+          )}
+          {rangeOutcomes && rangeOutcomes.length > 0 && (
+            <DescribeRangeOutcomesClause outcomes={rangeOutcomes} appliedProfile={appliedProfile} prefix=" Without a MAC match," />
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
+function ShadowedRangeAltClause({ altProfile, altEntry }: { altProfile?: string | null; altEntry?: string | null }) {
+  if (!altProfile) return <>refuse queries.</>;
+  if (altEntry) {
+    return (
+      <>
+        give profile <SafeText mono>{altProfile}</SafeText> (through <SafeText mono>{altEntry}</SafeText>).
+      </>
+    );
+  }
+  return (
+    <>
+      give the default profile (<SafeText mono>{altProfile}</SafeText>).
+    </>
+  );
+}
+
+function HiddenMacActionClause({ depends }: { depends: NonNullable<ChosenNow["dependsOnMac"]> }) {
+  if (depends.macClient && depends.entry && depends.macClient !== depends.entry) {
+    return (
+      <>
+        match another client entry such as <SafeText mono>{depends.macClient}</SafeText>, giving profile <SafeText mono>{depends.profile}</SafeText> through <SafeText mono>{depends.entry}</SafeText>.
+      </>
+    );
+  }
+  if (depends.macClient && !depends.entry) {
+    return (
+      <>
+        match another client entry such as <SafeText mono>{depends.macClient}</SafeText> and be admitted by profile <SafeText mono>{depends.profile}</SafeText>.
+      </>
+    );
+  }
+  if (depends.entry) {
+    return (
+      <>
+        match another client entry such as <SafeText mono>{depends.entry}</SafeText> (profile <SafeText mono>{depends.profile}</SafeText>).
+      </>
+    );
+  }
+  return (
+    <>
+      be admitted by profile <SafeText mono>{depends.profile}</SafeText>.
+    </>
+  );
+}
+
+function PartialMacOtherOutcomes({
+  entry,
+  otherOwnedMacOutcomes,
+  rangeOutcomes,
+  appliedProfile,
+}: {
+  entry: string;
+  otherOwnedMacOutcomes: readonly PathOutcome[];
+  rangeOutcomes: readonly PathOutcome[] | undefined;
+  appliedProfile: string;
+}) {
+  if (!rangeOutcomes || rangeOutcomes.length === 0) {
+    if (otherOwnedMacOutcomes.length === 0) return null;
+    return (
+      <>
+        {" "}Another MAC of <SafeText mono>{entry}</SafeText> gets{" "}
+        <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={appliedProfile} />.
+      </>
+    );
+  }
+  if (otherOwnedMacOutcomes.length > 0 && samePathOutcomeList(otherOwnedMacOutcomes, rangeOutcomes)) {
+    return (
+      <>
+        {" "}Another MAC of <SafeText mono>{entry}</SafeText>, or a source-range match without <SafeText mono>{entry}</SafeText>&apos;s MAC, gets{" "}
+        <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={appliedProfile} />.
+      </>
+    );
+  }
+  return (
+    <>
+      {otherOwnedMacOutcomes.length > 0 && (
+        <>
+          {" "}Another MAC of <SafeText mono>{entry}</SafeText> gets{" "}
+          <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={appliedProfile} />.
+        </>
+      )}
+      <DescribeRangeOutcomesClause
+        outcomes={rangeOutcomes}
+        appliedProfile={appliedProfile}
+        prefix={
+          <>
+            {" "}If the record matched by source range without <SafeText mono>{entry}</SafeText>&apos;s MAC,
+          </>
+        }
+      />
+    </>
+  );
+}
+
+function DependsOnMacBody({
+  now,
+  appliedProfile,
+  admittedNonMacOwnedOutcomes,
+  otherOwnedMacOutcomes,
+}: {
+  now: ChosenNow;
+  appliedProfile: string;
+  admittedNonMacOwnedOutcomes: readonly PathOutcome[];
+  otherOwnedMacOutcomes: readonly PathOutcome[];
+}) {
+  const dep = now.dependsOnMac;
+  if (!dep) return null;
+  if (dep.reason === "mac_or_range") {
+    return (
+      <MacOrRangeDependsClause
+        entry={dep.entry}
+        profile={dep.profile}
+        otherOwnedMacOutcomes={otherOwnedMacOutcomes}
+        rangeOutcomes={now.rangeOutcomes}
+        appliedProfile={appliedProfile}
+      />
+    );
+  }
+  if (dep.reason === "mac_or_shadowed_range") {
+    return (
+      <>
+        Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{dep.entry}</SafeText> lists both MACs and a source range covering this address, so a MAC match would{" "}
+        {dep.profile ? (
+          <>
+            give profile <SafeText mono>{dep.profile}</SafeText>
+          </>
+        ) : (
+          "refuse queries"
+        )}{" "}
+        while a range match would now <ShadowedRangeAltClause altProfile={dep.altProfile} altEntry={dep.altEntry} />
+      </>
+    );
+  }
+  if (dep.reason === "unconfigured_mac") {
+    return (
+      <>
+        Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{dep.profile}</SafeText> admits a MAC address that is not listed on another client entry.
+        {now.rangeOutcomes && now.rangeOutcomes.length > 0 && (
+          <DescribeRangeOutcomesClause outcomes={now.rangeOutcomes} appliedProfile={appliedProfile} prefix=" On the source-range path," />
+        )}
+        {now.ownedMacOutcomes && now.ownedMacOutcomes.length > 0 && (
+          <>
+            {" "}If the device carries <SafeText mono>{dep.entry}</SafeText>&apos;s MAC, it gets{" "}
+            <DescribePathOutcomeList outcomes={now.ownedMacOutcomes} appliedProfile={appliedProfile} />.
+          </>
+        )}
+      </>
+    );
+  }
+  if (dep.reason === "hidden_mac") {
+    return (
+      <>
+        The record does not include the device&apos;s MAC. Its MAC could <HiddenMacActionClause depends={dep} />
+        {now.rangeOutcomes && now.rangeOutcomes.length > 0 && (
+          <DescribeRangeOutcomesClause outcomes={now.rangeOutcomes} appliedProfile={appliedProfile} prefix=" Without a matching configured MAC," />
+        )}
+      </>
+    );
+  }
+  return (
+    <>
+      Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{dep.profile}</SafeText> admits some of the MACs of the client entry{" "}
+      <SafeText mono>{dep.entry}</SafeText>, not all.
+      {admittedNonMacOwnedOutcomes.length > 0 && (
+        <>
+          {" "}An admitted MAC of <SafeText mono>{dep.entry}</SafeText> gets{" "}
+          <DescribePathOutcomeList outcomes={admittedNonMacOwnedOutcomes} appliedProfile={appliedProfile} />.
+        </>
+      )}
+      <PartialMacOtherOutcomes
+        entry={dep.entry}
+        otherOwnedMacOutcomes={otherOwnedMacOutcomes}
+        rangeOutcomes={now.rangeOutcomes}
+        appliedProfile={appliedProfile}
+      />
+    </>
+  );
+}
+
+function PossibleRangeFallbackOutcome({
+  fallback,
+  appliedProfile,
+  withSubject,
+}: {
+  fallback: PossibleRangeFallback;
+  appliedProfile: string;
+  withSubject: boolean;
+}) {
+  if (fallback.dependsOnMac) {
+    return <DescribePossibleRangeFallbackDependsOnMac fallback={fallback} appliedProfile={appliedProfile} />;
+  }
+  if (fallback.profile) {
+    return (
+      <>
+        {withSubject ? "it now gets profile " : "profile "}
+        <SafeText mono>{fallback.profile}</SafeText> through <DescribeSingleThrough through={fallback.through} />
+      </>
+    );
+  }
+  return <>it now gets no profile (refused)</>;
+}
+
+function ProfileThroughClause({ through }: { through: ChosenNow["through"] }) {
+  if (through.kind === "mac_entry") {
+    return (
+      <>
+        , through the client entry <SafeText mono>{through.entry}</SafeText> (it lists the device&apos;s MAC)
+      </>
+    );
+  }
+  if (through.kind === "range_entry") {
+    return (
+      <>
+        , through the client entry <SafeText mono>{through.entry}</SafeText> (its source range <SafeText mono>{through.range}</SafeText> holds the address)
+      </>
+    );
+  }
+  if (through.kind === "mac_or_range_entry") {
+    return (
+      <>
+        , through the client entry <SafeText mono>{through.entry}</SafeText> (it lists MACs and its source range <SafeText mono>{through.range}</SafeText> holds the address)
+      </>
+    );
+  }
+  if (through.kind === "mac_or_shadowed_range_entry") {
+    return (
+      <>
+        , through either <DescribeSingleThrough through={through.macThrough} /> or <DescribeSingleThrough through={through.rangeThrough} /> (which entry applies depends on the device&apos;s MAC, which the record does not hold)
+      </>
+    );
+  }
+  return <>, the default profile, because no matching client entry supplies a profile on this path</>;
+}
+
+function AlternateMacAttributionClause({ alt }: { alt: NonNullable<ChosenNow["alternateMacAttribution"]> }) {
+  if (alt.entry && alt.entry === alt.macClient) {
+    return (
+      <>
+        client entry <SafeText mono>{alt.entry}</SafeText> if the device&apos;s MAC, not held by the record, is listed there
+      </>
+    );
+  }
+  if (alt.entry) {
+    return (
+      <>
+        client entry <SafeText mono>{alt.entry}</SafeText> if the device&apos;s MAC, not held by the record, is listed on <SafeText mono>{alt.macClient}</SafeText>
+      </>
+    );
+  }
+  return (
+    <>
+      the default profile if the device&apos;s MAC, not held by the record, is listed on <SafeText mono>{alt.macClient}</SafeText>
+    </>
+  );
+}
+
+function defaultPassedOverReason(reason: ChosenNow["defaultPassedOver"], inline: boolean): string {
+  if (reason === "not_admitted") {
+    return inline
+      ? "the default profile does not admit this address without a matching MAC"
+      : "The default profile does not admit it.";
+  }
+  if (reason === "profile_missing") {
+    return inline ? "the default profile does not exist" : "The default profile does not exist.";
+  }
+  return inline
+    ? "no matching client entry supplies a profile on this path, and no default profile is set"
+    : "No matching client entry supplies a profile, and no default profile is set.";
+}
+
+function NoProfileWithOverridesFact({
+  now,
+  appliedProfile,
+  allMacOverrides,
+}: {
+  now: ChosenNow | null;
+  appliedProfile: string;
+  allMacOverrides: readonly MacOverride[];
+}) {
+  if (now?.possibleRangeFallback) {
+    const fb = now.possibleRangeFallback;
+    return (
+      <span>
+        No profile by MAC entry
+        {(fb.dependsOnMac || fb.profile) && (
+          <>
+            {" "}— or, if the record was historically named by a source range without that MAC,{" "}
+            <PossibleRangeFallbackOutcome fallback={fb} appliedProfile={appliedProfile} withSubject={false} />
+          </>
+        )}
+        , unless the device&apos;s MAC (not held by the record) is now <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={appliedProfile} />.
+      </span>
+    );
+  }
+  return (
+    <span>
+      No profile by source range ({defaultPassedOverReason(now?.defaultPassedOver, true)}), unless the device&apos;s MAC (not held by the record) is now{" "}
+      <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={appliedProfile} />.
+    </span>
+  );
+}
+
+function CurrentClientListFact({
+  ready,
+  notReadyText,
+  now,
+  appliedProfile,
+  allMacOverrides,
+  extraDependsMacOverrides,
+  admittedNonMacOwnedOutcomes,
+  otherOwnedMacOutcomes,
+}: {
+  ready: boolean;
+  notReadyText: string;
+  now: ChosenNow | null;
+  appliedProfile: string;
+  allMacOverrides: readonly MacOverride[];
+  extraDependsMacOverrides: readonly MacOverride[];
+  admittedNonMacOwnedOutcomes: readonly PathOutcome[];
+  otherOwnedMacOutcomes: readonly PathOutcome[];
+}) {
+  if (!ready) return <>{notReadyText}</>;
+  if (now?.dependsOnMac) {
+    return (
+      <span>
+        <DependsOnMacBody
+          now={now}
+          appliedProfile={appliedProfile}
+          admittedNonMacOwnedOutcomes={admittedNonMacOwnedOutcomes}
+          otherOwnedMacOutcomes={otherOwnedMacOutcomes}
+        />
+        {now.possibleRangeFallback && (
+          <>
+            {" "}If the record was historically named by a source range without that MAC,{" "}
+            <PossibleRangeFallbackOutcome fallback={now.possibleRangeFallback} appliedProfile={appliedProfile} withSubject />.
+          </>
+        )}
+        {extraDependsMacOverrides.length > 0 && (
+          <>
+            {" "}If the device&apos;s MAC is instead <DescribeMacOverrides overrides={extraDependsMacOverrides} appliedProfile={appliedProfile} />.
+          </>
+        )}
+      </span>
+    );
+  }
+  if (now?.profileId) {
+    return (
+      <span>
+        <SafeText>{now.profileId}</SafeText>
+        <ProfileThroughClause through={now.through} />
+        {now.possibleRangeFallback && (
+          <>
+            {" "}— or, if the record was historically named by a source range without that MAC,{" "}
+            <PossibleRangeFallbackOutcome fallback={now.possibleRangeFallback} appliedProfile={appliedProfile} withSubject={false} />
+          </>
+        )}
+        {allMacOverrides.length > 0 && (
+          <>
+            {now.possibleRangeFallback
+              ? " — or, if the device's MAC (not held by the record) is now "
+              : " — unless the device's MAC (not held by the record) is now "}
+            <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={appliedProfile} />
+          </>
+        )}
+        {allMacOverrides.length === 0 && now.alternateMacAttribution && (
+          <>
+            {" "}(or through <AlternateMacAttributionClause alt={now.alternateMacAttribution} />)
+          </>
+        )}
+      </span>
+    );
+  }
+  if (allMacOverrides.length > 0) {
+    return <NoProfileWithOverridesFact now={now} appliedProfile={appliedProfile} allMacOverrides={allMacOverrides} />;
+  }
+  if (now?.possibleRangeFallback && (now.possibleRangeFallback.profile || now.possibleRangeFallback.dependsOnMac)) {
+    return (
+      <span>
+        No profile by MAC entry, unless the record was historically named by a source range without that MAC, in which case{" "}
+        <PossibleRangeFallbackOutcome fallback={now.possibleRangeFallback} appliedProfile={appliedProfile} withSubject />.
+      </span>
+    );
+  }
+  return (
+    <span>
+      No profile: the edge refuses queries from this source. {defaultPassedOverReason(now?.defaultPassedOver, false)}
+    </span>
+  );
+}
+
+function computeWhyProfileDerived(now: ChosenNow | null, appliedProfile: string) {
+  const allMacOverrides = resolveMacOverrides(now);
+  const dep = now?.dependsOnMac;
+  const extraDependsMacOverrides: readonly MacOverride[] = dep
+    ? allMacOverrides.filter(
+        (o) =>
+          !(
+            dep.reason === "hidden_mac" &&
+            o.profile === dep.profile &&
+            o.entry === dep.entry &&
+            o.macClient === (dep.macClient ?? "")
+          ),
+      )
+    : [];
+  const owned = dep && now.ownedMacOutcomes ? now.ownedMacOutcomes : [];
+  const admittedNonMacOwnedOutcomes = owned.filter(
+    (o) => o.profile === dep?.profile && !(o.through.kind === "mac_entry" && o.through.entry === dep.entry),
+  );
+  const otherOwnedMacOutcomes = owned.filter((o) => o.profile !== dep?.profile);
+  const feasiblePathMatchesApplied = matchesAppliedProfile(now, appliedProfile);
+  return {
+    allMacOverrides,
+    extraDependsMacOverrides,
+    admittedNonMacOwnedOutcomes,
+    otherOwnedMacOutcomes,
+    feasiblePathMatchesApplied,
+  };
+}
+
+function matchesAppliedProfile(now: ChosenNow | null, appliedProfile: string): boolean {
+  if (!now) return false;
+  if (now.profileId === appliedProfile || Boolean(now.hasUnknownFeasibleProfile)) return true;
+  if (now.feasibleProfiles !== undefined) return now.feasibleProfiles.includes(appliedProfile);
+  return (
+    Boolean(now.dependsOnMac) ||
+    now.possibleRangeFallback?.profile === appliedProfile ||
+    Boolean(now.possibleRangeFallback?.dependsOnMac) ||
+    (now.possibleMacOverrides?.some((o) => o.profile === appliedProfile) ?? false) ||
+    now.possibleMacOverride?.profile === appliedProfile
+  );
+}
+
+function deviceNameStatusSuffix(entryByName: ClientDef | undefined, ready: boolean): string {
+  if (entryByName) return " (a client entry of that name exists now)";
+  if (ready) return " (no client entry has that name now: it is a MAC, or the entry was renamed or removed)";
+  return "";
 }
 
 /** Which profile the client list as it is now gives the record's source, beside the profile the edge applied then. */
@@ -384,69 +916,34 @@ export function WhyProfile({ r }: { r: LogDetail }) {
   const networks = useEntities("networks");
   const settings = useSettings();
   if (!r.profile) return null;
-  const ready = clients.data && profiles.data && networks.data && settings.data;
-  const failed = clients.error || profiles.error || networks.error || settings.error;
+  const ready = Boolean(clients.data && profiles.data && networks.data && settings.data);
+  const failed = Boolean(clients.error || profiles.error || networks.error || settings.error);
   const notReadyText = failed ? "could not be read" : "reading…";
   const entryByName: ClientDef | undefined = r.device ? clients.data?.find((c) => c.name === r.device) : undefined;
   // From the record's own source address and the name the edge logged, in the edge's order.
-  const now = ready ? chooseProfile({ device: r.device, address: r.source_addr }, clients.data, profiles.data, settings.data.settings.default_profile ?? null, networks.data) : null;
-  const same = now?.profileId === r.profile;
-  const allMacOverrides: readonly MacOverride[] =
-    now?.possibleMacOverrides && now.possibleMacOverrides.length > 0
-      ? now.possibleMacOverrides
-      : now?.possibleMacOverride
-        ? [now.possibleMacOverride]
-        : [];
-  const extraDependsMacOverrides: readonly MacOverride[] = now?.dependsOnMac
-    ? allMacOverrides.filter(
-        (o) =>
-          !(
-            now.dependsOnMac?.reason === "hidden_mac" &&
-            o.profile === now.dependsOnMac.profile &&
-            o.entry === now.dependsOnMac.entry &&
-            o.macClient === (now.dependsOnMac.macClient ?? "")
-          ),
-      )
-    : [];
-  const admittedNonMacOwnedOutcomes: readonly PathOutcome[] =
-    now?.dependsOnMac && now.ownedMacOutcomes
-      ? now.ownedMacOutcomes.filter(
-          (o) =>
-            o.profile === now.dependsOnMac?.profile &&
-            !(o.through.kind === "mac_entry" && o.through.entry === now.dependsOnMac.entry),
-        )
-      : [];
-  const otherOwnedMacOutcomes: readonly PathOutcome[] =
-    now?.dependsOnMac && now.ownedMacOutcomes
-      ? now.ownedMacOutcomes.filter((o) => o.profile !== now.dependsOnMac?.profile)
-      : [];
-  const feasiblePathMatchesApplied =
-    same ||
-    Boolean(now?.hasUnknownFeasibleProfile) ||
-    (now?.feasibleProfiles !== undefined
-      ? now.feasibleProfiles.includes(r.profile)
-      : Boolean(now?.dependsOnMac) ||
-        now?.possibleRangeFallback?.profile === r.profile ||
-        Boolean(now?.possibleRangeFallback?.dependsOnMac) ||
-        (now?.possibleMacOverrides?.some((o) => o.profile === r.profile) ?? false) ||
-        now?.possibleMacOverride?.profile === r.profile);
+  const now =
+    clients.data && profiles.data && networks.data && settings.data
+      ? chooseProfile({ device: r.device, address: r.source_addr }, clients.data, profiles.data, settings.data.settings.default_profile ?? null, networks.data)
+      : null;
+  const derived = computeWhyProfileDerived(now, r.profile);
   const encrypted = r.proto === "doh" || r.proto === "dot";
+  const deviceStatusSuffix = deviceNameStatusSuffix(entryByName, ready);
   return (
     <Panel title="Why this profile" description="The edge chose the profile when it answered, from the device and the client list it had then. It does not report which entry it used; this compares with the client list as it is now, in the order the edge uses: the entry that lists the device's MAC, then the entries whose source ranges hold the address (the most specific first), then the default profile.">
       <Facts
         items={[
           [
             "Applied then",
-            <Link to="/profiles/$profileId" params={{ profileId: r.profile }} className={link}>
+            <Link key="applied" to="/profiles/$profileId" params={{ profileId: r.profile }} className={link}>
               <SafeText>{r.profile}</SafeText>
             </Link>,
           ],
           [
             "Device as the edge named it",
             r.device ? (
-              <span>
+              <span key="device">
                 <SafeText>{r.device}</SafeText>
-                {entryByName ? " (a client entry of that name exists now)" : ready ? " (no client entry has that name now: it is a MAC, or the entry was renamed or removed)" : ""}
+                {deviceStatusSuffix}
               </span>
             ) : (
               "Not identified: only the source address is known"
@@ -454,290 +951,17 @@ export function WhyProfile({ r }: { r: LogDetail }) {
           ],
           [
             "By the client list now",
-            !ready ? (
-              notReadyText
-            ) : now?.dependsOnMac ? (
-              <span>
-                {now.dependsOnMac.reason === "mac_or_range" ? (
-                  <>
-                    Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{now.dependsOnMac.entry}</SafeText> matches both by MAC and by source range, and the profile{" "}
-                    <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits by MAC.
-                    {otherOwnedMacOutcomes.length > 0 && now.rangeOutcomes && samePathOutcomeList(otherOwnedMacOutcomes, now.rangeOutcomes) ? (
-                      <>
-                        {" "}Without an admitted MAC of <SafeText mono>{now.dependsOnMac.entry}</SafeText>, it gets{" "}
-                        <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={r.profile} />.
-                      </>
-                    ) : (
-                      <>
-                        {otherOwnedMacOutcomes.length > 0 && (
-                          <>
-                            {" "}Another MAC of <SafeText mono>{now.dependsOnMac.entry}</SafeText> gets{" "}
-                            <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={r.profile} />.
-                          </>
-                        )}
-                        {now.rangeOutcomes && now.rangeOutcomes.length > 0 && (
-                          <DescribeRangeOutcomesClause
-                            outcomes={now.rangeOutcomes}
-                            appliedProfile={r.profile}
-                            prefix=" Without a MAC match,"
-                          />
-                        )}
-                      </>
-                    )}
-                  </>
-                ) : now.dependsOnMac.reason === "mac_or_shadowed_range" ? (
-                  <>
-                    Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{now.dependsOnMac.entry}</SafeText> lists both MACs and a source range covering this address, so a MAC match would{" "}
-                    {now.dependsOnMac.profile ? (
-                      <>
-                        give profile <SafeText mono>{now.dependsOnMac.profile}</SafeText>
-                      </>
-                    ) : (
-                      "refuse queries"
-                    )}{" "}
-                    while a range match would now{" "}
-                    {now.dependsOnMac.altProfile ? (
-                      now.dependsOnMac.altEntry ? (
-                        <>
-                          give profile <SafeText mono>{now.dependsOnMac.altProfile}</SafeText> (through <SafeText mono>{now.dependsOnMac.altEntry}</SafeText>).
-                        </>
-                      ) : (
-                        <>
-                          give the default profile (<SafeText mono>{now.dependsOnMac.altProfile}</SafeText>).
-                        </>
-                      )
-                    ) : (
-                      "refuse queries."
-                    )}
-                  </>
-                ) : now.dependsOnMac.reason === "unconfigured_mac" ? (
-                  <>
-                    Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits a MAC address that is not listed on another client entry.
-                    {now.rangeOutcomes && now.rangeOutcomes.length > 0 && (
-                      <DescribeRangeOutcomesClause
-                        outcomes={now.rangeOutcomes}
-                        appliedProfile={r.profile}
-                        prefix=" On the source-range path,"
-                      />
-                    )}
-                    {now.ownedMacOutcomes && now.ownedMacOutcomes.length > 0 && (
-                      <>
-                        {" "}If the device carries <SafeText mono>{now.dependsOnMac.entry}</SafeText>&apos;s MAC, it gets{" "}
-                        <DescribePathOutcomeList outcomes={now.ownedMacOutcomes} appliedProfile={r.profile} />.
-                      </>
-                    )}
-                  </>
-                ) : now.dependsOnMac.reason === "hidden_mac" ? (
-                  <>
-                    The record does not include the device&apos;s MAC. Its MAC could{" "}
-                    {now.dependsOnMac.macClient && now.dependsOnMac.entry && now.dependsOnMac.macClient !== now.dependsOnMac.entry ? (
-                      <>
-                        match another client entry such as <SafeText mono>{now.dependsOnMac.macClient}</SafeText>, giving profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> through <SafeText mono>{now.dependsOnMac.entry}</SafeText>.
-                      </>
-                    ) : now.dependsOnMac.macClient && !now.dependsOnMac.entry ? (
-                      <>
-                        match another client entry such as <SafeText mono>{now.dependsOnMac.macClient}</SafeText> and be admitted by profile <SafeText mono>{now.dependsOnMac.profile}</SafeText>.
-                      </>
-                    ) : now.dependsOnMac.entry ? (
-                      <>
-                        match another client entry such as <SafeText mono>{now.dependsOnMac.entry}</SafeText> (profile <SafeText mono>{now.dependsOnMac.profile}</SafeText>).
-                      </>
-                    ) : (
-                      <>
-                        be admitted by profile <SafeText mono>{now.dependsOnMac.profile}</SafeText>.
-                      </>
-                    )}
-                    {now.rangeOutcomes && now.rangeOutcomes.length > 0 && (
-                      <DescribeRangeOutcomesClause
-                        outcomes={now.rangeOutcomes}
-                        appliedProfile={r.profile}
-                        prefix=" Without a matching configured MAC,"
-                      />
-                    )}
-                  </>
-                ) : (
-                  <>
-                    Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}
-                    <SafeText mono>{now.dependsOnMac.entry}</SafeText>, not all.
-                    {admittedNonMacOwnedOutcomes.length > 0 && (
-                      <>
-                        {" "}An admitted MAC of <SafeText mono>{now.dependsOnMac.entry}</SafeText> gets{" "}
-                        <DescribePathOutcomeList outcomes={admittedNonMacOwnedOutcomes} appliedProfile={r.profile} />.
-                      </>
-                    )}
-                    {now.rangeOutcomes && now.rangeOutcomes.length > 0 ? (
-                      otherOwnedMacOutcomes.length > 0 && samePathOutcomeList(otherOwnedMacOutcomes, now.rangeOutcomes) ? (
-                        <>
-                          {" "}Another MAC of <SafeText mono>{now.dependsOnMac.entry}</SafeText>, or a source-range match without{" "}
-                          <SafeText mono>{now.dependsOnMac.entry}</SafeText>&apos;s MAC, gets{" "}
-                          <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={r.profile} />.
-                        </>
-                      ) : (
-                        <>
-                          {otherOwnedMacOutcomes.length > 0 && (
-                            <>
-                              {" "}Another MAC of <SafeText mono>{now.dependsOnMac.entry}</SafeText> gets{" "}
-                              <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={r.profile} />.
-                            </>
-                          )}
-                          <DescribeRangeOutcomesClause
-                            outcomes={now.rangeOutcomes}
-                            appliedProfile={r.profile}
-                            prefix={` If the record matched by source range without ${now.dependsOnMac.entry}'s MAC,`}
-                          />
-                        </>
-                      )
-                    ) : (
-                      otherOwnedMacOutcomes.length > 0 && (
-                        <>
-                          {" "}Another MAC of <SafeText mono>{now.dependsOnMac.entry}</SafeText> gets{" "}
-                          <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={r.profile} />.
-                        </>
-                      )
-                    )}
-                  </>
-                )}
-                {now.possibleRangeFallback && (
-                  <>
-                    {" "}If the record was historically named by a source range without that MAC,{" "}
-                    {now.possibleRangeFallback.dependsOnMac ? (
-                      <>
-                        <DescribePossibleRangeFallbackDependsOnMac fallback={now.possibleRangeFallback} appliedProfile={r.profile} />.
-                      </>
-                    ) : now.possibleRangeFallback.profile ? (
-                      <>
-                        it now gets profile <SafeText mono>{now.possibleRangeFallback.profile}</SafeText> through <DescribeSingleThrough through={now.possibleRangeFallback.through} />.
-                      </>
-                    ) : (
-                      "it now gets no profile (refused)."
-                    )}
-                  </>
-                )}
-                {extraDependsMacOverrides.length > 0 && (
-                  <>
-                    {" "}If the device&apos;s MAC is instead{" "}
-                    <DescribeMacOverrides overrides={extraDependsMacOverrides} appliedProfile={r.profile} />.
-                  </>
-                )}
-              </span>
-            ) : now?.profileId ? (
-              <span>
-                <SafeText>{now.profileId}</SafeText>
-                {now.through.kind === "mac_entry" ? (
-                  <>
-                    , through the client entry <SafeText mono>{now.through.entry}</SafeText> (it lists the device&apos;s MAC)
-                  </>
-                ) : now.through.kind === "range_entry" ? (
-                  <>
-                    , through the client entry <SafeText mono>{now.through.entry}</SafeText> (its source range <SafeText mono>{now.through.range}</SafeText> holds the address)
-                  </>
-                ) : now.through.kind === "mac_or_range_entry" ? (
-                  <>
-                    , through the client entry <SafeText mono>{now.through.entry}</SafeText> (it lists MACs and its source range <SafeText mono>{now.through.range}</SafeText> holds the address)
-                  </>
-                ) : now.through.kind === "mac_or_shadowed_range_entry" ? (
-                  <>
-                    , through either <DescribeSingleThrough through={now.through.macThrough} /> or <DescribeSingleThrough through={now.through.rangeThrough} /> (which entry applies depends on the device&apos;s MAC, which the record does not hold)
-                  </>
-                ) : (
-                  ", the default profile, because no matching client entry supplies a profile on this path"
-                )}
-                {now.possibleRangeFallback && (
-                  <>
-                    {" "}— or, if the record was historically named by a source range without that MAC,{" "}
-                    {now.possibleRangeFallback.dependsOnMac ? (
-                      <DescribePossibleRangeFallbackDependsOnMac fallback={now.possibleRangeFallback} appliedProfile={r.profile} />
-                    ) : now.possibleRangeFallback.profile ? (
-                      <>
-                        profile <SafeText mono>{now.possibleRangeFallback.profile}</SafeText> through <DescribeSingleThrough through={now.possibleRangeFallback.through} />
-                      </>
-                    ) : (
-                      "it now gets no profile (refused)"
-                    )}
-                  </>
-                )}
-                {allMacOverrides.length > 0 && (
-                  <>
-                    {now.possibleRangeFallback
-                      ? " — or, if the device's MAC (not held by the record) is now "
-                      : " — unless the device's MAC (not held by the record) is now "}
-                    <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={r.profile} />
-                  </>
-                )}
-                {allMacOverrides.length === 0 && now.alternateMacAttribution && (
-                  <>
-                    {" "}(or through{" "}
-                    {now.alternateMacAttribution.entry && now.alternateMacAttribution.entry === now.alternateMacAttribution.macClient ? (
-                      <>
-                        client entry <SafeText mono>{now.alternateMacAttribution.entry}</SafeText> if the device&apos;s MAC, not held by the record, is listed there
-                      </>
-                    ) : now.alternateMacAttribution.entry ? (
-                      <>
-                        client entry <SafeText mono>{now.alternateMacAttribution.entry}</SafeText> if the device&apos;s MAC, not held by the record, is listed on <SafeText mono>{now.alternateMacAttribution.macClient}</SafeText>
-                      </>
-                    ) : (
-                      <>
-                        the default profile if the device&apos;s MAC, not held by the record, is listed on <SafeText mono>{now.alternateMacAttribution.macClient}</SafeText>
-                      </>
-                    )}
-                    )
-                  </>
-                )}
-              </span>
-            ) : allMacOverrides.length > 0 ? (
-              <span>
-                {now?.possibleRangeFallback ? (
-                  <>
-                    No profile by MAC entry
-                    {now.possibleRangeFallback.dependsOnMac ? (
-                      <>
-                        {" "}— or, if the record was historically named by a source range without that MAC,{" "}
-                        <DescribePossibleRangeFallbackDependsOnMac fallback={now.possibleRangeFallback} appliedProfile={r.profile} />
-                      </>
-                    ) : now.possibleRangeFallback.profile ? (
-                      <>
-                        {" "}— or, if the record was historically named by a source range without that MAC, profile <SafeText mono>{now.possibleRangeFallback.profile}</SafeText> through <DescribeSingleThrough through={now.possibleRangeFallback.through} />
-                      </>
-                    ) : (
-                      ""
-                    )}
-                    , unless the device&apos;s MAC (not held by the record) is now <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={r.profile} />.
-                  </>
-                ) : (
-                  <>
-                    No profile by source range (
-                    {now?.defaultPassedOver === "not_admitted"
-                      ? "the default profile does not admit this address without a matching MAC"
-                      : now?.defaultPassedOver === "profile_missing"
-                        ? "the default profile does not exist"
-                        : "no matching client entry supplies a profile on this path, and no default profile is set"}
-                    ), unless the device&apos;s MAC (not held by the record) is now <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={r.profile} />.
-                  </>
-                )}
-              </span>
-            ) : now?.possibleRangeFallback && (now.possibleRangeFallback.profile || now.possibleRangeFallback.dependsOnMac) ? (
-              <span>
-                No profile by MAC entry, unless the record was historically named by a source range without that MAC, in which case{" "}
-                {now.possibleRangeFallback.dependsOnMac ? (
-                  <>
-                    <DescribePossibleRangeFallbackDependsOnMac fallback={now.possibleRangeFallback} appliedProfile={r.profile} />.
-                  </>
-                ) : (
-                  <>
-                    it now gets profile <SafeText mono>{now.possibleRangeFallback.profile}</SafeText> through <DescribeSingleThrough through={now.possibleRangeFallback.through} />.
-                  </>
-                )}
-              </span>
-            ) : (
-              <span>
-                No profile: the edge refuses queries from this source.{" "}
-                {now?.defaultPassedOver === "not_admitted"
-                  ? "The default profile does not admit it."
-                  : now?.defaultPassedOver === "profile_missing"
-                    ? "The default profile does not exist."
-                    : "No matching client entry supplies a profile, and no default profile is set."}
-              </span>
-            ),
+            <CurrentClientListFact
+              key="now"
+              ready={ready}
+              notReadyText={notReadyText}
+              now={now}
+              appliedProfile={r.profile}
+              allMacOverrides={derived.allMacOverrides}
+              extraDependsMacOverrides={derived.extraDependsMacOverrides}
+              admittedNonMacOwnedOutcomes={derived.admittedNonMacOwnedOutcomes}
+              otherOwnedMacOutcomes={derived.otherOwnedMacOutcomes}
+            />,
           ],
         ]}
       />
@@ -758,7 +982,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
           ))}
         </ul>
       )}
-      {ready && !feasiblePathMatchesApplied && (
+      {ready && !derived.feasiblePathMatchesApplied && (
         <Explain className="mt-3">
           This differs from the profile applied then. That does not have to be a change. The client list, a profile&apos;s admitted sources or the default profile may have been edited since.
           {r.device && !normalizeMacKey(r.device) && " The record gives the device name. A client entry that lists MACs is matched using the name the edge logged."}
