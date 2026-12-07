@@ -548,23 +548,60 @@ pub fn closure(
     }
     t.units.retain(|_, v| !v.is_empty());
 
-    // Rule 7: the fixed point.
-    let own: BTreeSet<String> = t.bundles.keys().cloned().collect();
+    // Rules 4 and 6, and scope-bundle triggers for bundles staged for their own change.
+    let all_providers: BTreeSet<&String> = configs
+        .iter()
+        .flat_map(|c| {
+            c.lookup_providers.keys().chain(
+                c.profiles
+                    .values()
+                    .flat_map(|p| p.lookup_providers.iter().map(|a| &a.provider)),
+            )
+        })
+        .collect();
+    let in_ladder = |name: &str, b: &String| profile_list(name).iter().any(|p| ladder(p).any(|x| x == b));
+    let in_scope = |p: &str, b: &String| configs.iter().any(|c| scope_bundles(c, p).contains(&b));
+    let own: Vec<String> = t.bundles.keys().cloned().collect();
+    for b in &own {
+        let budget = t
+            .bundles
+            .get(b)
+            .is_some_and(|w| w.iter().any(|r| matches!(r, StageReason::LayerBudget(_))));
+        let reason = if budget {
+            Taint::PatternBudget(b.clone())
+        } else {
+            Taint::BundleClass(b.clone())
+        };
+        for name in &profiles {
+            if in_ladder(name, b) {
+                push(t.profiles.entry((*name).clone()).or_default(), reason.clone());
+            }
+        }
+        for p in &all_providers {
+            if in_scope(p, b) {
+                push(
+                    t.units.entry((*p).clone()).or_default(),
+                    UnitTrigger::Bundle(b.clone()),
+                );
+            }
+        }
+    }
+
+    // Rule 7: propagate the closure in waves so a reason is only added to a target the closure
+    // hasn't reached yet. Each wave expands from the previous wave's snapshot simultaneously,
+    // keeping both reachable sets and shortest-wave reasons order-independent and free of
+    // bounce-backs.
     loop {
         let mut changed = false;
+        let known_profiles: BTreeSet<String> = t.profiles.keys().cloned().collect();
+        let known_bundles: BTreeSet<String> = t.bundles.keys().cloned().collect();
+        let known_units: BTreeSet<String> = t.units.keys().cloned().collect();
+
         // A tainted profile stages its changing ladder bundles and the units of the providers it
         // attaches before_answer.
-        // A profile tainted only through `b`'s closure doesn't stage `b` back: `b` is staged
-        // already, and the link back would taint the profile that staged it.
-        let tainted: Vec<String> = t.profiles.keys().cloned().collect();
-        for name in &tainted {
-            let only_through = |b: &String| {
-                t.profiles[name]
-                    .iter()
-                    .all(|x| matches!(x, Taint::Closure(c) if c == b))
-            };
+        for name in &known_profiles {
             for p in profile_list(name) {
-                for b in ladder(p).filter(|b| changing.contains(b.as_str()) && !only_through(b)) {
+                for b in ladder(p).filter(|b| changing.contains(b.as_str()) && !known_bundles.contains(*b)) {
                     changed |= push(
                         t.bundles.entry(b.clone()).or_default(),
                         StageReason::Profile(name.clone()),
@@ -573,7 +610,7 @@ pub fn closure(
                 for a in p
                     .lookup_providers
                     .iter()
-                    .filter(|a| a.timing == LookupTiming::BeforeAnswer)
+                    .filter(|a| a.timing == LookupTiming::BeforeAnswer && !known_units.contains(&a.provider))
                 {
                     changed |= push(
                         t.units.entry(a.provider.clone()).or_default(),
@@ -584,53 +621,29 @@ pub fn closure(
         }
         // A staged bundle taints the profiles with it in a ladder role and stages the units of the
         // providers with it in a scope role.
-        let staged: Vec<String> = t.bundles.keys().cloned().collect();
-        for b in &staged {
-            let reason = if own.contains(b) {
-                let budget = t
-                    .bundles
-                    .get(b)
-                    .is_some_and(|w| w.iter().any(|r| matches!(r, StageReason::LayerBudget(_))));
-                if budget {
-                    Taint::PatternBudget(b.clone())
-                } else {
-                    Taint::BundleClass(b.clone())
-                }
-            } else {
-                Taint::Closure(b.clone())
-            };
-            // No link back to what alone staged it.
-            let why = t.bundles.get(b).cloned().unwrap_or_default();
-            let only = |r: StageReason| why.iter().all(|x| *x == r);
+        for b in &known_bundles {
             for name in &profiles {
-                if profile_list(name).iter().any(|p| ladder(p).any(|x| x == b))
-                    && !only(StageReason::Profile((*name).clone()))
-                {
-                    changed |= push(t.profiles.entry((*name).clone()).or_default(), reason.clone());
+                if !known_profiles.contains(*name) && in_ladder(name, b) {
+                    changed |= push(
+                        t.profiles.entry((*name).clone()).or_default(),
+                        Taint::Closure(b.clone()),
+                    );
                 }
             }
-            for c in configs {
-                let providers = c.lookup_providers.keys().chain(
-                    c.profiles
-                        .values()
-                        .flat_map(|p| p.lookup_providers.iter().map(|a| &a.provider)),
-                );
-                for p in providers {
-                    if scope_bundles(c, p).contains(&b) && !only(StageReason::Unit(p.clone())) {
-                        changed |= push(
-                            t.units.entry(p.clone()).or_default(),
-                            UnitTrigger::Bundle(b.clone()),
-                        );
-                    }
+            for p in &all_providers {
+                if !known_units.contains(*p) && in_scope(p, b) {
+                    changed |= push(
+                        t.units.entry((*p).clone()).or_default(),
+                        UnitTrigger::Bundle(b.clone()),
+                    );
                 }
             }
         }
         // A staged unit stages its changing scope bundles.
-        let units: Vec<String> = t.units.keys().cloned().collect();
-        for p in &units {
+        for p in &known_units {
             for c in configs {
                 for b in scope_bundles(c, p) {
-                    if changing.contains(b.as_str()) {
+                    if changing.contains(b.as_str()) && !known_bundles.contains(b) {
                         changed |= push(
                             t.bundles.entry(b.clone()).or_default(),
                             StageReason::Unit(p.clone()),
@@ -885,6 +898,314 @@ mod tests {
             !t.profiles["home"].contains(&Taint::Closure("feed".into())),
             "{t:?}"
         );
+    }
+
+    /// Rule 7 (#114 case 1): two shared changing bundles both taint `work` in the same wave, but
+    /// `work` does not stage either bundle back and `home` receives no closure taint.
+    #[test]
+    fn two_shared_changing_bundles_do_not_bounce_back() {
+        let a = cfg(&[
+            ("home", profile(&[], &["safe", "feed1", "feed2"])),
+            ("work", profile(&[], &["feed1", "feed2"])),
+        ]);
+        let facts = BTreeMap::from([
+            (
+                "safe".to_owned(),
+                BundleFacts {
+                    has_answers: true,
+                    ..BundleFacts::default()
+                },
+            ),
+            (
+                "feed1".to_owned(),
+                BundleFacts {
+                    changing: true,
+                    allow_change: true,
+                    ..BundleFacts::default()
+                },
+            ),
+            ("feed2".to_owned(), changing()),
+        ]);
+        let t = closure(Some(&a), &a, &facts, &BTreeSet::new());
+        assert_eq!(
+            t.profiles["home"],
+            vec![Taint::AnswerRule {
+                allow: "feed1".into(),
+                answers: "safe".into(),
+            }],
+            "{t:?}"
+        );
+        assert_eq!(
+            t.profiles["work"],
+            vec![Taint::Closure("feed1".into()), Taint::Closure("feed2".into())],
+            "{t:?}"
+        );
+        assert_eq!(
+            t.bundles.get("feed1"),
+            Some(&vec![StageReason::Profile("home".into())]),
+            "{t:?}"
+        );
+        assert_eq!(
+            t.bundles.get("feed2"),
+            Some(&vec![StageReason::Profile("home".into())]),
+            "{t:?}"
+        );
+        assert!(t.units.is_empty(), "{t:?}");
+    }
+
+    /// Rule 7 (#114 case 2): `work` and `kids` both get `Closure(feed)` and stage `extra` in the
+    /// next wave; `extra` does not taint either of them back, nor do they stage `feed` back to
+    /// `home`.
+    #[test]
+    fn cycle_through_a_third_profile_does_not_bounce_back() {
+        let a = cfg(&[
+            ("home", profile(&[], &["safe", "feed"])),
+            ("work", profile(&[], &["feed", "extra"])),
+            ("kids", profile(&[], &["feed", "extra"])),
+        ]);
+        let facts = BTreeMap::from([
+            (
+                "safe".to_owned(),
+                BundleFacts {
+                    has_answers: true,
+                    ..BundleFacts::default()
+                },
+            ),
+            (
+                "feed".to_owned(),
+                BundleFacts {
+                    changing: true,
+                    allow_change: true,
+                    ..BundleFacts::default()
+                },
+            ),
+            ("extra".to_owned(), changing()),
+        ]);
+        let t = closure(Some(&a), &a, &facts, &BTreeSet::new());
+        assert_eq!(
+            t.profiles["home"],
+            vec![Taint::AnswerRule {
+                allow: "feed".into(),
+                answers: "safe".into(),
+            }],
+            "{t:?}"
+        );
+        assert_eq!(t.profiles["work"], vec![Taint::Closure("feed".into())], "{t:?}");
+        assert_eq!(t.profiles["kids"], vec![Taint::Closure("feed".into())], "{t:?}");
+        assert_eq!(
+            t.bundles.get("feed"),
+            Some(&vec![StageReason::Profile("home".into())]),
+            "{t:?}"
+        );
+        assert_eq!(
+            t.bundles.get("extra"),
+            Some(&vec![
+                StageReason::Profile("kids".into()),
+                StageReason::Profile("work".into()),
+            ]),
+            "{t:?}"
+        );
+        assert!(t.units.is_empty(), "{t:?}");
+    }
+
+    /// Rule 7 (#114 case 3): two providers sharing a changing scope bundle `inc`; `vp1` stages
+    /// `inc`, `inc` triggers `vp2`, `vp2` stages its own `inc2` without staging `inc` back or
+    /// bouncing `Bundle(inc)` onto `vp1`.
+    #[test]
+    fn shared_scope_bundle_does_not_bounce_between_provider_units() {
+        let mut a = EdgeConfig::default();
+        let mut vp1 = LookupProviderConfig::default();
+        vp1.settings.scope.include_bundles = vec!["inc".into()];
+        let mut vp2 = LookupProviderConfig::default();
+        vp2.settings.scope.include_bundles = vec!["inc".into(), "inc2".into()];
+        a.lookup_providers.insert("vp1".into(), vp1);
+        a.lookup_providers.insert("vp2".into(), vp2);
+        let facts = BTreeMap::from([("inc".to_owned(), changing()), ("inc2".to_owned(), changing())]);
+        let t = closure(Some(&a), &a, &facts, &BTreeSet::from(["vp1".to_owned()]));
+        assert!(t.profiles.is_empty(), "{t:?}");
+        assert_eq!(t.units.get("vp1"), Some(&vec![UnitTrigger::Set]), "{t:?}");
+        assert_eq!(
+            t.units.get("vp2"),
+            Some(&vec![UnitTrigger::Bundle("inc".into())]),
+            "{t:?}"
+        );
+        assert_eq!(
+            t.bundles.get("inc"),
+            Some(&vec![StageReason::Unit("vp1".into())]),
+            "{t:?}"
+        );
+        assert_eq!(
+            t.bundles.get("inc2"),
+            Some(&vec![StageReason::Unit("vp2".into())]),
+            "{t:?}"
+        );
+    }
+
+    /// Direct rules (4, 6, and `own` → scope units) run before the rule 7 waves without bouncing
+    /// back, and synchronous waves prefer shorter paths over longer ones regardless of phase order.
+    #[test]
+    fn direct_rules_do_not_bounce_and_waves_preserve_shortest_paths() {
+        // Direct own bundle (`NotLoaded`) taints `home` (rule 4) without `home` staging `nl` back,
+        // and direct own scope bundle (`Exclude`) triggers `vp` without `vp` staging `exc` back
+        // while `vp` still stages its other changing scope bundle `inc`.
+        let mut home = profile(&[], &["nl", "ads"]);
+        home.block_response = picket_api::edge_config::BlockResponse {
+            kind: picket_api::edge_config::BlockResponseType::Nxdomain,
+            ..Default::default()
+        };
+        let mut a = cfg(&[
+            ("home", profile(&[], &["nl", "ads"])),
+            ("work", profile(&[], &["ads"])),
+        ]);
+        let mut vp = LookupProviderConfig::default();
+        vp.settings.scope.exclude_bundles = vec!["exc".into()];
+        vp.settings.scope.include_bundles = vec!["inc".into()];
+        a.lookup_providers.insert("vp".into(), vp);
+        let mut b = a.clone();
+        b.profiles.insert("home".into(), home);
+        let facts = BTreeMap::from([
+            (
+                "nl".to_owned(),
+                BundleFacts {
+                    changing: true,
+                    outside: vec![StageReason::NotLoaded],
+                    ..BundleFacts::default()
+                },
+            ),
+            ("ads".to_owned(), changing()),
+            ("exc".to_owned(), changing()),
+            ("inc".to_owned(), changing()),
+        ]);
+        let t = closure(Some(&a), &b, &facts, &BTreeSet::new());
+        assert_eq!(
+            t.profiles["home"],
+            vec![
+                Taint::Field("block_response".into()),
+                Taint::BundleClass("nl".into()),
+            ],
+            "{t:?}"
+        );
+        assert_eq!(t.profiles["work"], vec![Taint::Closure("ads".into())], "{t:?}");
+        assert_eq!(t.bundles["nl"], vec![StageReason::NotLoaded], "{t:?}");
+        assert_eq!(
+            t.bundles["ads"],
+            vec![StageReason::Profile("home".into())],
+            "{t:?}"
+        );
+        assert_eq!(t.bundles["exc"], vec![StageReason::Exclude], "{t:?}");
+        assert_eq!(t.bundles["inc"], vec![StageReason::Unit("vp".into())], "{t:?}");
+        assert_eq!(t.units["vp"], vec![UnitTrigger::Bundle("exc".into())], "{t:?}");
+
+        // Shortest-wave precedence: `u1 -> inc -> target_vp` (2 hops) beats
+        // `p1 -> feed -> p2 -> target_vp` (3 hops), regardless of phase order.
+        let mut p2 = profile(&[], &["feed"]);
+        p2.lookup_providers = vec![LookupAttachment {
+            provider: "target_vp".into(),
+            timing: LookupTiming::BeforeAnswer,
+            ..Default::default()
+        }];
+        let mut c = cfg(&[("p1", profile(&[], &["feed"])), ("p2", p2)]);
+        let mut u1 = LookupProviderConfig::default();
+        u1.settings.scope.include_bundles = vec!["inc".into()];
+        let mut target_vp = LookupProviderConfig::default();
+        target_vp.settings.scope.include_bundles = vec!["inc".into()];
+        c.lookup_providers.insert("u1".into(), u1);
+        c.lookup_providers.insert("target_vp".into(), target_vp);
+        let mut d = c.clone();
+        d.profiles.get_mut("p1").unwrap().before_answer_budget_ms = 5;
+        let facts = BTreeMap::from([("feed".to_owned(), changing()), ("inc".to_owned(), changing())]);
+        let t = closure(Some(&c), &d, &facts, &BTreeSet::from(["u1".to_owned()]));
+        assert_eq!(
+            t.units.get("target_vp"),
+            Some(&vec![UnitTrigger::Bundle("inc".into())]),
+            "{t:?}"
+        );
+        assert_eq!(
+            t.bundles.get("inc"),
+            Some(&vec![StageReason::Unit("u1".into())]),
+            "{t:?}"
+        );
+        assert_eq!(
+            t.profiles.get("p2"),
+            Some(&vec![Taint::Closure("feed".into())]),
+            "{t:?}"
+        );
+    }
+
+    /// Wave propagation preserves the exact reachable sets of profiles, bundles and units of an
+    /// unguarded rule 7 fixed point across shared bundles, cycles, providers and `own` bundles.
+    #[test]
+    fn wave_closure_preserves_reachable_sets() {
+        let mut home = profile(&[], &["safe", "feed1", "feed2", "still"]);
+        home.lookup_providers = vec![LookupAttachment {
+            provider: "vp_a".into(),
+            timing: LookupTiming::BeforeAnswer,
+            ..Default::default()
+        }];
+        let work = profile(&[], &["feed1", "feed2", "extra"]);
+        let mut kids = profile(&[], &["feed1", "extra"]);
+        kids.lookup_providers = vec![LookupAttachment {
+            provider: "vp_b".into(),
+            timing: LookupTiming::BeforeAnswer,
+            ..Default::default()
+        }];
+        let alone = profile(&[], &["other", "still"]);
+        let mut a = cfg(&[("home", home), ("work", work), ("kids", kids), ("alone", alone)]);
+        let mut vp_a = LookupProviderConfig::default();
+        vp_a.settings.scope.include_bundles = vec!["inc_shared".into()];
+        let mut vp_b = LookupProviderConfig::default();
+        vp_b.settings.scope.include_bundles = vec!["inc_b".into()];
+        let mut vp_c = LookupProviderConfig::default();
+        vp_c.settings.scope.include_bundles = vec!["inc_shared".into(), "inc_c".into()];
+        let mut vp_idle = LookupProviderConfig::default();
+        vp_idle.settings.scope.include_bundles = vec!["inc_idle".into()];
+        a.lookup_providers.insert("vp_a".into(), vp_a);
+        a.lookup_providers.insert("vp_b".into(), vp_b);
+        a.lookup_providers.insert("vp_c".into(), vp_c);
+        a.lookup_providers.insert("vp_idle".into(), vp_idle);
+
+        let facts = BTreeMap::from([
+            (
+                "safe".to_owned(),
+                BundleFacts {
+                    has_answers: true,
+                    ..BundleFacts::default()
+                },
+            ),
+            (
+                "feed1".to_owned(),
+                BundleFacts {
+                    changing: true,
+                    allow_change: true,
+                    ..BundleFacts::default()
+                },
+            ),
+            ("feed2".to_owned(), changing()),
+            ("extra".to_owned(), changing()),
+            ("still".to_owned(), BundleFacts::default()),
+            ("other".to_owned(), changing()),
+            ("inc_shared".to_owned(), changing()),
+            ("inc_b".to_owned(), changing()),
+            ("inc_c".to_owned(), changing()),
+            ("inc_idle".to_owned(), changing()),
+        ]);
+
+        let t = closure(Some(&a), &a, &facts, &BTreeSet::new());
+        let profiles: BTreeSet<&str> = t.profiles.keys().map(String::as_str).collect();
+        let bundles: BTreeSet<&str> = t.bundles.keys().map(String::as_str).collect();
+        let units: BTreeSet<&str> = t.units.keys().map(String::as_str).collect();
+        assert_eq!(profiles, BTreeSet::from(["home", "work", "kids"]), "{t:?}");
+        assert_eq!(
+            bundles,
+            BTreeSet::from(["feed1", "feed2", "extra", "inc_shared", "inc_b", "inc_c"]),
+            "{t:?}"
+        );
+        assert_eq!(units, BTreeSet::from(["vp_a", "vp_b", "vp_c"]), "{t:?}");
+        // No bounce-backs anywhere along the chain.
+        assert!(!t.profiles["home"].iter().any(|r| matches!(r, Taint::Closure(_))));
+        assert_eq!(t.bundles["inc_shared"], vec![StageReason::Unit("vp_a".into())]);
+        assert_eq!(t.units["vp_c"], vec![UnitTrigger::Bundle("inc_shared".into())]);
+        assert_eq!(t.bundles["inc_c"], vec![StageReason::Unit("vp_c".into())]);
     }
 
     /// Single-list: changing include bundles in both of an attachment's include lists stage.

@@ -104,6 +104,12 @@ pub enum PausePoint {
     /// schedule's.
     AfterProviderCommit,
     BeforeGithubDiscoveryRoute,
+    /// An import into a new manual feed has created the feed and not yet stored its file.
+    ImportCreatedFeed,
+    /// A provider import passed its read-side checks and is about to compress its staged file.
+    ImportBeforeCompression,
+    /// The publication task owns the prepared upload and will schedule a committed import.
+    ImportPublishing,
     DeleteComplete,
     PollDecision,
     ReceiveBackoff,
@@ -622,7 +628,7 @@ async fn record(
             // it ends the trigger state (`sqs::sync` before [`trigger_left`]), so a result of a
             // request still in flight never lands after that (README §2 Alerts).
             if cancel.is_cancelled() || !owner.is_current(&tx)? {
-                return Ok::<_, anyhow::Error>(false);
+                return Ok::<_, anyhow::Error>(None);
             }
             let p = &owner.provider;
             super::store::ensure_provider_state(&tx, p)?;
@@ -704,12 +710,15 @@ async fn record(
             alerts.condition_in(&tx, &spec, since, threshold, now, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
-            Ok(true)
+            Ok(Some(ch))
         })
         .await;
     match r {
-        Ok(true) => Recorded::Stored,
-        Ok(false) => Recorded::Gone,
+        Ok(Some(ch)) => {
+            state.alerts.announce(ch);
+            Recorded::Stored
+        }
+        Ok(None) => Recorded::Gone,
         Err(e) => {
             tracing::warn!(provider = %provider, error = %format!("{e:#}"), "cannot record the SQS trigger's state");
             Recorded::Failed
@@ -1151,5 +1160,403 @@ mod tests {
             Streak::Ended
         );
         assert!(p.entries.is_empty() && p.next_try.is_none() && p.failures == 0);
+    }
+
+    #[derive(Debug, Default)]
+    struct CapturedEvent {
+        level: &'static str,
+        message: String,
+        kind: Option<String>,
+        id: Option<i64>,
+        count: Option<i64>,
+    }
+
+    struct EventVisitor<'a>(&'a mut CapturedEvent);
+
+    impl tracing::field::Visit for EventVisitor<'_> {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            match field.name() {
+                "message" => self.0.message = value.to_owned(),
+                "kind" => self.0.kind = Some(value.to_owned()),
+                _ => {}
+            }
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            match field.name() {
+                "id" => self.0.id = Some(value),
+                "count" => self.0.count = Some(value),
+                _ => {}
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "message" => self.0.message = format!("{value:?}"),
+                "kind" => self.0.kind = Some(format!("{value:?}").trim_matches('"').to_owned()),
+                _ => {}
+            }
+        }
+    }
+
+    struct LogCapture(Arc<std::sync::Mutex<Vec<CapturedEvent>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+            let mut captured = CapturedEvent {
+                level: event.metadata().level().as_str(),
+                ..Default::default()
+            };
+            event.record(&mut EventVisitor(&mut captured));
+            self.0.lock().unwrap().push(captured);
+        }
+    }
+
+    async fn record_capturing(
+        state: &SharedState,
+        owner: &Arc<PollOwner>,
+        cancel: &CancellationToken,
+        ev: Event<'_>,
+    ) -> (Recorded, Vec<CapturedEvent>) {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(LogCapture(Arc::clone(&events)));
+        let outcome = record(state, owner, cancel, ev).with_subscriber(subscriber).await;
+        let captured = std::mem::take(&mut *events.lock().unwrap());
+        (outcome, captured)
+    }
+
+    fn alert_events(events: &[CapturedEvent]) -> Vec<&CapturedEvent> {
+        events
+            .iter()
+            .filter(|e| {
+                e.message == "alert raised"
+                    || e.message == "alert resolved"
+                    || e.message.starts_with("alert dropped:")
+            })
+            .collect()
+    }
+
+    async fn sqs_record_fixture() -> (
+        tempfile::TempDir,
+        crate::run::Headless,
+        crate::clock::ManualTime,
+        Arc<PollOwner>,
+        CancellationToken,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::instance::init(&crate::instance::InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            web_port: None,
+            web_addresses: None,
+            edge_port: None,
+            lanca_zones: None,
+        })
+        .unwrap();
+        let time = crate::clock::ManualTime::new();
+        let shutdown = CancellationToken::new();
+        let headless = crate::run::open_headless(
+            dir.path(),
+            shutdown,
+            crate::run::StartOptions {
+                time: Some(time.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let trigger = Trigger::Sqs {
+            queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/lists".into(),
+            access_key_id: "${secret:aws_id}".into(),
+            secret_access_key: "${secret:aws_key}".into(),
+            backstop: picket_api::DurationStr::hours(1),
+            min_interval: picket_api::DurationStr::minutes(1),
+        };
+        let trigger_json = serde_json::to_string(&trigger).unwrap();
+        headless
+            .db
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO feed_providers(id, name, enabled, module, config_json, trigger_json, files_json)
+                     VALUES ('q', 'Q', 1, 'http', '{\"url\":\"https://lists.example/a.txt\"}', ?1, '[]')",
+                    [&trigger_json],
+                )?;
+                c.execute(
+                    "INSERT INTO feed_provider_state(provider_id, creation_gen, trigger_gen)
+                     VALUES ('q', 1, 0)",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let owner = Arc::new(PollOwner {
+            provider: "q".into(),
+            trigger,
+            creation_gen: Some(1),
+            trigger_gen: 0,
+        });
+        (dir, headless, time, owner, CancellationToken::new())
+    }
+
+    async fn fill_trigger_down_kind_cap(state: &SharedState) {
+        state
+            .db
+            .write(|c| {
+                c.execute(
+                    "WITH RECURSIVE seq(n) AS (
+                         SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1
+                     )
+                     INSERT INTO alerts(
+                         type, severity, kind, dedupe_key, title, details_json,
+                         first_seen, last_seen, count, state
+                     )
+                     SELECT
+                         'condition', 'warning', 'feed_provider_trigger_down',
+                         'feed_provider_trigger_down:cap-' || n, 'cap', '{}',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 'resolved'
+                     FROM seq",
+                    [crate::alerts::MAX_PER_KIND],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn record_announces_raised_and_resolved_alerts_once_after_commit() {
+        let (_dir, state, time, owner, cancel) = sqs_record_fixture().await;
+
+        // First failure starts the streak below the 1-hour threshold: no alert change yet.
+        let (outcome, events) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("queue offline")).await;
+        assert_eq!(outcome, Recorded::Stored);
+        assert!(alert_events(&events).is_empty(), "{events:?}");
+        assert_eq!(state.alerts.dropped(), 0);
+
+        // Reaching the threshold raises the alert and announces it once.
+        time.advance(Duration::from_secs(3600));
+        let (outcome, events) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("still offline")).await;
+        assert_eq!(outcome, Recorded::Stored);
+        let alert = state
+            .alerts
+            .get_by_key("feed_provider_trigger_down:q")
+            .await
+            .unwrap()
+            .expect("alert stored");
+        assert_eq!(alert.state, crate::alerts::AlertState::Open);
+        let announced = alert_events(&events);
+        assert_eq!(announced.len(), 1, "{events:?}");
+        assert_eq!(announced[0].level, "INFO");
+        assert_eq!(announced[0].message, "alert raised");
+        assert_eq!(announced[0].kind.as_deref(), Some("feed_provider_trigger_down"));
+        assert_eq!(announced[0].id, Some(alert.id));
+        assert_eq!(announced[0].count, Some(1));
+        assert_eq!(state.alerts.dropped(), 0);
+
+        // Further failures while already open make no durable alert change and emit nothing.
+        let (outcome, events) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("still offline")).await;
+        assert_eq!(outcome, Recorded::Stored);
+        assert!(alert_events(&events).is_empty(), "{events:?}");
+        assert_eq!(state.alerts.dropped(), 0);
+
+        // Recovery resolves the alert and announces the resolution once.
+        let (outcome, events) = record_capturing(&state, &owner, &cancel, Event::ReceiveOk).await;
+        assert_eq!(outcome, Recorded::Stored);
+        let resolved = state
+            .alerts
+            .get_by_key("feed_provider_trigger_down:q")
+            .await
+            .unwrap()
+            .expect("alert retained");
+        assert_eq!(resolved.state, crate::alerts::AlertState::Resolved);
+        let announced = alert_events(&events);
+        assert_eq!(announced.len(), 1, "{events:?}");
+        assert_eq!(announced[0].level, "INFO");
+        assert_eq!(announced[0].message, "alert resolved");
+        assert_eq!(announced[0].kind.as_deref(), Some("feed_provider_trigger_down"));
+        assert_eq!(announced[0].id, Some(alert.id));
+        assert_eq!(state.alerts.dropped(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn record_announces_dropped_alert_once_when_kind_cap_is_full() {
+        let (_dir, state, time, owner, cancel) = sqs_record_fixture().await;
+        fill_trigger_down_kind_cap(&state).await;
+
+        let (outcome, events) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("queue offline")).await;
+        assert_eq!(outcome, Recorded::Stored);
+        assert!(alert_events(&events).is_empty(), "{events:?}");
+        assert_eq!(state.alerts.dropped(), 0);
+
+        time.advance(Duration::from_secs(3600));
+        let (outcome, events) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("still offline")).await;
+        assert_eq!(outcome, Recorded::Stored);
+        assert!(
+            state
+                .alerts
+                .get_by_key("feed_provider_trigger_down:q")
+                .await
+                .unwrap()
+                .is_none(),
+            "capped alert must not be inserted"
+        );
+        assert_eq!(state.alerts.dropped(), 1);
+        let announced = alert_events(&events);
+        assert_eq!(announced.len(), 1, "{events:?}");
+        assert_eq!(announced[0].level, "WARN");
+        assert!(announced[0].message.starts_with("alert dropped:"), "{events:?}");
+        assert_eq!(announced[0].kind.as_deref(), Some("feed_provider_trigger_down"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn record_emits_no_alert_log_or_drop_count_when_commit_fails() {
+        let (_dir, state, time, owner, cancel) = sqs_record_fixture().await;
+
+        // Commit the start of the failure streak, then move past the alert threshold.
+        let (outcome, _) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("queue offline")).await;
+        assert_eq!(outcome, Recorded::Stored);
+        time.advance(Duration::from_secs(3600));
+
+        // Defer a foreign-key violation until COMMIT so condition_in runs and populates
+        // AlertChanges inside the transaction, and tx.commit() itself fails and rolls back.
+        state
+            .db
+            .write(|c| {
+                c.execute_batch(
+                    "PRAGMA foreign_keys = ON;
+                     CREATE TABLE test_commit_parent (id INTEGER PRIMARY KEY);
+                     CREATE TABLE test_commit_child (
+                         parent_id INTEGER REFERENCES test_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+                     );
+                     CREATE TRIGGER test_fail_sqs_commit
+                     AFTER UPDATE OF trigger_state_json ON feed_provider_state
+                     BEGIN
+                         INSERT INTO test_commit_child(parent_id) VALUES (999);
+                     END;",
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+
+        // A raise whose commit fails must emit no alert log and no dropped-alert accounting.
+        let (outcome, events) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("commit fails")).await;
+        assert_eq!(outcome, Recorded::Failed);
+        assert!(
+            state
+                .alerts
+                .get_by_key("feed_provider_trigger_down:q")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(state.alerts.dropped(), 0);
+        assert!(alert_events(&events).is_empty(), "{events:?}");
+
+        // A capped drop whose commit fails must also emit neither.
+        fill_trigger_down_kind_cap(&state).await;
+        let (outcome, events) = record_capturing(
+            &state,
+            &owner,
+            &cancel,
+            Event::ReceiveFailed("commit fails at cap"),
+        )
+        .await;
+        assert_eq!(outcome, Recorded::Failed);
+        assert_eq!(state.alerts.dropped(), 0);
+        assert!(alert_events(&events).is_empty(), "{events:?}");
+
+        // Once commits succeed again, the capped alert is dropped and announced exactly once.
+        state
+            .db
+            .write(|c| {
+                c.execute_batch("DROP TRIGGER test_fail_sqs_commit;")?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let (outcome, events) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("commit succeeds")).await;
+        assert_eq!(outcome, Recorded::Stored);
+        assert_eq!(state.alerts.dropped(), 1);
+        let announced = alert_events(&events);
+        assert_eq!(announced.len(), 1, "{events:?}");
+        assert!(announced[0].message.starts_with("alert dropped:"), "{events:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn record_emits_no_alert_log_or_drop_count_for_cancelled_or_gone_owner() {
+        let (_dir, state, time, owner, cancel) = sqs_record_fixture().await;
+
+        let (outcome, _) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("queue offline")).await;
+        assert_eq!(outcome, Recorded::Stored);
+        time.advance(Duration::from_secs(3600));
+
+        // Cancelled task: returns Gone without writing or announcing.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let (outcome, events) =
+            record_capturing(&state, &owner, &cancelled, Event::ReceiveFailed("cancelled")).await;
+        assert_eq!(outcome, Recorded::Gone);
+        assert!(
+            state
+                .alerts
+                .get_by_key("feed_provider_trigger_down:q")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(state.alerts.dropped(), 0);
+        assert!(alert_events(&events).is_empty(), "{events:?}");
+
+        // Stale owner (trigger generation moved on): returns Gone without writing or announcing,
+        // both when uncapped and when the kind cap is full.
+        state
+            .db
+            .write(|c| {
+                c.execute(
+                    "UPDATE feed_provider_state SET trigger_gen = trigger_gen + 1 WHERE provider_id = 'q'",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let (outcome, events) =
+            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("stale owner")).await;
+        assert_eq!(outcome, Recorded::Gone);
+        assert!(
+            state
+                .alerts
+                .get_by_key("feed_provider_trigger_down:q")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(state.alerts.dropped(), 0);
+        assert!(alert_events(&events).is_empty(), "{events:?}");
+
+        fill_trigger_down_kind_cap(&state).await;
+        let (outcome, events) = record_capturing(
+            &state,
+            &owner,
+            &cancel,
+            Event::ReceiveFailed("stale owner at cap"),
+        )
+        .await;
+        assert_eq!(outcome, Recorded::Gone);
+        assert_eq!(state.alerts.dropped(), 0);
+        assert!(alert_events(&events).is_empty(), "{events:?}");
     }
 }

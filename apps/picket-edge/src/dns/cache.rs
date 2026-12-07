@@ -290,24 +290,30 @@ impl DnsCache {
         let Some(entry) = self.cache.get(key) else {
             return Lookup::Miss;
         };
-        // Fetched by work from before a flush, inserted while the flush ran: removed (unless a
-        // current entry replaced it meanwhile), so it stops counting toward the cache's size.
-        let epoch = self.epoch();
-        if entry.epoch != epoch {
-            self.cache.remove_if(key, |e| e.epoch != epoch);
-            return Lookup::Miss;
+        self.classify_entry(key, entry, self.epoch(), now, stale_max_s)
+    }
+
+    fn classify_entry(
+        &self,
+        key: &KeyRef<'_>,
+        entry: Arc<Entry>,
+        epoch: u64,
+        now: Instant,
+        stale_max_s: u32,
+    ) -> Lookup {
+        if entry.epoch == epoch {
+            let age = entry.value.age_s(now);
+            let ttl = entry.ttl();
+            if age < ttl {
+                return Lookup::Fresh { entry, age };
+            }
+            if u64::from(age) < u64::from(ttl) + u64::from(stale_max_s) {
+                return Lookup::Expired { entry, age };
+            }
         }
-        let age = entry.value.age_s(now);
-        let ttl = entry.ttl();
-        if age < ttl {
-            return Lookup::Fresh { entry, age };
-        }
-        if u64::from(age) < u64::from(ttl) + u64::from(stale_max_s) {
-            Lookup::Expired { entry, age }
-        } else {
-            self.cache.remove(key);
-            Lookup::Miss
-        }
+        // A flush or refresh can replace the entry between reading it and deciding to evict it.
+        self.cache.remove_if(key, |current| Arc::ptr_eq(current, &entry));
+        Lookup::Miss
     }
 
     /// Inserts an answer that may be cached (edge.md §8) from work started since the last flush;
@@ -342,11 +348,11 @@ mod tests {
     use super::*;
 
     /// `www.example. 300 IN A 192.0.2.1`, as a logged answer.
-    fn value() -> CacheValue {
+    fn value(received: Instant) -> CacheValue {
         let mut w = vec![0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
         w.extend_from_slice(b"\x03www\x07example\x00\x00\x01\x00\x01");
         w.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 1, 0x2C, 0, 4, 192, 0, 2, 1]);
-        CacheValue::from_logged_wire(&w, std::time::SystemTime::now(), Instant::now()).unwrap()
+        CacheValue::from_logged_wire(&w, std::time::SystemTime::now(), received).unwrap()
     }
 
     /// Issue #174: an entry from work that started before a flush, inserted while the flush ran,
@@ -357,7 +363,7 @@ mod tests {
         let c = DnsCache::new(CacheSettings::default());
         let name = picket_wire::QName::from_text("www.example").unwrap();
         let key = KeyRef::new(name.as_name(), 1, 1, false, false, "g", 0);
-        let old = Arc::new(Entry::new(value(), "up".into(), c.epoch()));
+        let old = Arc::new(Entry::new(value(Instant::now()), "up".into(), c.epoch()));
         c.flush();
         // The race: the epoch was checked before the flush, the insert landed after its clear.
         c.cache.insert(key.to_owned(), old);
@@ -367,10 +373,57 @@ mod tests {
         // An entry from the current epoch is inserted and found.
         c.insert(
             key.to_owned(),
-            Arc::new(Entry::new(value(), "up".into(), c.epoch())),
+            Arc::new(Entry::new(value(Instant::now()), "up".into(), c.epoch())),
         );
         assert!(matches!(c.get(&key, Instant::now(), 0), Lookup::Fresh { .. }));
         assert_eq!(c.len(), 1);
+    }
+
+    /// Issue #142: a lookup that read an entry from before two flushes removes only that entry,
+    /// not a replacement a newer lookup inserted after the second flush.
+    #[test]
+    fn an_older_lookup_leaves_a_newer_replacement_after_successive_flushes() {
+        let c = DnsCache::new(CacheSettings::default());
+        let name = picket_wire::QName::from_text("www.example").unwrap();
+        let key = KeyRef::new(name.as_name(), 1, 1, false, false, "g", 0);
+        let old = Arc::new(Entry::new(value(Instant::now()), "old".into(), c.epoch()));
+        c.flush();
+        // Inserted while the first flush ran; the older lookup reads it and sees epoch 1.
+        c.cache.insert(key.to_owned(), Arc::clone(&old));
+        let read = c.cache.get(&key).unwrap();
+        let epoch = c.epoch();
+        assert_ne!(read.epoch, epoch);
+        // Before it removes what it read, another flush runs and a newer lookup replaces it.
+        c.flush();
+        let new = Arc::new(Entry::new(value(Instant::now()), "new".into(), c.epoch()));
+        c.insert(key.to_owned(), Arc::clone(&new));
+        let now = Instant::now();
+        assert!(matches!(
+            c.classify_entry(&key, read, epoch, now, 0),
+            Lookup::Miss
+        ));
+        assert!(matches!(c.get(&key, now, 0), Lookup::Fresh { entry, .. } if Arc::ptr_eq(&entry, &new)));
+    }
+
+    /// An expired lookup past `stale_max` removes the entry it read, not a refreshed replacement.
+    #[test]
+    fn a_lapsed_read_leaves_a_refreshed_replacement() {
+        let c = DnsCache::new(CacheSettings::default());
+        let name = picket_wire::QName::from_text("www.example").unwrap();
+        let key = KeyRef::new(name.as_name(), 1, 1, false, false, "g", 0);
+        let received = Instant::now();
+        let old = Arc::new(Entry::new(value(received), "old".into(), c.epoch()));
+        let now = received + std::time::Duration::from_secs(u64::from(old.ttl()) + 1);
+        c.insert(key.to_owned(), old);
+        let read = c.cache.get(&key).unwrap();
+        let epoch = c.epoch();
+        let new = Arc::new(Entry::new(value(now), "new".into(), epoch));
+        c.insert(key.to_owned(), Arc::clone(&new));
+        assert!(matches!(
+            c.classify_entry(&key, read, epoch, now, 0),
+            Lookup::Miss
+        ));
+        assert!(matches!(c.get(&key, now, 0), Lookup::Fresh { entry, .. } if Arc::ptr_eq(&entry, &new)));
     }
 
     /// #153 §3.6: how long an expired entry stays servable is the caller's `stale_max_s` (a
@@ -382,7 +435,7 @@ mod tests {
         let key = KeyRef::new(name.as_name(), 1, 1, false, false, "g", 0);
         c.insert(
             key.to_owned(),
-            Arc::new(Entry::new(value(), "up".into(), c.epoch())),
+            Arc::new(Entry::new(value(Instant::now()), "up".into(), c.epoch())),
         );
         // Past its 300 s TTL.
         let later = Instant::now() + std::time::Duration::from_secs(301);

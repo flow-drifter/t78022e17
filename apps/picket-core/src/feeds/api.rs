@@ -978,7 +978,9 @@ pub(crate) fn save_error(e: manual::SaveError) -> ApiError {
         E::Invalid(m) => ApiError::unprocessable(m),
         E::Issues(issues) => ApiError::from(crate::error::CoreError::Validation(issues)),
         E::Syntax(m) => ApiError::bad_request(m),
-        e @ E::Conflict { .. } => ApiError::new(StatusCode::CONFLICT, "conflict", e.to_string()),
+        e @ (E::Conflict { .. } | E::Replaced | E::Edited(_)) => {
+            ApiError::new(StatusCode::CONFLICT, "conflict", e.to_string())
+        }
         e @ E::TooLarge(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", e.to_string()),
         e @ E::Encoding(_) => ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -1388,27 +1390,43 @@ pub fn routes() -> Routes {
             Op::post(
                 "/feeds/import",
                 "importNewFeed",
-                "Import a feed export (application/json) or a file as it is (text/plain or application/octet-stream: a file export, a MISP list or a plain list) into a new manual feed; its settings come from the export (a query setting that differs is 422 naming the field), the query's for a plain list file; 409 when the id is taken, 413 past the bounds, 415 for another media type, 422 on a bad body (a JSON body that isn't an export, a file that isn't UTF-8 or is an export)",
+                "Import a feed export (application/json) or a file as it is (text/plain or application/octet-stream: a file export, a MISP list or a plain list) into a new manual feed; its settings come from the export (a query setting that differs is 422 naming the field), the query's for a plain list file; 409 when the id is taken, 404 or 409 when the new feed is deleted or created again before its file is stored, 413 past the bounds, 415 for another media type, 422 on a bad body (a JSON body that isn't an export, a file that isn't UTF-8 or is an export)",
                 "feeds",
             )
             .query::<ImportNewQuery>()
             .body_with(feed_export_schema)
             .body_raw(media::FILE, file_body_schema)
             .ok::<super::transfer::Imported>()
-            .status("201"),
+            .status("201")
+            .err(
+                "404",
+                "`not_found`: the feed the import created was deleted before its file was stored. Nothing is stored.",
+            )
+            .err(
+                "409",
+                "`conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. The imported file is refused. If the import already created the feed, that creation remains committed.",
+            ),
             import_new,
         )
         .route(
             Op::post(
                 "/feeds/{id}/import",
                 "importIntoFeed",
-                "Import a feed export (application/json) or a file as it is (text/plain or application/octet-stream) into a manual feed (replace or merge, with base_version) or a provider feed (merge only, an import run); 415 for another media type; 422 for another format, format_options or MISP type (a MISP export included), a feed setting in the query, or replace on a provider feed",
+                "Import a feed export (application/json) or a file as it is (text/plain or application/octet-stream) into a manual feed (replace or merge, with base_version) or a provider feed (merge only, an import run); 404 or 409 when the feed is deleted or created again before the import is stored, 409 on a stale base_version, 415 for another media type; 422 for another format, format_options or MISP type (a MISP export included), a feed setting in the query, or replace on a provider feed",
                 "feeds",
             )
             .query::<ImportQuery>()
             .body_with(feed_export_schema)
             .body_raw(media::FILE, file_body_schema)
-            .ok::<super::transfer::Imported>(),
+            .ok::<super::transfer::Imported>()
+            .err(
+                "404",
+                "`not_found`: no such feed, or a manual feed deleted before the import was stored. Nothing is stored.",
+            )
+            .err(
+                "409",
+                "`conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored.",
+            ),
             import_into,
         )
         .route(
@@ -1425,23 +1443,39 @@ pub fn routes() -> Routes {
             Op::put(
                 "/feeds/{id}/file",
                 "putFeedFile",
-                "Save a manual feed's file (editor and upload), sent as it is (text/plain or application/octet-stream; gzip allowed) with base_version from GET file (left out only for the first save); 409 on a stale base_version, 413 past the size cap, 415 for another media type, 422 for a file that isn't UTF-8 or is a feed export, 408 when the body stalls (30 s idle, 10 min in all)",
+                "Save a manual feed's file (editor and upload), sent as it is (text/plain or application/octet-stream; gzip allowed) with base_version from GET file (left out only for the first save); 409 on a stale base_version, 404 or 409 when the feed is deleted or created again before the file is stored, 413 past the size cap, 415 for another media type, 422 for a file that isn't UTF-8 or is a feed export, 408 when the body stalls (30 s idle, 10 min in all)",
                 "feeds",
             )
             .query::<FileSaveQuery>()
             .body_raw(media::FILE, file_body_schema)
-            .ok::<manual::SaveResult>(),
+            .ok::<manual::SaveResult>()
+            .err(
+                "404",
+                "`not_found`: no such feed, or it was deleted before the file was stored (even with the same text or a stale base_version). Nothing is stored.",
+            )
+            .err(
+                "409",
+                "`conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). Nothing is stored.",
+            ),
             put_file,
         )
         .route(
             Op::post(
                 "/feeds/{id}/file/lines",
                 "appendFeedLines",
-                "Append lines to a manual feed's file; 422 for a line break in a line, 413 past the size cap, 408 when the body stalls (30 s idle, 10 min in all)",
+                "Append lines to a manual feed's file; 404 or 409 when the feed is deleted or created again before the lines are stored, 422 for a line break in a line, 413 past the size cap, 408 when the body stalls (30 s idle, 10 min in all)",
                 "feeds",
             )
             .body_with(lines_append_schema)
-            .ok::<manual::SaveResult>(),
+            .ok::<manual::SaveResult>()
+            .err(
+                "404",
+                "`not_found`: no such feed, or it was deleted before the lines were stored. Nothing is stored.",
+            )
+            .err(
+                "409",
+                "`conflict`: the feed was deleted and created again with its id, or edited into a misp-warninglist feed, else its file changed, before the lines were stored. Nothing is stored.",
+            ),
             append_lines,
         )
         .route(
@@ -2270,6 +2304,7 @@ fn unchanged_provider(p: &FeedProviderDef) -> crate::config::Outcome {
             ..Default::default()
         }),
         models: None,
+        set_off: vec![],
     }
 }
 

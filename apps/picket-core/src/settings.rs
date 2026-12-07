@@ -1316,4 +1316,67 @@ mod tests {
             assert!(parse_require_flag(Some("yes")).is_err());
         }
     }
+
+    mod firmware_build_support {
+        include!("../../../build-support/firmware.rs");
+
+        #[test]
+        fn validates_three_component_bounded_versions_matching_updater() {
+            let entry = |min: &str| serde_json::json!([{"target": "UCGF", "min": min}]).to_string();
+            let max = u64::MAX.to_string();
+            let over = (u128::from(u64::MAX) + 1).to_string();
+            let valid = [
+                "0.0.0".to_string(),
+                "6.0.17".to_string(),
+                format!("{max}.0.0"),
+                format!("0.{max}.0"),
+                format!("0.0.{max}"),
+            ];
+            for v in &valid {
+                assert!(validate_firmware(&entry(v)).is_ok(), "{v:?}");
+                assert!(picket_api::update::compare_versions(v, v).is_some(), "{v:?}");
+            }
+            let invalid = [
+                "".to_string(),
+                "6".to_string(),
+                "6.0".to_string(),
+                "6.0.17.1".to_string(),
+                "6..17".to_string(),
+                "6.0.".to_string(),
+                ".6.0".to_string(),
+                "v6.0.17".to_string(),
+                "+6.0.17".to_string(),
+                "-6.0.17".to_string(),
+                "6.0.17-rc1".to_string(),
+                " 6.0.17".to_string(),
+                "6.0.17 ".to_string(),
+                "6.0.17\n".to_string(),
+                format!("{over}.0.0"),
+                format!("0.{over}.0"),
+                format!("0.0.{over}"),
+            ];
+            for v in &invalid {
+                assert!(validate_firmware(&entry(v)).is_err(), "{v:?}");
+                assert!(picket_api::update::compare_versions(v, v).is_none(), "{v:?}");
+            }
+        }
+
+        #[test]
+        fn rejects_invalid_firmware_json_shapes() {
+            for bad in [
+                "not json",
+                "{}",
+                "[]",
+                "[42]",
+                r#"[{"target": "UCGF", "min": "6.0.17", "extra": 1}]"#,
+                r#"[{"target": "", "min": "6.0.17"}]"#,
+                r#"[{"min": "6.0.17"}]"#,
+                r#"[{"target": "UCGF"}]"#,
+                r#"[{"target": "UCGF", "min": 6}]"#,
+                r#"[{"target": "UCGF", "min": "6.0.17"}, {"target": "UCGF", "min": "6.0.18"}]"#,
+            ] {
+                assert!(validate_firmware(bad).is_err(), "{bad}");
+            }
+        }
+    }
 }

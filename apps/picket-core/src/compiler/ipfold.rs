@@ -60,6 +60,9 @@ pub struct Sweep {
     /// Rules covering the last point visited, in bundle order (fold_runs takes them in input
     /// order, which is bundle order).
     active: Vec<Input>,
+    /// Horizon that clipped an active run: must be visited even if the next page adds no rule
+    /// there.
+    resume: Option<u128>,
     /// The last run, still open to extension.
     pending: Option<Run>,
 }
@@ -75,6 +78,7 @@ impl Sweep {
         Self {
             buf: VecDeque::new(),
             active: Vec::new(),
+            resume: None,
             pending: None,
         }
     }
@@ -96,7 +100,21 @@ impl Sweep {
             .iter()
             .filter_map(|r| r.rule.range.last.checked_add(1))
             .min();
-        [nf, ne, horizon].into_iter().flatten().min()
+        [nf, ne, self.resume, horizon].into_iter().flatten().min()
+    }
+
+    /// End of the active segment starting at `p`, recording `horizon` as a resume boundary when it
+    /// clips the segment short of every known point.
+    fn segment_end(&mut self, p: u128, horizon: Option<u128>) -> u128 {
+        let next_known = self.next_point(None);
+        if let Some(h) = horizon.filter(|&h| next_known.is_none_or(|k| h < k)) {
+            self.resume = Some(h);
+            h.saturating_sub(1)
+        } else if let Some(k) = next_known {
+            k.saturating_sub(1)
+        } else {
+            self.active.iter().map(|r| r.rule.range.last).max().unwrap_or(p)
+        }
     }
 
     /// Visits the points below `horizon` (`None`: no rule is left to read) until `work` runs out;
@@ -119,6 +137,7 @@ impl Sweep {
                 return false;
             }
             *work = work.saturating_sub(1 + self.active.len());
+            self.resume = self.resume.filter(|&r| p < r);
             while self.buf.front().is_some_and(|r| r.rule.range.first <= p) {
                 if let Some(r) = self.buf.pop_front() {
                     let at = self.active.partition_point(|a| a.order < r.order);
@@ -129,10 +148,7 @@ impl Sweep {
             if self.active.is_empty() {
                 continue;
             }
-            let end = match self.next_point(horizon) {
-                Some(n) => n.saturating_sub(1),
-                None => self.active.iter().map(|r| r.rule.range.last).max().unwrap_or(p),
-            };
+            let end = self.segment_end(p, horizon);
             let mut flags = Flags::NONE;
             let mut rich_rules = Vec::new();
             for r in &self.active {
@@ -728,6 +744,442 @@ mod tests {
                         break;
                     }
                 }
+            }
+            assert_eq!(got, want, "seed {seed}");
+            assert_eq!(
+                got_rich.to_bytes().unwrap(),
+                want_rich.to_bytes().unwrap(),
+                "seed {seed}: the same rich sets in the same order"
+            );
+        }
+    }
+
+    fn drain_horizon(
+        s: &mut Sweep,
+        horizon: Option<u128>,
+        work_budget: usize,
+        v4: bool,
+        rich: &mut RichBuilder,
+        out: &mut BTreeMap<IpShardId, Vec<Run>>,
+    ) {
+        loop {
+            let mut work = work_budget;
+            let mut emitted = Vec::new();
+            let drained = s.run(horizon, &mut work, rich, &mut |r| emitted.push(r));
+            for r in emitted {
+                split_into(out, v4, r);
+            }
+            if drained {
+                break;
+            }
+        }
+    }
+
+    fn flush_into(s: &mut Sweep, v4: bool, out: &mut BTreeMap<IpShardId, Vec<Run>>) {
+        let mut flushed = Vec::new();
+        s.flush(&mut |r| flushed.push(r));
+        for r in flushed {
+            split_into(out, v4, r);
+        }
+    }
+
+    fn random_addr(next: &mut impl FnMut() -> u64, v4: bool) -> u128 {
+        let lo = u128::from(next());
+        let hi = u128::from(next());
+        if v4 {
+            lo & u128::from(u32::MAX)
+        } else {
+            (hi << 64) | lo
+        }
+    }
+
+    /// Samples an address biased toward family bounds (`0`, `max_addr`), `/8` shard boundaries,
+    /// and optionally an existing staged start address (to exercise repeated horizons).
+    fn sample_addr(next: &mut impl FnMut() -> u64, v4: bool, max_addr: u128, existing: &[u128]) -> u128 {
+        match next() % 5 {
+            0 => 0,
+            1 => max_addr,
+            2 if !existing.is_empty() => existing[(next() as usize) % existing.len()],
+            3 => ((next() % 4) as u128) << 24,
+            _ => random_addr(next, v4),
+        }
+    }
+
+    fn random_rule(next: &mut impl FnMut() -> u64, idx: usize) -> IpRuleInput {
+        let v4 = !next().is_multiple_of(3);
+        let max_addr: u128 = if v4 { u128::from(u32::MAX) } else { u128::MAX };
+        let first = sample_addr(next, v4, max_addr, &[]);
+        let len = match next() % 5 {
+            0 => 0,
+            1 => (next() % 200) as u128,
+            2 => (1u128 << 24) + (next() % 500) as u128,
+            3 => max_addr,
+            _ => (next() % 32) as u128,
+        };
+        let last = first.saturating_add(len).min(max_addr);
+        let flags = [Flags::B_EXACT, Flags::A_EXACT, Flags::IMP_B_EXACT, Flags::NONE][(next() % 4) as usize];
+        let rich = next().is_multiple_of(5).then(|| picket_rules::rule::RichRule {
+            flags: Flags::B_EXACT,
+            hosts_ip: Some(std::net::IpAddr::from([10, 0, 0, (idx % 4) as u8])),
+            ..Default::default()
+        });
+        IpRuleInput {
+            range: IpRange { v4, first, last },
+            flags,
+            rich,
+        }
+    }
+
+    fn random_rules_with_extremes(seed: u64, next: &mut impl FnMut() -> u64) -> Vec<IpRuleInput> {
+        let n = (next() % 180) as usize + 5;
+        let mut rules = Vec::with_capacity(n + 2);
+        // Include full-space ranges on every third seed to stress horizon clipping up to max.
+        if seed.is_multiple_of(3) {
+            rules.push(IpRuleInput {
+                range: IpRange {
+                    v4: true,
+                    first: 0,
+                    last: u128::from(u32::MAX),
+                },
+                flags: Flags::B_EXACT,
+                rich: None,
+            });
+            rules.push(IpRuleInput {
+                range: IpRange {
+                    v4: false,
+                    first: 0,
+                    last: u128::MAX,
+                },
+                flags: Flags::B_EXACT,
+                rich: None,
+            });
+        }
+        for i in 0..n {
+            rules.push(random_rule(next, i));
+        }
+        rules
+    }
+
+    type StagedItem<'a> = (u128, Option<(usize, &'a IpRuleInput)>);
+
+    /// Builds one family's staged stream mixing real rules (`Some`) with empty compiled groups
+    /// (`None`), sorted stably by `first` address.
+    fn staged_family_with_empties<'a>(
+        rules: &'a [IpRuleInput],
+        v4: bool,
+        next: &mut impl FnMut() -> u64,
+    ) -> Vec<StagedItem<'a>> {
+        let max_addr: u128 = if v4 { u128::from(u32::MAX) } else { u128::MAX };
+        let mut stream: Vec<StagedItem<'a>> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.range.v4 == v4)
+            .map(|(k, r)| (r.range.first, Some((k, r))))
+            .collect();
+        let mut starts: Vec<u128> = stream.iter().map(|(first, _)| *first).collect();
+        let empties = (next() % 40) as usize + 5;
+        for _ in 0..empties {
+            let addr = sample_addr(next, v4, max_addr, &starts);
+            starts.push(addr);
+            stream.push((addr, None));
+        }
+        stream.sort_by_key(|(first, _)| *first);
+        stream
+    }
+
+    /// Mirrors `fold_step`'s per-family sweep and `low()`-driven shard completion.
+    struct StagedSweep {
+        v4: bool,
+        seed: u64,
+        sweep: Sweep,
+        open: BTreeMap<IpShardId, Vec<Run>>,
+        done: BTreeSet<IpShardId>,
+    }
+
+    impl StagedSweep {
+        fn new(v4: bool, seed: u64) -> Self {
+            Self {
+                v4,
+                seed,
+                sweep: Sweep::new(),
+                open: BTreeMap::new(),
+                done: BTreeSet::new(),
+            }
+        }
+
+        fn finalize_completed(&mut self, low: Option<u128>, out: &mut BTreeMap<IpShardId, Vec<Run>>) {
+            let finished: Vec<IpShardId> = self
+                .open
+                .keys()
+                .filter(|id| id.is_v4() == self.v4 && low.is_none_or(|l| id.bounds().1 < l))
+                .copied()
+                .collect();
+            for id in finished {
+                assert!(
+                    self.done.insert(id),
+                    "seed {}: shard {id} finalized more than once",
+                    self.seed
+                );
+                if let Some(runs) = self.open.remove(&id) {
+                    out.insert(id, runs);
+                }
+            }
+        }
+
+        fn drain_page(
+            &mut self,
+            horizon: Option<u128>,
+            next: &mut impl FnMut() -> u64,
+            rich: &mut RichBuilder,
+            out: &mut BTreeMap<IpShardId, Vec<Run>>,
+        ) {
+            loop {
+                let mut work = (next() % 5) as usize + 1;
+                let mut emitted = Vec::new();
+                let drained = self.sweep.run(horizon, &mut work, rich, &mut |r| emitted.push(r));
+                for r in emitted {
+                    split_into(&mut self.open, self.v4, r);
+                }
+                let fam_done = drained && horizon.is_none();
+                let low = if fam_done {
+                    flush_into(&mut self.sweep, self.v4, &mut self.open);
+                    None
+                } else {
+                    self.sweep.low(horizon)
+                };
+                self.finalize_completed(low, out);
+                if drained {
+                    break;
+                }
+            }
+        }
+
+        fn sweep_stream(
+            mut self,
+            stream: &[StagedItem<'_>],
+            next: &mut impl FnMut() -> u64,
+            rich: &mut RichBuilder,
+            out: &mut BTreeMap<IpShardId, Vec<Run>>,
+        ) {
+            let mut i = 0usize;
+            loop {
+                let page = (next() % 7) as usize + 1;
+                let end = (i + page).min(stream.len());
+                for (k, r) in stream[i..end].iter().filter_map(|(_, item)| *item) {
+                    self.sweep.push(Input {
+                        order: order(k),
+                        rule: r.clone(),
+                    });
+                }
+                i = end;
+                let horizon = stream.get(i).map(|(first, _)| *first);
+                self.drain_page(horizon, next, rich, out);
+                if horizon.is_none() {
+                    assert!(self.open.is_empty(), "seed {}: unclosed shards", self.seed);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A live range clipped at a page horizon must resume at that horizon even when the next
+    /// staged group compiles to zero rules (including `::/0` up to `u128::MAX`, multi-shard IPv4
+    /// ranges, repeated horizons, rich rules, and tiny work budgets).
+    #[test]
+    fn sweep_preserves_range_across_empty_compiled_pages() {
+        let range = |s: &str| IpRange::parse(s).unwrap();
+
+        // 1. IPv4 /8 clipped by an empty group, followed by end of family.
+        {
+            let r1 = IpRuleInput {
+                range: range("10.0.0.0/8"),
+                flags: Flags::B_EXACT,
+                rich: None,
+            };
+            let mut want_rich = RichBuilder::new();
+            let want = fold_runs(std::slice::from_ref(&r1), &mut want_rich);
+
+            let mut got_rich = RichBuilder::new();
+            let mut got = BTreeMap::new();
+            let mut s = Sweep::new();
+            s.push(Input {
+                order: order(0),
+                rule: r1,
+            });
+            let h = range("10.1.0.1/32").first;
+            drain_horizon(&mut s, Some(h), 1, true, &mut got_rich, &mut got);
+            // Next page had a group at `h` that compiled empty; no more rows remain.
+            drain_horizon(&mut s, None, 1, true, &mut got_rich, &mut got);
+            flush_into(&mut s, true, &mut got);
+            assert_eq!(got, want, "IPv4 /8 across single empty page");
+        }
+
+        // 2. IPv4 /7 crossing /8 shards, multiple consecutive empty pages, repeated horizon,
+        //    later surviving rule, and work=0 interruption on the resumed point.
+        {
+            let rules = vec![
+                IpRuleInput {
+                    range: range("10.0.0.0/7"),
+                    flags: Flags::B_EXACT,
+                    rich: None,
+                },
+                IpRuleInput {
+                    range: range("11.1.0.0/16"),
+                    flags: Flags::A_EXACT,
+                    rich: None,
+                },
+            ];
+            let mut want_rich = RichBuilder::new();
+            let want = fold_runs(&rules, &mut want_rich);
+
+            let mut got_rich = RichBuilder::new();
+            let mut got = BTreeMap::new();
+            let mut s = Sweep::new();
+            s.push(Input {
+                order: order(0),
+                rule: rules[0].clone(),
+            });
+            let h1 = range("10.128.0.1/32").first;
+            let h2 = range("11.0.0.0/32").first;
+            let h3 = range("11.1.0.0/16").first;
+            drain_horizon(&mut s, Some(h1), 1, true, &mut got_rich, &mut got);
+            // Empty page whose next row shares the same `first` address `h1`.
+            drain_horizon(&mut s, Some(h1), 1, true, &mut got_rich, &mut got);
+            // Second empty page advancing horizon to `h2`; hit work=0 right at `h1` first.
+            let mut zero_work = 0;
+            let mut emitted = Vec::new();
+            assert!(
+                !s.run(Some(h2), &mut zero_work, &mut got_rich, &mut |r| emitted.push(r)),
+                "zero work at resumed point must yield drained=false without losing resume"
+            );
+            assert!(emitted.is_empty());
+            drain_horizon(&mut s, Some(h2), 1, true, &mut got_rich, &mut got);
+            // Third empty page advancing horizon to `h3`.
+            drain_horizon(&mut s, Some(h3), 1, true, &mut got_rich, &mut got);
+            // Surviving rule at `h3`.
+            s.push(Input {
+                order: order(1),
+                rule: rules[1].clone(),
+            });
+            drain_horizon(&mut s, None, 1, true, &mut got_rich, &mut got);
+            flush_into(&mut s, true, &mut got);
+            assert_eq!(got, want, "IPv4 /7 across multiple empty pages");
+        }
+
+        // 3. IPv6 ::/0 (last == u128::MAX) clipped at mid-range empty page and at u128::MAX.
+        {
+            let r1 = IpRuleInput {
+                range: range("::/0"),
+                flags: Flags::B_EXACT,
+                rich: None,
+            };
+            let mut want_rich = RichBuilder::new();
+            let want = fold_runs(std::slice::from_ref(&r1), &mut want_rich);
+
+            let mut got_rich = RichBuilder::new();
+            let mut got = BTreeMap::new();
+            let mut s = Sweep::new();
+            s.push(Input {
+                order: order(0),
+                rule: r1,
+            });
+            let h1 = range("2001:db8::1/128").first;
+            drain_horizon(&mut s, Some(h1), 1, false, &mut got_rich, &mut got);
+            drain_horizon(&mut s, Some(u128::MAX), 1, false, &mut got_rich, &mut got);
+            drain_horizon(&mut s, None, 1, false, &mut got_rich, &mut got);
+            flush_into(&mut s, false, &mut got);
+            assert_eq!(got, want, "IPv6 ::/0 across empty pages up to u128::MAX");
+        }
+
+        // 4. Rich rule spanning empty compiled pages must preserve runs and rich.json byte parity.
+        {
+            let rules = vec![
+                IpRuleInput {
+                    range: range("10.0.0.0/8"),
+                    flags: Flags::NONE,
+                    rich: Some(picket_rules::rule::RichRule {
+                        flags: Flags::B_EXACT,
+                        hosts_ip: Some(std::net::IpAddr::from([192, 0, 2, 1])),
+                        ..Default::default()
+                    }),
+                },
+                IpRuleInput {
+                    range: range("10.2.0.0/16"),
+                    flags: Flags::NONE,
+                    rich: Some(picket_rules::rule::RichRule {
+                        flags: Flags::A_EXACT,
+                        hosts_ip: Some(std::net::IpAddr::from([192, 0, 2, 2])),
+                        ..Default::default()
+                    }),
+                },
+            ];
+            let mut want_rich = RichBuilder::new();
+            let want = fold_runs(&rules, &mut want_rich);
+
+            let mut got_rich = RichBuilder::new();
+            let mut got = BTreeMap::new();
+            let mut s = Sweep::new();
+            s.push(Input {
+                order: order(0),
+                rule: rules[0].clone(),
+            });
+            let h_empty = range("10.1.0.1/32").first;
+            let h_next = range("10.2.0.0/16").first;
+            drain_horizon(&mut s, Some(h_empty), 1, true, &mut got_rich, &mut got);
+            drain_horizon(&mut s, Some(h_next), 1, true, &mut got_rich, &mut got);
+            s.push(Input {
+                order: order(1),
+                rule: rules[1].clone(),
+            });
+            drain_horizon(&mut s, None, 1, true, &mut got_rich, &mut got);
+            flush_into(&mut s, true, &mut got);
+            assert_eq!(got, want, "rich IP runs across empty page");
+            assert_eq!(
+                got_rich.to_bytes().unwrap(),
+                want_rich.to_bytes().unwrap(),
+                "rich.json bytes must match full fold"
+            );
+        }
+
+        // 5. `low()` accounts for `resume` when no run is pending yet (e.g. an active rule with
+        //    empty flags spanning `u128::MAX` clipped at a horizon).
+        {
+            let mut rich = RichBuilder::new();
+            let mut s = Sweep::new();
+            s.push(Input {
+                order: order(0),
+                rule: IpRuleInput {
+                    range: range("::/0"),
+                    flags: Flags::NONE,
+                    rich: None,
+                },
+            });
+            let h = range("2001:db8::1/128").first;
+            let mut work = 1;
+            let mut emitted = Vec::new();
+            assert!(s.run(Some(h), &mut work, &mut rich, &mut |r| emitted.push(r)));
+            assert!(emitted.is_empty());
+            assert_eq!(s.low(None), Some(h));
+        }
+    }
+
+    /// Randomized parity against `fold_runs` with empty compiled groups (horizons that emit zero
+    /// rules), repeated horizons, extreme endpoints (`0`, `u32::MAX`, `u128::MAX`), small work
+    /// budgets, and shard-completion `low()` checks.
+    #[test]
+    fn the_sweep_equals_fold_runs_with_empty_compiled_groups() {
+        for seed in 1..60u64 {
+            let mut next = rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let rules = random_rules_with_extremes(seed, &mut next);
+
+            let mut want_rich = RichBuilder::new();
+            let want = fold_runs(&rules, &mut want_rich);
+
+            let mut got_rich = RichBuilder::new();
+            let mut got: BTreeMap<IpShardId, Vec<Run>> = BTreeMap::new();
+            for v4 in [true, false] {
+                let stream = staged_family_with_empties(&rules, v4, &mut next);
+                StagedSweep::new(v4, seed).sweep_stream(&stream, &mut next, &mut got_rich, &mut got);
             }
             assert_eq!(got, want, "seed {seed}");
             assert_eq!(
