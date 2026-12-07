@@ -10,6 +10,7 @@
 //! db.write(|c| { c.execute("DELETE FROM edge_pending", [])?; Ok(()) }).await?;
 //! ```
 
+pub mod evidence;
 pub mod schema;
 
 use std::panic::AssertUnwindSafe;
@@ -259,7 +260,17 @@ impl Db {
         T: Send + 'static,
         E: From<anyhow::Error> + Send + 'static,
     {
-        self.write_timed(self.inner.timer.load_full(), f).await
+        self.enqueue_write(f).await?.await
+    }
+
+    /// Queues a writer job and returns its reply separately from queue admission.
+    pub(crate) async fn enqueue_write<T, E, F>(&self, f: F) -> Result<impl Future<Output = Result<T, E>>, E>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: From<anyhow::Error> + Send + 'static,
+    {
+        self.enqueue_write_timed(self.inner.timer.load_full(), f).await
     }
 
     /// [`Self::write`], left out of [`Self::time_writes`]' timing: a benchmark's own probe of
@@ -270,10 +281,14 @@ impl Db {
         T: Send + 'static,
         E: From<anyhow::Error> + Send + 'static,
     {
-        self.write_timed(None, f).await
+        self.enqueue_write_timed(None, f).await?.await
     }
 
-    async fn write_timed<T, E, F>(&self, timer: Option<Arc<WriteTimer>>, f: F) -> Result<T, E>
+    async fn enqueue_write_timed<T, E, F>(
+        &self,
+        timer: Option<Arc<WriteTimer>>,
+        f: F,
+    ) -> Result<impl Future<Output = Result<T, E>>, E>
     where
         F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
         T: Send + 'static,
@@ -298,8 +313,17 @@ impl Db {
             .send(job)
             .await
             .map_err(|_| E::from(anyhow!("database writer stopped")))?;
-        rx.await
-            .map_err(|_| E::from(anyhow!("database write failed (panic)")))?
+        Ok(async move {
+            rx.await
+                .map_err(|_| E::from(anyhow!("database write failed (panic)")))?
+        })
+    }
+
+    /// Tests: the places left in the writer's queue.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn write_queue_free(&self) -> usize {
+        self.inner.writer.capacity()
     }
 
     /// Runs `f` on a pooled read connection, on a blocking thread.

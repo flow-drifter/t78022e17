@@ -19,6 +19,7 @@ import { SafeText } from "@/components/patterns/text";
 import { TimeRangeBar } from "@/components/patterns/time-range";
 import { Button } from "@/components/ui/button";
 import { errorMessage } from "@/api/errors";
+import { deepEqual } from "@/lib/merge";
 import { StaleEntity, useBundleStatuses, useEntity, useSaveEntity } from "@/api/queries";
 import type { ProfileDef, TrialResults } from "@/api/types";
 import { formatNumber, formatTime } from "@/lib/format";
@@ -30,9 +31,9 @@ import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
 import { stageText } from "@/features/queries/reason";
 import { endFollow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { CHANGES_READ, TRIAL_SERIES, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
+import { CHANGES_READ, TRIAL_SERIES, getProfileResolved, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
 import { endpointLine, reachConsumers, reachLines } from "./impact";
-import { TRIAL_FACTS, awaitingFirstBuild, enforceTrial, stopTrial, trialCoverage, trialDevices, trialNames, trialStart, trialTotal, unknownLimits } from "./model";
+import { TRIAL_FACTS, awaitingFirstBuild, enforceTrial, intentOf, stopTrial, trialCoverage, trialDevices, trialNames, trialStart, trialTotal, unknownLimits } from "./model";
 import type { TrialSearch } from "./search";
 
 type TrialName = TrialResults["names"][number];
@@ -52,6 +53,11 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
   const save = useSaveEntity("profiles");
   const fresh = useEntity("profiles", id);
   const edges = useEdgeStatuses();
+  // The edges' statuses as last read, for a write that runs after the page read them.
+  const latestEdges = React.useRef(edges);
+  React.useEffect(() => {
+    latestEdges.current = edges;
+  });
   const { reach, failed } = useReach(id);
   const action = useOutcome();
   const [asking, setAsking] = React.useState<"enforce" | "stop" | null>(null);
@@ -61,7 +67,6 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     const next = what === "enforce" ? enforceTrial(profile, bundleId) : stopTrial(profile, bundleId);
     if (!next) return;
     const key = profileFollowKey(id);
-    followConfigChange(key, what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, edges);
     setChanged(false);
     const stale =
       (await action.run(
@@ -71,7 +76,16 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         async () => {
           try {
             // Sent only while the profile is still the one this page showed: never merged here.
-            await save.mutateAsync({ id, body: next, base: profile });
+            // Read in the profile's turn of the write queue, with its intent (#71): the bundles
+            // moved, its behaviour as it sets it now, nothing it inherits.
+            const compose = async () => {
+              const now = await getProfileResolved(id);
+              if (!deepEqual(now.effective, profile)) throw new StaleEntity(now.effective);
+              // The rollout starts from the edges as they are as each write goes, a retried one included.
+              followConfigChange(key, what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, latestEdges.current);
+              return { body: intentOf(next, now.stored), revision: now.revision };
+            };
+            await save.mutateAsync({ id, body: next, compose });
             return false;
           } catch (e) {
             endFollow(key);

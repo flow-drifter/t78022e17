@@ -642,7 +642,8 @@ enum Plan {
 }
 
 /// One IP allow grant already acknowledged by the firewall during [`Bypass::change`], kept until
-/// commit succeeds (for rollback on refusal or post-commit retiming if `max_duration` tightened).
+/// commit succeeds (for rollback on refusal, or lowering, acknowledged before the write, if
+/// `max_duration` tightened).
 struct BatchGrant {
     allow_id: String,
     undo: crate::firewall::AllowGrantUndo,
@@ -1496,7 +1497,8 @@ impl Bypass {
         // The firewall steps that need the helper's ack come first: new and extended IP allows.
         // If one fails (or the write after them does), each is put back as it was: a new one's
         // entries removed, an extended one's back at its previous expiry (all or nothing).
-        // Shortenings and revocations can't fail the request and follow the write.
+        // Shortenings and revocations can't fail the request and follow the write (except a
+        // grant made here that a re-check then capped shorter: see below).
         let mut granted: Vec<BatchGrant> = Vec::new();
         for idx in 0..plans.len() {
             let needs_grant = match &plans[idx] {
@@ -1632,6 +1634,40 @@ impl Bypass {
                 edge.fw.revoke_allow(&text, &moved);
             }
         }
+        // A grant this change had acknowledged that a later re-check capped shorter
+        // (`max_duration` tightened while acks were awaited) is lowered in the firewall before
+        // the write, and the helper's ack awaited: a success must not report an expiry the
+        // firewall would outlast. If the shorter end can't be confirmed, all is put back as on
+        // any other failure. Pure shortenings and revocations follow the write, as before.
+        let mut confirmed_short: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let shorten_now = self.now();
+        for gi in 0..granted.len() {
+            let Some((end, entry)) = plans.iter().zip(&plan_entries).find_map(|(p, &entry)| match p {
+                Plan::Create(a) | Plan::Retime { new: a, .. } if a.allow_id == granted[gi].allow_id => {
+                    Some((a.expires_at, entry))
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            if end >= granted[gi].granted_end {
+                continue;
+            }
+            let secs = secs_left(end, shorten_now);
+            if let Err(err) = edge.fw.shorten_granted_allow(&mut granted[gi].undo, secs).await {
+                undo_grants(edge, &granted);
+                return Err(Refusal::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "firewall",
+                    format!(
+                        "the firewall didn't take the allow's shorter end: {}",
+                        err.into_message()
+                    ),
+                    entry,
+                ));
+            }
+            confirmed_short.insert(granted[gi].allow_id.clone());
+        }
         // One write for every change, then the records.
         let mut upserts: Vec<(StoredAllow, AllowAction)> = Vec::new();
         let mut ends: Vec<StoredAllow> = Vec::new();
@@ -1642,6 +1678,7 @@ impl Bypass {
                 Plan::Create(a) => {
                     fresh.push(a.allow_id.clone());
                     if a.kind == AllowKind::Ip
+                        && !confirmed_short.contains(&a.allow_id)
                         && granted
                             .iter()
                             .any(|g| g.allow_id == a.allow_id && a.expires_at < g.granted_end)
@@ -1653,6 +1690,7 @@ impl Bypass {
                 Plan::Retime { old, new } => {
                     fresh.push(new.allow_id.clone());
                     if new.kind == AllowKind::Ip
+                        && !confirmed_short.contains(&new.allow_id)
                         && (new.expires_at < old.expires_at
                             || granted
                                 .iter()
@@ -7243,7 +7281,7 @@ pub(crate) mod tests {
 
         // 2. Tightened `max_duration` while Entry 0's ack is held (still permitted!) -> Entry 1 is
         //    granted at tightened 240s, both commit at <= 245s, Entry 0 is retimed down in the
-        //    firewall after commit, and `rate_count == 2`.
+        //    firewall, acknowledged before the change returns, and `rate_count == 2`.
         {
             let cfg = test_bypass_cfg(true, true);
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
@@ -7298,11 +7336,12 @@ pub(crate) mod tests {
             );
             op1.ack_ok();
 
-            let views = req.await.unwrap().expect("tightened batch succeeds");
-            assert_eq!(views.len(), 2);
+            // Entry 0's acknowledged 1800s grant is lowered before the change returns, and the
+            // change waits for the helper's ack of that shortening (issue #226).
+            let mut req = req;
             let retime = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
-                .expect("Entry 0 must be retimed down after commit")
+                .expect("Entry 0 must be retimed down before the change returns")
                 .unwrap();
             assert!(retime.is_ensure() && retime.key() == pair_key(dst1));
             assert!(
@@ -7310,11 +7349,105 @@ pub(crate) mod tests {
                 "Entry 0 retime must lower TTL to <= 245s, got {}s",
                 retime.timeout_s()
             );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut req)
+                    .await
+                    .is_err(),
+                "the change must not return before the helper acknowledges the shortening"
+            );
+            assert!(
+                edge.allows.list().is_empty(),
+                "nothing is stored before the shortening is acknowledged"
+            );
             retime.ack_ok();
+            let views = req.await.unwrap().expect("tightened batch succeeds");
+            assert_eq!(views.len(), 2);
+            assert!(
+                backend.try_recv().is_err(),
+                "an acknowledged shortening is not sent again after the write"
+            );
             for a in edge.allows.list() {
                 assert!(a.expires_at <= now + SignedDuration::from_secs(245));
             }
             assert_eq!(bypass.rate_count(dev), 2);
+        }
+
+        // 2b. As 2, but the helper refuses Entry 0's shortening -> the batch is refused `503
+        //     firewall`, both grants are rolled back, storage stays empty and no rate budget is
+        //     used (issue #226).
+        {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1)]);
+            let end_s = Timestamp::now().as_second() + 1800;
+
+            let (b, e, rt, k) = (
+                Arc::clone(&bypass),
+                Arc::clone(&edge),
+                Arc::clone(&rt_on),
+                key.clone(),
+            );
+            let req = tokio::spawn(async move {
+                b.change(
+                    &e,
+                    &rt,
+                    &k,
+                    src1,
+                    vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
+                    false,
+                    "extension",
+                )
+                .await
+            });
+            let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("Entry 0 Ensure")
+                .unwrap();
+            assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(make_rt(true, 240, 16, 64)),
+                ..Default::default()
+            }));
+            op0.ack_ok();
+            let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("Entry 1 Ensure")
+                .unwrap();
+            assert!(op1.is_ensure() && op1.key() == pair_key(dst2));
+            op1.ack_ok();
+            let retime = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("Entry 0 shortening")
+                .unwrap();
+            assert!(retime.is_ensure() && retime.key() == pair_key(dst1) && retime.timeout_s() <= 245);
+            retime.ack_failed("boom");
+
+            let err = req
+                .await
+                .unwrap()
+                .expect_err("unconfirmed shortening must refuse the batch");
+            assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(err.code, "firewall");
+            let mut undone = Vec::new();
+            for _ in 0..2 {
+                let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                    .await
+                    .expect("rollback Delete")
+                    .unwrap();
+                assert!(op.is_delete(), "rollback must delete the new pairs");
+                undone.push(op.key());
+                op.ack_ok();
+            }
+            assert!(undone.contains(&pair_key(dst1)) && undone.contains(&pair_key(dst2)));
+            assert!(edge.allows.list().is_empty());
+            assert!(!edge.fw.holds_allow(dev, &pair_key(dst1)));
+            assert!(!edge.fw.holds_allow(dev, &pair_key(dst2)));
+            assert_eq!(bypass.rate_count(dev), 0);
         }
 
         // 3. Commit-gate refusal while the LAST IP entry's ack is held:
@@ -8296,15 +8429,17 @@ pub(crate) mod tests {
         }));
         op2.ack_ok();
 
-        req2.await
-            .unwrap()
-            .expect("true shortening of confirmed live same-owner temporary allow must stay permitted");
+        // The acknowledged 2400s extension is lowered to the capped 600s, and that shortening
+        // acknowledged, before the change returns (issue #226).
         let retime_op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
             .await
-            .expect("post-commit retime lowers entry to capped 600s")
+            .expect("retime lowers entry to capped 600s before the change returns")
             .unwrap();
         assert!(retime_op.is_ensure() && retime_op.key() == v4_pair_key(src1, dst_allow));
         assert!(retime_op.timeout_s() <= 600);
         retime_op.ack_ok();
+        req2.await
+            .unwrap()
+            .expect("true shortening of confirmed live same-owner temporary allow must stay permitted");
     }
 }

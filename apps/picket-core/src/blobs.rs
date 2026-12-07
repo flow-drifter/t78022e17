@@ -29,6 +29,15 @@
 //! before the commit that would have registered it (a compiler's or verdict set's build, an edge
 //! release's registration); its run's own cleanup never came, and a later
 //! one need not name the same bytes (a core upgraded after such a crash offers another release).
+//! The sweep reads the store a bounded batch at a time, so its memory does not grow with the
+//! number of files.
+//!
+//! **Durability.** Before a writer hands back a blob file a row may then name, it makes the
+//! file's entries durable up to the data directory ([`make_durable`]): the prefix directory every
+//! time, `blobs/` and the data directory the first time this process uses that prefix. It does so
+//! whether it renamed the file in or found it already there (another writer's file not yet
+//! synced, or a retry after a sync that failed), so no committed row names a file, or a
+//! directory created at start, that a crash can still lose.
 
 use std::path::{Path, PathBuf};
 
@@ -432,8 +441,9 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`.
-fn place(tmp: &Path, dst: &Path) -> Result<()> {
+/// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`, one of
+/// blob `b3`'s paths, and makes it durable ([`make_durable`]).
+fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
     let dir = dst.parent().context("blob dir")?;
     crate::util::ensure_dir(dir)?;
     if let Err(e) = std::fs::rename(tmp, dst) {
@@ -441,15 +451,105 @@ fn place(tmp: &Path, dst: &Path) -> Result<()> {
         let _ = std::fs::remove_file(tmp);
         return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
     }
-    crate::util::fsync_dir(dir)?;
+    make_durable(data_dir, b3)
+}
+
+/// Makes blob `b3`'s entry durable through the data root. Every path that hands back a blob file
+/// a row may then name calls it, the one that renamed the file in and one that found it there
+/// alike: a file another writer renamed in and has not synced yet, or one whose sync failed
+/// after the rename, is made durable by whoever reuses it.
+///
+/// The prefix directory (the file's entry) is fsynced every time. `blobs/` (the prefix's entry)
+/// and the data directory (`blobs/`'s entry) are fsynced the first time this process makes a file
+/// in that prefix durable, which covers directories created at start or by a run that stopped
+/// before syncing them; a directory is remembered ([`DURABLE_DIRS`]) only once its sync has
+/// succeeded, so a failed one is retried by the next writer. One fsync per blob in the steady
+/// state, as before the rename was followed by its directory's.
+fn make_durable(data_dir: &Path, b3: &str) -> Result<()> {
+    let file = path(data_dir, b3)?;
+    let prefix = file.parent().context("blob dir")?;
+    sync_dir(prefix)?;
+    if known_durable(prefix) {
+        return Ok(());
+    }
+    let root = data_dir.join(BLOBS_DIR);
+    sync_dir(&root)?;
+    if !known_durable(&root) {
+        sync_dir(data_dir)?;
+        remember_durable(&root);
+    }
+    remember_durable(prefix);
     Ok(())
+}
+
+/// Directories whose own entry (in their parent) this process has fsynced: the data directory's
+/// `blobs/` and its prefix directories. The store never removes a directory.
+static DURABLE_DIRS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn known_durable(dir: &Path) -> bool {
+    DURABLE_DIRS.lock().is_ok_and(|s| s.contains(dir))
+}
+
+fn remember_durable(dir: &Path) {
+    if let Ok(mut s) = DURABLE_DIRS.lock() {
+        s.insert(dir.to_path_buf());
+    }
+}
+
+/// Forgets what [`make_durable`] knew of `data_dir`'s store: called at every start, before
+/// anything writes blobs, since a start may have replaced `blobs/` (an instance recovery
+/// installs its own) with directories this process never synced. Their entries are synced again
+/// before any row names a file in them.
+pub fn forget_durable(data_dir: &Path) {
+    let root = data_dir.join(BLOBS_DIR);
+    if let Ok(mut s) = DURABLE_DIRS.lock() {
+        s.retain(|d| !d.starts_with(&root));
+    }
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    fsync_hook::observe(dir)?;
+    crate::util::fsync_dir(dir)
+}
+
+/// Records, per thread, the directories [`sync_dir`] fsyncs, and fails the next one asked to.
+#[cfg(test)]
+pub(crate) mod fsync_hook {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static FAIL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn observe(dir: &Path) -> anyhow::Result<()> {
+        if FAIL.with(|f| f.borrow().as_deref() == Some(dir)) {
+            FAIL.with(|f| f.borrow_mut().take());
+            anyhow::bail!("injected fsync failure for {}", dir.display());
+        }
+        SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+        Ok(())
+    }
+
+    /// The directories synced since the last call.
+    pub(crate) fn take() -> Vec<PathBuf> {
+        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    /// The next fsync of `dir` on this thread fails.
+    pub(crate) fn fail_next(dir: &Path) {
+        FAIL.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
+    }
 }
 
 /// Moves the gzip form `gz` of feed file `b3` (under `staging/`, synced) into the store. Called
 /// in the writer's turn, in the transaction that registers the blob, so no collection comes
 /// between the file and its row.
 pub fn place_text(data_dir: &Path, b3: &str, gz: &Path) -> Result<()> {
-    place(gz, &gz_path(data_dir, b3)?)
+    place(data_dir, b3, gz, &gz_path(data_dir, b3)?)
 }
 
 /// Stores `bytes` (if new), registers it and adds one reference. Returns its BLAKE3.
@@ -461,7 +561,9 @@ pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> R
     } else {
         path(data_dir, &b3)?.try_exists()?
     };
-    if !have {
+    if have {
+        make_durable(data_dir, &b3)?;
+    } else {
         // Written in staging/ (emptied at every start, README §2 Restarts), then renamed into
         // place, so a crash never leaves a partial file in the blob store.
         let staging = data_dir.join("staging");
@@ -472,10 +574,10 @@ pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> R
             let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
             enc.write_all(bytes)?;
             crate::util::write_private_new(&tmp, &enc.finish()?)?;
-            place(&tmp, &gz_path(data_dir, &b3)?)?;
+            place(data_dir, &b3, &tmp, &gz_path(data_dir, &b3)?)?;
         } else {
             crate::util::write_private_new(&tmp, bytes)?;
-            place(&tmp, &path(data_dir, &b3)?)?;
+            place(data_dir, &b3, &tmp, &path(data_dir, &b3)?)?;
         }
     }
     tx.execute(
@@ -494,37 +596,15 @@ pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> R
 pub fn write_file(data_dir: &Path, bytes: &[u8]) -> Result<String> {
     let b3 = picket_api::ids::object_id(bytes);
     let p = path(data_dir, &b3)?;
-    let matches = || -> std::io::Result<bool> {
-        let mut file = std::fs::File::open(&p)?;
-        if file.metadata()?.len() != bytes.len() as u64 {
-            return Ok(false);
-        }
-        let mut hash = blake3::Hasher::new();
-        hash.update_reader(&mut file)?;
-        Ok(hash.finalize().to_hex().as_str() == b3)
-    };
-    match matches() {
-        Ok(true) => return Ok(b3),
-        Ok(false) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) => {}
-        Err(e) => return Err(e.into()),
+    if existing_matches(&p, &b3, bytes.len() as u64)?.is_some() {
+        make_durable(data_dir, &b3)?;
+        return Ok(b3);
     }
-    let dir = p.parent().context("blob dir")?;
-    crate::util::ensure_dir(dir)?;
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!("blob-{}-{}.tmp", &b3[..16], crate::util::random_hex(8)));
     crate::util::write_private_new(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, &p) {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
-    }
-    crate::util::fsync_dir(dir)?;
+    place(data_dir, &b3, &tmp, &p)?;
     Ok(b3)
 }
 
@@ -539,18 +619,80 @@ pub fn register_named_at(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64, 
     register_at(tx, b3, kind, size, now)
 }
 
+/// The size of the file at the blob path `p` when it holds `b3`'s bytes, at most `max` of
+/// them; `None` when it holds other bytes or more than `max`, is not a regular file, is missing
+/// or unreadable (a writer replaces it with verified bytes). The path is opened without
+/// following a symlink and without blocking (a FIFO or a device there can't hold the open), the
+/// opened descriptor is what is checked, and at most `max + 1` bytes are read whatever its size
+/// says or becomes: the size returned is the count of bytes hashed. Other filesystem errors (a
+/// symlink at the path) propagate.
+fn existing_matches(p: &Path, b3: &str, max: u64) -> Result<Option<u64>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let check = || -> std::io::Result<Option<u64>> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW)
+                    .bits()
+                    .cast_signed(),
+            )
+            .open(p)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > max {
+            return Ok(None);
+        }
+        hash_at_most(file, b3, max)
+    };
+    match check() {
+        Ok(found) => Ok(found),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e).with_context(|| format!("check {}", p.display())),
+    }
+}
+
+/// The count of bytes `r` yields when they are at most `max` and hash to `b3`; `None` otherwise.
+/// Reads at most `max + 1` bytes.
+fn hash_at_most(r: impl std::io::Read, b3: &str, max: u64) -> std::io::Result<Option<u64>> {
+    use std::io::Read;
+    let mut input = r.take(max.saturating_add(1));
+    let mut hash = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > max {
+            return Ok(None);
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok((hash.finalize().to_hex().as_str() == b3).then_some(total))
+}
+
 /// Streams the file at `src` into the blob store as `expected` (its BLAKE3), through
 /// `staging/` (emptied at every start), checking the hash and the size bound before the rename,
-/// so the store never holds a partial or different file. Filesystem only: register it with
-/// [`register`]. Returns the size.
+/// so the store never holds a partial or different file. A file already at `expected`'s path is
+/// reused only when its bytes hash to `expected`: one with other bytes (a damaged disk, a hand
+/// edit, the same length or not) is replaced by `src`'s verified copy, or, when `src` fails its
+/// check too, the error is returned and the caller offers nothing. Filesystem only: register it
+/// with [`register`]. Returns the size.
 pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<u64> {
     use std::io::{Read, Write};
     let dst = path(data_dir, expected)?;
-    if let Ok(m) = std::fs::metadata(&dst) {
-        return Ok(m.len());
+    if let Some(len) = existing_matches(&dst, expected, max)? {
+        make_durable(data_dir, expected)?;
+        return Ok(len);
     }
-    let dir = dst.parent().context("blob dir")?;
-    crate::util::ensure_dir(dir)?;
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!(
@@ -584,8 +726,8 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
         if hasher.finalize().to_hex().as_str() != expected {
             bail!("{} changed while it was copied", src.display());
         }
-        std::fs::rename(&tmp, &dst).with_context(|| format!("move a blob into {}", dir.display()))?;
-        crate::util::fsync_dir(dir)?;
+        drop(out);
+        place(data_dir, expected, &tmp, &dst)?;
         Ok(total)
     })();
     if result.is_err() {
@@ -644,7 +786,9 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
                 .map_err(std::io::IntoInnerError::into_error)?;
             f.sync_all()?;
             drop(f);
-            place(&tmp, &dst)?;
+            place(data_dir, expected, &tmp, &dst)?;
+        } else {
+            make_durable(data_dir, expected)?;
         }
         Ok(total)
     })();
@@ -686,38 +830,67 @@ pub fn info(c: &rusqlite::Connection, b3: &str) -> Result<Option<(String, u64, S
     .optional()?)
 }
 
-fn list_blob_files(root: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(dirs) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for d in dirs.flatten() {
-        if !d.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let Some(prefix) = d.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if prefix.len() != 2 {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(d.path()) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { continue };
-            // Only what this store names `blobs/<b3[0:2]>/<b3>`, or a feed file's `<b3>.gz`.
-            let b3 = name.strip_suffix(GZ).unwrap_or(name);
-            if picket_api::ids::is_object_id(b3)
-                && b3.starts_with(&prefix)
-                && e.file_type().is_ok_and(|t| t.is_file())
-            {
-                out.push((b3.to_string(), e.path()));
-            }
+/// How many files the start sweep holds at once: its memory stays bounded whatever the store
+/// holds, every file registered or not.
+const SWEEP_BATCH: usize = 1024;
+
+/// The store's files, what it names `blobs/<b3[0:2]>/<b3>` or a feed file's `<b3>.gz`, read a
+/// batch at a time ([`Self::next_batch`]) from the open directories, never listed whole.
+struct BlobFiles {
+    prefixes: Option<std::fs::ReadDir>,
+    current: Option<(String, std::fs::ReadDir)>,
+}
+
+impl BlobFiles {
+    fn new(root: &Path) -> Self {
+        Self {
+            prefixes: std::fs::read_dir(root).ok(),
+            current: None,
         }
     }
-    out
+
+    /// Up to `n` more files with their blob ids; empty once the walk is done. A file removed
+    /// after it was returned does not disturb the rest of the walk.
+    fn next_batch(&mut self, n: usize) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            if let Some((prefix, entries)) = self.current.as_mut() {
+                match entries.next() {
+                    Some(Ok(e)) => {
+                        let name = e.file_name();
+                        let Some(name) = name.to_str() else { continue };
+                        let b3 = name.strip_suffix(GZ).unwrap_or(name);
+                        if picket_api::ids::is_object_id(b3)
+                            && b3.starts_with(prefix.as_str())
+                            && e.file_type().is_ok_and(|t| t.is_file())
+                        {
+                            out.push((b3.to_string(), e.path()));
+                        }
+                    }
+                    Some(Err(_)) => {}
+                    None => self.current = None,
+                }
+                continue;
+            }
+            let Some(d) = self.prefixes.as_mut().and_then(Iterator::next) else {
+                break;
+            };
+            let Ok(d) = d else { continue };
+            if !d.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Some(prefix) = d.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if prefix.len() != 2 {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(d.path()) {
+                self.current = Some((prefix, entries));
+            }
+        }
+        out
+    }
 }
 
 fn unnamed_files(c: &rusqlite::Connection, files: Vec<(String, PathBuf)>) -> Result<Vec<PathBuf>> {
@@ -747,24 +920,109 @@ fn remove_unnamed(files: Vec<PathBuf>) -> usize {
 /// Synchronous [`sweep_unregistered`] for tools. Run at startup before any blob writer starts.
 #[doc(hidden)]
 pub fn sweep_unregistered_sync(c: &rusqlite::Connection, data_dir: &Path) -> Result<usize> {
-    let files = list_blob_files(&data_dir.join(BLOBS_DIR));
-    if files.is_empty() {
-        return Ok(0);
+    let mut files = BlobFiles::new(&data_dir.join(BLOBS_DIR));
+    let mut removed = 0;
+    loop {
+        let batch = files.next_batch(SWEEP_BATCH);
+        if batch.is_empty() {
+            return Ok(removed);
+        }
+        removed += remove_unnamed(unnamed_files(c, batch)?);
     }
-    Ok(remove_unnamed(unnamed_files(c, files)?))
 }
 
 /// Removes the store's files that no `blobs` row names (module docs: at start); how many. Only
 /// at start, before anything writes blobs: a writer puts a blob's file in place before the commit
 /// that registers it, and reuses a file already there.
-pub async fn sweep_unregistered(db: &crate::db::Db, data_dir: &Path) -> Result<usize> {
-    let root = data_dir.join(BLOBS_DIR);
-    let files = tokio::task::spawn_blocking(move || list_blob_files(&root)).await?;
-    if files.is_empty() {
-        return Ok(0);
+///
+/// `lock` is the data directory's lock. Every detached step (the store's directory opened, a
+/// batch read, a batch looked up in the rows, a batch removed) holds a reference to it, so a
+/// start cancelled while one runs (its future dropped, the step running on) keeps the directory
+/// locked until the step ends: a later start can't begin, write and commit a blob while a
+/// lookup or removal decided before it is still under way.
+pub async fn sweep_unregistered(
+    db: &crate::db::Db,
+    data_dir: &Path,
+    lock: std::sync::Arc<crate::instance::DataDirLock>,
+) -> Result<usize> {
+    sweep_in_batches(db, data_dir, SWEEP_BATCH, lock, Sweep).await
+}
+
+/// A detached step of the sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepStep {
+    /// `blobs/` opened.
+    Open,
+    /// A batch read from the directories.
+    Walk,
+    /// A batch looked up in the rows.
+    Lookup,
+    /// A batch's unnamed files removed.
+    Remove,
+}
+
+/// What the sweep does at each step: [`Sweep`]; tests pause a step.
+trait SweepSteps: Clone + Send + Sync + 'static {
+    /// Called at the start of `step`, on the thread that runs it.
+    fn begin(&self, _step: SweepStep) {}
+    fn remove(&self, files: Vec<PathBuf>) -> usize {
+        remove_unnamed(files)
     }
-    let unnamed = db.read(move |c| unnamed_files(c, files)).await?;
-    Ok(tokio::task::spawn_blocking(move || remove_unnamed(unnamed)).await?)
+}
+
+#[derive(Clone)]
+struct Sweep;
+
+impl SweepSteps for Sweep {}
+
+/// [`sweep_unregistered`], holding at most `batch` files at once: each batch is read from the
+/// directories, checked against the rows and its unnamed files removed before the next.
+async fn sweep_in_batches<S: SweepSteps>(
+    db: &crate::db::Db,
+    data_dir: &Path,
+    batch: usize,
+    lock: std::sync::Arc<crate::instance::DataDirLock>,
+    steps: S,
+) -> Result<usize> {
+    let root = data_dir.join(BLOBS_DIR);
+    let (held, s) = (lock.clone(), steps.clone());
+    let mut files = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        s.begin(SweepStep::Open);
+        BlobFiles::new(&root)
+    })
+    .await?;
+    let mut removed = 0;
+    loop {
+        let (held, s) = (lock.clone(), steps.clone());
+        let (walk, next) = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            s.begin(SweepStep::Walk);
+            let next = files.next_batch(batch);
+            (files, next)
+        })
+        .await?;
+        files = walk;
+        if next.is_empty() {
+            return Ok(removed);
+        }
+        let (held, s) = (lock.clone(), steps.clone());
+        let unnamed = db
+            .read(move |c| {
+                let _held = held;
+                s.begin(SweepStep::Lookup);
+                unnamed_files(c, next)
+            })
+            .await?;
+        let (held, s) = (lock.clone(), steps.clone());
+        removed += tokio::task::spawn_blocking(move || {
+            let _held = held;
+            s.begin(SweepStep::Remove);
+            // The lock reference goes only once every file of the batch is gone.
+            s.remove(unnamed)
+        })
+        .await?;
+    }
 }
 
 /// Reads a whole blob after checking its hash.
@@ -827,6 +1085,360 @@ mod tests {
         symlink(&blob, &blob).unwrap();
         assert!(write_file(dir.path(), good).is_err());
         assert_eq!(std::fs::read_link(&blob).unwrap(), blob);
+    }
+
+    /// A file already at a release's address is reused only when its bytes are the release's:
+    /// one of the same length with other bytes is replaced from the verified source, and when
+    /// the source does not verify either, nothing is reused.
+    #[test]
+    fn copy_in_verifies_a_cached_blob_before_reusing_it() {
+        let d = tempfile::tempdir().unwrap();
+        let good = b"release tarball bytes";
+        let id = picket_api::ids::object_id(good);
+        let src = d.path().join("src.tar");
+        std::fs::write(&src, good).unwrap();
+        let dst = path(d.path(), &id).unwrap();
+        assert_eq!(copy_in(d.path(), &src, &id, 1 << 20).unwrap(), good.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), good);
+
+        // Same length, other bytes: repaired.
+        let bad = b"release tarball BYTES";
+        assert_eq!(bad.len(), good.len());
+        std::fs::write(&dst, bad).unwrap();
+        assert_eq!(copy_in(d.path(), &src, &id, 1 << 20).unwrap(), good.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), good);
+
+        // Other length: repaired too.
+        std::fs::write(&dst, b"short").unwrap();
+        assert_eq!(copy_in(d.path(), &src, &id, 1 << 20).unwrap(), good.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), good);
+
+        // The cached file and the source are both wrong: refused, the cached file not reused.
+        std::fs::write(&dst, bad).unwrap();
+        std::fs::write(&src, bad).unwrap();
+        assert!(copy_in(d.path(), &src, &id, 1 << 20).is_err());
+        assert_eq!(std::fs::read_dir(d.path().join("staging")).unwrap().count(), 0);
+
+        // A cached file past the bound is not hashed or reused.
+        std::fs::write(&src, good).unwrap();
+        std::fs::write(&dst, vec![0u8; 64]).unwrap();
+        assert!(copy_in(d.path(), &src, &id, 32).is_ok());
+        assert_eq!(std::fs::read(&dst).unwrap(), good);
+    }
+
+    /// The directories a blob's durability needs, in the order they are synced.
+    fn chain(data_dir: &Path, b3: &str) -> Vec<PathBuf> {
+        let file = path(data_dir, b3).unwrap();
+        vec![
+            file.parent().unwrap().to_path_buf(),
+            data_dir.join(BLOBS_DIR),
+            data_dir.to_path_buf(),
+        ]
+    }
+
+    /// A FIFO (or anything but a regular file) at a blob's path neither blocks the check nor is
+    /// reused: it is replaced by the verified bytes.
+    #[test]
+    fn a_fifo_at_a_blob_path_does_not_block_and_is_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let good = b"bytes behind a fifo";
+        let id = picket_api::ids::object_id(good);
+        let blob = path(d.path(), &id).unwrap();
+        let mkfifo = || {
+            std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &blob,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+        };
+        mkfifo();
+        assert_eq!(write_file(d.path(), good).unwrap(), id);
+        assert_eq!(std::fs::read(&blob).unwrap(), good);
+
+        std::fs::remove_file(&blob).unwrap();
+        mkfifo();
+        let src = d.path().join("src");
+        std::fs::write(&src, good).unwrap();
+        assert_eq!(copy_in(d.path(), &src, &id, 1 << 20).unwrap(), good.len() as u64);
+        assert_eq!(std::fs::read(&blob).unwrap(), good);
+    }
+
+    /// The check reads at most `max + 1` bytes whatever the input holds, and returns the count
+    /// it hashed.
+    #[test]
+    fn the_existing_blob_check_reads_a_bounded_input() {
+        let zeros = vec![0u8; 100];
+        let id = picket_api::ids::object_id(&zeros);
+        assert_eq!(hash_at_most(&zeros[..], &id, 100).unwrap(), Some(100));
+        assert_eq!(hash_at_most(&zeros[..], &id, 99).unwrap(), None);
+        // An input that never ends (a file that keeps growing) stops at the bound.
+        assert_eq!(hash_at_most(std::io::repeat(0), &id, 1 << 20).unwrap(), None);
+        assert_eq!(hash_at_most(&zeros[..50], &id, 100).unwrap(), None);
+    }
+
+    /// Every way a blob file is handed back syncs its directories through the data root, also
+    /// when the file was already there: one another writer renamed in without syncing yet.
+    #[test]
+    fn a_reused_blob_is_made_durable_through_the_data_root() {
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+        let plain = b"plain bytes";
+        let id = picket_api::ids::object_id(plain);
+        let blob = path(d.path(), &id).unwrap();
+        // Another writer's rename, its sync not done.
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, plain).unwrap();
+        // The first file made durable in a prefix syncs the whole chain; later ones the prefix.
+        // The first in a prefix also syncs `blobs/`, and the very first the data directory.
+        let mut seen = std::collections::HashSet::new();
+        let mut expect = |b3: &str| {
+            let c = chain(d.path(), b3);
+            let first = seen.is_empty();
+            match (seen.insert(c[0].clone()), first) {
+                (true, true) => c,
+                (true, false) => c[..2].to_vec(),
+                (false, _) => c[..1].to_vec(),
+            }
+        };
+        fsync_hook::take();
+        assert_eq!(write_file(d.path(), plain).unwrap(), id);
+        assert_eq!(fsync_hook::take(), expect(&id), "write_file");
+        let src = d.path().join("src");
+        std::fs::write(&src, plain).unwrap();
+        copy_in(d.path(), &src, &id, 1 << 20).unwrap();
+        assert_eq!(fsync_hook::take(), expect(&id), "copy_in");
+        put(&tx, d.path(), kind::BUNDLE, plain).unwrap();
+        assert_eq!(fsync_hook::take(), expect(&id), "put");
+        // A feed file whose gzip form is there.
+        let text = b"||a.example^\n";
+        let t3 = put(&tx, d.path(), kind::DOWNLOAD, text).unwrap();
+        assert_eq!(fsync_hook::take(), expect(&t3), "put, new");
+        put(&tx, d.path(), kind::DOWNLOAD, text).unwrap();
+        assert_eq!(fsync_hook::take(), expect(&t3), "put, reused");
+        std::fs::write(&src, text).unwrap();
+        copy_in_text(d.path(), &src, &t3, 1 << 20).unwrap();
+        assert_eq!(fsync_hook::take(), expect(&t3), "copy_in_text");
+    }
+
+    /// CodeRabbit review: a store replaced under the same path (a second start in this process
+    /// after a recovery installed another `blobs/`) has its entries synced again once forgotten.
+    #[test]
+    fn a_replaced_store_is_synced_again_after_a_start_forgets_it() {
+        let d = tempfile::tempdir().unwrap();
+        let first = b"first store";
+        let id = write_file(d.path(), first).unwrap();
+        fsync_hook::take();
+        // Replaced, as an installation replaces it, the same prefix directory recreated.
+        std::fs::remove_dir_all(d.path().join(BLOBS_DIR)).unwrap();
+        forget_durable(d.path());
+        assert_eq!(write_file(d.path(), first).unwrap(), id);
+        assert_eq!(fsync_hook::take(), chain(d.path(), &id), "the whole chain again");
+    }
+
+    /// A sync that fails after the rename fails the write; the retry finds the file in place and
+    /// syncs it before handing it back.
+    #[test]
+    fn a_retry_after_a_failed_sync_makes_the_blob_durable() {
+        let bytes = b"synced on retry";
+        let id = picket_api::ids::object_id(bytes);
+        for at in 0..3 {
+            let d = tempfile::tempdir().unwrap();
+            let blob = path(d.path(), &id).unwrap();
+            let failing = chain(d.path(), &id)[at].clone();
+            fsync_hook::take();
+            fsync_hook::fail_next(&failing);
+            assert!(write_file(d.path(), bytes).is_err(), "{}", failing.display());
+            assert!(blob.try_exists().unwrap(), "renamed before the sync failed");
+            fsync_hook::take();
+            assert_eq!(write_file(d.path(), bytes).unwrap(), id);
+            assert_eq!(fsync_hook::take(), chain(d.path(), &id), "{}", failing.display());
+        }
+    }
+
+    /// Writers of the same bytes at once: each syncs the file's entry itself before it returns,
+    /// the one that finds the other's file as well as the one that renamed it in.
+    #[test]
+    fn concurrent_writers_of_one_blob_each_make_it_durable() {
+        let d = tempfile::tempdir().unwrap();
+        let bytes = b"written twice at once".to_vec();
+        let id = picket_api::ids::object_id(&bytes);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        let got = write_file(d.path(), &bytes).unwrap();
+                        (got, fsync_hook::take())
+                    })
+                })
+                .collect();
+            // Each syncs the file's entry itself; the prefix's and `blobs/`'s entries were synced
+            // (by one of them) before any returned.
+            let full = chain(d.path(), &id);
+            let mut all = Vec::new();
+            for h in handles {
+                let (got, synced) = h.join().unwrap();
+                assert_eq!(got, id);
+                assert_eq!(synced[0], full[0]);
+                all.extend(synced);
+            }
+            assert!(full.iter().all(|dir| all.contains(dir)), "{all:?}");
+        });
+        assert_eq!(std::fs::read(path(d.path(), &id).unwrap()).unwrap(), bytes);
+    }
+
+    /// The sweep's walk returns every store file once, never more than a batch at a time.
+    #[test]
+    fn the_blob_walk_is_batched() {
+        let d = tempfile::tempdir().unwrap();
+        let mut want = Vec::new();
+        for i in 0..40u32 {
+            want.push(write_file(d.path(), format!("blob {i}").as_bytes()).unwrap());
+        }
+        // Not blob files: skipped.
+        let root = d.path().join(BLOBS_DIR);
+        std::fs::write(root.join("stray"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("zz")).unwrap();
+        std::fs::write(root.join("zz").join(&want[0]), b"x").unwrap();
+        let mut walk = BlobFiles::new(&root);
+        let mut got = Vec::new();
+        loop {
+            let batch = walk.next_batch(3);
+            assert!(batch.len() <= 3);
+            if batch.is_empty() {
+                break;
+            }
+            got.extend(batch.into_iter().map(|(b3, _)| b3));
+        }
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        assert!(BlobFiles::new(&d.path().join("missing")).next_batch(3).is_empty());
+    }
+
+    /// The start sweep removes, batch by batch, every file no row names and keeps the others.
+    #[tokio::test]
+    async fn the_start_sweep_works_in_batches() {
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut named = Vec::new();
+        {
+            let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+            let tx = c.transaction().unwrap();
+            for i in 0..9u32 {
+                named.push(put(&tx, d.path(), kind::BUNDLE, format!("named {i}").as_bytes()).unwrap());
+            }
+            tx.commit().unwrap();
+        }
+        let mut unnamed = Vec::new();
+        for i in 0..11u32 {
+            unnamed.push(write_file(d.path(), format!("unnamed {i}").as_bytes()).unwrap());
+        }
+        let db = crate::db::Db::open(opts).unwrap();
+        let lock = std::sync::Arc::new(crate::instance::lock_data_dir(d.path()).unwrap());
+        assert_eq!(
+            sweep_in_batches(&db, d.path(), 4, lock.clone(), Sweep)
+                .await
+                .unwrap(),
+            11
+        );
+        for b in &named {
+            assert!(path(d.path(), b).unwrap().exists());
+        }
+        for b in &unnamed {
+            assert!(!path(d.path(), b).unwrap().exists());
+        }
+        assert_eq!(sweep_in_batches(&db, d.path(), 4, lock, Sweep).await.unwrap(), 0);
+    }
+
+    /// Pauses the sweep at one step until released.
+    #[derive(Clone)]
+    struct PauseAt {
+        step: SweepStep,
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl SweepSteps for PauseAt {
+        fn begin(&self, step: SweepStep) {
+            if step == self.step {
+                self.started.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+            }
+        }
+    }
+
+    /// A start cancelled while the sweep runs a detached step (the store's directory opened, a
+    /// batch looked up in the rows, a batch removed) keeps the data directory locked until that
+    /// step ends: a later start can't take the directory (and commit the same blob) while a
+    /// lookup or removal decided before it is still under way.
+    #[tokio::test]
+    async fn a_cancelled_sweep_keeps_the_lock_until_its_detached_step_ends() {
+        use std::sync::{Arc, Mutex, mpsc};
+        for step in [SweepStep::Open, SweepStep::Lookup, SweepStep::Remove] {
+            let d = tempfile::tempdir().unwrap();
+            let opts = crate::db::DbOptions::core(d.path());
+            crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+            let unnamed: Vec<String> = (0..3u32)
+                .map(|i| write_file(d.path(), format!("unnamed {i}").as_bytes()).unwrap())
+                .collect();
+            let db = crate::db::Db::open(opts).unwrap();
+            let lock = Arc::new(crate::instance::lock_data_dir(d.path()).unwrap());
+            let (started, started_rx) = mpsc::channel::<()>();
+            let (release_tx, release) = mpsc::channel::<()>();
+            let pause = PauseAt {
+                step,
+                started,
+                release: Arc::new(Mutex::new(release)),
+            };
+            let dir = d.path().to_path_buf();
+            let start = tokio::spawn(async move { sweep_in_batches(&db, &dir, 1024, lock, pause).await });
+            tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+                .await
+                .unwrap();
+            start.abort();
+            assert!(start.await.unwrap_err().is_cancelled(), "{step:?}");
+            let busy = crate::instance::lock_data_dir(d.path()).unwrap_err();
+            assert_eq!(
+                busy.code,
+                crate::error::EXIT_IN_USE,
+                "{step:?}: the detached step holds it"
+            );
+            for b in &unnamed {
+                assert!(
+                    path(d.path(), b).unwrap().try_exists().unwrap(),
+                    "{step:?}: not removed yet"
+                );
+            }
+
+            release_tx.send(()).unwrap();
+            let mut free = None;
+            for _ in 0..500 {
+                if let Ok(l) = crate::instance::lock_data_dir(d.path()) {
+                    free = Some(l);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(free.is_some(), "{step:?}: the lock goes once the step has ended");
+            let gone = step == SweepStep::Remove;
+            for b in &unnamed {
+                assert_eq!(
+                    !path(d.path(), b).unwrap().try_exists().unwrap(),
+                    gone,
+                    "{step:?}: a removal under way finishes before the lock goes; no later step runs"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1174,7 +1786,7 @@ mod tests {
 pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> Result<()> {
     file.publish(|id, path| {
         if try_has_text(data_dir, id)? {
-            Ok(())
+            make_durable(data_dir, id)
         } else {
             place_text(data_dir, id, path)
         }

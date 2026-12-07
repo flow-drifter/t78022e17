@@ -3,9 +3,11 @@
 // happens when the profile changed elsewhere, and the change's way to the edges. Against core's
 // captured answers with a small stateful profile list of its own.
 import { afterEach, describe, expect, it } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mutations, reply } from "@/test/mock-api";
+import { page } from "@/test/helpers";
+import { profileIntentView } from "@/test/local-core";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
 import { DEFAULT, KIDS, T, VALIDATOR, core, impact, puts, tab } from "./testing";
@@ -59,7 +61,9 @@ describe("creating a profile", () => {
     const post = mutations(calls).find((c) => c.path === "/profiles")!;
     expect(post.headers.get("x-picket-ui")).toBe("1");
     expect(post.headers.get("content-type")).toMatch(/application\/json/);
-    expect(post.body).toMatchObject({ id: "tablets", name: "Kids' Tablets!", upstream_group: "cloudflare", query_log: "all", block: [], trial_bundles: [] });
+    // Its intent (#71): what it is and uses; every behaviour it does not set inherits.
+    expect(post.body).toMatchObject({ id: "tablets", name: "Kids' Tablets!", upstream_group: "cloudflare", block: [], trial_bundles: [] });
+    expect(post.body).not.toHaveProperty("query_log");
     // The new profile's page follows the change to the edges.
     expect(await screen.findByRole("region", { name: "This profile's way to the edges" }, T)).toHaveTextContent("Profile created");
   });
@@ -74,6 +78,115 @@ describe("creating a profile", () => {
     expect(within(blocks).getByRole("link", { name: "block-common" })).toBeInTheDocument();
     // A copied trial has not started: it starts when the copy is saved.
     expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("Starts when the profile is saved");
+  });
+
+  it("waits for the source overrides before offering to create a copy", async () => {
+    const user = userEvent.setup();
+    const source = { ...KIDS, query_log: "none" };
+    let available = false;
+    const { calls } = core([source], [{
+      method: "GET", path: "/profiles/kids/resolved", refuses: true,
+      body: () => available ? profileIntentView(source) : reply(503, { error: { code: "unavailable", message: "Source settings unavailable" } }),
+    }]);
+    renderApp("/new/profile?from=kids");
+    const retry = await screen.findByRole("button", { name: "Retry" }, T);
+    expect(screen.queryByRole("button", { name: "Create profile" })).toBeNull();
+    available = true;
+    await user.click(retry);
+    await user.click(await screen.findByRole("button", { name: "Create profile" }, T));
+    await waitFor(() => expect(mutations(calls).find((c) => c.path === "/profiles")?.body).toHaveProperty("query_log", "none"), T);
+  });
+
+  it("copies from core's view alone, not from an older read of the profile (#71)", async () => {
+    const user = userEvent.setup();
+    // Core's view: the query log set here to none; older reads of the profile, its own and the
+    // list's, say all.
+    const older = { ...KIDS, query_log: "all" };
+    const { calls } = core([{ ...KIDS, query_log: "none" }], [{ method: "GET", path: "/profiles/kids", body: older }, { method: "GET", path: "/profiles", body: page([older]) }]);
+    renderApp("/new/profile?from=kids");
+    await user.click(await screen.findByRole("button", { name: "Create profile" }, T));
+    await waitFor(() => expect(mutations(calls).find((c) => c.path === "/profiles")?.body).toHaveProperty("query_log", "none"), T);
+  });
+
+  it("reads the original again when the copy opens, rather than a view read for another page (#71)", async () => {
+    let refuse = false;
+    core([{ ...KIDS, query_log: "none" }], [
+      { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => (refuse ? reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) : profileIntentView({ ...KIDS, query_log: "none" })) },
+    ]);
+    const { router } = renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    refuse = true;
+    await act(() => router.navigate({ to: "/new/profile", search: { from: "kids" } }));
+    expect(await screen.findByRole("button", { name: "Retry" }, T)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Create profile" })).toBeNull();
+  });
+
+  it("copies a profile that sets nothing here as one that sets nothing, and keeps the reader's edits", async () => {
+    const user = userEvent.setup();
+    const { calls, queryClient } = { ...core([KIDS]), ...renderApp("/new/profile?from=kids") };
+    const name = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(name);
+    await user.type(name, "Copy two");
+    // Whatever is read again meanwhile, the copy keeps the reader's edits.
+    await act(() => queryClient.invalidateQueries());
+    expect(screen.getByLabelText("Name")).toHaveValue("Copy two");
+    await user.click(screen.getByRole("button", { name: "Create profile" }));
+    const post = await waitFor(() => {
+      const c = mutations(calls).find((x) => x.path === "/profiles");
+      expect(c).toBeDefined();
+      return c!;
+    }, T);
+    expect(post.body).toMatchObject({ name: "Copy two", block: ["block-common"] });
+    // The original sets none of its behaviour here: the copy inherits it all.
+    expect(post.body).not.toHaveProperty("query_log");
+    expect(post.body).not.toHaveProperty("firewall");
+  });
+
+  it("keeps the copy's source and the reader's edits when a later read of the original fails (#71)", async () => {
+    const user = userEvent.setup();
+    let refuse = false;
+    const { calls } = core([{ ...KIDS, query_log: "none" }], [
+      { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => (refuse ? reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) : profileIntentView({ ...KIDS, query_log: "none" })) },
+    ]);
+    const { queryClient } = renderApp("/new/profile?from=kids");
+    const name = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(name);
+    await user.type(name, "Copy two");
+    // A reconnect reads the original again, and core refuses it now: the draft stays.
+    refuse = true;
+    await act(() => queryClient.refetchQueries({ queryKey: ["profile-copy", "kids"] }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByLabelText("Name")).toHaveValue("Copy two");
+    await user.click(screen.getByRole("button", { name: "Create profile" }));
+    await waitFor(() => expect(mutations(calls).find((c) => c.path === "/profiles")?.body).toMatchObject({ name: "Copy two", query_log: "none" }), T);
+  });
+
+  it("starts over from another original when the copy's source changes (#71)", async () => {
+    core([{ ...KIDS, query_log: "none" }, { ...KIDS, id: "teens", name: "Teens", query_log: "blocked_and_problems" }]);
+    const { router } = renderApp("/new/profile?from=kids");
+    expect(await screen.findByLabelText("Name", undefined, T)).toHaveValue("Kids copy");
+    await act(() => router.navigate({ to: "/new/profile", search: { from: "teens" } }));
+    await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Teens copy"), T);
+  });
+
+  it("reads the source again when the copy comes back to it after leaving it (#71)", async () => {
+    const c = core([{ ...KIDS, query_log: "none" }]);
+    const { router } = renderApp("/new/profile?from=kids");
+    expect(await screen.findByLabelText("Name", undefined, T)).toHaveValue("Kids copy");
+    await act(() => router.navigate({ to: "/new/profile", search: {} }));
+    await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue(""), T);
+    c.elsewhere("kids", (p) => ({ ...p, name: "Kiddos" }));
+    await act(() => router.navigate({ to: "/new/profile", search: { from: "kids" } }));
+    await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Kiddos copy"), T);
+  });
+
+  it("offers no copy while core cannot read what the source sets here (#71)", async () => {
+    core([{ ...KIDS, query_log: "none" }], [
+      { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) },
+    ]);
+    renderApp("/new/profile?from=kids");
+    expect(await screen.findByRole("button", { name: "Retry" }, T)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Create profile" })).toBeNull();
   });
 
   it("puts core's problem on its field, in the summary, and marks the field", async () => {

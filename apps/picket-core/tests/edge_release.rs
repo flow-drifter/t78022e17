@@ -820,6 +820,110 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
     assert_eq!(release_rows(&c, VERSION).await, 1);
 }
 
+/// #140 item 60: a release blob already in the store is reused only when its bytes hash to the
+/// release's. One of the expected length with other bytes is repaired from the verified tarball
+/// at the next registration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_tarball() {
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    let tar = write_release(rel.path(), "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} x86_64"));
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let releases = &c.state.edges.releases;
+    assert!(releases.register(&c.state).await.unwrap().is_some());
+    let b3 = picket_api::ids::object_id(&tar);
+    let blob = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
+    assert_eq!(std::fs::read(&blob).unwrap(), tar);
+
+    let mut damaged = tar.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0xff;
+    std::fs::write(&blob, &damaged).unwrap();
+    assert!(releases.register(&c.state).await.unwrap().is_some());
+    assert_eq!(std::fs::read(&blob).unwrap(), tar, "repaired from the verified tarball");
+}
+
+/// #140 review: a release that fails only to be stored (a directory of the store that can't be
+/// written) is withdrawn like any failure, but marked for another registration. The background
+/// retry registers again: once storage recovers, an attempt whose transaction fails (another
+/// connection holds the write lock) keeps it marked, and the next one offers the release again
+/// and ends the retry. A failure a check decides is not retried. Root, which can write a
+/// directory it made unwritable, skips it; any other user runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root bypasses directory permissions");
+        return;
+    }
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    let tar = write_release(rel.path(), "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} x86_64"));
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let releases = &c.state.edges.releases;
+    assert!(releases.register(&c.state).await.unwrap().is_some());
+    assert!(!releases.storage_failed());
+    let b3 = picket_api::ids::object_id(&tar);
+    let prefix = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
+    let prefix = prefix.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(std::fs::read_dir(&prefix).is_err(), "not root: the directory is closed to us");
+    assert!(releases.register(&c.state).await.unwrap().is_none(), "withdrawn, fail closed");
+    assert!(releases.storage_failed(), "marked for another registration");
+
+    // Storage recovers while another connection holds the write lock: the background retry's
+    // attempts fail to commit and keep it marked.
+    std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let blocker = rusqlite::Connection::open(c.state.data_dir.join("core.db")).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let retry = tokio::spawn(releases.clone().retry_with_pauses(
+        c.state.clone(),
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_millis(50),
+    ));
+    let t0 = std::time::Instant::now();
+    while releases.retries() < 1 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(60), "no retry");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(releases.storage_failed(), "an attempt that didn't commit keeps it marked");
+    assert!(releases.offer().is_none());
+    assert!(!retry.is_finished(), "the retry goes on");
+
+    // The lock goes: the next attempt offers the release and the retry ends.
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    tokio::time::timeout(std::time::Duration::from_secs(60), retry)
+        .await
+        .expect("the retry ended")
+        .unwrap();
+    assert!(releases.offer().is_some(), "offered again");
+    assert!(!releases.storage_failed());
+    assert!(releases.retries() >= 2);
+
+    // A check's failure (another key's signature) is not a storage failure.
+    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    write_release(rel.path(), "x86_64", &other.sk, &other.pk, &format!("picket-edge {VERSION} x86_64"));
+    assert!(releases.register(&c.state).await.unwrap().is_none());
+    assert!(!releases.storage_failed());
+}
+
 /// #197, failure cleanup: a failed candidate's files no blob row names (one an interrupted
 /// registration copied in before its commit, and an interrupted copy's staging file) are removed;
 /// one another object registered stays. Retention removes a release blob's file before its row,

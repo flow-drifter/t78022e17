@@ -37,7 +37,7 @@ fallback, which later streams can replace.
 | A-8 | Provider discovery review with durable per-feed state | #123 | P1 | **Served** (core, see A-8); the UI still uses its fallback: what waits is read from the configuration (on, in no bundle); alerts only date it; a bulk decision is one bundle save or one provider save |
 | A-9 | Alert-kind catalogue: label, area, delay applicability, boundary, resolution, evidence; `Alert.area` | #127, #132 | P0 | **Served and used** (`GET /alert-kinds`, `Alert.area`, `GET /alerts?area=`, see A-9); the UI keeps the labels only |
 | A-10 | Which controls apply per feed format, bundle purpose, profile kind | #123 | P1 | **Served** (core, see A-10); the UI still uses its fallback: UI-side rules for the known cases |
-| A-11 | Effective values with provenance, sparse overrides, reset | #138, #123 | P1 | **Served and used for lookup providers, upstreams, groups, feed providers and feeds** (#12, #70: `…/{id}/resolved`, the draft endpoints, sparse saves, see A-11); profiles, edge settings and settings still use the fallback: schema default shown as "Default"; no preset layer |
+| A-11 | Effective values with provenance, sparse overrides, reset | #138, #123 | P1 | **Served and used for lookup providers, upstreams, groups, feed providers, feeds, profiles and edge settings** (#12, #70, #71: `…/{id}/resolved`, the draft endpoints, sparse saves, see A-11); settings by `SettingsView.stored`; listeners and bundles still use the fallback: schema default shown as "Default" |
 | A-12 | Presentation metadata in the schema | #132 | P1 | **Served** (core, see A-12); the UI still uses its fallback: `lib/terms.ts` |
 | A-13 | Edge interface inventory and listener validation per edge | #125 | P1 | **Served and used** (`EdgeStatusView.interfaces` on the edge page and in the pickers, `POST /listener-checks` for a draft, `EdgeStatusView.listeners[].fit` for a saved listener, see A-13); "opened" after a save is still from the applied configuration and failure reports |
 | A-14 | Feed-provider activity over time | #123, #130 | P1 | **Served** (core, see A-14); the UI still uses its fallback: checks per hour drawn from the check rows read so far, saying how far back they reach; no updates or states |
@@ -665,7 +665,21 @@ shape for settings.
 
 **Served** (`apps/picket-core/src/settings.rs`): `SettingsView.stored` lists the keys stored (the
 rest are defaults), so a form can say "Default" and reset a key by not sending it. Difference: no
-preset layer; there is none in core to report.
+preset layer; there is none in core to report. **Used** (#71): the Settings page marks a stored
+key, or one the draft changes, "Set here", even at its default. The cross-check is stored per
+field (`crosscheck.enabled`, …); the page shows it as one setting, sends the fields that changed,
+and Reset sends `{"crosscheck": null}`, which resets every field.
+
+**Served and used for profiles and edge settings** (#71, decision record 0220,
+`config::profile_live`, `config::edge_live`): `GET profiles/{id}/resolved`, `POST
+profile-drafts/resolve`, `GET edges/{id}/resolved` and `POST edge-drafts/resolve` answer the same
+view. A profile's identity and relationships (bundles, lookup attachments, upstream group, admitted
+sources, zones) are managed; its behaviour inherits, `block_response` and `ttl` whole. An edge's
+identity, platform and host fields (firewall interfaces and networks, the UniFi redirect, log
+retention) are managed; its platform is the preset layer (the overlay budget). The profile form and
+the edge's settings send the managed fields and the paths set here only, so an override equal to
+the default stays one; a trial enforced or stopped, and a bundle added from its page, save the
+profile's intent.
 
 **Served and used for lookup providers** (#12, decision record 0220, `config::layers`,
 `config::live`): `GET lookup-providers/{id}/resolved` and `POST lookup-modules/{module}/resolve` (a

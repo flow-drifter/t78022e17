@@ -376,7 +376,9 @@ fn read_password_tty() -> Result<String, ExitError> {
 fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
     crate::instance::require_marker(data_dir)?;
     let _lock = crate::instance::lock_data_dir(data_dir)?;
-    crate::db::schema::check_databases(data_dir)?;
+    // core.db only: metrics.db's publication and sync are start's, and must not block this. The
+    // data directory, which this command writes to, is the last workspace for its check.
+    crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let pw = if generate {
         crate::util::random_password(crate::instance::PASSWORD_LEN)
     } else if std::io::stdin().is_terminal() {
@@ -419,8 +421,14 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
     use std::os::unix::fs::OpenOptionsExt;
     crate::instance::require_marker(data_dir)?;
     let _lock = crate::instance::lock_data_dir(data_dir)?;
-    // core.db alone: a backup leaves metrics.db out.
-    crate::db::schema::check_core(data_dir)?;
+    // core.db alone: a backup leaves metrics.db out. Its check may use the output's directory
+    // for recovery stand-ins when neither usual workspace can take them.
+    let output_dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    crate::db::schema::check_core_using(data_dir, &[output_dir])?;
     let snap = crate::recovery::backup::snapshot(&crate::recovery::backup::Origin {
         data_dir: data_dir.to_path_buf(),
         store_root: data_dir.to_path_buf(),
@@ -557,21 +565,18 @@ fn edges_add(
 ) -> Result<(), ExitError> {
     crate::instance::require_marker(data_dir)?;
     let _lock = crate::instance::lock_data_dir(data_dir)?;
-    crate::db::schema::check_databases(data_dir)?;
+    // core.db only, with the data directory as the last workspace, as for `passwd`.
+    crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let platform: picket_api::edge_config::Platform =
         serde_json::from_value(serde_json::Value::String(platform.into()))
             .map_err(|_| ExitError::new(2, "--platform is unifi or debian"))?;
     let key = crate::edges::normalize_key(key).map_err(|e| ExitError::new(2, e.to_string()))?;
-    let edge = crate::config::model::EdgeDef {
-        name: name.into(),
-        key: key.clone(),
-        platform,
-        ..Default::default()
-    };
+    // The edge's intent (#71): every setting inherits.
+    let edge = serde_json::json!({"name": name, "key": key, "platform": platform});
     let opts = crate::db::DbOptions::core(data_dir);
     let mut conn =
         crate::db::open_connection(&opts, 2048).map_err(|e| ExitError::new(1, format!("{e:#}")))?;
-    let body = serde_json::to_value(&edge).map_err(|e| ExitError::new(1, e.to_string()))?;
+    let body = edge;
     let out = crate::config::store::with_tx(&mut conn, |tx| {
         let out = crate::config::store::apply_selected(
             tx,

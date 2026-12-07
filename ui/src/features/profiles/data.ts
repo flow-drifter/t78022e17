@@ -2,10 +2,51 @@
 import { useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import { qk, useEntities, useMetrics, useSettings } from "@/api/queries";
-import type { ChartLine, Window } from "@/api/types";
+import type { ChartLine, ResolvedView, Window } from "@/api/types";
 import { sumLine } from "@/components/charts/series";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { reachOf, type Reach } from "./model";
+
+/** The key of a profile's resolved view (#71): under its entity's, so whatever reads the profile again reads it too. */
+export const profileResolvedKey = (id: string) => [...qk.entity("profiles", id), "resolved"] as const;
+
+/** `GET profiles/{id}/resolved`: its intent, what it inherits, what it runs with, and where each field comes from. */
+export async function getProfileResolved(id: string, signal?: AbortSignal): Promise<ResolvedView> {
+  return usableIntent(await unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id } }, signal })));
+}
+
+/**
+ * A view whose stored intent can be used: what an entity sets here, as an object (`{}` sets
+ * nothing, and is one). Core refuses a view over an intent it can't read (`intent_unreadable`);
+ * one that still came back without an object would let a copy or a save drop what is set here.
+ */
+export function usableIntent(v: ResolvedView): ResolvedView {
+  if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) {
+    throw new Error("Core could not read what this sets here, so it is not copied or changed from this page. Retry once core can read it.");
+  }
+  return v;
+}
+
+export function useProfileResolved(id: string | undefined) {
+  return useQuery({ queryKey: profileResolvedKey(id ?? ""), queryFn: ({ signal }) => getProfileResolved(id ?? "", signal), enabled: id !== undefined && id !== "" });
+}
+
+/**
+ * Core's view of a profile to copy (#71): read when the copy's page opens, never taken from a read
+ * another page cached, and not read again under the reader's edits.
+ */
+export function useProfileCopySource(id: string | undefined) {
+  return useQuery({
+    queryKey: ["profile-copy", id ?? ""],
+    queryFn: ({ signal }) => getProfileResolved(id ?? "", signal),
+    enabled: id !== undefined && id !== "",
+    gcTime: 0,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
+  });
+}
 
 /** The key a profile's saved change is followed under on its way to the edges (features/rollout/follow.ts). */
 export const profileFollowKey = (id: string) => `profile:${id}`;

@@ -893,3 +893,109 @@ impl Drop for Kill {
         }
     }
 }
+
+/// What `profile_and_edge_intents_survive_a_recovery` set, as core reports it: each value set
+/// here is an override (one equal to its default too), everything else inherits.
+async fn check_intents(c: &Core, edge_id: &str) {
+    let (st, p) = common::bundles::get(c, "/profiles/kids/resolved").await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let src = |path: &str| p["provenance"][path]["source"].clone();
+    assert_eq!(src("query_log"), "override", "{p}");
+    assert_eq!(src("before_answer_budget_ms"), "override", "set here, equal to the default: {p}");
+    assert_eq!(p["provenance"]["before_answer_budget_ms"]["inherited"], 150);
+    assert_eq!(src("firewall.grace_s"), "override");
+    assert_eq!(src("firewall.add_entries"), "default");
+    assert_eq!(src("ttl"), "default");
+    assert_eq!(p["stored"]["query_log"], "none");
+    assert!(p["stored"].get("ttl").is_none(), "{p}");
+    assert_eq!(p["effective"]["firewall"]["add_entries"], true);
+    let (st, d) = common::bundles::get(c, "/profiles/default/resolved").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(d["provenance"]["query_log"]["source"], "default", "{d}");
+
+    let (st, e) = common::bundles::get(c, &format!("/edges/{edge_id}/resolved")).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let src = |path: &str| e["provenance"][path]["source"].clone();
+    assert_eq!(src("cache.size_mib"), "override", "set here, equal to the default: {e}");
+    assert_eq!(src("limits.client_qps"), "override");
+    assert_eq!(src("limits.client_inflight"), "default");
+    assert_eq!(src("overlay_budget_mib"), "preset");
+    assert_eq!(e["provenance"]["overlay_budget_mib"]["preset"], "debian");
+    assert_eq!(e["effective"]["overlay_budget_mib"], 4);
+    assert_eq!(e["effective"]["limits"]["client_qps"], 50);
+    assert_eq!(e["effective"]["limits"]["client_inflight"], 64);
+}
+
+/// #71: a profile's and an edge's intent survive a same-schema recovery. What each sets stays
+/// set, an override equal to its default included, with its provenance; what each leaves out
+/// still inherits, and is worked out again at each start from the intent, never from the
+/// effective row it was last written to.
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_and_edge_intents_survive_a_recovery() {
+    let srv = server().await;
+    let a = core_with(&srv).await;
+    // Equal to the defaults: `before_answer_budget_ms` (150) and `cache.size_mib` (8).
+    let r = ui(&a, Method::POST, "/profiles")
+        .json(&json!({"id": "kids", "name": "Kids", "query_log": "none", "before_answer_budget_ms": 150,
+                      "firewall": {"grace_s": 60}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    let edge = FakeEdge::new(&a, "e1");
+    let r = ui(&a, Method::POST, "/edges")
+        .json(&json!({"name": "e1", "key": edge.fingerprint, "platform": "debian",
+                      "cache": {"size_mib": 8}, "limits": {"client_qps": 50}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    let out: Value = r.json().await.unwrap();
+    let edge_id = out["id"].as_str().unwrap().to_string();
+    check_intents(&a, &edge_id).await;
+    let bytes = backup_bytes(&a).await;
+
+    // After the backup: another value set, to be undone by the recovery.
+    let r = ui(&a, Method::PUT, "/profiles/kids")
+        .json(&json!({"id": "kids", "name": "Kids", "ttl": {"min": 5, "max": 60}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let r = upload(&a, bytes).await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED, "{}", r.text().await.unwrap());
+    let op: Value = r.json().await.unwrap();
+    let done = validated(&a, op["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "accepted", "{done}");
+    wait_until("the planned restart", || async { a.state.recovery.restart.is_requested() }).await;
+    let b = restart(a, &srv).await;
+    check_intents(&b, &edge_id).await;
+    let (_, p) = common::bundles::get(&b, "/profiles/kids").await;
+    assert_eq!(p["ttl"]["min"], 0, "the recovery undid the later edit: {p}");
+
+    // The effective rows as an older release would have left them: values other than this
+    // release's defaults where the intents inherit. The next start works them out again.
+    b.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE profiles SET body_json = json_set(body_json, '$.firewall.add_entries', json('false'))",
+                [],
+            )?;
+            db.execute(
+                "UPDATE edges SET settings_json = json_set(settings_json, '$.limits.client_inflight', 7)",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let c = restart(b, &srv).await;
+    check_intents(&c, &edge_id).await;
+    let (_, p) = common::bundles::get(&c, "/profiles/kids").await;
+    assert_eq!(p["firewall"]["add_entries"], true, "{p}");
+    let (_, e) = common::bundles::get(&c, &format!("/edges/{edge_id}")).await;
+    assert_eq!(e["limits"]["client_inflight"], 64, "{e}");
+    let rows = q_text(&c, "SELECT settings_json FROM edges").await.unwrap_or_default();
+    assert!(rows.contains("\"client_inflight\":64"), "the row is brought in line at start: {rows}");
+}

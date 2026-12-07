@@ -369,3 +369,114 @@ async fn a_release_update_changes_inherited_values_only() {
     assert!(v["preset_problem"].is_string(), "{v}");
     assert_eq!(v["effective"]["config"]["rules"].as_array().unwrap().len(), 4, "the definition core runs: {v}");
 }
+
+/// #71: a profile whose stored intent can't be read gives no view, so no form, copy or trial
+/// action starts from it and drops what it sets; it runs with its last definition, and a save of
+/// a whole intent replaces the unreadable one. An edge draft's view has the installation's log
+/// retention, as the renderer sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_profile_intent_gives_no_view_and_edge_drafts_follow_core_s_retention() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(&c, Method::POST, "/profiles", json!({"id": "kids", "name": "Kids", "query_log": "none"})).await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE profiles SET intent_json = '{broken' WHERE id = 'kids'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let (st, v) = send(&c, Method::GET, "/profiles/kids/resolved", Value::Null).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_unreadable", "{v}");
+    let (_, p) = get(&c, "/profiles/kids").await;
+    assert_eq!(p["query_log"], "none", "it runs with its last definition: {p}");
+    // A save of a whole intent replaces it; the view is back, with what the save sets.
+    ok(&c, Method::PUT, "/profiles/kids", json!({"id": "kids", "name": "Kids", "query_log": "none"})).await;
+    let (st, v) = send(&c, Method::GET, "/profiles/kids/resolved", Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["provenance"]["query_log"]["source"], "override");
+
+    ok(&c, Method::PUT, "/settings", json!({"retention": {"query_logs": "2d"}})).await;
+    let v = ok(&c, Method::POST, "/edge-drafts/resolve", json!({"platform": "debian", "logging": {"retention_h": 5}})).await;
+    assert_eq!(v["effective"]["logging"]["retention_h"], 48, "{v}");
+    assert_eq!(v["effective"]["overlay_budget_mib"], 4);
+}
+
+/// #71 review: an edge whose `intent_json` is a JSON array gives no view (`409`), not a view of its
+/// managed fields alone; it keeps its last settings through a restart; a save of a whole intent
+/// repairs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edge_intent_that_isn_t_an_object_gives_no_view_and_survives_a_restart() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let key = format!("SHA256:{}A", "C".repeat(42));
+    let out = ok(&c, Method::POST, "/edges", json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}})).await;
+    let id = out["id"].as_str().unwrap().to_string();
+    for raw in ["[]", "null"] {
+        let r = raw.to_string();
+        c.state
+            .db
+            .write(move |db| {
+                db.execute("UPDATE edges SET intent_json = ?1", [&r])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let (st, v) = send(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{raw}: {v}");
+        assert_eq!(v["error"]["code"], "intent_unreadable");
+        let (_, e) = get(&c, &format!("/edges/{id}")).await;
+        assert_eq!(e["cache"]["size_mib"], 32, "{raw}: its last settings: {e}");
+    }
+    let c = restarted(c).await;
+    let (_, e) = get(&c, &format!("/edges/{id}")).await;
+    assert_eq!(e["cache"]["size_mib"], 32, "after a restart: {e}");
+    let (st, _) = send(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    ok(&c, Method::PUT, &format!("/edges/{id}"), json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}})).await;
+    let v = ok(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await;
+    assert_eq!(v["provenance"]["cache.size_mib"]["source"], "override", "{v}");
+}
+
+/// #71 review: a read-modify-write is conditional on the revision it read. A save sent with a
+/// resolved view's `revision` is refused (`409 intent_changed`) once anything changed the profile
+/// or edge since, one that only sets a value equal to its default included, and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_composed_from_a_read_is_refused_once_the_entity_changed() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(&c, Method::POST, "/profiles", json!({"id": "kids", "name": "Kids"})).await;
+    let read = ok(&c, Method::GET, "/profiles/kids/resolved", Value::Null).await;
+    let rev = read["revision"].as_str().unwrap().to_string();
+    assert_eq!(rev.len(), 32);
+    // Another editor pins the query log at its default: nothing a read of the profile shows.
+    ok(&c, Method::PUT, "/profiles/kids", json!({"id": "kids", "name": "Kids", "query_log": "all"})).await;
+    let (st, v) = send(&c, Method::PUT, &format!("/profiles/kids?base_revision={rev}"), json!({"id": "kids", "name": "Renamed"})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_changed");
+    let (_, p) = get(&c, "/profiles/kids").await;
+    assert_eq!(p["name"], "Kids", "nothing changed: {p}");
+    // The journal tells the pin from inheritance although what runs is the same.
+    let (_, page) = get(&c, "/config-changes?entity=profile&entity_id=kids").await;
+    let pin = &page["items"][0]["diff"]["changes"];
+    assert_eq!(pin.as_object().unwrap().keys().collect::<Vec<_>>(), ["intent"], "{page}");
+    assert_eq!(pin["intent"]["after"]["query_log"], "all", "{page}");
+    assert!(pin["intent"]["before"].get("query_log").is_none(), "{page}");
+    // Composed again from what it holds now, it goes through.
+    let now = ok(&c, Method::GET, "/profiles/kids/resolved", Value::Null).await;
+    assert_ne!(now["revision"], read["revision"]);
+    let rev = now["revision"].as_str().unwrap().to_string();
+    ok(&c, Method::PUT, &format!("/profiles/kids?base_revision={rev}"), json!({"id": "kids", "name": "Renamed", "query_log": "all"})).await;
+    let (st, _) = send(&c, Method::PUT, "/profiles/kids?base_revision=nope", json!({"id": "kids", "name": "Renamed"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let key = format!("SHA256:{}A", "D".repeat(42));
+    let out = ok(&c, Method::POST, "/edges", json!({"name": "e1", "key": key, "platform": "debian"})).await;
+    let id = out["id"].as_str().unwrap().to_string();
+    let rev = ok(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await["revision"].as_str().unwrap().to_string();
+    ok(&c, Method::PUT, &format!("/edges/{id}"), json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 8}})).await;
+    let (st, v) = send(&c, Method::PUT, &format!("/edges/{id}?base_revision={rev}"), json!({"name": "e2", "key": key, "platform": "debian"})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_changed");
+    let (_, e) = get(&c, &format!("/edges/{id}")).await;
+    assert_eq!(e["name"], "e1");
+}

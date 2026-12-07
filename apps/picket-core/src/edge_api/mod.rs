@@ -6,7 +6,10 @@
 //!   address, claimed name), and `edge_key_mismatch` when an unknown key's certificate claims a
 //!   registered edge's name (core.md §4).
 //! - Every request is checked against the registry again, so a key replaced or an edge deleted
-//!   while its connection is open is refused from then on (api.md §1 Key change).
+//!   while its connection is open is refused from then on (api.md §1 Key change); a CSR is
+//!   bound to the registration its request was pinned to ([`PinnedRegistration`]), checked again
+//!   once its body is in ([`pinned`]), and its certificate released only after a last check on
+//!   core.db's writer, ordered with every configuration commit ([`api::csr`]).
 //! - The edge API (api.md §2): `GET /v1/session` ([`session`]), `POST /v1/logs` and
 //!   `POST /v1/csr` ([`api`]), and the `objects` bucket ([`objects`]).
 
@@ -16,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use hyper_util::rt::TokioIo;
 use rustls::DistinguishedName;
@@ -272,29 +275,137 @@ async fn confirmed_install(
     next.run(req).await
 }
 
+/// The registration a request was pinned to ([`still_pinned`]): its incarnation
+/// ([`crate::edges::hub::Incarnations`]) as read when the request arrived, before the pin check
+/// could wait for the database. `None` while the registry hadn't settled (it follows a commit a
+/// moment after it, or a refresh failed). Set once per request, never changed; what must not
+/// outlive the registration (a CSR's admission and its certificate, [`api::csr`]) is bound to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedRegistration {
+    incarnation: Option<u64>,
+    arrived: tokio::time::Instant,
+}
+
+impl PinnedRegistration {
+    pub fn incarnation(&self) -> Option<u64> {
+        self.incarnation
+    }
+
+    /// When the request reached the pin check, before it could wait there: what must answer
+    /// within the edge's wait counts from here (a CSR's release, [`api::csr`]).
+    pub fn arrived(&self) -> tokio::time::Instant {
+        self.arrived
+    }
+}
+
 /// Refuses a request whose key is no longer registered for its edge (a key replaced or an edge
-/// deleted while the connection was open; api.md §1).
+/// deleted while the connection was open; api.md §1), and hands the handler the registration the
+/// request was pinned to ([`PinnedRegistration`]). When that can't be told (the registry doesn't
+/// vouch for the key and core.db can't be read), a CSR is asked to retry (`503` with
+/// `Retry-After`, [`api::registration_unknown`]); every other request is refused as before.
 async fn still_pinned(
     axum::extract::State(state): axum::extract::State<SharedState>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let Some(peer) = req.extensions().get::<EdgePeer>().cloned() else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    // The pin and the stale mark read as one registry (`Hub::vouched`).
-    let ok = match state.edges.hub.vouched(&peer.fingerprint) {
-        Some(Some(r)) => r.id == peer.edge_id,
-        // The registry follows each commit, but a key may be missing from it (never noted), or
-        // the registry stale (a commit's refresh failed): ask the database.
-        _ => {
-            matches!(crate::edges::by_key(&state.db, &peer.fingerprint).await, Ok(Some((id, _))) if id == peer.edge_id)
-        }
+    // Read first, before the check below can wait for the database: a registration that ends
+    // while it waits (a re-creation with the same id and key included) is not the one the
+    // request is bound to, and the wait counts against what must answer in time.
+    let arrived = tokio::time::Instant::now();
+    let registration = PinnedRegistration {
+        arrived,
+        incarnation: state
+            .edges
+            .hub
+            .incarnations()
+            .of(&peer.edge_id, &peer.fingerprint),
     };
-    if !ok {
-        return StatusCode::FORBIDDEN.into_response();
+    let csr = req.method() == Method::POST && req.uri().path() == picket_api::edge_api::paths::CSR;
+    // A CSR's pin check counts against its release budget ([`api::csr`]): one still waiting for
+    // core.db by then can't tell, and the edge is asked to retry within its wait for an answer.
+    let pin = if csr {
+        api::Deadline::new(arrived, &state.edges.csr)
+            .within(pinned(&state, &peer, true))
+            .await
+            .unwrap_or_else(|| {
+                tracing::warn!(edge = %peer.edge_id, "CSR pin check: core.db didn't answer in time");
+                Pin::Unknown
+            })
+    } else {
+        pinned(&state, &peer, false).await
+    };
+    match pin {
+        Pin::Held => {}
+        Pin::Unknown if csr => return api::registration_unknown(),
+        Pin::Gone | Pin::Unknown => return StatusCode::FORBIDDEN.into_response(),
     }
+    req.extensions_mut().insert(registration);
     next.run(req).await
+}
+
+/// What [`pinned`] found of a request's key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pin {
+    /// Registered for the request's edge.
+    Held,
+    /// Not registered for it (replaced, or its edge deleted).
+    Gone,
+    /// Can't be told now: the registry doesn't vouch for it and core.db can't be read, or the
+    /// edge's row there can't (its key can't be decoded).
+    Unknown,
+}
+
+/// Whether the registry still pins `peer`'s key to its edge (api.md §1 Key change). A request
+/// checks again before it acts when it may have waited since [`still_pinned`] (a CSR's body,
+/// [`api::csr`]). The registry follows a commit just after it commits, so what must not outlive a
+/// key change by even that moment is decided on core.db's writer instead (a CSR's release).
+async fn pinned(state: &SharedState, peer: &EdgePeer, csr: bool) -> Pin {
+    // The pin and the stale mark read as one registry (`Hub::vouched`).
+    match state.edges.hub.vouched(&peer.fingerprint) {
+        Some(Some(r)) if r.id == peer.edge_id => Pin::Held,
+        Some(Some(_)) => Pin::Gone,
+        // Ordinary edge requests retain the full registration check on a database fallback.
+        _ if !csr => match crate::edges::by_key(&state.db, &peer.fingerprint).await {
+            Ok(Some((id, _))) if id == peer.edge_id => Pin::Held,
+            Ok(_) => Pin::Gone,
+            Err(e) => {
+                tracing::debug!(edge = %peer.edge_id, error = %e, "cannot check an edge key against core.db");
+                Pin::Unknown
+            }
+        },
+        // The registry follows each commit, but a key may be missing from it (never noted), or
+        // the registry stale (a commit's refresh failed): ask the database, by the edge's row, so
+        // a key of its that can't be decoded or parsed is uncertain rather than another key. A
+        // missing row is judged against the registrations as published around the read: only
+        // when none was published while it ran ([`crate::edges::check_row`] then needs them to
+        // say the edge is gone too); else it is uncertain, as the row may have been missing only
+        // because an id couldn't be read, since recovered.
+        _ => {
+            let before = state.edges.hub.incarnations().generation();
+            match crate::edges::row_key_read(&state.db, &peer.edge_id).await {
+                Ok(row) => {
+                    #[cfg(feature = "testkit")]
+                    state.edges.csr.paused_at(api::CsrPoint::RowRead).await;
+                    let now = state.edges.hub.incarnations();
+                    if row == crate::edges::RowKey::NoRow && now.generation() != before {
+                        return Pin::Unknown;
+                    }
+                    match crate::edges::check_row(&row, &peer.edge_id, &peer.fingerprint, &now) {
+                        crate::edges::RowCheck::Held => Pin::Held,
+                        crate::edges::RowCheck::Gone => Pin::Gone,
+                        crate::edges::RowCheck::Unknown => Pin::Unknown,
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(edge = %peer.edge_id, error = %e, "cannot check an edge key against core.db");
+                    Pin::Unknown
+                }
+            }
+        }
+    }
 }
 
 /// Handles a client key after the handshake: a registered key gets the router; an unknown key

@@ -1,7 +1,9 @@
 // A little state over core's captured answers, for the network features' tests: the edges, the
 // listeners and each edge's status, as a core that keeps what it is sent.
 import fixtures from "@/test/fixtures/core.json";
-import { mockApi, type Call, type Route } from "@/test/mock-api";
+import { atPath, differing, putPath } from "@/test/helpers";
+import { edgeIntentView, edgeView } from "@/test/local-core";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import type { EdgeStatusView } from "@/api/types";
 
 export type Rec = Record<string, unknown>;
@@ -104,6 +106,18 @@ export function networkCore(start: Partial<NetworkCore> = {}, extra: Route[] = [
     statuses: start.statuses ?? { [EDGE_ID]: STATUS },
   };
   const id = (c: Call) => decodeURIComponent(c.path.split("/")[2] ?? "");
+  // What each edge saved here stores (#71), with the entity it was saved as.
+  const intents = new Map<string, { intent: Rec; entity: Rec }>();
+  const resolvedOf = (edge: string) => {
+    const e = state.edges.find((x) => x.id === edge);
+    if (!e) return reply(404, { error: { code: "not_found", message: "no such edge" } });
+    const { status: _status, listeners: _listeners, ...now } = e;
+    const saved = intents.get(edge);
+    if (!saved) return edgeView(e);
+    let intent = saved.intent;
+    for (const p of differing(saved.entity, now)) intent = putPath(intent, p, atPath(now, p));
+    return { ...edgeIntentView(intent), effective: now };
+  };
   const withListeners = (e: Rec) => ({ ...e, listeners: state.listeners.filter((l) => ((l.edges as string[] | undefined) ?? []).includes(e.id as string)).map((l) => l.id) });
   const routes: Route[] = [
     ...extra,
@@ -158,12 +172,22 @@ export function networkCore(start: Partial<NetworkCore> = {}, extra: Route[] = [
     { method: "GET", path: "/edges", pure: true, body: () => page(state.edges.map(withListeners)) },
     { method: "GET", path: /^\/edges\/[^/]+\/status$/, body: (c: Call) => state.statuses[id(c)] ?? { ...STATUS, edge: id(c), name: (state.edges.find((e) => e.id === id(c))?.name as string | undefined) ?? id(c), listeners: [] } },
     { method: "GET", path: /^\/edges\/(?!pending$)[^/]+$/, body: (c: Call) => { const e = state.edges.find((x) => x.id === id(c)); return e ? withListeners(e) : undefined; } },
+    // Core's view of an edge (#71): its intent as saved here, with what was changed behind the
+    // page's back (a test's change to `state.edges`) set there too.
+    { method: "GET", path: /^\/edges\/(?!pending$)[^/]+\/resolved$/, pure: true, body: (c: Call) => resolvedOf(id(c)) },
     {
       method: "PUT",
       path: /^\/edges\/(?!pending$)[^/]+$/,
       body: (c: Call) => {
-        state.edges = state.edges.map((x) => (x.id === id(c) ? { ...x, ...(c.body as Rec) } : x));
-        return { id: id(c), entity: c.body, warnings: [] };
+        // The body is the edge's intent (#71): kept, and the edge runs with what it resolves to,
+        // its settings' objects whole (an edit of one cache field keeps the others).
+        const edge = id(c);
+        const before = state.edges.find((x) => x.id === edge);
+        const runs = edgeIntentView({ ...(c.body as Rec), id: edge }).effective;
+        const { status: _status, listeners: _listeners, ...entity } = { ...before, ...runs };
+        intents.set(edge, { intent: { ...(c.body as Rec), id: edge }, entity });
+        state.edges = state.edges.map((x) => (x.id === edge ? { ...x, ...entity } : x));
+        return { id: edge, entity, warnings: [] };
       },
     },
     {

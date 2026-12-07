@@ -30,6 +30,12 @@ export interface SettingsFormApi {
   /** Back to core's default: the save removes the stored value. */
   reset: (key: string) => void;
   prov: (key: string) => Provenance;
+  /**
+   * One field of a setting stored per field (#71, `crosscheck.max_per_minute`): where its value
+   * comes from, by the keys core stores, and its Reset, which sends `null` for that field alone.
+   */
+  fieldProv: (key: string, field: string, inherited: string) => Provenance;
+  resetField: (key: string, field: string) => void;
   field: (key: string) => { id: string; error: string | null };
   /** The keys the draft changes, in the order of the page. */
   changed: string[];
@@ -61,7 +67,7 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
     validate,
     save: async (values, { overwrite }) => {
       setMovedUnread(false);
-      const changes = changesOf(base, values);
+      const changes = changesOf(base, values, view?.stored);
       if (Object.keys(changes).length === 0) return;
       let version = overwrite ? undefined : baseVersion;
       for (let attempt = 1; ; attempt++) {
@@ -101,7 +107,10 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
   }
   const set = (key: string, value: unknown) => {
     form.set(key, value);
-    if (resetKeys(v).includes(key)) form.set(RESET, resetKeys(v).filter((k) => k !== key));
+    // Editing a setting, or a field of one stored per field, takes back its Reset.
+    const was = v[key] as Record<string, unknown> | undefined;
+    const edited = (r: string) => r === key || (r.startsWith(`${key}.`) && JSON.stringify((value as Record<string, unknown> | null)?.[r.slice(key.length + 1)]) !== JSON.stringify(was?.[r.slice(key.length + 1)]));
+    if (resetKeys(v).some(edited)) form.set(RESET, resetKeys(v).filter((k) => !edited(k)));
   };
   const changed = form.dirty ? changedKeys(base, v) : [];
   return {
@@ -113,7 +122,31 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
       form.set(key, defaultOf(key));
       if (!resetKeys(v).includes(key)) form.set(RESET, [...resetKeys(v), key]);
     },
-    prov: (key) => (isDefault(key, v[key]) ? { source: "default" } : { source: "override", inherited: defaultWords(key) }),
+    // Real provenance (#71): a setting core stores (`SettingsView.stored`; for the cross-check, any
+    // of its fields), or one this draft changes, is set here, even to its default; a Reset one
+    // follows the default again.
+    // Without core's list (an answer that leaves it out), "Default" means equal to the default.
+    prov: (key) => {
+      const list = view?.stored;
+      const set =
+        list === undefined ? !isDefault(key, v[key]) : !resetKeys(v).includes(key) && (list.some((s) => s === key || s.startsWith(`${key}.`)) || changed.includes(key));
+      return set ? { source: "override", inherited: defaultWords(key) } : { source: "default" };
+    },
+    fieldProv: (key, field, inherited) => {
+      const full = `${key}.${field}`;
+      const list = view?.stored;
+      const now = (v[key] as Record<string, unknown> | undefined)?.[field];
+      const was = (base[key] as Record<string, unknown> | undefined)?.[field];
+      const def = (defaultOf(key) as Record<string, unknown> | undefined)?.[field];
+      const set =
+        list === undefined ? JSON.stringify(now) !== JSON.stringify(def) : !resetKeys(v).includes(full) && (list.includes(full) || JSON.stringify(now) !== JSON.stringify(was));
+      return set ? { source: "override", inherited } : { source: "default" };
+    },
+    resetField: (key, field) => {
+      const full = `${key}.${field}`;
+      form.set(key, { ...(v[key] as Record<string, unknown>), [field]: (defaultOf(key) as Record<string, unknown>)[field] });
+      if (!resetKeys(v).includes(full)) form.set(RESET, [...resetKeys(v), full]);
+    },
     field: form.field,
     changed,
     moved: form.dirty ? elsewhere.map((key) => ({ key, now: valueWords(key, saved[key]), clash: changed.includes(key) && !sameValue(key, v[key], saved[key]) })) : [],

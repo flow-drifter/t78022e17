@@ -364,6 +364,8 @@ struct FlightResult {
     result: OpResult,
     /// The expiry the acked `ensure` carried: what the kernel holds the key until, at least.
     acked: u64,
+    /// Shadow shortening sequence observed under the shadow lock when this ack completed.
+    shorten_seq: u64,
 }
 
 /// How a profile's `confirm_before_answer` bears on one answer (#133). Worked out the first
@@ -405,12 +407,26 @@ struct Answer<'a> {
     /// The helper's own word for the first entry it refused.
     helper: Option<String>,
     added: u32,
-    /// Per-key kernel expiry vouched for by covered-entry checks or acknowledged flights for this
-    /// answer, used after all waits finish to verify response-time TTL coverage across every key.
-    confirmed: HashMap<FwKey, u64>,
+    /// Per-key `(confirmed_exp, shorten_seq)` vouched for by covered-entry checks or acknowledged
+    /// flights for this answer, used after all waits finish to verify response-time TTL coverage
+    /// across every key without surviving an intervening shortening or unconfirm.
+    confirmed: HashMap<FwKey, (u64, u64)>,
 }
 
 impl Answer<'_> {
+    fn record_confirmed(&mut self, k: FwKey, exp: u64, seq: u64) {
+        self.confirmed
+            .entry(k)
+            .and_modify(|(cur_exp, cur_seq)| {
+                if *cur_seq == seq {
+                    *cur_exp = (*cur_exp).max(exp);
+                } else if seq > *cur_seq {
+                    *cur_exp = exp;
+                    *cur_seq = seq;
+                }
+            })
+            .or_insert((exp, seq));
+    }
     /// Whether the answer must be confirmed before it leaves: the profile asks for it and
     /// Picket's rules decide what the client reaches.
     fn enforced(&mut self, c: &FwClient) -> bool {
@@ -1710,6 +1726,7 @@ impl FwClient {
             } else {
                 sh.unconfirm(&op.key);
             }
+            let shorten_seq = sh.key_shorten_seq(&op.key);
             drop(sh);
             follow.finish();
             self.check_share_recovery();
@@ -1719,6 +1736,7 @@ impl FwClient {
                     result: result.clone(),
                     // Nothing is vouched for by an ack from before the set was recreated.
                     acked: op.record.filter(|_| !repaired).map_or(0, |r| r.sent_exp),
+                    shorten_seq,
                 }));
             }
         } else {
@@ -1957,8 +1975,12 @@ impl FwClient {
             a.failed.push((ip, FwRefusal::AddressChanged));
             return false;
         }
+        let seq = sh.key_shorten_seq(&k);
         sh.upsert_dns(k, r.desired, e.owner, r.dns_owner, a.now);
         if r.desired > e.exp() {
+            if !matches!(a.confirm, Confirm::Off) && !e.unconfirmed && e.ext == 0 {
+                a.record_confirmed(k, e.exp(), seq);
+            }
             q.ensure(sh, k, r.desired, a.now);
         }
         true
@@ -2028,12 +2050,6 @@ impl FwClient {
                         || e.held(a.until(ttl))
                         || !a.requires(self, ip)) =>
             {
-                if e.held(a.until(ttl)) {
-                    a.confirmed
-                        .entry(k)
-                        .and_modify(|x| *x = (*x).max(e.exp()))
-                        .or_insert(e.exp());
-                }
                 let refresh = Refresh {
                     desired,
                     hyst,
@@ -2186,10 +2202,7 @@ impl FwClient {
             }
             match r.result {
                 OpResult::Ok => {
-                    a.confirmed
-                        .entry(w.key)
-                        .and_modify(|x| *x = (*x).max(r.acked))
-                        .or_insert(r.acked);
+                    a.record_confirmed(w.key, r.acked, r.shorten_seq);
                     // Check remaining coverage at response time against the TTL about to be
                     // served to the client, not the earlier answer-start timestamp.
                     let need_until = self.now_s() + u64::from(w.ttl) + 1;
@@ -2218,7 +2231,7 @@ impl FwClient {
         }
     }
 
-    fn confirmed_held_until(sh: &Shadow, confirmed: &HashMap<FwKey, u64>, k: &FwKey, now: u64) -> u64 {
+    fn confirmed_held_until(sh: &Shadow, confirmed: &HashMap<FwKey, (u64, u64)>, k: &FwKey, now: u64) -> u64 {
         let Some(e) = sh.live(k, now) else {
             return 0;
         };
@@ -2228,7 +2241,44 @@ impl FwClient {
         if e.ext == 0 {
             e.exp()
         } else {
-            confirmed.get(k).copied().unwrap_or(0).min(e.exp())
+            confirmed
+                .get(k)
+                .filter(|(_, seq)| *seq == sh.key_shorten_seq(k))
+                .map_or(0, |(exp, _)| (*exp).min(e.exp()))
+        }
+    }
+
+    /// Records already-held confirmed expiries for `req` before releasing the shadow lock when a
+    /// later [`Self::recheck_confirmed_coverage`] pass will consume them: skipped on the initial
+    /// zero-wait held-key fast path (`always == false` and `a.waits.is_empty()`) to avoid
+    /// allocating, and run unconditionally (`always == true`) on a retry pass where the final
+    /// coverage check still runs even if every retried key is already held without a new flight.
+    fn snapshot_confirmed(
+        &self,
+        sh: &Shadow,
+        inf: &Flights,
+        a: &mut Answer<'_>,
+        req: &FwRequest<'_>,
+        always: bool,
+    ) {
+        if matches!(a.confirm, Confirm::Off) || (!always && a.waits.is_empty()) {
+            return;
+        }
+        let now = self.now_s();
+        for addr in req.addrs {
+            let ip = addr.ip.to_canonical();
+            if picket_api::is_unspecified(ip) || ip.is_multicast() {
+                continue;
+            }
+            for k in self.keys(req, ip) {
+                if let Some(e) = sh.live(&k, now)
+                    && !inf.contains_key(&k)
+                    && !e.unconfirmed
+                    && e.ext == 0
+                {
+                    a.record_confirmed(k, e.exp(), sh.key_shorten_seq(&k));
+                }
+            }
         }
     }
 
@@ -2317,6 +2367,7 @@ impl FwClient {
                     sh.grant(m, SetId::pair(ip.is_ipv4()), ip, desired);
                 }
             }
+            self.snapshot_confirmed(&sh, &inf, &mut a, req, false);
         }
         if !a.waits.is_empty() {
             let wait = Duration::from_millis(u64::from(self.view.load().ack_wait()));
@@ -2336,6 +2387,7 @@ impl FwClient {
                     for (k, ip, ttl) in again {
                         self.key_step(&mut sh, &mut inf, &mut q, &mut a, k, ip, ttl);
                     }
+                    self.snapshot_confirmed(&sh, &inf, &mut a, req, true);
                 }
                 self.await_flights(&mut a, deadline, None).await;
                 self.recheck_confirmed_coverage(&mut a, req, None);
@@ -2605,6 +2657,62 @@ impl FwClient {
     /// newer grants, confirmed ownership moves, or live DNS permissions.
     pub(crate) fn undo_granted_allow(&self, undo: &AllowGrantUndo) {
         self.undo_allow(&undo.keys, &undo.prev, undo.owner, undo.attempted_exp);
+    }
+
+    /// Lowers the allow expiry a [`Self::grant_allow_checked_with_undo`] already acknowledged to
+    /// `secs` from now (`None`: ends it), on every key the grant still holds, and waits for the
+    /// helper's ack (≤ 2 s), as the grant did: a caller about to report the shorter expiry knows
+    /// the firewall enforces no longer one. A key since taken by a revoke, a newer grant or an
+    /// address move is left as it is. A lowered `max(dns_exp, allow_exp)` is sent as a
+    /// shortening `ensure`, or a `delete` once it has passed (edge-firewall.md §3). `undo` takes
+    /// the new expiry, so a later [`Self::undo_granted_allow`] still recognises the keys as this
+    /// grant's and puts back what they had before it. Not a lowering: nothing is done.
+    pub(crate) async fn shorten_granted_allow(
+        &self,
+        undo: &mut AllowGrantUndo,
+        secs: Option<u64>,
+    ) -> Result<(), AllowGrantError> {
+        let send = self.needed();
+        let mut out = Outbox::new(self);
+        let mut rxs = Vec::new();
+        {
+            let now = self.now_s();
+            let new_allow = secs.map_or(0, |s| now + s);
+            if new_allow >= undo.attempted_exp {
+                return Ok(());
+            }
+            let mut sh = self.shadow();
+            for k in &undo.keys {
+                let Some(e) = sh.get(k).copied() else { continue };
+                if e.allow_owner != Some(undo.owner) || e.allow_exp != undo.attempted_exp {
+                    continue;
+                }
+                let old = e.exp();
+                let new = e.dns_exp.max(new_allow);
+                sh.set_exps(k, e.dns_exp, e.dns_owner, new_allow, e.allow_owner, now);
+                if !send || new >= old {
+                    continue;
+                }
+                self.undercut(k);
+                let (tx, rx) = oneshot::channel();
+                if new <= now {
+                    sh.remove(k);
+                    out.send(Self::op(OpKind::Delete, *k, 1, Some(tx)));
+                } else {
+                    let mut op = Self::op(OpKind::Ensure, *k, timeout_s(new - now), Some(tx));
+                    op.until = new;
+                    op.shortening = true;
+                    out.push(&mut sh, op);
+                }
+                rxs.push(rx);
+            }
+            undo.attempted_exp = new_allow;
+        }
+        out.finish();
+        self.check_share_recovery();
+        let deadline = tokio::time::Instant::now() + self.tuning.allow_ack;
+        let results = Self::wait_acks(rxs, deadline).await;
+        Self::classify_allow_ack_error(&results).map_or(Ok(()), Err)
     }
 
     /// The device `ip` belongs to: the neighbour table's owner, else the one it was last seen
@@ -10225,6 +10333,124 @@ mod tests {
             out.refusal,
             Some(FwRefusal::AckTimeout),
             "answer must refuse when required key still lacks response-time coverage after non-refusing sibling failure"
+        );
+    }
+
+    /// On a retry pass (`always == true`), `snapshot_confirmed` must capture newly confirmed
+    /// held expiries even when `a.waits` is empty so a concurrent background extension before the
+    /// final `recheck_confirmed_coverage` does not fall back to an older saved expiry and cause a
+    /// false `AckTimeout`. On the initial zero-wait path (`always == false`), `a.confirmed` stays
+    /// untouched.
+    #[tokio::test]
+    async fn retry_snapshot_preserves_newly_confirmed_expiry_when_waits_are_empty() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+
+        let m = [0x02, 0, 0, 0, 0, 0x28];
+        let src: IpAddr = "192.168.1.50".parse().unwrap();
+        let dst: IpAddr = "100.100.100.193".parse().unwrap();
+        c.neighbours.replace(&[(src, m)]);
+        let dk = DeviceKey::Mac(m);
+        let fw_cfg = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let addrs = [FwAddr {
+            ip: dst,
+            client_ttl: 60,
+        }];
+        let req = FwRequest {
+            client: src,
+            device: &dk,
+            profile: "p",
+            firewall: &fw_cfg,
+            addrs: &addrs,
+        };
+        let k = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+        };
+        let now = c.now_s();
+        let owner = owner_of(&crate::neighbours::format_mac(&m));
+        let older_exp = now + 3;
+        let newer_exp = now + 120;
+
+        let seq0 = {
+            let mut sh = c.shadow();
+            sh.upsert(k, newer_exp, None, owner, now);
+            sh.key_shorten_seq(&k)
+        };
+        let mut a = Answer {
+            req: &req,
+            now,
+            grace: 1,
+            owner,
+            mac: Some(m),
+            confirm: Confirm::Unknown,
+            waits: Vec::new(),
+            failed: Vec::new(),
+            helper: None,
+            added: 0,
+            confirmed: HashMap::from([(k, (older_exp, seq0))]),
+        };
+
+        {
+            let sh = c.shadow();
+            let inf = c.inflight();
+            c.snapshot_confirmed(&sh, &inf, &mut a, &req, false);
+            assert_eq!(
+                a.confirmed.get(&k).copied(),
+                Some((older_exp, seq0)),
+                "initial zero-wait pass must skip snapshot"
+            );
+            c.snapshot_confirmed(&sh, &inf, &mut a, &req, true);
+            assert_eq!(
+                a.confirmed.get(&k).copied(),
+                Some((newer_exp, seq0)),
+                "retry pass must capture newly confirmed expiry even with empty waits"
+            );
+        }
+
+        // Unrelated key activity (unconfirm, shortening, removal) must NOT invalidate `k`'s
+        // saved confirmation when a concurrent background extension tags `k`.
+        let k_other = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: "100.100.100.192".parse().unwrap(),
+        };
+        {
+            let mut sh = c.shadow();
+            sh.upsert(k_other, now + 200, None, owner, now);
+            sh.unconfirm(&k_other);
+            sh.set_exps(&k_other, now + 5, Some(owner), 0, None, now);
+            sh.remove(&k_other);
+            sh.upsert(k, now + 300, None, owner, now);
+            let _ = sh.tag(&k);
+        }
+        c.recheck_confirmed_coverage(&mut a, &req, None);
+        assert!(
+            a.failed.is_empty(),
+            "unrelated key invalidations must not discard `k`'s retry-snapshotted confirmation"
+        );
+
+        // Now simulate an acknowledged allow shortening below the required TTL followed by a
+        // pending background extension: the pre-shortening saved confirmation must NOT survive.
+        {
+            let mut sh = c.shadow();
+            sh.set_exps(&k, now + 10, Some(owner), 0, None, now);
+            let shorten_tag = sh.tag(&k);
+            sh.settle(&k, shorten_tag);
+            sh.upsert(k, now + 300, None, owner, now);
+            let _ = sh.tag(&k);
+        }
+        c.recheck_confirmed_coverage(&mut a, &req, None);
+        assert_eq!(
+            a.failed,
+            vec![(dst, FwRefusal::AckTimeout)],
+            "acknowledged shortening must invalidate pre-shortening saved confirmation"
         );
     }
 

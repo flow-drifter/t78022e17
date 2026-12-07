@@ -12,7 +12,7 @@ one focused slice of each:
 
 It also records adopt, defer or reject decisions for everything else the issues list. Both issues
 stay open for the later phases. Phase 2 of #12 (#70) is in "Feed providers and feeds (phase 2, #70)"
-below.
+below, and phase 3 (#71) in "Profiles, edges and settings (phase 3, #71)".
 
 ## Upgrading
 
@@ -32,6 +32,12 @@ Phase 2 (#70) takes `core.db` from schema 26 to 27: `feed_providers.preset_json`
 `intent_json`, and `feeds.intent_json`. Nothing is migrated, as above. (The configuration export
 #70 extended went with the live restore, decision record 0240; an instance backup carries the
 intents as `core.db` holds them.)
+
+Phase 3 (#71) takes `core.db` from schema 28 to 29: `profiles.intent_json` and
+`edges.intent_json`. Nothing is migrated, as above: an instance backup of schema 28 is refused by
+the recovery's schema check like any other version. The cross-check's settings are stored per
+field (`crosscheck.enabled`, `crosscheck.group`, …), so a schema 28 `crosscheck` row would be
+ignored as a key this release doesn't read; it can't reach a schema 29 database.
 
 Address lists aren't converted either. A profile's `admitted_sources`, an edge's
 `firewall.always_reachable` and `firewall.exempt_sources`, and the settings `*.allow_cidrs` held
@@ -383,6 +389,167 @@ preset …" or "Set here", with Reset. A provider's page shows the chain, with C
 Remove preset. For feeds, this replaces the comparisons with defaults (rule handling's, for
 example).
 
+### Profiles, edges and settings (phase 3, #71)
+
+#71 reviewed the remaining candidates ("Other areas" below). Profiles and edges showed provenance
+by guessing: they stored every value in full, and the UI marked a field "Default" when it equalled
+the schema's default (`provenanceOf` in the profile form, `edgeProvenance` in the edge form). After
+a release changed a default, every existing object kept the old value and the UI called it an
+override nobody made, and an admin who explicitly set the default value was shown as inheriting.
+
+**Profiles' behaviour: adopted** (`config::profile_live`).
+
+- **Layers:** code defaults ← the profile's overrides. There are no profile presets: Duplicate
+  copies a profile once (its intent: what the original sets, and nothing it inherits).
+- **Managed** (identity and relationships, never inherited): `id`, `name`, `system`,
+  `admitted_sources`, `allow`, `block`, `upstream_group`, `forward_zones`, `lookup_providers`,
+  `trial_bundles`.
+- **Inherited:** `ttl`, `block_response`, `response_checks`, `firewall`, `query_log`,
+  `temporary_allows`, `before_answer_budget_ms`, `private_reverse`, `traffic_alerts`,
+  `browser_list`. Objects merge key by key (`firewall.grace_s` set, `firewall.add_entries`
+  inherited).
+- **Leaves:** `block_response` (its `type` decides whether `ipv4` and `ipv6` apply) and `ttl` (`min`
+  and `max` are one range): each is set or inherited whole. One sent with some of its fields is
+  stored whole, the others as the definition reads them (a blocked reply's lifetime of 10 s), so
+  `GET profiles/{id}` and the resolved view agree, and a later default never mixes into it.
+- **Empty objects** set nothing: `"firewall": {}` is stored as left out and keeps inheriting,
+  through any later save. The same holds for edges.
+- **Storage:** `profiles.intent_json` holds the overrides; `body_json` holds the effective
+  definition, which readers such as the lookup receipts' SQL use. Both are written with every save;
+  at a start, a row is rewritten only where what it holds differs from what its intent resolves to
+  (`config::store::refresh_effective`), so a start with nothing new writes nothing. A row with no
+  recorded intent adopts every inheritable field as its stored body holds it.
+- **Validation:** unknown fields are refused at every depth, a leaf's included. A release default
+  that would make a profile invalid beside a field it sets (`firewall.confirm_before_answer` with
+  answers no longer opening the firewall, say) leaves the profile on its last definition, with a
+  warning in core's log, until it is saved.
+
+**Edge settings: adopted, all of them, with the platform as the preset layer**
+(`config::edge_live`).
+
+- **Layers:** code defaults ← platform ← the edge's overrides. `platform` (`unifi`, `debian`) was
+  documented as setting presets, but only `overlay_budget_mib` used it (null meant the platform's
+  default). It is now the preset layer: UniFi gives 16 MiB, Debian 4 MiB, shown as "From preset
+  UniFi gateway" or "Debian host". The code default stays null, so an edge whose platform layer is
+  ever empty still gets the platform's budget from `EdgeSettings::overlay_budget`.
+- **Managed:** `id`, `name`, `key`, `created_at` and `platform` itself; what names this host's own
+  interfaces and networks (`firewall.interfaces`, `firewall.always_reachable`,
+  `firewall.exempt_sources`, and `unifi`, whose port-53 redirect names interfaces); and
+  `logging.retention_h`, which always follows core's `retention.query_logs`: a read of the edge and
+  its resolved view show what the renderer sends (48 h for a 48-hour retention), whatever a body
+  says.
+- **Inherited:** `auto_update`, `bundle_budget_mib`, `overlay_budget_mib`, `verdict_budget_mib`,
+  `cache`, `limits`, `logging`'s spool and batch settings (`query_waterfall` included) and
+  `firewall.ack_wait_ms`, key by key.
+- **Storage:** `edges.intent_json`; `settings_json` holds the effective settings. As for
+  profiles, both are written with every save and only where they differ at a start, and a
+  definition a new default would make invalid keeps its last settings. A row with no recorded
+  intent adopts its settings as `settings_json` holds them, so an explicit `query_waterfall: false`
+  stays set there.
+- **Runtime:** core already resolves edge configs centrally for publication. An inherited change
+  at the start of a new release renders a new config for every edge that inherits it, and each
+  activates it as for an edit. Memory budget defaults need the care decision record 0230 asks for:
+  a release that raises one raises it on every edge that doesn't set it, so its release notes
+  say so and size it against the smallest platform that inherits it.
+- **Adding an edge:** `POST edges`, the approval of a pending key and `picket-core edges add` store
+  what they name (name, key, platform) and nothing else, so a new edge inherits every setting.
+
+**API** (both kinds): `POST` and `PUT profiles` and `edges` take the intent. A field left out
+inherits; a full object sets every field, which is how an older client behaves. `GET` returns the
+effective definition, as before. `GET profiles/{id}/resolved`, `POST profile-drafts/resolve`, `GET
+edges/{id}/resolved` and `POST edge-drafts/resolve` return the view lookup providers have
+(`stored`, `inherited`, `effective`, `provenance`, `chain`). An edge's chain names its platform as
+the preset, and an edge draft's view has the installation's log retention. A profile or an edge
+whose stored intent can't be read (text that doesn't parse, or JSON that isn't an object: `null`,
+an array, a scalar; SQL NULL is a row with no recorded intent, adopted as above) has no view
+(`409 intent_unreadable`), keeps its last definition through restarts, and its row is left as it
+is: what it sets here isn't
+known, so no form, copy, trial action or read-modify-write starts from it and drops what it sets;
+`GET` still serves the definition it runs with, and a save of a whole intent replaces the
+unreadable one. An intent of `{}` sets nothing and is valid. An edge's `overlay_budget_mib: null`
+set here (the platform's budget, as the definition reads it) is kept through later saves.
+
+**UI:** the profile form and the edge's settings read `/resolved` and mark each setting
+"Default", "From preset …" or "Set here" by core's provenance, with the inherited value beside an
+override and Reset. They send the identity, the relationships and the paths set here only, so
+saving an unrelated edit never turns an inherited value into an override, and an override equal to
+the default stays one. This replaces `provenanceOf`'s and `edgeProvenance`'s comparisons. A save
+reads the entity's resolved view again in its own turn of the page's write queue and compares its
+stored intent and effective definition with the ones the draft started from: a change made
+elsewhere, one that only sets a value equal to its default included, is asked about rather than
+written over. A form's values and their provenance come from that one view, never from an older
+read of the entity beside it. "Save mine over it" merges path by path from the intents: what the
+draft didn't touch is taken as it is now (a reset made elsewhere stays reset), what it changed is
+its own, and where both changed the same path differently the page names it before saving. While
+the reader decides, nothing holds the entity's write queue; a yes reads the entity again and merges
+on what it holds then, so a change landing meanwhile is kept, and asks again if either side's value
+at a confirmed path moved (a value left out and an explicit `null` are different values there).
+Leaving the page answers no. Duplicate draws the copy, values and what is set here, from one read
+of the original's view made when the copy's page opens, and offers Retry, not a form, when that
+read fails. Enforcing or
+stopping a trial reads the profile's intent in the same turn and changes only its bundle lists.
+The edge form takes its platform's budget from core's view (`inherited`), and asks core for a
+draft's when its platform changes.
+
+**Settings: keep, with one fix.** Settings already behave as live defaults: they store sparse
+rows, a missing row is the default, and `SettingsView.stored` gives the UI real provenance. They
+don't move to `config::layers` storage. The fix: `crosscheck` was stored as one whole object, so
+changing one field (`max_per_minute`, say) stored the rest too, and later default changes no
+longer reached them. It is now stored per field, as `dnssec.*` is: `crosscheck.enabled`,
+`crosscheck.group`, `crosscheck.negative`, `crosscheck.sinkhole`, `crosscheck.dedupe_window` and
+`crosscheck.max_per_minute`. A patch may still send `{"crosscheck": {…}}`: each key it holds is
+one row, and `{"crosscheck": {"group": null}}` resets one field. `{"crosscheck": null}` resets every
+field, as resetting the one key did before; `null` at any other section is still refused, and the
+OpenAPI document says so (`SettingsPatch.crosscheck` alone admits `null`). The Settings page marks
+the cross-check "Set here" while any of its fields is stored, a default-valued one included, and its
+Reset sends `null`.
+
+**Rejected for now: a per-profile `lists.profile_recheck_interval`.** The installation-wide value
+must stay the bound ("Browser-list rebuild pacing" below), so an override could only slow a
+profile's rebuilds. There is little to gain, and it would add a managed-versus-inherited field
+whose only allowed direction is "slower".
+
+**Listener limits (`limits_json`: `max_connections`, `idle_timeout_ms`, `udp_payload`): deferred
+to #7.** They size a socket for its host, so their natural preset layer is the platform. A
+listener runs on any number of edges, of either platform, and the platform belongs to the edge,
+so the listener has no single preset layer until listeners get per-edge settings (portable
+listeners and edge-local assignments, deferred to #7 above). They stay stored whole and change
+only when a listener is saved. Where the listener form marks such a value "Default", it means the
+value equals this release's default, not that it follows it, as for bundle sizing below.
+
+**Bundle sizing (`max_shard_keys`, `hot_max_mib`): rejected.** They decide a bundle's shard layout
+and how much of it an edge holds hot. An inherited change at a release's first start would
+rebuild every bundle that inherits it and redeliver it to every edge, with the memory effects
+decision record 0230 warns about, and none of that would be an admin's decision. They stay stored
+whole and change only when a bundle is saved. A release that changes their defaults changes new
+bundles only. Where the bundle form marks such a value "Default", it means the value equals this
+release's default, not that it follows it; a later change may word that differently.
+
+**Timeout and limit settings** move with their owners, as #71 lists them: lookup providers' (#61,
+adopted), edges' `limits`, cache and spool (adopted above), profiles'
+`before_answer_budget_ms` and temporary-allow caps (adopted above), feeds' update gates (#70,
+adopted), global settings such as `feeds.max_download_mib` (settings, kept above), listeners'
+(deferred to #7) and bundles' sizing (rejected).
+
+**Recovery** (decision record 0240): an instance backup holds `core.db` as it is, intents
+included. A same-schema recovery installs it at the next start, which resolves every profile and
+edge from its intent with the starting release's defaults: an inherited value still inherits,
+and an explicitly stored override keeps its value and provenance, one equal to the default
+included (`instance_recovery::profile_and_edge_intents_survive_a_recovery`).
+
+**For the release notes.** A release that changes one of these defaults changes every profile or
+edge that doesn't set the field, at its first start, with no save. Release notes name each such
+change, and call out these in particular:
+
+- privacy- and security-relevant profile behaviour: `query_log` (what core keeps of a profile's
+  queries), `traffic_alerts`, `temporary_allows` (self service and its caps), `firewall`
+  (whether answers open the firewall, and for whom) and `block_response`;
+- edge memory budgets (`bundle_budget_mib`, `overlay_budget_mib`, `verdict_budget_mib`) and
+  `cache.size_mib`, with the platforms they reach (decision record 0230);
+- edge `limits` (per-client rate limits change how a busy device is answered);
+- `auto_update`;
+- the cross-check's settings, which reach every installation that didn't set them.
+
 ### Adoption of earlier data
 
 Matching an old default doesn't prove that a value was inherited. A row with no recorded intent
@@ -391,7 +558,8 @@ is silently replaced. A module config field that a lookup provider's preset sets
 left out was left out on purpose (rules removed, a self-test turned off), so it is set to what
 leaving it out meant: the module's default, or `null`. A feed provider or a feed without an
 intent stores its `config` and `trigger`, or every parsing setting and
-gate, as set here, the same way. A bulk "reset everything to inherited" is
+gate, as set here, the same way, and so does a profile or an edge (#71): every behaviour field or
+setting it holds. A bulk "reset everything to inherited" is
 not offered yet; fields and sections reset one by one. After that, later default and preset
 changes reach whatever it inherits.
 
@@ -404,18 +572,18 @@ changes reach whatever it inherits.
 | **Proxy routes through groups** (#11 and #12 comments, #14, PR #38) | **Contract set here and in 0210's "Remaining integration", to be implemented in #14.** Until #14 adds an HTTP(S) CONNECT stream connector for DNS, a group takes SOCKS5 routes only (0210). Nothing in this change sends DNS through a proxy: #38's proxies route feed downloads and SQS, and a direct provider route now follows the resolved group (its route guard compares the group's members). A group carries a route (direct or a named proxy). Connection identity is (group, member, route, trust). The same endpoint in two groups with different proxies gets two connections, two pools and two health records. Core's resolver already builds one resolver per member, per resolved group, and the expanded `dns` config keeps `group` and each server's `upstream`. Core's resolver's members don't carry their upstream id yet; #14 adds the id and the route to them, so feeds' client cache, which compares the resolved group, keys on the route too. The edge pool, keyed by upstream id today, keys routed members by (group, upstream). UDP members are refused in a proxied group. DoT and DoH dial through the route and keep the destination TLS name and trust. A provider's HTTP route stays independent of its DNS group's route. The API, export and picker distinguish an inherited route, explicit direct, and a named proxy, with provenance (#12). An offline proxy fails its consumer with no direct query. |
 | **Trust stores that add to the public roots** (#73) | **Implemented.** A store's `mozilla_roots`, on by default, makes what names it trust Mozilla's roots plus the store's certificates; off, the certificates alone (the earlier behaviour). Picket is pre-release, so the default flipped with no migration (`core.db` schema 26 adds `trust_stores.mozilla_roots`). The setting is the store's, not each reference's: a consumer that needs the other policy names a second store. It applies to every consumer: upstreams (DoT, DoH), feed providers' downloads, HTTP lookup providers and an HTTPS proxy's own certificate (the proxy hop and the destination keep separate roots). A store with the setting on may hold no certificate (it then runs as the public roots alone); one with it off and no certificate is refused (`bad_trust_store`). `TRUST_STORE_CERTS` counts the store's own certificates only. Edge config carries the setting as `mozilla_roots` beside the store's PEM (an upstream's, a lookup provider's, a `dns` server's), never the Mozilla bundle as PEM: it would exceed `TRUST_STORE_CERTS`, and edges have the roots compiled in. Missing (an older core), it means the certificates alone. Expiry alerts, rotation and "Used by" are unchanged; expiry alerts cover the store's own certificates, not Mozilla's. The UI states the effective roots ("Mozilla's roots + 2 certificates", "1 certificate only"). **Mozilla's roots, as Picket trusts them** (`picket_api::roots`, one list for core and edges, with or without a store): `webpki-roots` less the roots CCADB gives a "Distrust for TLS After Date", matched on the SHA-256 of their public key (Izenpe.com, 2026-04-15; Autoridad de Certificacion Firmaprofesional CIF A62634068, 2026-08-06; emSign Root CA - G1, 2026-11-16). webpki can't express a cutoff, so `webpki-roots` keeps such a root until 398 days after the date (rustls/webpki-roots#84) and would accept certificates Firefox rejects. Dropping them is stricter than Firefox (certificates issued before the date are refused too); an admin who still needs one adds it to a trust store. Entries are added by hand when Mozilla sets a date, and a test fails once `webpki-roots` no longer holds a listed root, so the entry goes in the bump that drops it. **Out of scope:** the OS trust store (edge upstreams verify on the edge host and other consumers on core's, so one store would mean different roots on different machines; core's container has no `ca-certificates` through its package; firmware stores are vendor-managed; it would need a reload policy). A CA pushed by IT is imported into a store instead. |
 | **DNSSEC audit resolver** (#11 discussion) | **Implemented by #72.** Audits resolve from core through `dnssec.group` (default: the system `cloudflare` group), a shared group of DoT or DoH members, as the cross-check does and through the same client; the edge listener path, `dnssec.listener`, `dnssec.source_ips` and the `dnssec-validator` profile are gone (no export of them can be restored: the live restore is gone, decision record 0240). Network perspective: core's (core and edge are separate devices, so core's queries pass the gateway's forward path like any other host's, and only ever to the group's members). LAN CA rotation: nothing to coordinate, since audits no longer trust the LAN CA. The contract is decision record 0040's "Vantage point". |
-| **Browser-list rebuild pacing** (`lists.profile_recheck_interval`) | **Keep it global.** It bounds aggregate rebuild work for the installation. A per-profile override waits for settings to adopt #12's provenance, and one must never remove the installation-wide bound. |
+| **Browser-list rebuild pacing** (`lists.profile_recheck_interval`) | **Keep it global.** It bounds aggregate rebuild work for the installation, and one must never remove the installation-wide bound. #71 rejects a per-profile override for now ("Profiles, edges and settings (phase 3, #71)"). |
 | **Feed redirect destinations** | **No change, boundary recorded.** Redirects stay HTTPS-only and bounded, credential headers go with the first request only, and private or loopback destinations are accepted, so deliberately configured LAN feeds keep working. A connect-time destination policy belongs with the trust-store and proxy work, because the resolver path, rebinding and custom trust decide what it can check. Neither those nor this change widens the boundary. |
 | Portable listeners, edge-local assignments (#7) | **Defer** to #7's interface work. |
 | Stable client identity, typed selectors (#9) | **Defer** to #9. |
 | Reusable connection, credential and TLS settings (#74) | **Reject.** Credentials are `${secret:name}` references to shared secrets, and trust stores, proxies and upstream groups are shared objects, so a consumer repeats only its header lines and host. A shared connection object would add an entity, references, export and edge delivery, and another inheritance layer over presets, to save about one line per consumer. No outbound consumer needs a client certificate; one that does gets its own issue. |
 | Reusable schedules, single-consumer SQS fan-out | **Reject for now.** Adaptive scheduling and history are per source, and no repeated configuration justifies it yet. |
 | Upstream operator and provider metadata (#75) | **Reject.** An upstream's `operator` is a validated name (1 to 64 letters, digits, `.`, `_` and `-`) that its preset fills in, and consumers reach it through the upstream. The cross-check compares operators ignoring case and also refuses a shared IP or registrable TLS domain, so a mistyped operator doesn't make two upstreams of one service look independent. An operator object would add an entity, references and export without changing behaviour. No other repeated provider metadata has been found; one that is gets its own issue. |
-| Alert settings on profile attachments (#75) | **Reject a shared alert policy.** A profile's `traffic_alerts` defaults already follow the installation: they alert on `security` feed categories and on every lookup provider whose category is `security` (`lookup_providers: null`). Profiles repeat these settings only where an admin customised them. If an installation-wide default for every profile is needed, it belongs to #12 phase 3 ("profile behaviour" below), resolved through `config::layers`, not to a new policy object. |
+| Alert settings on profile attachments (#75) | **Reject a shared alert policy.** A profile's `traffic_alerts` defaults follow the installation: they alert on `security` feed categories and on every lookup provider whose category is `security` (`lookup_providers: null`). Since #71 a profile that doesn't set them inherits the release's defaults through `config::layers`, so profiles repeat these settings only where an admin customised them; no policy object is needed. |
 | Templates for feed processing, lookups, profiles or edge settings (#75) | **Reject.** Presets are the live layer and ship with the release. A linked template made by an admin would be a second preset layer, the inheritance chain this record avoids. A copy is already covered: Duplicate starts a profile as a copy of another, separate from then on, and a feed preset's `files` entries seed each new feed once ("Feed providers' live defaults" below). Layers replace arrays whole, so a profile, which is mostly lists, would stop inheriting a list at its first edit anyway. Machine-local values stay out of anything shared (#7). |
 | **Feed providers' live defaults** (#12 phase 2) | **Adopted in #70** ("Feed providers and feeds (phase 2, #70)"). `config` and `trigger` inherit from a recorded preset reference, and `trigger` is a leaf (a tagged union). `files` and `exclude` stay installation side effects, copied once, and a provider's discovery defaults never become ongoing inheritance for existing feeds. An inherited source or trigger change at start gets the same effects as an edit: a new source generation, the scheduling state and the `preset_pending` intent. |
 | **Feed parsing and update gates** (moved from #71 to #70) | **Adopted in #70**, with feed providers: code defaults ← the feed's overrides, no preset layer; `format` is the feed's own; each rule type's mode and expiry move together. An inherited parsing change at start re-ingests the feed, and a gate change applies from its next run. |
-| Other areas (#12 phase 3, #71) | Candidates, each to be reviewed before adoption: profile behaviour, edge settings, timeout and limit settings, and settings themselves (which already store sparse rows: `SettingsView.stored`). Upstreams and groups are adopted in this change (Part 2, "Upstreams and groups"). |
+| Other areas (#12 phase 3, #71) | **Reviewed in #71** ("Profiles, edges and settings (phase 3, #71)"): profile behaviour adopted; edge settings adopted, with the platform as the preset layer; settings kept, with `crosscheck` stored per field; per-profile recheck pacing rejected; listener limits deferred to #7; bundle sizing rejected. Upstreams and groups are adopted in this change (Part 2, "Upstreams and groups"). |
 
 ### Networks
 

@@ -3,6 +3,7 @@ import fixtures from "./fixtures/core.json";
 import alertKinds from "./fixtures/alert-kinds.json";
 import { resolveIntent } from "./lookup-core";
 import { feedIntentView, feedView, providerIntentView, providerView } from "./feed-core";
+import { edgeIntentView, edgeRetentionH, edgeView, profileIntentView, profileView } from "./local-core";
 import { NetStore, viewOf } from "./net-model";
 import { answerViolations, contractViolations, isJsonType, refusalViolations } from "./contract";
 import { protectionAnswer, reachAnswer, withConfigured } from "./devices";
@@ -198,6 +199,27 @@ export function mockApi(routes: Route[] = []) {
       if (route && (route.status ?? 200) >= 400) return respond(route.status ?? 200, got ?? {});
       if (got && typeof got === "object") return respond(200, feedViewOf[1] === "feeds" ? feedView(got as Record<string, unknown>) : providerView(got as Record<string, unknown>));
     }
+    // Profiles and edges with live defaults (#71) by a core with this release's layers
+    // (test/local-core.ts): a draft's view, and the view of one a test serves.
+    if (req.method === "POST" && path === "/profile-drafts/resolve") return respond(200, profileIntentView((body as Record<string, unknown> | undefined) ?? {}));
+    if (req.method === "POST" && path === "/edge-drafts/resolve") {
+      // The installation's retention as the settings served here hold it (the capture's otherwise).
+      const retention = (lookup("/settings") as { settings?: { retention?: { query_logs?: string } } } | undefined)?.settings?.retention?.query_logs;
+      return respond(200, edgeIntentView((body as Record<string, unknown> | undefined) ?? {}, retention === undefined ? undefined : edgeRetentionH(retention)));
+    }
+    const localViewOf = req.method === "GET" ? /^\/(profiles|edges)\/([^/]+)\/resolved$/.exec(path) : null;
+    if (localViewOf) {
+      // The entity as a GET of it answers now (a route's, else the fixture's): its refusal is the view's too.
+      const at = `/${localViewOf[1]}/${localViewOf[2]}`;
+      const route = routes.find((r) => (r.method ?? "GET") === "GET" && (typeof r.path === "string" ? r.path === at : r.path.test(at)));
+      let got: unknown = fx[at];
+      if (route) got = typeof route.body === "function" ? await (route.body as (c: Call) => unknown)({ ...call, path: at }) : route.body;
+      if (got === undefined && localViewOf[1] === "edges") got = ((lookup("/edges") as { items?: { id?: string }[] } | undefined)?.items ?? []).find((e) => e.id === decodeURIComponent(localViewOf[2]!));
+      if (got === undefined && localViewOf[1] === "profiles") got = ((lookup("/profiles") as { items?: { id?: string }[] } | undefined)?.items ?? []).find((e) => e.id === decodeURIComponent(localViewOf[2]!));
+      if (isReply(got)) return respond(got.status, got.body ?? {});
+      if (route && (route.status ?? 200) >= 400) return respond(route.status ?? 200, got ?? {});
+      if (got && typeof got === "object") return respond(200, localViewOf[1] === "profiles" ? profileView(got as Record<string, unknown>) : edgeView(got as Record<string, unknown>));
+    }
     const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;
     if (w5 !== undefined) return respond(200, withConfigured(path, w5, lookup));
     if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });
@@ -230,7 +252,7 @@ export function alertsRoute(alerts: readonly object[] | (() => readonly object[]
 
 /** The calls that change something: exclude GETs, the read-only listener and interface checks, and a draft's view (#12, #70: a lookup provider's, an upstream's, a group's, a feed provider's, a feed's). */
 export function mutations(calls: Call[]) {
-  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || c.path === "/feed-drafts/resolve" || /^\/(lookup|download)-modules\/[^/]+\/resolve$/.test(c.path) || /^\/upstream(-group)?-drafts\/resolve$/.test(c.path) || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
+  return calls.filter((c) => c.method !== "GET" && !(c.method === "POST" && (c.path === "/listener-checks" || c.path === "/feed-drafts/resolve" || c.path === "/profile-drafts/resolve" || c.path === "/edge-drafts/resolve" || /^\/(lookup|download)-modules\/[^/]+\/resolve$/.test(c.path) || /^\/upstream(-group)?-drafts\/resolve$/.test(c.path) || /^\/edges\/[^/]+\/interface-checks$/.test(c.path))));
 }
 
 /**

@@ -47,7 +47,7 @@ function same(a: unknown, b: unknown): boolean {
 }
 
 /** What `full` sets beyond `inherited`: objects key by key, a declared leaf or anything else whole. */
-function difference(inherited: unknown, full: unknown, leaves: readonly string[], prefix = ""): unknown {
+export function difference(inherited: unknown, full: unknown, leaves: readonly string[], prefix = ""): unknown {
   if (isPlain(inherited) && isPlain(full) && !(prefix && leaves.includes(prefix))) {
     const out: Rec = {};
     for (const [k, x] of Object.entries(full)) {
@@ -59,7 +59,7 @@ function difference(inherited: unknown, full: unknown, leaves: readonly string[]
   return same(inherited, full) ? undefined : full;
 }
 
-function view(stored: Rec, managed: string[], leaves: readonly string[], defaults: Rec, preset: { id: string; title: string; layer: Rec } | null, own: string, problem?: string) {
+export function view(stored: Rec, managed: string[], leaves: readonly string[], defaults: Rec, preset: { id: string; title: string; layer: Rec } | null, own: string, problem?: string) {
   const [mine, overrides] = split(stored, managed);
   const r = resolveLayers(defaults, preset, overrides, leaves);
   return {
