@@ -86,8 +86,8 @@ finding yourself; don't wait for a human. Verify it against the code first, then
 Several agents often work at once on one machine, each in its own worktree, sharing CPU,
 memory and disk. Leave room for the others.
 
-- **Limit parallelism.** Set `CARGO_BUILD_JOBS=4`, run `cargo nextest run --test-threads 4`, and
-  run Vitest with `--maxWorkers=2`.
+- **Limit parallelism.** Set `CARGO_BUILD_JOBS=8`, run `cargo nextest run --test-threads 8`, and
+  run Vitest with `--maxWorkers=8`.
 - **Build only what you need.** While iterating, use `cargo check` or `clippy` and run tests for
   one package with a filter (`-p <package> <test name>`). Save the full affected-package runs
   for before leaving draft. Don't build release profiles, packages or the arm64 cross-build
