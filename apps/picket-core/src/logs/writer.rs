@@ -1280,6 +1280,20 @@ fn scan_legacy_partition_dups(
 /// partition by the old writer. Look up its original primary key in
 /// that legacy neighbour partition, returning `row_index -> traced` so unpinned retries deduplicate
 /// cleanly without inserting a second copy or creating an empty partition file.
+fn open_cached_or_disk<'a>(
+    store: &LogStore,
+    open: &'a VecDeque<Open>,
+    hour: Timestamp,
+) -> Result<(Option<&'a Partition>, Option<Partition>), StoreError> {
+    if let Some(o) = open.iter().find(|o| o.hour == hour) {
+        return Ok((Some(&o.part), None));
+    }
+    let opened = store
+        .open(&hour, false)
+        .map_err(|e| StoreError::System(e.to_string()))?;
+    Ok((None, opened))
+}
+
 fn legacy_neighbour_duplicates(
     store: &LogStore,
     open: &mut VecDeque<Open>,

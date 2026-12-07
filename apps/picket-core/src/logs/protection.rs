@@ -17,11 +17,12 @@ use std::net::IpAddr;
 
 use anyhow::Result;
 use ipnet::IpNet;
+use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::partition::LogStore;
+use super::partition::{LogStore, Partition};
 use super::query::{Scope, partitions_between};
 use crate::config::Model;
 use crate::config::model::ClientDef;
