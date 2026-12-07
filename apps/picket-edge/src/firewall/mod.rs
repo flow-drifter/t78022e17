@@ -9832,10 +9832,10 @@ mod tests {
             );
         }
 
-        // Hold `share_blocked` on an OS thread while starting `grant_allow_checked`: the grant
-        // must block on `share_blocked` WHILE STILL HOLDING `shadow`, preventing a concurrent
-        // reservation release from sneaking ahead of refusal registration.
-        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        // Hold `share_blocked` on an OS thread and run both `grant_allow_checked` and the
+        // concurrent reservation release on blocking threads so async worker threads are never
+        // starved while synchronous mutexes are intentionally held across the barrier.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
         let holder = std::thread::spawn({
             let c = Arc::clone(&c);
@@ -9848,21 +9848,26 @@ mod tests {
                 unlock_rx.recv().unwrap();
             }
         });
-        locked_rx.await.unwrap();
+        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        let grant_task = tokio::spawn({
+        let handle = tokio::runtime::Handle::current();
+        let grant_task = tokio::task::spawn_blocking({
             let c = Arc::clone(&c);
             let dev = dev.clone();
-            async move { c.grant_allow_checked(&dev, &[src], dst, 600).await }
+            move || handle.block_on(c.grant_allow_checked(&dev, &[src], dst, 600))
         });
+        let wait_end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_end && c.shadow.try_lock().is_ok() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(
-            until(Duration::from_secs(2), || c.shadow.try_lock().is_err()).await,
+            c.shadow.try_lock().is_err(),
             "grant must hold shadow lock while registering share refusal"
         );
 
         let ep_before = c.helper_ready_epoch();
-        let (rel_started_tx, rel_started_rx) = tokio::sync::oneshot::channel();
-        let release_task = tokio::task::spawn_blocking({
+        let (rel_started_tx, rel_started_rx) = std::sync::mpsc::channel();
+        let release_task = std::thread::spawn({
             let c = Arc::clone(&c);
             move || {
                 rel_started_tx.send(()).unwrap();
@@ -9870,14 +9875,14 @@ mod tests {
                 c.check_share_recovery();
             }
         });
-        rel_started_rx.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        rel_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
         unlock_tx.send(()).unwrap();
         holder.join().unwrap();
 
         let err = grant_task.await.unwrap().expect_err("share-full grant must fail");
         assert!(matches!(err, AllowGrantError::Retryable(_)));
-        release_task.await.unwrap();
+        release_task.join().unwrap();
         assert_ne!(
             c.helper_ready_epoch(),
             ep_before,
