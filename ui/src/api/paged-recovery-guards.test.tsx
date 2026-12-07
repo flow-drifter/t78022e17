@@ -1369,6 +1369,7 @@ describe("capped authoritative reconnect continuations without polling", () => {
       });
       expect(bridgeRes).toBeDefined();
       expect(bridgeRes?.isSuccess).toBe(true);
+      expect(bridgeRes?.isRefetchError).toBe(false);
       expect(bridgeRes?.error).toBeNull();
       expect(idsOf(bridgeRes?.data)).toEqual(["20", "19", "18", "17"]);
       expect(fetchCount - beforeBridgeRefetch).toBe(2);
@@ -1379,10 +1380,11 @@ describe("capped authoritative reconnect continuations without polling", () => {
       await act(async () => {
         lateRes = await m.result.current.refetch();
       });
+      expect(lateRes?.isRefetchError).toBe(false);
       expect(idsOf(lateRes?.data)).toEqual(["20", "19", "18", "17", "16"]);
       expect(idsOf(m.result.current.data)).toEqual(["20", "19", "18", "17", "16"]);
 
-      // Failed bounded refetch returns a result carrying the error without issuing a second refetch.
+      // Failed bounded refetch with cached data reports isRefetchError: true without issuing a second refetch.
       phase = "fail-head";
       const beforeFail = fetchCount;
       let errRes: Awaited<ReturnType<typeof m.result.current.refetch>> | undefined;
@@ -1390,6 +1392,7 @@ describe("capped authoritative reconnect continuations without polling", () => {
         errRes = await m.result.current.refetch();
       });
       expect(errRes?.isError).toBe(true);
+      expect(errRes?.isRefetchError).toBe(true);
       expect(errRes?.error?.message).toBe("head read failed");
       expect(idsOf(errRes?.data)).toEqual(["20", "19", "18", "17", "16"]);
       expect(fetchCount - beforeFail).toBe(1);
@@ -1415,6 +1418,55 @@ describe("capped authoritative reconnect continuations without polling", () => {
         rowKey: (r) => r.id,
       });
       expect(res).toBeNull();
+    }
+
+    // 6. A refetch result remains bound to key A even if the observer switches to key B before refetch settles.
+    {
+      const srcA = createScoredSource(makeItems(["a6", 6], ["a5", 5], ["a4", 4], ["a3", 3], ["a2", 2], ["a1", 1]), 2);
+      const srcB = createScoredSource(makeItems(["b6", 6], ["b5", 5], ["b4", 4], ["b3", 3]), 2);
+      const keyA = ["bound-refetch-key", "A"];
+      const keyB = ["bound-refetch-key", "B"];
+      const m = renderHook(
+        ({ active }: { active: "A" | "B" }) => usePagedList(active === "A" ? srcA.opts(keyA) : srcB.opts(keyB)),
+        { initialProps: { active: "A" as "A" | "B" }, wrapper },
+      );
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["a6", "a5"]));
+      await act(() => m.result.current.fetchNextPage());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["a6", "a5", "a4", "a3"]));
+
+      srcA.setStore(makeItems(["a7", 7], ["a6", 6], ["a5", 5], ["a4", 4], ["a3", 3], ["a2", 2], ["a1", 1]));
+      const heldHeadA = srcA.hold("HEAD");
+      const refetchA = m.result.current.refetch;
+      let pendingA!: ReturnType<typeof refetchA>;
+      act(() => {
+        pendingA = refetchA();
+      });
+      await waitFor(() => expect(heldHeadA.signal).toBeDefined());
+
+      // Switch observer to key B while key A's refetch is still in flight.
+      m.rerender({ active: "B" });
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["b6", "b5"]));
+      const bCallsBefore = srcB.cursors.length;
+
+      let resA: Awaited<ReturnType<typeof refetchA>> | undefined;
+      await act(async () => {
+        heldHeadA.release();
+        resA = await pendingA;
+      });
+      const infA = resA as unknown as typeof m.result.current;
+      expect(infA.hasNextPage).toBe(true);
+      expect(idsOf(infA.data)).toEqual(["a6", "a5", "a4", "a3"]);
+
+      // Calling fetchNextPage on key A's refetch result loads key A's next page and never touches key B.
+      let nextResA: Awaited<ReturnType<typeof m.result.current.fetchNextPage>> | undefined;
+      await act(async () => {
+        nextResA = await infA.fetchNextPage();
+      });
+      expect(idsOf(nextResA?.data)).toContain("a2");
+      expect(idsOf(qc.getQueryData<InfiniteData<Page>>(keyA))).toContain("a2");
+      expect(srcB.cursors).toHaveLength(bCallsBefore);
+      expect(idsOf(m.result.current.data)).toEqual(["b6", "b5"]);
+      m.unmount();
     }
 
     qc.clear();

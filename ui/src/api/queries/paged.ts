@@ -3,10 +3,12 @@ import * as React from "react";
 import {
   focusManager,
   hashKey,
+  InfiniteQueryObserver,
   onlineManager,
   useInfiniteQuery,
   useQueryClient,
   type InfiniteData,
+  type InfiniteQueryObserverOptions,
   type QueryClient,
   type QueryFilters,
 } from "@tanstack/react-query";
@@ -741,34 +743,90 @@ function resultStatus(isError: boolean, isSuccess: boolean): "error" | "success"
   return isSuccess ? "success" : "pending";
 }
 
-function currentRefetchResult(
-  qc: QueryClient,
-  hash: string,
-  getLatest: () => PagedQueryTarget,
-  getFailed: () => FailedHeadRead | null,
-): PagedQueryTarget {
-  const cached = qc.getQueryCache().get<ListPage, Error, ListData<ListPage>>(hash);
-  if (isReplacementPending(cached)) return blockedReplacementResult(qc, hash, getLatest);
+interface BoundQueryContext<P extends ListPage> {
+  qc: QueryClient;
+  hash: string;
+  target: PagedQueryTarget;
+  options: InfiniteQueryObserverOptions<P, Error, ListData<P>, readonly unknown[], string | undefined>;
+  rowKey: (row: P["items"][number]) => string;
+  getLatest: () => { hash: string; result: PagedQueryTarget };
+  getFailed: () => FailedHeadRead | null;
+}
+
+function runDetachedAction<P extends ListPage, R>(
+  ctx: BoundQueryContext<P>,
+  run: (obs: InfiniteQueryObserver<P, Error, ListData<P>, readonly unknown[], string | undefined>) => Promise<R>,
+): Promise<R> {
+  const obs = new InfiniteQueryObserver(ctx.qc, {
+    ...ctx.options,
+    structuralSharing: (oldData: unknown, newData: unknown) => sharePagedData(oldData, newData, ctx.rowKey),
+  });
+  return run(obs).finally(() => obs.destroy());
+}
+
+function runBoundFetchNextPage<P extends ListPage>(
+  ctx: BoundQueryContext<P>,
+  callArgs: Parameters<PagedQueryTarget["fetchNextPage"]>,
+) {
+  if (isReplacementPending(ctx.qc.getQueryCache().get(ctx.hash))) {
+    return Promise.resolve(blockedReplacementResult(ctx));
+  }
+  const latest = ctx.getLatest();
+  if (latest.hash === ctx.hash) return latest.result.fetchNextPage(...callArgs);
+  return runDetachedAction(ctx, (obs) => obs.fetchNextPage(...callArgs));
+}
+
+function boundActionProp<P extends ListPage>(ctx: BoundQueryContext<P>, prop: PropertyKey): unknown {
+  if (prop === "fetchNextPage") {
+    return (...callArgs: Parameters<PagedQueryTarget["fetchNextPage"]>) => runBoundFetchNextPage(ctx, callArgs);
+  }
+  if (prop === "fetchPreviousPage") {
+    return (...callArgs: Parameters<PagedQueryTarget["fetchPreviousPage"]>) => {
+      const latest = ctx.getLatest();
+      if (latest.hash === ctx.hash) return latest.result.fetchPreviousPage(...callArgs);
+      return runDetachedAction(ctx, (obs) => obs.fetchPreviousPage(...callArgs));
+    };
+  }
+  if (prop === "refetch") {
+    return (...callArgs: Parameters<PagedQueryTarget["refetch"]>) => {
+      const latest = ctx.getLatest();
+      if (latest.hash === ctx.hash) return latest.result.refetch(...callArgs);
+      return runDetachedAction(ctx, (obs) => obs.refetch(...callArgs));
+    };
+  }
+  return undefined;
+}
+
+function currentRefetchResult<P extends ListPage>(ctx: BoundQueryContext<P>): PagedQueryTarget {
+  const cached = ctx.qc.getQueryCache().get<P, Error, ListData<P>>(ctx.hash);
+  if (isReplacementPending(cached)) return blockedReplacementResult(ctx);
+  const latest = ctx.getLatest();
+  const base = latest.hash === ctx.hash ? latest.result : ctx.target;
   const data = cached?.state.data;
   const queryError = cached?.state.error instanceof Error ? cached.state.error : null;
-  const effectiveError = activeRefreshError(getFailed(), cached, hash, false) ?? queryError;
+  const isPaginationError = Boolean(base.isFetchNextPageError || base.isFetchPreviousPageError);
+  const effectiveError = activeRefreshError(ctx.getFailed(), cached, ctx.hash, Boolean(base.isFetchNextPageError)) ?? queryError;
   const lastPage = data?.pages.at(-1);
-  const hasNextPage = lastPage !== undefined && data !== undefined && nextPagedCursor(qc, hash, lastPage, data.pageParams) !== undefined;
+  const hasNextPage = lastPage !== undefined && data !== undefined && nextPagedCursor(ctx.qc, ctx.hash, lastPage, data.pageParams) !== undefined;
   const isError = effectiveError !== null;
   const isSuccess = !isError && data !== undefined;
   const isPending = !isError && data === undefined;
+  const isRefetchError = isError && data !== undefined && !isPaginationError;
   const overrides = new Map<PropertyKey, unknown>([
     ["data", data],
     ["error", effectiveError],
     ["status", resultStatus(isError, isSuccess)],
     ["isError", isError],
+    ["isRefetchError", isRefetchError],
     ["isSuccess", isSuccess],
     ["isPending", isPending],
     ["hasNextPage", hasNextPage],
     ["isResyncing", hasPendingGap(cached) || isResyncPending(cached)],
   ]);
-  return new Proxy(getLatest(), {
+  return new Proxy(base, {
     get(t, prop): unknown {
+      const action = boundActionProp(ctx, prop);
+      if (action !== undefined) return action;
       if (overrides.has(prop)) return overrides.get(prop);
       return Reflect.get(t, prop, t);
     },
@@ -779,6 +837,7 @@ const REPLACEMENT_PROPS = new Set<PropertyKey>([
   "data",
   "hasNextPage",
   "isFetchNextPageError",
+  "isRefetchError",
   "status",
   "isPending",
   "isError",
@@ -791,6 +850,7 @@ function replacementProp(prop: PropertyKey, error: Error | null): unknown {
       return undefined;
     case "hasNextPage":
     case "isFetchNextPageError":
+    case "isRefetchError":
     case "isSuccess":
       return false;
     case "status":
@@ -816,7 +876,10 @@ function nextPagedCursor(
 
 interface PagedQueryTarget {
   fetchNextPage: (...args: never[]) => Promise<unknown>;
-  refetch: () => Promise<unknown>;
+  fetchPreviousPage: (...args: never[]) => Promise<unknown>;
+  refetch: (...args: never[]) => Promise<unknown>;
+  isFetchNextPageError?: boolean;
+  isFetchPreviousPageError?: boolean;
 }
 
 function trackObserved(..._values: unknown[]): void {
@@ -828,24 +891,19 @@ function currentReplacementError(cached: { state: { error: unknown } } | undefin
   return err instanceof Error ? err : null;
 }
 
-function blockedReplacementResult(
-  qc: QueryClient,
-  hash: string,
-  getLatest: () => PagedQueryTarget,
-): PagedQueryTarget {
-  const effectiveError = currentReplacementError(qc.getQueryCache().get(hash));
-  return new Proxy(getLatest(), {
-    get(t, prop) {
-      if (prop === "fetchNextPage") {
-        return (...callArgs: Parameters<PagedQueryTarget["fetchNextPage"]>) =>
-          isReplacementPending(qc.getQueryCache().get(hash))
-            ? Promise.resolve(blockedReplacementResult(qc, hash, getLatest))
-            : getLatest().fetchNextPage(...callArgs);
-      }
+function blockedReplacementResult<P extends ListPage>(ctx: BoundQueryContext<P>): PagedQueryTarget {
+  const effectiveError = currentReplacementError(ctx.qc.getQueryCache().get(ctx.hash));
+  const latest = ctx.getLatest();
+  const base = latest.hash === ctx.hash ? latest.result : ctx.target;
+  return new Proxy(base, {
+    get(t, prop): unknown {
+      const action = boundActionProp(ctx, prop);
+      if (action !== undefined) return action;
       return readPagedProxyProp(t, prop, {
         isResyncing: false,
         replacementPending: true,
         effectiveError,
+        isRefetchError: false,
       });
     },
   });
@@ -858,11 +916,13 @@ function readPagedProxyProp(
     isResyncing: boolean;
     replacementPending: boolean;
     effectiveError: Error | null;
+    isRefetchError?: boolean;
   },
 ): unknown {
   if (prop === "isResyncing") return opts.isResyncing;
   if (prop === "error") return opts.effectiveError;
   if (opts.replacementPending && REPLACEMENT_PROPS.has(prop)) return replacementProp(prop, opts.effectiveError);
+  if (prop === "isRefetchError" && opts.isRefetchError !== undefined) return opts.isRefetchError;
   return Reflect.get(target, prop, target);
 }
 
@@ -906,24 +966,31 @@ export function usePagedList<P extends ListPage, S = undefined>({
     [],
   );
   const queryFn = makePagedQueryFn({ qc, hash, bounded, fetchPage, rowKey });
-  const q = useInfiniteQuery({
+  const queryOptions: InfiniteQueryObserverOptions<P, Error, ListData<P>, readonly unknown[], string | undefined> = {
     queryKey,
     queryFn,
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (p, _pages, _param, params) => nextPagedCursor(qc, hash, p, params),
     structuralSharing,
     ...pagedRefresh(interval, bounded),
-  });
-  const latestResult = React.useRef<PagedQueryTarget>(q);
+  };
+  const q = useInfiniteQuery(queryOptions);
+  const latestResult = React.useRef<{ hash: string; result: PagedQueryTarget }>({ hash, result: q });
   React.useEffect(() => {
-    latestResult.current = q;
+    latestResult.current = { hash, result: q };
   });
   const [failed, setFailed] = React.useState<FailedHeadRead | null>(null);
-  const failedRef = React.useRef<FailedHeadRead | null>(null);
-  const updateFailed = React.useCallback<React.Dispatch<React.SetStateAction<FailedHeadRead | null>>>((next) => {
-    failedRef.current = typeof next === "function" ? next(failedRef.current) : next;
-    setFailed(next);
-  }, []);
+  const failedByHash = React.useRef(new Map<string, FailedHeadRead>());
+  const updateFailed = React.useCallback<React.Dispatch<React.SetStateAction<FailedHeadRead | null>>>(
+    (next) => {
+      const prev = failedByHash.current.get(hash) ?? null;
+      const value = typeof next === "function" ? next(prev) : next;
+      if (value) failedByHash.current.set(value.hash, value);
+      else failedByHash.current.delete(hash);
+      setFailed(value);
+    },
+    [hash],
+  );
   const [resyncing, setResyncing] = React.useState(() => hasPendingGap(qc.getQueryCache().get(hash)));
   const retryHeadRef = React.useRef<(() => Promise<boolean>) | null>(null);
   React.useEffect(() => attachPagedRefresh({ qc, hash, interval, latest, retryHeadRef, setFailed: updateFailed, setResyncing }), [qc, hash, interval, updateFailed]);
@@ -935,6 +1002,12 @@ export function usePagedList<P extends ListPage, S = undefined>({
   const effectiveError = activeRefreshError(failed, cached, hash, q.isFetchNextPageError) ?? queryError;
   const wrapRefetch = bounded && !q.isFetchNextPageError && !replacementPending;
   const isResyncing = hasPendingGap(cached) || (!replacementPending && resyncing && isResyncPending(cached));
+  const isRefetchError =
+    !replacementPending &&
+    effectiveError !== null &&
+    q.data !== undefined &&
+    !q.isFetchNextPageError &&
+    !q.isFetchPreviousPageError;
   return new Proxy(q as typeof q & { isResyncing: boolean }, {
     get(target, prop) {
       if (prop === "refetch" && wrapRefetch) {
@@ -942,16 +1015,34 @@ export function usePagedList<P extends ListPage, S = undefined>({
           retryOrRefetch(
             retryHeadRef.current,
             () => target.refetch(),
-            () => currentRefetchResult(qc, hash, () => latestResult.current, () => failedRef.current),
+            () =>
+              currentRefetchResult({
+                qc,
+                hash,
+                target,
+                options: queryOptions,
+                rowKey,
+                getLatest: () => latestResult.current,
+                getFailed: () => failedByHash.current.get(hash) ?? null,
+              }),
           );
       }
       if (prop === "fetchNextPage") {
         return (...callArgs: Parameters<PagedQueryTarget["fetchNextPage"]>) =>
-          isReplacementPending(qc.getQueryCache().get(hash))
-            ? Promise.resolve(blockedReplacementResult(qc, hash, () => latestResult.current))
-            : target.fetchNextPage(...callArgs);
+          runBoundFetchNextPage(
+            {
+              qc,
+              hash,
+              target,
+              options: queryOptions,
+              rowKey,
+              getLatest: () => latestResult.current,
+              getFailed: () => failedByHash.current.get(hash) ?? null,
+            },
+            callArgs,
+          );
       }
-      return readPagedProxyProp(target, prop, { isResyncing, replacementPending, effectiveError });
+      return readPagedProxyProp(target, prop, { isResyncing, replacementPending, effectiveError, isRefetchError });
     },
   });
 }
