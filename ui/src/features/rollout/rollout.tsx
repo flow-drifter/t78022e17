@@ -100,6 +100,9 @@ function isNewConfig(follow: Follow, edge: string, item: RolloutItem, status: Ed
   const target = follow.effects?.edge_configs[edge];
   const revision = follow.effects?.revision;
   if (target !== undefined && revision != null) return item.published === target || (status.config_revision ?? -1) >= revision;
+  // No new id yet (it comes once the save's builds are in): a configuration rendered before the
+  // save's revision is not the save's, whatever else was published since the baseline.
+  if (revision != null && (status.config_revision ?? -1) < revision) return false;
   // Known before the save: any other configuration is the new one. Not read by then (the save
   // came before the rollout did): a configuration published after the save is.
   if (follow.baseline?.has(edge)) return follow.baseline.get(edge) !== item.published;

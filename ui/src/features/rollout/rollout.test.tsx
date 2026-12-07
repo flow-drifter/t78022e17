@@ -108,6 +108,11 @@ describe("each edge's state for a configuration change", () => {
     // Core holds the new configuration back: it says why.
     const held = statuses({ a: status({ config: { id: "c1", named_at: before, active_at: before }, revision: 5, held: "Bundle b doesn't fit the edge's memory budgets, so core keeps serving the configuration it has" }) });
     expect(configRollout(held, f)[0]).toMatchObject({ state: "unconfirmed", reason: "Bundle b doesn't fit the edge's memory budgets, so core keeps serving the configuration it has." });
+    // No new id yet (the save builds first): another change's configuration, rendered before the save's revision, is not the save's.
+    const building = { ...f, effects: { ...f.effects, builds: ["block-common"], edge_configs: {} } };
+    expect(configRollout(other, building)[0]!.state).toBe("unconfirmed");
+    const built = statuses({ a: status({ config: { id: "c5", named_at: after, active_at: after }, revision: 8 }) });
+    expect(configRollout(built, building)[0]!.state).toBe("applied");
     // Also before core published any configuration to it.
     const first = statuses({ a: status({ config: null, held: "Bundle b doesn't fit the edge's memory budgets" }) });
     expect(configRollout(first, f)[0]).toMatchObject({ state: "unconfirmed", reason: "Bundle b doesn't fit the edge's memory budgets." });
