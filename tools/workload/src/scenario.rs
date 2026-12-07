@@ -248,6 +248,8 @@ pub struct Meta {
     pub core: Binary,
     pub edge: Binary,
     pub profile: Profile,
+    #[serde(default)]
+    pub settle_s: f64,
     pub seed: u64,
     pub mix: Value,
     pub inputs: Vec<InputFile>,
@@ -923,15 +925,22 @@ impl Instance {
                 sampler.track("core", pid);
             }
             let tck = procstat::clk_tck();
+            let age_before_ms = sampler.now_ms();
             let proc_age_ms = procstat::proc_start_age_ms(pid, tck);
             let now_after_ms = sampler.now_ms();
-            self.core_started_at_ms = aligned_core_start_ms(
-                spawn_before_ms,
-                spawn_healthy_ms,
-                now_after_ms,
-                proc_age_ms,
-                start_clock_tolerance_ms(tck),
-            );
+            let tol_ms = start_clock_tolerance_ms(tck);
+            let bracket_ms = now_after_ms.saturating_sub(age_before_ms);
+            self.core_started_at_ms = if bracket_ms <= tol_ms {
+                aligned_core_start_ms(
+                    spawn_before_ms,
+                    spawn_healthy_ms,
+                    now_after_ms,
+                    proc_age_ms,
+                    tol_ms,
+                )
+            } else {
+                None
+            };
         }
         Ok(())
     }
@@ -943,7 +952,7 @@ impl Instance {
             .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
             .or_else(|| {
                 self.core_target_pid
-                    .filter(|pid| procstat::proc_exe_name(*pid).as_deref() == Some("picket-core"))
+                    .filter(|pid| procstat::pid_is_live_exe(*pid, "picket-core"))
             })
     }
 
@@ -953,11 +962,14 @@ impl Instance {
         let mut child = self.core.take()?;
         let mut guard = std::mem::replace(&mut self.core_guard, ProcessGroupGuard::new(None));
         let launcher_pid = child.id();
+        let cached_pid = self
+            .core_target_pid
+            .take()
+            .filter(|pid| procstat::pid_is_live_exe(*pid, "picket-core"));
         let target_pid = launcher_pid
             .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
-            .or_else(|| self.core_target_pid.take())
+            .or(cached_pid)
             .or(launcher_pid);
-        self.core_target_pid = None;
         let effective_wait = if target_pid != launcher_pid {
             wait.max(Duration::from_secs(120))
         } else {
@@ -2367,11 +2379,11 @@ async fn run_once(
     if args.settle_s > 0.0 {
         let settle_from = sampler.now_ms();
         tokio::time::sleep(Duration::from_secs_f64(args.settle_s)).await;
+        let settle_to = sampler.now_ms();
         let launcher_pid = inst.core.as_ref().and_then(Child::id);
         let expected_pid = inst.resolved_core_pid();
         let core_exe_name = expected_pid.and_then(procstat::proc_exe_name);
         let smaps = expected_pid.and_then(|pid| procstat::read_smaps(pid, &inst.core_bin, &inst.work));
-        let settle_to = sampler.now_ms();
         marks.push(("settle".into(), settle_from, settle_to, None));
         let condition = format_drain_condition(
             drain_quiet_met,
@@ -2725,7 +2737,7 @@ fn summarize_settled(
     pids.dedup();
     let single_expected_pid = pids.len() == 1 && spec.expected_pid == Some(last.pid);
     let pid_matches_expected = if spec.restarted {
-        single_expected_pid && spec.initial_core_pid != Some(last.pid)
+        single_expected_pid && spec.initial_core_pid.is_some_and(|init| init != last.pid)
     } else {
         single_expected_pid && spec.initial_core_pid == Some(last.pid)
     };
@@ -2992,7 +3004,11 @@ pub fn metrics(r: &RunResult) -> RunMetrics {
             );
         }
     }
-    if let Some(s) = &r.settled_core {
+    if let Some(s) = r
+        .settled_core
+        .as_ref()
+        .filter(|s| !s.drain_deadline_hit && s.pid_matches_expected)
+    {
         add(&mut m, "settle.core.rss_median", s.rss_median_mib, Lower, "MiB");
         add(&mut m, "settle.core.rss_min", s.rss_min_mib, Info, "MiB");
         add(&mut m, "settle.core.rss_max", s.rss_max_mib, Info, "MiB");
@@ -3286,6 +3302,9 @@ fn verify_run_binding(expected: &Meta, runs: &[RunResult]) -> Result<()> {
         if serde_json::to_value(&rm.profile)? != expected_profile {
             bail!("run-{}: profile provenance mismatch", r.repeat);
         }
+        if (rm.settle_s - expected.settle_s).abs() > 1e-6 {
+            bail!("run-{}: settle_s provenance mismatch", r.repeat);
+        }
     }
     Ok(())
 }
@@ -3299,7 +3318,10 @@ pub fn summarize_dir(dir: &Path) -> Result<()> {
 }
 
 pub async fn run(args: RunArgs) -> Result<()> {
-    let p = profile(&args.profile)?;
+    let mut p = profile(&args.profile)?;
+    if let Some(rate) = args.rate {
+        p.rate_qps = rate;
+    }
     std::fs::create_dir_all(&args.out)?;
     let work_root = args.work_dir.clone().unwrap_or_else(|| args.out.join("work"));
     let mix = Mix::default();
@@ -3336,12 +3358,19 @@ pub async fn run(args: RunArgs) -> Result<()> {
         core: binary(&args.core_bin).await?,
         edge: binary(&args.edge_bin).await?,
         profile: p.clone(),
+        settle_s: args.settle_s,
         seed: args.seed,
         mix: serde_json::to_value(&mix)?,
         inputs: input_files,
         machine: procstat::machine(),
     };
-    for rep in args.repeat_start..args.repeat_start + args.repeat {
+    let replace_range = args.repeat_start..args.repeat_start + args.repeat;
+    let retained: Vec<RunResult> = read_runs(&args.out)?
+        .into_iter()
+        .filter(|r| !replace_range.contains(&r.repeat))
+        .collect();
+    verify_run_binding(&meta, &retained)?;
+    for rep in replace_range {
         let work = work_root.join(format!("run-{rep}"));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work)?;
@@ -4284,6 +4313,7 @@ mod tests {
                 bytes: 900,
             },
             profile: profile("standard").unwrap(),
+            settle_s: 30.0,
             seed: 1,
             mix: json!({"popular": 0.5}),
             inputs: vec![
@@ -4325,6 +4355,16 @@ mod tests {
         let mut bad_seed = ok_run.clone();
         bad_seed.meta.as_mut().unwrap().seed = 2;
         assert!(verify_run_binding(&base_meta, &[bad_seed]).is_err());
+
+        // Changed effective rate_qps fails.
+        let mut bad_rate = ok_run.clone();
+        bad_rate.meta.as_mut().unwrap().profile.rate_qps += 100.0;
+        assert!(verify_run_binding(&base_meta, &[bad_rate]).is_err());
+
+        // Changed settle_s fails.
+        let mut bad_settle = ok_run.clone();
+        bad_settle.meta.as_mut().unwrap().settle_s = 10.0;
+        assert!(verify_run_binding(&base_meta, &[bad_settle]).is_err());
 
         // Changed profile fails.
         let mut bad_prof = ok_run;
@@ -4424,12 +4464,13 @@ mod tests {
 
         let dir = exclusive_runtime_dir().unwrap();
         let fifo = dir.0.join("trace.fifo");
+        let ready = dir.0.join("core.ready");
         let trace_out = dir.0.join("flushed.trace");
         let fake_core = dir.0.join("picket-core");
         let launcher = dir.0.join("launcher.sh");
 
-        // Fake picket-core child (comm == "picket-core"): writes startup marker, waits for SIGTERM,
-        // writes clean shutdown marker, and exits 0.
+        // Fake picket-core child (comm == "picket-core"): opens FIFO, installs TERM trap, signals
+        // readiness, then waits for SIGTERM, writes clean shutdown marker, and exits 0.
         std::fs::write(
             &fake_core,
             format!(
@@ -4438,8 +4479,10 @@ mod tests {
                  echo \"started $$\" >&3\n\
                  sp=\"\"\n\
                  trap 'echo \"clean-shutdown $$\" >&3; exec 3>&-; [ -n \"$sp\" ] && kill \"$sp\" 2>/dev/null; exit 0' TERM\n\
+                 echo \"$$\" > \"{ready}\"\n\
                  while :; do sleep 60 3>&- & sp=$!; wait \"$sp\"; done\n",
                 fifo = fifo.display(),
+                ready = ready.display(),
             ),
         )
         .unwrap();
@@ -4482,12 +4525,13 @@ mod tests {
             let launcher_pid = child.id().unwrap();
             let mut resolved = None;
             until(
-                "descendant picket-core pid",
+                "descendant picket-core pid and TERM handler readiness",
                 Duration::from_secs(5),
                 Duration::from_millis(25),
                 || {
                     resolved = procstat::resolve_descendant_pid(launcher_pid, "picket-core");
-                    async move { resolved.is_some() }
+                    let handler_ready = std::fs::metadata(&ready).is_ok_and(|m| m.is_file());
+                    async move { resolved.is_some() && handler_ready }
                 },
             )
             .await

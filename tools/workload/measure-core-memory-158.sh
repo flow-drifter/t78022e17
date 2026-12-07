@@ -157,7 +157,12 @@ fanout_repeats="${FANOUT_REPEATS:-3}"
 settle_s="${SETTLE_S:-30}"
 run_heaptrack="${RUN_HEAPTRACK:-1}"
 
-if ! [[ "$std_repeats" =~ ^[0-9]+$ ]] || (( std_repeats < 1 )); then
+if ! [[ "$std_repeats" =~ ^[0-9]+$ ]]; then
+  echo "error: STANDARD_REPEATS must be an integer >= 1" >&2
+  exit 2
+fi
+std_repeats=$((10#$std_repeats))
+if (( std_repeats < 1 )); then
   echo "error: STANDARD_REPEATS must be an integer >= 1" >&2
   exit 2
 fi
@@ -165,6 +170,7 @@ if ! [[ "$fanout_repeats" =~ ^[0-9]+$ ]]; then
   echo "error: FANOUT_REPEATS must be a non-negative integer" >&2
   exit 2
 fi
+fanout_repeats=$((10#$fanout_repeats))
 if ! [[ "$run_heaptrack" == "0" || "$run_heaptrack" == "1" ]]; then
   echo "error: RUN_HEAPTRACK must be 0 or 1" >&2
   exit 2
@@ -321,9 +327,14 @@ if [[ "$run_heaptrack" == "1" ]]; then
   target_core_sha=$(awk -v k="$target_short/picket-core" '$2==k{print $1}' "$out_dir/artifact-hashes.txt")
   target_edge_sha=$(awk -v k="$target_short/picket-edge" '$2==k{print $1}' "$out_dir/artifact-hashes.txt")
   preload_lib=$(discover_preload_lib || true)
-  raw_comp_bin=$(command -v zstd 2>/dev/null || command -v gzip 2>/dev/null || true)
+  raw_comp_choice=""
+  if command -v zstd >/dev/null 2>&1; then
+    raw_comp_choice="zstd"
+  elif command -v gzip >/dev/null 2>&1; then
+    raw_comp_choice="gzip"
+  fi
 
-  if [[ -n "$preload_lib" && -n "$raw_comp_bin" ]] && command -v heaptrack_print >/dev/null 2>&1; then
+  if [[ -n "$preload_lib" && -n "$raw_comp_choice" ]] && command -v heaptrack_print >/dev/null 2>&1; then
     echo "== running isolated heaptrack allocation profile on $target_short (restarted core only)"
 
     cat > "$ht_work/core-heaptrack-wrapper.sh" <<'WRAPPER'
@@ -332,10 +343,10 @@ set -euo pipefail
 real_core="${REAL_CORE_BIN:?}"
 prof_dir="${HEAPTRACK_OUT_DIR:?}"
 preload_lib="${HEAPTRACK_PRELOAD_LIB:?}"
-raw_comp_bin="${HEAPTRACK_RAW_COMP_BIN:?}"
+raw_comp_choice="${HEAPTRACK_RAW_COMP_CHOICE:?}"
 helper_py="${HEAPTRACK_HELPER_PY:?}"
 counter_file="$prof_dir/run-count"
-if [[ "${1:-}" == "run" ]]; then
+if [[ "${1:-}" == "run" && "${2:-}" == "--data-dir" && "$#" -eq 3 ]]; then
   n=0
   if [[ -f "$counter_file" ]]; then
     n=$(cat "$counter_file")
@@ -348,9 +359,8 @@ if [[ "${1:-}" == "run" ]]; then
     exec python3 -B "$helper_py" supervise-heaptrack \
       --prof-dir "$prof_dir" \
       --preload-lib "$preload_lib" \
-      --raw-comp-bin "$raw_comp_bin" \
-      --real-core "$real_core" \
-      -- "$@"
+      --compressor "$raw_comp_choice" \
+      --data-dir "$3"
   fi
 fi
 exec "$real_core" "$@"
@@ -363,7 +373,7 @@ WRAPPER
         REAL_CORE_BIN="$bins_dir/$target_short/picket-core" \
         HEAPTRACK_OUT_DIR="$ht_work" \
         HEAPTRACK_PRELOAD_LIB="$preload_lib" \
-        HEAPTRACK_RAW_COMP_BIN="$raw_comp_bin" \
+        HEAPTRACK_RAW_COMP_CHOICE="$raw_comp_choice" \
         HEAPTRACK_HELPER_PY="$tool/summarize-core-memory-158.py" \
         "$harness_bin" run \
           --core-bin "$ht_work/core-heaptrack-wrapper.sh" \

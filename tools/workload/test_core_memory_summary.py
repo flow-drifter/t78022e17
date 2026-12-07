@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import runpy
@@ -201,6 +202,23 @@ def _build_fixture(
     if ht_enabled:
         ht_dir = out_dir / "heaptrack"
         ht_dir.mkdir(parents=True)
+        sum_path = ht_dir / "restarted-core-summary.txt"
+        sum_path.write_text(
+            "Debuggee command was: <core-bin>\n"
+            "total runtime: 1.20s.\n"
+            "calls to allocation functions: 3\n"
+            "peak heap memory consumption: 466.94K\n"
+            "OPAQUE ALLOCATION SITES\n"
+            "- peak_memory site-0123456789ab bytes=196608 calls=1 depth=2\n"
+        )
+        mas_path = ht_dir / "restarted-core-massif.txt"
+        mas_path.write_text(
+            "desc: heaptrack\ncmd: <core-bin>\ntime_unit: s\n"
+            "#-----------\nsnapshot=0\ntime=0.05\nmem_heap_B=196608\nmem_heap_extra_B=0\nmem_stacks_B=0\nheap_tree=empty\n"
+            "#-----------\nsnapshot=1\ntime=0.5\nmem_heap_B=393216\nmem_heap_extra_B=0\nmem_stacks_B=0\n"
+            "heap_tree=detailed\nn1: 393216 (heap allocation functions)\n n0: 393216 site-0123456789ab\n"
+            "#-----------\nsnapshot=2\ntime=1.2\nmem_heap_B=393216\nmem_heap_extra_B=0\nmem_stacks_B=0\nheap_tree=empty\n"
+        )
         ht_status = {
             "requested": True, "collected": True, "verified_restarted_run": True, "pipeline_verified": True,
             "raw_core_exit_code": 0, "raw_compressor_exit_code": 0, "raw_compressor_stderr_clean": True,
@@ -222,24 +240,11 @@ def _build_fixture(
             "window_start_since_core_start_s": 0.1, "window_end_since_core_start_s": 1.1,
             "drain_quiet_samples": 3, "drain_scrape_failures": 0, "drain_log_resets": 0,
             "shutdown_graceful": True, "shutdown_forced": False, "shutdown_exit_code": 0,
+            "summary_sha256": hashlib.sha256(sum_path.read_bytes()).hexdigest(),
+            "massif_sha256": hashlib.sha256(mas_path.read_bytes()).hexdigest(),
             "reason": "ok",
         }
         (ht_dir / "status.json").write_text(json.dumps(ht_status, indent=2) + "\n")
-        (ht_dir / "restarted-core-summary.txt").write_text(
-            "Debuggee command was: <core-bin>\n"
-            "total runtime: 1.20s.\n"
-            "calls to allocation functions: 3\n"
-            "peak heap memory consumption: 466.94K\n"
-            "OPAQUE ALLOCATION SITES\n"
-            "- peak_memory site-0123456789ab bytes=196608 calls=1 depth=2\n"
-        )
-        (ht_dir / "restarted-core-massif.txt").write_text(
-            "desc: heaptrack\ncmd: <core-bin>\ntime_unit: s\n"
-            "#-----------\nsnapshot=0\ntime=0.05\nmem_heap_B=196608\nmem_heap_extra_B=0\nmem_stacks_B=0\nheap_tree=empty\n"
-            "#-----------\nsnapshot=1\ntime=0.5\nmem_heap_B=393216\nmem_heap_extra_B=0\nmem_stacks_B=0\n"
-            "heap_tree=detailed\nn1: 393216 (heap allocation functions)\n n0: 393216 site-0123456789ab\n"
-            "#-----------\nsnapshot=2\ntime=1.2\nmem_heap_B=393216\nmem_heap_extra_B=0\nmem_stacks_B=0\nheap_tree=empty\n"
-        )
     return base_sha, target_sha, harness_sha
 
 
@@ -461,6 +466,42 @@ class CommitSummaryTests(unittest.TestCase):
             self.assertIn('run_commits=("$target_sha")', mtxt)
             self.assertIn('--compare-base "$base_sha"', mtxt)
             self.assertIn('"${run_commits[@]}"', mtxt)
+
+    def test_heaptrack_output_hash_binding_and_info_rss_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_ok = root / "out_ok"
+            pub_ok = root / "pub_ok"
+            base_sha, target_sha, harness_sha = _build_fixture(out_ok)
+            res = subprocess.run([
+                sys.executable, "-B", str(SCRIPT), "summarize",
+                "--out-dir", str(out_ok), "--publish-dir", str(pub_ok),
+                "--base-sha", base_sha, "--target-sha", target_sha, "--harness-sha", harness_sha,
+                "--standard-repeats", "3", "--fanout-repeats", "2",
+                "--settle-s", "1.0", "--heaptrack-requested", "1",
+            ], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            pub_sum = json.loads((pub_ok / "standard" / base_sha[:7] / "summary.json").read_text())
+            self.assertEqual(pub_sum["metrics"]["settle.core.rss_min"]["better"], "info")
+            self.assertEqual(pub_sum["metrics"]["settle.core.rss_max"]["better"], "info")
+            self.assertEqual(pub_sum["metrics"]["settle.core.rss_median"]["better"], "lower")
+
+            for fname in ("restarted-core-summary.txt", "restarted-core-massif.txt"):
+                with self.subTest(tampered=fname):
+                    out_bad = root / f"out_{fname}"
+                    pub_bad = root / f"pub_{fname}"
+                    _build_fixture(out_bad)
+                    p = out_bad / "heaptrack" / fname
+                    p.write_text(p.read_text() + "\n")
+                    r_bad = subprocess.run([
+                        sys.executable, "-B", str(SCRIPT), "summarize",
+                        "--out-dir", str(out_bad), "--publish-dir", str(pub_bad),
+                        "--base-sha", base_sha, "--target-sha", target_sha, "--harness-sha", harness_sha,
+                        "--standard-repeats", "3", "--fanout-repeats", "2",
+                        "--settle-s", "1.0", "--heaptrack-requested", "1",
+                    ], capture_output=True, text=True)
+                    self.assertNotEqual(r_bad.returncode, 0)
+                    self.assertFalse(pub_bad.exists())
 
 
 if __name__ == "__main__":

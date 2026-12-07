@@ -733,6 +733,21 @@ pub fn proc_exe_name(pid: u32) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn pid_is_live(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    rest.split_whitespace().next().is_some_and(|state| state != "Z")
+}
+
+/// Returns true iff `pid` is a live (non-zombie) process whose exe basename or comm matches `target_exe`.
+pub fn pid_is_live_exe(pid: u32, target_exe: &str) -> bool {
+    pid_is_live(pid) && pid_matches_exe(pid, target_exe)
+}
+
 fn pid_matches_exe(pid: u32, target_exe: &str) -> bool {
     if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe"))
         && let Some(name) = link.file_name().and_then(|n| n.to_str())
@@ -748,7 +763,7 @@ fn pid_matches_exe(pid: u32, target_exe: &str) -> bool {
 /// Resolves the live process matching `target_exe` at or beneath `root_pid` in `/proc`.
 /// Used when a profiling launcher (e.g. `heaptrack`) spawns `picket-core` as a child process.
 pub fn resolve_descendant_pid(root_pid: u32, target_exe: &str) -> Option<u32> {
-    if pid_matches_exe(root_pid, target_exe) {
+    if pid_is_live_exe(root_pid, target_exe) {
         return Some(root_pid);
     }
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
