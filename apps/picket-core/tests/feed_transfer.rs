@@ -234,7 +234,7 @@ async fn a_new_feeds_import_stores_only_while_its_feed_reads_it() {
 async fn a_write_is_checked_against_the_feed_it_is_stored_into() {
     let c = core_with(None).await;
     let export = br#"{"picket_feed_export": 1, "feed": {"id": "e", "format": "plain"}, "entries": [{"raw": "a.example"}]}"#;
-    for (id, format) in [("imp", "hosts"), ("app", "misp-warninglist"), ("sav", "plain")] {
+    for (id, format) in [("imp", "hosts"), ("app", "misp-warninglist"), ("save", "plain")] {
         create_feed(
             &c,
             json!({"id": id, "name": "Old", "provider": "manual", "format": "plain"}),
