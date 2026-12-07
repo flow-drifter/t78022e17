@@ -2232,18 +2232,20 @@ impl FwClient {
         }
     }
 
-    /// Records already-held confirmed expiries for `req` before releasing the shadow lock when
-    /// this answer has sibling keys to wait on, so a concurrent background refresh cannot mask a
-    /// key's confirmed expiry during [`Self::recheck_confirmed_coverage`] without allocating on
-    /// the zero-wait held-key fast path.
-    fn snapshot_confirmed_if_waiting(
+    /// Records already-held confirmed expiries for `req` before releasing the shadow lock when a
+    /// later [`Self::recheck_confirmed_coverage`] pass will consume them: skipped on the initial
+    /// zero-wait held-key fast path (`always == false` and `a.waits.is_empty()`) to avoid
+    /// allocating, and run unconditionally (`always == true`) on a retry pass where the final
+    /// coverage check still runs even if every retried key is already held without a new flight.
+    fn snapshot_confirmed(
         &self,
         sh: &Shadow,
         inf: &Flights,
         a: &mut Answer<'_>,
         req: &FwRequest<'_>,
+        always: bool,
     ) {
-        if a.waits.is_empty() || matches!(a.confirm, Confirm::Off) {
+        if matches!(a.confirm, Confirm::Off) || (!always && a.waits.is_empty()) {
             return;
         }
         let now = self.now_s();
@@ -2352,7 +2354,7 @@ impl FwClient {
                     sh.grant(m, SetId::pair(ip.is_ipv4()), ip, desired);
                 }
             }
-            self.snapshot_confirmed_if_waiting(&sh, &inf, &mut a, req);
+            self.snapshot_confirmed(&sh, &inf, &mut a, req, false);
         }
         if !a.waits.is_empty() {
             let wait = Duration::from_millis(u64::from(self.view.load().ack_wait()));
@@ -2372,7 +2374,7 @@ impl FwClient {
                     for (k, ip, ttl) in again {
                         self.key_step(&mut sh, &mut inf, &mut q, &mut a, k, ip, ttl);
                     }
-                    self.snapshot_confirmed_if_waiting(&sh, &inf, &mut a, req);
+                    self.snapshot_confirmed(&sh, &inf, &mut a, req, true);
                 }
                 self.await_flights(&mut a, deadline, None).await;
                 self.recheck_confirmed_coverage(&mut a, req, None);
@@ -10262,6 +10264,96 @@ mod tests {
             out.refusal,
             Some(FwRefusal::AckTimeout),
             "answer must refuse when required key still lacks response-time coverage after non-refusing sibling failure"
+        );
+    }
+
+    /// On a retry pass (`always == true`), `snapshot_confirmed` must capture newly confirmed
+    /// held expiries even when `a.waits` is empty so a concurrent background extension before the
+    /// final `recheck_confirmed_coverage` does not fall back to an older saved expiry and cause a
+    /// false `AckTimeout`. On the initial zero-wait path (`always == false`), `a.confirmed` stays
+    /// untouched.
+    #[tokio::test]
+    async fn retry_snapshot_preserves_newly_confirmed_expiry_when_waits_are_empty() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+
+        let m = [0x02, 0, 0, 0, 0, 0x28];
+        let src: IpAddr = "192.168.1.50".parse().unwrap();
+        let dst: IpAddr = "100.100.100.193".parse().unwrap();
+        c.neighbours.replace(&[(src, m)]);
+        let dk = DeviceKey::Mac(m);
+        let fw_cfg = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let addrs = [FwAddr {
+            ip: dst,
+            client_ttl: 60,
+        }];
+        let req = FwRequest {
+            client: src,
+            device: &dk,
+            profile: "p",
+            firewall: &fw_cfg,
+            addrs: &addrs,
+        };
+        let k = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+        };
+        let now = c.now_s();
+        let owner = owner_of(&crate::neighbours::format_mac(&m));
+        let older_exp = now + 3;
+        let newer_exp = now + 120;
+
+        {
+            let mut sh = c.shadow();
+            sh.upsert(k, newer_exp, None, owner, now);
+        }
+        let mut a = Answer {
+            req: &req,
+            now,
+            grace: 1,
+            owner,
+            mac: Some(m),
+            confirm: Confirm::Unknown,
+            waits: Vec::new(),
+            failed: Vec::new(),
+            helper: None,
+            added: 0,
+            confirmed: HashMap::from([(k, older_exp)]),
+        };
+
+        {
+            let sh = c.shadow();
+            let inf = c.inflight();
+            c.snapshot_confirmed(&sh, &inf, &mut a, &req, false);
+            assert_eq!(
+                a.confirmed.get(&k).copied(),
+                Some(older_exp),
+                "initial zero-wait pass must skip snapshot"
+            );
+            c.snapshot_confirmed(&sh, &inf, &mut a, &req, true);
+            assert_eq!(
+                a.confirmed.get(&k).copied(),
+                Some(newer_exp),
+                "retry pass must capture newly confirmed expiry even with empty waits"
+            );
+        }
+
+        // Simulate a concurrent background extension tagging `k` before final coverage check.
+        {
+            let mut sh = c.shadow();
+            sh.upsert(k, now + 300, None, owner, now);
+            let _ = sh.tag(&k);
+        }
+        c.recheck_confirmed_coverage(&mut a, &req, None);
+        assert!(
+            a.failed.is_empty(),
+            "final coverage check must honor retry-snapshotted expiry instead of returning AckTimeout"
         );
     }
 
