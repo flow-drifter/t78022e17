@@ -1675,7 +1675,7 @@ mod tests {
                     first_call = false;
                     clock_cb.set(Duration::from_millis(200));
                 }
-                (rem_ms >= 1000).then(|| (rem_ms / 1000) as u32)
+                (rem_ms >= 1000).then_some((rem_ms / 1000) as u32)
             },
         );
         assert_eq!(out, vec![AgedAddResult::Skipped, AgedAddResult::Added]);
