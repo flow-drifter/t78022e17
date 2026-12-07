@@ -1,4 +1,5 @@
 // Core itself: identity, settings, the LAN CA rotation, config issues, secrets, jobs. (System area.)
+import * as React from "react";
 import { CancelledError, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import { ApiError } from "../errors";
@@ -7,6 +8,13 @@ import { fetchAllPages } from "../entities";
 import type { Issue, Page, SecretView, SettingsView } from "../types";
 import { qk, READ_ON_OPEN } from "./keys";
 import { serialised } from "./entities";
+import {
+  acceptJobsHttpRead,
+  beginJobsHttpRead,
+  endJobsHttpRead,
+  isJobsConfirmationPending,
+  subscribeJobsConfirmation,
+} from "../jobs-order";
 
 /** Core's identity; read again whenever the event socket opens, for its version (READ_ON_OPEN, app-shell.tsx). */
 export function useIdentity() {
@@ -254,10 +262,79 @@ export function useSecrets() {
   });
 }
 
+/** Maximum time a `GET /jobs` read that gates buffered epoch confirmation may hang before aborting for retry. */
+export const JOBS_CONFIRM_TIMEOUT_MS = 15_000;
+
+function createConfirmationDeadline(qc: QueryClient, outerSignal: AbortSignal, controller: AbortController) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let rejectTimeout: ((err: ApiError) => void) | null = null;
+  const timedOut = new Promise<never>((_, reject) => {
+    rejectTimeout = reject;
+  });
+  const clear = () => {
+    if (timer === null) return;
+    clearTimeout(timer);
+    timer = null;
+  };
+  const fire = () => {
+    timer = null;
+    if (outerSignal.aborted) return;
+    rejectTimeout?.(new ApiError(408, "timeout", "Timed out confirming job queues with core; try again."));
+    controller.abort();
+  };
+  const arm = () => {
+    if (outerSignal.aborted || timer !== null || !isJobsConfirmationPending(qc)) return;
+    timer = setTimeout(fire, JOBS_CONFIRM_TIMEOUT_MS);
+  };
+  return { timedOut, arm, clear };
+}
+
+async function fetchJobsWithDeadline(qc: QueryClient, signal: AbortSignal) {
+  const controller = new AbortController();
+  const deadline = createConfirmationDeadline(qc, signal, controller);
+  const onAbort = () => {
+    deadline.clear();
+    controller.abort();
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  const unsubscribe = subscribeJobsConfirmation(qc, deadline.arm);
+  deadline.arm();
+  const req = unwrap(client.GET("/api/ui/v1/jobs", { signal: controller.signal }));
+  // Prevent unhandled rejections if the confirmation deadline rejects before the aborted transport settles.
+  void req.catch(() => undefined);
+  try {
+    return await Promise.race([req, deadline.timedOut]);
+  } finally {
+    unsubscribe();
+    deadline.clear();
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export function useJobsConfirmationPending(): boolean {
+  const qc = useQueryClient();
+  return React.useSyncExternalStore(
+    (cb) => subscribeJobsConfirmation(qc, cb),
+    () => isJobsConfirmationPending(qc),
+    () => false,
+  );
+}
+
 export function useJobs(refetchInterval?: number) {
   return useQuery({
     queryKey: qk.jobs,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/jobs", { signal })),
+    queryFn: async ({ client: qc, signal }) => {
+      const readAt = beginJobsHttpRead(qc);
+      try {
+        const data = await fetchJobsWithDeadline(qc, signal);
+        if (signal.aborted) return data;
+        return acceptJobsHttpRead(qc, readAt, data);
+      } finally {
+        endJobsHttpRead(qc, readAt);
+      }
+    },
     refetchInterval,
+    structuralSharing: false,
   });
 }

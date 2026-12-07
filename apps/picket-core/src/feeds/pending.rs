@@ -18,7 +18,14 @@
 //!   judged) is `409 not_waiting`.
 //! - **Discard** (`POST …/discard`) ends the wait: a held update becomes rejected (gate
 //!   `discarded`), a rejected one is marked so a gate change no longer judges it again; the
-//!   feed keeps what it had and its `feed_held` alert is resolved.
+//!   feed keeps what it had and its `feed_held` alert is resolved. It takes the feed for the
+//!   write, so while a run of the feed is in progress or queued it is `409 busy`. Once a
+//!   discard has committed, a retry answers the row it saved, even then (a read: it neither
+//!   waits for nor takes the feed), for as long as that discard stands: a later judgement of
+//!   the run (an `update_gates` edit re-gating it) or the feed's deletion ends it, and a run
+//!   held again by a re-gate is discarded again like any. A request overlapping a discard not
+//!   yet committed, or one whose lookup fails or gets no reader within [`BUSY_LOOKUP_WAIT`],
+//!   is still `409 busy`.
 //!
 //! Every end of a wait is recorded on the run's row ([`Resolution`]), and a waiting run that is
 //! applied moves to a new id with `source_run` naming the old one, which `GET
@@ -106,15 +113,88 @@ pub struct PendingUpdate {
     pub last_judged: Option<Resolution>,
 }
 
-fn waiting(r: &RunRow) -> bool {
-    match r.status {
+fn waiting_gate(status: Option<RunStatus>, gate: Option<&str>) -> bool {
+    match status {
         Some(RunStatus::Held) => true,
-        Some(RunStatus::Rejected) => {
-            r.gate.as_deref().is_some_and(|g| store::gate_kind(g) == "gate")
-                && r.resolution.as_ref().is_none_or(|x| x.how == "rejected")
-        }
+        Some(RunStatus::Rejected) => gate.is_some_and(|g| store::gate_kind(g) == "gate"),
         _ => false,
     }
+}
+
+fn rejection_resolved(status: Option<RunStatus>, resolution: Option<&Resolution>) -> bool {
+    status == Some(RunStatus::Rejected) && resolution.is_some_and(|r| r.how != "rejected")
+}
+
+struct WaitingDownload {
+    id: i64,
+    held: bool,
+    gate: Option<String>,
+    reason: Option<String>,
+    downloaded_at: Option<String>,
+    blob: Option<String>,
+    added: TypeCounts,
+    removed: TypeCounts,
+    resolution: Option<Resolution>,
+    held_since: Option<String>,
+}
+
+fn waiting_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<WaitingDownload>> {
+    c.query_row(
+        &format!(
+            "SELECT id, status, gate, error, downloaded_at, blob, added_json, removed_json, resolution_json,
+                         CASE WHEN status = 'held' THEN (SELECT held_since FROM feed_state WHERE feed_id = ?1) END
+                  FROM feed_runs WHERE feed_id = ?1 AND {} ORDER BY id DESC LIMIT 1",
+            store::DOWNLOAD_KINDS_SQL
+        ),
+        [feed],
+        |r| {
+            let status = r.get::<_, Option<String>>(1)?.map(|s| RunStatus::parse(&s));
+            if !matches!(status, Some(RunStatus::Held | RunStatus::Rejected)) {
+                return Ok(None);
+            }
+            let gate: Option<String> = r.get(2)?;
+            if !waiting_gate(status, gate.as_deref()) {
+                return Ok(None);
+            }
+            let resolution: Option<Resolution> = store::json_or_default(r.get(8)?);
+            if rejection_resolved(status, resolution.as_ref()) {
+                return Ok(None);
+            }
+            Ok(Some(WaitingDownload {
+                id: r.get(0)?,
+                held: status == Some(RunStatus::Held),
+                gate,
+                reason: r.get(3)?,
+                downloaded_at: r.get(4)?,
+                blob: r.get(5)?,
+                added: store::json_or_default(r.get(6)?),
+                removed: store::json_or_default(r.get(7)?),
+                resolution,
+                held_since: r.get(9)?,
+            }))
+        },
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+fn in_use(c: &Connection, feed: &str) -> rusqlite::Result<Option<InUse>> {
+    c.query_row(
+        &format!(
+            "SELECT id, coalesce(confirmed_at, downloaded_at), total_json FROM feed_runs
+                  WHERE feed_id = ?1 AND status = 'accepted' AND {} ORDER BY id DESC LIMIT 1",
+            store::SOURCE_KINDS_SQL
+        ),
+        [feed],
+        |r| {
+            Ok(InUse {
+                run: r.get(0)?,
+                at: r.get(1)?,
+                total: store::json_or_default(r.get(2)?),
+            })
+        },
+    )
+    .optional()
 }
 
 /// The feed's waiting update, read on `c` (a transaction too, so the `feed_held` alert can carry
@@ -125,12 +205,11 @@ pub fn read(
     update_gates: &UpdateGates,
     provider_feed: bool,
 ) -> rusqlite::Result<Option<PendingUpdate>> {
-    let Some(run) = store::newest_download(c, feed)?.filter(waiting) else {
+    let Some(run) = waiting_download(c, feed)? else {
         return Ok(None);
     };
-    let st = store::load_state(c, feed)?;
-    let in_use = store::latest_applied_source(c, feed)?;
-    let held = run.status == Some(RunStatus::Held);
+    let in_use = in_use(c, feed)?;
+    let held = run.held;
     let prev = in_use.as_ref().map(|r| r.total).unwrap_or_default();
     let changes = picket_rules::RuleType::ALL
         .iter()
@@ -145,10 +224,14 @@ pub fn read(
             })
         })
         .collect();
-    let since = held.then_some(st.held_since).flatten().or_else(|| {
-        held.then(|| run.downloaded_at.as_deref().and_then(crate::util::parse_ts))
-            .flatten()
-    });
+    let since = if held {
+        run.held_since
+            .as_deref()
+            .and_then(crate::util::parse_ts)
+            .or_else(|| run.downloaded_at.as_deref().and_then(crate::util::parse_ts))
+    } else {
+        None
+    };
     let earliest = since.map(|s| {
         picket_api::time::saturating_add(
             s,
@@ -187,22 +270,18 @@ pub fn read(
     Ok(Some(PendingUpdate {
         run: run.id,
         status: if held { "held" } else { "rejected" }.into(),
-        gate: run.gate.clone(),
-        reason: run.error.clone(),
+        gate: run.gate,
+        reason: run.reason,
         changes,
         since: since.map(|t| crate::util::ts(&t)),
-        downloaded_at: run.downloaded_at.clone(),
-        blob: run.blob.clone(),
-        in_use: in_use.map(|r| InUse {
-            run: r.id,
-            at: r.confirmed_at.or(r.downloaded_at),
-            total: r.total,
-        }),
+        downloaded_at: run.downloaded_at,
+        blob: run.blob,
+        in_use,
         next,
         actions,
         accept: None,
         regate_queued: false,
-        last_judged: run.resolution.clone(),
+        last_judged: run.resolution,
     }))
 }
 
@@ -396,11 +475,69 @@ pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiR
     })
 }
 
+/// True while a committed discard of the run stands: the run is rejected and its resolution is
+/// the discard. A later judgement of the run (an `update_gates` edit re-gating it) replaces that
+/// resolution, holds the run again or moves it to a new id; then it no longer does.
+fn discard_stands(r: &RunRow) -> bool {
+    r.status == Some(RunStatus::Rejected) && r.resolution.as_ref().is_some_and(|x| x.how == "discarded")
+}
+
+/// The longest a busy discard waits for its lookup ([`discarded`]), a reader of the shared pool
+/// included (README §2 Bounded): readers taken by other work never hold up its `409 busy`.
+const BUSY_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The feed's run `run` while a committed discard of it stands ([`discard_stands`]): what a
+/// retried discard answers while the feed is busy. A read, so a run of the feed in progress
+/// doesn't hold it up. Only a row of this feed's current life is read (none of a deleted feed
+/// with its id whose purge waits: its runs are older than the purge's), only a rejected one,
+/// and only its resolution is decoded before it is known to be the discard: any other row,
+/// whatever else it holds, leaves the answer `409 busy`.
+async fn discarded(s: &SharedState, feed: &str, run: i64) -> anyhow::Result<Option<RunRow>> {
+    let f = feed.to_string();
+    let sql = format!(
+        "SELECT {} FROM feed_runs WHERE id = ?1 AND feed_id = ?2 AND status = 'rejected'
+           AND id > coalesce((SELECT p.run_id FROM feed_purges p WHERE p.feed_id = ?2), 0)",
+        store::RUN_COLUMNS
+    );
+    let row =
+        s.db.read(move |c| {
+            c.query_row(&sql, params![run, f], |row| {
+                let rusqlite::types::ValueRef::Text(bytes) = row.get_ref("resolution_json")? else {
+                    return Ok(None);
+                };
+                if serde_json::from_slice::<Resolution>(bytes).is_ok_and(|r| r.how == "discarded") {
+                    return store::row_to_run(row).map(Some);
+                }
+                Ok(None)
+            })
+            .optional()
+            .map(Option::flatten)
+            .map_err(anyhow::Error::from)
+        })
+        .await?;
+    Ok(row)
+}
+
 /// `POST /feeds/{id}/runs/{run}/discard`: the run's row as it is now.
 pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow> {
     // The feed is taken for the write, so no run of it (an accept, a confirmation) judges the
     // update while it is discarded.
     if !s.feeds.try_take(feed) {
+        // A retried discard writes nothing: while a committed discard stands, it answers the
+        // row that discard saved even while a run holds the feed (#115), as it does below when
+        // the feed is free. Before that commit, an overlapping request is busy; so is one whose
+        // lookup fails, or doesn't get a reader in time, which says nothing about the discard.
+        match tokio::time::timeout(BUSY_LOOKUP_WAIT, discarded(s, feed, run)).await {
+            Ok(Ok(Some(row))) => return Ok(row),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => tracing::warn!(feed, run, error = %format!("{e:#}"),
+                "cannot read the run a discard names while its feed is busy; answering busy"),
+            Err(_) => tracing::warn!(
+                feed,
+                run,
+                "no reader for the run a discard names while its feed is busy; answering busy"
+            ),
+        }
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "busy",
@@ -422,11 +559,13 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
                     None => ApiError::not_found("no such run"),
                 }));
             };
-            if row.resolution.as_ref().is_some_and(|r| r.how == "discarded") {
+            if discard_stands(&row) {
                 // A retried discard: the row as it is.
                 return Ok(Ok((row, None)));
             }
-            if !waiting(&row) {
+            if !waiting_gate(row.status, row.gate.as_deref())
+                || rejection_resolved(row.status, row.resolution.as_ref())
+            {
                 return Ok(Err(if row.gate.as_deref() == Some("superseded") {
                     superseded(run, row.resolution.as_ref().map(|r| r.run))
                 } else {

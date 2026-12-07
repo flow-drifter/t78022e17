@@ -371,6 +371,7 @@ fn sleep_until_or_abort(deadline: Instant, abort: Option<&AtomicBool>) -> bool {
 /// [`TIMEOUT`] for the last replies. Blocking: the sender is the calling thread, and each
 /// client socket has a receiver thread of its own that stamps a reply as soon as `recv`
 /// returns it, so neither waits for an async runtime's wake-up. `stop` ends the sending early.
+#[cfg(test)]
 pub fn open_loop(
     target: SocketAddr,
     socks: &[Arc<ClientSock>],
@@ -503,12 +504,102 @@ fn receive(c: &ClientSock, b: &Book, done: &AtomicBool) {
 
 /// Keeps one query outstanding per socket for `secs` (closed loop): each socket's thread sends
 /// its next query as soon as the previous one is answered or times out. Blocking.
+/// Closed-loop load: `socks.len()` worker threads, each sending one query at a time for `secs`.
+#[cfg(test)]
 pub fn closed_loop(
     target: SocketAddr,
     socks: &[Arc<ClientSock>],
     qgen: &QueryGen,
     seed: u64,
     secs: f64,
+) -> Recorded {
+    closed_loop_abortable(target, socks, qgen, seed, secs, None)
+}
+
+fn recv_closed_loop_outcome(
+    c: &ClientSock,
+    id: u16,
+    deadline: Instant,
+    buf: &mut [u8; 4096],
+    abort: Option<&AtomicBool>,
+) -> Option<(Outcome, Instant)> {
+    loop {
+        if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let _ = c.sock.set_read_timeout(Some(left.min(Duration::from_millis(50))));
+        match c.sock.recv_from(buf) {
+            Ok((n, _)) => {
+                if let Some((rid, o)) = buf.get(..n).and_then(dns::classify)
+                    && rid == id
+                {
+                    return Some((o, Instant::now()));
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn run_closed_loop_worker(
+    target: SocketAddr,
+    c: &ClientSock,
+    g: &mut QueryGen,
+    start: Instant,
+    end: Instant,
+    abort: Option<&AtomicBool>,
+) -> (Vec<Sample>, u64, u64) {
+    let mut out = Vec::new();
+    let (mut sent, mut errors) = (0u64, 0u64);
+    let mut buf = [0u8; 4096];
+    let aborted = || abort.is_some_and(|a| a.load(Ordering::Relaxed));
+    while Instant::now() < end && !aborted() {
+        let (kind, name, qtype) = g.next();
+        let id = c.id();
+        let msg = dns::query(id, &name, qtype);
+        let t = Instant::now();
+        sent += 1;
+        if c.sock.send_to(&msg, target).is_err() {
+            errors += 1;
+            continue;
+        }
+        let outcome = recv_closed_loop_outcome(c, id, t + TIMEOUT, &mut buf, abort);
+        if aborted() {
+            break;
+        }
+        let (latency_us, outcome) = match outcome {
+            Some((o, at)) => (micros(at.saturating_duration_since(t)), o),
+            None => (u32::MAX, Outcome::Timeout),
+        };
+        out.push(Sample {
+            at_ms: millis(t.duration_since(start)),
+            latency_us,
+            lag_us: 0,
+            kind,
+            outcome,
+        });
+    }
+    (out, sent, errors)
+}
+
+/// Like [`closed_loop`], with an optional `abort` flag so future cancellation stops every worker
+/// thread promptly instead of waiting for `secs` or `TIMEOUT` to expire.
+pub fn closed_loop_abortable(
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
+    qgen: &QueryGen,
+    seed: u64,
+    secs: f64,
+    abort: Option<&AtomicBool>,
 ) -> Recorded {
     let start = Instant::now();
     let end = start + Duration::from_secs_f64(secs.max(0.0));
@@ -518,52 +609,7 @@ pub fn closed_loop(
             .enumerate()
             .map(|(w, c)| {
                 let mut g = qgen.fork(seed, &format!("closed-{w}"));
-                sc.spawn(move || {
-                    let mut out = Vec::new();
-                    let (mut sent, mut errors) = (0u64, 0u64);
-                    let mut buf = [0u8; 4096];
-                    while Instant::now() < end {
-                        let (kind, name, qtype) = g.next();
-                        let id = c.id();
-                        let msg = dns::query(id, &name, qtype);
-                        let t = Instant::now();
-                        sent += 1;
-                        if c.sock.send_to(&msg, target).is_err() {
-                            errors += 1;
-                            continue;
-                        }
-                        let deadline = t + TIMEOUT;
-                        let outcome = loop {
-                            let left = deadline.saturating_duration_since(Instant::now());
-                            if left.is_zero() {
-                                break None;
-                            }
-                            let _ = c.sock.set_read_timeout(Some(left));
-                            match c.sock.recv_from(&mut buf) {
-                                Ok((n, _)) => match buf.get(..n).and_then(dns::classify) {
-                                    Some((rid, o)) if rid == id => break Some((o, Instant::now())),
-                                    _ => {}
-                                },
-                                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                                    break None;
-                                }
-                                Err(_) => {}
-                            }
-                        };
-                        let (latency_us, outcome) = match outcome {
-                            Some((o, at)) => (micros(at.saturating_duration_since(t)), o),
-                            None => (u32::MAX, Outcome::Timeout),
-                        };
-                        out.push(Sample {
-                            at_ms: millis(t.duration_since(start)),
-                            latency_us,
-                            lag_us: 0,
-                            kind,
-                            outcome,
-                        });
-                    }
-                    (out, sent, errors)
-                })
+                sc.spawn(move || run_closed_loop_worker(target, c, &mut g, start, end, abort))
             })
             .collect();
         workers.into_iter().filter_map(|w| w.join().ok()).collect()
