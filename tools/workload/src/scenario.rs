@@ -3476,8 +3476,53 @@ fn publish_staged_generation(
     Ok(())
 }
 
+/// Allocates a fresh staging directory inside `out_dir` via exclusive `create_dir`, choosing a
+/// new suffix on collision so an existing `.staging-*` directory (which may hold recovery backups)
+/// is never deleted or reused.
+fn create_exclusive_stage_dir(out_dir: &Path) -> Result<PathBuf> {
+    let pid = std::process::id();
+    for attempt in 0u64..10_000 {
+        let candidate = out_dir.join(format!(".staging-{pid}-{attempt}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating staging dir {}", candidate.display())),
+        }
+    }
+    bail!(
+        "exhausted staging directory names under {} for pid {pid}",
+        out_dir.display()
+    );
+}
+
+/// Rejects proceeding when a prior interrupted publication left displaced files inside any
+/// `.staging-*/backup` directory under `out_dir`, forcing explicit inspection/recovery before
+/// another writer or summarizer can omit those repeats.
+fn ensure_no_pending_staging_backups(out_dir: &Path) -> Result<()> {
+    let Ok(rd) = std::fs::read_dir(out_dir) else {
+        return Ok(());
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".staging-") {
+            continue;
+        }
+        let backup = entry.path().join("backup");
+        if let Ok(mut b_rd) = std::fs::read_dir(&backup)
+            && b_rd.next().is_some()
+        {
+            bail!(
+                "refusing to proceed: prior interrupted publication left recovery backups in {}; inspect and restore or remove before retrying",
+                backup.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn summarize_dir(dir: &Path) -> Result<()> {
     let _out_lock = acquire_out_dir_lock(dir)?;
+    ensure_no_pending_staging_backups(dir)?;
     let s: Summary = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json"))?)?;
     let runs = read_runs(dir)?;
     verify_run_binding(&s.meta, &runs, true)?;
@@ -3492,6 +3537,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     }
     tokio::fs::create_dir_all(&args.out).await?;
     let _out_lock = acquire_out_dir_lock(&args.out)?;
+    ensure_no_pending_staging_backups(&args.out)?;
     let work_root = args.work_dir.clone().unwrap_or_else(|| args.out.join("work"));
     let mix = Mix::default();
     let churn = p.churn_changes * p.churn_rules;
@@ -3541,9 +3587,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let retained = read_runs_excluding(&args.out, &replace_files)?;
     verify_run_binding(&meta, &retained, false)?;
 
-    let stage_dir = args.out.join(format!(".staging-{}", std::process::id()));
-    let _ = tokio::fs::remove_dir_all(&stage_dir).await;
-    tokio::fs::create_dir_all(&stage_dir).await?;
+    let stage_dir = create_exclusive_stage_dir(&args.out)?;
     let mut stage_guard = StageDirGuard::new(stage_dir.clone());
     let mut staged_runs: Vec<(usize, RunResult)> = Vec::new();
 
@@ -5002,18 +5046,79 @@ mod tests {
     fn out_dir_lock_and_staged_publish_rollback_preserve_previous_generation() {
         let dir = exclusive_runtime_dir().unwrap();
         let out_dir = dir.0.join("out");
-        let stage_dir = out_dir.join(".staging-test");
-        std::fs::create_dir_all(&stage_dir).unwrap();
-        std::fs::write(out_dir.join("run-1.json"), "old-run-1").unwrap();
-        std::fs::write(out_dir.join("summary.json"), "old-summary").unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
 
-        // Concurrent lock acquisition fails while first lock is held (including summarize_dir),
-        // then succeeds once the first lock drops.
+        // Write a valid summary + repeat fixture so lock contention cannot be masked by JSON errors.
+        let valid_meta = Meta {
+            harness: HARNESS.into(),
+            harness_rev: Some("abcdef0".into()),
+            generator: feedgen::GENERATOR.into(),
+            label: "test".into(),
+            commit: Some("a".repeat(40)),
+            build: String::new(),
+            core: Binary {
+                path: "picket-core".into(),
+                sha256: "a".repeat(64),
+                version: "0.1.0".into(),
+                bytes: 1000,
+            },
+            edge: Binary {
+                path: "picket-edge".into(),
+                sha256: "b".repeat(64),
+                version: "0.1.0".into(),
+                bytes: 900,
+            },
+            profile: profile("standard").unwrap(),
+            settle_s: 30.0,
+            seed: 1,
+            mix: json!({"popular": 0.5}),
+            inputs: Vec::new(),
+            machine: procstat::machine(),
+        };
+        let valid_run = RunResult {
+            repeat: 1,
+            meta: Some(valid_meta.clone()),
+            ..RunResult::default()
+        };
+        let valid_summary = summary_of(valid_meta, std::slice::from_ref(&valid_run));
+        let old_run_json = serde_json::to_string(&valid_run).unwrap();
+        let old_summary_json = serde_json::to_string_pretty(&valid_summary).unwrap();
+        std::fs::write(out_dir.join("run-1.json"), &old_run_json).unwrap();
+        std::fs::write(out_dir.join("summary.json"), &old_summary_json).unwrap();
+
+        // Concurrent lock acquisition fails with lock-contention error while lock is held,
+        // and summarize_dir succeeds cleanly once the lock is dropped.
         let lock = acquire_out_dir_lock(&out_dir).unwrap();
         assert!(acquire_out_dir_lock(&out_dir).is_err());
-        assert!(summarize_dir(&out_dir).is_err());
+        let lock_err = summarize_dir(&out_dir).unwrap_err();
+        assert!(
+            format!("{lock_err:#}").contains(".run.lock"),
+            "expected lock contention error, got: {lock_err:#}"
+        );
         drop(lock);
+        summarize_dir(&out_dir).unwrap();
+
+        // Exclusive staging allocation never deletes or reuses an existing .staging-* directory,
+        // and pending recovery backups block subsequent runs/summarization.
+        let existing_stage = create_exclusive_stage_dir(&out_dir).unwrap();
+        let existing_backup = existing_stage.join("backup");
+        std::fs::create_dir_all(&existing_backup).unwrap();
+        std::fs::write(existing_backup.join("run-1.json"), "preserved-backup").unwrap();
+        let fresh_stage = create_exclusive_stage_dir(&out_dir).unwrap();
+        assert_ne!(fresh_stage, existing_stage);
+        assert_eq!(
+            std::fs::read_to_string(existing_backup.join("run-1.json")).unwrap(),
+            "preserved-backup"
+        );
+        let backup_err = ensure_no_pending_staging_backups(&out_dir).unwrap_err();
+        assert!(format!("{backup_err:#}").contains("recovery backups"));
+        assert!(summarize_dir(&out_dir).is_err());
+        std::fs::remove_dir_all(&existing_stage).unwrap();
+        std::fs::remove_dir_all(&fresh_stage).unwrap();
+
         let _lock2 = acquire_out_dir_lock(&out_dir).unwrap();
+        let stage_dir = create_exclusive_stage_dir(&out_dir).unwrap();
+        let prev_summary = std::fs::read_to_string(out_dir.join("summary.json")).unwrap();
 
         // Mid-commit failure (missing 2nd staged file) rolls back already-renamed run-1.json
         // and keeps stage_guard armed because restoration succeeded.
@@ -5025,11 +5130,11 @@ mod tests {
         guard1.disarm();
         assert_eq!(
             std::fs::read_to_string(out_dir.join("run-1.json")).unwrap(),
-            "old-run-1"
+            old_run_json
         );
         assert_eq!(
             std::fs::read_to_string(out_dir.join("summary.json")).unwrap(),
-            "old-summary"
+            prev_summary
         );
 
         // Destination directory causes pre-flight rejection without altering existing files.
@@ -5044,11 +5149,11 @@ mod tests {
         guard2.disarm();
         assert_eq!(
             std::fs::read_to_string(out_dir.join("run-1.json")).unwrap(),
-            "old-run-1"
+            old_run_json
         );
         assert_eq!(
             std::fs::read_to_string(out_dir.join("summary.json")).unwrap(),
-            "old-summary"
+            prev_summary
         );
 
         // Clean generation publish succeeds and replaces all files.
