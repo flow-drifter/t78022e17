@@ -131,7 +131,7 @@ export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = fa
     const st = rolloutOfStatus(status);
     if (follow?.effects && !follow.effects.edges.includes(id)) return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };
     const c = st.config;
-    if (!c?.published) return { ...base, state: "unconfirmed", offline: !st.online, reason: "Core has not published a configuration to this edge." };
+    if (!c?.published) return { ...base, state: "unconfirmed", offline: !st.online, reason: status.config_held ? `${escapeControl(status.config_held.message)}.` : "Core has not published a configuration to this edge." };
     if (follow && !isNewConfig(follow, id, c, status)) {
       return {
         ...base,

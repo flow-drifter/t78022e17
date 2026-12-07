@@ -108,6 +108,9 @@ describe("each edge's state for a configuration change", () => {
     // Core holds the new configuration back: it says why.
     const held = statuses({ a: status({ config: { id: "c1", named_at: before, active_at: before }, revision: 5, held: "Bundle b doesn't fit the edge's memory budgets, so core keeps serving the configuration it has" }) });
     expect(configRollout(held, f)[0]).toMatchObject({ state: "unconfirmed", reason: "Bundle b doesn't fit the edge's memory budgets, so core keeps serving the configuration it has." });
+    // Also before core published any configuration to it.
+    const first = statuses({ a: status({ config: null, held: "Bundle b doesn't fit the edge's memory budgets" }) });
+    expect(configRollout(first, f)[0]).toMatchObject({ state: "unconfirmed", reason: "Bundle b doesn't fit the edge's memory budgets." });
   });
 
   it("says an offline edge is waited for, and an unread status is not confirmed, never applied", () => {

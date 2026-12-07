@@ -310,6 +310,9 @@ pub struct BuildJob {
     bundle: String,
     phase: Phase,
     ctx: Option<Box<Ctx>>,
+    /// The bundle's incarnation the build set up for, kept past the commit's taking of `ctx`: a
+    /// failure is recorded for it only.
+    incarnation: Option<i64>,
     started: std::time::Instant,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
@@ -322,6 +325,7 @@ impl BuildJob {
             bundle: bundle.to_string(),
             phase: Phase::Setup,
             ctx: None,
+            incarnation: None,
             started: std::time::Instant::now(),
             guard: None,
         }
@@ -554,6 +558,7 @@ impl BuildJob {
             super::retire(&self.cx, &self.bundle, None).await?;
             return Ok(None);
         };
+        self.incarnation = Some(incarnation);
         let seed = bundle_hash_seed(&self.bundle);
         let ok_row = row.as_ref().filter(|r| r.status == "ok" || r.head_id.is_some());
         let prev = prev.filter(|p| p.head.format == picket_bundle::FORMAT && p.head.hash_seed == seed);
@@ -1950,8 +1955,7 @@ impl HeavyJob for BuildJob {
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
-                    let incarnation = self.ctx.as_deref().map(|c| c.incarnation);
-                    super::fail(&self.cx, &self.bundle, &msg, incarnation).await;
+                    super::fail(&self.cx, &self.bundle, &msg, self.incarnation).await;
                     self.ctx = None;
                     self.phase = Phase::Done;
                     Ok(Step::Done)
