@@ -1687,6 +1687,11 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
         end,
     ])
     .await;
+    let w_before = window_row(&s, aid).await;
+    assert_eq!(
+        w_before["transition_only"], 3,
+        "subsequent transition-only ingest reconciles missed core.db counts immediately: {w_before}"
+    );
     s.drain().await;
     let w = window_row(&s, aid).await;
     assert_eq!(w["transition_only"], 3, "the partition's totals: {w}");
@@ -1744,11 +1749,13 @@ async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_che
     let trigger = |on: bool| {
         let sql = if on {
             format!(
-                "CREATE TRIGGER refuse_bounds BEFORE INSERT ON activation_query_bounds WHEN NEW.attempt_id = '{aid}'
+                "CREATE TRIGGER refuse_bounds_ins BEFORE INSERT ON activation_query_bounds WHEN NEW.attempt_id = '{aid}'
+                 BEGIN SELECT RAISE(ABORT, 'core.db refuses the counts'); END;
+                 CREATE TRIGGER refuse_bounds_upd BEFORE UPDATE ON activation_query_bounds WHEN NEW.attempt_id = '{aid}'
                  BEGIN SELECT RAISE(ABORT, 'core.db refuses the counts'); END;"
             )
         } else {
-            "DROP TRIGGER refuse_bounds".to_string()
+            "DROP TRIGGER refuse_bounds_ins; DROP TRIGGER refuse_bounds_upd;".to_string()
         };
         let db = s.c.state.db.clone();
         async move {
@@ -1760,7 +1767,14 @@ async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_che
             .unwrap()
         }
     };
-    // Hour 1: stored, acked, but core.db counts nothing.
+    // Hour 2: stored and counted in core.db.
+    s.post(vec![
+        t_only(&s, "boot-1", 103, at(h2, 1), "p-none", "more.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 104, at(h2, 2), "p-none", "last.example", "allow", Value::Null, aid),
+    ])
+    .await;
+    // Hour 1: stored, acked, but core.db counts nothing; no later transition-only batch runs
+    // before the check.
     trigger(true).await;
     s.post(vec![
         t_only(&s, "boot-1", 101, at(h1, 1), "p-none", "ads.example", "allow", Value::Null, aid),
@@ -1769,11 +1783,10 @@ async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_che
     .await;
     trigger(false).await;
     assert_eq!(part_rows(&s, h1, "transition_only", aid), 2);
-    // Hour 2: the window and two more records; nothing is written to hour 1 again.
+    // Events open and close the window without another transition-only batch: before the check,
+    // core.db still holds hour 2's counts only.
     s.post(vec![
         ev("boot-1", 100, h1, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100})),
-        t_only(&s, "boot-1", 103, at(h2, 1), "p-none", "more.example", "allow", Value::Null, aid),
-        t_only(&s, "boot-1", 104, at(h2, 2), "p-none", "last.example", "allow", Value::Null, aid),
         ev("boot-1", 105, at(h2, 3), "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100, "seq_end": 105})),
     ])
     .await;

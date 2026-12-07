@@ -6270,7 +6270,7 @@ mod tests {
         .unwrap();
         let neg1 = "-000001-12-31T22:00:00.000000Z";
         let close = "-000001-12-31T22:30:00.000000Z";
-        let mid = "m-post-epoch-pin";
+        let mid = "deadbeef01234567";
         let m_body = serde_json::json!({
             "schema": 1,
             "id": mid,
