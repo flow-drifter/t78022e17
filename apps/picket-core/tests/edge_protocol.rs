@@ -4508,8 +4508,8 @@ async fn a_release_kept_waiting_by_a_busy_writer_is_asked_to_retry_in_time_and_k
     // writer, which is busy past the release deadline. The edge is answered 503 (retry) before
     // its own wait for an answer ends, nothing is released, and the unit is given back; once the
     // writer is free, the abandoned check is skipped (it reads nothing), and the edge's retry
-    // gets its last certificate. The CSR is held once queued, before its wait for the answer, so
-    // however slowly it got there, it waits for the writer before the deadline ends the wait.
+    // gets its last certificate. The budget is cut short only once the CSR is held there, before
+    // it waits for the answer, so however slowly the CSR got there, the deadline ends that wait.
     use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
     use picket_core::edge_api::api::CsrPoint::ReleaseQueued;
     let c = common::start_core(plain()).await;
@@ -4517,7 +4517,6 @@ async fn a_release_kept_waiting_by_a_busy_writer_is_asked_to_retry_in_time_and_k
     let a = FakeEdge::registered(&c, "edge-a").await;
     managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
-    csr.set_release_within(Duration::from_millis(300));
     let (go, held) = hold_writer(&c).await;
     let queued = csr.pause_at(ReleaseQueued);
     let reads = csr.release_reads();
@@ -4526,6 +4525,7 @@ async fn a_release_kept_waiting_by_a_busy_writer_is_asked_to_retry_in_time_and_k
         tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
             .await
             .expect("the release check is queued on the writer");
+        csr.set_release_within(Duration::from_millis(300));
         queued.resume.notify_one();
     };
     let (r, ()) = tokio::join!(post_csr(&a), in_queue);
@@ -4545,7 +4545,7 @@ async fn a_release_waiting_for_a_place_in_a_full_writer_queue_is_asked_to_retry_
     // #132: the same while the writer's queue is full, so the release check can't even be
     // queued: it waits for a place, the edge is answered 503 in time, the check is never queued,
     // the unit is given back, and once the queue drains the edge's retry gets its last
-    // certificate.
+    // certificate. The budget is cut short only once the check waits for a place.
     use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
     use picket_core::edge_api::api::CsrPoint::ReleaseQueued;
     let c = common::start_core(plain()).await;
@@ -4553,7 +4553,6 @@ async fn a_release_waiting_for_a_place_in_a_full_writer_queue_is_asked_to_retry_
     let a = FakeEdge::registered(&c, "edge-a").await;
     managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
-    csr.set_release_within(Duration::from_millis(300));
     let (go, held) = hold_writer(&c).await;
     let places = c.state.db.write_queue_free();
     let fillers: Vec<_> = (0..places + 8)
@@ -4572,11 +4571,15 @@ async fn a_release_waiting_for_a_place_in_a_full_writer_queue_is_asked_to_retry_
     let waits = csr.notify_queue_wait();
     let queued = csr.pause_at(ReleaseQueued);
     let asked = tokio::time::Instant::now();
-    let r = post_csr(&a).await.unwrap();
+    let waiting = async {
+        tokio::time::timeout(Duration::from_secs(10), waits.notified())
+            .await
+            .expect("the release check waits for a place in the queue");
+        csr.set_release_within(Duration::from_millis(300));
+    };
+    let (r, ()) = tokio::join!(post_csr(&a), waiting);
+    let r = r.unwrap();
     retried_in_time(&r, asked);
-    tokio::time::timeout(Duration::from_secs(10), waits.notified())
-        .await
-        .expect("the release check waited for a place in the queue");
     assert!(
         tokio::time::timeout(Duration::from_millis(50), queued.reached.notified())
             .await
@@ -4633,11 +4636,12 @@ async fn a_csr_dropped_while_its_release_waits_gives_the_last_allowance_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_release_the_writer_reaches_after_its_deadline_is_held_back_though_seen_at_once() {
-    // #132: the writer reaches a CSR's release check only after the release deadline, and the
-    // CSR, held before its wait for the answer, sees the answer as soon as it goes on. The writer
-    // decides by the deadline or not at all: nothing is released, the edge is asked to retry, and
-    // the unit is given back.
+async fn a_release_the_writer_decides_after_its_deadline_is_held_back_though_seen_at_once() {
+    // #132: the writer decides a CSR's release only after the release deadline: it reaches the
+    // check once the deadline has passed, or the deadline passes while it reads. The CSR, held
+    // before its wait for the answer, sees the answer as soon as it goes on. The writer decides by
+    // the deadline or not at all: nothing is released, the edge is asked to retry, and the unit
+    // is given back.
     use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
     use picket_core::edge_api::api::CsrPoint::ReleaseQueued;
     let c = common::start_core(plain()).await;
@@ -4645,8 +4649,8 @@ async fn a_release_the_writer_reaches_after_its_deadline_is_held_back_though_see
     let a = FakeEdge::registered(&c, "edge-a").await;
     managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
-    let within = Duration::from_millis(300);
-    csr.set_release_within(within);
+
+    // Reached after the deadline: decided without a read.
     let (go, held) = hold_writer(&c).await;
     let queued = csr.pause_at(ReleaseQueued);
     let reads = csr.release_reads();
@@ -4654,8 +4658,7 @@ async fn a_release_the_writer_reaches_after_its_deadline_is_held_back_though_see
         tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
             .await
             .expect("the release check is queued on the writer");
-        // It arrived before it was queued: its deadline has passed once this has.
-        tokio::time::sleep(within + Duration::from_millis(100)).await;
+        csr.set_release_within(Duration::ZERO);
         let_writer_go(&c, go, held).await;
         queued.resume.notify_one();
     };
@@ -4665,6 +4668,31 @@ async fn a_release_the_writer_reaches_after_its_deadline_is_held_back_though_see
     assert_eq!(r.headers()["retry-after"], "5");
     assert_eq!(csr.release_reads(), reads, "decided without a read: too late");
     assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
+
+    // The deadline passes while the writer reads: decided once read, as too late.
+    csr.set_release_within(CSR_RELEASE_WITHIN);
+    let queued = csr.pause_at(ReleaseQueued);
+    let budget = c.state.edges.csr.clone();
+    csr.on_release_read(move || budget.set_release_within(Duration::ZERO));
+    let decided = async {
+        tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
+            .await
+            .expect("the release check is queued on the writer");
+        // Everything queued so far has run: the check has decided.
+        c.state
+            .db
+            .write(|_| Ok::<_, anyhow::Error>(()))
+            .await
+            .unwrap();
+        queued.resume.notify_one();
+    };
+    let (r, ()) = tokio::join!(post_csr(&a), decided);
+    let r = r.unwrap();
+    assert_eq!(r.status(), 503, "not released");
+    assert_eq!(r.headers()["retry-after"], "5");
+    assert_eq!(csr.release_reads(), reads + 1, "read in time");
+    assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
+
     csr.set_release_within(CSR_RELEASE_WITHIN);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance");
     assert_eq!(post_csr(&a).await.unwrap().status(), 429);
@@ -4687,7 +4715,8 @@ async fn followed(c: &common::Core) {
 async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_for_it() {
     // #132: a CSR's pin check reads core.db (the registry doesn't vouch for its key), and the read
     // doesn't finish: as the request arrives, or again once its body is in. Either way the edge is
-    // asked to retry by the release budget, without waiting for the read, and nothing is admitted.
+    // asked to retry once the release budget ends, while the read is still held, and nothing is
+    // admitted. The budget is cut short only once the read is held.
     use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
     use picket_core::edge_api::api::CsrPoint::RowRead;
     let c = common::start_core(plain()).await;
@@ -4696,26 +4725,27 @@ async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_f
     let a = FakeEdge::registered(&c, "edge-a").await;
     managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
-    csr.set_release_within(Duration::from_millis(300));
     hub.hold_registry_retry(true);
 
     // As the request arrives.
     hub.mark_registry_stale();
     let stalled = csr.pause_at(RowRead);
     let asked = tokio::time::Instant::now();
-    let r = tokio::time::timeout(Duration::from_secs(10), post_csr(&a))
-        .await
-        .expect("answered without the read")
-        .unwrap();
+    let stalls = async {
+        tokio::time::timeout(Duration::from_secs(10), stalled.reached.notified())
+            .await
+            .expect("the pin check's read is held");
+        csr.set_release_within(Duration::from_millis(300));
+    };
+    let (r, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(10), post_csr(&a)), stalls);
+    let r = r.expect("answered while the read is held").unwrap();
     retried_in_time(&r, asked);
-    tokio::time::timeout(Duration::from_secs(10), stalled.reached.notified())
-        .await
-        .expect("the read stalled");
     stalled.resume.notify_one();
     assert_eq!(csr.remaining(&a.id, ia), 1, "nothing admitted");
 
     // Once the body is in (the registry vouched for the key as the request arrived).
     followed(&c).await;
+    csr.set_release_within(CSR_RELEASE_WITHIN);
     let body = csr_body("lan-dot").to_string().into_bytes();
     let (head, rest) = body.split_at(body.len() / 2);
     let read = csr.notify_body_read();
@@ -4723,10 +4753,17 @@ async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_f
     body_read(&read).await;
     hub.mark_registry_stale();
     let stalled = csr.pause_at(RowRead);
-    let r = tokio::time::timeout(Duration::from_secs(10), finish_post(post, rest))
-        .await
-        .expect("answered without the read");
-    asked_to_retry(&r);
+    let stalls = async {
+        tokio::time::timeout(Duration::from_secs(10), stalled.reached.notified())
+            .await
+            .expect("the pin check's read after the body is held");
+        csr.set_release_within(Duration::from_millis(300));
+    };
+    let (r, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(10), finish_post(post, rest)),
+        stalls
+    );
+    asked_to_retry(&r.expect("answered while the read is held"));
     stalled.resume.notify_one();
     assert_eq!(csr.remaining(&a.id, ia), 1, "nothing admitted");
 
@@ -4739,10 +4776,11 @@ async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_f
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
-    // #132: a CSR's pin check reads core.db (the registry doesn't vouch for its key) for most of
-    // the release budget before the handler begins. The budget counts from the request's arrival:
-    // once it has passed (the CSR held after signing), nothing is released, the edge is asked to
-    // retry, and the unit is given back.
+    // #132: a CSR's pin check reads core.db (the registry doesn't vouch for its key) for a while
+    // before the handler begins. The budget counts from the request's arrival, not from the
+    // handler: a budget that has ended since the arrival, though not since the handler began
+    // (set once the CSR is signed and held), releases nothing; the edge is asked to retry, and
+    // the unit is given back.
     use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
     use picket_core::edge_api::api::CsrPoint::{AfterSigning, RowRead};
     let c = common::start_core(plain()).await;
@@ -4751,25 +4789,29 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
     let a = FakeEdge::registered(&c, "edge-a").await;
     managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
-    let within = Duration::from_secs(1);
-    csr.set_release_within(within);
     hub.hold_registry_retry(true);
     hub.mark_registry_stale();
     let pin = csr.pause_at(RowRead);
     let signed = csr.pause_at(AfterSigning);
+    let held_for = Duration::from_secs(1);
     let asked = tokio::time::Instant::now();
     let waits = async {
         tokio::time::timeout(Duration::from_secs(10), pin.reached.notified())
             .await
             .expect("the pin check reads the row");
-        // The request arrived before this.
-        let arrived_by = tokio::time::Instant::now();
-        tokio::time::sleep(within * 6 / 10).await;
+        // The request arrived before this; the handler begins after `resumed`.
+        let read = tokio::time::Instant::now();
+        tokio::time::sleep(held_for).await;
+        let resumed = tokio::time::Instant::now();
         pin.resume.notify_one();
         tokio::time::timeout(Duration::from_secs(10), signed.reached.notified())
             .await
             .expect("the CSR is signed");
-        tokio::time::sleep_until(arrived_by + within + Duration::from_millis(100)).await;
+        // Ended by now counted from the arrival (at least `held_for` / 2 ago), not from the
+        // handler's start (`held_for` / 2 to go).
+        let budget = resumed.elapsed() + held_for / 2;
+        assert!(read + budget < tokio::time::Instant::now());
+        csr.set_release_within(budget);
         signed.resume.notify_one();
     };
     let (r, ()) = tokio::join!(post_csr(&a), waits);
@@ -4778,6 +4820,92 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
     assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
     followed(&c).await;
     hub.hold_registry_retry(false);
+    csr.set_release_within(CSR_RELEASE_WITHIN);
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance");
+    assert_eq!(post_csr(&a).await.unwrap().status(), 429);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_whose_budget_ends_before_its_admission_is_asked_to_retry_and_takes_nothing() {
+    // #132: the edge's wait for an answer includes sending the body, so a body still arriving
+    // when the release budget ends is asked to retry (503, Retry-After), not timed out later; and
+    // a CSR whose budget has ended by its admission takes nothing from the allowance (nothing
+    // given back either).
+    use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
+    use picket_core::edge_api::api::CsrPoint::BeforeAdmission;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let per = picket_core::edge_api::api::CSR_PER_WINDOW;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+    let ia = incarnation(&c, &a.id, &a.fingerprint);
+
+    // A body cut off halfway: answered once the budget ends.
+    let body = csr_body("lan-dot").to_string().into_bytes();
+    let read = csr.notify_body_read();
+    let post = partial_post(&a, "/v1/csr", "Content-Type: application/json\r\n", &body, body.len() / 2).await;
+    body_read(&read).await;
+    csr.set_release_within(Duration::from_millis(300));
+    let r = tokio::time::timeout(Duration::from_secs(10), finish_post(post, b""))
+        .await
+        .expect("answered while the body is still due");
+    assert!(r.starts_with("HTTP/1.1 503"), "{r:?}");
+    assert!(r.to_ascii_lowercase().contains("\r\nretry-after: 5\r\n"), "{r:?}");
+    assert!(r.contains("couldn't answer in time"), "{r:?}");
+    assert_eq!(csr.remaining(&a.id, ia), per - 1, "nothing taken");
+
+    // Ended by the admission.
+    csr.set_release_within(CSR_RELEASE_WITHIN);
+    let held = csr.pause_at(BeforeAdmission);
+    let ended = async {
+        tokio::time::timeout(Duration::from_secs(10), held.reached.notified())
+            .await
+            .expect("the CSR reaches its admission");
+        csr.set_release_within(Duration::ZERO);
+        held.resume.notify_one();
+    };
+    let (r, ()) = tokio::join!(post_csr(&a), ended);
+    let r = r.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "5");
+    assert_eq!(csr.remaining(&a.id, ia), per - 1, "nothing taken");
+    assert_eq!(csr.given_back(&a.id), 0, "nor given back");
+    csr.set_release_within(CSR_RELEASE_WITHIN);
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_whose_signing_outlasts_its_deadline_gives_its_unit_back_only_once_signed() {
+    // #132: the signing of a CSR's last allowance runs past its release deadline. The edge is
+    // asked to retry in time, and nothing is released; the unit stays with the signing, which
+    // still holds a blocking thread, and is given back once it ends.
+    use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let ia = at_the_last_allowance(&c, &a).await;
+    let (began, go) = csr.hold_signing();
+    let asked = tokio::time::Instant::now();
+    let signing = async {
+        tokio::time::timeout(Duration::from_secs(10), began.notified())
+            .await
+            .expect("the CSR is being signed");
+        csr.set_release_within(Duration::from_millis(300));
+    };
+    let (r, ()) = tokio::join!(post_csr(&a), signing);
+    let r = r.unwrap();
+    retried_in_time(&r, asked);
+    assert_eq!(csr.remaining(&a.id, ia), 0, "still with the signing");
+    go.send(()).unwrap();
+    let back = tokio::time::timeout(Duration::from_secs(10), async {
+        while csr.remaining(&a.id, ia) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(back.is_ok(), "given back once signed");
     csr.set_release_within(CSR_RELEASE_WITHIN);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance");
     assert_eq!(post_csr(&a).await.unwrap().status(), 429);

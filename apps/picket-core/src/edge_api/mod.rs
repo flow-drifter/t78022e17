@@ -327,10 +327,10 @@ async fn still_pinned(
     // A CSR's pin check counts against its release budget ([`api::csr`]): one still waiting for
     // core.db by then can't tell, and the edge is asked to retry within its wait for an answer.
     let pin = if csr {
-        let by = arrived + state.edges.csr.release_within();
-        tokio::time::timeout_at(by, pinned(&state, &peer, true))
+        api::Deadline::new(arrived, &state.edges.csr)
+            .within(pinned(&state, &peer, true))
             .await
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|| {
                 tracing::warn!(edge = %peer.edge_id, "CSR pin check: core.db didn't answer in time");
                 Pin::Unknown
             })
