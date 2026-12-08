@@ -17,7 +17,7 @@
 //!   found too; a route the config replaced or removed reports nothing.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -99,15 +99,23 @@ impl Route {
     /// What an attempt found out about the proxy itself: a refusal (the credentials, the port)
     /// or a failure beyond it shows the proxy reachable.
     fn observe<T>(&self, outcome: &Result<T, picket_proxy::ProxyError>) {
-        if self.retired.load(Relaxed) {
+        if self.retired.load(SeqCst) {
             return;
         }
         match outcome {
-            Err(e) if e.proxy_unreachable() => self.conditions.set(
-                condition_kind::PROXY_UNREACHABLE,
-                Some(&self.id),
-                Some(serde_json::json!({ "error": crate::diag::cap(e) })),
-            ),
+            Err(e) if e.proxy_unreachable() => {
+                self.conditions.set(
+                    condition_kind::PROXY_UNREACHABLE,
+                    Some(&self.id),
+                    Some(serde_json::json!({ "error": crate::diag::cap(e) })),
+                );
+                // Retired meanwhile: `Routes::configure` retires before it clears, so either its
+                // clear came after this set, or this sees the route retired and takes it back.
+                if self.retired.load(SeqCst) {
+                    self.conditions
+                        .clear(condition_kind::PROXY_UNREACHABLE, Some(&self.id));
+                }
+            }
             _ => self
                 .conditions
                 .clear(condition_kind::PROXY_UNREACHABLE, Some(&self.id)),
@@ -170,7 +178,7 @@ impl Routes {
                 replaced => {
                     // An edited proxy's old route reports nothing more; the new one starts afresh.
                     if let Some(old) = replaced {
-                        old.retired.store(true, Relaxed);
+                        old.retired.store(true, SeqCst);
                         self.conditions.clear(condition_kind::PROXY_UNREACHABLE, Some(id));
                     }
                     Arc::new(Route {
@@ -186,7 +194,7 @@ impl Routes {
         }
         // A proxy the config no longer names holds no condition, and its route reports none.
         for (id, route) in &g.routes {
-            route.retired.store(true, Relaxed);
+            route.retired.store(true, SeqCst);
             self.conditions.clear(condition_kind::PROXY_UNREACHABLE, Some(id));
         }
         g.routes = next;
