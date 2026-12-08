@@ -41,118 +41,68 @@ HINT = (
     "ManualTime; see docs/decisions/0004-controlled-time-and-completion-signals.md"
 )
 
+# Where `strip` blanks: comments, raw strings, strings and char literals (not lifetimes). A block
+# comment is matched by its opening only: it nests, so `block_end` finds its end.
+LITERAL = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r'|(?<!\w)b?r(?P<h>#*)".*?"(?P=h)'
+    r'|(?<!\w)b?"(?:[^"\\]|\\.)*"'
+    r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'",
+    re.S,
+)
+USE = re.compile(r"\buse\s+([^;]*);")
+# A path of two or more segments, once the spaces around `::` are gone (`join_paths`).
+PATH = re.compile(r"(?<![\w:])(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+")
+# The innermost `prefix::{a, b}` of a use tree.
+GROUP = re.compile(r"((?:\w+::)*)\{([^{}]*)\}")
+
 
 def strip(src: str) -> str:
     """`src` with comments, string literals and char literals blanked, newlines kept."""
-    out = []
-    i, n = 0, len(src)
-
-    def blank(text: str) -> str:
-        return "".join(c if c == "\n" else " " for c in text)
-
-    while i < n:
-        c = src[i]
-        if src.startswith("//", i):
-            j = src.find("\n", i)
-            j = n if j < 0 else j
-            out.append(blank(src[i:j]))
-            i = j
-        elif src.startswith("/*", i):
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if src.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif src.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-            out.append(blank(src[i:j]))
-            i = j
-        elif m := re.compile(r'b?r(#*)"').match(src, i):
-            if i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_"):
-                out.append(c)
-                i += 1
-                continue
-            end = '"' + m.group(1)
-            j = src.find(end, m.end())
-            j = n if j < 0 else j + len(end)
-            out.append(blank(src[i:j]))
-            i = j
-        elif c == '"' or (c == "b" and src.startswith('b"', i) and not _ident_before(src, i)):
-            j = i + (2 if c == "b" else 1)
-            while j < n and src[j] != '"':
-                j += 2 if src[j] == "\\" else 1
-            j = min(j + 1, n)
-            out.append(blank(src[i:j]))
-            i = j
-        elif c == "'" and (m := re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'").match(src, i)):
-            out.append(blank(m.group(0)))
-            i = m.end()
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
+    out, pos = [], 0
+    while (m := LITERAL.search(src, pos)) is not None:
+        end = block_end(src, m.end()) if m.group(0) == "/*" else m.end()
+        out += [src[pos : m.start()], re.sub(r"[^\n]", " ", src[m.start() : end])]
+        pos = end
+    return "".join(out) + src[pos:]
 
 
-def _ident_before(src: str, i: int) -> bool:
-    return i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_")
+def block_end(src: str, start: int) -> int:
+    """Where the block comment opened just before `start` ends (they nest)."""
+    depth = 1
+    for m in re.finditer(r"/\*|\*/", src[start:]):
+        depth += 1 if m.group(0) == "/*" else -1
+        if depth == 0:
+            return start + m.end()
+    return len(src)
 
 
-USE = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([^;]*);")
-PATH = re.compile(r"(?<![\w:])(?:::\s*)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)+")
-
-
-TOKEN = re.compile(r"\s*(::|[{},*]|[A-Za-z_]\w*)")
+def join_paths(code: str) -> str:
+    """`code` without the spaces around `::`, newlines kept (so lines still count)."""
+    return re.sub(r"[ \t]*::[ \t]*", "::", code)
 
 
 def use_bindings(tree: str) -> list[tuple[tuple[str, ...], str]]:
     """The (full path, local name) pairs a `use` tree binds; a glob binds the name `*`."""
-    toks, pos = [], 0
-    while (m := TOKEN.match(tree, pos)) and m.end() > pos:
-        toks.append(m.group(1))
-        pos = m.end()
-    out: list[tuple[tuple[str, ...], str]] = []
-    i = 0
+    tree = re.sub(r"\s+", " ", tree).strip()
+    tree = re.sub(r" ?(::|[{},]) ?", r"\1", tree).lstrip(":")
+    # Groups expand from the innermost out: `a::{b, c::{d}}` is `a::b,a::c::d`.
+    while (m := GROUP.search(tree)) is not None:
+        items = [i for i in m.group(2).split(",") if i]
+        tree = tree[: m.start()] + ",".join(m.group(1) + i for i in items) + tree[m.end() :]
+    return [binding(item) for item in tree.split(",") if item]
 
-    def tree_at(prefix: tuple[str, ...]) -> None:
-        nonlocal i
-        path = prefix
-        while i < len(toks):
-            t = toks[i]
-            if t == "::":
-                i += 1
-            elif t == "{":
-                i += 1
-                while i < len(toks) and toks[i] != "}":
-                    if toks[i] == ",":
-                        i += 1
-                    else:
-                        tree_at(path)
-                i += 1
-                return
-            elif t == "*":
-                i += 1
-                out.append((path, "*"))
-                return
-            elif t in (",", "}"):
-                break
-            else:
-                i += 1
-                if t == "as" and i < len(toks):
-                    i += 1
-                    bind(path, toks[i - 1])
-                    return
-                path = path + (t,)
-        bind(path, None)
 
-    def bind(path: tuple[str, ...], alias: str | None) -> None:
-        if path and path[-1] == "self":
-            path = path[:-1]
-        if path:
-            out.append((path, alias or path[-1]))
-
-    tree_at(())
-    return out
+def binding(item: str) -> tuple[tuple[str, ...], str]:
+    """One expanded use item: `a::b`, `a::b as c`, `a::self` or `a::*`."""
+    path, _, alias = item.partition(" as ")
+    segs = tuple(s for s in path.split("::") if s)
+    if segs and segs[-1] == "self":
+        segs = segs[:-1]
+    if segs and segs[-1] == "*":
+        return segs[:-1], "*"
+    return segs, alias or (segs[-1] if segs else "")
 
 
 def banned(path: tuple[str, ...]) -> bool:
@@ -161,38 +111,54 @@ def banned(path: tuple[str, ...]) -> bool:
 
 def imports_sleep(path: tuple[str, ...], name: str) -> bool:
     """Whether `use path` (bound as `name`) brings a banned function into scope."""
-    if name == "*":
-        return path in BANNED
-    return banned(path)
+    return path in BANNED if name == "*" else banned(path)
 
 
-def check_source(rel: str, src: str) -> list[str]:
-    code = strip(src)
-    line_of = lambda pos: code.count("\n", 0, pos) + 1  # noqa: E731
-    found: list[tuple[int, str]] = []
-
-    aliases: dict[str, tuple[str, ...]] = {}
-    use_spans = []
+def scan_uses(code: str):
+    """The imports of a sleep (position, what), the other names `use` binds, and the `use`s'
+    spans."""
+    found, aliases, spans = [], {}, []
     for m in USE.finditer(code):
-        use_spans.append((m.start(), m.end()))
+        spans.append(range(m.start(), m.end()))
         for path, name in use_bindings(m.group(1)):
             if imports_sleep(path, name):
                 what = "::".join(path) + ("::*" if name == "*" else "")
-                found.append((line_of(m.start()), f"imports `{what}`"))
-            elif name not in ("*", "_"):
+                found.append((m.start(), f"imports `{what}`"))
+            elif name not in ("*", "_", ""):
                 aliases[name] = path
+    return found, aliases, spans
 
+
+def names_sleep(segs: tuple[str, ...], aliases: dict[str, tuple[str, ...]]) -> str | None:
+    """The banned function a path names, through the file's `use` aliases."""
+    full = aliases.get(segs[0], segs[:1]) + segs[1:]
+    hit = next((full[:k] for k in range(2, len(full) + 1) if banned(full[:k])), None)
+    return f"calls `{'::'.join(hit)}`" if hit else None
+
+
+def check_source(rel: str, src: str) -> list[str]:
+    code = join_paths(strip(src))
+    found, aliases, spans = scan_uses(code)
     for m in PATH.finditer(code):
-        if any(a <= m.start() < b for a, b in use_spans):
-            continue
-        segs = tuple(s for s in re.sub(r"\s+", "", m.group(0)).split("::") if s)
-        full = aliases.get(segs[0], segs[:1]) + segs[1:]
-        for k in range(2, len(full) + 1):
-            if banned(full[:k]):
-                found.append((line_of(m.start()), f"calls `{'::'.join(full[:k])}`"))
-                break
+        what = None
+        if not any(m.start() in s for s in spans):
+            what = names_sleep(tuple(s for s in m.group(0).split("::") if s), aliases)
+        if what:
+            found.append((m.start(), what))
+    lines = sorted({(code.count("\n", 0, pos) + 1, what) for pos, what in found})
+    return [f"{rel}:{line}: {what}" for line, what in lines]
 
-    return [f"{rel}:{line}: {what}" for line, what in sorted(set(found))]
+
+def report(problems: list[str]) -> None:
+    annotate = os.environ.get("GITHUB_ACTIONS") == "true"
+    for p in problems:
+        if annotate:
+            file, line, what = p.split(":", 2)
+            print(f"::error file={file},line={line}::direct wall-clock sleep: {what.strip()}. {HINT}")
+        print(f"{p}: direct wall-clock sleep in a core integration test. {HINT}")
+    if problems:
+        allowed = ", ".join(map(str, ALLOWED))
+        print(f"{len(problems)} direct sleep(s) in {TESTS}/ (only {allowed} may sleep)")
 
 
 def main(argv: list[str]) -> int:
@@ -200,18 +166,10 @@ def main(argv: list[str]) -> int:
     problems: list[str] = []
     for path in sorted((root / TESTS).rglob("*.rs")):
         rel = path.relative_to(root)
-        if rel in ALLOWED:
-            continue
-        problems += check_source(str(rel), path.read_text(encoding="utf-8"))
-    for p in problems:
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            file, line, what = p.split(":", 2)
-            print(f"::error file={file},line={line}::direct wall-clock sleep: {what.strip()}. {HINT}")
-        print(f"{p}: direct wall-clock sleep in a core integration test. {HINT}")
-    if problems:
-        print(f"{len(problems)} direct sleep(s) in {TESTS}/ (only {', '.join(map(str, ALLOWED))} may sleep)")
-        return 1
-    return 0
+        if rel not in ALLOWED:
+            problems += check_source(str(rel), path.read_text(encoding="utf-8"))
+    report(problems)
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
