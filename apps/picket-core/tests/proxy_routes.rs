@@ -1,0 +1,271 @@
+//! #66 on core: the DNS clients core runs itself follow their upstream group's route, against
+//! local benign fixtures (DoH servers and SOCKS5, HTTP and HTTPS CONNECT forwarders on loopback).
+//!
+//! - Core's resolver dials its group's DoH member through the group's proxy: a direct feed
+//!   provider's downloads resolve their host through it. With the proxy offline the lookup
+//!   fails and nothing asks the member directly.
+//! - A `dns` lookup provider asks its group's member through the group's HTTPS proxy.
+//! - The DNSSEC audit asks through its group's proxy with the credentials as they are now.
+
+use crate::common;
+
+use base64::Engine;
+use common::bundles::{get, put_entity};
+use common::edge::eventually;
+use common::proxy::{Kind, PROXY_NAME, Proxy, basic};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
+use picket_core::config::model::EntityKind;
+use picket_core::config::{Actor, Op};
+use picket_core::modules::download::testkit::{Reply, TestServer};
+use picket_lookup::{AsyncOptions, AsyncResult};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+/// A DoH server for `tls_name` answering every A query with 127.0.0.1, its CA as PEM.
+async fn doh(tls_name: &str) -> (TestServer, String) {
+    let srv = TestServer::start(&[tls_name], move |request| {
+        let query = Message::from_vec(&request.body).unwrap();
+        let question = query.queries.first().unwrap();
+        let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
+        reply.metadata.recursion_desired = true;
+        reply.metadata.recursion_available = true;
+        reply.add_query(question.clone());
+        if question.query_type() == RecordType::A {
+            reply.add_answer(Record::from_rdata(question.name().clone(), 30, RData::A(A([127, 0, 0, 1].into()))));
+        }
+        Reply::ok(reply.to_vec().unwrap()).header("content-type", "application/dns-message")
+    })
+    .await;
+    let pem = pem_of(&srv.root_der);
+    (srv, pem)
+}
+
+fn pem_of(der: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n")
+}
+
+/// The A queries for `name` a DoH server was asked.
+fn asked(srv: &TestServer, name: &str) -> usize {
+    srv.seen()
+        .iter()
+        .filter(|s| {
+            Message::from_vec(&s.body).is_ok_and(|m| {
+                m.queries
+                    .iter()
+                    .any(|q| q.name().to_string().trim_end_matches('.') == name && q.query_type() == RecordType::A)
+            })
+        })
+        .count()
+}
+
+async fn send(c: &common::Core, method: Method, path: &str, body: Value) {
+    let r = common::feeds::ui(c, method, path).json(&body).send().await.unwrap();
+    assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
+}
+
+async fn count(c: &common::Core, sql: &'static str, id: &str) -> i64 {
+    let id = id.to_string();
+    c.state
+        .db
+        .read(move |db| Ok::<_, anyhow::Error>(db.query_row(sql, [&id], |r| r.get(0))?))
+        .await
+        .unwrap()
+}
+
+async fn accepted_runs(c: &common::Core, feed: &str) -> i64 {
+    count(c, "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'", feed).await
+}
+
+async fn checks(c: &common::Core, provider: &str) -> i64 {
+    count(c, "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1", provider).await
+}
+
+async fn provider(c: &common::Core, id: &str, host: &str) {
+    let r = common::feeds::ui(c, Method::POST, "/feed-providers")
+        .json(&json!({"id": id, "name": id, "module": "http", "config": {"url": format!("https://{host}/{id}.txt")},
+                      "files": [{"match": "response", "feed": {"format": "plain"}}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+}
+
+fn options() -> picket_core::run::StartOptions {
+    picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        ..Default::default()
+    }
+}
+
+/// Core's resolver group with a SOCKS5 route: a direct feed provider's host resolves through the
+/// group's DoH member, dialed through the proxy to the member's address; with the proxy offline
+/// a new name fails to resolve and the member isn't asked directly. A rotated proxy credential
+/// is a new route, so core's resolver is built again.
+#[tokio::test(flavor = "multi_thread")]
+async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
+    let lists = TestServer::start(&["lists.example", "other.example"], |_| Reply::ok("a.example\n")).await;
+    let (member, member_ca) = doh("resolver.example").await;
+    let socks = Proxy::start(Kind::Socks5).await;
+    let mut feed_http = lists.http_options();
+    // Only the group's member can say where the lists are.
+    feed_http.resolve.clear();
+    feed_http.test_dns_port = lists.addr.port();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions { feed_http, ..options() },
+    )
+    .await;
+    send(&c, Method::PUT, "/secrets/relay_pw", json!({"value": "pw-1"})).await;
+    send(&c, Method::POST, "/trust-stores", json!({"id": "member-ca", "name": "Member CA", "pem": member_ca})).await;
+    send(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "socks5",
+        "address": socks.addr.to_string(),
+        "authentication": {"username": "core", "password_secret": "${secret:relay_pw}"}}))
+    .await;
+    send(&c, Method::POST, "/upstreams", json!({"id": "doh-1", "name": "doh-1", "protocol": "doh",
+        "ip": member.addr.ip(), "port": member.addr.port(), "tls_host": "resolver.example", "path": "/dns-query",
+        "trust_store": "member-ca", "operator": "member"}))
+    .await;
+    send(&c, Method::POST, "/upstream-groups", json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["doh-1"],
+        "strategy": "failover", "proxy": "relay"}))
+    .await;
+    send(&c, Method::PUT, "/settings", json!({"resolver": {"group": "core-dns"}})).await;
+    let (_, view) = get(&c, "/upstream-groups/core-dns/resolved").await;
+    assert_eq!(view["effective"]["proxy"], "relay", "{view}");
+    let route = c.state.config.core_resolver().and_then(|g| g.route).expect("its route");
+    assert_eq!(route.proxy, "relay");
+    assert!(route.dialer.is_some(), "core's clients dial through it");
+
+    provider(&c, "p1", "lists.example").await;
+    assert!(eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await, "the download");
+    assert!(asked(&member, "lists.example") >= 1, "the member resolved the host");
+    assert!(
+        socks.tunnels().contains(&member.addr.to_string()),
+        "through the proxy, to the member's address: {:?}",
+        socks.tunnels()
+    );
+    assert!(socks.auths().iter().all(|a| *a == basic("core", "pw-1")), "{:?}", socks.auths());
+
+    // A rotated password is a new route: the clients built for the old one are built again.
+    send(&c, Method::PUT, "/secrets/relay_pw", json!({"value": "pw-2"})).await;
+    let rotated = c.state.config.core_resolver().and_then(|g| g.route).expect("its route");
+    assert_ne!(rotated, route, "a new route for the rotated credential");
+
+    // The proxy goes offline; the member stays reachable directly.
+    socks.offline().await;
+    let before = member.seen().len();
+    provider(&c, "p2", "other.example").await;
+    assert!(eventually(|| async { checks(&c, "p2").await >= 1 && !c.state.feeds.is_checking("p2") }).await);
+    assert_eq!(accepted_runs(&c, "p2").await, 0, "no download without the route's answer");
+    assert_eq!(member.seen().len(), before, "nothing asked the member directly");
+}
+
+/// A `dns` lookup provider asks its group's member through the group's HTTPS proxy (the proxy's
+/// own certificate checked against its trust store, the member's inside the tunnel against the
+/// member's). With the proxy offline its lookups fail and nothing reaches the member directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dns_provider_asks_its_group_through_the_groups_proxy() {
+    let (member, member_ca) = doh("verdicts.example").await;
+    let https = Proxy::start(Kind::Https).await;
+    let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), options()).await;
+    c.state.clock.pin(true);
+    for (id, pem) in [("member-ca", &member_ca), ("proxy-ca", &https.pem)] {
+        send(&c, Method::POST, "/trust-stores", json!({"id": id, "name": id, "pem": pem, "mozilla_roots": false})).await;
+    }
+    send(&c, Method::POST, "/proxies", json!({"id": "tls-relay", "name": "TLS relay", "protocol": "https",
+        "address": https.addr.to_string(), "tls_server_name": PROXY_NAME, "trust_store": "proxy-ca"}))
+    .await;
+    put_entity(&c, "upstreams", "v1", json!({"id": "v1", "name": "v1", "protocol": "doh", "ip": member.addr.ip(),
+        "port": member.addr.port(), "tls_host": "verdicts.example", "path": "/dns-query", "trust_store": "member-ca",
+        "operator": "verdicts"}))
+    .await;
+    put_entity(&c, "upstream-groups", "verdicts", json!({"id": "verdicts", "name": "Verdicts", "upstreams": ["v1"],
+        "proxy": "tls-relay"}))
+    .await;
+    c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Create(json!({"id": "filter", "name": "Filter", "module": "dns",
+                "config": {"servers": {"group": "verdicts"}}, "recheck": {"enabled": false}})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+
+    let filter = c.state.lookups.client("filter").expect("core runs the provider");
+    let a = filter.lookup_async("routed.example", AsyncOptions::default()).await;
+    assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+    assert!(asked(&member, "routed.example") >= 1);
+    assert!(https.tunnels().contains(&member.addr.to_string()), "{:?}", https.tunnels());
+
+    https.offline().await;
+    let before = member.seen().len();
+    let a = filter.lookup_async("offline.example", AsyncOptions::default()).await;
+    assert!(!matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+    assert_eq!(member.seen().len(), before, "nothing asked the member directly");
+}
+
+/// #66: the DNSSEC audit asks its group's members through the group's proxy with the proxy's
+/// credentials as they are now: a rotated password reaches the next query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation() {
+    let (member, member_ca) = doh("audit.example").await;
+    let relay = Proxy::start(Kind::Http).await;
+    relay.require_basic("audit-user", "pw-1");
+    let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), options()).await;
+    send(&c, Method::PUT, "/secrets/audit_pw", json!({"value": "pw-1"})).await;
+    send(&c, Method::POST, "/trust-stores", json!({"id": "member-ca", "name": "Member CA", "pem": member_ca,
+        "mozilla_roots": false}))
+    .await;
+    send(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": relay.addr.to_string(),
+        "authentication": {"username": "audit-user", "password_secret": "${secret:audit_pw}"}}))
+    .await;
+    put_entity(&c, "upstreams", "a1", json!({"id": "a1", "name": "a1", "protocol": "doh", "ip": member.addr.ip(),
+        "port": member.addr.port(), "tls_host": "audit.example", "path": "/dns-query", "trust_store": "member-ca",
+        "operator": "audit"}))
+    .await;
+    put_entity(&c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["a1"],
+        "proxy": "relay"}))
+    .await;
+    send(&c, Method::PUT, "/settings", json!({"dnssec": {"group": "audit"}})).await;
+    let group = c.state.config.refs().dnssec.clone().expect("the audit's group");
+    assert_eq!(group.members.first().expect("its member").route(), "relay");
+    use picket_core::dnssec::validator::ChainResolver as _;
+    let resolver = picket_core::dnssec::resolver::GroupResolver::new(std::sync::Arc::downgrade(&c.state));
+    let audit = |name: &'static str| {
+        let r = &resolver;
+        async move {
+            let a = r.query(&Name::from_ascii(name).unwrap(), RecordType::A).await.expect("an answer");
+            assert!(!Message::from_vec(&a).unwrap().answers.is_empty());
+        }
+    };
+    audit("one.example.").await;
+    assert_eq!(relay.tunnels(), [member.addr.to_string()], "to the member's address");
+    assert_eq!(relay.auths(), [basic("audit-user", "pw-1")]);
+
+    // A rotation: the proxy takes the new password only, and the next query sends it.
+    relay.require_basic("audit-user", "pw-2");
+    send(&c, Method::PUT, "/secrets/audit_pw", json!({"value": "pw-2"})).await;
+    audit("two.example.").await;
+    assert_eq!(relay.auths().last(), Some(&basic("audit-user", "pw-2")));
+    assert_eq!(asked(&member, "two.example"), 1);
+    // A direct client with the same member asks it directly, never through the proxy.
+    let direct = picket_lookup::DnsServer {
+        proxy: None,
+        ..group.members[0].server.clone()
+    };
+    let client = c.state.dnssec.group.client().expect("core's client");
+    let mut q = Message::new(7, MessageType::Query, OpCode::Query);
+    q.add_query(Query::query(Name::from_ascii("three.example.").unwrap(), RecordType::A));
+    let tunnels = relay.tunnels().len();
+    client
+        .query(&direct, &q.to_vec().unwrap(), std::time::Duration::from_secs(5))
+        .await
+        .expect("an answer");
+    assert_eq!(relay.tunnels().len(), tunnels, "a direct server isn't routed");
+}

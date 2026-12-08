@@ -2185,6 +2185,7 @@ dependencies = [
  "picket-download",
  "picket-download-alphamountain",
  "picket-lookup",
+ "picket-proxy",
  "picket-rules",
  "picket-schedule",
  "picket-wire",

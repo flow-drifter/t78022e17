@@ -238,12 +238,16 @@ pub fn edge_groups(model: &Model) -> BTreeSet<String> {
     groups
 }
 
-/// The proxies every edge routes through (#66): its groups' routes. Every edge renders every
-/// profile, so the set is the same for each edge.
+/// The proxies every edge routes through (#66): its groups' routes, and those of the groups its
+/// `dns` lookup providers ask. Every edge renders every profile, so the set is the same for each
+/// edge.
 pub fn edge_proxies(model: &Model) -> BTreeSet<String> {
     edge_groups(model)
-        .iter()
-        .filter_map(|g| model.upstream_groups.get(g)?.proxy.clone())
+        .into_iter()
+        .chain(sync_providers(model).iter().filter_map(|p| {
+            crate::config::shared::lookup_group(model.lookup_providers.get(p)?).map(str::to_owned)
+        }))
+        .filter_map(|g| model.upstream_groups.get(&g)?.proxy.clone())
         .collect()
 }
 
@@ -530,6 +534,13 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     settings: lp.settings.clone(),
                 },
             );
+            // A `dns` provider's servers dial through their group's route (#66).
+            if let Some(p) = crate::config::shared::lookup_group(lp)
+                .and_then(|g| model.upstream_groups.get(g)?.proxy.as_ref())
+                .and_then(|p| model.proxies.get(p))
+            {
+                cfg.proxies.insert(p.id.clone(), edge_proxy(model, p));
+            }
             match state.verdict_set_heads.get(pid) {
                 Some(h) => {
                     verdict_sets.insert(pid.clone(), h.clone());
@@ -1365,6 +1376,44 @@ mod tests {
         let r = render(&m, "e-01", &s).unwrap();
         assert!(r.config.proxies.is_empty());
         assert!(!r.secrets.contains_key("proxy_pw"));
+    }
+
+    /// #66: a `dns` provider's servers carry their group's route, and the edge gets that proxy
+    /// (its credentials in the envelope), though no profile forwards through the group.
+    #[test]
+    fn a_dns_providers_group_route_goes_to_the_edge() {
+        use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol};
+        let mut m = model();
+        m.proxies.insert(
+            "relay".into(),
+            ProxyDef {
+                id: "relay".into(),
+                name: "relay".into(),
+                protocol: ProxyProtocol::Http,
+                tls_server_name: None,
+                address: "192.0.2.10:3128".parse().unwrap(),
+                authentication: Some(ProxyAuth::PlainUsername {
+                    username: "edge".into(),
+                    password_secret: "relay_pw".into(),
+                }),
+                trust_store: None,
+            },
+        );
+        m.upstream_groups.get_mut("quad9").unwrap().proxy = Some("relay".into());
+        let dns = m.lookup_providers.get_mut("am-rt").unwrap();
+        dns.module = picket_lookup::modules::dns::ID.into();
+        dns.config = serde_json::json!({"servers": {"group": "quad9"}});
+        let mut s = state();
+        s.secrets.insert("relay_pw".into(), value("pw", "r-1"));
+        let r = render(&m, "e-01", &s).unwrap();
+        let servers = &r.config.lookup_providers["am-rt"].config["servers"];
+        assert!(
+            servers.as_array().unwrap().iter().all(|v| v["proxy"] == "relay"),
+            "{servers}"
+        );
+        assert!(r.config.proxies.contains_key("relay"));
+        assert!(r.secrets.contains_key("relay_pw"));
+        assert!(edge_proxies(&m).contains("relay"));
     }
 
     #[test]

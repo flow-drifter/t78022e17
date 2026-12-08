@@ -2449,6 +2449,7 @@ dependencies = [
  "picket-download-alphamountain",
  "picket-edge",
  "picket-lookup",
+ "picket-proxy",
  "picket-rules",
  "picket-schedule",
  "picket-wire",

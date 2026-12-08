@@ -284,6 +284,7 @@ impl LookupModule for Module {
                             mozilla_roots: false,
                             path: None,
                             upstream: None,
+                            proxy: None,
                         }]),
                         transport: picket_api::edge_config::UpstreamProtocol::Dot,
                         ..r

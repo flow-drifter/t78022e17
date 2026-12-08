@@ -43,13 +43,28 @@ use crate::logs::{LogProducer, placeholder_header};
 /// Most DNS servers one provider keeps transports for (providers.md §5: 1–8 servers).
 const MAX_SERVERS: usize = 16;
 
-/// A provider's DNS server client: the upstream transports, one per server it names.
-#[derive(Default)]
+/// A provider's DNS server client: the upstream transports, one per server it names. A server
+/// with a proxy (a member of a routed group, #66) is dialed through the edge's route for it
+/// ([`super::upstream::route`]); a proxy the config lacks fails the query, never goes direct.
 pub struct EdgeDnsClient {
-    transports: Mutex<HashMap<Endpoint, Arc<Transport>>>,
+    names: Arc<UpstreamNames>,
+    transports: Mutex<HashMap<(Endpoint, Option<String>), Transported>>,
+}
+
+/// A server's transport and the route it was built on.
+struct Transported {
+    route: Option<Arc<super::upstream::route::Route>>,
+    transport: Arc<Transport>,
 }
 
 impl EdgeDnsClient {
+    pub fn new(names: Arc<UpstreamNames>) -> Self {
+        Self {
+            names,
+            transports: Mutex::new(HashMap::new()),
+        }
+    }
+
     fn transport(&self, server: &DnsServer) -> Result<Arc<Transport>, DnsClientError> {
         let ep = Endpoint {
             protocol: server.transport,
@@ -60,13 +75,34 @@ impl EdgeDnsClient {
             mozilla_roots: server.mozilla_roots,
             path: server.path.clone(),
         };
+        let route = match &server.proxy {
+            None => None,
+            Some(p) => Some(
+                self.names
+                    .route(p)
+                    .ok_or_else(|| DnsClientError::Connect(format!("proxy {p} isn't in the config")))?,
+            ),
+        };
+        let key = (ep, server.proxy.clone());
         let mut g = self.transports.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(t) = g.get(&ep) {
-            return Ok(Arc::clone(t));
+        // A proxy edited since is a new route: its transport is built again.
+        if let Some(t) = g.get(&key).filter(|t| match (&t.route, &route) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }) {
+            return Ok(Arc::clone(&t.transport));
         }
-        let t = Transport::new(&ep).map_err(|e| DnsClientError::Connect(crate::diag::cap_chain(&e)))?;
-        if g.len() < MAX_SERVERS {
-            g.insert(ep, Arc::clone(&t));
+        let t = Transport::routed(&key.0, route.clone())
+            .map_err(|e| DnsClientError::Connect(crate::diag::cap_chain(&e)))?;
+        if g.len() < MAX_SERVERS || g.contains_key(&key) {
+            g.insert(
+                key,
+                Transported {
+                    route,
+                    transport: Arc::clone(&t),
+                },
+            );
         }
         Ok(t)
     }
@@ -105,6 +141,11 @@ impl UpstreamNames {
             resolver: Weak::new(),
             group: ArcSwap::from_pointee(None),
         }
+    }
+
+    /// The edge's route through proxy `id` (#66), as the config in force has it.
+    pub fn route(&self, id: &str) -> Option<Arc<super::upstream::route::Route>> {
+        self.resolver.upgrade()?.pool.routes.get(id)
     }
 
     /// The A and AAAA addresses of `host` (A first).
@@ -193,7 +234,7 @@ impl EdgeConnections {
             made.insert(provider.to_owned(), Arc::downgrade(&http));
             Connections {
                 http,
-                dns: Arc::new(EdgeDnsClient::default()),
+                dns: Arc::new(EdgeDnsClient::new(Arc::clone(&me.names))),
             }
         })
     }
@@ -472,6 +513,36 @@ fn add_counters(a: &mut LookupMetrics, b: &LookupMetrics) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #66: a `dns` provider's server with a proxy the config doesn't define fails its query:
+    /// it is never asked directly.
+    #[tokio::test]
+    async fn a_server_through_an_unknown_proxy_fails_and_is_never_asked_directly() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = EdgeDnsClient::new(Arc::new(UpstreamNames::detached()));
+        let server = DnsServer {
+            transport: picket_api::edge_config::UpstreamProtocol::Dot,
+            ip: addr.ip(),
+            port: addr.port(),
+            tls_host: Some("dns.example".into()),
+            trust_store: None,
+            mozilla_roots: false,
+            path: None,
+            proxy: Some("relay".into()),
+        };
+        let q = vec![0u8; 12];
+        let err = client
+            .query(&server, &q, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DnsClientError::Connect(m) if m.contains("relay")),
+            "{err:?}"
+        );
+        let accepted = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(accepted.is_err(), "nothing connected to the server");
+    }
 
     #[test]
     fn retired_totals_are_added() {

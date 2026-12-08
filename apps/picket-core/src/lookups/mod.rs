@@ -442,6 +442,8 @@ fn lane_limit(p: &LookupProviderDef) -> usize {
 fn lookup_http_options(state: &AppState) -> crate::modules::download::client::HttpOptions {
     let mut o = state.feeds.base_http_options();
     o.resolver = state.config.core_resolver();
+    // A `dns` provider's servers dial through their group's route (#66).
+    o.dialer = Some(state.config.dialer());
     o.max_redirects = 0;
     o
 }
