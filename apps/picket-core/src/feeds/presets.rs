@@ -823,12 +823,18 @@ mod tests {
     #[test]
     fn presets_parse_and_validate() {
         let p = all();
-        assert_eq!(p.len(), 8);
+        assert_eq!(p.len(), 9);
         let mut m = crate::config::Model::default();
         let reg = crate::modules::download::builtin();
         let mut cats: Vec<(String, String)> = Vec::new();
         for x in p {
-            assert_eq!(x.bundle.as_deref(), Some("block-common"));
+            // The alert-only ET Open rules go in the IDS bundle (#316), every other preset blocks.
+            let bundle = if x.id == "emerging-threats-open-alerts" {
+                "ids-common"
+            } else {
+                "block-common"
+            };
+            assert_eq!(x.bundle.as_deref(), Some(bundle), "{}", x.id);
             match (&x.provider, &x.feed) {
                 (Some(pv), None) => {
                     // A provider inherits its preset's trigger (#70): never an SQS one, so an
@@ -883,6 +889,7 @@ mod tests {
             ("firehol:response", "security"),
             ("emerging-threats:rules/emerging-malware.rules", "security"),
             ("emerging-threats:rules/botcc.rules", "security"),
+            ("emerging-threats-alerts:rules/emerging-policy.rules", "security"),
             ("private-ipv4", "security"),
             ("private-ipv6", "security"),
             ("adguard:Filters/filter.txt", "privacy"),

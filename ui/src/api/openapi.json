@@ -2071,6 +2071,11 @@
             "const": "reference",
             "description": "Reference data for list safety checks. Core only.",
             "type": "string"
+          },
+          {
+            "const": "ids",
+            "description": "A Suricata rules file for a firewall's IDS (`/lists/<bundle>.rules`); compiles nothing,\nso it never blocks or allows. Core only.",
+            "type": "string"
           }
         ]
       },

@@ -52,6 +52,7 @@ export const BUNDLE_PURPOSE: Terms = {
   allow: { label: "Allow", help: "Names in this bundle are answered even if a block bundle lists them, for the profiles that use it.", mode: "enforcing" },
   lookup_scope: { label: "Lookup scope", help: "Names that decide which queries are sent to a lookup provider. Never blocks or allows by itself." },
   reference: { label: "Reference", help: "Well-known names to compare block lists against in list safety checks. Never blocks or allows.", mode: "observing" },
+  ids: { label: "IDS", help: "A Suricata rules file for a firewall's IDS, from the bundle's Suricata feeds. Never blocks or allows.", mode: "observing" },
 };
 
 /** A feed's category (`FeedDef.category`). */

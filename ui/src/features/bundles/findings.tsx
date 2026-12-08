@@ -168,6 +168,7 @@ function wording(bundle: BundleDef, used: number | null): { title: string; descr
       none: "No findings recorded.",
     };
   if (purpose === "lookup_scope") return { title: "Safety findings", description: "A lookup-scope bundle is not part of list safety checks.", none: "None: a lookup-scope bundle is not compared with anything." };
+  if (purpose === "ids") return { title: "Safety findings", description: "An IDS bundle blocks nothing, so it is not part of list safety checks.", none: "None: an IDS bundle is not compared with anything." };
   return {
     title: "Entries of this bundle with a safety finding",
     description: "Entries of this bundle's feeds that are also on a reference list (they still block), or that an allow bundle used beside it overrides (they do not block for those profiles).",
@@ -210,7 +211,7 @@ export function BundleFindings({ bundle }: { bundle: BundleDef }) {
               {purpose === "block" && <KindFilter counts={data.pages[0]?.counts} kind={kind} onKind={setKind} />}
               <FindingsList q={q} label={w.title} none={w.none} />
             </Panel>
-            {purpose !== "lookup_scope" && (
+            {purpose !== "lookup_scope" && purpose !== "ids" && (
               <Panel title="Whether the checks ran" description="Read beside the findings: a pair that was skipped or still waits has recorded nothing, so no findings there is not a clean result.">
                 <BundleSafetyChecks id={id} side={purpose === "block" ? "block" : "reference"} />
               </Panel>

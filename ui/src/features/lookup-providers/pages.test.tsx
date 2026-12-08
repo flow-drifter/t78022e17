@@ -436,6 +436,7 @@ describe("bundles in a lookup scope, and what names a bundle (unit)", () => {
     expect(scopeRefusal(b({ purpose: "allow", feeds: [{ feed: "f", tier: "cold" }] as BundleDef["feeds"] }))).toBeNull();
     expect(scopeRefusal(b({ feeds: [{ feed: "f", tier: "hot" }] as BundleDef["feeds"] }))).toBeNull();
     expect(scopeRefusal(b({ purpose: "reference" }))).toMatch(/safety-check bundle/);
+    expect(scopeRefusal(b({ purpose: "ids" }))).toMatch(/IDS bundle/);
     expect(scopeRefusal(b({ feeds: [{ feed: "f", tier: "cold" }] as BundleDef["feeds"] }))).toMatch(/part on disk/);
     expect(scopeRefusal(b({ hot_max_mib: 64, feeds: [{ feed: "f", tier: "auto" }] as BundleDef["feeds"] }))).toMatch(/part on disk/);
     expect(scopeRefusal(b({ hot_max_mib: null, feeds: [{ feed: "f", tier: "auto" }] as BundleDef["feeds"] }))).toBeNull();

@@ -46,6 +46,8 @@ describe("the bundle collection", () => {
     expect(row("Spare blocks")).toHaveTextContent("No profile: changes no reply");
     expect(row("Lookup exclusions")).toHaveTextContent("Lookup providers' scope");
     expect(row("Common warninglist")).toHaveTextContent("Safety checks");
+    expect(row("Common IDS rules")).toHaveTextContent("IDS");
+    expect(row("Common IDS rules")).toHaveTextContent("A firewall's IDS");
     expect(screen.getByRole("link", { name: /New bundle/ })).toHaveAttribute("href", "/new/bundle");
   });
 });

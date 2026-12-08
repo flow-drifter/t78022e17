@@ -342,6 +342,7 @@ fn action_of(s: &str) -> BundlePurpose {
         "allow" => BundlePurpose::Allow,
         "lookup_scope" => BundlePurpose::LookupScope,
         "reference" => BundlePurpose::Reference,
+        "ids" => BundlePurpose::Ids,
         _ => BundlePurpose::Block,
     }
 }

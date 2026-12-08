@@ -2,8 +2,8 @@
 //!
 //! - manual feeds `manual-allow`, `manual-block`, `manual-warn`, `lookup-exclude` (pre-loaded with
 //!   `||local^`, `||lan^`, `||arpa^`, `||home.arpa^`) and `canaries` (the three NXDOMAIN rewrites);
-//! - the scope bundle `lookup-exclude`; bundles `allow-common`, `block-common` and the warn bundle
-//!   `warn-common`;
+//! - the scope bundle `lookup-exclude`; bundles `allow-common`, `block-common`, the warn bundle
+//!   `warn-common` and the IDS bundle `ids-common` (no feeds until a preset adds some);
 //! - the upstream group `cloudflare` with its upstreams (edge.md §6), the DNSSEC audit's group by
 //!   default (`dnssec.group`, #72).
 
@@ -37,6 +37,7 @@ const SYSTEM_BUNDLES: &[(&str, BundlePurpose, &[&str])] = &[
         &["manual-block", "canaries"],
     ),
     ("warn-common", BundlePurpose::Reference, &["manual-warn"]),
+    ("ids-common", BundlePurpose::Ids, &[]),
 ];
 
 /// `lookup-exclude`'s pre-loaded file.
@@ -92,6 +93,7 @@ fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef 
         "allow-common" => "Common allows",
         "block-common" => "Common blocks",
         "warn-common" => "Common warninglist",
+        "ids-common" => "Common IDS rules",
         other => other,
     };
     BundleDef {

@@ -707,3 +707,35 @@ async fn suricata_rules_file() {
     let (_, st) = get(&c, "/bundles/sb/status").await;
     assert_eq!(st["rules_file"], Value::Null);
 }
+
+/// An IDS bundle (#316): `ids-common` serves its Suricata feeds' rules file but compiles nothing,
+/// so no rule of it blocks, allows or reaches an edge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ids_bundle_serves_rules_only() {
+    let c = core().await;
+    // As the alert-only preset's feeds: no DNS or IP rule kept.
+    manual_feed(
+        &c,
+        "et",
+        json!({"format": "suricata", "category": "security",
+            "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "ids-common",
+        json!({"id": "ids-common", "name": "Common IDS rules", "purpose": "ids", "feeds": [{"feed": "et"}]}),
+    )
+    .await;
+    let rules = "alert dns $HOME_NET any -> any any (msg:\"ET INFO x\"; dns.query; content:\"info.example\"; nocase; bsize:12; sid:1; rev:1;)";
+    save(&c, "et", rules).await;
+    build(&c, "ids-common").await;
+    let (_, st) = get(&c, "/bundles/ids-common/status").await;
+    assert_eq!(st["rules_file"], "/lists/ids-common.rules");
+    assert_eq!(st["head"], Value::Null, "no edge bundle: {st}");
+    assert_eq!(st["browser_list"], Value::Null);
+    let r = fetch(&c, "/lists/ids-common.rules", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.text().await.unwrap(), format!("# picket feed: et\n{rules}\n"));
+}

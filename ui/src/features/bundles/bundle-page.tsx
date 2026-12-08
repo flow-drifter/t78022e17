@@ -51,7 +51,7 @@ function useConsumers(id: string): Consumers {
 function BundleImpact({ bundle }: { bundle: BundleDef }) {
   const consumers = useConsumers(bundle.id ?? "");
   const purpose = bundle.purpose ?? "block";
-  if (purpose === "reference" || purpose === "lookup_scope")
+  if (purpose === "reference" || purpose === "lookup_scope" || purpose === "ids")
     return <ImpactNote title="What saving changes" lines={[`A ${label(BUNDLE_PURPOSE, purpose).toLowerCase()} bundle changes no reply by itself.`, "The bundle is rebuilt with the saved settings."]} />;
   const firstProfile = consumers.state === "known" ? consumers.items[0]?.params?.profileId : undefined;
   return (

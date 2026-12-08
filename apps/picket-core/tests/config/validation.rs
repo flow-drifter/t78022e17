@@ -451,6 +451,51 @@ fn tiers_only_on_block_bundles() {
     );
 }
 
+/// An IDS bundle (#316) only serves its rules file: no profile, trial or lookup scope names it,
+/// and the system one stays an IDS bundle.
+#[test]
+fn ids_bundles_never_block_or_allow() {
+    let mut c = Cfg::new();
+    for field in ["block", "allow"] {
+        refused(
+            c.create(
+                EntityKind::Profile,
+                json!({"id": "p", "name": "p", field: ["ids-common"]}),
+            ),
+            "wrong_action",
+        );
+    }
+    refused(
+        c.create(
+            EntityKind::Profile,
+            json!({"id": "p", "name": "p", "trial_bundles": ["ids-common"]}),
+        ),
+        "trial_not_block",
+    );
+    let mut lp = provider("lp");
+    lp["scope"] = json!({"include_bundles": ["ids-common"], "exclude_bundles": []});
+    refused(c.create(EntityKind::LookupProvider, lp), "scope_ids");
+    c.ok(EntityKind::Feed, feed("f"));
+    refused(
+        c.update(
+            EntityKind::Bundle,
+            "ids-common",
+            json!({"id": "ids-common", "name": "i", "purpose": "ids", "feeds": [{"feed": "f", "tier": "cold"}]}),
+        ),
+        "tier_not_block",
+    );
+    refused(
+        c.update(
+            EntityKind::Bundle,
+            "ids-common",
+            bundle("ids-common", "block", "f"),
+        ),
+        "system_action",
+    );
+    c.update(EntityKind::Bundle, "ids-common", bundle("ids-common", "ids", "f"))
+        .unwrap();
+}
+
 #[test]
 fn lookup_scopes() {
     let mut c = Cfg::new();

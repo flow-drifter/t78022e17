@@ -1219,6 +1219,9 @@ pub enum BundlePurpose {
     LookupScope,
     /// Reference data for list safety checks. Core only.
     Reference,
+    /// A Suricata rules file for a firewall's IDS (`/lists/<bundle>.rules`); compiles nothing,
+    /// so it never blocks or allows. Core only.
+    Ids,
 }
 
 impl BundlePurpose {
@@ -1228,6 +1231,7 @@ impl BundlePurpose {
             Self::Allow => "allow",
             Self::LookupScope => "lookup_scope",
             Self::Reference => "reference",
+            Self::Ids => "ids",
         }
     }
 }

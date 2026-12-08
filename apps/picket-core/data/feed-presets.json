@@ -102,6 +102,28 @@
     }
   },
   {
+    "id": "emerging-threats-open-alerts",
+    "title": "Emerging Threats Open (alerts)",
+    "description": "Proofpoint's ET Open Suricata rules that are useful IDS alerts but too noisy, or too prone to false positives, to block: info, policy, hunting, scan, Tor, web client, user agent and attack response rules. The feeds keep none of their DNS or IP rules, so nothing reaches an edge; the rules as written are served at /lists/ids-common.rules for a firewall's IDS.",
+    "bundle": "ids-common",
+    "provider": {
+      "id": "emerging-threats-alerts",
+      "name": "Emerging Threats Open (alerts)",
+      "module": "http",
+      "config": {"url": "https://rules.emergingthreats.net/open/suricata/emerging.rules.tar.gz", "archive": "tar"},
+      "files": [
+        {"match": "rules/emerging-info.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open info (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-policy.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open policy (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-hunting.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open hunting (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-scan.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open scans (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/tor.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open Tor (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-web_client.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open web client attacks (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-user_agents.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open user agents (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-attack_response.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open attack responses (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}}
+      ]
+    }
+  },
+  {
     "id": "private-ipv4",
     "title": "Private IPv4 (DNS rebinding)",
     "description": "Blocks public names that answer with private, loopback, link-local or CGNAT IPv4 addresses. Names in a profile's forward zones aren't filtered, so local names still resolve.",

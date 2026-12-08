@@ -159,12 +159,13 @@ impl Spec {
     }
 
     /// The rule types this bundle's edge (or core-only) compiled form takes: `scope` bundles count
-    /// only `dns` rules (bundles.md §1), browser rules never reach a compiled bundle.
+    /// only `dns` rules (bundles.md §1), browser rules never reach a compiled bundle, and an `ids`
+    /// bundle compiles none (it only serves its rules file).
     pub fn compiled_types(&self, m: &Member) -> Vec<RuleType> {
         m.types
             .iter()
             .copied()
-            .filter(|t| *t != RuleType::Browser)
+            .filter(|t| *t != RuleType::Browser && self.purpose != BundlePurpose::Ids)
             .filter(|t| self.purpose != BundlePurpose::LookupScope || *t == RuleType::Dns)
             .collect()
     }
@@ -184,8 +185,7 @@ impl Spec {
 
     /// True when some member's `browser` rules make a browser list (bundles.md §8).
     pub fn has_browser_list(&self) -> bool {
-        self.purpose != BundlePurpose::Reference
-            && self.purpose != BundlePurpose::LookupScope
+        matches!(self.purpose, BundlePurpose::Block | BundlePurpose::Allow)
             && self.members.iter().any(|m| m.takes(RuleType::Browser))
     }
 
@@ -218,7 +218,9 @@ pub fn rules_action(a: BundlePurpose) -> picket_rules::BundlePurpose {
     match a {
         BundlePurpose::Allow => picket_rules::BundlePurpose::Allow,
         BundlePurpose::LookupScope => picket_rules::BundlePurpose::LookupScope,
-        BundlePurpose::Block | BundlePurpose::Reference => picket_rules::BundlePurpose::Block,
+        BundlePurpose::Block | BundlePurpose::Reference | BundlePurpose::Ids => {
+            picket_rules::BundlePurpose::Block
+        }
     }
 }
 
@@ -336,6 +338,12 @@ mod tests {
         def.purpose = BundlePurpose::Reference;
         let w = Spec::of(&def, &m);
         assert!(!w.has_edge_bundle() && w.compiles());
+        // An IDS bundle only serves its rules file (#316): nothing compiles, nothing reaches an
+        // edge, no browser list.
+        def.purpose = BundlePurpose::Ids;
+        let i = Spec::of(&def, &m);
+        assert!(i.compiled_types(&i.members[0]).is_empty());
+        assert!(!i.has_edge_bundle() && !i.compiles() && !i.has_browser_list());
         assert_eq!(
             parse_runs(&runs_json(&Runs::from([("a".into(), 7)]))),
             Runs::from([("a".into(), 7)])
