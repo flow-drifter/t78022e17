@@ -165,7 +165,10 @@ impl StreamTransport {
     }
 
     fn current(&self) -> Option<Arc<Conn>> {
-        let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A tunnel opened with proxy credentials since rotated isn't reused.
         if let (Some(c), Some(r)) = (g.as_ref(), &self.route)
             && !c.opened.as_ref().is_some_and(|o| r.is_current(o))
