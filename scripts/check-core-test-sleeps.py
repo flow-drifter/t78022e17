@@ -55,8 +55,6 @@ USE = re.compile(r"\buse\b([^;]*);")
 # A run of identifiers and `::`, once the spaces around `::` are gone (`join_paths`): a path when
 # it has two or more segments (`path_segments`).
 WORDS = re.compile(r"[\w:]+")
-# The innermost `prefix::{a, b}` of a use tree.
-GROUP = re.compile(r"([\w:]*)\{([^{}]*)\}")
 
 
 def strip(src: str) -> str:
@@ -98,10 +96,15 @@ def use_bindings(tree: str) -> list[tuple[tuple[str, ...], str]]:
     """The (full path, local name) pairs a `use` tree binds; a glob binds the name `*`."""
     tree = re.sub(r"\s+", " ", tree).strip()
     tree = re.sub(r" ?(::|[{},]) ?", r"\1", tree).lstrip(":")
-    # Groups expand from the innermost out: `a::{b, c::{d}}` is `a::b,a::c::d`.
-    while (m := GROUP.search(tree)) is not None:
-        items = [i for i in m.group(2).split(",") if i]
-        tree = tree[: m.start()] + ",".join(m.group(1) + i for i in items) + tree[m.end() :]
+    # Groups expand from the innermost out: `a::{b, c::{d}}` is `a::b,a::c::d`. The first `}`
+    # closes the last `{` before it; that group's prefix is the path right before the `{`.
+    while (close := tree.find("}")) >= 0:
+        opening = tree.rfind("{", 0, close)
+        start = opening
+        while start > 0 and (tree[start - 1].isalnum() or tree[start - 1] in "_:"):
+            start -= 1
+        prefix, items = tree[start:opening], tree[opening + 1 : close].split(",")
+        tree = tree[:start] + ",".join(prefix + i for i in items if i) + tree[close + 1 :]
     return [binding(item) for item in tree.split(",") if item]
 
 
