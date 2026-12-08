@@ -476,6 +476,8 @@ async fn start_opened(
     // Trust store certificates' expiry (core.md §9): at start, after each configuration change
     // and daily.
     crate::config::trust::spawn_expiry_watch(state.clone());
+    // `proxy_unreachable` from what core's connections through a proxy find (#66).
+    crate::config::routes::spawn_reach_alerts(state.clone());
     crate::metrics::spawn_core_sampler(state.clone());
     // Blob files a stopped run wrote and never registered, before anything writes blobs.
     match crate::blobs::sweep_unregistered(&state.db, &state.data_dir, state.dir_lock.clone()).await {

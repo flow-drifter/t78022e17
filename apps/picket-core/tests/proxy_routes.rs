@@ -152,6 +152,18 @@ async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
     let rotated = c.state.config.core_resolver().and_then(|g| g.route).expect("its route");
     assert_ne!(rotated, route, "a new route for the rotated credential");
 
+    // Core runs its resolver: the proxy can't leave core out of where it can be reached.
+    let r = common::feeds::ui(&c, Method::PUT, "/proxies/relay")
+        .json(&json!({"id": "relay", "name": "Relay", "protocol": "socks5", "address": socks.addr.to_string(),
+            "authentication": {"username": "core", "password_secret": "${secret:relay_pw}"},
+            "reachable_from": {"core": false, "edges": "all"}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
+    let text = r.text().await.unwrap();
+    assert!(text.contains("proxy_unreachable_from") && text.contains("relay"), "{text}");
+
     // The proxy goes offline; the member stays reachable directly.
     socks.offline().await;
     let before = member.seen().len();
@@ -159,6 +171,26 @@ async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
     assert!(eventually(|| async { checks(&c, "p2").await >= 1 && !c.state.feeds.is_checking("p2") }).await);
     assert_eq!(accepted_runs(&c, "p2").await, 0, "no download without the route's answer");
     assert_eq!(member.seen().len(), before, "nothing asked the member directly");
+    // Core couldn't reach the proxy: its alert names it.
+    assert!(
+        eventually(|| async { alert_open(&c, "proxy_unreachable:relay").await }).await,
+        "core raises proxy_unreachable"
+    );
+    // Deleting the proxy resolves it (its consumers move to a direct group first).
+    send(&c, Method::PUT, "/settings", json!({"resolver": "system"})).await;
+    send(&c, Method::PUT, "/upstream-groups/core-dns", json!({"id": "core-dns", "name": "Core DNS",
+        "upstreams": ["doh-1"], "strategy": "failover"}))
+    .await;
+    let r = common::feeds::ui(&c, Method::DELETE, "/proxies/relay").send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    assert!(
+        eventually(|| async { !alert_open(&c, "proxy_unreachable:relay").await }).await,
+        "a deleted proxy's alert ends"
+    );
+}
+
+async fn alert_open(c: &common::Core, key: &str) -> bool {
+    count(c, "SELECT count(*) FROM alerts WHERE dedupe_key = ?1 AND state = 'open'", key).await > 0
 }
 
 /// A `dns` lookup provider asks its group's member through the group's HTTPS proxy (the proxy's

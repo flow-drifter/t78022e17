@@ -414,6 +414,63 @@ pub enum ProxyProtocol {
     Https,
 }
 
+/// Where a proxy can be reached from (#66): core, every edge, or listed edges, in any
+/// combination. A consumer that runs somewhere outside it can't be saved with the proxy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReachableFrom {
+    /// Core reaches it (feed providers, core's lookups and DNS clients); default true.
+    #[serde(default = "reachable_from_core")]
+    pub core: bool,
+    /// The edges that reach it: `"all"`, or a list of edge ids (empty: none).
+    #[serde(default)]
+    pub edges: EdgeSet,
+}
+
+fn reachable_from_core() -> bool {
+    true
+}
+
+impl Default for ReachableFrom {
+    /// Core alone: feed providers on core were the only users of proxies before #66.
+    fn default() -> Self {
+        Self {
+            core: true,
+            edges: EdgeSet::default(),
+        }
+    }
+}
+
+impl ReachableFrom {
+    pub fn reaches_edge(&self, edge: &str) -> bool {
+        match &self.edges {
+            EdgeSet::All(_) => true,
+            EdgeSet::Listed(ids) => ids.iter().any(|e| e == edge),
+        }
+    }
+}
+
+/// Every edge (`"all"`), or the listed edge ids.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum EdgeSet {
+    All(AllEdges),
+    Listed(Vec<String>),
+}
+
+impl Default for EdgeSet {
+    fn default() -> Self {
+        Self::Listed(vec![])
+    }
+}
+
+/// `"all"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AllEdges {
+    All,
+}
+
 /// A named outbound proxy. A literal address bootstraps without DNS.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -436,6 +493,10 @@ pub struct ProxyDef {
     /// destination inside its tunnel. Omit for the public roots (Mozilla's list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
+    /// Where it can be reached from (#66); default core alone. A save that would run it
+    /// somewhere outside this is refused.
+    #[serde(default)]
+    pub reachable_from: ReachableFrom,
 }
 
 fn proxy_address<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::net::SocketAddr, D::Error> {

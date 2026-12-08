@@ -102,6 +102,14 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
     effect: "The edge's process was killed because memory ran out, so the edge answered nothing until it restarted. It names the configuration it was activating, if any.",
     next: "After three such kills during the same configuration and bundle versions the edge stops trying them and keeps filtering with what it ran before; a smaller bundle budget, or fewer bundles, lets it try again.",
   },
+  proxy_unreachable: {
+    effect: "Core cannot connect to a proxy its resolver, the cross-check, the DNSSEC audit or a DNS lookup provider routes through. Those fail on core; nothing connects directly instead.",
+    next: "Check that the proxy can be reached from core, and that its Reachable from setting includes core.",
+  },
+  edge_proxy_unreachable: {
+    effect: "The edge cannot connect to a proxy its upstream groups or lookup providers route through. Those fail on that edge; nothing connects directly instead.",
+    next: "Check that the proxy can be reached from the edge, and that its Reachable from setting lists the edge.",
+  },
   edge_cold_unchecked: { effect: "The edge could not read part of a bundle from its disk, so names only that part blocks were let through until the read works again." },
   edge_page_file_refetched: { effect: "The edge could not read or verify a page file used by a bundle or verdict set." },
   edge_panic: { effect: "A task on the edge failed with an internal error. The alert names the task: a query's failure answers that query with an error; other tasks restart, or stop the edge if it cannot run without them. The edge's status shows whether it is running." },

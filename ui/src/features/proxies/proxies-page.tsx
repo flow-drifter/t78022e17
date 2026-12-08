@@ -28,6 +28,18 @@ function UserLink({ u }: Readonly<{ u: ProxyUser }>) {
   return <Link to="/lookup-providers/$providerId" params={{ providerId: u.id }} className={cls}>{text}</Link>;
 }
 
+/** Where a proxy can be reached from, in words (#66). */
+export function reachWords(p: ProxyDef): string {
+  const r = p.reachable_from;
+  const core = r?.core ?? true;
+  const listed = Array.isArray(r?.edges) ? r.edges.length : 0;
+  let edges = "";
+  if (r?.edges === "all") edges = "every edge";
+  else if (listed === 1) edges = "1 edge";
+  else if (listed > 1) edges = `${listed} edges`;
+  return [core ? "core" : "", edges].filter(Boolean).join(" and ") || "nowhere";
+}
+
 interface ProxyActions {
   consumers: (id: string) => ProxyUser[] | undefined;
   usageUnavailable: boolean;
@@ -42,6 +54,7 @@ function proxyColumns({ consumers, usageUnavailable, edit, remove, deleting }: P
     { id: "protocol", header: "Protocol", priority: "detail", cell: (p) => (p.protocol ?? "socks5").toUpperCase() },
     { id: "address", header: "Address", priority: "detail", cell: (p) => <><code>{p.address}</code>{p.tls_server_name && <div className="text-small text-muted-foreground">TLS name · <SafeText>{p.tls_server_name}</SafeText></div>}</> },
     { id: "auth", header: "Authentication", priority: "detail", cell: (p) => p.authentication ? "Username and password" : "None" },
+    { id: "reach", header: "Reachable from", priority: "detail", cell: (p) => reachWords(p) },
     { id: "users", header: "Used by", priority: "detail", cell: (p) => {
       const users = consumers(p.id);
       if (!users) return usageUnavailable ? "Unavailable" : "Loading…";

@@ -453,7 +453,7 @@ impl UpstreamPool {
         Arc::new(Self {
             upstreams: ArcSwap::from_pointee(HashMap::new()),
             groups: ArcSwap::from_pointee(HashMap::new()),
-            routes: route::Routes::default(),
+            routes: route::Routes::new(Arc::clone(&conditions)),
             metrics,
             conditions,
             down_since: Mutex::new(HashMap::new()),

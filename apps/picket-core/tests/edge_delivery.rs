@@ -927,10 +927,10 @@ async fn proxy_credentials_reach_the_edges_that_route_through_them() {
         assert_eq!(set_secret(&c, n, v).await, StatusCode::OK);
     }
     apply(&c, EntityKind::Proxy, Op::Create(json!({"id": "relay", "name": "Relay", "protocol": "http",
-        "address": "192.0.2.10:3128",
+        "address": "192.0.2.10:3128", "reachable_from": {"core": true, "edges": "all"},
         "authentication": {"username_secret": "${secret:relay_user}", "password_secret": "${secret:relay_pw}"}}))).await;
     apply(&c, EntityKind::Proxy, Op::Create(json!({"id": "zone-relay", "name": "Zone relay", "protocol": "socks5",
-        "address": "192.0.2.11:1080",
+        "address": "192.0.2.11:1080", "reachable_from": {"core": true, "edges": "all"},
         "authentication": {"username": "${secret:looks_like}", "password_secret": "${secret:zone_pw}"}}))).await;
     apply(&c, EntityKind::Proxy, Op::Create(json!({"id": "core-relay", "name": "Core relay", "protocol": "socks5",
         "address": "192.0.2.12:1080",

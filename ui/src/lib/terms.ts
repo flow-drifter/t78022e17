@@ -579,6 +579,8 @@ export const ALERT_KIND: Record<string, string> = {
   edge_spool_evicting: "Edge is dropping query records",
   edge_secrets_unavailable: "An edge cannot use its secrets",
   edge_oom_killed: "An edge ran out of memory",
+  edge_proxy_unreachable: "An edge cannot reach a proxy",
+  proxy_unreachable: "Core cannot reach a proxy",
   edge_ssd_unavailable: "An edge's disk is unavailable",
   edge_diag_off_ssd: "An edge's diagnostics are off its SSD",
   edge_cold_unchecked: "An edge let names through unchecked",

@@ -303,6 +303,12 @@ impl ConfigStore {
         self.dialer.dialers()
     }
 
+    /// The changes of each proxy's reach as core's connections find them (#66): taken once,
+    /// by the task that raises `proxy_unreachable`.
+    pub fn proxy_reach_changes(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<routes::ReachChange>> {
+        self.dialer.reach_changes()
+    }
+
     pub fn db(&self) -> &Db {
         &self.db
     }

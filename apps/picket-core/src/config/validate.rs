@@ -449,6 +449,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     group_rules(m, &mut o);
     group_route_rules(m, &mut o);
     provider_route_rules(m, &mut o);
+    proxy_reach_rules(m, &mut o);
     edge_upstream_rules(m, &mut o);
     zone_rules(m, &mut o);
     feed_provider_rules(m, &mut o);
@@ -2398,6 +2399,101 @@ fn provider_route_rules(m: &Model, o: &mut Out) {
     }
 }
 
+/// #66: a proxy must be reachable from wherever its consumers run (its `reachable_from`). Every
+/// edge runs every profile's and forward zone's groups and every sync lookup provider
+/// (`edges::render`); core runs every feed and lookup provider and the groups it asks itself.
+/// The refusal names the consumer, the proxy and the location.
+fn proxy_reach_rules(m: &Model, o: &mut Out) {
+    use super::shared::{lookup_group, provider_dns_group, provider_proxy};
+    let group_proxy = |g: &str| m.upstream_groups.get(g).and_then(|d| d.proxy.as_deref());
+    // (entity, id, field, proxy) for what every edge runs.
+    let mut on_edges: Vec<(&str, &str, &str, &str)> = Vec::new();
+    for g in crate::edges::render::edge_groups(m) {
+        if let Some(pid) = group_proxy(&g) {
+            let id = &m.upstream_groups[&g].id;
+            on_edges.push(("upstream_group", id, "proxy", pid));
+        }
+    }
+    for pid in crate::edges::render::sync_providers(m) {
+        let Some(p) = m.lookup_providers.get(&pid) else {
+            continue;
+        };
+        if let Some(proxy) = provider_proxy(p) {
+            on_edges.push(("lookup_provider", &p.id, "proxy", proxy));
+        }
+        if let Some(proxy) = lookup_group(p).and_then(group_proxy) {
+            on_edges.push(("lookup_provider", &p.id, "config.servers", proxy));
+        }
+    }
+    for (entity, id, field, pid) in on_edges {
+        let Some(proxy) = m.proxies.get(pid) else { continue };
+        for edge in m.edges.keys().filter(|e| !proxy.reachable_from.reaches_edge(e)) {
+            o.err(
+                entity,
+                id,
+                Some(field),
+                "proxy_unreachable_from",
+                format!(
+                    "edge {edge:?} runs it, and proxy {pid:?} isn't reachable from that edge: add the edge to the proxy's reachable_from, or choose another route"
+                ),
+            );
+        }
+    }
+    // What core runs: (entity, id, field, proxy).
+    let mut on_core: Vec<(&str, &str, &str, &str)> = Vec::new();
+    for p in m.feed_providers.values() {
+        if let Some(pid) = p.proxy.as_deref() {
+            on_core.push(("feed_provider", &p.id, "proxy", pid));
+        }
+    }
+    for p in m.lookup_providers.values() {
+        if let Some(pid) = provider_proxy(p) {
+            on_core.push(("lookup_provider", &p.id, "proxy", pid));
+        }
+        if let Some(pid) = lookup_group(p).and_then(group_proxy) {
+            on_core.push(("lookup_provider", &p.id, "config.servers", pid));
+        }
+        if let Some(pid) = provider_dns_group(p).and_then(group_proxy) {
+            on_core.push(("lookup_provider", &p.id, "dns_group", pid));
+        }
+    }
+    if let Some(pid) = m.settings.resolver.group().and_then(group_proxy) {
+        on_core.push(("settings", "resolver", "group", pid));
+    }
+    if let Some(pid) = m.settings.crosscheck.group.as_deref().and_then(group_proxy) {
+        on_core.push(("settings", "crosscheck", "group", pid));
+    }
+    if let Some(pid) = group_proxy(&m.settings.dnssec.group) {
+        on_core.push(("settings", "dnssec", "group", pid));
+    }
+    for (entity, id, field, pid) in on_core {
+        if m.proxies.get(pid).is_some_and(|p| !p.reachable_from.core) {
+            o.err(
+                entity,
+                id,
+                Some(field),
+                "proxy_unreachable_from",
+                format!(
+                    "core runs it, and proxy {pid:?} isn't reachable from core: add core to the proxy's reachable_from, or choose another route"
+                ),
+            );
+        }
+    }
+    for (id, p) in &m.proxies {
+        if let EdgeSet::Listed(edges) = &p.reachable_from.edges {
+            for e in edges.iter().filter(|e| !m.edges.contains_key(*e)) {
+                o.warn(
+                    "proxy",
+                    id,
+                    Some("reachable_from.edges"),
+                    "unknown_edge",
+                    format!("reachable_from names no edge {e:?}"),
+                );
+            }
+        }
+    }
+}
+
 /// A group's preset members (#12, `net_live`): ids that fit, slots it excludes that its preset
 /// has, and upstreams of its own that aren't another group's members.
 fn owned_rules(m: &Model, o: &mut Out, id: &str, g: &UpstreamGroupDef) {
@@ -3562,6 +3658,7 @@ mod tests {
             address: "192.0.2.10:3128".parse().unwrap(),
             authentication: None,
             trust_store: None,
+            reachable_from: Default::default(),
         };
         m.proxies
             .insert("socks".into(), proxy("socks", ProxyProtocol::Socks5));
@@ -3668,6 +3765,7 @@ mod tests {
                 address: "192.0.2.10:3128".parse().unwrap(),
                 authentication: None,
                 trust_store: None,
+                reachable_from: Default::default(),
             },
         );
         let codes = |m: &Model| -> Vec<String> {
@@ -3716,6 +3814,104 @@ mod tests {
         );
         assert_eq!(with(provider("dns", Some("relay"), None)), ["proxy_not_http"]);
         assert_eq!(with(provider("dns", None, Some("enc"))), ["dns_group_not_http"]);
+    }
+
+    /// #66: a proxy must be reachable from where its consumers run: every edge for what edges
+    /// run (a profile's group), core for what core runs (its resolver, feed and lookup
+    /// providers).
+    #[test]
+    fn a_proxy_must_be_reachable_from_where_its_consumers_run() {
+        let mut m = Model::default();
+        m.upstreams.insert(
+            "dot".into(),
+            UpstreamDef {
+                id: "dot".into(),
+                name: "dot".into(),
+                protocol: picket_api::edge_config::UpstreamProtocol::Dot,
+                ip: "192.0.2.53".parse().unwrap(),
+                tls_host: Some("dns.example".into()),
+                ..Default::default()
+            },
+        );
+        m.upstream_groups.insert(
+            "g".into(),
+            UpstreamGroupDef {
+                id: "g".into(),
+                name: "g".into(),
+                upstreams: vec!["dot".into()],
+                proxy: Some("relay".into()),
+                ..Default::default()
+            },
+        );
+        m.proxies.insert(
+            "relay".into(),
+            ProxyDef {
+                id: "relay".into(),
+                name: "relay".into(),
+                protocol: ProxyProtocol::Socks5,
+                tls_server_name: None,
+                address: "192.0.2.10:1080".parse().unwrap(),
+                authentication: None,
+                trust_store: None,
+                reachable_from: ReachableFrom::default(),
+            },
+        );
+        let codes = |m: &Model, entity: &str, id: &str| -> Vec<(Severity, String)> {
+            let mut o = Out(Vec::new());
+            proxy_reach_rules(m, &mut o);
+            o.0.into_iter()
+                .filter(|i| i.entity == entity && i.id == id)
+                .map(|i| (i.severity, i.code))
+                .collect()
+        };
+        let refused = [(Severity::Error, "proxy_unreachable_from".to_owned())];
+        // Core's resolver: core alone, the default, reaches it.
+        m.settings.resolver =
+            crate::settings::Resolver::Group(crate::settings::GroupRef { group: "g".into() });
+        assert_eq!(codes(&m, "settings", "resolver"), []);
+        m.proxies.get_mut("relay").unwrap().reachable_from.core = false;
+        assert_eq!(codes(&m, "settings", "resolver"), refused);
+        m.proxies.get_mut("relay").unwrap().reachable_from.core = true;
+        // A profile's group runs on every edge: the proxy must reach each one.
+        m.edges.insert(
+            "e-01".into(),
+            EdgeDef {
+                id: "e-01".into(),
+                name: "e-01".into(),
+                ..Default::default()
+            },
+        );
+        let mut profile = ProfileDef {
+            id: "p".into(),
+            name: "p".into(),
+            ..Default::default()
+        };
+        profile.edge.upstream_group = "g".into();
+        m.profiles.insert("p".into(), profile);
+        assert_eq!(codes(&m, "upstream_group", "g"), refused);
+        m.proxies.get_mut("relay").unwrap().reachable_from.edges = EdgeSet::Listed(vec!["e-01".into()]);
+        assert_eq!(codes(&m, "upstream_group", "g"), []);
+        m.proxies.get_mut("relay").unwrap().reachable_from.edges = EdgeSet::All(AllEdges::All);
+        assert_eq!(codes(&m, "upstream_group", "g"), []);
+        m.proxies.get_mut("relay").unwrap().reachable_from.edges = EdgeSet::Listed(vec!["e-02".into()]);
+        assert_eq!(codes(&m, "upstream_group", "g"), refused);
+        assert_eq!(
+            codes(&m, "proxy", "relay"),
+            [(Severity::Warning, "unknown_edge".to_owned())]
+        );
+        // A lookup provider runs on core.
+        m.proxies.get_mut("relay").unwrap().reachable_from.core = false;
+        m.lookup_providers.insert(
+            "lp".into(),
+            LookupProviderDef {
+                id: "lp".into(),
+                name: "lp".into(),
+                module: "http_json".into(),
+                proxy: Some("relay".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(codes(&m, "lookup_provider", "lp"), refused);
     }
 
     #[test]
