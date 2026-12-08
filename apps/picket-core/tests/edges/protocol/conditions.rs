@@ -1,0 +1,1030 @@
+//! What heartbeats and hellos report (core.md §9, §10): metric deltas, conditions raised and
+//! resolved, update outcomes, activation failures, `recovery_unavailable`, crash loops and listener
+//! flags, and alert effects in commit order.
+
+use super::*;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heartbeat_metrics_take_deltas_within_a_boot_and_restart_from_zero() {
+    let c = common::start_core(Some(
+        json!({"web": {"tls": "off"}, "metrics": {"allow_networks": [{"network": "this-machine"}]}}),
+    ))
+    .await;
+    // Several heartbeats in a row: store each (core stores one per 20 s otherwise).
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let t0 = Timestamp::now() - jiff::SignedDuration::from_mins(20);
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let hb = |boot: &str, dt: i64, up: u64, q: u64, lat: &[u64]| {
+        let mut v = heartbeat(boot, t0 + jiff::SignedDuration::from_secs(dt), up, q);
+        let mut h = picket_api::Histogram::default();
+        for us in lat {
+            h.record(*us, *us);
+        }
+        v["metrics"]["latency_us"] = serde_json::to_value(&h).unwrap();
+        v["metrics"]["upstream"] = json!({"cf-dot": {"queries": q, "invalid": {"bad_id": 0}}});
+        json!({"type": "heartbeat", "data": v})
+    };
+    send(&mut ws, hb("b1", 0, 60_000, 10, &[100; 10])).await;
+    send(&mut ws, hb("b1", 30, 90_000, 30, &[100; 30])).await;
+    // A lost heartbeat changes nothing: the next one's totals cover its time.
+    send(&mut ws, hb("b1", 90, 150_000, 70, &[100; 70])).await;
+    let mdb = c.state.metrics_db.clone();
+    let edge = a.id.clone();
+    let samples = |n: i64| {
+        let (mdb, edge) = (mdb.clone(), edge.clone());
+        async move {
+            mdb.read(move |conn| {
+                conn.query_row("SELECT count(*) FROM samples WHERE edge_id = ?1", [edge], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map_err(anyhow::Error::from)
+            })
+            .await
+            .unwrap()
+                == n
+        }
+    };
+    // A replaced session's messages change nothing, so let these land first.
+    assert!(eventually(|| samples(3)).await);
+    drop(ws);
+    // A restart: a new boot whose totals start from 0.
+    let (mut ws, _) = a.session(hello("b2")).await;
+    send(&mut ws, hb("b2", 150, 30_000, 5, &[5000; 5])).await;
+    assert!(eventually(|| samples(4)).await);
+    let chart = |series: Vec<String>, edges: picket_core::metrics::query::EdgeSel| {
+        let mdb = mdb.clone();
+        async move {
+            mdb.read(move |conn| {
+                picket_core::metrics::query::chart(
+                    conn,
+                    &series,
+                    picket_core::metrics::query::Window::parse("1h").unwrap(),
+                    &edges,
+                    Timestamp::now().as_millisecond(),
+                    72 * 3600,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let ch = chart(vec!["queries".into()], picket_core::metrics::query::EdgeSel::All).await;
+    assert_eq!(ch.step_s, 30);
+    let line = &ch.series[0];
+    assert!(line.edge.is_none(), "summed across edges");
+    let total: f64 = line.points.iter().filter_map(|(_, v)| *v).sum();
+    assert!((total - 75.0).abs() < 1e-6, "10 + 20 + 40 + 5 = 75, got {total}");
+    assert!(
+        line.points.iter().filter_map(|(_, v)| *v).all(|v| v >= 0.0),
+        "no negative counts"
+    );
+    // Before the first boot started there is no data: a gap, never a zero.
+    assert!(line.points[0].1.is_none());
+    // Per upstream, and per edge.
+    let ch = chart(
+        vec!["upstream.cf-dot.queries".into()],
+        picket_core::metrics::query::EdgeSel::Each,
+    )
+    .await;
+    assert_eq!(ch.series[0].edge.as_deref(), Some(a.id.as_str()));
+    let up: f64 = ch.series[0].points.iter().filter_map(|(_, v)| *v).sum();
+    assert!((up - 75.0).abs() < 1e-6, "{up}");
+    // p99 from the summed buckets: the restart's slow queries show in their step.
+    let ch = chart(
+        vec!["latency_us.p99".into()],
+        picket_core::metrics::query::EdgeSel::All,
+    )
+    .await;
+    let max = ch.series[0]
+        .points
+        .iter()
+        .filter_map(|(_, v)| *v)
+        .fold(0.0, f64::max);
+    assert!(max > 3000.0 && max <= 5657.0, "{max}");
+    // A window longer than the metrics retention is refused.
+    let mdb2 = mdb.clone();
+    let r = mdb2
+        .read(|conn| {
+            Ok::<_, anyhow::Error>(picket_core::metrics::query::chart(
+                conn,
+                &["queries".into()],
+                picket_core::metrics::query::Window::parse("72h").unwrap(),
+                &picket_core::metrics::query::EdgeSel::All,
+                Timestamp::now().as_millisecond(),
+                24 * 3600,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(r.is_err());
+
+    // The Prometheus export carries the last heartbeat, labelled `edge`.
+    let text = common::client()
+        .get(format!("{}/metrics", c.base("http")))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let scrape = common::prom::parse(&text);
+    assert_eq!(
+        scrape.value("picket_queries_total", &[("edge", &a.id)]),
+        Some(5.0)
+    );
+    assert_eq!(
+        scrape.kind("picket_latency_us"),
+        Some(prometheus_scraper::owned::MetricType::Histogram)
+    );
+    assert_eq!(
+        scrape.value(
+            "picket_upstream_queries_total",
+            &[("edge", &a.id), ("upstream", "cf-dot")]
+        ),
+        Some(5.0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conditions_raise_after_their_threshold_and_resolve_when_cleared() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let now = Timestamp::now();
+    let mut h = hello("b1");
+    h["conditions"] = json!([
+        {"kind": "memory_low", "since": ts(now - jiff::SignedDuration::from_hours(1))},
+        {"kind": "upstream_down", "key": "cloudflare", "since": ts(now)},
+        {"kind": "redirect_missing", "key": "ipv4", "since": ts(now - jiff::SignedDuration::from_mins(5))},
+    ]);
+    let (mut ws, _) = a.session(h).await;
+    let mem = format!("edge_memory_low:{}", a.id);
+    let up = format!("edge_upstream_down:{}:cloudflare", a.id);
+    let redirect = format!("edge_redirect_missing:{}:ipv4", a.id);
+    assert!(
+        eventually(|| alert_open(&c, &mem)).await,
+        "memory_low fires at once"
+    );
+    assert!(
+        eventually(|| alert_open(&c, &redirect)).await,
+        "held 5 min ≥ 2 min"
+    );
+    let ra = c.state.alerts.get_by_key(&redirect).await.unwrap().unwrap();
+    assert!(ra.details["steps"].as_str().unwrap().contains("Policy Table"));
+    assert!(!alert_open(&c, &up).await, "upstream_down waits for its 2 min");
+
+    // The heartbeat no longer carries memory_low: resolved; upstream_down has now held 10 min.
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["conditions"] = json!([{"kind": "upstream_down", "key": "cloudflare", "since": ts(now - jiff::SignedDuration::from_mins(10))}]);
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { !alert_open(&c, &mem).await }).await);
+    assert!(eventually(|| alert_open(&c, &up)).await);
+    assert!(!alert_open(&c, &redirect).await);
+
+    // A condition change from the log goes into the alert's history only.
+    let r = a
+        .post_logs(&[json!({"t": "condition", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 1, "kind": "upstream_down",
+                           "key": "cloudflare", "change": "appeared", "time": ts(now - jiff::SignedDuration::from_mins(10))})])
+        .await;
+    assert_eq!(r.status(), 200);
+    let alert = c.state.alerts.get_by_key(&up).await.unwrap().unwrap();
+    let (_, history, _) = c.state.alerts.get(alert.id).await.unwrap();
+    assert!(history.iter().any(|h| h.change == "condition_appeared"));
+
+    // A lost session clears nothing.
+    drop(ws);
+    assert!(eventually(|| async { c.state.edges.hub.session(&a.id).is_none() }).await);
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(alert_open(&c, &up).await);
+
+    // After a restart core knows only the stored last-seen time: a core that started a moment
+    // ago doesn't count its own outage as the edge's (review A14) …
+    c.state.edges.hub.update_live(&a.id, |l| {
+        l.last_seen = Some(Timestamp::now() - jiff::SignedDuration::from_mins(10));
+        l.last_seen_mono = None;
+    });
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let offline = format!("edge_offline:{}", a.id);
+    assert!(!alert_open(&c, &offline).await, "core started under 5 min ago");
+    // … while a core running for an hour does: edge_offline after 5 min without a heartbeat; a
+    // new session resolves it.
+    c.state.edges.backdate_start(Duration::from_secs(3600));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(alert_open(&c, &offline).await);
+    assert!(
+        !picket_core::edges::all_healthy(&c.state.db, Timestamp::now())
+            .await
+            .unwrap()
+    );
+    let (_ws, _) = a.session(hello("b1")).await;
+    assert!(eventually(|| async { !alert_open(&c, &offline).await }).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_outcomes_raise_once_and_only_a_later_success_resolves() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let now = Timestamp::now();
+    let mut h = hello("b1");
+    h["update"] = json!({"result_id": "r1", "outcome": "failed", "version": "9.9.9", "at": ts(now - jiff::SignedDuration::from_hours(1))});
+    let (mut ws, _) = a.session(h).await;
+    let key = format!("edge_update_failed:{}", a.id);
+    assert!(eventually(|| alert_open(&c, &key)).await);
+    // The same result arriving as a spooled event later: no second raise.
+    let ev = |seq: u64, kind: &str, id: &str, at: Timestamp| json!({"t": "event", "ts": ts(at), "boot": "b1", "seq": seq, "kind": kind, "result_id": id, "version": "9.9.9", "stage": "verify"});
+    assert_eq!(
+        a.post_logs(&[ev(
+            1,
+            "update_failed",
+            "r1",
+            now - jiff::SignedDuration::from_hours(1)
+        )])
+        .await
+        .status(),
+        200
+    );
+    // An older success delivered last never clears the newer failure.
+    assert_eq!(
+        a.post_logs(&[ev(
+            2,
+            "update_ok",
+            "r0",
+            now - jiff::SignedDuration::from_hours(2)
+        )])
+        .await
+        .status(),
+        200
+    );
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(al.count, 1);
+    assert!(alert_open(&c, &key).await);
+    // A later success resolves.
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["update"] = json!({"result_id": "r2", "outcome": "ok", "version": "9.9.9", "at": ts(now - jiff::SignedDuration::from_mins(30))});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { !alert_open(&c, &key).await }).await);
+}
+
+/// Records a bundle head and a published config of `edge`, as core's compiler and publisher
+/// would (activation targets core offered).
+async fn offered(c: &common::Core, edge: &str, bundle: &str, head: &str, config: &str) {
+    let (edge, bundle, head, config) = (
+        edge.to_string(),
+        bundle.to_string(),
+        head.to_string(),
+        config.to_string(),
+    );
+    c.state
+        .db
+        .write(move |conn| {
+            let now = picket_core::util::now_ts();
+            conn.execute(
+                "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
+                 VALUES (?1, ?2, '{}', '{}', 'x', ?3)",
+                rusqlite::params![bundle, head, now],
+            )?;
+            conn.execute(
+                "INSERT INTO edge_configs(config_id, edge_id, published_at, body_json) VALUES (?1, ?2, ?3, '{}')",
+                rusqlite::params![config, edge, now],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activation_failures_resolve_on_completion_or_plain_versions_only() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let head = picket_api::ids::object_id(b"head");
+    let short = picket_api::ids::short_id(&head).to_string();
+    let cfg = picket_api::ids::object_id(b"config c1");
+    let cfg_short = picket_api::ids::short_id(&cfg).to_string();
+    offered(&c, &a.id, "block-common", &head, &cfg).await;
+    let t = ts(Timestamp::now());
+    let r = a
+        .post_logs(&[
+            json!({"t": "event", "ts": t, "boot": "b1", "seq": 1, "kind": "activation_failed", "bundle": "block-common",
+                   "head": short, "part": "shards/1", "stage": "verify", "reason": "blake3 mismatch"}),
+            json!({"t": "event", "ts": t, "boot": "b1", "seq": 2, "kind": "activation_failed", "config": cfg,
+                   "stage": "parse", "reason": "bad"}),
+            json!({"t": "event", "ts": t, "boot": "b1", "seq": 3, "kind": "panic", "task": "x"}),
+        ])
+        .await;
+    assert_eq!(r.status(), 200);
+    // Keyed by the full id of what core offered, whichever form the edge logged.
+    let bkey = format!("edge_activation_failed:{}:bundle:block-common:{head}", a.id);
+    let ckey = format!("edge_activation_failed:{}:config:{cfg}", a.id);
+    assert!(alert_open(&c, &bkey).await);
+    assert!(alert_open(&c, &ckey).await);
+    assert!(alert_open(&c, &format!("edge_panic:{}", a.id)).await);
+    // A matching head inside the object form resolves nothing (a partial retry). The heartbeat's
+    // alert effects commit with it, so once it is stored the answer is in.
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["versions"] = json!({"config": cfg_short, "bundles": {"block-common": {"head": short, "shards": {"0": short}, "ip_shards": {}, "segments": {}}}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(
+        eventually(|| async {
+            q1::<Option<String>>(
+                &c,
+                "SELECT versions_json FROM edge_status WHERE edge_id = ?1",
+                vec![a.id.clone()],
+            )
+            .await
+            .flatten()
+            .is_some()
+        })
+        .await
+    );
+    assert!(alert_open(&c, &bkey).await);
+    // The plain form (every part active) resolves it.
+    let mut hb = heartbeat("b1", Timestamp::now(), 2000, 0);
+    hb["versions"] = json!({"config": cfg_short, "bundles": {"block-common": short}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { !alert_open(&c, &bkey).await }).await);
+    // The completion event resolves the config's.
+    let r = a
+        .post_logs(&[json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 4, "kind": "activated", "config": cfg_short})])
+        .await;
+    assert_eq!(r.status(), 200);
+    assert!(!alert_open(&c, &ckey).await);
+}
+
+/// Records a manifest core published for `edge` (an activation's object), older than any the
+/// publisher writes.
+async fn published_manifest(c: &common::Core, edge: &str, id: &str) {
+    let (edge, id) = (edge.to_string(), id.to_string());
+    c.state
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO edge_manifests(manifest_id, edge_id, pub_seq, published_at, body_json)
+                 VALUES (?1, ?2, -1, ?3, '{}')",
+                rusqlite::params![id, edge, picket_core::util::now_ts()],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
+/// #153 §3.7: a revert that can't run raises `recovery_unavailable`, one alert per edge that
+/// each leftover raises once: a duplicate record changes nothing, and neither does a later event
+/// that leaves the leftover. Its leftover ends, and the alert resolves, with that boot's next
+/// `activation_completed` or `activation_reverted`, or a hello from another boot (the pending
+/// revert lives in the edge's memory); a late record of the replaced boot raises nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_that_cant_run_raises_recovery_unavailable_until_its_leftover_ends() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (ws, _) = a.session(hello("b1")).await;
+    let target = picket_api::ids::object_id(b"manifest t");
+    let short = picket_api::ids::short_id(&target).to_string();
+    published_manifest(&c, &a.id, &target).await;
+    let key = format!("recovery_unavailable:{}", a.id);
+    let event = |boot: &str, seq: u64, kind: &str, fields: Value| {
+        let mut e = json!({"t": "event", "ts": ts(Timestamp::now()), "boot": boot, "seq": seq, "kind": kind});
+        for (k, v) in fields.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    };
+    let leftover = |boot: &str, seq: u64| {
+        event(
+            boot,
+            seq,
+            "recovery_unavailable",
+            json!({"target": short, "reason": "bundle b: the budget refuses 3 MiB", "tries": 3}),
+        )
+    };
+    let post = |lines: Vec<Value>| {
+        let a = &a;
+        async move { assert_eq!(a.post_logs(&lines).await.status(), 200) }
+    };
+    let history = |id: i64| {
+        let c = &c;
+        async move { c.state.alerts.get(id).await.unwrap().1 }
+    };
+
+    // Raised from the edge's event, naming the manifest core published by its full id.
+    post(vec![leftover("b1", 10)]).await;
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(al.kind, "recovery_unavailable");
+    assert_eq!(al.severity, picket_core::alerts::Severity::Warning);
+    assert_eq!(al.alert_type, picket_core::alerts::AlertType::Operational);
+    assert_eq!(al.area, picket_core::alerts::Area::Health);
+    assert_eq!(al.edge.as_deref(), Some(a.id.as_str()));
+    assert_eq!(al.title, format!("Edge edge-a: a failed activation can't be undone (manifest {short})"));
+    assert_eq!(
+        al.details,
+        json!({"edge": a.id, "target": target, "claimed_target": null,
+               "reason": "bundle b: the budget refuses 3 MiB", "tries": 3, "boot": "b1"})
+    );
+    assert_eq!((al.count, al.state), (1, picket_core::alerts::AlertState::Open));
+
+    // The same record again (at-least-once delivery) changes nothing; events that leave the
+    // leftover (a new attempt from it, its failure, another boot's completion) resolve nothing.
+    post(vec![
+        leftover("b1", 10),
+        event("b1", 11, "activation_started", json!({"attempt_id": "a1b2c3d4e5f60708", "target_object": short, "seq_start": 11})),
+        event("b1", 12, "activation_failed", json!({"config": "x", "stage": "budget", "reason": "r"})),
+        event("b0", 99, "activation_completed", json!({"attempt_id": "0000000000000001", "target_object": short, "seq_start": 98, "seq_end": 99})),
+    ])
+    .await;
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!((al.count, al.state), (1, picket_core::alerts::AlertState::Open));
+    assert_eq!(history(al.id).await.len(), 1, "raised once");
+
+    // The attempt's config swap ends the leftover.
+    post(vec![event(
+        "b1",
+        13,
+        "activation_completed",
+        json!({"attempt_id": "a1b2c3d4e5f60708", "target_object": short, "seq_start": 11, "seq_end": 13}),
+    )])
+    .await;
+    assert!(!alert_open(&c, &key).await);
+    let h = history(al.id).await;
+    assert_eq!(h.last().map(|e| (e.change.as_str(), e.detail.clone())), Some(("resolved", Some(json!({"by": "activation_completed"})))));
+
+    // The next leftover reopens it; the revert getting back where it started ends that one.
+    post(vec![leftover("b1", 20)]).await;
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!((al.count, al.state), (2, picket_core::alerts::AlertState::Open));
+    post(vec![event("b1", 21, "activation_reverted", json!({"object": "1111111111111111", "target": short}))]).await;
+    assert!(!alert_open(&c, &key).await);
+
+    // A hello of the same boot (a new session) keeps it; one from a new boot resolves it.
+    post(vec![leftover("b1", 30)]).await;
+    assert!(alert_open(&c, &key).await);
+    drop(ws);
+    let (ws, _) = a.session(hello("b1")).await;
+    assert!(alert_open(&c, &key).await);
+    drop(ws);
+    let (_ws, _) = a.session(hello("b2")).await;
+    assert!(!alert_open(&c, &key).await);
+    let h = history(al.id).await;
+    assert_eq!(h.last().and_then(|e| e.detail.clone()), Some(json!({"by": "new_boot", "boot": "b2"})));
+
+    // A late record of the replaced boot raises nothing: its revert is gone.
+    post(vec![leftover("b1", 40)]).await;
+    assert!(!alert_open(&c, &key).await);
+
+    // A target core never published for the edge is named as the edge claims it, if it is an id
+    // at all.
+    let other = picket_api::ids::object_id(b"never published");
+    post(vec![event("b2", 1, "recovery_unavailable", json!({"target": other, "reason": "r", "tries": 1}))]).await;
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(al.state, picket_core::alerts::AlertState::Open);
+    assert_eq!(
+        al.title,
+        format!("Edge edge-a: a failed activation can't be undone (manifest {})", picket_api::ids::short_id(&other))
+    );
+    assert_eq!((&al.details["target"], &al.details["claimed_target"]), (&Value::Null, &json!(other)));
+    post(vec![event("b2", 2, "activation_reverted", json!({"object": "1111111111111111", "target": other}))]).await;
+    post(vec![event("b2", 3, "recovery_unavailable", json!({"target": "not an id\n", "tries": 3}))]).await;
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(al.title, "Edge edge-a: a failed activation can't be undone (an unknown manifest)");
+    assert_eq!((&al.details["target"], &al.details["claimed_target"], &al.details["reason"]), (&Value::Null, &Value::Null, &Value::Null));
+}
+
+/// #261 item 16: a `recovery_unavailable` of a boot whose hello core never heard, shipped after
+/// another boot's hello, raises nothing when its record is older than that hello: the boot ran
+/// before it, and its revert is gone. One newer than the hello (records may run ahead of their
+/// boot's hello) raises it. (Without its own hello the boot was never known to be replaced, and
+/// the alert stayed open until another hello.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_unavailable_of_an_unheard_boot_older_than_the_hello_raises_nothing() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let earlier = Timestamp::now() - jiff::SignedDuration::from_secs(60);
+    let (_ws, _) = a.session(hello("b2")).await;
+    let target = picket_api::ids::object_id(b"manifest t");
+    let short = picket_api::ids::short_id(&target).to_string();
+    published_manifest(&c, &a.id, &target).await;
+    let key = format!("recovery_unavailable:{}", a.id);
+    let leftover = |boot: &str, at: Timestamp| {
+        json!({"t": "event", "ts": ts(at), "boot": boot, "seq": 10, "kind": "recovery_unavailable",
+               "target": short, "reason": "r", "tries": 3})
+    };
+    assert_eq!(a.post_logs(&[leftover("b1", earlier)]).await.status(), 200);
+    assert!(
+        c.state.alerts.get_by_key(&key).await.unwrap().is_none(),
+        "b1 ran before b2's hello"
+    );
+    assert_eq!(a.post_logs(&[leftover("b3", Timestamp::now())]).await.status(), 200);
+    assert!(alert_open(&c, &key).await, "b3's record is newer than b2's hello");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_loops_and_listener_flags_from_hello() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    c.state
+        .config
+        .apply(
+            EntityKind::Listener,
+            Op::Create(json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns", "bind": "192.168.1.1:5335", "edges": [a.id]})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut h = hello("b1");
+    h["starts"] = json!(4);
+    h["allowed_binds"] = json!(["[::]:5335"]);
+    let (_ws, _) = a.session(h).await;
+    let crash = format!("edge_crash_loop:{}", a.id);
+    assert!(eventually(|| alert_open(&c, &crash)).await);
+    let v = picket_core::edges::status::view(&c.state, &a.id).await.unwrap();
+    assert_eq!(
+        v.listeners[0].allowed,
+        Some(false),
+        "a bind outside allowed_binds is flagged"
+    );
+    // listener_rejected → alert; the listener unassigned → resolved by the watcher.
+    let r = a
+        .post_logs(&[
+            json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 1, "kind": "listener_rejected",
+                           "listener": "lan-dns", "bind": "192.168.1.1:5335"}),
+        ])
+        .await;
+    assert_eq!(r.status(), 200);
+    let key = format!("edge_listener_rejected:{}:lan-dns", a.id);
+    assert!(alert_open(&c, &key).await);
+    c.state
+        .config
+        .apply(
+            EntityKind::Listener,
+            Op::Update("lan-dns".into(), json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns", "bind": "192.168.1.1:5335", "edges": []})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &key).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alert_effects_follow_their_reports_in_commit_order() {
+    // core.md §9 (A6): an older success held up after its commit, then a newer failure from a
+    // replacement session, then the success's effects: the stored outcome is the failure, and so
+    // must be the alert. The metrics writer is held to delay the first report past its commit,
+    // and only until the replacement's hello has committed (the hello itself writes metrics
+    // before its `welcome`, so the test never waits for that while holding the writer).
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    // The hold: it begins before the heartbeat is sent, and ends when `hold_tx` sends or is
+    // dropped (a failing assertion releases the writer at once).
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let mdb = c.state.metrics_db.clone();
+    let held = tokio::spawn(async move {
+        mdb.write(move |_| {
+            #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+            let _ = started_tx.send(());
+            #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+            let _ = hold_rx.recv_timeout(Duration::from_secs(120));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    started_rx.await.unwrap();
+    let now = Timestamp::now();
+    let mut hb = heartbeat("b1", now, 1000, 0);
+    hb["update"] = json!({"result_id": "r2", "outcome": "ok", "version": "9.9.9", "at": ts(now - jiff::SignedDuration::from_mins(30))});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let record = || async {
+        q1::<Option<String>>(
+            &c,
+            "SELECT update_result_json FROM edge_status WHERE edge_id = ?1",
+            vec![a.id.clone()],
+        )
+        .await
+        .flatten()
+        .unwrap_or_default()
+    };
+    let key = format!("edge_update_failed:{}", a.id);
+    assert!(
+        within(Duration::from_secs(60), || async {
+            record().await.contains("\"r2\"")
+        })
+        .await
+    );
+    // A replacement session reports a newer failure; its hello commits (the record and the
+    // alert) before anything of it needs the held writer.
+    let mut h = hello("b2");
+    h["update"] = json!({"result_id": "r3", "outcome": "failed", "version": "9.9.9", "at": ts(now - jiff::SignedDuration::from_mins(10))});
+    let mut ws2 = a.connect().await;
+    send(&mut ws2, json!({"type": "hello", "data": h})).await;
+    assert!(
+        within(Duration::from_secs(60), || async {
+            record().await.contains("\"r3\"") && alert_open(&c, &key).await
+        })
+        .await,
+        "the replacement's hello committed"
+    );
+    // The first report resumes; its processing ends with an `edge_status` heartbeat event.
+    let mut events = c.state.events.subscribe();
+    hold_tx.send(()).unwrap();
+    held.await.unwrap().unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match events.recv().await {
+                Ok(ev) if ev.kind == "edge_status" && ev.data["event"] == "heartbeat" => return,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => panic!("events closed"),
+            }
+        }
+    })
+    .await;
+    assert!(done.is_ok(), "the held heartbeat finished");
+    assert!(record().await.contains("\"r3\""));
+    assert!(
+        alert_open(&c, &key).await,
+        "the stored failure's alert stays open"
+    );
+    // The replacement session comes up once the writer is free (each wait is 10 s).
+    let mut welcome = None;
+    for _ in 0..6 {
+        welcome = recv_type(&mut ws2, "welcome").await;
+        if welcome.is_some() {
+            break;
+        }
+    }
+    assert!(welcome.is_some(), "the replacement session's welcome");
+}
+
+/// Polls `f` until it is true or `bound` passes (a generous bound: CI machines are slow).
+async fn within<F, Fut>(bound: Duration, mut f: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let end = tokio::time::Instant::now() + bound;
+    while tokio::time::Instant::now() < end {
+        if f().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    f().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activation_failures_of_unoffered_targets_share_one_alert() {
+    // README §2 capped shares (A7): targets come from the edge; one core never offered can't make
+    // its own alert key.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let lines: Vec<Value> = (1..=20u64)
+        .map(|i| {
+            json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": i, "kind": "activation_failed",
+                   "bundle": format!("made-up-{i}"), "head": picket_api::ids::object_id(&i.to_be_bytes()),
+                   "part": "head", "stage": "verify", "reason": "x"})
+        })
+        .collect();
+    assert_eq!(a.post_logs(&lines).await.status(), 200);
+    let other = format!("edge_activation_failed:{}:other", a.id);
+    let al = c.state.alerts.get_by_key(&other).await.unwrap().unwrap();
+    assert_eq!(al.count, 20);
+    let n: Option<i64> = q1(
+        &c,
+        "SELECT count(*) FROM alerts WHERE kind = 'edge_activation_failed' AND edge_id = ?1",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert_eq!(n, Some(1));
+    // A completion for an unknown target resolves nothing.
+    let r = a
+        .post_logs(&[
+            json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 21, "kind": "activated",
+                            "bundle": "made-up-1", "head": picket_api::ids::object_id(&1u64.to_be_bytes())}),
+        ])
+        .await;
+    assert_eq!(r.status(), 200);
+    assert!(alert_open(&c, &other).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_alert_raised_late_resolves_on_the_next_report() {
+    // core.md §9 (A8): every report resolves the open condition alerts it doesn't carry, so one
+    // the watcher raised just after a heartbeat cleared it doesn't stay open; and the watcher
+    // raises only conditions the stored report still carries.
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    send(
+        &mut ws,
+        json!({"type": "heartbeat", "data": heartbeat("b1", Timestamp::now(), 1000, 0)}),
+    )
+    .await;
+    assert!(eventually(|| async { c.state.edges.hub.live(&a.id).heartbeat.is_some() }).await);
+    let key = format!("edge_memory_low:{}", a.id);
+    c.state
+        .alerts
+        .raise(
+            picket_core::alerts::RaiseSpec::new(
+                "edge_memory_low",
+                picket_core::alerts::Severity::Warning,
+                key.clone(),
+                "late",
+                Value::Null,
+            )
+            .edge(&a.id),
+        )
+        .await
+        .unwrap();
+    send(
+        &mut ws,
+        json!({"type": "heartbeat", "data": heartbeat("b1", Timestamp::now(), 2000, 0)}),
+    )
+    .await;
+    assert!(eventually(|| async { !alert_open(&c, &key).await }).await);
+    // The live copy says memory_low (a moment before the stored report), the stored report
+    // doesn't: the watcher raises nothing.
+    c.state.edges.hub.update_live(&a.id, |l| {
+        l.conditions = vec![picket_api::session::Condition {
+            kind: "memory_low".into(),
+            key: None,
+            since: Timestamp::now() - jiff::SignedDuration::from_hours(1),
+            detail: None,
+        }];
+    });
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &key).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fw_drift_is_charted() {
+    // core.md §10 (A12): fw_drift{edge, kind} is stored like the other core gauges.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["conditions"] = json!([{"kind": "fw_drift", "since": ts(Timestamp::now()), "detail": {"missing": 3, "unknown": 1, "longer": 0}}]);
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let mdb = c.state.metrics_db.clone();
+    let missing = || {
+        let mdb = mdb.clone();
+        async move {
+            mdb.read(|conn| {
+                picket_core::metrics::query::chart(
+                    conn,
+                    &["fw_drift".to_string()],
+                    picket_core::metrics::query::Window::parse("1h").unwrap(),
+                    &picket_core::metrics::query::EdgeSel::All,
+                    Timestamp::now().as_millisecond(),
+                    72 * 3600,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))
+            })
+            .await
+            .unwrap()
+            .series
+            .iter()
+            .filter(|l| l.labels.get("kind").map(String::as_str) == Some("missing"))
+            .flat_map(|l| l.points.iter().filter_map(|p| p.1))
+            .collect::<Vec<f64>>()
+        }
+    };
+    assert!(eventually(|| async { missing().await.contains(&3.0) }).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logged_update_result_reaches_the_live_status() {
+    // core.md §4–§5, §9 (A13): the status the UI reads follows the stored update record, also
+    // when an update event from the log replaced it.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let now = Timestamp::now();
+    let mut h = hello("b1");
+    h["update"] = json!({"result_id": "r1", "outcome": "failed", "version": "9.9.9", "at": ts(now - jiff::SignedDuration::from_hours(1))});
+    let (_ws, _) = a.session(h).await;
+    let r = a
+        .post_logs(&[
+            json!({"t": "event", "ts": ts(now - jiff::SignedDuration::from_mins(5)), "boot": "b1", "seq": 1,
+                            "kind": "update_ok", "result_id": "r2", "version": "9.9.9"}),
+        ])
+        .await;
+    assert_eq!(r.status(), 200);
+    let v = picket_core::edges::status::view(&c.state, &a.id).await.unwrap();
+    assert_eq!(v.update.map(|u| u.result_id).as_deref(), Some("r2"));
+}
+
+/// Waits until `n` heartbeats have finished processing (their `edge_status` event, the last
+/// step of a stored heartbeat, after its metrics).
+async fn heartbeats_done(rx: &mut tokio::sync::broadcast::Receiver<picket_core::state::UiEvent>, n: usize) {
+    let mut seen = 0;
+    let done = tokio::time::timeout(Duration::from_secs(15), async {
+        while seen < n {
+            match rx.recv().await {
+                Ok(ev) if ev.kind == "edge_status" && ev.data["event"] == "heartbeat" => seen += 1,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => panic!("events closed"),
+            }
+        }
+    })
+    .await;
+    assert!(done.is_ok(), "{n} heartbeats processed");
+}
+
+async fn metrics_q1(c: &common::Core, sql: &'static str, edge: &str) -> i64 {
+    let edge = edge.to_string();
+    c.state
+        .metrics_db
+        .read(move |conn| {
+            Ok::<_, anyhow::Error>(
+                conn.query_row(sql, rusqlite::params_from_iter([edge].iter()), |r| r.get(0))?,
+            )
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn series_ids_of_a_failed_heartbeat_are_never_reused() {
+    // core.md §10, README §2 Restarts (CC1): a heartbeat whose metrics transaction rolls back
+    // leaves no series ids behind; the next heartbeat creates its series again and charts them.
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let mut events = c.state.events.subscribe();
+    // Histogram rows fail on the metrics writer: the first heartbeat's transaction rolls back
+    // after its series and points went in.
+    c.state
+        .metrics_db
+        .write(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_hist BEFORE INSERT ON histograms BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(40);
+    send(
+        &mut ws,
+        json!({"type": "heartbeat", "data": heartbeat("b1", t0, 60_000, 10)}),
+    )
+    .await;
+    heartbeats_done(&mut events, 1).await;
+    c.state
+        .metrics_db
+        .write(|conn| {
+            conn.execute_batch("DROP TRIGGER temp.fail_hist;")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        metrics_q1(&c, "SELECT count(*) FROM samples WHERE edge_id = ?1", &a.id).await,
+        0,
+        "the first heartbeat rolled back"
+    );
+    let t1 = t0 + jiff::SignedDuration::from_secs(30);
+    send(
+        &mut ws,
+        json!({"type": "heartbeat", "data": heartbeat("b1", t1, 90_000, 30)}),
+    )
+    .await;
+    heartbeats_done(&mut events, 1).await;
+    let orphans = metrics_q1(
+        &c,
+        "SELECT count(*) FROM points p WHERE NOT EXISTS (SELECT 1 FROM series s WHERE s.id = p.series_id) AND ?1 <> ''",
+        &a.id,
+    )
+    .await;
+    assert_eq!(orphans, 0, "every point belongs to a series");
+    let queries = metrics_q1(
+        &c,
+        "SELECT count(*) FROM points p JOIN series s ON s.id = p.series_id
+         WHERE s.name = 'queries' AND json_extract(s.labels_json, '$.edge') = ?1",
+        &a.id,
+    )
+    .await;
+    assert_eq!(
+        queries, 1,
+        "the second heartbeat's queries point is under the queries series"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watcher_never_resolves_a_crash_loop_raised_after_its_read() {
+    // core.md §9 (CC2): edge_crash_loop resolves only after 10 min without a new boot, decided
+    // when the resolve commits: a hello that registers a new boot and raises the alert while the
+    // watcher waits for the writer must leave it open. Writer barriers order the steps: the
+    // watcher's boot read, then the hello's commit, then the watcher's resolve.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (ws0, _) = a.session(hello("b0")).await;
+    drop(ws0);
+    // An earlier crash loop's alert, still open: its boots and its raise are 20 min old.
+    let key = format!("edge_crash_loop:{}", a.id);
+    c.state
+        .alerts
+        .raise(
+            picket_core::alerts::RaiseSpec::new(
+                "edge_crash_loop",
+                picket_core::alerts::Severity::Critical,
+                key.clone(),
+                "earlier",
+                Value::Null,
+            )
+            .edge(&a.id),
+        )
+        .await
+        .unwrap();
+    let (edge, k) = (a.id.clone(), key.clone());
+    c.state
+        .db
+        .write(move |conn| {
+            let old = ts(Timestamp::now() - jiff::SignedDuration::from_mins(20));
+            conn.execute(
+                "UPDATE edge_boots SET first_seen = ?2 WHERE edge_id = ?1",
+                rusqlite::params![edge, old],
+            )?;
+            conn.execute(
+                "UPDATE alerts SET last_seen = ?2 WHERE dedupe_key = ?1",
+                rusqlite::params![k, old],
+            )?;
+            // Enough firewall repairs that the watcher raises edge_fw_repairs (a write) between
+            // its boot read and its crash-loop resolve.
+            for seq in 0..=picket_core::edges::status::FW_REPAIRS_PER_HOUR {
+                conn.execute(
+                    "INSERT INTO edge_events(edge_id, boot, seq, at, kind) VALUES (?1, 'b0', ?2, ?3, 'rules_repaired')",
+                    rusqlite::params![edge, 100 + seq, ts(Timestamp::now())],
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let hold = |db: picket_core::db::Db| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let h = tokio::spawn(async move {
+            db.write(move |_| {
+                #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+                let _ = rx.recv_timeout(Duration::from_secs(30));
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+        });
+        (tx, h)
+    };
+    let pause = || tokio::time::sleep(Duration::from_millis(400));
+    // The watcher queues behind a first barrier; a second barrier queues behind the watcher's
+    // first write, so after that write the watcher reads the boots and waits behind it.
+    let (release1, h1) = hold(c.state.db.clone());
+    pause().await;
+    let st = c.state.clone();
+    let watcher = tokio::spawn(async move { picket_core::edges::status::watch_once(&st).await });
+    pause().await;
+    let (release2, h2) = hold(c.state.db.clone());
+    pause().await;
+    release1.send(()).unwrap();
+    h1.await.unwrap().unwrap();
+    pause().await;
+    // A hello counting 4 starts, from a new boot, queues behind the second barrier, ahead of
+    // the watcher's resolve.
+    let mut ws = a.connect().await;
+    let mut h = hello("b1");
+    h["starts"] = json!(4);
+    send(&mut ws, json!({"type": "hello", "data": h})).await;
+    pause().await;
+    release2.send(()).unwrap();
+    h2.await.unwrap().unwrap();
+    assert!(common::edge::recv_type(&mut ws, "welcome").await.is_some());
+    watcher.await.unwrap().unwrap();
+    assert!(alert_open(&c, &key).await, "the new boot's alert stays open");
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(alert_open(&c, &key).await);
+    // Ten minutes on, with no new boot since: resolved.
+    let (edge, k) = (a.id.clone(), key.clone());
+    c.state
+        .db
+        .write(move |conn| {
+            let old = ts(Timestamp::now() - jiff::SignedDuration::from_mins(11));
+            conn.execute(
+                "UPDATE edge_boots SET first_seen = ?2 WHERE edge_id = ?1",
+                rusqlite::params![edge, old],
+            )?;
+            conn.execute(
+                "UPDATE alerts SET last_seen = ?2 WHERE dedupe_key = ?1",
+                rusqlite::params![k, old],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &key).await);
+}

@@ -1,0 +1,822 @@
+//! Checks and their runs (feeds.md §1, §3, §5; feed-scheduling.md §4–§6): cron and `Expires`,
+//! failures and back-off, rate limits and cooldowns, uploads, bounded parse steps and busy feeds.
+
+use super::*;
+
+/// F11: on a cron schedule, a list's `! Expires:` spaces full downloads from the download it
+/// came with; a full download with identical content counts as a download.
+#[tokio::test(flavor = "multi_thread")]
+async fn cron_feeds_honour_expires_from_the_new_file() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = format!(
+        "! Expires: 1 day\n{}",
+        (0..10).map(|i| format!("||e{i}.example^\n")).collect::<String>()
+    );
+    create_feed(
+        &c,
+        json!({"id": "cr", "name": "CR", "provider": "http", "provider_config": {"url": format!("https://{HOST}/cr.txt")},
+               "format": "adblock", "schedule": {"kind": "cron", "cron": "* * * * *", "jitter": "0s"}}),
+    )
+    .await;
+    first_run(&c, "cr").await;
+    let next = c.state.feeds.next_due("cr").unwrap();
+    assert!(
+        next > Timestamp::now() + jiff::SignedDuration::from_hours(23),
+        "next check {next}"
+    );
+    // What a restart recomputes the floor from.
+    assert_eq!(
+        q_i64(&c, "SELECT expires_s FROM feed_state WHERE feed_id = ?1", "cr").await,
+        86_400
+    );
+    let dl1 = q_i64(
+        &c,
+        "SELECT count(*) FROM feed_state WHERE feed_id = ?1 AND last_download_at IS NOT NULL",
+        "cr",
+    )
+    .await;
+    assert_eq!(dl1, 1);
+    let at1: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT last_download_at FROM feed_state WHERE feed_id = 'cr'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    // "Check now": a full GET with the same content is unchanged, and a download.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    check_now(&c, "cr").await;
+    let at2: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT last_download_at FROM feed_state WHERE feed_id = 'cr'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(at2 > at1, "{at1} → {at2}");
+    assert!(c.state.feeds.next_due("cr").unwrap() > Timestamp::now() + jiff::SignedDuration::from_hours(23));
+}
+
+/// F16: a failure before the provider is called is a recorded failed check that backs off; one
+/// that can't be recorded backs off in memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_before_the_check_are_recorded_and_back_off() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = names("a", 10);
+    let r = ui(&c, Method::PUT, "/secrets/tok")
+        .json(&json!({"value": "s3cret"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    create_feed(
+        &c,
+        json!({"id": "pre", "name": "Pre", "provider": "http", "format": "plain",
+               "provider_config": {"url": format!("https://{HOST}/pre.txt"), "headers": {"x-token": "${secret:tok}"}}}),
+    )
+    .await;
+    first_run(&c, "pre").await;
+    // The secrets can't be read (a database error): a failed check, recorded.
+    exec(&c, "ALTER TABLE secrets RENAME TO secrets_gone").await;
+    check_now(&c, "pre").await;
+    exec(&c, "ALTER TABLE secrets_gone RENAME TO secrets").await;
+    let st = get_json(&c, "/feeds/pre/status").await;
+    assert_eq!(st["failures"], 1, "{st}");
+    let err: Option<String> = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT error FROM feed_checks WHERE feed_id = 'pre' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(err.is_some_and(|e| !e.contains("s3cret")));
+    assert!(st["failing_since"].is_string());
+    // Nothing can be recorded (the check history is gone): the backoff grows in memory.
+    exec(&c, "ALTER TABLE feed_checks RENAME TO feed_checks_gone").await;
+    let mut gaps = vec![];
+    for _ in 0..2 {
+        c.state.feeds.clear_last_check("pre");
+        let t0 = Timestamp::now();
+        picket_core::feeds::check::run(c.state.clone(), "pre".into(), picket_core::feeds::Cause::CheckNow)
+            .await;
+        gaps.push((c.state.feeds.next_due("pre").unwrap() - t0).as_secs());
+    }
+    exec(&c, "ALTER TABLE feed_checks_gone RENAME TO feed_checks").await;
+    assert!(gaps[0] >= 55 && gaps[1] >= 115, "{gaps:?}");
+}
+
+/// F9: the warm-start history runs inside the check's light-lane job, and a rate-limited
+/// history pauses the provider like a rate-limited check (no `ls-refs` is sent).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rate_limited_history_pauses_the_provider() {
+    let srv = TestServer::start(
+        &["github.com", "api.github.com", "raw.githubusercontent.com"],
+        |s: &Seen| {
+            if s.host.starts_with("api.github.com") && s.path.contains("/commits") {
+                return Reply::status(429).header("retry-after", "600");
+            }
+            Reply::status(500)
+        },
+    )
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    // A provider whose stored listing selects list.txt: its feed exists before any check.
+    let r = ui(&c, Method::POST, "/feed-providers")
+        .json(&json!({"id": "gh", "name": "GH", "enabled": false, "module": "github", "config": {"owner": "o", "repo": "r"},
+                      "files": [{"match": "list.txt", "feed": {"format": "adblock"}}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    exec(&c, r#"UPDATE feed_provider_state SET listing_json = '{"files": ["list.txt"], "whole": true}' WHERE provider_id = 'gh'"#).await;
+    let r = ui(&c, Method::PUT, "/feed-providers/gh")
+        .json(
+            &json!({"name": "GH", "enabled": true, "module": "github", "config": {"owner": "o", "repo": "r"},
+                      "files": [{"match": "list.txt", "feed": {"format": "adblock"}}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["feeds_added"], json!(["gh-list"]), "{v}");
+    wait_until("the first check", || async {
+        checks(&c, "gh-list").await >= 1 && !c.state.feeds.is_busy("gh-list")
+    })
+    .await;
+    let until = c.state.feeds.paused_until("github");
+    assert!(
+        until.is_some_and(|u| u > Timestamp::now() + jiff::SignedDuration::from_mins(5)),
+        "{until:?}"
+    );
+    let err: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT error FROM feed_checks WHERE feed_id = 'gh-list' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(err.contains("rate limited"), "{err}");
+    assert!(
+        !srv.seen().iter().any(|s| s.path.ends_with("git-upload-pack")),
+        "no check request while rate limited"
+    );
+}
+
+/// Issue #65: an `http` list server's `429` with `Retry-After` pauses every provider on that
+/// origin, kept whole past an hour and stored for a restart; neither "Check now" nor a scheduled
+/// check sends a request before it ends; a list on another host carries on; and the status shows
+/// the pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_cooldown_holds_its_origin_and_spares_other_hosts() {
+    const OTHER: &str = "other.example";
+    let limited = Arc::new(Mutex::new(false));
+    let l2 = limited.clone();
+    let srv = TestServer::start(&[HOST, OTHER], move |s: &Seen| {
+        if s.host.starts_with(HOST) && *l2.lock().unwrap() {
+            return Reply::status(429).header("retry-after", "7200");
+        }
+        Reply::ok(format!("||{}.example^\n", s.path.trim_start_matches('/').replace('.', "-")))
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    for (id, host) in [("lim", HOST), ("sib", HOST), ("oth", OTHER)] {
+        create_feed(
+            &c,
+            json!({"id": id, "name": id, "provider": "http", "provider_config": {"url": format!("https://{host}/{id}.txt")},
+                   "format": "adblock"}),
+        )
+        .await;
+        first_run(&c, id).await;
+    }
+    *limited.lock().unwrap() = true;
+    check_now(&c, "lim").await;
+    let t0 = Timestamp::now();
+    let def = c.state.feeds.provider_def("lim").unwrap();
+    let until = c.state.feeds.provider_paused_until(&def).expect("the origin is paused");
+    assert!(
+        until > t0 + jiff::SignedDuration::from_mins(115) && until <= t0 + jiff::SignedDuration::from_mins(121),
+        "the 2 h Retry-After is kept whole: {until}"
+    );
+    // Stored for a restart, under the origin.
+    let stored: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT until FROM rate_limit_pauses WHERE scope = 'http:https://lists.example'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored, picket_api::time::format_micros(&until));
+    let err: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT error FROM feed_checks WHERE feed_id = 'lim' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(err.contains("rate limited until"), "{err}");
+
+    // "Check now" on the paused provider and on its sibling on the same origin: scheduled at the
+    // pause's end, no request.
+    srv.clear();
+    for id in ["lim", "sib"] {
+        let v = common::feeds::check_provider(&c, id).await;
+        assert_eq!(v["result"], "scheduled", "{id}: {v}");
+        assert_eq!(v["at"], json!(picket_api::time::format_micros(&until)), "{id}: {v}");
+        assert_eq!(c.state.feeds.next_due(id), Some(until), "{id}");
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !srv.seen().iter().any(|s| s.host.starts_with(HOST)),
+        "no request to the cooling-down origin: {:?}",
+        srv.seen()
+    );
+
+    // A list on another host carries on.
+    check_now(&c, "oth").await;
+    assert!(srv.seen().iter().any(|s| s.host.starts_with(OTHER)));
+    assert_eq!(
+        q_i64(
+            &c,
+            "SELECT ok FROM feed_checks WHERE feed_id = ?1 ORDER BY id DESC LIMIT 1",
+            "oth"
+        )
+        .await,
+        1
+    );
+    let other = c.state.feeds.provider_def("oth").unwrap();
+    assert_eq!(c.state.feeds.provider_paused_until(&other), None);
+
+    // The status shows the pause on both providers of the origin, not on the other.
+    for (id, paused) in [("lim", true), ("sib", true), ("oth", false)] {
+        let v = get_json(&c, &format!("/feed-providers/{id}/status")).await;
+        assert_eq!(v["paused_until"].is_string(), paused, "{id}: {v}");
+        let v = get_json(&c, &format!("/feeds/{id}/status")).await;
+        assert_eq!(v["paused_until"].is_string(), paused, "{id}: {v}");
+    }
+}
+
+/// The planning-budget record shows only on a `dynamic` provider, and a move to another source
+/// drops it: it replayed the old source's history.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_k_choice_shows_only_while_it_still_applies() {
+    let srv = TestServer::start(&[HOST], |s: &Seen| {
+        Reply::ok(format!("||{}.example^\n", s.path.trim_start_matches('/').replace('.', "-")))
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    let cfg = |file: &str| json!({"url": format!("https://{HOST}/{file}")});
+    create_feed(
+        &c,
+        json!({"id": "p", "name": "p", "provider": "http", "provider_config": cfg("a.txt"), "format": "adblock"}),
+    )
+    .await;
+    first_run(&c, "p").await;
+    let record = json!({
+        "chosen_at": "2026-11-28T00:00:00Z", "window_start": "2026-11-21T00:00:00Z",
+        "window_end": "2026-11-28T00:00:00Z", "voting_feeds": ["p"], "budget_per_day": 400.0,
+        "choice": {"k": 3.0, "preferred": 2.0, "budget": "slowed",
+                   "preferred_checks_per_day": 450.0, "checks_per_day": 380.0},
+        "feeds": []
+    });
+    let store = |c: &Core| {
+        let j = record.to_string();
+        let db = c.state.db.clone();
+        async move {
+            db.write(move |db| {
+                db.execute("UPDATE feed_provider_state SET k_choice_json = ?1 WHERE provider_id = 'p'", [j])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    };
+    store(&c).await;
+    let v = get_json(&c, "/feed-providers/p/status").await;
+    assert_eq!(v["k_choice"]["choice"]["budget"], "slowed", "{v}");
+
+    // Moved to `cron`: the record is kept but no longer shown.
+    let cron = json!({"kind": "cron", "cron": "* * * * *", "jitter": "0s"});
+    update_feed(
+        &c,
+        "p",
+        json!({"name": "p", "provider": "http", "provider_config": cfg("a.txt"), "schedule": cron}),
+    )
+    .await;
+    let v = status_once_reloaded(&c, "cron").await;
+    assert!(v["k_choice"].is_null(), "{v}");
+
+    // Back to `dynamic` on another URL: a new model epoch, so the old record is gone.
+    let dynamic = json!({"kind": "dynamic"});
+    update_feed(
+        &c,
+        "p",
+        json!({"name": "p", "provider": "http", "provider_config": cfg("a.txt"), "schedule": dynamic}),
+    )
+    .await;
+    let v = status_once_reloaded(&c, "dynamic").await;
+    assert_eq!(v["k_choice"]["choice"]["budget"], "slowed", "same source: {v}");
+    update_feed(
+        &c,
+        "p",
+        json!({"name": "p", "provider": "http", "provider_config": cfg("b.txt"), "schedule": dynamic}),
+    )
+    .await;
+    let v = get_json(&c, "/feed-providers/p/status").await;
+    assert!(v["k_choice"].is_null(), "another source: {v}");
+}
+
+/// Provider `p`'s status once the runtime has reloaded its edited trigger (the status reads the
+/// runtime's definition, which an edit reaches a moment after it is saved).
+async fn status_once_reloaded(c: &Core, trigger: &str) -> Value {
+    wait_until("the edited trigger to reach the runtime", || async {
+        get_json(c, "/feed-providers/p/status").await["trigger"] == trigger
+    })
+    .await;
+    get_json(c, "/feed-providers/p/status").await
+}
+
+/// F10: a client that stops sending its upload holds neither the feed's save lock nor a
+/// blocking thread: another save to the same feed goes through meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_upload_holds_no_lock() {
+    let c = core_with(None, None).await;
+    create_feed(
+        &c,
+        json!({"id": "m", "name": "M", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    // A body that sends its start and then nothing.
+    let stalled = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+        b"a.example\n",
+    ))])
+    .chain(futures_util::stream::pending());
+    let req = ui(&c, Method::PUT, "/feeds/m/file")
+        .header("content-type", "text/plain")
+        .body(reqwest::Body::wrap_stream(stalled))
+        .send();
+    let stalled_task = tokio::spawn(req);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        ui(&c, Method::PUT, "/feeds/m/file")
+            .header("content-type", "text/plain").body("b.example\n".to_string())
+            .send(),
+    )
+    .await
+    .expect("the second save isn't blocked by the stalled one")
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_until("the run", || async {
+        runs(&c, "m").await == 1 && !c.state.feeds.is_busy("m")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "m"), vec!["dns:example.b"]);
+    stalled_task.abort();
+}
+
+/// FR4 (core.md §3; build-and-test.md §6): a parse step reads at most about `STEP_BYTES` of the
+/// file, whether its lines are staged or not: a large file of parse errors and `drop`-mode rules
+/// is read in many steps, not one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parse_step_is_bounded_by_the_bytes_read() {
+    use picket_core::feeds::ingest::STEP_BYTES;
+    let c = core_with(None, None).await;
+    create_feed(
+        &c,
+        json!({"id": "big", "name": "Big", "provider": "manual", "format": "plain",
+               "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "drop"}}}),
+    )
+    .await;
+    let mut text = String::from("kept.example\n");
+    let mut i = 0u64;
+    while (text.len() as u64) < 3 * STEP_BYTES + STEP_BYTES / 2 {
+        text.push_str(&format!(
+            "10.{}.{}.{}\n",
+            (i >> 16) & 255,
+            (i >> 8) & 255,
+            i & 255
+        ));
+        text.push_str(&format!(
+            "not a rule at all, line {i} ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n"
+        ));
+        i += 1;
+    }
+    let blob = store_blob(&c, "big", text.as_bytes()).await;
+    let mut job = download_job(&c, "big", blob).await;
+    let mut steps = 0u64;
+    loop {
+        steps += 1;
+        if job.step().await.unwrap() == Step::Done {
+            break;
+        }
+        assert!(steps < 1000);
+    }
+    drop(job);
+    // Setup, at least 3.5 MiB-worth of parse steps, gates, finalize.
+    let parse_steps = text.len() as u64 / STEP_BYTES;
+    assert!(steps >= 3 + parse_steps, "{steps} steps for {} bytes", text.len());
+    let r = newest_run(&c, "big").await;
+    assert!(
+        r["status"] == "rejected" || r["status"] == "accepted",
+        "the whole file was read and judged: {r}"
+    );
+}
+
+/// FR5 (feeds.md §5): under a cron trigger, a scheduled check leaves out a feed before its
+/// list's `! Expires:` floor (no check recorded for it), while a feed past none is checked;
+/// "Check now" is exempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cron_providers_check_leaves_out_a_feed_before_its_expires_floor() {
+    let bodies: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
+    let b = bodies.clone();
+    let srv = TestServer::start(&[HOST], move |s: &Seen| {
+        Reply::ok(
+            b.lock()
+                .unwrap()
+                .get(s.path.as_str())
+                .cloned()
+                .unwrap_or_default(),
+        )
+    })
+    .await;
+    bodies.lock().unwrap().insert(
+        "/cr.txt".into(),
+        format!(
+            "! Expires: 1 day\n{}",
+            (0..10).map(|i| format!("||e{i}.example^\n")).collect::<String>()
+        ),
+    );
+    bodies.lock().unwrap().insert("/dyn.txt".into(), names("d", 10));
+    let c = core_with(Some(&srv), None).await;
+    // Two cron providers (an http provider is one URL): `p`'s list sets a floor, `d`'s none.
+    for (id, file, format) in [("p", "cr.txt", "adblock"), ("d", "dyn.txt", "plain")] {
+        let r = ui(&c, Method::POST, "/feed-providers")
+            .json(&json!({"id": id, "name": id, "module": "http", "config": {"url": format!("https://{HOST}/{file}")},
+                          "trigger": {"kind": "cron", "cron": "* * * * *", "jitter": "0s"},
+                          "files": [{"match": "response", "feed": {"format": format}}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+    first_run(&c, "p").await;
+    first_run(&c, "d").await;
+    wait_until("the providers to be free", || async {
+        !c.state.feeds.is_checking("p") && !c.state.feeds.is_checking("d")
+    })
+    .await;
+    let (cr, dy) = (checks(&c, "p").await, checks(&c, "d").await);
+    // Scheduled checks: `d` is checked, `p`'s feed waits for its floor.
+    bodies.lock().unwrap().insert("/dyn.txt".into(), names("d", 11));
+    for id in ["p", "d"] {
+        c.state.feeds.clear_last_check(id);
+        picket_core::feeds::check::run(c.state.clone(), id.into(), picket_core::feeds::Cause::Trigger).await;
+    }
+    wait_until("d's run", || async { !c.state.feeds.is_busy("d") }).await;
+    assert_eq!(checks(&c, "d").await, dy + 1);
+    assert_eq!(
+        checks(&c, "p").await,
+        cr,
+        "the cron feed wasn't checked before its floor"
+    );
+    // "Check now" is exempt.
+    check_now(&c, "p").await;
+    assert_eq!(checks(&c, "p").await, cr + 1);
+}
+
+/// FR6 (feeds.md §1 "a save is the download"): a manual save whose run can't be queued (the
+/// heavy lane is full) runs later, without another save.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_save_whose_run_cant_be_queued_is_retried() {
+    use picket_core::scheduler::{HeavyLane, Priority, Submitted};
+    let c = core_with(None, None).await;
+    create_feed(
+        &c,
+        json!({"id": "m", "name": "M", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    // Block the heavy lane and fill its queue.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    assert_eq!(
+        c.state
+            .scheduler
+            .heavy
+            .submit_fn("block", "test", Priority::P0, move || async move {
+                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+                let _ = entered_tx.send(());
+                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+                let _ = release_rx.await;
+                Ok(())
+            }),
+        Submitted::Queued
+    );
+    entered_rx.await.unwrap();
+    for n in 0..HeavyLane::CAP {
+        if c.state
+            .scheduler
+            .heavy
+            .submit_fn("fill", &format!("t{n}"), Priority::P3, || async { Ok(()) })
+            == Submitted::Dropped
+        {
+            break;
+        }
+    }
+    let r = ui(&c, Method::PUT, "/feeds/m/file")
+        .header("content-type", "text/plain").body("a.example\n".to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_until("the retry", || async {
+        c.state.feeds.manual_retry("m").is_some() && !c.state.feeds.is_busy("m")
+    })
+    .await;
+    assert_eq!(runs(&c, "m").await, 0);
+    // The lane frees up; the retry (moved to now here, a minute in core) runs the saved file.
+    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    let _ = release_tx.send(());
+    wait_until("the queue to drain", || async {
+        c.state.scheduler.heavy.depth() == 0
+    })
+    .await;
+    c.state.feeds.retry_manual("m", Timestamp::now());
+    wait_until("the saved file's run", || async {
+        runs(&c, "m").await == 1 && !c.state.feeds.is_busy("m")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "m"), vec!["dns:example.a"]);
+    assert!(c.state.feeds.manual_retry("m").is_none());
+}
+
+/// A request body that sends `first` and then nothing.
+fn stalled_body(first: Vec<u8>) -> reqwest::Body {
+    reqwest::Body::wrap_stream(
+        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(first))])
+            .chain(futures_util::stream::pending()),
+    )
+}
+
+/// FR7 (README §2 Bounded): at most `MAX_UPLOADS` manual feed uploads run at once, and their
+/// spools share a byte budget; past either, `503`.
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_uploads_are_bounded_in_number_and_spool_bytes() {
+    use picket_core::feeds::manual::MAX_UPLOADS;
+    let c = core_with(None, Some(json!({"feeds": {"max_download_mib": 1}}))).await;
+    create_feed(
+        &c,
+        json!({"id": "m", "name": "M", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    let put = |b: reqwest::Body| {
+        ui(&c, Method::PUT, "/feeds/m/file")
+            .header("content-type", "text/plain")
+            .body(b)
+            .send()
+    };
+    let start = b"a.example\n".to_vec();
+    let stalled: Vec<_> = (0..MAX_UPLOADS)
+        .map(|_| tokio::spawn(put(stalled_body(start.clone()))))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = put(reqwest::Body::from("b.example\n")).await.unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        r.text().await.unwrap()
+    );
+    for t in stalled {
+        t.abort();
+    }
+    // The slots come back with the stalled requests; two big spools then fill most of the shared
+    // bytes (2 × one file upload's spool cap of ≈ 1.13 MB at 1 MiB): a third body past what is
+    // left is refused.
+    let big = |n: usize| {
+        let mut b = start.clone();
+        b.extend(std::iter::repeat_n(b'x', n));
+        b
+    };
+    wait_until("free upload slots", || async {
+        let r = put(reqwest::Body::from("c.example\n")).await.unwrap();
+        r.status() != StatusCode::SERVICE_UNAVAILABLE
+    })
+    .await;
+    // That save made the feed's file: the next ones name its version (a stale one is refused
+    // before its body is read).
+    let base = get_json(&c, "/feeds/m/file").await["version"].clone();
+    let put_on = |b: reqwest::Body| {
+        ui(&c, Method::PUT, "/feeds/m/file")
+            .base_version(&base)
+            .header("content-type", "text/plain")
+            .body(b)
+            .send()
+    };
+    let spools: Vec<_> = (0..2)
+        .map(|_| tokio::spawn(put_on(stalled_body(big(1_040_000)))))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let r = put_on(reqwest::Body::from(big(300_000))).await.unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        r.text().await.unwrap()
+    );
+    for t in spools {
+        t.abort();
+    }
+}
+
+/// FP15 (feed-scheduling.md §4: failed or voided checks never train the model): a check in
+/// flight when its feed is deleted and its file added again (a new feed under the same id)
+/// stores nothing, and its outcome doesn't train the new feed's model either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voided_check_trains_no_model() {
+    let (srv, slow) = race_server(Duration::from_secs(4)).await;
+    let c = core_with(Some(&srv), None).await;
+    create_feed(&c, feed_def("race", "exact")).await;
+    first_run(&c, "race").await;
+    start_slow_check(&c, &srv, &slow, "race").await;
+    let r = ui(&c, Method::DELETE, "/feeds/race")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    slow.store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = ui(&c, Method::POST, "/feed-providers/race/files")
+        .json(&json!({"file": "response", "feed": {"format": "plain"}}))
+        .send()
+        .await
+        .unwrap();
+    let st = r.status();
+    assert_eq!(st, StatusCode::OK, "{}", r.text().await.unwrap());
+    wait_until("the new feed's first check", || async {
+        q_i64(&c, "SELECT count(*) FROM feed_purges WHERE feed_id = ?1", "race").await == 0
+            && checks(&c, "race").await >= 1
+            && !c.state.feeds.is_busy("race")
+            && !c.state.feeds.is_checking("race")
+    })
+    .await;
+    let l = c.state.feeds.learner("race").unwrap();
+    assert_eq!(
+        l.checks.len(),
+        1,
+        "only the new feed's own check trained it: {:?}",
+        l.checks
+    );
+}
+
+/// FP7 (core.md §3, build-and-test.md §6): a `misp-warninglist` file's metadata passes (its
+/// list `type` and `picket_first_seen` map) count toward a parse step's bytes like the rule
+/// parser's, so a large document is read in many bounded steps, never one long one.
+#[tokio::test(flavor = "multi_thread")]
+async fn misp_metadata_passes_are_bounded_by_the_bytes_read() {
+    use picket_core::feeds::ingest::STEP_BYTES;
+    let c = core_with(None, None).await;
+    create_feed(
+        &c,
+        json!({"id": "mispbig", "name": "MISP big", "provider": "manual", "format": "misp-warninglist"}),
+    )
+    .await;
+    // A short list after a long ignored array, so `type` and the dates come late.
+    let mut pad = String::new();
+    let mut i = 0u64;
+    while (pad.len() as u64) < 4 * STEP_BYTES {
+        pad.push_str(&format!("\"padding value {i} ~~~~~~~~~~~~~~~~~~~~~~~~\","));
+        i += 1;
+    }
+    pad.pop();
+    let doc = format!(
+        "{{\"name\": \"x\", \"padding\": [{pad}], \"type\": \"hostname\", \"list\": [\"a.example\"], \
+         \"picket_first_seen\": {{\"a.example\": \"2020-01-01\"}}}}"
+    );
+    let blob = store_blob(&c, "mispbig", doc.as_bytes()).await;
+    let mut job = download_job(&c, "mispbig", blob).await;
+    let mut steps = 0u64;
+    loop {
+        steps += 1;
+        if job.step().await.unwrap() == Step::Done {
+            break;
+        }
+        assert!(steps < 1000);
+    }
+    drop(job);
+    // The rule parser reads the document twice (type, then values); the type and date passes
+    // twice more: about 4 × 8 MiB in 2 MiB steps.
+    let per_pass = doc.len() as u64 / STEP_BYTES;
+    assert!(
+        steps >= 3 + 3 * per_pass,
+        "{steps} steps for 4 passes over {} bytes",
+        doc.len()
+    );
+    let keys = open_keys(&c, "mispbig");
+    assert_eq!(keys.len(), 1, "{keys:?}");
+}
+
+/// FP9 (feeds.md §3 step 1): "Check now" waits for a busy feed the same way a check does: the
+/// check leaves the feed out (no check recorded for it), and once its run is stored another
+/// check, for the same cause, covers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_now_waits_for_a_busy_feed() {
+    use picket_core::scheduler::Priority;
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("a.example\nb.example\n")).await;
+    let c = core_with(Some(&srv), None).await;
+    create_feed(&c, feed_def("busy", "exact")).await;
+    first_run(&c, "busy").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let g = gate.clone();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "block", Priority::P0, move || async move {
+            g.notified().await;
+            Ok(())
+        });
+    wait_until("the blocking job", || async {
+        c.state.scheduler.heavy.stats().running.as_deref() == Some("test:block")
+    })
+    .await;
+    // Its re-ingest waits behind the blocking job: the feed is busy.
+    let mut f: Value = client()
+        .get(url(&c, "/feeds/busy"))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    f["modes"]["dns"] = json!({"mode": "aggregate"});
+    let r = ui(&c, Method::PUT, "/feeds/busy").json(&f).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_until("the feed busy", || async { c.state.feeds.is_busy("busy") }).await;
+    let by_check_now = || async {
+        q_i64(
+            &c,
+            "SELECT count(*) FROM feed_checks fc JOIN feed_provider_checks pc ON pc.id = fc.provider_check_id
+             WHERE fc.feed_id = ?1 AND pc.cause = 'check_now'",
+            "busy",
+        )
+        .await
+    };
+    let provider_checks = || async {
+        q_i64(
+            &c,
+            "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1 AND cause = 'check_now'",
+            "busy",
+        )
+        .await
+    };
+    c.state.feeds.clear_last_check("busy");
+    let r = ui(&c, Method::POST, "/feed-providers/busy/check")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    wait_until("the check", || async {
+        provider_checks().await == 1 && !c.state.feeds.is_checking("busy")
+    })
+    .await;
+    assert_eq!(by_check_now().await, 0, "the busy feed was left out");
+    assert_eq!(c.state.feeds.owed("busy"), Some("check_now"));
+    gate.notify_one();
+    wait_until("the run stored", || async { !c.state.feeds.is_busy("busy") }).await;
+    c.state.feeds.clear_last_check("busy");
+    wait_until("the check that covers it", || async { by_check_now().await == 1 }).await;
+    assert_eq!(provider_checks().await, 2);
+}

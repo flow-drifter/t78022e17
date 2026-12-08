@@ -1,4 +1,4 @@
-//! The compiler's and browser lists' review-round-2 fixes end to end (bundles.md §2, §3, §5, §8;
+//! Compiler budgets and warnings, and browser lists, end to end (bundles.md §2, §3, §5, §8;
 //! core.md §3–§4; storage.md §4; README §2 Bounded, Restarts): both budgets at every publish,
 //! warnings that follow their block bundles, IP warnings, the warn matcher's rule types, rechecks
 //! across a restart, warnings per block bundle, and blobs collected only when unreferenced.

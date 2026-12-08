@@ -1,5 +1,5 @@
-//! The compiler's review-round-1 fixes end to end (bundles.md §2–§5, §8; core.md §3–§4;
-//! storage.md §4; README §2 Restarts): budgets across a restart, head stability, warnings on
+//! Bundle builds end to end (bundles.md §2–§5, §8; core.md §3–§4; storage.md §4; README §2
+//! Restarts): budgets across a restart, head stability, warnings on
 //! every changed key and on warninglist patterns, the overlay budget over IP and other bundles'
 //! overlays, staged fresh builds, blobs of a build in progress, bounded steps that keep results
 //! identical, feed retention pins and purged feeds.

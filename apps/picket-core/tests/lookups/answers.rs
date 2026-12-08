@@ -1,0 +1,880 @@
+//! `category_answered` (core.md §7, §9): provider Blocks meeting answers in either order, each
+//! answer counted once, evidence kept with the alert, and `check` records (decision record 0042).
+
+use super::*;
+
+/// `category_answered` from provider Blocks (core.md §7, §9): Block before the answer and after
+/// it, a TTL-0 Block, a profile whose `traffic_alerts.lookup_providers` is `[]`, a cache hit of a known Block
+/// checked once, and a name without a registrable domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn category_answered_fires_in_either_order() {
+    let s = Setup::new(
+        http_json(json!({"cache": {"block_ttl_s": 0}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    s.c.state
+        .config
+        .apply(
+            EntityKind::Profile,
+            Op::Create(json!({"id": "quiet", "name": "Quiet", "traffic_alerts": { "lookup_providers": [] }})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    // Block first (TTL 0: no live verdict, but the Block is kept), then the answer.
+    s.post(vec![s.late("q9", "evil.example.com", "block", &now_ts())])
+        .await;
+    wait_for("the Block checked", 10, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 2",
+        )
+        .await
+            == 1
+    })
+    .await;
+    assert_eq!(
+        q::<Option<String>>(&s.c, "SELECT verdict FROM lookup_verdicts").await,
+        None
+    );
+    s.post(vec![s.query("evil.example.com")]).await;
+    let key = "category_answered:provider:q9:example.com";
+    let count_of = |k: &str| {
+        let k = k.to_string();
+        let st = s.c.state.clone();
+        async move {
+            st.alerts
+                .get_by_key(&k)
+                .await
+                .unwrap()
+                .map(|a| a.count)
+                .unwrap_or(0)
+        }
+    };
+    wait_for("the alert from the answer", 10, || async {
+        count_of(key).await == 1
+    })
+    .await;
+    let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    // C3 (core.md §9 record `edge?`): the edge whose answer raised it.
+    assert_eq!(a.edge.as_deref(), Some(s.edge.id.as_str()));
+    assert_eq!(a.details["provider"], "q9");
+    assert_eq!(a.details["reason"], "blocked");
+    assert_eq!(a.details["add_to_manual_block"]["line"], "||example.com^");
+    // Answer first, then the Block (from core's own lookup this time: an async attachment).
+    let mut ans = s.query("bad.other.org");
+    ans["profile"] = json!("kids");
+    s.post(vec![ans]).await;
+    s.post(vec![s.late("q9", "bad.other.org", "block", &now_ts())])
+        .await;
+    wait_for("the alert from the Block", 10, || async {
+        count_of("category_answered:provider:q9:other.org").await == 1
+    })
+    .await;
+    // Raised by the Block's scan: the edge of the answer it found.
+    let a =
+        s.c.state
+            .alerts
+            .get_by_key("category_answered:provider:q9:other.org")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(a.edge.as_deref(), Some(s.edge.id.as_str()));
+    // Evidence: each alert's answer is copied by the shared capture (off the ingest path).
+    wait_for("the evidence copies", 10, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM alert_evidence").await >= 2
+    })
+    .await;
+    // The same Block again (an edge's cache hit, same obtained_at): not checked again.
+    let at = q::<String>(
+        &s.c,
+        "SELECT obtained_at FROM lookup_blocks WHERE name = 'bad.other.org'",
+    )
+    .await;
+    let mut hit = s.query("bad.other.org");
+    hit["decision"] = json!("block");
+    hit["lookups"] = json!([{"provider": "q9", "verdict": "block", "reason": "blocked", "cached": true,
+                             "obtained_at": at, "gen": s.generation("q9"), "ms": 0, "timed_out": false, "retry": false}]);
+    s.post(vec![hit]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(count_of("category_answered:provider:q9:other.org").await, 1);
+    // A profile that alerts on no provider raises nothing.
+    s.post(vec![s.late("q9", "bad.quiet.net", "block", &now_ts())])
+        .await;
+    let mut quiet = s.query("bad.quiet.net");
+    quiet["profile"] = json!("quiet");
+    s.post(vec![quiet]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(count_of("category_answered:provider:q9:quiet.net").await, 0);
+    // A name with no registrable domain keys on the full name.
+    s.post(vec![s.late("q9", "bad-host", "block", &now_ts())]).await;
+    s.post(vec![s.query("bad-host")]).await;
+    wait_for("the full-name key", 10, || async {
+        count_of("category_answered:provider:q9:bad-host").await == 1
+    })
+    .await;
+}
+
+/// `category_answered` from the other Block sources (core.md §7): an edge's sync lookup (a
+/// `lookups[]` item) before the answer, and core's own async lookup after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn category_answered_from_sync_and_async_blocks() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let count_of = |k: &'static str| {
+        let st = s.c.state.clone();
+        async move {
+            st.alerts
+                .get_by_key(k)
+                .await
+                .unwrap()
+                .map(|a| a.count)
+                .unwrap_or(0)
+        }
+    };
+    // An edge's sync lookup blocked the name for one client …
+    let mut blocked = s.query("bad.sync.example");
+    blocked["decision"] = json!("block");
+    blocked["reason"] = json!({"step": 4, "kind": "lookup", "stage": "query", "provider": "q9"});
+    blocked["lookups"] = json!([{"provider": "q9", "verdict": "block", "reason": "risk >= 7", "cached": false,
+        "obtained_at": now_ts(), "gen": s.generation("q9"), "ms": 40, "timed_out": false, "retry": false}]);
+    s.post(vec![blocked]).await;
+    wait_for("the sync Block checked", 10, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE name = 'bad.sync.example' AND answers_checked = 2",
+        )
+        .await
+            == 1
+    })
+    .await;
+    // … and another got an answer later.
+    let mut answered = s.query("bad.sync.example");
+    answered["source_addr"] = json!("192.168.1.141");
+    s.post(vec![answered]).await;
+    wait_for("the alert", 10, || async {
+        count_of("category_answered:provider:q9:sync.example").await == 1
+    })
+    .await;
+    // Core's async lookup finds the Block after the answer.
+    s.post(vec![s.query("bad.async.example")]).await;
+    wait_for("the alert from core's own lookup", 20, || async {
+        count_of("category_answered:provider:q9:async.example").await == 1
+    })
+    .await;
+    let a =
+        s.c.state
+            .alerts
+            .get_by_key("category_answered:provider:q9:async.example")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(a.details["block_source"], "core");
+}
+
+/// U2 — core.md §9 Evidence; README §2 Restarts: a provider's `category_answered` raised by an
+/// arriving answer gets its evidence rule, with its backfill, in the transaction that raises it
+/// and marks the record applied, so a stop right after the commit (no worker runs) still leaves
+/// the rule; a resend then adds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answer_alerts_store_their_evidence_rule_with_the_alert() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    s.post(vec![s.late("q9", "bad.evidence.example", "block", &now_ts())])
+        .await;
+    wait_for("the Block checked", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 2",
+        )
+        .await
+            == 1
+    })
+    .await;
+    // No worker runs from here on.
+    s.c.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let query: picket_api::logs::QueryRecord =
+        serde_json::from_value(s.query("bad.evidence.example")).unwrap();
+    let info = picket_core::lookups::ingest::QueryInfo::of(&query, false);
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, vec![info.clone()], vec![])
+        .await
+        .unwrap();
+    let key = "category_answered:provider:q9:evidence.example";
+    assert_eq!(alert_count(&s.c, key).await, 1);
+    let rules = "SELECT count(*) FROM alert_evidence_rules r JOIN alerts a ON a.id = r.alert_id
+                 WHERE a.kind = 'category_answered'";
+    assert_eq!(q::<i64>(&s.c, rules).await, 1, "the rule came with the alert");
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, vec![info], vec![])
+        .await
+        .unwrap();
+    assert_eq!(alert_count(&s.c, key).await, 1, "a resend adds nothing");
+    assert_eq!(q::<i64>(&s.c, rules).await, 1);
+}
+
+/// U4 — README §2 Restarts and Bounded; edge.md §11 (at-least-once delivery): a batch whose
+/// records span many boots is applied once; its resend after a lost ack adds nothing (no boot of
+/// the batch is forgotten).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_spanning_many_boots_is_applied_once() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    s.post(vec![s.late("q9", "bad.replay.example", "block", &now_ts())])
+        .await;
+    wait_for("the Block checked", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 2",
+        )
+        .await
+            == 1
+    })
+    .await;
+    let batch: Vec<Value> = (0..100)
+        .map(|i| {
+            let mut v = s.query("bad.replay.example");
+            v["boot"] = json!(format!("crashloop{i:03}"));
+            v
+        })
+        .collect();
+    s.post(batch.clone()).await;
+    let key = "category_answered:provider:q9:replay.example";
+    assert_eq!(alert_count(&s.c, key).await, 100);
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_ingested").await,
+        100,
+        "every boot of the batch is kept"
+    );
+    s.post(batch).await;
+    assert_eq!(alert_count(&s.c, key).await, 100, "a resend adds nothing");
+}
+
+/// Writes a real answer for `qname` (edge `edge`, boot `b1`, seq `seq`) straight into its
+/// partition, as log ingest does before its lookup step runs, and returns the record.
+fn answer_in_partition(c: &Core, edge: &str, seq: u64, qname: &str) -> picket_api::logs::QueryRecord {
+    answer_at(c, edge, seq, qname, &now_ts())
+}
+
+/// [`answer_in_partition`] at time `ts`.
+fn answer_at(c: &Core, edge: &str, seq: u64, qname: &str, ts: &str) -> picket_api::logs::QueryRecord {
+    let rec: picket_api::logs::QueryRecord =
+        serde_json::from_value(common::edge::query("b1", seq, ts, qname, None)).unwrap();
+    let store = picket_core::logs::LogStore::new(&c.state.data_dir);
+    let hour = picket_core::logs::partition::hour_start(&rec.h.ts);
+    let part = store.open(&hour, true).unwrap().unwrap();
+    let seq = i64::try_from(seq).unwrap();
+    part.insert(
+        "events",
+        &[
+            ("edge_id", &edge),
+            ("boot", &"b1"),
+            ("seq", &seq),
+            ("ts", &ts),
+            ("profile", &"kids"),
+            ("client_ip", &"10.0.0.2"),
+            ("qname", &qname),
+            ("qtype", &"A"),
+            ("rcode", &"NOERROR"),
+            ("decision", &"allow"),
+        ],
+        false,
+    )
+    .unwrap();
+    rec
+}
+
+/// W3 — core.md §7 `category_answered`, §9 Dedupe: each answer counts once in its alert. A
+/// second Block row for the name (another source, a later `obtained_at`) scans the same answers
+/// and adds nothing; a new answer still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_answer_counts_once_across_block_rows() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    // Re-scans: three answers, then two Block rows for the name.
+    s.post(vec![
+        s.query("bad.count.example"),
+        s.query("bad.count.example"),
+        s.query("bad.count.example"),
+    ])
+    .await;
+    let key = "category_answered:provider:q9:count.example";
+    let t1 = ts_at(Timestamp::now() - jiff::SignedDuration::from_hours(2));
+    s.post(vec![s.late("q9", "bad.count.example", "block", &t1)])
+        .await;
+    wait_for("the first Block checked", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 2",
+        )
+        .await
+            == 1
+    })
+    .await;
+    assert_eq!(alert_count(&s.c, key).await, 3);
+    let t2 = ts_at(Timestamp::now() - jiff::SignedDuration::from_hours(1));
+    s.post(vec![s.late("q9", "bad.count.example", "block", &t2)])
+        .await;
+    wait_for("the second Block checked", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 2",
+        )
+        .await
+            == 2
+    })
+    .await;
+    assert_eq!(
+        alert_count(&s.c, key).await,
+        3,
+        "a re-scan counts no answer again"
+    );
+    // A new answer still counts.
+    s.post(vec![s.query("bad.count.example")]).await;
+    wait_for("the new answer counted", 20, || async {
+        alert_count(&s.c, key).await == 4
+    })
+    .await;
+}
+
+/// W3 — core.md §7 `category_answered`, §9 Dedupe: an answer the Block's scan counted, whose own
+/// lookup step runs after the scan, counts once; so does one the ingest counted while the scan,
+/// which had read it, was still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_counts_once_whether_the_scan_or_the_ingest_sees_it_first() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    // No background worker from here on: the test orders the scan and the ingest.
+    s.c.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let generation = s.generation("q9");
+    let info = |r: &picket_api::logs::QueryRecord| picket_core::lookups::ingest::QueryInfo::of(r, false);
+
+    // The scan counts the answer, then the answer's own lookup step runs.
+    let key = "category_answered:provider:q9:after.example";
+    insert_block(&s.c, "bad.after.example", &generation).await;
+    let rec = answer_in_partition(&s.c, &s.edge.id, 9001, "bad.after.example");
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+    assert_eq!(alert_count(&s.c, key).await, 1);
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, vec![info(&rec)], vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        alert_count(&s.c, key).await,
+        1,
+        "the ingest adds the scan's answer again"
+    );
+
+    // The scan reads the answer and stalls (older partitions held exclusively, each up to its
+    // busy timeout); the answer's lookup step runs while the Block is claimed.
+    let key = "category_answered:provider:q9:during.example";
+    let store = picket_core::logs::LogStore::new(&s.c.state.data_dir);
+    let mut held = Vec::new();
+    for h in 1..=3 {
+        let hour = picket_core::logs::partition::hour_start(
+            &(Timestamp::now() - jiff::SignedDuration::from_hours(h)),
+        );
+        let part = store.open(&hour, true).unwrap().unwrap();
+        part.conn
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")
+            .unwrap();
+        held.push(part);
+    }
+    insert_block(&s.c, "bad.during.example", &generation).await;
+    let rec = answer_in_partition(&s.c, &s.edge.id, 9002, "bad.during.example");
+    let st = s.c.state.clone();
+    let job = tokio::spawn(async move { picket_core::lookups::answered::pass(&st).await.unwrap() });
+    wait_for("the Block claimed", 10, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE name = 'bad.during.example' AND answers_checked = 1",
+        )
+        .await
+            == 1
+    })
+    .await;
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, vec![info(&rec)], vec![])
+        .await
+        .unwrap();
+    assert_eq!(alert_count(&s.c, key).await, 1, "the ingest counts it");
+    for p in &held {
+        p.conn.execute_batch("ROLLBACK").unwrap();
+    }
+    drop(held);
+    job.await.unwrap();
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT answers_checked FROM lookup_blocks WHERE name = 'bad.during.example'"
+        )
+        .await,
+        2
+    );
+    assert_eq!(alert_count(&s.c, key).await, 1, "the scan adds it again");
+}
+
+/// core.md §7 `category_answered`, §9 Dedupe (README §2 Bounded): 300 answers with one
+/// timestamp, all counted, leave the newest 200 identities; a later Block row's scan orders its
+/// answers as the ledger keeps them (time, then edge, boot and seq), so it reads only identities
+/// still kept and counts none again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_with_equal_times_are_counted_once() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    // No background worker from here on: the test orders the scans and the ingest.
+    s.c.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let generation = s.generation("q9");
+    let (name, key) = ("bad.equal.example", "category_answered:provider:q9:equal.example");
+    insert_block(&s.c, name, &generation).await;
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+    let ts = now_ts();
+    let infos: Vec<_> = (1..=300)
+        .map(|seq| {
+            let rec = answer_at(&s.c, &s.edge.id, seq, name, &ts);
+            picket_core::lookups::ingest::QueryInfo::of(&rec, false)
+        })
+        .collect();
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, infos, vec![])
+        .await
+        .unwrap();
+    assert_eq!(alert_count(&s.c, key).await, 300);
+    insert_block(&s.c, name, &generation).await;
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+    assert_eq!(
+        alert_count(&s.c, key).await,
+        300,
+        "every answer was counted already"
+    );
+}
+
+/// core.md §7 `category_answered`, §9 Dedupe (README §2 Bounded): a Block's scan reads 99
+/// counted answers and stalls (older partitions held exclusively, each up to its busy timeout);
+/// meanwhile 201 newer answers arrive and are counted, past the 200 identities kept per name. The
+/// identities the running scan holds are kept until it commits, so it counts none of them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_scan_keeps_the_counted_answers_it_holds() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    s.c.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let generation = s.generation("q9");
+    let (name, key) = (
+        "bad.racing.example",
+        "category_answered:provider:q9:racing.example",
+    );
+    let info = |r: &picket_api::logs::QueryRecord| picket_core::lookups::ingest::QueryInfo::of(r, false);
+    insert_block(&s.c, name, &generation).await;
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+    let infos: Vec<_> = (1..=99)
+        .map(|seq| info(&answer_in_partition(&s.c, &s.edge.id, seq, name)))
+        .collect();
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, infos, vec![])
+        .await
+        .unwrap();
+    assert_eq!(alert_count(&s.c, key).await, 99);
+    let store = picket_core::logs::LogStore::new(&s.c.state.data_dir);
+    let mut held = Vec::new();
+    for h in 1..=5 {
+        let hour = picket_core::logs::partition::hour_start(
+            &(Timestamp::now() - jiff::SignedDuration::from_hours(h)),
+        );
+        let part = store.open(&hour, true).unwrap().unwrap();
+        part.conn
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")
+            .unwrap();
+        held.push(part);
+    }
+    insert_block(&s.c, name, &generation).await;
+    let st = s.c.state.clone();
+    let scan = tokio::spawn(async move { picket_core::lookups::answered::pass(&st).await.unwrap() });
+    wait_for("the Block claimed", 10, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 1",
+        )
+        .await
+            == 1
+    })
+    .await;
+    // The scan has read the current hour (answers 1–99) and waits on the held partitions.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let infos: Vec<_> = (100..=300)
+        .map(|seq| info(&answer_in_partition(&s.c, &s.edge.id, seq, name)))
+        .collect();
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, infos, vec![])
+        .await
+        .unwrap();
+    assert_eq!(alert_count(&s.c, key).await, 300);
+    for p in &held {
+        p.conn.execute_batch("ROLLBACK").unwrap();
+    }
+    drop(held);
+    scan.await.unwrap();
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 2",
+        )
+        .await,
+        2,
+        "the scan finished"
+    );
+    assert_eq!(
+        alert_count(&s.c, key).await,
+        300,
+        "the scan's answers were counted before it read them"
+    );
+}
+
+/// The default profile alerts on no provider (it alerts on every `security` provider unset), so
+/// only the test's profiles do.
+async fn quiet_default_profile(c: &Core) {
+    let mut p = c.state.config.model().await.unwrap().profiles["default"].clone();
+    p.traffic_alerts.lookup_providers = Some(vec![]);
+    c.state
+        .config
+        .apply(
+            EntityKind::Profile,
+            Op::Update("default".into(), serde_json::to_value(&p).unwrap()),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    // Answers meet the alerting profiles in the lookups runtime's model, which reloads on its own.
+    assert!(
+        c.state.lookups.reloaded(&c.state, Duration::from_secs(10)).await,
+        "the lookups runtime saw the default profile's change"
+    );
+}
+
+impl Setup {
+    /// A `check` record of profile `kids` (decision record 0042).
+    fn check(&self, qname: &str, late: bool, answer: bool, retry: &[&str]) -> Value {
+        json!({"t": "check", "ts": now_ts(), "boot": "b1", "seq": self.next(), "profile": "kids",
+               "qname": qname, "qtype": "A", "late": late, "answer": answer, "retry": retry})
+    }
+
+    async fn alert_count(&self, key: &str) -> i64 {
+        self.c
+            .state
+            .alerts
+            .get_by_key(key)
+            .await
+            .unwrap()
+            .map(|a| a.count)
+            .unwrap_or(0)
+    }
+}
+
+/// #186 (decision record 0042): a profile with `query_log: none` and an async attachment gets its
+/// checks derived into the edge's config (nothing to configure; the default profile gets none):
+/// the query types of the provider's scope, and answers (it attaches
+/// a security provider). Its `check` records queue core's lookups and are stored nowhere
+/// searchable (no partition, no `log_records` or `queries_by_transport`, their own `log_checks`).
+/// The Block core's lookup brings raises `category_answered` for the answer noted without a
+/// record, without evidence (no profile alerting on the provider keeps records); a resend adds
+/// nothing (nor to `log_checks`), and a later answer counts against the Block as it arrives.
+/// Each wait below is on the batch's ack, after which its lookup effects are committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "query_log": "none", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    quiet_default_profile(&s.c).await;
+    let id = s.edge.id.clone();
+    wait_for("the edge's config to name kids' checks", 10, || async {
+        s.c.state.edges.publisher.current(&id).is_some_and(|p| {
+            let c = &p.config.checks;
+            c.get("kids").is_some_and(|k| {
+                k.allowed_late == ["A", "AAAA", "CNAME", "HTTPS"] && k.answers && !k.retries
+            }) && !c.contains_key("default")
+        })
+    })
+    .await;
+    wait_for("the lookups runtime to see the quiet default", 10, || async {
+        s.c.state.lookups.model().profiles["default"].traffic_alerts.lookup_providers == Some(vec![])
+    })
+    .await;
+
+    let first = vec![s.check("bad.example.org", true, true, &[])];
+    s.post(first.clone()).await;
+    let key = "category_answered:provider:q9:example.org";
+    // The alert commits with the Block; the lookup's row goes once its result is stored.
+    wait_for("the alert from core's own Block, and its row settled", 20, || async {
+        s.alert_count(key).await == 1 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    assert_eq!(
+        q::<String>(&s.c, "SELECT source FROM lookup_verdicts WHERE name = 'bad.example.org'").await,
+        "core"
+    );
+    let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    assert_eq!(a.edge.as_deref(), Some(id.as_str()));
+    assert_eq!(a.details["unrecorded_answers"], 1);
+    assert_eq!(a.details["evidence_retained"], false);
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count(*) FROM alert_evidence_rules").await,
+        0,
+        "no rule: it would copy every profile's records"
+    );
+    // Stored nowhere searchable, counted on its own.
+    assert_eq!(counter(&s.c, "log_checks", &[("edge", id.as_str())]), 1.0);
+    assert_eq!(counter(&s.c, "log_records", &[]), 0.0);
+    assert_eq!(counter(&s.c, "queries_by_transport", &[]), 0.0);
+    assert_eq!(s.module.calls(), 1);
+
+    // A resend (the same records) adds nothing: once acked, no row is queued (so no lookup can
+    // follow), the alert stands and the record isn't counted again.
+    s.post(first).await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    assert_eq!(s.alert_count(key).await, 1);
+    assert_eq!(s.module.calls(), 1);
+    assert_eq!(counter(&s.c, "log_checks", &[("edge", id.as_str())]), 1.0);
+    // A later answer counts against the Block as it arrives (in the batch's transaction); a name
+    // that isn't late (allowed by an allow bundle, say) queues nothing.
+    s.post(vec![
+        s.check("bad.example.org", true, true, &[]),
+        s.check("other.example.net", false, true, &[]),
+    ])
+    .await;
+    assert_eq!(s.alert_count(key).await, 2, "the second answer counted");
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    assert_eq!(s.module.calls(), 1, "no lookup for the answer that isn't late");
+    assert_eq!(counter(&s.c, "log_checks", &[("edge", id.as_str())]), 3.0);
+}
+
+/// #186 (decision record 0042): an answer from a `check` record meets a Block not yet claimed by
+/// the Block scan (in the same batch: a late answer); the answer of a retry a `check` record asks
+/// for is noted without a record, and the late answer that settles the retry raises for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
+    let s = Setup::new(
+        http_json(json!({"after_answer_timeout_ms": 100})),
+        json!({"id": "kids", "name": "Kids", "query_log": "none", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    quiet_default_profile(&s.c).await;
+    let id = s.edge.id.clone();
+    wait_for("the edge's config to name kids' checks", 10, || async {
+        s.c.state
+            .edges
+            .publisher
+            .current(&id)
+            .is_some_and(|p| {
+                p.config
+                    .checks
+                    .get("kids")
+                    .is_some_and(|k| k.retries && k.answers && k.allowed_late.is_empty())
+            })
+    })
+    .await;
+    // The late Block and the answer in one batch: the Block is unclaimed when the answer is
+    // checked, and no scan would find the answer.
+    s.post(vec![
+        s.late("q9", "evil.one.org", "block", &now_ts()),
+        s.check("evil.one.org", false, true, &[]),
+    ])
+    .await;
+    wait_for("the alert from the unclaimed Block", 10, || async {
+        s.alert_count("category_answered:provider:q9:one.org").await == 1
+    })
+    .await;
+    // A failed sync lookup answered anyway (fail open): the retry is queued and the answer
+    // noted, and the late Block (another batch) raises for it.
+    s.post(vec![s.check("evil.two.org", false, true, &["q9"])]).await;
+    assert_eq!(
+        q::<String>(&s.c, "SELECT reason FROM lookup_queue WHERE name = 'evil.two.org'").await,
+        "retry"
+    );
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count FROM lookup_unrecorded WHERE name = 'evil.two.org'").await,
+        1,
+        "the answer is noted"
+    );
+    s.post(vec![s.late("q9", "evil.two.org", "block", &now_ts())]).await;
+    wait_for("the alert from the row", 10, || async {
+        s.alert_count("category_answered:provider:q9:two.org").await == 1
+    })
+    .await;
+    let a = s
+        .c
+        .state
+        .alerts
+        .get_by_key("category_answered:provider:q9:two.org")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.details["unrecorded_answers"], 1);
+    assert_eq!(a.details["block_source"], json!(id));
+    wait_for("the settled retry", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    assert_eq!(s.module.calls(), 0, "the late answers settled every retry");
+}
+
+/// #186 (decision record 0042): a sync-only attachment (no retries, no re-checks) queues
+/// nothing for a `check` record's answer, which is noted all the same; the edge's late answer
+/// with the provider's Block (a log batch: one caller of `store::record`) raises for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_without_a_record_meets_a_sync_attachments_later_block() {
+    let s = Setup::new(
+        http_json(json!({"retries": false})),
+        json!({"id": "kids", "name": "Kids", "query_log": "none", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    quiet_default_profile(&s.c).await;
+    let id = s.edge.id.clone();
+    wait_for("the edge's config to name kids' checks", 10, || async {
+        s.c.state.edges.publisher.current(&id).is_some_and(|p| {
+            p.config.checks.get("kids").is_some_and(|k| {
+                k.answers && !k.retries && k.allowed_late.is_empty()
+            })
+        })
+    })
+    .await;
+    s.post(vec![s.check("evil.three.org", false, true, &[])]).await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0, "nothing to queue");
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count FROM lookup_unrecorded WHERE name = 'evil.three.org'").await,
+        1
+    );
+    let key = "category_answered:provider:q9:three.org";
+    assert_eq!(s.alert_count(key).await, 0, "no Block yet");
+    s.post(vec![s.late("q9", "evil.three.org", "block", &now_ts())]).await;
+    assert_eq!(s.alert_count(key).await, 1, "raised in the Block's transaction");
+    let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    assert_eq!(a.details["unrecorded_answers"], 1);
+    assert_eq!(a.edge.as_deref(), Some(id.as_str()));
+    // Another Block row of the name counts the same answer no more.
+    s.post(vec![s.late("q9", "evil.three.org", "block", &now_ts())]).await;
+    assert_eq!(s.alert_count(key).await, 1);
+    assert_eq!(s.module.calls(), 0);
+}
+
+/// #186 (decision record 0042): an async lookup finds a name clean first (a Clean that isn't
+/// kept, `clean_ttl_s` 0) and its queue row goes; a later query of the name is looked up again
+/// and core's lookup (the other caller of `store::record`) finds it bad: that Block raises for
+/// both answers noted without a record, the one from before the Clean included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_without_a_record_meets_a_block_after_a_clean() {
+    let module = ScriptedModule::new("http_json", |_cfg, _name, n| {
+        Box::pin(async move {
+            let verdict = if n == 0 {
+                Verdict::Clean
+            } else {
+                Verdict::Block {
+                    score: Some(9.0),
+                    reason: "risk >= 7".into(),
+                }
+            };
+            Ok(Answer {
+                verdict,
+                detail: None,
+            })
+        })
+    });
+    let s = Setup::new(
+        http_json(json!({"cache": {"clean_ttl_s": 0}})),
+        json!({"id": "kids", "name": "Kids", "query_log": "none", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        module,
+    )
+    .await;
+    quiet_default_profile(&s.c).await;
+    let id = s.edge.id.clone();
+    wait_for("the edge's config to name kids' checks", 10, || async {
+        s.c.state
+            .edges
+            .publisher
+            .current(&id)
+            .is_some_and(|p| p.config.checks.get("kids").is_some_and(|k| k.answers))
+    })
+    .await;
+    let key = "category_answered:provider:q9:example.org";
+    s.post(vec![s.check("flip.example.org", true, true, &[])]).await;
+    wait_for("core's first lookup (Clean) to settle its row", 20, || async {
+        s.module.calls() == 1 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    assert_eq!(s.alert_count(key).await, 0);
+    s.post(vec![s.check("flip.example.org", true, true, &[])]).await;
+    wait_for("the alert from core's second lookup (Block)", 20, || async {
+        s.alert_count(key).await == 2
+    })
+    .await;
+    let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    assert_eq!(a.details["unrecorded_answers"], 2);
+    assert_eq!(a.details["block_source"], "core");
+    assert_eq!(s.module.calls(), 2);
+}
+
+/// #186 (decision record 0042): a profile that only alerts on a provider (named in its
+/// `traffic_alerts.lookup_providers`, not attached) sends its answers, and a Block of that provider
+/// brought by another profile's lookup raises for them; an unset list with nothing attached
+/// sends none (the render tests cover that).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_without_a_record_alerts_on_a_provider_the_profile_only_names() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "query_log": "none", "traffic_alerts": { "lookup_providers": ["q9"] }}),
+        by_name(),
+    )
+    .await;
+    quiet_default_profile(&s.c).await;
+    let id = s.edge.id.clone();
+    wait_for("the edge's config to name kids' checks", 10, || async {
+        s.c.state.edges.publisher.current(&id).is_some_and(|p| {
+            p.config.checks.get("kids").is_some_and(|k| {
+                k.answers && !k.retries && k.allowed_late.is_empty()
+            })
+        })
+    })
+    .await;
+    s.post(vec![s.check("evil.four.org", false, true, &[])]).await;
+    // q9's Block from a sync lookup of the default profile (its late answer).
+    let mut other = s.late("q9", "evil.four.org", "block", &now_ts());
+    other["profile"] = json!("default");
+    s.post(vec![other]).await;
+    let key = "category_answered:provider:q9:four.org";
+    assert_eq!(s.alert_count(key).await, 1);
+    let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    assert_eq!(a.details["unrecorded_answers"], 1);
+    assert_eq!(a.details["evidence_retained"], false, "kids keeps no records");
+}

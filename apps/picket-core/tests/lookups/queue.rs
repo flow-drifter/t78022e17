@@ -1,0 +1,1015 @@
+//! The lookup queue (core.md §7): async attachments within their scope, retried late answers,
+//! waterfalls, a provider's in-flight slots, work persisted across restarts and failures, and the
+//! queue's share and caps.
+
+use super::*;
+
+/// Source (b): an allowed query in a profile with an `after_answer` attachment queues a lookup; core
+/// stores the result (source `core`); a later query for a name with a live entry is settled
+/// at admission without a call; queries forwarded, let through by an allow bundle or of a type
+/// outside `scope.qtypes` queue nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_attachments_queue_and_live_entries_settle() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    s.post(vec![s.query("bad.example.org"), s.query("good.example.org")])
+        .await;
+    wait_for("both verdicts stored by core", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'q9' AND source = 'core'",
+        )
+        .await
+            == 2
+            && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    assert_eq!(s.module.calls(), 2);
+    assert_eq!(
+        q::<String>(
+            &s.c,
+            "SELECT verdict FROM lookup_verdicts WHERE name = 'bad.example.org'"
+        )
+        .await,
+        "block"
+    );
+    // A live entry settles the next one at admission.
+    s.post(vec![s.query("good.example.org")]).await;
+    picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
+    assert_eq!(s.module.calls(), 2, "no call for a name with a live entry");
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    // Not at ladder step 3 or later, or a type the provider isn't called for: nothing queued.
+    let mut fwd = s.query("printer.corp");
+    fwd["reason"] = json!({"step": 0, "kind": "forward", "stage": "query"});
+    let mut allowed = s.query("allowed.example");
+    allowed["reason"] = json!({"step": 2, "bundle": "allow-common", "kind": "exact", "stage": "query"});
+    let mut txt = s.query("text.example");
+    txt["qtype"] = json!("TXT");
+    s.post(vec![fwd, allowed, txt]).await;
+    picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
+    assert_eq!(s.module.calls(), 2);
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    // The Block was kept apart for alerts, with a counted verdict.
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await, 1);
+    assert_eq!(
+        counter(
+            &s.c,
+            "lookup_verdicts",
+            &[("provider", "q9"), ("result", "block")]
+        ),
+        1.0
+    );
+}
+
+/// Two retained queries in one batch join the same queue row. The detail route keeps
+/// each admission's origin and shares the terminal work; a replay writes neither again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_async_waterfall_follows_the_admitted_work() {
+    let s = Setup::new(http_json(json!({})),
+        json!({"id":"kids","name":"Kids","lookup_providers":[{"provider":"q9","timing":"after_answer"}]}),
+        by_name()).await;
+    let traced = || {
+        let mut v = s.query("good.example.org");
+        v["us"]["trace"] = json!({"spans":[], "truncated":false});
+        v
+    };
+    let detail = |v: &Value| {
+        let id = picket_core::logs::record::record_id(v["ts"].as_str().unwrap(), &s.edge.id, "b1", v["seq"].as_i64().unwrap());
+        let c = &s.c;
+        async move {
+            let (status, body) = common::bundles::get(c, &format!("/logs/{id}")).await;
+            assert_eq!(status,200,"{body}");
+            body
+        }
+    };
+    let first = traced();
+    let second = traced();
+    let batch = vec![first.clone(), second.clone(), s.query("bad.untimed.example.org")];
+    let timings = s.c.state.analysis
+        .pause_at(picket_core::logs::analysis::FailPoint::LookupAdmissionTiming);
+    tokio::time::timeout(Duration::from_secs(10), s.post(batch.clone()))
+        .await
+        .expect("the mixed batch was acknowledged");
+    tokio::time::timeout(Duration::from_secs(10), timings.reached.notified())
+        .await
+        .unwrap();
+    wait_for("both lookup outcomes while timing storage is paused", 10, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await == 2
+            && q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await == 1
+    })
+    .await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_queries").await, 0);
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_results").await, 0);
+    timings.resume.notify_one();
+    wait_for("shared terminal observation",20,|| async {
+        q::<i64>(&s.c,"SELECT count(*) FROM lookup_trace_results").await == 1
+    }).await;
+    let record = detail(&first).await;
+    assert!(record["trace"]["delivery"].is_null(), "after-answer work finished before delivery was reported");
+    let span = &record["async_waterfall"]["spans"][0];
+    assert_eq!(span["outcome"],"clean");
+    assert_eq!(span["queued_us"],0);
+    assert!(span["end_us"].as_i64().unwrap() >= span["start_us"].as_i64().unwrap());
+    assert_eq!(detail(&second).await["async_waterfall"]["spans"][0]["shared"],true);
+    let observation = json!({"t":"delivery","ts":first["ts"],"boot":"b1","seq":9000,
+        "query_seq":first["seq"],"delivery":{"outcome":"sent","start_us":42,"end_us":45}});
+    s.post(vec![observation.clone()]).await;
+    s.c.state.logs.drain_deliveries().await.unwrap();
+    assert_eq!(detail(&first).await["trace"]["delivery"]["end_us"],45);
+    s.post(vec![observation]).await;
+    assert!(detail(&second).await["trace"]["delivery"].is_null());
+    s.post(batch).await;
+    let cached = traced();
+    s.post(vec![cached.clone(),s.query("untraced.example.org")]).await;
+    wait_for("cached admission timing", 10, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_queries").await == 3
+    })
+    .await;
+    let record = detail(&cached).await;
+    let span = &record["async_waterfall"]["spans"][0];
+    assert_eq!(span["outcome"],"cached_clean");
+    assert!(span["start_us"].is_null());
+    assert_eq!(q::<i64>(&s.c,"SELECT count(*) FROM lookup_trace_queries").await,3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_waterfall_writes_preserve_shared_lookup_verdicts_and_blocks() {
+    let s = Setup::new(
+        http_json(json!({"recheck": {"enabled": true, "after": ["1d"], "jitter": "0s"}})),
+        json!({"id":"kids","name":"Kids","lookup_providers":[{"provider":"q9","timing":"after_answer"}]}),
+        by_name(),
+    ).await;
+    for (i, table) in ["lookup_trace_queries", "lookup_trace_results"].into_iter().enumerate() {
+        s.c.state.db.write(move |db| {
+            db.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS fail_timing;
+                 CREATE TRIGGER fail_timing BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(ROLLBACK, 'timing storage unavailable'); END;"
+            ))?;
+            Ok::<_, anyhow::Error>(())
+        }).await.unwrap();
+        let timing = s.c.state.analysis.pause_at(picket_core::logs::analysis::FailPoint::LookupTerminalTiming);
+        let name = format!("bad{i}.example.org");
+        let mut traced = s.query(&name);
+        traced["us"]["trace"] = json!({"spans": [], "truncated": false});
+        let id = picket_core::logs::record::record_id(traced["ts"].as_str().unwrap(), &s.edge.id, "b1", traced["seq"].as_i64().unwrap());
+        s.post(vec![traced, s.query(&name)]).await;
+        tokio::time::timeout(Duration::from_secs(10), timing.reached.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), s.c.state.lookups.wait_released("q9", &name)).await.unwrap();
+        wait_for("provider verdict and Block", 10, || async {
+            q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await == (i + 1) as i64
+                && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue WHERE reason='recheck' AND json_type(context_json, '$.need')='null'").await == (i + 1) as i64
+        }).await;
+        assert_eq!(s.module.calls(), (i + 1) as u64);
+        timing.resume.notify_one();
+        let (status, record) = common::bundles::get(&s.c, &format!("/logs/{id}")).await;
+        assert_eq!(status, 200);
+        assert!(record["trace"].is_object());
+        if i == 0 {
+            assert!(record["async_waterfall"].is_null());
+        } else {
+            assert_eq!(record["async_waterfall"]["spans"][0]["outcome"], "unavailable");
+        }
+    }
+}
+
+/// Source (a): a failed sync lookup is retried after `after_answer_timeout_ms` + 5 s, so the edge's
+/// late answer arrives first and settles it without a call; another retry with no late answer
+/// calls. `retries` off queues nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_wait_for_late_answers() {
+    let s = Setup::new(
+        http_json(json!({"after_answer_timeout_ms": 100})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let g = s.generation("q9");
+    let item = |verdict: &str| {
+        json!([{"provider": "q9", "verdict": verdict, "cached": false, "gen": g, "ms": 150,
+                "timed_out": true, "retry": true}])
+    };
+    let mut a = s.query("bad.late.example");
+    a["lookups"] = item("timeout");
+    let mut b = s.query("bad.nolate.example");
+    b["lookups"] = item("error");
+    s.post(vec![a, b]).await;
+    assert_eq!(
+        q::<String>(
+            &s.c,
+            "SELECT reason FROM lookup_queue WHERE name = 'bad.late.example'"
+        )
+        .await,
+        "retry"
+    );
+    // The late answer for the first.
+    s.post(vec![s.late("q9", "bad.late.example", "block", &now_ts())])
+        .await;
+    s.c.state.lookups.simulate_clock_offset(jiff::SignedDuration::from_secs(2));
+    picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
+    assert_eq!(s.module.calls(), 0, "no attempt before after_answer_timeout_ms + 5 s");
+    s.c.state.lookups.simulate_clock_offset(jiff::SignedDuration::from_secs(30));
+    wait_for("the retries to be done", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    assert_eq!(s.module.calls(), 1, "only the retry without a late answer called");
+    assert_eq!(
+        q::<String>(
+            &s.c,
+            "SELECT source FROM lookup_verdicts WHERE name = 'bad.late.example'"
+        )
+        .await,
+        s.edge.id
+    );
+    assert_eq!(
+        q::<String>(
+            &s.c,
+            "SELECT source FROM lookup_verdicts WHERE name = 'bad.nolate.example'"
+        )
+        .await,
+        "core"
+    );
+    // retries off: nothing queued.
+    let mut p = s.c.state.config.model().await.unwrap().lookup_providers["q9"].clone();
+    p.settings.retries = false;
+    s.c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Update("q9".into(), serde_json::to_value(&p).unwrap()),
+            Actor::cli(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+    wait_for("retries off", 10, || async {
+        !s.c.state.lookups.model().lookup_providers["q9"].settings.retries
+    })
+    .await;
+    let mut c2 = s.query("bad.off.example");
+    c2["lookups"] = item("rejected");
+    s.post(vec![c2]).await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+}
+
+/// Restarts (README §2 Restarts): a queue item persisted by an earlier run is worked after the
+/// start, and a Block whose answer check an earlier run claimed but didn't finish is checked
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persisted_work_resumes_after_a_restart() {
+    let (dir, _init, _w, _e) = common::init_dir();
+    common::set_settings(dir.path(), json!({"web": {"tls": "off"}}));
+    let due = Timestamp::now() + jiff::SignedDuration::from_secs(3);
+    {
+        // What a core that stopped left behind.
+        let opts = picket_core::db::DbOptions::core(dir.path());
+        let mut db = picket_core::db::open_connection(&opts, 1024).unwrap();
+        let tx = db.transaction().unwrap();
+        picket_core::config::store::apply(
+            &tx,
+            EntityKind::LookupProvider,
+            Op::Create(http_json(json!({}))),
+            &Actor::cli(),
+            None,
+        )
+        .unwrap();
+        picket_core::config::store::apply(
+            &tx,
+            EntityKind::Profile,
+            Op::Create(
+                json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+            ),
+            &Actor::cli(),
+            None,
+        )
+        .unwrap();
+        let ctx = json!({"need": {"kind": "after_answer", "due_at": ts_at(due)}, "profiles": ["kids"]});
+        tx.execute(
+            "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json, class)
+             VALUES ('q9', 'bad.queued.example', 'after_answer', ?1, 0, ?2, ?3, 1)",
+            rusqlite::params![now_ts(), ts_at(due), ctx.to_string()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO lookup_blocks(provider_id, name, obtained_at, source, answers_checked, generation)
+             SELECT 'q9', 'evil.claimed.example', ?1, 'core', 1, cache_generation FROM lookup_providers WHERE id = 'q9'",
+            [now_ts()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let stop = tokio_util::sync::CancellationToken::new();
+    let opts = picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        any_port: true,
+        clock_synced: Some(true),
+        disk_watch: false,
+        ..Default::default()
+    };
+    let mut tries = 0;
+    let (state, _info) = loop {
+        match picket_core::run::start_with(dir.path(), stop.clone(), opts.clone()).await {
+            Err(e) if e.code == picket_core::error::EXIT_IN_USE && tries < 100 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            r => break r.unwrap(),
+        }
+    };
+    let module = by_name();
+    let mut r = Registry::builtin();
+    r.insert(module.clone());
+    state.lookups.set_registry(&state, r).await;
+    let one = |sql: &'static str| {
+        let st = state.clone();
+        async move {
+            st.db
+                .read(move |db| Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+                .await
+                .unwrap()
+        }
+    };
+    wait_for("the persisted lookup worked", 20, || async {
+        one("SELECT count(*) FROM lookup_verdicts WHERE name = 'bad.queued.example' AND source = 'core'")
+            .await
+            == 1
+    })
+    .await;
+    assert_eq!(module.calls(), 1);
+    wait_for("the claimed Block checked again", 20, || async {
+        one("SELECT answers_checked FROM lookup_blocks WHERE name = 'evil.claimed.example'").await == 2
+    })
+    .await;
+    stop.cancel();
+}
+
+/// Two lookup providers from one module (build-and-test.md §5 "Lookup providers", "Verdict
+/// caches"): each has its own client, queue items, verdicts, generation and verdict set; a flush
+/// or a save with **Clear cached verdicts on save** ticked moves only its own generation on (its
+/// verdicts go, its set starts from a new base), unticked keeps them; the other's stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_providers_from_one_module_keep_their_own_caches() {
+    let s = Setup::with(
+        vec![
+            http_json(json!({})),
+            http_json(json!({"id": "am", "name": "AM",
+                "config": {"url": "https://other.example/v1/{domain}", "verdict": {"pointer": "/score", "block_if": ">= 9"}}})),
+        ],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [
+            {"provider": "q9", "timing": "after_answer"}, {"provider": "am", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    s.post(vec![s.query("bad.both.example")]).await;
+    wait_for("both providers' verdicts", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE name = 'bad.both.example'",
+        )
+        .await
+            == 2
+    })
+    .await;
+    assert_eq!(s.module.calls(), 2, "one call per provider");
+    assert_ne!(s.generation("q9"), s.generation("am"));
+    // Unticked: the save keeps the verdicts and the generation.
+    let g_am = s.generation("am");
+    let mut p = s.c.state.config.model().await.unwrap().lookup_providers["am"].clone();
+    p.config["verdict"]["block_if"] = json!(">= 8");
+    s.c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Update("am".into(), serde_json::to_value(&p).unwrap()),
+            Actor::cli(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        s.c.state.config.model().await.unwrap().lookup_providers["am"].cache_generation,
+        g_am
+    );
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'am'"
+        )
+        .await,
+        1
+    );
+    // Ticked: a new generation; only am's verdicts go.
+    p.config["verdict"]["block_if"] = json!(">= 7");
+    s.c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Update("am".into(), serde_json::to_value(&p).unwrap()),
+            Actor::cli(),
+            Some(true),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        s.c.state.config.model().await.unwrap().lookup_providers["am"].cache_generation,
+        g_am
+    );
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'am'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'q9'"
+        )
+        .await,
+        1
+    );
+    // A flush of q9 leaves am alone.
+    s.post(vec![s.query("bad.again.example")]).await;
+    wait_for("am's new verdict", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'am'",
+        )
+        .await
+            == 1
+    })
+    .await;
+    let r = common::bundles::ui(&s.c, Method::POST, "/lookup-providers/q9/flush")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'q9'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'am'"
+        )
+        .await,
+        1
+    );
+    // An unknown provider: 404.
+    let r = common::bundles::ui(&s.c, Method::POST, "/lookup-providers/nope/flush")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+}
+
+/// L2 — core.md §7 Sources (b) ("within the attachment's and the provider's scope"); providers.md
+/// §4 Scope; edge.md §10 Scope: an async attachment calls only for names in scope. The provider's
+/// default `lookup-exclude` keeps `printer.lan` out; an attachment's `include_bundles` keeps every
+/// other name out and its `exclude_bundles` applies like the provider's; a profile that no longer
+/// attaches the provider asks for no call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_attachments_call_only_within_their_scope() {
+    let (module, log) = recording();
+    let s = Setup::with(
+        vec![
+            http_json(json!({})),
+            named_provider("q2", json!({"scope": {"exclude_bundles": []}})),
+            named_provider("q3", json!({"scope": {"exclude_bundles": []}})),
+        ],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [
+            {"provider": "q9", "timing": "after_answer"},
+            {"provider": "q2", "timing": "after_answer", "include_bundles": ["lookup-exclude"]},
+            {"provider": "q3", "timing": "after_answer", "exclude_bundles": ["lookup-exclude"]}]}),
+        module,
+    )
+    .await;
+    // `lookup-exclude` with its rules applied (its preloaded `||lan^` plus one more).
+    common::bundles::save(
+        &s.c,
+        "lookup-exclude",
+        "||local^\n||lan^\n||arpa^\n||home.arpa^\n||excluded.example^\n",
+    )
+    .await;
+    s.post(vec![s.query("printer.lan"), s.query("www.example.org")])
+        .await;
+    wait_for("the queue to settle", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    let mut calls = log.lock().unwrap().clone();
+    calls.sort();
+    let pair = |u: &str, n: &str| (u.to_string(), n.to_string());
+    assert_eq!(
+        calls,
+        vec![
+            pair("https://lookup.example/{domain}", "www.example.org"),
+            pair("https://q2.example/{domain}", "printer.lan"),
+            pair("https://q3.example/{domain}", "www.example.org"),
+        ]
+    );
+    // The profile no longer attaches q3: a queued item for it makes no call.
+    s.c.state
+        .config
+        .apply(
+            EntityKind::Profile,
+            Op::Update(
+                "kids".into(),
+                json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+            ),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    wait_for("the runtime to see the change", 10, || async {
+        s.c.state.lookups.model().profiles["kids"]
+            .edge
+            .lookup_providers
+            .len()
+            == 1
+    })
+    .await;
+    let ctx = json!({"need": {"kind": "after_answer", "due_at": now_ts()}, "profiles": ["kids"]});
+    let c2 = ctx.to_string();
+    s.c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json, class)
+                 VALUES ('q3', 'detached.example.org', 'after_answer', ?1, 0, ?1, ?2, 1)",
+                rusqlite::params![now_ts(), c2],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    wait_for("the detached item to go", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    assert_eq!(log.lock().unwrap().len(), 3, "no call for a detached provider");
+}
+
+/// #170: scope follows a bundle edit that leaves its feeds' runs as they were. An attachment's
+/// `exclude_bundles` names a bundle whose feed holds a wildcard rule. While the member takes only
+/// `ip` rules, the rule doesn't apply and the name is called; once the member takes `dns` rules
+/// too, a name the rule matches is out of scope at once (the patterns used to stay cached under
+/// the bundle's unchanged runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scope_follows_a_bundle_edit_that_leaves_the_runs_alone() {
+    let (module, log) = recording();
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        module,
+    )
+    .await;
+    common::bundles::manual_feed(&s.c, "px", json!({})).await;
+    common::bundles::save(&s.c, "px", "||pat*.example.org^\n").await;
+    let bundle = |types: Value| {
+        json!({"id": "pxb", "name": "pxb", "purpose": "block", "feeds": [{"feed": "px", "rule_types": types}]})
+    };
+    common::bundles::put_entity(&s.c, "bundles", "pxb", bundle(json!(["ip"]))).await;
+    common::bundles::put_entity(
+        &s.c,
+        "profiles",
+        "kids",
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [
+            {"provider": "q9", "timing": "after_answer", "exclude_bundles": ["pxb"]}]}),
+    )
+    .await;
+    wait_for("the runtime to see the attachment", 10, || async {
+        s.c.state.lookups.model().profiles["kids"].edge.lookup_providers[0]
+            .exclude_bundles
+            .len()
+            == 1
+    })
+    .await;
+    let called = |n: &'static str| {
+        let log = log.clone();
+        move || {
+            let log = log.clone();
+            async move { log.lock().unwrap().iter().any(|(_, name)| name == n) }
+        }
+    };
+    let settled = || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    };
+    s.post(vec![s.query("pat1.example.org"), s.query("ctrl1.example.org")])
+        .await;
+    wait_for("the calls", 20, called("ctrl1.example.org")).await;
+    wait_for("the queue to settle", 20, settled).await;
+    assert!(
+        called("pat1.example.org")().await,
+        "the member takes no dns rules: in scope"
+    );
+    // The member takes dns rules too: same runs, new definition.
+    common::bundles::put_entity(&s.c, "bundles", "pxb", bundle(json!(["dns", "ip"]))).await;
+    wait_for("the runtime to see the edit", 10, || async {
+        s.c.state.lookups.model().bundles["pxb"].feeds[0]
+            .rule_types
+            .as_ref()
+            .is_some_and(|t| t.len() == 2)
+    })
+    .await;
+    s.post(vec![s.query("pat2.example.org"), s.query("ctrl2.example.org")])
+        .await;
+    wait_for("the calls", 20, called("ctrl2.example.org")).await;
+    wait_for("the queue to settle", 20, settled).await;
+    assert!(
+        !called("pat2.example.org")().await,
+        "the edit excludes it at once: {:?}",
+        log.lock().unwrap()
+    );
+}
+
+/// L3 — core.md §7 category_answered ("checked when either arrives"); README §2 Bounded: answers
+/// in one batch are grouped by name, so many answers for one known-bad name don't hide another's;
+/// the alert says how many answers the batch held, and (U9, core.md §9) its count goes up by
+/// that many occurrences.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_busy_name_hides_no_other_answer() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    s.post(vec![
+        s.late("q9", "bad.one.test", "block", &now_ts()),
+        s.late("q9", "evil.two.test", "block", &now_ts()),
+    ])
+    .await;
+    wait_for("both Blocks checked", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 2",
+        )
+        .await
+            == 2
+    })
+    .await;
+    let mut lines: Vec<Value> = (0..70).map(|_| s.query("bad.one.test")).collect();
+    lines.push(s.query("evil.two.test"));
+    s.post(lines).await;
+    let alerts =
+        s.c.state
+            .db
+            .read(|db| {
+                let mut st = db.prepare(
+                    "SELECT details_json FROM alerts WHERE kind = 'category_answered' ORDER BY dedupe_key",
+                )?;
+                let v = st
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok::<_, anyhow::Error>(v)
+            })
+            .await
+            .unwrap();
+    let details: Vec<Value> = alerts.iter().map(|d| serde_json::from_str(d).unwrap()).collect();
+    let by_name = |n: &str| details.iter().find(|d| d["name"] == n).cloned();
+    assert_eq!(
+        by_name("bad.one.test").map(|d| d["answers"].clone()),
+        Some(json!(70)),
+        "{details:?}"
+    );
+    assert!(by_name("evil.two.test").is_some(), "{details:?}");
+    let count = |key: &'static str| {
+        let st = s.c.state.clone();
+        async move {
+            st.alerts
+                .get_by_key(key)
+                .await
+                .unwrap()
+                .map(|a| a.count)
+                .unwrap_or(0)
+        }
+    };
+    assert_eq!(
+        count("category_answered:provider:q9:one.test").await,
+        70,
+        "one occurrence per answer"
+    );
+    assert_eq!(count("category_answered:provider:q9:two.test").await, 1);
+}
+
+/// A provider at its in-flight limit holds its rows back without polling: the dispatcher looks
+/// again only after `CAPACITY_RECHECK`, and the queue's own call wakes it sooner by releasing its
+/// claim. On the manual clock that timer never fires, so the second call can only follow the
+/// release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_slot_wait_excludes_the_running_row_from_delayed_depth() {
+    use picket_core::lookups::queue::CAPACITY_RECHECK;
+    use picket_core::queues::{Completion, WaitingReason, registry, report::QueueReport};
+    let time = picket_core::clock::ManualTime::new();
+    let (s, entered, release) = held_lookup_at(false, Some(&time)).await;
+    let first = s.observe(s.query("running.example")).await.pop().unwrap();
+    entered.notified().await;
+    let next = s.observe(s.query("waiting.example")).await.pop().unwrap();
+    let queue = registry::ALL.iter().find(|q| q.id() == "lookup").unwrap();
+    let counts = queue.counts(&s.c.state).await.unwrap();
+    assert_eq!((counts.ready, counts.delayed, counts.in_flight), (0, 1, 1));
+    assert_eq!(counts.waiting, Some(WaitingReason::ProviderBusy));
+    let wait = picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
+    assert_eq!(wait, CAPACITY_RECHECK, "a full provider waits for a released claim");
+    assert_eq!(s.module.calls(), 1);
+    release.notify_one();
+    assert_eq!(first.wait().await.unwrap(), Completion::Done);
+    assert_eq!(next.wait().await.unwrap(), Completion::Done);
+    assert_eq!(s.module.calls(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_in_flight_answer_completes_both_same_kind_admissions() {
+    let (s, entered, release) = held_lookup(false).await;
+    let first = s.observe(s.query("merge.example")).await.pop().unwrap();
+    entered.notified().await;
+    let merged = s.observe(s.query("merge.example")).await.pop().unwrap();
+    assert_ne!(first.admission_id(), merged.admission_id());
+    release.notify_one();
+    for r in [first, merged] {
+        assert_eq!(r.wait().await.unwrap(), picket_core::queues::Completion::Done);
+    }
+    assert_eq!(s.module.calls(), 1);
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recheck_added_during_a_call_keeps_its_own_receipt_and_deadline() {
+    let (s, entered, release) = held_lookup(true).await;
+    let mut earlier = s.query("recheck.example");
+    earlier["ts"] = json!(ts_at(Timestamp::now() - jiff::SignedDuration::from_hours(2)));
+    let first = s.observe(earlier).await.pop().unwrap();
+    entered.notified().await;
+    let later = s.observe(s.query("recheck.example")).await.pop().unwrap();
+    release.notify_one();
+    assert_eq!(first.wait().await.unwrap(), picket_core::queues::Completion::Done);
+    let mut waiting = Box::pin(later.wait());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 1);
+    s.c.state.lookups.simulate_clock_offset(jiff::SignedDuration::from_hours(2));
+    assert_eq!(waiting.await.unwrap(), picket_core::queues::Completion::Done);
+    assert_eq!(s.module.calls(), 2);
+}
+
+/// L5 — README §2 Restarts; core.md §7: when the lookup step fails after the batch's records are
+/// in their partitions, the edge's resend (all duplicates now) still adds the re-check deadlines
+/// and checks the answers against Blocks; a later resend adds nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_effects_survive_a_failure_after_the_partitions_commit() {
+    let s = Setup::new(
+        http_json(json!({"recheck": {"enabled": true, "after": ["1h"], "jitter": "0s"}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    s.post(vec![s.late("q9", "bad.resent.example", "block", &now_ts())])
+        .await;
+    wait_for("the Block checked", 20, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 2",
+        )
+        .await
+            == 1
+    })
+    .await;
+    // Inject a failure into the lookup step's transaction (its queue writes).
+    s.c.state
+        .db
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER fail_lookup_step BEFORE INSERT ON lookup_queue
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let batch = vec![s.query("bad.resent.example"), s.query("fine.resent.example")];
+    let r = s.edge.post_logs_once(&batch).await;
+    assert_eq!(r.status(), 503, "the lookup step failed");
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    s.c.state
+        .db
+        .write(|db| {
+            db.execute_batch("DROP TRIGGER fail_lookup_step")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let count = || async {
+        s.c.state
+            .alerts
+            .get_by_key("category_answered:provider:q9:resent.example")
+            .await
+            .unwrap()
+            .map(|a| a.count)
+            .unwrap_or(0)
+    };
+    // The resend: every record is a duplicate in its partition.
+    s.post(batch.clone()).await;
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await,
+        2,
+        "both answers' re-check deadlines"
+    );
+    assert_eq!(count().await, 1, "the answer checked against the Block");
+    // Another resend changes nothing.
+    s.post(batch).await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 2);
+    assert_eq!(count().await, 1, "checked once");
+}
+
+async fn seed_lookup_share(s: &Setup) {
+    use picket_core::lookups::queue::MAX_PER_PROVIDER;
+    // The provider's share one row short of full, with work that isn't due for years.
+    let seeded = now_ts();
+    s.c.state
+        .db
+        .write(move |c| {
+            c.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json, class)
+                 SELECT 'q9', 'seed' || i || '.example', 'recheck', ?2, 0, '2099-01-01T00:00:00.000000Z',
+                        '{\"rechecks\":[\"2099-01-01T00:00:00.000000Z\"]}', 2 FROM n",
+                rusqlite::params![MAX_PER_PROVIDER - 1, seeded],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    picket_core::lookups::queue::recover(&s.c.state).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_outbox_flush_preserves_the_admission_receipts() {
+    use picket_core::lookups::ingest::{QueryInfo, apply_observed};
+    use picket_core::queues::{Completion, DropReason};
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    ).await;
+    seed_lookup_share(&s).await;
+    s.c.state.db.write(|c| {
+        c.execute_batch("CREATE TEMP TRIGGER keep_outbox BEFORE DELETE ON metric_outbox
+            BEGIN SELECT RAISE(ABORT, 'delay outbox delivery'); END")?;
+        Ok::<_, anyhow::Error>(())
+    }).await.unwrap();
+    let queries = ["first.example", "second.example"].map(|name| {
+        QueryInfo::of(&serde_json::from_value(s.query(name)).unwrap(), false)
+    });
+    let (applied, receipts) = apply_observed(&s.c.state, "e1", queries.into(), vec![]).await.unwrap();
+    assert_eq!((applied.queued, applied.dropped), (1, 1));
+    let mut done = 0;
+    let mut dropped = 0;
+    for receipt in receipts {
+        match receipt.wait().await.unwrap() {
+            Completion::Done => done += 1,
+            Completion::Dropped(DropReason::Full) => dropped += 1,
+            other => panic!("unexpected completion {other:?}"),
+        }
+    }
+    assert_eq!((done, dropped, s.module.calls()), (1, 1, 1));
+    assert!(q::<i64>(&s.c, "SELECT count(*) FROM metric_outbox").await > 0);
+    s.c.state.db.write(|c| {
+        c.execute_batch("DROP TRIGGER keep_outbox")?;
+        Ok::<_, anyhow::Error>(())
+    }).await.unwrap();
+    picket_core::metrics::outbox::flush(&s.c.state).await.unwrap();
+    assert_eq!(counter(&s.c, "queue_dropped", &[("queue", "lookup"), ("reason", "full")]), 1.0);
+}
+
+/// #178: a batch counts the rows it adds against the provider's share of the queue as it writes
+/// them. With one row left, a batch of three new names queues one and drops two (counted
+/// `lookup_dropped{reason=full}`); the provider is called for one name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_never_fills_the_queue_past_its_cap() {
+    use picket_core::lookups::queue::MAX_PER_PROVIDER;
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    seed_lookup_share(&s).await;
+    s.post(vec![
+        s.query("one.example"),
+        s.query("two.example"),
+        s.query("three.example"),
+    ])
+    .await;
+    wait_for("the one admitted name looked up", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'q9'").await == 1
+    })
+    .await;
+    assert_eq!(
+        counter(&s.c, "lookup_dropped", &[("provider", "q9"), ("reason", "full")]),
+        2.0
+    );
+    picket_core::metrics::outbox::flush(&s.c.state).await.unwrap();
+    assert_eq!(counter(&s.c, "queue_dropped", &[("queue", "lookup"), ("reason", "full")]), 2.0);
+    assert_eq!(s.module.calls(), 1);
+    assert!(
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue WHERE provider_id = 'q9'").await <= MAX_PER_PROVIDER,
+        "the share never went past its cap"
+    );
+}
+
+/// A provider's deletion empties its queue rows without a commit that moves the approximate
+/// depths: the reload that follows counts them again, so the provider's share of the queue isn't
+/// held by rows that are gone (`lookups::queue` module docs: the depths).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_providers_rows_leave_the_queue_depths() {
+    let s = Setup::new(
+        http_json(json!({"after_answer_timeout_ms": 60000})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let g = s.generation("q9");
+    let mut a = s.query("bad.example");
+    a["lookups"] = json!([{"provider": "q9", "verdict": "timeout", "cached": false, "gen": g, "ms": 150,
+                           "timed_out": true, "retry": true}]);
+    s.post(vec![a]).await;
+    // The retry waits a minute for the edge's late answer; the ack came after its row's commit.
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 1);
+    assert_eq!(s.c.state.lookups.queue_depth("q9"), 1);
+    let config = &s.c.state.config;
+    config
+        .apply(
+            EntityKind::Profile,
+            Op::Update("kids".into(), json!({"id": "kids", "name": "Kids"})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    config
+        .apply(EntityKind::LookupProvider, Op::Delete("q9".into()), Actor::cli(), None)
+        .await
+        .unwrap();
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    assert!(s.c.state.lookups.reloaded(&s.c.state, Duration::from_secs(10)).await);
+    assert_eq!(s.c.state.lookups.queue_depth("q9"), 0, "counted again after the reload");
+}
+
+/// A-27: a profile's attachment says the scope core and the edge combine (exclusions of both,
+/// each non-empty include list, the provider's query types), and the provider's status lists
+/// each running instance (core, each edge reporting it) with the limits each enforces alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scopes_are_combined_and_instances_listed() {
+    let s = Setup::new(
+        http_json(json!({"scope": {"exclude_bundles": ["lookup-exclude", "allow-common"],
+                                   "include_bundles": ["lookup-exclude"], "qtypes": ["A"]}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [
+            {"provider": "q9", "timing": "before_answer", "exclude_bundles": ["allow-common"]}]}),
+        by_name(),
+    )
+    .await;
+    let (st, v) = common::bundles::get(&s.c, "/profiles/kids/lookup-scopes").await;
+    assert_eq!(st, 200, "{v}");
+    let scope = &v["items"][0]["effective_scope"];
+    assert_eq!(v["items"][0]["timing"], "before_answer");
+    assert_eq!(scope["exclude_bundles"], json!(["lookup-exclude", "allow-common"]), "each once: {v}");
+    assert_eq!(
+        scope["include_all_of"],
+        json!([{"from": "provider", "bundles": ["lookup-exclude"]}]),
+        "the attachment's empty list adds nothing: {v}"
+    );
+    assert_eq!(scope["qtypes"], json!(["A"]));
+    let (st, _) = common::bundles::get(&s.c, "/profiles/nope/lookup-scopes").await;
+    assert_eq!(st, 404);
+
+    let (mut ws, _) = s.edge.session(common::edge::hello("b1")).await;
+    let mut hb = common::edge::heartbeat("b1", Timestamp::now(), 1000, 1);
+    hb["metrics"]["lookups"] = json!({"q9": {"calls": 7, "errors": 1, "inflight": 2}});
+    common::edge::send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let at = s.edge.id.clone();
+    wait_for("the heartbeat", 10, || async {
+        let v = common::bundles::get(&s.c, "/lookup-providers/q9/status").await.1;
+        v["instances"].as_array().is_some_and(|i| i.iter().any(|x| x["where"] == at.as_str()))
+    })
+    .await;
+    let v = common::bundles::get(&s.c, "/lookup-providers/q9/status").await.1;
+    let edge = v["instances"].as_array().unwrap().iter().find(|x| x["where"] == at.as_str()).unwrap();
+    assert_eq!((edge["calls"].as_u64(), edge["in_flight"].as_u64()), (Some(7), Some(2)), "{v}");
+    assert_eq!(edge["online"], true);
+    assert_eq!(v["limits"]["max_inflight"], 64, "{v}");
+}
