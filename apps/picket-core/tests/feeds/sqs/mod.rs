@@ -166,8 +166,7 @@ fn verify_signature(s: &Seen, key_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn handle(q: &Mutex<Queue>, s: &Seen, queue_url: &str) -> Reply {
-    let mut q = q.lock().unwrap();
+fn handle(q: &mut Queue, s: &Seen, queue_url: &str) -> Reply {
     if let Err(e) = verify_signature(s, q.expected_key_id.as_deref().unwrap_or("AKIDTEST")) {
         q.bad_auth.push(e.to_string());
     }
@@ -317,11 +316,12 @@ async fn servers_for(
     let (q2, gate) = (q.clone(), list_gate.clone());
     let srv = TestServer::start(&[SQS, LISTS], move |s: &Seen| {
         if s.host == SQS {
-            let held = q2.lock().unwrap().hold_receives.clone();
-            if let Some(release) = held
+            // One guard for the whole request: a receive is held or counted as the test set it.
+            let mut g = q2.lock().unwrap();
+            if let Some(release) = g.hold_receives.clone()
                 && s.header("x-amz-target") == Some("AmazonSQS.ReceiveMessage")
             {
-                q2.lock().unwrap().receives.send_modify(|n| *n += 1);
+                g.receives.send_modify(|n| *n += 1);
                 return Reply {
                     status: 200,
                     headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
@@ -331,9 +331,9 @@ async fn servers_for(
                     },
                 };
             }
-            let mut reply = handle(&q2, s, queue_url);
+            let mut reply = handle(&mut g, s, queue_url);
             if s.header("x-amz-target") == Some("AmazonSQS.DeleteMessageBatch")
-                && let Some((reached, release)) = q2.lock().unwrap().hold_delete.take()
+                && let Some((reached, release)) = g.hold_delete.take()
                 && let ReplyBody::Bytes(chunk) = reply.body
             {
                 #[expect(
