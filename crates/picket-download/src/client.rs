@@ -90,6 +90,29 @@ pub struct HttpOptions {
     /// How core's DNS clients dial a routed group's members (#66). `None`: nothing goes through
     /// a proxy, so a route fails, never goes direct.
     pub dialer: Option<crate::client::resolver::Dialers>,
+    /// Who hears whether each request through `proxy` connected (#303).
+    pub proxy_watch: Option<ProxyWatch>,
+}
+
+/// Proxy `proxy` as its dialer watches it (#303): told after each request through it whether
+/// it connected. reqwest doesn't say whether a connect failure was the proxy's or the
+/// destination's, so the dialer checks the proxy itself ([`resolver::Dialer::http_outcome`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProxyWatch {
+    pub proxy: String,
+    pub dialer: crate::client::resolver::Dialers,
+}
+
+impl ProxyWatch {
+    /// Tells the dialer what a request through the proxy found: an answer, a connect failure,
+    /// or nothing about the proxy.
+    pub fn observe(&self, sent: &Result<reqwest::Response, reqwest::Error>) {
+        match sent {
+            Ok(_) => self.dialer.0.http_outcome(&self.proxy, true),
+            Err(e) if e.is_connect() => self.dialer.0.http_outcome(&self.proxy, false),
+            Err(_) => {}
+        }
+    }
 }
 
 impl Default for HttpOptions {
@@ -113,6 +136,7 @@ impl Default for HttpOptions {
             route_guard: None,
             resolver: None,
             dialer: None,
+            proxy_watch: None,
         }
     }
 }
@@ -662,7 +686,11 @@ impl Http {
                 if let Some(guard) = &self.opts.route_guard {
                     guard.check().await?;
                 }
-                rb.send().await.map_err(HttpError::from_reqwest)
+                let sent = rb.send().await;
+                if let Some(watch) = &self.opts.proxy_watch {
+                    watch.observe(&sent);
+                }
+                sent.map_err(HttpError::from_reqwest)
             };
             // Until the response head arrives, the resolver group's lookup included: its budget
             // comes on top, as it does for connecting.
@@ -838,6 +866,10 @@ pub mod resolver {
             destination: SocketAddr,
             deadline: tokio::time::Instant,
         ) -> futures_util::future::BoxFuture<'static, std::io::Result<picket_proxy::Tunnel>>;
+
+        /// A request through `proxy` on an HTTP client of its own (reqwest's proxy) got an
+        /// answer (`connected`) or failed to connect, the hop unknown (#303).
+        fn http_outcome(&self, proxy: &str, connected: bool);
     }
 
     /// A [`Dialer`] in the options and routes clients are built with; equal when it is the

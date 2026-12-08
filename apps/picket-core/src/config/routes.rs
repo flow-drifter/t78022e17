@@ -15,11 +15,16 @@
 //!   ([`ProxyDialer::reach_changes`]); core raises and resolves `proxy_unreachable` from them.
 //!   A dial runs in its own task to its own deadline, so a proxy that stalls is found even when
 //!   the query that started it gave up first.
+//! - **HTTP clients' reach** (#303). Feed and lookup providers' requests go through reqwest's
+//!   proxy, which doesn't say which hop a connect failure was: an answer marks the proxy
+//!   reachable, and a connect failure has core check the proxy itself (TCP and an HTTPS proxy's
+//!   TLS, [`StreamRoute::reach`]), at most once each [`PROBE_EVERY`] per proxy.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
@@ -31,6 +36,12 @@ use super::model::{ProxyAuth, ProxyProtocol};
 use super::shared::{ProxyRef, Refs};
 use super::sources::Sources;
 
+/// How often at most a proxy is checked after an HTTP client's connect failure (module docs).
+const PROBE_EVERY: Duration = Duration::from_secs(30);
+
+/// How long such a check may take to reach the proxy.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Whether a proxy was reached (`Ok`), or why not, as a connection through it found.
 pub type ReachChange = (String, Result<(), String>);
 
@@ -38,6 +49,8 @@ pub type ReachChange = (String, Result<(), String>);
 struct Reach {
     /// Proxy → whether the last connection through it reached it.
     last: Mutex<HashMap<String, bool>>,
+    /// Proxy → when an HTTP client's connect failure last had it checked.
+    probed: Mutex<HashMap<String, Instant>>,
     tx: tokio::sync::mpsc::UnboundedSender<ReachChange>,
     rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ReachChange>>>,
 }
@@ -55,6 +68,7 @@ impl Reach {
 }
 
 /// Dials through core's proxies (module docs).
+#[derive(Clone)]
 pub struct ProxyDialer {
     refs: Arc<ArcSwap<Refs>>,
     sources: Arc<Sources>,
@@ -69,6 +83,7 @@ impl ProxyDialer {
             sources,
             reach: Arc::new(Reach {
                 last: Mutex::default(),
+                probed: Mutex::default(),
                 tx,
                 rx: Mutex::new(Some(rx)),
             }),
@@ -80,6 +95,11 @@ impl ProxyDialer {
     pub fn retain_reach(&self, keep: impl Fn(&str) -> bool) {
         self.reach
             .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| keep(id));
+        self.reach
+            .probed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|id, _| keep(id));
@@ -133,6 +153,11 @@ impl ProxyDialer {
         if now().as_ref() != Some(&p) {
             return Err("its definition changed while its credentials were read; try again".into());
         }
+        Self::stream_route(&p, credentials)
+    }
+
+    /// Proxy `p` as a stream route with `credentials`.
+    fn stream_route(p: &ProxyRef, credentials: Option<(String, String)>) -> Result<StreamRoute, String> {
         let msg = |e: anyhow::Error| format!("{e:#}");
         Ok(match p.def.protocol {
             ProxyProtocol::Socks5 => {
@@ -174,6 +199,26 @@ impl ProxyDialer {
         );
         outcome.map_err(|e| fail(e.to_string()))
     }
+
+    /// Checks whether proxy `id` can be reached now (TCP and an HTTPS proxy's TLS; no
+    /// credentials needed) and notes what it found. A proxy that is gone isn't checked.
+    async fn probe(&self, id: &str) {
+        let Some(p) = self.refs.load().proxies.get(id).cloned() else {
+            return;
+        };
+        let route = match Self::stream_route(&p, None) {
+            Ok(route) => route,
+            Err(e) => {
+                tracing::debug!(proxy = %id, error = %e, "proxy can't be checked");
+                return;
+            }
+        };
+        let outcome = match route.reach(Instant::now() + PROBE_TIMEOUT).await {
+            Err(e) if e.proxy_unreachable() => Err(e.to_string()),
+            _ => Ok(()),
+        };
+        self.reach.observe(id, outcome);
+    }
 }
 
 impl Dialer for ProxyDialer {
@@ -183,16 +228,30 @@ impl Dialer for ProxyDialer {
         destination: SocketAddr,
         deadline: Instant,
     ) -> BoxFuture<'static, io::Result<Tunnel>> {
-        let me = ProxyDialer {
-            refs: Arc::clone(&self.refs),
-            sources: Arc::clone(&self.sources),
-            reach: Arc::clone(&self.reach),
-        };
+        let me = self.clone();
         let proxy = proxy.to_owned();
         // Its own task: a caller that gives up first leaves the dial to finish by its deadline
         // and say what it found about the proxy.
         let dial = tokio::spawn(async move { me.tunnel(&proxy, destination, deadline).await });
         Box::pin(async move { dial.await.map_err(io::Error::other)? })
+    }
+
+    fn http_outcome(&self, proxy: &str, connected: bool) {
+        if connected {
+            self.reach.observe(proxy, Ok(()));
+            return;
+        }
+        {
+            let mut probed = self.reach.probed.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if probed.get(proxy).is_some_and(|at| now < *at + PROBE_EVERY) {
+                return;
+            }
+            probed.insert(proxy.to_owned(), now);
+        }
+        let me = self.clone();
+        let proxy = proxy.to_owned();
+        tokio::spawn(async move { me.probe(&proxy).await });
     }
 }
 

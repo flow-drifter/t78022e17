@@ -14,7 +14,7 @@ use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol};
 use crate::config::trust::Roots;
 use crate::error::CoreError;
 use crate::modules::download::client::{
-    Http, HttpError, HttpOptions, HttpRoute, ProxyTrust, RouteGuard, Socks5,
+    Http, HttpError, HttpOptions, HttpRoute, ProxyTrust, ProxyWatch, RouteGuard, Socks5,
 };
 use crate::settings::ResolverGroup;
 use crate::state::SharedState;
@@ -304,6 +304,11 @@ impl Feeds {
             trust_store: route.trust_store.pem.clone(),
             mozilla_roots: route.trust_store.mozilla_roots,
             route_guard: Some(route.guard(state.config.clone(), provider.to_owned())),
+            // Its requests tell core whether they reached the proxy (#303).
+            proxy_watch: route.snapshot.definition.as_ref().map(|p| ProxyWatch {
+                proxy: p.id.clone(),
+                dialer: state.config.dialer(),
+            }),
             ..self.http_opts.clone()
         };
         let http = match &self.transport {

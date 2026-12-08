@@ -474,7 +474,7 @@ async fn provider_routes(state: &AppState, model: &Model) -> BTreeMap<String, cl
                     }
                 }
             };
-            out.insert(id.clone(), clients::ProviderRoute::Proxy(route));
+            out.insert(id.clone(), clients::ProviderRoute::Proxy(pid.to_owned(), route));
         } else if let Some(g) = shared::provider_dns_group(p) {
             let mut group = shared::resolver_group(model, g);
             if let Some(r) = &mut group.route {
