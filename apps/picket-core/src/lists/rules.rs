@@ -1,6 +1,8 @@
 //! Suricata rules files: `GET /lists/<bundle>.rules` serves a bundle's `suricata` member feeds
 //! as written, each feed's current download (the latest applied source run's, which retention
-//! always keeps) after a `# picket feed: <id>` line, in the bundle's order. The rules Picket can
+//! always keeps) after a `# picket feed: <id>` line, in the bundle's order. A download that run
+//! read in another format (a feed whose format was just changed to `suricata`) isn't served: the
+//! feed shows only its line until the re-read accepts the download as Suricata. The rules Picket can
 //! express are also the feeds' `dns` and `ip` entries (picket-rules `suricata`); this file keeps
 //! every rule for a Suricata engine to load.
 //!
@@ -57,7 +59,15 @@ pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response
             feeds
                 .into_iter()
                 .map(|f| {
-                    let blob = crate::feeds::store::latest_applied_blob(c, &f)?.and_then(|r| r.blob);
+                    // Only a download read as Suricata: after a format edit, the previous
+                    // download waits for the re-read that accepts it as `suricata`.
+                    let blob = crate::feeds::store::latest_applied_blob(c, &f)?
+                        .filter(|r| {
+                            r.params
+                                .as_ref()
+                                .is_some_and(|p| p.format == FeedFormat::Suricata)
+                        })
+                        .and_then(|r| r.blob);
                     Ok((f, blob))
                 })
                 .collect::<rusqlite::Result<Vec<_>>>()
