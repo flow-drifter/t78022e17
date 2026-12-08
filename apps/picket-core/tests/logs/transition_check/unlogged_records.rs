@@ -1,6 +1,7 @@
 //! Records the query log doesn't keep (`transition_only`, decision record 0043): replayed from their
 //! own partition table under `none` and `blocked_and_problems`, never in `events` or the query log,
-//! dropped once their window is checked, and bounded per window.
+//! dropped once their window is final and checked (a window with false blocks keeps its blocked
+//! records, and one whose start is late keeps its records until final), and bounded per window.
 
 use super::*;
 

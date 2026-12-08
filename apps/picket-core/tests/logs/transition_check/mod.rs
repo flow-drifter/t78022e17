@@ -14,7 +14,8 @@
 //!   spooled/late logs after restart, missing revisions (`unavailable`).
 //! - Records the query log doesn't keep (`transition_only`, decision record 0043): replayed from
 //!   their own partition table under `none` and `blocked_and_problems`, never in `events` or the
-//!   query log, dropped once their window is checked, and bounded per window.
+//!   query log, dropped once their window is final and checked (except the blocked records of a
+//!   window with false blocks), and bounded per window.
 
 use crate::common;
 

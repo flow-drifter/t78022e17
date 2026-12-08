@@ -27,8 +27,8 @@ mod resolver;
 mod storage;
 
 /// A file under `tests/` that no module declares would silently never build or run: each `x.rs`
-/// is declared as `mod x;` (or `pub mod x;`) by its folder's `mod.rs`, by `main.rs` at the top,
-/// or by the file `<folder>.rs` beside its folder.
+/// (and each `x/mod.rs`) is declared as `mod x;` (or `pub mod x;`) by its folder's `mod.rs`, by
+/// `main.rs` at the top, or by the file `<folder>.rs` beside its folder.
 #[test]
 fn every_test_file_is_declared() {
     fn walk(dir: &std::path::Path, undeclared: &mut Vec<String>) {
@@ -38,11 +38,16 @@ fn every_test_file_is_declared() {
                 walk(&path, undeclared);
                 continue;
             }
-            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-            if path.extension().is_none_or(|x| x != "rs") || stem == "mod" || stem == "main" {
+            let mut stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            if path.extension().is_none_or(|x| x != "rs") || stem == "main" {
                 continue;
             }
-            let parent = path.parent().unwrap();
+            let mut parent = path.parent().unwrap();
+            // A folder's `mod.rs` is declared by the module above the folder.
+            if stem == "mod" {
+                stem = parent.file_name().unwrap().to_string_lossy().into_owned();
+                parent = parent.parent().unwrap();
+            }
             let declaring = if parent == std::path::Path::new(ROOT) {
                 parent.join("main.rs")
             } else if parent.join("mod.rs").is_file() {
