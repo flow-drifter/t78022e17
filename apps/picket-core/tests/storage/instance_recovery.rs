@@ -900,7 +900,16 @@ async fn a_recovered_instance_that_fails_to_start_is_rolled_back() {
 /// process, so the supervisor never sees it stop), install it and serve again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_process_restarts_in_place() {
-    let (dir, init, web, _) = common::init_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let (web, edge) = ports_below_ephemeral_range();
+    let init = picket_core::instance::init(&picket_core::instance::InitOptions {
+        data_dir: dir.path().to_path_buf(),
+        web_port: Some(web),
+        web_addresses: None,
+        edge_port: Some(edge),
+        lanca_zones: None,
+    })
+    .unwrap();
     common::set_settings(dir.path(), json!({"web": {"tls": "off"}}));
     let mut child = std::process::Command::new(common::bin())
         .args(["run", "--data-dir"])
@@ -913,16 +922,25 @@ async fn the_process_restarts_in_place() {
     let pid = child.id();
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
+    // Every line core logs, printed when a wait for its start line fails (#326).
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let lines = log.clone();
     std::thread::spawn(move || {
         use std::io::BufRead;
         for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            lines.lock().unwrap().push(line.clone());
             if line.contains("picket-core started") && tx.send(line).is_err() {
                 break;
             }
         }
     });
+    let started = |what: &str, secs| {
+        if let Err(e) = rx.recv_timeout(Duration::from_secs(secs)) {
+            panic!("{what}: {e}; core logged:\n{}", log.lock().unwrap().join("\n"));
+        }
+    };
     let mut guard = Kill(Some(child));
-    rx.recv_timeout(Duration::from_secs(60)).expect("core started");
+    started("core started", 60);
     let base = format!("http://127.0.0.1:{web}");
     let session = |r: &reqwest::Response| common::set_session(r).unwrap();
     let r = common::sign_in(&base, &init.password).await;
@@ -957,8 +975,7 @@ async fn the_process_restarts_in_place() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::ACCEPTED);
-    rx.recv_timeout(Duration::from_secs(120))
-        .expect("core started again");
+    started("core started again", 120);
     let r = get("/identity").send().await.unwrap();
     assert_eq!(
         r.status(),
@@ -988,6 +1005,28 @@ async fn the_process_restarts_in_place() {
     let child = guard.0.as_mut().unwrap();
     assert!(child.try_wait().unwrap().is_none(), "the same process runs on");
     assert_eq!(child.id(), pid);
+}
+
+/// Two distinct free ports below the kernel's ephemeral range (#326). Core's ports are unbound
+/// while it restarts in place, and a port from that range can meanwhile become the local port
+/// of any outgoing connection on the machine, which makes core's bind fail; these never do.
+fn ports_below_ephemeral_range() -> (u16, u16) {
+    let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|r| r.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32768);
+    let free = || loop {
+        let p = rand::random_range(1024..low);
+        if std::net::TcpListener::bind(("0.0.0.0", p)).is_ok() {
+            return p;
+        }
+    };
+    loop {
+        let (a, b) = (free(), free());
+        if a != b {
+            return (a, b);
+        }
+    }
 }
 
 struct Kill(Option<std::process::Child>);
