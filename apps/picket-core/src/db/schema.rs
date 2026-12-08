@@ -97,9 +97,10 @@ pub struct Schema {
 /// Version 31: an upstream group records its effective route (`upstream_groups.proxy_id`, #66).
 /// Version 32: a lookup provider records its effective routes (`lookup_providers.proxy_id`,
 /// `dns_group_id`, #66).
+/// Version 33: a bundle has a description (`bundles.description`, #315).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 32,
+    version: 33,
     sql: CORE_SQL,
 };
 
@@ -676,6 +677,7 @@ CREATE TABLE bundles (
     "purpose" TEXT NOT NULL,
     max_shard_keys INTEGER NOT NULL,
     hot_max_mib INTEGER,
+    description TEXT NOT NULL DEFAULT '',
     incarnation INTEGER NOT NULL DEFAULT (random())
 ) STRICT;
 

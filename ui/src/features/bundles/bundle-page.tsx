@@ -220,7 +220,13 @@ export function BundlePage() {
             {b?.system && <StatusBadge title="Picket made this bundle and needs it. It can be edited, not deleted.">System</StatusBadge>}
           </PairBadges>
         }
-        description="A named set of entries built from chosen feeds. What it does is its purpose; which devices it reaches is decided by the profiles that use it."
+        description={
+          b?.description ? (
+            <SafeText>{b.description}</SafeText>
+          ) : (
+            "A named set of entries built from chosen feeds. What it does is its purpose; which devices it reaches is decided by the profiles that use it."
+          )
+        }
       />
       <QueryView query={bundle} what="The bundle" rows={8}>
         {(saved) => <BundleBody key={saved.id} bundle={saved} />}

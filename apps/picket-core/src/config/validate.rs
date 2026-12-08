@@ -89,6 +89,7 @@ impl Out {
 pub const MAX_ENTITIES: usize = 10_000;
 pub const MAX_LIST: usize = 4096;
 pub const MAX_NAME: usize = 128;
+pub const MAX_DESCRIPTION: usize = 500;
 
 /// Entities per kind (README §2, Bounded). Every save loads, validates and clones the whole
 /// model, and an edge's config carries every profile and client and what they reference, so
@@ -3250,6 +3251,17 @@ fn bundle_rules(m: &Model, o: &mut Out) {
     for (id, b) in &m.bundles {
         check_id(o, e, id);
         check_name(o, e, id, &b.name);
+        if b.description.chars().count() > MAX_DESCRIPTION || b.description.chars().any(char::is_control) {
+            o.err(
+                e,
+                id,
+                Some("description"),
+                "bad_description",
+                format!(
+                    "the description must be at most {MAX_DESCRIPTION} characters without control characters"
+                ),
+            );
+        }
         if b.max_shard_keys > 100_000_000 {
             o.err(
                 e,
@@ -3623,6 +3635,31 @@ pub use crate::psl::registrable_domain;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #315: a bundle's description is optional plain text of at most 500 characters.
+    #[test]
+    fn a_bundle_description_is_bounded_plain_text() {
+        let refused = |description: &str| {
+            let mut m = Model::default();
+            m.bundles.insert(
+                "b".into(),
+                BundleDef {
+                    id: "b".into(),
+                    name: "B".into(),
+                    description: description.into(),
+                    ..Default::default()
+                },
+            );
+            let mut o = Out(Vec::new());
+            bundle_rules(&m, &mut o);
+            o.0.iter()
+                .any(|i| i.code == "bad_description" && i.field.as_deref() == Some("description"))
+        };
+        assert!(!refused(""));
+        assert!(!refused(&"é".repeat(MAX_DESCRIPTION)));
+        assert!(refused(&"é".repeat(MAX_DESCRIPTION + 1)));
+        assert!(refused("two\nlines"));
+    }
 
     /// The export writes a feed provider's config twice, in its definition and in its intent
     /// (#70): a configuration whose export would pass the cap that way is refused.

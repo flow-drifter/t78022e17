@@ -3320,6 +3320,12 @@ export interface components {
             queued: boolean;
         };
         BundleDef: {
+            /**
+             * @description What the bundle is for, in plain text: at most 500 characters, no control characters.
+             *     Empty for none.
+             * @default
+             */
+            description?: string;
             /** @default [] */
             feeds?: components["schemas"]["BundleFeed"][];
             /**
