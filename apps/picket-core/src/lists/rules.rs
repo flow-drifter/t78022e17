@@ -94,19 +94,26 @@ pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response
         }
         return r;
     }
-    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
-    let data_dir = s.data_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = write(&data_dir, &files, &tx)
-            && !tx.is_closed()
-        {
-            tracing::warn!(error = %e, "cannot read a feed download for a Suricata rules file");
-            // The response ends with an error, so the client sees a cut file, not a short one.
-            #[expect(clippy::let_underscore_must_use, reason = "the client may have gone")]
-            let _ = tx.blocking_send(Err(e));
+    // One blocking task per chunk, never one held while a slow client reads: a reader the list
+    // guard admits can't tie up core's blocking threads.
+    let reader = Reader {
+        data_dir: s.data_dir.clone(),
+        files: files.into(),
+        open: None,
+    };
+    let stream = futures_util::stream::unfold(Some(reader), |reader| async move {
+        let reader = reader?;
+        match tokio::task::spawn_blocking(move || reader.step()).await {
+            Ok((reader, Some(Ok(b)))) => Some((Ok(b), Some(reader))),
+            Ok((_, Some(Err(e)))) => {
+                tracing::warn!(error = %e, "cannot read a feed download for a Suricata rules file");
+                // The response ends with an error, so the client sees a cut file, not a short one.
+                Some((Err(e), None))
+            }
+            Ok((_, None)) => None,
+            Err(e) => Some((Err(std::io::Error::other(e)), None)),
         }
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) });
     let mut r = Response::new(Body::from_stream(stream));
     let hs = r.headers_mut();
     hs.insert(
@@ -120,36 +127,42 @@ pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response
     r
 }
 
-/// Sends the file in chunks: each feed's line, then its download's text.
-fn write(
-    data_dir: &std::path::Path,
-    files: &[(String, Option<String>)],
-    tx: &tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
-) -> std::io::Result<()> {
-    let send = |b: Vec<u8>| {
-        tx.blocking_send(Ok(Bytes::from(b)))
-            .map_err(|_| std::io::Error::other("the client went away"))
-    };
-    for (feed, blob) in files {
-        send(format!("# picket feed: {feed}\n").into_bytes())?;
-        let Some(blob) = blob else { continue };
-        let mut text = crate::blobs::open_text(data_dir, blob)?;
-        let mut last = b'\n';
-        loop {
+/// The file being read: each feed's line, then its download's text, a chunk per step.
+struct Reader {
+    data_dir: std::path::PathBuf,
+    files: std::collections::VecDeque<(String, Option<String>)>,
+    /// The download being read, and the last byte sent from it.
+    open: Option<(crate::blobs::Text, u8)>,
+}
+
+impl Reader {
+    /// The next chunk (`None` at the end), with the reader to continue from.
+    fn step(mut self) -> (Reader, Option<std::io::Result<Bytes>>) {
+        if let Some((mut text, last)) = self.open.take() {
             let mut buf = vec![0u8; 64 * 1024];
-            let n = std::io::Read::read(&mut text, &mut buf)?;
-            if n == 0 {
-                break;
+            return match std::io::Read::read(&mut text, &mut buf) {
+                Ok(0) if last != b'\n' => (self, Some(Ok(Bytes::from_static(b"\n")))),
+                Ok(0) => self.step(),
+                Ok(n) => {
+                    buf.truncate(n);
+                    let last = buf.last().copied().unwrap_or(last);
+                    self.open = Some((text, last));
+                    (self, Some(Ok(Bytes::from(buf))))
+                }
+                Err(e) => (self, Some(Err(e))),
+            };
+        }
+        let Some((feed, blob)) = self.files.pop_front() else {
+            return (self, None);
+        };
+        if let Some(blob) = blob {
+            match crate::blobs::open_text(&self.data_dir, &blob) {
+                Ok(text) => self.open = Some((text, b'\n')),
+                Err(e) => return (self, Some(Err(e))),
             }
-            buf.truncate(n);
-            last = buf.last().copied().unwrap_or(last);
-            send(buf)?;
         }
-        if last != b'\n' {
-            send(b"\n".to_vec())?;
-        }
+        (self, Some(Ok(Bytes::from(format!("# picket feed: {feed}\n")))))
     }
-    Ok(())
 }
 
 #[cfg(test)]
