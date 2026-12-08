@@ -1,0 +1,31 @@
+[package]
+name = "picket-download-github"
+description = "The github download module: files of a GitHub repository"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+picket-provider-sdk.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+hex.workspace = true
+http.workspace = true
+jiff.workspace = true
+percent-encoding.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+picket-provider-sdk = { workspace = true, features = ["testkit"] }

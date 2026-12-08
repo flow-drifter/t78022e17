@@ -865,8 +865,8 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_cancelled_and_panicking_downloads_leave_other_providers_and_dns_running() {
-        use picket_download::testkit::{Reply, ReplyBody, TestServer};
         use picket_download::{CheckOutcome, Ctx, DownloadModule, FileCheck};
+        use picket_provider_sdk::testkit::{Reply, ReplyBody, TestServer};
         use tokio_util::sync::CancellationToken;
         let entered = CancellationToken::new();
         let release = CancellationToken::new();
@@ -891,7 +891,10 @@ mod tests {
         lane.set_limit("feeds", 2);
         let context = |id| {
             Ctx::new(
-                picket_download::client::Http::new(server.http_options()).unwrap(),
+                std::sync::Arc::new(
+                    picket_download::client::Http::new(picket_download::testkit::http_options(&server))
+                        .unwrap(),
+                ),
                 id,
                 dir.path(),
                 4096,
@@ -900,7 +903,7 @@ mod tests {
         };
         let run = |ctx: Ctx, path: &'static str| async move {
             let cfg = serde_json::json!({"url":format!("https://lists.example/{path}"),"archive":"none"});
-            picket_download::http::Module
+            picket_download_http::Module
                 .check(
                     &ctx,
                     &cfg,

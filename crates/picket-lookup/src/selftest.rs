@@ -18,12 +18,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::{AsyncOutcome, AsyncResult, StoredVerdict};
-use crate::module::{Expect, SelfTest};
+use crate::cron::parse_cron;
+use crate::{Expect, SelfTest};
 
 /// How soon a failed test is tested again.
 pub const RETEST_AFTER: Duration = Duration::from_secs(300);
-/// The longest `cron` expression accepted.
-pub const MAX_CRON: usize = 128;
 
 /// One self-test run.
 #[derive(Clone, Debug, PartialEq)]
@@ -133,27 +132,6 @@ pub fn next_state(state: SelfTestState, result: &SelfTestResult) -> (SelfTestSta
         (S::Suspect, R::Inconclusive { .. }) => (S::Suspect, A::RetestIn(RETEST_AFTER)),
         (S::Failing, R::Pass { .. }) => (S::Ok, A::ResolveAlert),
         (S::Failing, R::Wrong { .. } | R::Error { .. } | R::Inconclusive { .. }) => (S::Failing, A::Nothing),
-    }
-}
-
-/// Parses a self-test schedule ([`crate::cron::parse`], UTC); what the config form refuses.
-pub fn parse_cron(expr: &str) -> Result<crate::cron::Cron, String> {
-    if expr.len() > MAX_CRON {
-        return Err(format!("cron expression over {MAX_CRON} bytes"));
-    }
-    crate::cron::parse(expr).map_err(|e| format!("invalid cron expression: {}", cron_error(&e)))
-}
-
-/// croner's message, unless it quotes part of the expression: croner upper-cases the expression
-/// and quotes a field of it (`IllegalCharacters`) or numbers parsed from it (`ComponentError`), a
-/// transformed fragment of a secret resolved into the field that the redactor wouldn't know
-/// (README §2 "Secrets"; review round 2, CR7). The other variants carry fixed text.
-fn cron_error(e: &crate::cron::CronError) -> String {
-    use crate::cron::CronError;
-    match e {
-        CronError::IllegalCharacters(_) => "a field holds a character cron doesn't allow".into(),
-        CronError::ComponentError(_) => "a field is out of range or malformed".into(),
-        other => other.to_string(),
     }
 }
 

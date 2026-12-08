@@ -17,10 +17,11 @@ use tokio::time::Instant;
 
 use super::ram::{RamEntry, RamTier};
 use super::*;
-use crate::ctx::Connections;
-use crate::module::{Answer, Expect, SelfTest, Verdict};
+use crate::Connections;
 use crate::selftest::SelfTestResult;
-use crate::testkit::{ManualClock, ScriptFuture, ScriptedModule};
+use crate::testkit::{ScriptFuture, ScriptedModule};
+use crate::{Answer, Expect, SelfTest, Verdict};
+use picket_provider_sdk::testkit::ManualClock;
 
 const GEN: &str = "3f9a0c17d2e84b65";
 const GEN2: &str = "b71e4d09a2c63f58";

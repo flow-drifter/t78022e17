@@ -1,9 +1,17 @@
 #![forbid(unsafe_code)]
-use picket_lookup::{Answer, LookupCtx, LookupError, LookupModule, Registry, Verdict};
+use picket_provider_sdk::lookup::{Answer, LookupCtx, LookupError, LookupModule, Verdict};
 use serde_json::Value;
-use std::sync::Arc;
 
 pub struct Example;
+
+/// Checks a stored config, its secrets replaced by placeholders: what the host runs on save.
+pub fn validate(cfg: &Value) -> Result<(), String> {
+    cfg["key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|_| ())
+        .ok_or_else(|| "key is required".to_owned())
+}
 
 #[async_trait::async_trait]
 impl LookupModule for Example {
@@ -21,57 +29,28 @@ impl LookupModule for Example {
     }
 }
 
-pub fn register(reg: &mut Registry) -> Result<(), String> {
-    reg.register(
-        "example_lookup",
-        Arc::new(|| Arc::new(Example)),
-        Arc::new(|cfg| {
-            cfg["key"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|_| ())
-                .ok_or_else(|| "key is required".to_owned())
-        }),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use picket_lookup::testkit::{MockDns, MockHttp, connections};
+    use picket_provider_sdk::secrets::with_placeholders;
+    use picket_provider_sdk::testkit::{ManualClock, MockDns, MockHttp, connections};
+
     #[tokio::test]
-    async fn validates_before_building_and_executes() {
-        let mut registry = Registry::empty();
-        register(&mut registry).unwrap();
-        assert!(register(&mut registry).is_err());
+    async fn validates_and_executes() {
         let cfg = serde_json::json!({"key":"${secret:fixture}"});
-        registry.validate_config("example_lookup", &cfg).unwrap();
-        assert!(
-            registry
-                .validate_config("example_lookup", &serde_json::json!({}))
-                .is_err()
-        );
-        assert!(
-            registry
-                .validate_config("example_lookup", &serde_json::json!({"key":"${secret:}"}))
-                .is_err()
-        );
-        assert!(!registry.is_live("example_lookup"));
+        validate(&with_placeholders(&cfg).unwrap()).unwrap();
+        assert!(validate(&serde_json::json!({})).is_err());
+        assert!(with_placeholders(&serde_json::json!({"key":"${secret:}"})).is_err());
         let ctx = LookupCtx::new(
             "fixture",
             connections(
                 MockHttp::new(|_| unreachable!()),
                 MockDns::new(|_, _| unreachable!()),
             ),
-            Arc::new(picket_lookup::SystemClock),
+            ManualClock::new("2026-12-01T00:00:00Z".parse().unwrap()),
             Default::default(),
         );
-        let answer = registry
-            .get("example_lookup")
-            .unwrap()
-            .lookup(&ctx, &cfg, "example.test")
-            .await
-            .unwrap();
+        let answer = Example.lookup(&ctx, &cfg, "example.test").await.unwrap();
         assert_eq!(answer.verdict, Verdict::Unknown);
     }
 }

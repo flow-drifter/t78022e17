@@ -17,15 +17,15 @@ use common::Core;
 use common::bundles::{manual_feed, put_entity, save};
 use common::edge::FakeEdge;
 use common::feeds::{ui, wait_until};
-use picket_core::modules::download::testkit::{Reply, Seen, TestServer};
 use picket_core::recovery::{self, archive};
+use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 fn opts(srv: &TestServer) -> picket_core::run::StartOptions {
     picket_core::run::StartOptions {
         release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
-        feed_http: srv.http_options(),
+        feed_http: picket_download::testkit::http_options(srv),
         ..Default::default()
     }
 }

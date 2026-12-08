@@ -828,7 +828,6 @@ name = "consumer-core"
 version = "0.1.0"
 dependencies = [
  "picket-core",
- "picket-lookup",
  "reference-download",
  "reference-lookup",
 ]
@@ -838,7 +837,6 @@ name = "consumer-edge"
 version = "0.1.0"
 dependencies = [
  "picket-edge",
- "picket-lookup",
  "reference-lookup",
 ]
 
@@ -2153,6 +2151,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "jiff",
+ "picket-provider-sdk",
  "rand 0.10.4",
  "rustls-pki-types",
  "schemars",
@@ -2220,7 +2219,12 @@ dependencies = [
  "picket-bundle",
  "picket-download",
  "picket-download-alphamountain",
+ "picket-download-github",
+ "picket-download-http",
  "picket-lookup",
+ "picket-lookup-dns",
+ "picket-lookup-http-json",
+ "picket-provider-sdk",
  "picket-proxy",
  "picket-rules",
  "picket-schedule",
@@ -2260,39 +2264,23 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.23.1",
- "blake3",
- "bytes",
- "flate2",
  "futures-util",
- "hex",
  "hickory-resolver",
  "http",
  "hyper",
  "hyper-util",
- "jiff",
- "percent-encoding",
  "picket-api",
- "picket-lookup",
+ "picket-provider-sdk",
  "picket-proxy",
- "picket-rules",
- "picket-schedule",
- "rand 0.10.4",
- "regex",
  "reqwest",
  "rustls",
  "rustls-pki-types",
  "schemars",
  "serde",
  "serde_json",
- "sha1 0.11.0",
- "sha2",
- "thiserror",
  "tokio",
  "tokio-rustls",
- "tokio-util",
  "tower",
- "tracing",
  "url",
 ]
 
@@ -2304,12 +2292,57 @@ dependencies = [
  "async-trait",
  "http",
  "jiff",
- "picket-download",
+ "picket-provider-sdk",
  "schemars",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "url",
+]
+
+[[package]]
+name = "picket-download-github"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "hex",
+ "http",
+ "jiff",
+ "percent-encoding",
+ "picket-provider-sdk",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "picket-download-http"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bytes",
+ "flate2",
+ "hex",
+ "http",
+ "jiff",
+ "picket-provider-sdk",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
  "url",
 ]
 
@@ -2338,6 +2371,8 @@ dependencies = [
  "picket-api",
  "picket-bundle",
  "picket-lookup",
+ "picket-lookup-dns",
+ "picket-lookup-http-json",
  "picket-proxy",
  "picket-rules",
  "picket-wire",
@@ -2373,22 +2408,87 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
- "croner",
  "futures-util",
- "http",
- "ipnet",
  "jiff",
- "percent-encoding",
  "picket-api",
- "picket-wire",
+ "picket-provider-sdk",
  "quick_cache",
  "rand 0.10.4",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "picket-lookup-dns"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ipnet",
+ "picket-provider-sdk",
+ "picket-wire",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "picket-lookup-http-json"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "http",
+ "jiff",
+ "percent-encoding",
+ "picket-provider-sdk",
  "schemars",
  "serde",
  "serde_json",
  "serde_json_path",
  "thiserror",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "picket-provider-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bytes",
+ "croner",
+ "flate2",
+ "futures-util",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "percent-encoding",
+ "rand 0.10.4",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "rustls",
+ "rustls-pki-types",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
  "tokio-util",
  "url",
 ]
@@ -2430,6 +2530,7 @@ dependencies = [
 name = "picket-schedule"
 version = "0.1.0"
 dependencies = [
+ "picket-provider-sdk",
  "schemars",
  "serde",
 ]
@@ -2750,12 +2851,12 @@ dependencies = [
 name = "reference-download"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
- "picket-download",
+ "picket-provider-sdk",
  "schemars",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 
@@ -2764,7 +2865,7 @@ name = "reference-lookup"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "picket-lookup",
+ "picket-provider-sdk",
  "schemars",
  "serde_json",
  "tokio",
@@ -3480,19 +3581,6 @@ checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
 dependencies = [
  "filetime",
  "libc",
-]
-
-[[package]]
-name = "tempfile"
-version = "3.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
-dependencies = [
- "fastrand",
- "getrandom 0.4.3",
- "once_cell",
- "rustix",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,0 +1,32 @@
+[package]
+name = "picket-download-http"
+description = "The http download module: one list at one HTTPS URL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+picket-provider-sdk.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+hex.workspace = true
+http.workspace = true
+jiff.workspace = true
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+picket-provider-sdk = { workspace = true, features = ["testkit"] }

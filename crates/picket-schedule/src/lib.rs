@@ -22,10 +22,9 @@ pub mod backtest;
 pub mod learner;
 
 /// Warm start: how far back, and how many changes, a feed's recorded history reaches
-/// (feed-scheduling.md §6). Core's GitHub provider fetches this much; the backtests replay it.
-pub const HISTORY_DAYS: i64 = 60;
-/// See [`HISTORY_DAYS`].
-pub const HISTORY_CHANGES: usize = 20;
+/// (feed-scheduling.md §6): what a download module's `history()` returns at most (the `github`
+/// module fetches this much); the backtests replay it.
+pub use picket_provider_sdk::{HISTORY_CHANGES, HISTORY_DAYS};
 
 /// Float to `usize` with `as` semantics (core's `util::f64_to_usize`).
 #[expect(

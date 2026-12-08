@@ -1,6 +1,9 @@
-//! Bundled download catalogue and core scheduling policy.
+//! Bundled download catalogue and core scheduling policy. The built-in modules are crates under
+//! `providers/download/`.
 pub use picket_download::*;
 pub use picket_download_alphamountain as alphamountain_threat_1000;
+pub use picket_download_github as github;
+pub use picket_download_http as http;
 
 pub const MODULE_IDS: &[&str] = &["alphamountain_threat_1000", "github", "http"];
 

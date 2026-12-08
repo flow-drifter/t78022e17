@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use picket_lookup::json_match::Comparison;
+use picket_lookup_http_json::json_match::Comparison;
 use serde_json::{Value, json};
 
 fuzz_target!(|data: &[u8]| {

@@ -26,7 +26,7 @@ async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() 
     let c = common::start_core_with(
         Some(json!({"web":{"tls":"off"}})),
         picket_core::run::StartOptions {
-            feed_http: server.http_options(),
+            feed_http: picket_download::testkit::http_options(&server),
             ..Default::default()
         },
     )
@@ -162,7 +162,7 @@ async fn cut_over_during_secret_read(paused_name: &'static str) {
 
     let (server, _, _) = servers().await;
     let direct = TestServer::start(&[LISTS], |_| Reply::status(503)).await;
-    let mut feed_http = direct.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&direct);
     feed_http.extra_roots.push(server.root_der.clone());
     let c = common::start_core_with(
         Some(json!({"web":{"tls":"off"}})),
@@ -235,7 +235,7 @@ async fn a_download_cannot_adopt_a_replacement_route_with_the_same_proxy_id() {
         let direct = TestServer::start(&[LISTS], |_| Reply::status(503)).await;
         let (old_address, stop_old) = socks_fixture(routed.addr, None).await;
         let (new_address, stop_new) = socks_fixture(routed.addr, None).await;
-        let mut feed_http = direct.http_options();
+        let mut feed_http = picket_download::testkit::http_options(&direct);
         feed_http.extra_roots.push(routed.root_der.clone());
         let c = common::start_core_with(
             Some(json!({"web":{"tls":"off"}})),
@@ -298,7 +298,7 @@ async fn an_old_sqs_delete_cannot_adopt_a_replacement_queues_route() {
         let (routed, queue, _) = servers().await;
         let direct = TestServer::start(&[SQS, LISTS], |_| Reply::status(503)).await;
         let (proxy, stop) = socks_fixture(routed.addr, None).await;
-        let mut feed_http = direct.http_options();
+        let mut feed_http = picket_download::testkit::http_options(&direct);
         feed_http.extra_roots.push(routed.root_der.clone());
         let c = common::start_core_with(
             Some(json!({"web":{"tls":"off"}})),
@@ -373,7 +373,7 @@ async fn proxies_route_downloads_and_signed_queue_operations_without_direct_fall
     let direct = TestServer::start(&[SQS, LISTS], |_| Reply::status(503)).await;
     let (red_proxy, stop_red) = socks_fixture(red.addr, Some(("red:user", "test%2F/@secret"))).await;
     let (blue_proxy, stop_blue) = socks_fixture(blue.addr, None).await;
-    let mut feed_http = direct.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&direct);
     feed_http
         .extra_roots
         .extend([red.root_der.clone(), blue.root_der.clone()]);

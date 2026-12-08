@@ -8,7 +8,7 @@ use common::edge::FakeEdge;
 use common::{Core, FileSave};
 use picket_core::clock::ManualTime;
 use picket_lookup::testkit::ScriptedModule;
-use picket_lookup::{Answer, Registry, Verdict};
+use picket_lookup::{Answer, Verdict};
 use picket_rules::QueryCtx;
 use picket_rules::matcher::{Outcome, host_mapping_rewrites};
 use reqwest::{Method, StatusCode};
@@ -339,7 +339,7 @@ async fn preview_has_no_provider_upstream_grant_log_metrics_or_config_side_effec
             })
         })
     });
-    let mut registry = Registry::builtin();
+    let mut registry = picket_core::modules::lookup::builtin();
     registry.insert(module.clone());
     c.state.lookups.set_registry(&c.state, registry).await;
     put_entity(&c,"lookup-providers","preview-provider",json!({"id":"preview-provider","name":"Preview provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"path":"$.risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;

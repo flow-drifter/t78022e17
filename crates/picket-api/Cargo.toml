@@ -9,6 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# `time` and the DNS server addressing in `edge_config` (#323): the provider SDK's, without its
+# module contract.
+picket-provider-sdk = { path = "../picket-provider-sdk", default-features = false }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 jiff.workspace = true

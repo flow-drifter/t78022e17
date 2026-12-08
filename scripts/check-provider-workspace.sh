@@ -33,8 +33,11 @@ with open("Cargo.toml", "rb") as manifest:
 assert release["overflow-checks"] and release["panic"] == "unwind", release
 
 names = {p["id"]: p["name"] for p in project["packages"]}
-for interface in ("picket-download", "picket-lookup", "picket-api"):
+for interface in ("picket-provider-sdk", "picket-download", "picket-lookup", "picket-api"):
     assert list(names.values()).count(interface) == 1, interface
+# The module crates reach no Picket crate but the SDK (#323), dev-dependencies included.
+picket = {p["id"] for p in project["packages"]
+          if p["source"] is None and p["name"].startswith("picket-")}
 deps = {n["id"]: n["dependencies"] for n in project["resolve"]["nodes"]}
 seen = set()
 pending = [p for p in names if names[p] in ("reference-lookup", "reference-download")]
@@ -43,7 +46,7 @@ while pending:
     if node in seen:
         continue
     seen.add(node)
-    assert names[node] not in ("picket-core", "picket-edge"), names[node]
+    assert node not in picket or names[node] == "picket-provider-sdk", names[node]
     pending.extend(deps[node])
 PY
 then

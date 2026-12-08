@@ -57,12 +57,12 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::ctx::{Clock, ConnectionFactory, LookupCtx, SystemClock};
-use crate::module::{LookupError, LookupModule, detail_fits};
-use crate::name::check_name;
+use crate::check_name;
 use crate::registry::Registry;
 use crate::secrets::{self, Redactor};
 use crate::selftest::{SelfTestResult, SelfTestRun};
+use crate::{Clock, ConnectionFactory, LookupCtx, SystemClock};
+use crate::{LookupError, LookupModule, detail_fits};
 
 pub use admission::{FIRST_PAUSE, MAX_INFLIGHT_CAP, MAX_PAUSE, PAUSE_JITTER, Refusal};
 pub use outcome::{
@@ -1493,9 +1493,9 @@ fn error_result(e: LookupError, redactor: &Redactor) -> CallResult {
 }
 
 /// A Block's reason redacted and cut to [`MAX_REASON`]; a score that isn't finite dropped.
-fn sanitize_verdict(v: &crate::module::Verdict, redactor: &Redactor) -> StoredVerdict {
+fn sanitize_verdict(v: &crate::Verdict, redactor: &Redactor) -> StoredVerdict {
     match v {
-        crate::module::Verdict::Block { score, reason } => {
+        crate::Verdict::Block { score, reason } => {
             let reason = if redactor.is_empty() {
                 cut(reason, MAX_REASON).to_owned()
             } else {

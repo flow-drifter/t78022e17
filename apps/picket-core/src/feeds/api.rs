@@ -2417,7 +2417,8 @@ async fn add_by_url(
         .unwrap_or_else(|| serde_json::json!({"format": "adblock"}));
     // A user name or password can't be carried over: refused, not dropped (README §2 Secrets:
     // credentials go in a header with a secret).
-    if url::Url::parse(body.url.trim()).is_ok_and(|u| crate::modules::download::http::has_user_info(&u)) {
+    if url::Url::parse(body.url.trim()).is_ok_and(|u| picket_provider_sdk::download::http::has_user_info(&u))
+    {
         return Err(ApiError::unprocessable(
             "the URL can't hold a user name or password; use a header with a secret",
         ));
@@ -2445,14 +2446,14 @@ async fn add_by_url(
                     "{e}: give the list's https:// URL, without user info or a #fragment"
                 ))
             })?;
-            let key = http::url_key(&url);
+            let key = picket_provider_sdk::download::http::url_key(&url);
             let same_url = |p: &FeedProviderDef| {
                 p.module == "http"
                     && p.config
                         .get("url")
                         .and_then(Value::as_str)
                         .and_then(|u| url::Url::parse(u).ok())
-                        .is_some_and(|u| http::url_key(&u) == key)
+                        .is_some_and(|u| picket_provider_sdk::download::http::url_key(&u) == key)
             };
             let feed_of = |m: &crate::config::Model, pid: &str| {
                 m.feeds

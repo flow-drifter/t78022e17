@@ -1,0 +1,89 @@
+[package]
+name = "picket-provider-sdk"
+description = "The contract for Picket download and lookup modules, and a testkit to test one alone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Packaged by CI (`packages.yml`), not published (#323): `picket` names a private registry that
+# isn't configured anywhere, so `cargo publish` has nowhere to go, and cargo-deny treats the crate as
+# private (no licence field) as it does the workspace's `publish = false` crates.
+publish = ["picket"]
+
+[lints]
+workspace = true
+
+# No dependency on another Picket crate (deny.toml bans them). Without the default `modules`
+# feature the crate is only `time`, `upstream` and the history limits, which picket-api and
+# picket-schedule use.
+[features]
+default = ["modules"]
+modules = [
+    "dep:anyhow",
+    "dep:async-trait",
+    "dep:blake3",
+    "dep:bytes",
+    "dep:croner",
+    "dep:flate2",
+    "dep:futures-util",
+    "dep:hex",
+    "dep:http",
+    "dep:percent-encoding",
+    "dep:rand",
+    "dep:regex",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:url",
+]
+# A scripted HTTPS server and a client for it, a manual clock, a temporary staging directory and
+# mock lookup clients, for a module's own tests.
+testkit = [
+    "modules",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:rcgen",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:tokio-rustls",
+]
+
+[dependencies]
+jiff.workspace = true
+schemars.workspace = true
+serde.workspace = true
+
+anyhow = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+croner = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true

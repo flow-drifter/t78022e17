@@ -18,7 +18,7 @@ use picket_bundle::verdict::{VerdictKind, VerdictRecord};
 use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
 use picket_lookup::testkit::ScriptedModule;
-use picket_lookup::{Answer, Expect, LookupError, Registry, SelfTest, Verdict};
+use picket_lookup::{Answer, Expect, LookupError, SelfTest, Verdict};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -163,7 +163,7 @@ impl Setup {
         };
         // Expiry, age drops and verdict sets need a synchronised clock (README §2 Clocks).
         c.state.clock.pin(synced);
-        let mut r = Registry::builtin();
+        let mut r = picket_core::modules::lookup::builtin();
         r.insert(module.clone());
         c.state.lookups.set_registry(&c.state, r).await;
         let pid = providers[0]["id"].as_str().unwrap().to_string();

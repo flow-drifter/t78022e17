@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use picket_lookup::modules::http_json::retry_after;
+use picket_lookup_http_json::retry_after;
 
 fuzz_target!(|data: &[u8]| {
     let now = jiff::Timestamp::from_second(1_800_000_000).unwrap();

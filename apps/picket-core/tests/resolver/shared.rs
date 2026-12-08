@@ -19,8 +19,8 @@ use hickory_proto::op::Message;
 use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
 use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
-use picket_core::modules::download::testkit::{Reply, TestServer};
 use picket_lookup::{AsyncOptions, AsyncResult};
+use picket_provider_sdk::testkit::{Reply, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -118,7 +118,7 @@ async fn feed_downloads_resolve_through_cores_resolver_group() {
     let (d1, ca1) = doh("resolver-one.example").await;
     let (d2, ca2) = doh("resolver-two.example").await;
     // Only the group's members can say where `LISTS` is: no host override for it.
-    let mut feed_http = list.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&list);
     feed_http.resolve.retain(|(host, _)| host != LISTS);
     feed_http.test_dns_port = list.addr.port();
     let c = common::start_core_with(

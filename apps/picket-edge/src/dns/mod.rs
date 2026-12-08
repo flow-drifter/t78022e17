@@ -312,7 +312,7 @@ impl Dns {
             p
         };
         let resolver = Resolver::new(DnsCache::new(CacheSettings::default()), Arc::clone(&pool));
-        let registry = registry.unwrap_or_else(|| Arc::new(picket_lookup::Registry::builtin()));
+        let registry = registry.unwrap_or_else(|| Arc::new(crate::modules::builtin_lookups()));
         let lookups = lookups::Lookups::with_registry(
             Arc::downgrade(&resolver),
             logs,

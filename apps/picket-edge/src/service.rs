@@ -720,7 +720,7 @@ async fn allows_expiry(edge: Arc<Edge>) -> Result<()> {
 
 /// The `run` entry point.
 pub async fn run(opts: Options) -> i32 {
-    run_with_modules(opts, picket_lookup::Registry::builtin()).await
+    run_with_modules(opts, crate::modules::builtin_lookups()).await
 }
 
 pub async fn run_with_modules(opts: Options, modules: picket_lookup::Registry) -> i32 {

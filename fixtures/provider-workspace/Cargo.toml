@@ -3,9 +3,10 @@ resolver = "3"
 members = ["reference-download", "reference-lookup", "core", "edge"]
 
 [workspace.dependencies]
-# The enclosing checkout is the pin. A downstream repository can pin it as a Git submodule.
-picket-download = { path = "../../crates/picket-download" }
-picket-lookup = { path = "../../crates/picket-lookup" }
+# The enclosing checkout is the pin. A downstream repository can pin it as a Git submodule. The
+# module crates depend on the SDK alone; the binaries depend on picket-core and picket-edge.
+picket-provider-sdk = { path = "../../crates/picket-provider-sdk" }
+anyhow = "1"
 async-trait = "0.1"
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }

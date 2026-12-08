@@ -15,8 +15,8 @@ use base64::Engine;
 use common::bundles::{get, put_entity};
 use common::edge::eventually;
 use common::feeds::ui;
-use picket_core::modules::download::testkit::{Reply, TestServer};
 use picket_lookup::{AsyncOptions, AsyncResult};
+use picket_provider_sdk::testkit::{Reply, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -367,7 +367,7 @@ async fn providers_trust_only_their_store() {
         Some(json!({"web": {"tls": "off"}})),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(&srv),
             ..Default::default()
         },
     )

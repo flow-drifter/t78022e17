@@ -164,7 +164,7 @@ pub enum AllowsCmd {
 
 /// The binary's entry point.
 pub fn main() -> ExitCode {
-    main_with_modules(picket_lookup::Registry::builtin())
+    main_with_modules(crate::modules::builtin_lookups())
 }
 
 /// Run the complete CLI with the application's synchronous lookup catalogue.

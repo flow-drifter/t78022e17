@@ -1,0 +1,107 @@
+//! Test doubles for a module's own tests (feature `testkit`):
+//!
+//! - [`TestServer`]: an in-process HTTPS server with scripted replies and request capture, and
+//!   [`TestServer::client`], a download HTTP client that reaches it under the real host names
+//!   and follows redirects as the host's client does.
+//! - [`Staging`]: a staging directory for [`crate::download::Ctx`], removed when dropped.
+//! - [`ManualClock`]: a wall clock a test sets by hand.
+//! - [`MockHttp`] and [`MockDns`]: lookup HTTP and DNS server clients answering from a closure
+//!   and recording what they were sent.
+//!
+//! None of them has a proxy: the host applies a provider's proxy in its own clients, which the
+//! module never sees.
+
+#![allow(clippy::expect_used, reason = "a test double: a failure is the test's report")]
+
+mod client;
+mod lookup;
+mod server;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::Clock;
+use crate::time::Timestamp;
+
+pub use client::TestClient;
+pub use lookup::{MockDns, MockHttp, connections};
+pub use server::{Reply, ReplyBody, Seen, TestServer, tar, tls_server};
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A staging directory for a test's checks, removed with what is left in it when dropped.
+#[derive(Debug)]
+pub struct Staging(PathBuf);
+
+impl Staging {
+    pub fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "picket-staging-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir(&dir).expect("create a staging directory");
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The files in it now (a test checks that nothing was left behind).
+    pub fn files(&self) -> usize {
+        std::fs::read_dir(&self.0).map_or(0, Iterator::count)
+    }
+}
+
+impl Default for Staging {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of a test directory"
+        )]
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A wall clock tests set by hand, synchronised unless a test says otherwise.
+#[derive(Debug)]
+pub struct ManualClock(Mutex<Timestamp>, std::sync::atomic::AtomicBool);
+
+impl ManualClock {
+    pub fn new(t: Timestamp) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(t), std::sync::atomic::AtomicBool::new(true)))
+    }
+
+    /// Sets what [`Clock::synced`] answers.
+    pub fn set_synced(&self, synced: bool) {
+        self.1.store(synced, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn set(&self, t: Timestamp) {
+        *lock(&self.0) = t;
+    }
+
+    pub fn advance(&self, d: Duration) {
+        let mut g = lock(&self.0);
+        *g = g.checked_add(d).unwrap_or(Timestamp::MAX);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Timestamp {
+        *lock(&self.0)
+    }
+
+    fn synced(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}

@@ -8,7 +8,7 @@ use common::Core;
 use common::feeds::{ui, wait_until};
 use common::github::{self, commit};
 use jiff::Timestamp;
-use picket_core::modules::download::testkit::TestServer;
+use picket_provider_sdk::testkit::TestServer;
 use reqwest::{Method, StatusCode};
 use serde_json::json;
 
@@ -17,7 +17,7 @@ async fn core_with(srv: &TestServer) -> Core {
         Some(json!({"web": {"tls": "off"}})),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(srv),
             ..Default::default()
         },
     )

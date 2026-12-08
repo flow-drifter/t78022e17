@@ -2127,6 +2127,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "jiff",
+ "picket-provider-sdk",
  "rand 0.10.4",
  "rustls-pki-types",
  "schemars",
@@ -2194,7 +2195,12 @@ dependencies = [
  "picket-bundle",
  "picket-download",
  "picket-download-alphamountain",
+ "picket-download-github",
+ "picket-download-http",
  "picket-lookup",
+ "picket-lookup-dns",
+ "picket-lookup-http-json",
+ "picket-provider-sdk",
  "picket-proxy",
  "picket-rules",
  "picket-schedule",
@@ -2240,6 +2246,7 @@ dependencies = [
  "libfuzzer-sys",
  "picket-api",
  "picket-core",
+ "picket-provider-sdk",
  "serde",
  "serde_json",
  "tempfile",
@@ -2252,41 +2259,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.23.1",
- "blake3",
- "bytes",
- "flate2",
  "futures-util",
- "hex",
  "hickory-resolver",
  "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "jiff",
- "percent-encoding",
  "picket-api",
- "picket-lookup",
+ "picket-provider-sdk",
  "picket-proxy",
- "picket-rules",
- "picket-schedule",
- "rand 0.10.4",
- "rcgen",
- "regex",
  "reqwest",
  "rustls",
  "rustls-pki-types",
  "schemars",
  "serde",
  "serde_json",
- "sha1 0.11.0",
- "sha2",
- "thiserror",
  "tokio",
- "tokio-rustls",
- "tokio-util",
  "tower",
- "tracing",
  "url",
 ]
 
@@ -2298,12 +2284,57 @@ dependencies = [
  "async-trait",
  "http",
  "jiff",
- "picket-download",
+ "picket-provider-sdk",
  "schemars",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "url",
+]
+
+[[package]]
+name = "picket-download-github"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "hex",
+ "http",
+ "jiff",
+ "percent-encoding",
+ "picket-provider-sdk",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "picket-download-http"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bytes",
+ "flate2",
+ "hex",
+ "http",
+ "jiff",
+ "picket-provider-sdk",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
  "url",
 ]
 
@@ -2314,22 +2345,87 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
- "croner",
  "futures-util",
- "http",
- "ipnet",
  "jiff",
- "percent-encoding",
  "picket-api",
- "picket-wire",
+ "picket-provider-sdk",
  "quick_cache",
  "rand 0.10.4",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "picket-lookup-dns"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ipnet",
+ "picket-provider-sdk",
+ "picket-wire",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "picket-lookup-http-json"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "http",
+ "jiff",
+ "percent-encoding",
+ "picket-provider-sdk",
  "schemars",
  "serde",
  "serde_json",
  "serde_json_path",
  "thiserror",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "picket-provider-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bytes",
+ "croner",
+ "flate2",
+ "futures-util",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "percent-encoding",
+ "rand 0.10.4",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "rustls",
+ "rustls-pki-types",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
  "tokio-util",
  "url",
 ]
@@ -2372,6 +2468,7 @@ dependencies = [
 name = "picket-schedule"
 version = "0.1.0"
 dependencies = [
+ "picket-provider-sdk",
  "schemars",
  "serde",
 ]

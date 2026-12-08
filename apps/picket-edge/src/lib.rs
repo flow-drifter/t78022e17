@@ -41,6 +41,7 @@ pub mod identity;
 pub mod local_config;
 pub mod logs;
 pub mod metrics;
+pub mod modules;
 pub mod neighbours;
 pub mod oom;
 pub mod paths;

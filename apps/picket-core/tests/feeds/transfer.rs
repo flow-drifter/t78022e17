@@ -11,7 +11,7 @@ use common::{Core, client};
 use jiff::Timestamp;
 use picket_core::config::model::FeedFormat;
 use picket_core::feeds::sqs::PausePoint;
-use picket_core::modules::download::testkit::{Reply, Seen, TestServer};
+use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -22,7 +22,9 @@ async fn core_with(srv: Option<&TestServer>) -> Core {
         Some(json!({"web": {"tls": "off"}})),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-            feed_http: srv.map(|s| s.http_options()).unwrap_or_default(),
+            feed_http: srv
+                .map(picket_download::testkit::http_options)
+                .unwrap_or_default(),
             ..Default::default()
         },
     )
@@ -1553,7 +1555,7 @@ async fn waiting_imports_are_bounded_in_bytes() {
         Some(json!({"web": {"tls": "off"}, "feeds": {"max_download_mib": 1}})),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(&srv),
             ..Default::default()
         },
     )

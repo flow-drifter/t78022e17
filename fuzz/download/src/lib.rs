@@ -1,4 +1,4 @@
-use picket_download::http::archive::{self, Format, Limits};
+use picket_download_http::archive::{self, Format, Limits};
 
 pub fn exercise(bytes: &[u8], format: Format) {
     let limits = Limits {

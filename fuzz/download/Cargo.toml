@@ -12,7 +12,7 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
-picket-download = { path = "../../crates/picket-download" }
+picket-download-http = { path = "../../providers/download/http" }
 
 [[bin]]
 name = "gzip"

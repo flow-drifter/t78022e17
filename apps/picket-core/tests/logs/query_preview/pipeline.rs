@@ -11,7 +11,7 @@ use hickory_proto::rr::{
 use picket_edge::dns::{filter::ActiveBundles, pipeline, runtime::DnsRuntime};
 use picket_edge::edge::ActiveState;
 use picket_edge::service;
-use picket_lookup::{Answer, Registry, Verdict, testkit::ScriptedModule};
+use picket_lookup::{Answer, Verdict, testkit::ScriptedModule};
 use picket_wire::answer::{SentQuery, check_answer};
 use serde_json::json;
 use tokio::net::UdpSocket;
@@ -108,7 +108,7 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
             })
         })
     });
-    let mut registry = Registry::builtin();
+    let mut registry = picket_core::modules::lookup::builtin();
     registry.insert(module.clone());
     let dir = tempfile::tempdir().unwrap();
     let running = service::start(

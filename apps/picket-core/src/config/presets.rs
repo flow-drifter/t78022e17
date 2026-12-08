@@ -14,10 +14,10 @@
 //! Sources: Cloudflare's 1.1.1.1 docs (DoT `one.one.one.one`, DoH `cloudflare-dns.com`
 //! `/dns-query`), Quad9's service addresses (`dns.quad9.net`, DoH `/dns-query`) and NextDNS's
 //! anycast resolvers (DoT `<profile>.dns.nextdns.io`, DoH `dns.nextdns.io/<profile>`). The
-//! `dns` lookup module's presets name the same services (`crates/picket-lookup/src/modules/dns`).
+//! `dns` lookup module's presets name the same services (`providers/lookup/dns`).
 
 use anyhow::{Context as _, bail};
-use picket_lookup::modules::dns::presets::Encrypted;
+use picket_lookup_dns::presets::Encrypted;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -93,12 +93,12 @@ const CLOUDFLARE: Service = Service {
 const QUAD9: Service = Service {
     id: "quad9",
     title: "Quad9",
-    addrs: picket_lookup::modules::dns::presets::QUAD9_SERVERS,
+    addrs: picket_lookup_dns::presets::QUAD9_SERVERS,
 };
 const NEXTDNS: Service = Service {
     id: "nextdns",
     title: "NextDNS",
-    addrs: picket_lookup::modules::dns::presets::NEXTDNS_SERVERS,
+    addrs: picket_lookup_dns::presets::NEXTDNS_SERVERS,
 };
 
 /// `cloudflare` and `quad9` upstream parameters.
@@ -240,12 +240,9 @@ fn endpoint(s: &Service, t: Encrypted, slot: Slot, profile: Option<&str>) -> Bui
         }
         ("nextdns", Encrypted::Dot, Some(p)) => (format!("{p}.dns.nextdns.io"), None),
         ("nextdns", Encrypted::Doh, Some(p)) => ("dns.nextdns.io".to_string(), Some(format!("/{p}"))),
-        (_, Encrypted::Dot, _) => (
-            picket_lookup::modules::dns::presets::QUAD9_TLS_HOST.to_string(),
-            None,
-        ),
+        (_, Encrypted::Dot, _) => (picket_lookup_dns::presets::QUAD9_TLS_HOST.to_string(), None),
         (_, Encrypted::Doh, _) => (
-            picket_lookup::modules::dns::presets::QUAD9_TLS_HOST.to_string(),
+            picket_lookup_dns::presets::QUAD9_TLS_HOST.to_string(),
             Some("/dns-query".to_string()),
         ),
     };

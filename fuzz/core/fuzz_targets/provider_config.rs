@@ -2,7 +2,7 @@
 //! save-time check and stored form, the provider entity, its `files`/`exclude` globs, the
 //! `github` URL forms and the `http` module's URL checks. Never panic; a config a module accepts
 //! is accepted again in its stored form; a URL `check_url` accepts is accepted again as it prints
-//! (when that still fits [`http::MAX_URL`]), under the same key, and `check_feed_url` accepts
+//! (when that still fits [`MAX_URL`]), under the same key, and `check_feed_url` accepts
 //! only such URLs, without a fragment; a pattern without a wildcard matches exactly its literal
 //! path; a glob that matches a path reaches its directories.
 #![no_main]
@@ -10,19 +10,20 @@
 use libfuzzer_sys::fuzz_target;
 use picket_core::config::model::FeedProviderDef;
 use picket_core::modules::download::{builtin, github, glob, http};
+use picket_provider_sdk::download::http::{MAX_URL, check_url, url_key};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(s) = std::str::from_utf8(data) {
         let _ = github::parse_url(s);
-        if let Ok(u) = http::check_url(s) {
+        if let Ok(u) = check_url(s) {
             // Printing can percent-encode, so the printed form may outgrow the limit.
-            if u.as_str().len() <= http::MAX_URL {
-                let again = http::check_url(u.as_str()).unwrap();
-                assert_eq!(http::url_key(&again), http::url_key(&u), "{u}");
+            if u.as_str().len() <= MAX_URL {
+                let again = check_url(u.as_str()).unwrap();
+                assert_eq!(url_key(&again), url_key(&u), "{u}");
             }
         }
         if let Ok(u) = http::check_feed_url(s) {
-            assert!(http::check_url(s).is_ok(), "{u}");
+            assert!(check_url(s).is_ok(), "{u}");
             assert!(u.fragment().is_none(), "{u}");
         }
         // A pattern and a path, one per line.

@@ -10,6 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 picket-core = { path = "../../../apps/picket-core" }
-picket-lookup.workspace = true
 reference-lookup = { path = "../reference-lookup" }
 reference-download = { path = "../reference-download" }

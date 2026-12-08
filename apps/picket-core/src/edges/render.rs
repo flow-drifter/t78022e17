@@ -1440,7 +1440,7 @@ mod tests {
         );
         m.upstream_groups.get_mut("quad9").unwrap().proxy = Some("relay".into());
         let dns = m.lookup_providers.get_mut("am-rt").unwrap();
-        dns.module = picket_lookup::modules::dns::ID.into();
+        dns.module = picket_lookup_dns::ID.into();
         dns.config = serde_json::json!({"servers": {"group": "quad9"}});
         let mut s = state();
         s.secrets.insert("relay_pw".into(), value("pw", "r-1"));
