@@ -46,15 +46,15 @@ HINT = (
 LITERAL = re.compile(
     r"//[^\n]*"
     r"|/\*"
-    r'|(?<!\w)b?r(?P<h>#*)".*?"(?P=h)'
-    r'|(?<!\w)b?"(?:[^"\\]|\\.)*"'
+    r'|(?<!\w)[bc]?r(?P<h>#*)".*?"(?P=h)'
+    r'|(?<!\w)[bc]?"(?:[^"\\]|\\.)*"'
     r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'",
     re.S,
 )
-USE = re.compile(r"\buse\b([^;]*);")
-# A run of identifiers and `::`, once the spaces around `::` are gone (`join_paths`): a path when
-# it has two or more segments (`path_segments`).
-WORDS = re.compile(r"[\w:]+")
+# The `use` keyword, not the raw identifier `r#use`.
+USE = re.compile(r"(?<![#\w])use\b([^;]*);")
+# A path's tokens; whitespace, newlines included, may stand between them (`paths`).
+TOKEN = re.compile(r"\w+|::")
 
 
 def strip(src: str) -> str:
@@ -77,12 +77,16 @@ def block_end(src: str, start: int) -> int:
     return len(src)
 
 
-def join_paths(code: str) -> str:
-    """`code` without the spaces around `::`, newlines kept (so lines still count)."""
-    for spaced in (" ::", ":: ", "\t::", "::\t"):
-        while spaced in code:
-            code = code.replace(spaced, "::")
-    return code
+def paths(code: str):
+    """Each path of two or more segments in `code`: (where it starts, its segments)."""
+    run: list[re.Match] = []
+    for t in TOKEN.finditer(code):
+        if run and not code[run[-1].end() : t.start()].strip() and (t[0] == "::") != (run[-1][0] == "::"):
+            run.append(t)
+            continue
+        yield from path_of(run)
+        run = [t]
+    yield from path_of(run)
 
 
 def path_segments(words: str) -> tuple[str, ...] | None:
@@ -90,6 +94,12 @@ def path_segments(words: str) -> tuple[str, ...] | None:
     segs = words.removeprefix("::").split("::")
     ok = len(segs) >= 2 and all(s and not s[0].isdigit() for s in segs)
     return tuple(segs) if ok else None
+
+
+def path_of(run: list[re.Match]):
+    segs = path_segments("".join(t[0] for t in run))
+    if segs:
+        yield run[0].start(), segs
 
 
 def use_bindings(tree: str) -> list[tuple[tuple[str, ...], str]]:
@@ -100,6 +110,8 @@ def use_bindings(tree: str) -> list[tuple[tuple[str, ...], str]]:
     # closes the last `{` before it; that group's prefix is the path right before the `{`.
     while (close := tree.find("}")) >= 0:
         opening = tree.rfind("{", 0, close)
+        if opening < 0:
+            break
         start = opening
         while start > 0 and (tree[start - 1].isalnum() or tree[start - 1] in "_:"):
             start -= 1
@@ -130,17 +142,29 @@ def imports_sleep(path: tuple[str, ...], name: str) -> bool:
 
 def scan_uses(code: str):
     """The imports of a sleep (position, what), the other names `use` binds, and the `use`s'
-    spans."""
-    found, aliases, spans = [], {}, []
+    spans. A `use` path may start with a name another `use` bound (`use t::sleep` after `use
+    tokio::time as t`), so the names are collected first."""
+    spans, bound = [], []
     for m in USE.finditer(code):
         spans.append(range(m.start(), m.end()))
-        for path, name in use_bindings(m.group(1)):
-            if imports_sleep(path, name):
-                what = "::".join(path) + ("::*" if name == "*" else "")
-                found.append((m.start(), f"imports `{what}`"))
-            elif name not in ("*", "_", ""):
-                aliases[name] = path
-    return found, aliases, spans
+        bound += [(m.start(), path, name) for path, name in use_bindings(m.group(1))]
+    aliases = {name: path for _, path, name in bound if name not in ("*", "_", "")}
+    found = []
+    for pos, path, name in bound:
+        full = resolve(path, aliases)
+        if imports_sleep(full, name):
+            found.append((pos, f"imports `{'::'.join(full)}{'::*' if name == '*' else ''}`"))
+    return found, {name: resolve(path, aliases) for name, path in aliases.items()}, spans
+
+
+def resolve(path: tuple[str, ...], aliases: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    """`path` with its first segment replaced by what a `use` bound it to, a few levels deep."""
+    for _ in range(8):
+        target = aliases.get(path[0]) if path else None
+        if not target or target[0] == path[0]:
+            return path
+        path = target + path[1:]
+    return path
 
 
 def names_sleep(segs: tuple[str, ...], aliases: dict[str, tuple[str, ...]]) -> str | None:
@@ -151,15 +175,12 @@ def names_sleep(segs: tuple[str, ...], aliases: dict[str, tuple[str, ...]]) -> s
 
 
 def check_source(rel: str, src: str) -> list[str]:
-    code = join_paths(strip(src))
+    code = strip(src)
     found, aliases, spans = scan_uses(code)
-    for m in WORDS.finditer(code):
-        segs = path_segments(m.group(0))
-        what = None
-        if segs and not any(m.start() in s for s in spans):
-            what = names_sleep(segs, aliases)
+    for pos, segs in paths(code):
+        what = None if any(pos in s for s in spans) else names_sleep(segs, aliases)
         if what:
-            found.append((m.start(), what))
+            found.append((pos, what))
     lines = sorted({(code.count("\n", 0, pos) + 1, what) for pos, what in found})
     return [f"{rel}:{line}: {what}" for line, what in lines]
 

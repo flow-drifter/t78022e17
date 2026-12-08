@@ -42,6 +42,17 @@ class Rejects(unittest.TestCase):
         self.assert_found("use tokio::time as t;\nfn f() { t::sleep(d); }", 2)
         self.assert_found("use tokio as tk;\nfn f() { tk::time::sleep(d); }", 2)
 
+    def test_paths_across_lines(self):
+        self.assert_found("fn f() {\n    tokio::time::\n        sleep(d);\n}", 2)
+        self.assert_found("fn f() {\n    tokio\n        ::time\n        ::sleep(d);\n}", 2)
+
+    def test_code_after_a_c_string(self):
+        self.assert_found('fn f() {\n    let _ = c"x-";\n    std::thread::sleep(d);\n    let _ = "y";\n}', 3)
+
+    def test_imports_through_an_alias(self):
+        self.assert_found("use tokio::time as t;\nuse t::sleep as nap;\nfn f() { nap(d); }", 2)
+        self.assert_found("use tokio::time as t;\nuse t::*;", 2)
+
     def test_imports(self):
         for u in [
             "use tokio::time::sleep;",
@@ -96,6 +107,11 @@ fn f() {
 }
 """
         self.assertEqual(findings(src), [])
+
+    def test_raw_identifiers_and_unbalanced_braces(self):
+        src = "fn f() -> u8 { let r#use = 1; r#use }\nfn g() { let x = 1; }\n"
+        self.assertEqual(findings(src), [])
+        self.assertEqual(check.use_bindings("a::b}, c"), [(("a", "b}"), "b}"), (("c",), "c")])
 
     def test_wait_rs_is_the_only_exemption(self):
         with tempfile.TemporaryDirectory() as d:

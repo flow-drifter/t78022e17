@@ -2723,18 +2723,20 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
             .await
             .expect("the pin check reads the row");
         // The request arrived before `reached`; the handler begins after `resumed`, once the
-        // clock has moved past `reached`.
+        // clock has moved `gap` past `reached`: the pin check's wait, as the edge sees it.
+        let gap = Duration::from_millis(20);
         let reached = tokio::time::Instant::now();
         common::wait::poll("the clock moves past the pin check's read", || async {
-            reached.elapsed() > Duration::ZERO
+            reached.elapsed() >= gap
         })
         .await;
         let resumed = tokio::time::Instant::now();
-        // As the writer decides: midway between the time since `reached` (less than since the
-        // arrival) and since `resumed` (more than since the handler's start), so it has ended
-        // counted from the arrival, though not from the handler's start.
+        // As the writer decides: `gap` / 2 past the time since `resumed` (more than since the
+        // handler's start, by more than the milliseconds the budget keeps) and so `gap` / 2 short
+        // of the time since `reached` (less than since the arrival): it has ended counted from
+        // the arrival, though not from the handler's start.
         let budget = c.state.edges.csr.clone();
-        csr.on_release_read(move || budget.set_release_within((reached.elapsed() + resumed.elapsed()) / 2));
+        csr.on_release_read(move || budget.set_release_within(resumed.elapsed() + gap / 2));
         pin.resume.notify_one();
         tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
             .await

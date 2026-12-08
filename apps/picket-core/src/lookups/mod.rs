@@ -154,17 +154,6 @@ impl Default for Lookups {
 }
 
 impl Lookups {
-    /// Provider saves that made a self-test due so far ([`selftest::SelfTests::saves`]).
-    pub fn self_test_saves(&self) -> u64 {
-        self.selftests.saves()
-    }
-
-    /// The saves the self-test scheduler's last turn had seen when it started
-    /// ([`selftest::SelfTests::turned`]).
-    pub fn self_test_turned(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.selftests.turned()
-    }
-
     pub fn new() -> Self {
         Self::with_registry(Arc::new(registry().clone()))
     }
