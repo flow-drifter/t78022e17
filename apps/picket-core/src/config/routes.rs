@@ -65,16 +65,15 @@ impl ProxyDialer {
         Ok(Some((username, password)))
     }
 
-    /// Proxy `id` as a stream route, read now.
+    /// Proxy `id` as a stream route, read now: its credentials only with the definition they
+    /// were read for, so a proxy edited meanwhile never gets them on its old endpoint.
     async fn route(&self, id: &str) -> Result<StreamRoute, String> {
-        let p = self
-            .refs
-            .load()
-            .proxies
-            .get(id)
-            .cloned()
-            .ok_or("it doesn't exist")?;
+        let now = || self.refs.load().proxies.get(id).cloned();
+        let p = now().ok_or("it doesn't exist")?;
         let credentials = self.credentials(&p).await?;
+        if now().as_ref() != Some(&p) {
+            return Err("its definition changed while its credentials were read; try again".into());
+        }
         let msg = |e: anyhow::Error| format!("{e:#}");
         Ok(match p.def.protocol {
             ProxyProtocol::Socks5 => {

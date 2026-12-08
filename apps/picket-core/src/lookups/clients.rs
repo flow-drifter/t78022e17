@@ -443,7 +443,13 @@ impl CoreDns {
                 let body = http_body_util::Limited::new(resp.into_body(), MAX_DNS);
                 let bytes = http_body_util::BodyExt::collect(body)
                     .await
-                    .map_err(|_| DnsClientError::TooLarge)?
+                    .map_err(|e| {
+                        if e.is::<http_body_util::LengthLimitError>() {
+                            DnsClientError::TooLarge
+                        } else {
+                            DnsClientError::Transport(e.to_string())
+                        }
+                    })?
                     .to_bytes();
                 Ok(bytes.to_vec())
             }
