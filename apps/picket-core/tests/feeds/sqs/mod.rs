@@ -190,16 +190,6 @@ fn handle(q: &Mutex<Queue>, s: &Seen, queue_url: &str) -> Reply {
     match s.header("x-amz-target") {
         Some("AmazonSQS.ReceiveMessage") => {
             q.receives.send_modify(|n| *n += 1);
-            if let Some(release) = q.hold_receives.clone() {
-                return Reply {
-                    status: 200,
-                    headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
-                    body: ReplyBody::Gated {
-                        chunk: bytes::Bytes::from_static(b"{\"Messages\": []}"),
-                        release,
-                    },
-                };
-            }
             if let Some(reply) = q.receive_reply.take() {
                 return reply;
             }
@@ -327,6 +317,20 @@ async fn servers_for(
     let (q2, gate) = (q.clone(), list_gate.clone());
     let srv = TestServer::start(&[SQS, LISTS], move |s: &Seen| {
         if s.host == SQS {
+            let held = q2.lock().unwrap().hold_receives.clone();
+            if let Some(release) = held
+                && s.header("x-amz-target") == Some("AmazonSQS.ReceiveMessage")
+            {
+                q2.lock().unwrap().receives.send_modify(|n| *n += 1);
+                return Reply {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
+                    body: ReplyBody::Gated {
+                        chunk: bytes::Bytes::from_static(b"{\"Messages\": []}"),
+                        release,
+                    },
+                };
+            }
             let mut reply = handle(&q2, s, queue_url);
             if s.header("x-amz-target") == Some("AmazonSQS.DeleteMessageBatch")
                 && let Some((reached, release)) = q2.lock().unwrap().hold_delete.take()

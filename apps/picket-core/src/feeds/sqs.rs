@@ -880,46 +880,7 @@ async fn record_nudges(
                 Step::Receive(messages, subscribers) => {
                     st.last_receive_at = Some(ts.clone());
                     st.receive_failing_since = None;
-                    // A provider edited or disabled since it was read keeps no nudge of this
-                    // queue's (its reload reads it again).
-                    let current = subscribers
-                        .iter()
-                        .map(|s| s.is_current(&tx))
-                        .collect::<anyhow::Result<Vec<bool>>>()?;
-                    let mut last: HashMap<usize, String> = HashMap::new();
-                    for (id, nudges, unreadable) in messages {
-                        st.last_message_at = Some(ts.clone());
-                        st.received = st.received.saturating_add(1);
-                        let hits: Vec<usize> = nudges.into_iter().filter(|i| current[*i]).collect();
-                        if hits.is_empty() {
-                            st.unmatched = st.unmatched.saturating_add(1);
-                        } else {
-                            st.matched = st.matched.saturating_add(1);
-                        }
-                        if let Some(why) = unreadable {
-                            st.unreadable = st.unreadable.saturating_add(1);
-                            st.last_unreadable = Some(why.into());
-                        }
-                        for i in hits {
-                            last.insert(i, id.clone());
-                        }
-                        recent.push_back(id);
-                    }
-                    while recent.len() > RECENT_IDS {
-                        recent.pop_front();
-                    }
-                    for (i, message) in last {
-                        let p = &subscribers[i].provider;
-                        super::store::ensure_provider_state(&tx, p)?;
-                        // The nudge is durable before the batch is deleted (feed-scheduling.md §7).
-                        tx.execute(
-                            "UPDATE feed_provider_state SET nudged_at = ?2, due_cause = 'sqs',
-                                 last_nudge_at = ?2, last_nudge_message = ?3
-                             WHERE provider_id = ?1",
-                            rusqlite::params![p, nudged_at, message],
-                        )?;
-                        nudged.push(p.clone());
-                    }
+                    nudged = record_messages(&tx, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)?;
                     None
                 }
                 Step::ReceiveFailed(e) => {
@@ -979,6 +940,61 @@ async fn record_nudges(
             (Recorded::Failed, vec![])
         }
     }
+}
+
+/// Counts newly received messages in the queue's state and records the nudges of the subscribers
+/// they matched that are still current; returns those providers.
+fn record_messages(
+    tx: &rusqlite::Transaction<'_>,
+    st: &mut QueueState,
+    recent: &mut VecDeque<String>,
+    messages: Vec<(String, Vec<usize>, Option<&'static str>)>,
+    subscribers: &[Subscriber],
+    ts: &str,
+    nudged_at: &str,
+) -> anyhow::Result<Vec<String>> {
+    // A provider edited or disabled since it was read keeps no nudge of this queue's (its
+    // reload reads it again).
+    let current = subscribers
+        .iter()
+        .map(|s| s.is_current(tx))
+        .collect::<anyhow::Result<Vec<bool>>>()?;
+    let mut last: HashMap<usize, String> = HashMap::new();
+    for (id, nudges, unreadable) in messages {
+        st.last_message_at = Some(ts.to_owned());
+        st.received = st.received.saturating_add(1);
+        let hits: Vec<usize> = nudges.into_iter().filter(|i| current[*i]).collect();
+        if hits.is_empty() {
+            st.unmatched = st.unmatched.saturating_add(1);
+        } else {
+            st.matched = st.matched.saturating_add(1);
+        }
+        if let Some(why) = unreadable {
+            st.unreadable = st.unreadable.saturating_add(1);
+            st.last_unreadable = Some(why.into());
+        }
+        for i in hits {
+            last.insert(i, id.clone());
+        }
+        recent.push_back(id);
+    }
+    while recent.len() > RECENT_IDS {
+        recent.pop_front();
+    }
+    let mut nudged = Vec::with_capacity(last.len());
+    for (i, message) in last {
+        let p = &subscribers[i].provider;
+        super::store::ensure_provider_state(tx, p)?;
+        // The nudge is durable before the batch is deleted (feed-scheduling.md §7).
+        tx.execute(
+            "UPDATE feed_provider_state SET nudged_at = ?2, due_cause = 'sqs',
+                 last_nudge_at = ?2, last_nudge_message = ?3
+             WHERE provider_id = ?1",
+            rusqlite::params![p, nudged_at, message],
+        )?;
+        nudged.push(p.clone());
+    }
+    Ok(nudged)
 }
 
 /// Matches the messages not seen before against the subscribers, and records them before any

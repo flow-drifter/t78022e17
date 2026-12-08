@@ -360,14 +360,14 @@ function QueuePicker({ id, value, onChange, disabled }: Readonly<{ id: string; v
   );
 }
 
+/** The trigger's `queue` field as a queue picker. */
+const queueOverride: FieldOverride = ({ id, value, onChange, disabled }) => (
+  <QueuePicker id={id} value={typeof value === "string" ? value : ""} onChange={onChange} disabled={disabled} />
+);
+const TRIGGER_OVERRIDES: Record<string, FieldOverride> = { queue: queueOverride };
+
 /** When the provider is checked: the trigger, from core's schema, with what each kind means. */
 export function ProviderTrigger({ api }: { api: ProviderForm }) {
-  const overrides = React.useMemo<Record<string, FieldOverride>>(
-    () => ({
-      queue: ({ id, value, onChange, disabled }) => <QueuePicker id={id} value={typeof value === "string" ? value : ""} onChange={onChange} disabled={disabled} />,
-    }),
-    [],
-  );
   return (
     <FormSection
       title="When it is checked"
@@ -378,7 +378,7 @@ export function ProviderTrigger({ api }: { api: ProviderForm }) {
     >
       <OriginNote api={api} path="trigger" name="When it is checked">
         <WithSecretFields>
-          <SchemaForm schema={TRIGGER_SCHEMA} root={openapiRoot} value={api.v.trigger ?? { kind: "dynamic" }} onChange={(t) => api.set("trigger", t)} overrides={overrides} idPrefix="trigger" />
+          <SchemaForm schema={TRIGGER_SCHEMA} root={openapiRoot} value={api.v.trigger ?? { kind: "dynamic" }} onChange={(t) => api.set("trigger", t)} overrides={TRIGGER_OVERRIDES} idPrefix="trigger" />
         </WithSecretFields>
       </OriginNote>
       <Explain>

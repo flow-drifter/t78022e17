@@ -61,14 +61,15 @@ export function secretUsers(feedProviders: { id?: string | null; name?: string |
   for (const p of feedProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Feed provider", id: p.id ?? "", label: p.name || p.id || "" });
   for (const q of queues) for (const n of secretRefs([q.access_key_id, q.secret_access_key])) add(n, { kind: "SQS queue", id: q.id, label: q.name || q.id });
   for (const p of lookupProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Lookup provider", id: p.id ?? "", label: p.name || p.id || "" });
-  for (const p of proxies) {
-    const auth = p.authentication;
-    if (!auth) continue;
-    const refs = [auth.password_secret];
-    if ("username_secret" in auth) refs.push(auth.username_secret);
-    for (const n of secretRefs(refs)) add(n, { kind: "Proxy", id: p.id, label: p.name });
-  }
+  for (const p of proxies) for (const n of proxySecrets(p)) add(n, { kind: "Proxy", id: p.id, label: p.name });
   return out;
+}
+
+/** The secrets a proxy's sign-in names: its password, and its username when that is a secret. */
+function proxySecrets(p: ProxyDef): Set<string> {
+  const auth = p.authentication;
+  if (!auth) return new Set();
+  return secretRefs("username_secret" in auth ? [auth.password_secret, auth.username_secret] : [auth.password_secret]);
 }
 
 /** How a field takes a secret: always a stored secret, or typed text with a stored secret as the other choice. */
