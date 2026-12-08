@@ -648,35 +648,6 @@ keep("trial edge", edgeId);
 const perEdge = await ui("GET", `/metrics?series=trial_would_block&window=1h&edge=${encodeURIComponent(edgeId)}`);
 keep("/metrics?series=trial_would_block&edge={edge}", { status: perEdge.status, body: perEdge.json });
 
-// Config export and restore.
-const exp = await ui("GET", "/config/export");
-if (exp.status !== 200) throw new Error(`export ${exp.status} ${exp.buf.toString()}`);
-fs.writeFileSync(path.join(work, "export.json"), exp.buf);
-keep("GET /config/export headers", { "content-type": exp.headers["content-type"], "content-disposition": exp.headers["content-disposition"] });
-const doc = JSON.parse(exp.buf.toString("utf8"));
-keep("GET /config/export", doc);
-const put = await ui("PUT", "/config/export", exp.buf);
-keep("PUT /config/export", { status: put.status, body: put.json });
-const other = { ...doc, configuration: { ...doc.configuration, settings: { ...doc.configuration.settings, "lanca.zones": ["example.arpa"] } } };
-const zput = await ui("PUT", "/config/export", other);
-keep("PUT /config/export (other zones)", { status: zput.status, body: zput.json });
-const bad = await ui("PUT", "/config/export", Buffer.from("{\"format_version\": 1, \"configuration\": "));
-keep("PUT /config/export (malformed)", { status: bad.status, body: bad.json });
-const newer = await ui("PUT", "/config/export", { ...doc, format_version: 99 });
-keep("PUT /config/export (newer)", { status: newer.status, body: newer.json });
-const badref = { ...doc, configuration: { ...doc.configuration, profiles: [...doc.configuration.profiles, { ...doc.configuration.profiles.find((p) => p.id === "p1"), id: "p9", block: ["nope"] }] } };
-const bref = await ui("PUT", "/config/export", badref);
-keep("PUT /config/export (bad reference)", { status: bref.status, body: bref.json });
-// After the restore the edge's records are gone: logs are emptied.
-
-// The edge's session again (the restore may have ended it), for the rotation below.
-clearInterval(beats);
-edgeWs.close();
-edgeWs = await wsConnect(EDGE, "/v1/session", {}, edgeOpts);
-edgeWs.send(hello());
-await edgeWs.next((f) => f.type === "welcome");
-beats = setInterval(heartbeat, 3000);
-
 // --- LAN CA rotation (core.md §11, security.md §2) ---------------------------------------------
 // A managed DoT listener on the edge: its name must stay under lanca.zones.
 await ok("POST", "/listeners", { id: "lan-dot", name: "lan-dot", proto: "dot", bind: "192.168.1.1:853", tls: { managed: "dns.home.arpa" }, edges: [edgeId] });
@@ -740,8 +711,7 @@ edgeWs.close();
 await capture("/identity", "/identity (rotated)");
 await capture("/settings");
 
-// The UI events core sent (a few of each type; `restore` follows the restore above).
-await uiEvents.next((f) => f.type === "restore").catch(() => null);
+// The UI events core sent (a few of each type).
 await sleep(1500);
 const byType = {};
 for (const f of uiEvents.frames) (byType[f.type] ??= []).push(f);
