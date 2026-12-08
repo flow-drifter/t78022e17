@@ -126,6 +126,12 @@ async fn a_call_spanning_a_flush_is_dropped_and_made_again() {
     assert_ne!(generation, old);
     release.notify_one();
     s.c.state.lookups.wait_released("q9", name).await;
+    // The flush ended the attempt but not its call, which holds q9's only slot until it returns:
+    // a pass before then finds q9 full and dispatches nothing.
+    wait_for("the dropped call to end", 10, || async {
+        s.c.state.lookups.client("q9").is_some_and(|c| c.inflight() == 0)
+    })
+    .await;
     assert_eq!(
         q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue WHERE provider_id = 'q9'").await,
         1,
