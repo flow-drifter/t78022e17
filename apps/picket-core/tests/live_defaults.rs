@@ -480,3 +480,48 @@ async fn a_save_composed_from_a_read_is_refused_once_the_entity_changed() {
     let (_, e) = get(&c, &format!("/edges/{id}")).await;
     assert_eq!(e["name"], "e1");
 }
+
+/// #66: a group's route is an override no preset sets, with provenance: left out it inherits
+/// direct, a stored `null` is an explicit direct route, and a proxy id names one. A release that
+/// can't build the group's preset keeps the group with its last members and its route, never
+/// direct.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_groups_route_has_provenance_and_survives_a_preset_the_release_cant_build() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "socks5",
+        "address": "192.0.2.10:1080"}))
+    .await;
+    let group = json!({"id": "q9", "name": "Quad9", "strategy": "failover",
+        "preset": {"id": "quad9", "params": {"transport": "dot"}}, "exclude": ["v6a", "v6b"]});
+    ok(&c, Method::POST, "/upstream-groups", group.clone()).await;
+    let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
+    assert_eq!(v["effective"]["proxy"], Value::Null, "{v}");
+    assert_eq!(v["provenance"]["proxy"]["source"], "default", "inherited: {v}");
+    let mut direct = group.clone();
+    direct["proxy"] = Value::Null;
+    ok(&c, Method::PUT, "/upstream-groups/q9", direct).await;
+    let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
+    assert_eq!(v["effective"]["proxy"], Value::Null, "{v}");
+    assert_eq!(v["provenance"]["proxy"]["source"], "override", "explicit direct: {v}");
+    let mut routed = group;
+    routed["proxy"] = json!("relay");
+    ok(&c, Method::PUT, "/upstream-groups/q9", routed).await;
+    let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
+    assert_eq!(v["effective"]["proxy"], "relay", "{v}");
+    assert_eq!(v["provenance"]["proxy"]["source"], "override", "{v}");
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE upstream_groups SET preset_json = '{\"id\": \"gone\"}' WHERE id = 'q9'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let c = restarted(c).await;
+    let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
+    assert!(v["preset_problem"].is_string(), "{v}");
+    let m = c.state.config.model().await.unwrap();
+    let g = &m.upstream_groups["q9"];
+    assert_eq!(g.proxy.as_deref(), Some("relay"), "the last route, never direct");
+    assert_eq!(g.upstreams.len(), 2, "its last members");
+}

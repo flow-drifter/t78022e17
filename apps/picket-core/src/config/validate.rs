@@ -404,6 +404,7 @@ pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
         || before.trust_stores != after.trust_stores
         || before.upstream_groups != after.upstream_groups
         || before.forward_zones != after.forward_zones
+        || before.proxies != after.proxies
         || before.lookup_providers != after.lookup_providers
         || before.bundles != after.bundles
         || before.settings.default_profile != after.settings.default_profile
@@ -446,6 +447,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     proxy_rules(m, &mut o);
     trust_store_rules(m, &mut o);
     group_rules(m, &mut o);
+    group_route_rules(m, &mut o);
     edge_upstream_rules(m, &mut o);
     zone_rules(m, &mut o);
     feed_provider_rules(m, &mut o);
@@ -2246,6 +2248,99 @@ fn group_rules(m: &Model, o: &mut Out) {
     }
 }
 
+/// #66: a group's route. It names a proxy that exists, and a routed group takes only DoT and
+/// DoH members (a proxy could read and change plain answers); DoT through an HTTP(S) proxy warns
+/// (many allow CONNECT only to 443). Edges run at most [`edge_limits::ROUTED_MEMBERS`] routed
+/// members. Only edges forwarding through the group follow its route so far: core's resolver,
+/// the cross-check, the DNSSEC audit and `dns` lookup providers would connect directly, so they
+/// can't use a routed group.
+fn group_route_rules(m: &Model, o: &mut Out) {
+    let e = "upstream_group";
+    for (id, g) in &m.upstream_groups {
+        let Some(pid) = &g.proxy else { continue };
+        let Some(proxy) = m.proxies.get(pid) else {
+            o.err(
+                e,
+                id,
+                Some("proxy"),
+                "unknown_proxy",
+                "The selected proxy does not exist.".into(),
+            );
+            continue;
+        };
+        for u in g.upstreams.iter().filter_map(|u| m.upstreams.get(u)) {
+            if !u.protocol.is_encrypted() {
+                o.err(
+                    e,
+                    id,
+                    Some("proxy"),
+                    "proxied_plain_member",
+                    format!(
+                        "upstream {:?} is plain DNS; a proxied group takes DoT and DoH members only, since the proxy could read and change plain answers",
+                        u.id
+                    ),
+                );
+            } else if u.protocol == UpstreamProtocol::Dot && proxy.protocol != ProxyProtocol::Socks5 {
+                o.warn(
+                    e,
+                    id,
+                    Some("proxy"),
+                    "proxy_dot_port",
+                    format!(
+                        "DoT upstream {:?} connects to port {} through HTTP(S) proxy {pid:?}; many HTTP proxies allow CONNECT only to port 443, so DoT may be refused there while DoH works",
+                        u.id, u.port
+                    ),
+                );
+            }
+        }
+    }
+    let routed: Vec<&UpstreamGroupDef> = crate::edges::render::edge_groups(m)
+        .iter()
+        .filter_map(|g| m.upstream_groups.get(g))
+        .filter(|d| d.proxy.is_some())
+        .collect();
+    let members: usize = routed.iter().map(|g| g.upstreams.len()).sum();
+    if members > edge_limits::ROUTED_MEMBERS {
+        for g in routed {
+            o.err(
+                e,
+                &g.id,
+                Some("proxy"),
+                "too_many_routed_members",
+                format!(
+                    "edges would run {members} members of routed groups; at most {} (each has its route's own connections)",
+                    edge_limits::ROUTED_MEMBERS
+                ),
+            );
+        }
+    }
+    let routed = |g: &str| m.upstream_groups.get(g).is_some_and(|d| d.proxy.is_some());
+    let mut core_users: Vec<(&str, &str, &str, &str)> = Vec::new();
+    if let Some(g) = m.settings.resolver.group() {
+        core_users.push(("settings", "resolver", "group", g));
+    }
+    if let Some(g) = &m.settings.crosscheck.group {
+        core_users.push(("settings", "crosscheck", "group", g));
+    }
+    core_users.push(("settings", "dnssec", "group", &m.settings.dnssec.group));
+    for (id, p) in &m.lookup_providers {
+        if let Some(g) = super::shared::lookup_group(p) {
+            core_users.push(("lookup_provider", id, "config.servers", g));
+        }
+    }
+    for (entity, id, field, g) in core_users.into_iter().filter(|u| routed(u.3)) {
+        o.err(
+            entity,
+            id,
+            Some(field),
+            "routed_group_unsupported",
+            format!(
+                "upstream group {g:?} has a proxy; only edges forwarding queries follow a group's route so far, so this can't use it: choose a direct group"
+            ),
+        );
+    }
+}
+
 /// A group's preset members (#12, `net_live`): ids that fit, slots it excludes that its preset
 /// has, and upstreams of its own that aren't another group's members.
 fn owned_rules(m: &Model, o: &mut Out, id: &str, g: &UpstreamGroupDef) {
@@ -3381,6 +3476,105 @@ mod tests {
         assert!(refused(&m), "counted once it fits; twice it does not");
         m.feed_providers.get_mut("p").unwrap().stored = Some(serde_json::json!({}));
         assert!(!refused(&m));
+    }
+
+    /// #66: a routed group names a proxy that exists and takes DoT and DoH only, warning on DoT
+    /// through an HTTP(S) proxy; core's own groups and `dns` providers can't use a routed group
+    /// yet, as they would connect directly.
+    #[test]
+    fn group_routes_need_encrypted_members_and_known_proxies() {
+        use picket_api::edge_config::UpstreamProtocol as P;
+        let mut m = Model::default();
+        let up = |id: &str, protocol: P, port: u16| UpstreamDef {
+            id: id.into(),
+            name: id.into(),
+            protocol,
+            ip: "192.0.2.53".parse().unwrap(),
+            port,
+            tls_host: Some("dns.example".into()),
+            operator: Some("example".into()),
+            ..Default::default()
+        };
+        m.upstreams.insert("dot".into(), up("dot", P::Dot, 853));
+        m.upstreams.insert("doh".into(), up("doh", P::Doh, 443));
+        m.upstreams.insert("tcp".into(), up("tcp", P::Tcp, 53));
+        let proxy = |id: &str, protocol: ProxyProtocol| ProxyDef {
+            id: id.into(),
+            name: id.into(),
+            protocol,
+            tls_server_name: None,
+            address: "192.0.2.10:3128".parse().unwrap(),
+            authentication: None,
+            trust_store: None,
+        };
+        m.proxies
+            .insert("socks".into(), proxy("socks", ProxyProtocol::Socks5));
+        m.proxies
+            .insert("http".into(), proxy("http", ProxyProtocol::Http));
+        let group = |id: &str, members: &[&str], proxy: Option<&str>| UpstreamGroupDef {
+            id: id.into(),
+            name: id.into(),
+            upstreams: members.iter().map(|u| (*u).to_owned()).collect(),
+            proxy: proxy.map(str::to_owned),
+            ..Default::default()
+        };
+        let codes = |m: &Model, entity: &str, id: &str| -> Vec<(Severity, String)> {
+            let mut o = Out(Vec::new());
+            group_route_rules(m, &mut o);
+            o.0.into_iter()
+                .filter(|i| i.entity == entity && i.id == id)
+                .map(|i| (i.severity, i.code))
+                .collect()
+        };
+        m.upstream_groups
+            .insert("ok".into(), group("ok", &["dot", "doh"], Some("socks")));
+        assert_eq!(codes(&m, "upstream_group", "ok"), []);
+        m.upstream_groups.insert(
+            "http-dot".into(),
+            group("http-dot", &["dot", "doh"], Some("http")),
+        );
+        assert_eq!(
+            codes(&m, "upstream_group", "http-dot"),
+            [(Severity::Warning, "proxy_dot_port".to_owned())]
+        );
+        m.upstream_groups
+            .insert("plain".into(), group("plain", &["tcp"], Some("socks")));
+        assert_eq!(
+            codes(&m, "upstream_group", "plain"),
+            [(Severity::Error, "proxied_plain_member".to_owned())]
+        );
+        m.upstream_groups
+            .insert("gone".into(), group("gone", &["doh"], Some("missing")));
+        assert_eq!(
+            codes(&m, "upstream_group", "gone"),
+            [(Severity::Error, "unknown_proxy".to_owned())]
+        );
+        // Core's resolver, the cross-check, the DNSSEC audit and a `dns` provider ask a group
+        // themselves: a routed one is refused until they follow its route.
+        m.settings.resolver =
+            crate::settings::Resolver::Group(crate::settings::GroupRef { group: "ok".into() });
+        m.settings.crosscheck.group = Some("ok".into());
+        m.settings.dnssec.group = "ok".into();
+        m.lookup_providers.insert(
+            "lp".into(),
+            LookupProviderDef {
+                id: "lp".into(),
+                name: "lp".into(),
+                module: picket_lookup::modules::dns::ID.into(),
+                config: serde_json::json!({"servers": {"group": "ok"}}),
+                ..Default::default()
+            },
+        );
+        let refused = [(Severity::Error, "routed_group_unsupported".to_owned())];
+        for key in ["resolver", "crosscheck", "dnssec"] {
+            assert_eq!(codes(&m, "settings", key), refused, "{key}");
+        }
+        assert_eq!(codes(&m, "lookup_provider", "lp"), refused);
+        m.upstream_groups.get_mut("ok").unwrap().proxy = None;
+        for key in ["resolver", "crosscheck", "dnssec"] {
+            assert_eq!(codes(&m, "settings", key), [], "{key}");
+        }
+        assert_eq!(codes(&m, "lookup_provider", "lp"), []);
     }
 
     #[test]

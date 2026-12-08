@@ -19,6 +19,10 @@
 //!   (the query's deadline): a server that stops reading can't wedge the connection.
 //! - Each query's ID is replaced by one unique on the connection and restored in the answer, so
 //!   callers keep their own IDs (upstream queries and lookup servers alike).
+//! - A routed server (a member of a group with a proxy, #66) is dialed through the proxy's
+//!   tunnel to its configured IP, its TLS name and trust store checked inside it. A connection
+//!   opened with proxy credentials since rotated is closed before its next use. A proxy that
+//!   fails fails the connect: nothing is dialed directly.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -33,6 +37,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+use super::route::{Opened, Route};
 use super::transport::{TxError, question_matches};
 
 /// Most queries in flight per connection (edge.md §6).
@@ -86,6 +91,8 @@ struct Conn {
     /// suspect check: reply progress, not writes).
     last_rx: AtomicU64,
     closed: AtomicBool,
+    /// Through a proxy: what its tunnel was opened with.
+    opened: Option<Opened>,
 }
 
 impl Conn {
@@ -96,6 +103,7 @@ impl Conn {
             last_activity: AtomicU64::new(0),
             last_rx: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            opened: None,
         }
     }
     fn touch(&self) {
@@ -127,6 +135,8 @@ struct Backoff {
 pub struct StreamTransport {
     addr: SocketAddr,
     tls: Option<TlsTarget>,
+    /// The proxy it is dialed through; `None`: direct.
+    route: Option<Arc<Route>>,
     conn: Mutex<Option<Arc<Conn>>>,
     connect_lock: tokio::sync::Mutex<()>,
     backoff: Mutex<Backoff>,
@@ -135,9 +145,15 @@ pub struct StreamTransport {
 
 impl StreamTransport {
     pub fn new(addr: SocketAddr, tls: Option<TlsTarget>) -> Self {
+        Self::routed(addr, tls, None)
+    }
+
+    /// Dialed through `route` when one is given.
+    pub fn routed(addr: SocketAddr, tls: Option<TlsTarget>, route: Option<Arc<Route>>) -> Self {
         Self {
             addr,
             tls,
+            route,
             conn: Mutex::new(None),
             connect_lock: tokio::sync::Mutex::new(()),
             backoff: Mutex::new(Backoff {
@@ -149,7 +165,17 @@ impl StreamTransport {
     }
 
     fn current(&self) -> Option<Arc<Conn>> {
-        let g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A tunnel opened with proxy credentials since rotated isn't reused.
+        if let (Some(c), Some(r)) = (g.as_ref(), &self.route)
+            && !c.opened.as_ref().is_some_and(|o| r.is_current(o))
+        {
+            c.closed.store(true, Relaxed);
+            *g = None;
+        }
         g.as_ref().filter(|c| !c.closed.load(Relaxed)).cloned()
     }
 
@@ -178,7 +204,7 @@ impl StreamTransport {
             }
         }
         let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
-        match tokio::time::timeout_at(limit.into(), self.open()).await {
+        match tokio::time::timeout_at(limit.into(), self.open(limit)).await {
             Ok(Ok(c)) => {
                 let mut b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
                 b.next_allowed = None;
@@ -205,14 +231,30 @@ impl StreamTransport {
         b.delay = (b.delay * 2).min(BACKOFF_MAX);
     }
 
-    async fn open(&self) -> Result<Arc<Conn>, TxError> {
-        let tcp = TcpStream::connect(self.addr)
-            .await
-            .map_err(|e| TxError::Connect(crate::diag::cap(e)))?;
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort socket tuning")]
-        let _ = tcp.set_nodelay(true);
+    async fn open(&self, deadline: Instant) -> Result<Arc<Conn>, TxError> {
+        let (tcp, opened) = match &self.route {
+            None => {
+                let tcp = TcpStream::connect(self.addr)
+                    .await
+                    .map_err(|e| TxError::Connect(crate::diag::cap(e)))?;
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort socket tuning")]
+                let _ = tcp.set_nodelay(true);
+                (picket_proxy::Tunnel::from(tcp), None)
+            }
+            // The tunnel goes to the configured IP; the proxy sets TCP_NODELAY on its own hop.
+            Some(r) => {
+                let (t, o) = r
+                    .connect(picket_proxy::Destination::Address(self.addr), deadline)
+                    .await
+                    .map_err(TxError::Connect)?;
+                (t, Some(o))
+            }
+        };
         let (tx, rx) = mpsc::channel(MAX_INFLIGHT);
-        let conn = Arc::new(Conn::new(tx));
+        let conn = Arc::new(Conn {
+            opened,
+            ..Conn::new(tx)
+        });
         conn.touch();
         match &self.tls {
             None => {

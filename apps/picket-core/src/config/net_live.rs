@@ -15,6 +15,9 @@
 //!   leaves a member out by its slot (`exclude`), and adds its own upstreams (`upstreams` in
 //!   what it stores). Its effective `upstreams` are its members first, then its own.
 //! - **Overrides**: anything else it stores. Every field is a leaf.
+//! - **Route** (#66): a group's `proxy` is an override like any other: left out, it inherits
+//!   the code default (direct); stored `null` is an explicit direct route; a proxy id names
+//!   one. No preset sets it.
 
 use serde_json::{Map, Value, json};
 
@@ -34,7 +37,7 @@ impl Kind {
     fn managed(self) -> &'static [&'static str] {
         match self {
             Self::Upstream => &["id", "name", "preset", "owner", "proxy"],
-            Self::Group => &["id", "name", "preset", "members", "proxy"],
+            Self::Group => &["id", "name", "preset", "members"],
         }
     }
 

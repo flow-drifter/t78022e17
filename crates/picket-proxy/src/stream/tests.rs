@@ -40,10 +40,16 @@ fn acceptor((cert, key): (CertificateDer<'static>, PrivateKeyDer<'static>)) -> t
     tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
 }
 
-/// A client config trusting `root` alone, offering h2 (as a DoH caller's would).
-fn client(root: &CertificateDer<'static>) -> ClientConfig {
+/// Roots holding `root` alone.
+fn roots(root: &CertificateDer<'static>) -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.clone()).unwrap();
+    roots
+}
+
+/// A client config trusting `root` alone, offering h2 (as a DoH caller's would).
+fn client(root: &CertificateDer<'static>) -> ClientConfig {
+    let roots = roots(root);
     let mut cfg = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -404,11 +410,10 @@ async fn the_deadline_bounds_the_whole_handshake() {
 async fn a_timeout_counts_against_the_proxy_only_before_its_tls_finished() {
     let (cert, key) = cert(&["proxy.test"]);
     let root = cert.clone();
-    let tls_config = client(&root);
     let route = |addr: SocketAddr, credentials: Option<(&str, &str)>| {
         HttpConnect::new(
             addr,
-            Some(ProxyTls::new(Some("proxy.test"), &tls_config).unwrap()),
+            Some(ProxyTls::new(Some("proxy.test"), roots(&root)).unwrap()),
             credentials.map(|(u, p)| (u.to_owned(), p.to_owned())),
         )
         .unwrap()
@@ -565,7 +570,7 @@ async fn an_https_proxy_is_verified_against_its_own_trust_and_name_and_never_vou
         }
     });
     let route = |name: Option<&str>, root: &CertificateDer<'static>| {
-        let tls = ProxyTls::new(name, &client(root)).unwrap();
+        let tls = ProxyTls::new(name, roots(root)).unwrap();
         StreamRoute::Connect(HttpConnect::new(proxy, Some(tls), None).unwrap())
     };
     let dest_client =
@@ -610,7 +615,7 @@ async fn an_https_proxy_is_verified_against_its_own_trust_and_name_and_never_vou
         assert!(matches!(err, ProxyError::ProxyTls { .. }), "{err}");
         assert!(err.proxy_unreachable());
     }
-    assert!(ProxyTls::new(Some("127.0.0.1"), &client(&proxy_root)).is_err());
+    assert!(ProxyTls::new(Some("127.0.0.1"), roots(&proxy_root)).is_err());
 }
 
 #[test]

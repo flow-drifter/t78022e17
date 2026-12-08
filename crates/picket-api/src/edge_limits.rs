@@ -56,6 +56,9 @@ const _: () = assert!(BYPASS_MAX_DURATION_S <= crate::helper::MAX_TIMEOUT_S as u
 pub const UPSTREAMS: usize = 64;
 /// Upstreams in one group.
 pub const GROUP_UPSTREAMS: usize = 16;
+/// Members of routed upstream groups an edge runs, each its own actor with its route's own
+/// connections, breaker and counters (#66, `<upstream>@<group>` in heartbeats).
+pub const ROUTED_MEMBERS: usize = 256;
 
 // --- Edge settings ------------------------------------------------------------------------------
 

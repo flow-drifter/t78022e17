@@ -515,10 +515,10 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     }
     if want(EntityKind::UpstreamGroup) {
         let mut st =
-            conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json FROM upstream_groups")?;
+            conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json, proxy_id FROM upstream_groups")?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamGroupDef {
-                proxy: DirectConnection,
+                proxy: r.get(9)?,
                 id: r.get(0)?,
                 name: r.get(1)?,
                 strategy: parse_enum(&r.get::<_, String>(2)?),
@@ -894,12 +894,12 @@ pub fn write_network(tx: &Transaction<'_>, n: &NetworkDef) -> Result<()> {
 
 pub fn write_group(tx: &Transaction<'_>, g: &UpstreamGroupDef) -> Result<()> {
     tx.execute(
-        "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO upstream_groups(id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json, proxy_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, strategy = excluded.strategy,
             optimistic = excluded.optimistic, members_json = excluded.members_json,
             preset_json = excluded.preset_json, exclude_json = excluded.exclude_json, intent_json = excluded.intent_json,
-            owned_json = excluded.owned_json",
+            owned_json = excluded.owned_json, proxy_id = excluded.proxy_id",
         params![
             g.id,
             g.name,
@@ -909,7 +909,8 @@ pub fn write_group(tx: &Transaction<'_>, g: &UpstreamGroupDef) -> Result<()> {
             g.preset.as_ref().map(to_json).transpose()?,
             to_json(&g.exclude)?,
             to_json(&super::net_live::stored_of_group(g))?,
-            to_json(&super::net_live::owned(g))?
+            to_json(&super::net_live::owned(g))?,
+            g.proxy
         ],
     )?;
     Ok(())

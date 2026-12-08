@@ -162,3 +162,15 @@ it("keeps a typed username that reads as a reference a typed one on an unrelated
   await user.click(dialog.getByRole("button", { name: "Save proxy" }));
   await waitFor(() => expect(store.list()[0]).toMatchObject({ name: "Egress 2", authentication }));
 });
+
+it("lists the feed providers and upstream groups that use a proxy, and keeps Delete off while they do (#66)", async () => {
+  const store = entityStore("proxies", [{ id: "relay", name: "Egress", address: "192.0.2.12:1080" }]);
+  mockApi([
+    ...store.routes,
+    { method: "GET", path: "/feed-providers", body: { items: [{ id: "feeds", name: "Feeds", proxy: "relay" }] } },
+    { method: "GET", path: "/upstream-groups", body: { items: [{ id: "g", name: "Routed group", proxy: "relay", upstreams: [] }] } },
+  ]);
+  renderApp("/proxies");
+  for (const name of ["Feeds", "Routed group"]) expect(await screen.findByRole("link", { name })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+});

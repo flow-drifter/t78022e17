@@ -34,8 +34,17 @@
 //!   that generation's group (#153 §3.6, [`crate::dns::services::Services`]), it is resolved by
 //!   that group's upstreams, so a cache miss held across a config swap uses the old upstreams
 //!   throughout.
+//! - **Routes** (#66): a group with a proxy dials its members (DoT and DoH only) through it
+//!   ([`route`]). A routed member's actor is keyed by (upstream, group), so the same upstream in
+//!   two groups with different routes, or in a routed group and a direct one, has its own
+//!   connections, breaker and RTT statistics: health stays scoped to the route. A group's route
+//!   is part of its generation. A group naming a proxy the config doesn't define, or a plain
+//!   member, is refused: its queries fail, never go direct.
 
 pub mod doh;
+pub mod route;
+#[cfg(test)]
+mod route_tests;
 pub mod stream;
 pub mod tls;
 pub mod transport;
@@ -49,7 +58,9 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use picket_api::edge_config::{EdgeConfig, GroupStrategy, Upstream as UpstreamCfg, UpstreamProtocol};
+use picket_api::edge_config::{
+    EdgeConfig, GroupStrategy, Proxy, Upstream as UpstreamCfg, UpstreamGroup as GroupCfg, UpstreamProtocol,
+};
 use picket_api::session::condition_kind;
 use picket_wire::{AnswerLimits, Invalid, ScrubbedAnswer, SentQuery, WireName};
 
@@ -61,6 +72,8 @@ use transport::{Endpoint, Transport, TxError};
 /// Most upstreams and groups read from a config (README §2 Bounded).
 pub const MAX_UPSTREAMS: usize = picket_api::edge_limits::UPSTREAMS;
 pub const MAX_GROUP_SIZE: usize = picket_api::edge_limits::GROUP_UPSTREAMS;
+/// Most members of routed groups, each an actor of its own (#66).
+pub const MAX_ROUTED_MEMBERS: usize = picket_api::edge_limits::ROUTED_MEMBERS;
 /// One attempt's longest wait.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// The longest one resolution takes, retries and hedges included.
@@ -260,6 +273,8 @@ impl Drop for ProbeGuard {
 pub struct Upstream {
     pub id: Arc<str>,
     pub cfg: UpstreamCfg,
+    /// The proxy it is dialed through (its group's route); `None`: direct.
+    route: Option<Arc<route::Route>>,
     transport: Arc<Transport>,
     rtt: RttStats,
     breaker: Breaker,
@@ -268,7 +283,21 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    fn new(id: &str, cfg: &UpstreamCfg, metrics: &Metrics) -> anyhow::Result<Arc<Self>> {
+    /// `route`: the group it is a member of and that group's proxy, for a routed member.
+    fn new(
+        id: &str,
+        cfg: &UpstreamCfg,
+        metrics: &Metrics,
+        route: Option<(&str, &Arc<route::Route>)>,
+    ) -> anyhow::Result<Arc<Self>> {
+        // A routed member's counters are its route's own (#66): `<upstream>@<group>` in the
+        // heartbeat's `upstream` map, so its RTT, errors and invalid answers never mix with the
+        // same upstream reached directly or through another group.
+        let counters = match route {
+            None => metrics.upstream.get(id),
+            Some((group, _)) => metrics.upstream.get(&format!("{id}@{group}")),
+        };
+        let route = route.map(|(_, r)| Arc::clone(r));
         let ep = Endpoint {
             protocol: cfg.protocol,
             ip: cfg.ip,
@@ -281,11 +310,12 @@ impl Upstream {
         Ok(Arc::new(Self {
             id: id.into(),
             cfg: cfg.clone(),
-            transport: Transport::new(&ep)?,
+            transport: Transport::routed(&ep, route.clone())?,
+            route,
             rtt: RttStats::new(),
             breaker: Breaker::new(),
             inflight: AtomicU32::new(0),
-            counters: metrics.upstream.get(id),
+            counters,
         }))
     }
 
@@ -391,12 +421,18 @@ enum Attempt {
     Unjudged(Arc<Upstream>, Cause),
 }
 
-/// Group → its upstreams' settings (sorted by id), its `max_rrset` and its generation.
-type GroupGens = HashMap<String, (Vec<(String, UpstreamCfg)>, u32, u64)>;
+/// Group → its upstreams' settings (sorted by id), its route's proxy, its `max_rrset` and its
+/// generation.
+type GroupGens = HashMap<String, (Vec<(String, UpstreamCfg)>, Option<Proxy>, u32, u64)>;
+
+/// An upstream actor's identity: the upstream, and for a routed member its group (#66).
+type MemberKey = (String, Option<String>);
 
 /// The pool.
 pub struct UpstreamPool {
-    upstreams: ArcSwap<HashMap<String, Arc<Upstream>>>,
+    upstreams: ArcSwap<HashMap<MemberKey, Arc<Upstream>>>,
+    /// The proxies groups route through.
+    pub routes: route::Routes,
     groups: ArcSwap<HashMap<String, Arc<Group>>>,
     metrics: Arc<Metrics>,
     conditions: Arc<Conditions>,
@@ -417,6 +453,7 @@ impl UpstreamPool {
         Arc::new(Self {
             upstreams: ArcSwap::from_pointee(HashMap::new()),
             groups: ArcSwap::from_pointee(HashMap::new()),
+            routes: route::Routes::default(),
             metrics,
             conditions,
             down_since: Mutex::new(HashMap::new()),
@@ -443,8 +480,9 @@ impl UpstreamPool {
     pub fn configure(&self, cfg: &EdgeConfig) -> Vec<String> {
         let mut warnings = vec![];
         let max_rrset = cfg.limits.max_rrset_records;
+        self.routes.configure(&cfg.proxies);
         let old = self.upstreams.load_full();
-        let mut next: HashMap<String, Arc<Upstream>> = HashMap::new();
+        let mut next: HashMap<MemberKey, Arc<Upstream>> = HashMap::new();
         for (id, u) in cfg.upstreams.iter().take(MAX_UPSTREAMS) {
             if !u.protocol.is_encrypted() && !plain_allowed(u.ip) {
                 warnings.push(format!(
@@ -457,13 +495,14 @@ impl UpstreamPool {
                 warnings.push(format!("upstream {id}: port 0"));
                 continue;
             }
-            if let Some(o) = old.get(id).filter(|o| o.cfg == *u) {
-                next.insert(id.clone(), Arc::clone(o));
+            let key = (id.clone(), None);
+            if let Some(o) = old.get(&key).filter(|o| o.cfg == *u) {
+                next.insert(key, Arc::clone(o));
                 continue;
             }
-            match Upstream::new(id, u, &self.metrics) {
+            match Upstream::new(id, u, &self.metrics, None) {
                 Ok(up) => {
-                    next.insert(id.clone(), up);
+                    next.insert(key, up);
                 }
                 Err(e) => warnings.push(format!("upstream {id}: {}", crate::diag::cap_chain(&e))),
             }
@@ -471,37 +510,38 @@ impl UpstreamPool {
         let mut groups = HashMap::new();
         let mut gens = self.gens.lock().unwrap_or_else(|p| p.into_inner());
         let mut next_gens = HashMap::new();
+        let mut routed = 0usize;
         for (gid, g) in &cfg.upstream_groups {
-            let mut ups = vec![];
-            let mut bad = false;
-            for uid in g.upstreams.iter().take(MAX_GROUP_SIZE) {
-                match next.get(uid) {
-                    Some(u) => {
-                        if !ups.iter().any(|x: &Arc<Upstream>| x.id == u.id) {
-                            ups.push(Arc::clone(u));
-                        }
-                    }
+            let route = match &g.proxy {
+                None => None,
+                Some(p) => match self.routes.get(p) {
+                    Some(r) => Some(r),
                     None => {
-                        warnings.push(format!("group {gid}: upstream {uid} isn't usable"));
+                        warnings.push(format!("group {gid}: proxy {p} isn't in the config: refused"));
+                        continue;
                     }
-                }
-            }
-            let enc = ups.iter().filter(|u| u.encrypted()).count();
-            if enc != 0 && enc != ups.len() {
-                // core refuses such a group on save (core.md §2); so does the edge.
-                warnings.push(format!(
-                    "group {gid} mixes plain and encrypted upstreams: refused"
-                ));
-                bad = true;
-            }
-            if bad {
+                },
+            };
+            let Some(ups) = self.group_members(
+                gid,
+                g,
+                route.as_ref(),
+                &old,
+                &mut next,
+                &mut routed,
+                &mut warnings,
+            ) else {
                 continue;
-            }
+            };
+            let enc = ups.iter().filter(|u| u.encrypted()).count();
             let mut members: Vec<(String, UpstreamCfg)> =
                 ups.iter().map(|u| (u.id.to_string(), u.cfg.clone())).collect();
             members.sort_by(|a, b| a.0.cmp(&b.0));
+            // The route is part of the generation: answers through one proxy are never served for
+            // the group through another, or direct (the cache and coalescing keys, #66).
+            let proxy = g.proxy.as_ref().and_then(|p| cfg.proxies.get(p)).cloned();
             let generation = match gens.remove(gid) {
-                Some((m, r, generation)) if m == members && r == max_rrset => generation,
+                Some((m, p, r, generation)) if m == members && p == proxy && r == max_rrset => generation,
                 _ => self.next_gen.fetch_add(1, Relaxed),
             };
             groups.insert(
@@ -516,7 +556,7 @@ impl UpstreamPool {
                     max_rrset,
                 }),
             );
-            next_gens.insert(gid.clone(), (members, max_rrset, generation));
+            next_gens.insert(gid.clone(), (members, proxy, max_rrset, generation));
         }
         *gens = next_gens;
         drop(gens);
@@ -535,6 +575,78 @@ impl UpstreamPool {
             self.conditions.clear(condition_kind::UPSTREAM_DOWN, Some(&g));
         }
         warnings
+    }
+
+    /// Group `gid`'s members, each through `route` when it has one (made, or kept from `old`,
+    /// and added to `next`). `None` when the group is refused: an unknown member is left out, but
+    /// a plain member through a route, more routed members than [`MAX_ROUTED_MEMBERS`], or plain
+    /// and encrypted members mixed refuse it, as core does on save.
+    #[expect(clippy::too_many_arguments, reason = "the configure pass's own state")]
+    fn group_members(
+        &self,
+        gid: &str,
+        g: &GroupCfg,
+        route: Option<&Arc<route::Route>>,
+        old: &HashMap<MemberKey, Arc<Upstream>>,
+        next: &mut HashMap<MemberKey, Arc<Upstream>>,
+        routed: &mut usize,
+        warnings: &mut Vec<String>,
+    ) -> Option<Vec<Arc<Upstream>>> {
+        let mut ups: Vec<Arc<Upstream>> = vec![];
+        for uid in g.upstreams.iter().take(MAX_GROUP_SIZE) {
+            if ups.iter().any(|x| *x.id == **uid) {
+                continue;
+            }
+            let Some(direct) = next.get(&(uid.clone(), None)).cloned() else {
+                warnings.push(format!("group {gid}: upstream {uid} isn't usable"));
+                continue;
+            };
+            let Some(route) = route else {
+                ups.push(direct);
+                continue;
+            };
+            if !direct.encrypted() {
+                warnings.push(format!(
+                    "group {gid} routes plain upstream {uid} through proxy {}: refused",
+                    route.id()
+                ));
+                return None;
+            }
+            *routed += 1;
+            if *routed > MAX_ROUTED_MEMBERS {
+                warnings.push(format!(
+                    "group {gid}: more than {MAX_ROUTED_MEMBERS} members of routed groups: refused"
+                ));
+                return None;
+            }
+            let key = (uid.clone(), Some(gid.to_owned()));
+            let kept = old
+                .get(&key)
+                .filter(|o| o.cfg == direct.cfg && o.route.as_ref().is_some_and(|r| Arc::ptr_eq(r, route)));
+            let made = match kept {
+                Some(o) => Ok(Arc::clone(o)),
+                None => Upstream::new(uid, &direct.cfg, &self.metrics, Some((gid, route))),
+            };
+            match made {
+                Ok(up) => {
+                    next.insert(key, Arc::clone(&up));
+                    ups.push(up);
+                }
+                Err(e) => warnings.push(format!(
+                    "group {gid}: upstream {uid}: {}",
+                    crate::diag::cap_chain(&e)
+                )),
+            }
+        }
+        let enc = ups.iter().filter(|u| u.encrypted()).count();
+        if enc != 0 && enc != ups.len() {
+            // core refuses such a group on save (core.md §2); so does the edge.
+            warnings.push(format!(
+                "group {gid} mixes plain and encrypted upstreams: refused"
+            ));
+            return None;
+        }
+        Some(ups)
     }
 
     pub fn group(&self, id: &str) -> Option<Arc<Group>> {
@@ -851,10 +963,12 @@ impl UpstreamPool {
     pub fn status(&self) -> serde_json::Value {
         let ups = self.upstreams.load();
         let mut v: Vec<serde_json::Value> = ups
-            .values()
-            .map(|u| {
+            .iter()
+            .map(|((_, group), u)| {
                 serde_json::json!({
                     "id": &*u.id,
+                    "group": group,
+                    "proxy": u.route.as_ref().map(|r| r.id()),
                     "protocol": u.cfg.protocol,
                     "ip": u.cfg.ip,
                     "port": u.cfg.port,
@@ -864,7 +978,9 @@ impl UpstreamPool {
                 })
             })
             .collect();
-        v.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        v.sort_by(|a, b| {
+            (a["id"].as_str(), a["group"].as_str()).cmp(&(b["id"].as_str(), b["group"].as_str()))
+        });
         serde_json::Value::Array(v)
     }
 }
@@ -1001,7 +1117,7 @@ mod tests {
         }))
         .unwrap();
         assert!(pool.configure(&cfg).is_empty());
-        let u = Arc::clone(&pool.upstreams.load()["u"]);
+        let u = Arc::clone(&pool.upstreams.load()[&("u".to_owned(), None)]);
         (pool, u)
     }
 
@@ -1222,7 +1338,7 @@ mod tests {
         }))
         .unwrap();
         assert!(pool.configure(&cfg).is_empty());
-        let u = Arc::clone(&pool.upstreams.load()["u"]);
+        let u = Arc::clone(&pool.upstreams.load()[&("u".to_owned(), None)]);
         let ask = |name: &str, qtype: u16| ResolveRequest {
             qname: WireName::from_text(name).unwrap(),
             qtype,
@@ -1350,7 +1466,7 @@ mod tests {
         }))
         .unwrap();
         assert!(pool.configure(&cfg).is_empty());
-        let u = Arc::clone(&pool.upstreams.load()["u"]);
+        let u = Arc::clone(&pool.upstreams.load()[&("u".to_owned(), None)]);
         // The breaker opened long enough ago that its open time is up; no query came since.
         let past = Instant::now()
             .checked_sub(BREAKER_OPEN_MAX + Duration::from_secs(1))

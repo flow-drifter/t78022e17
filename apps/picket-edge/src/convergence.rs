@@ -16,7 +16,7 @@
 //!   is cached, so the first fetch carries no `If-None-Match`.
 //! - **Secrets** go on their own ([`Convergence::apply_secrets`]): a new envelope is fetched
 //!   (or read from `secrets/`), opened with the edge's key and its values handed to the lookup
-//!   clients, before and apart from any activation, so a rotation never waits on a bundle.
+//!   clients and the proxy routes (#66), before and apart from any activation, so a rotation never waits on a bundle.
 //! - **The config** is fetched by id only when it changed (`config/<id>.json` keeps the last 3,
 //!   as served) and goes with the targets through the [`Activator`] until the edge runs what the
 //!   manifest names, retried with backoff. `config/<id>.json` is written only when the config
@@ -640,6 +640,7 @@ pub async fn secrets_from_disk(edge: &Edge) {
     match edge.secrets.open(&id, &bytes, None) {
         Ok(held) => {
             edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+            edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
             edge.secrets.install(held);
         }
         Err(e) => {
@@ -978,6 +979,7 @@ impl Convergence {
             // ends and the next start doesn't reopen it.
             if s.held().envelope.is_some() {
                 edge.dns.lookups.set_secrets(Arc::new(BTreeMap::new()));
+                edge.dns.pool.routes.set_secrets(Arc::new(BTreeMap::new()));
             }
             s.clear();
             if !edge.state.get().secrets.is_empty() {
@@ -1048,6 +1050,7 @@ impl Convergence {
                     tracing::warn!("storing the secrets envelope: {}", crate::diag::cap_chain(&e));
                 }
                 edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+                edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
                 s.install(held);
                 s.set_in_progress(None);
                 tracing::info!("secrets {} in use", picket_api::ids::short_id(&wanted.id));

@@ -94,9 +94,10 @@ pub struct Schema {
 /// Version 30: a bundle's build row records the incarnation it belongs to and counts its build
 /// attempts, a tiering dry run records the incarnation and run it belongs to, and
 /// `config_revision` counts saved configuration changes (#148).
+/// Version 31: an upstream group records its effective route (`upstream_groups.proxy_id`, #66).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 30,
+    version: 31,
     sql: CORE_SQL,
 };
 
@@ -605,7 +606,9 @@ CREATE TABLE upstream_groups (
     preset_json TEXT,
     exclude_json TEXT,
     intent_json TEXT,
-    owned_json TEXT
+    owned_json TEXT,
+    -- Its effective route (#66): the proxy its members are dialed through, or NULL for direct.
+    proxy_id TEXT
 ) STRICT;
 
 CREATE TABLE forward_zones (

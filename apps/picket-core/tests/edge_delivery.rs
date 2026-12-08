@@ -912,3 +912,116 @@ async fn revoking_a_logged_allow_preserves_its_history() {
     }).await.unwrap();
     c.stop.cancel();
 }
+
+/// #66: the production publisher puts the credentials of the proxies an edge's groups route
+/// through in its envelope; a typed username goes as typed, even one that reads like a
+/// reference, and a referenced one as its reference. A config held over its budgets keeps its
+/// proxies' credentials, rotated ones included, after the model stops referencing them.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_credentials_reach_the_edges_that_route_through_them() {
+    use common::bundles::{build, save};
+    use picket_core::edges::publish::HeldReason;
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    for (n, v) in [("relay_user", "edge-user"), ("relay_pw", "relay-password-1"), ("zone_pw", "zone-password-1"), ("core_pw", "core-only")] {
+        assert_eq!(set_secret(&c, n, v).await, StatusCode::OK);
+    }
+    apply(&c, EntityKind::Proxy, Op::Create(json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": "192.0.2.10:3128",
+        "authentication": {"username_secret": "${secret:relay_user}", "password_secret": "${secret:relay_pw}"}}))).await;
+    apply(&c, EntityKind::Proxy, Op::Create(json!({"id": "zone-relay", "name": "Zone relay", "protocol": "socks5",
+        "address": "192.0.2.11:1080",
+        "authentication": {"username": "${secret:looks_like}", "password_secret": "${secret:zone_pw}"}}))).await;
+    apply(&c, EntityKind::Proxy, Op::Create(json!({"id": "core-relay", "name": "Core relay", "protocol": "socks5",
+        "address": "192.0.2.12:1080",
+        "authentication": {"username": "core", "password_secret": "${secret:core_pw}"}}))).await;
+    apply(&c, EntityKind::Upstream, Op::Create(json!({"id": "dot", "name": "DoT", "protocol": "dot",
+        "ip": "192.0.2.53", "port": 853, "tls_host": "dns.example", "operator": "example"}))).await;
+    apply(&c, EntityKind::UpstreamGroup, Op::Create(json!({"id": "routed", "name": "Routed", "upstreams": ["dot"],
+        "proxy": "relay"}))).await;
+    apply(&c, EntityKind::UpstreamGroup, Op::Create(json!({"id": "corp", "name": "Corp", "upstreams": ["dot"],
+        "proxy": "zone-relay"}))).await;
+    apply(&c, EntityKind::UpstreamGroup, Op::Create(json!({"id": "unused", "name": "Unused", "upstreams": ["dot"],
+        "proxy": "core-relay"}))).await;
+    apply(&c, EntityKind::ForwardZone, Op::Create(json!({"id": "corp", "zone": "corp.example", "group": "corp"}))).await;
+    let mut p = profile(&[]);
+    p["upstream_group"] = json!("routed");
+    p["forward_zones"] = json!(["corp"]);
+    apply(&c, EntityKind::Profile, Op::Create(p)).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let kp = KeyPair::generate().unwrap();
+    let (_ws, _) = a.session(hello_with_key("b1", &kp)).await;
+    assert!(eventually(|| async { opened(&a, &kp).await.is_some() }).await);
+    let (_, _, values) = opened(&a, &kp).await.unwrap();
+    for (n, v) in [("relay_user", "edge-user"), ("relay_pw", "relay-password-1"), ("zone_pw", "zone-password-1")] {
+        assert_eq!(values.get(n).map(String::as_str), Some(v), "{n}");
+    }
+    assert!(!values.contains_key("looks_like"), "a typed username is no reference");
+    assert!(!values.contains_key("core_pw"), "no edge runs the group that proxy routes");
+    let (_, _, cfg) = a.config(None).await;
+    assert_eq!(cfg["upstream_groups"]["routed"]["proxy"], "relay");
+    assert_eq!(cfg["upstream_groups"]["corp"]["proxy"], "zone-relay");
+    assert!(cfg["upstream_groups"].get("unused").is_none());
+    assert_eq!(cfg["proxies"]["relay"]["username_secret"], "${secret:relay_user}");
+    assert!(cfg["proxies"]["relay"].get("username").is_none());
+    assert_eq!(cfg["proxies"]["zone-relay"]["username"], "${secret:looks_like}");
+    assert!(cfg["proxies"]["zone-relay"].get("username_secret").is_none());
+    assert!(cfg["proxies"].get("core-relay").is_none());
+    let text = cfg.to_string();
+    for v in ["edge-user", "relay-password-1", "zone-password-1"] {
+        assert!(!text.contains(v), "{v} in the config");
+    }
+    // A config held over its budgets keeps its proxies (decision record 0131): the routes go
+    // away in the model and the proxies are deleted, and the envelope still carries the
+    // credentials the edge keeps routing with; a rotation still reaches them.
+    save(&c, "manual-block", "||blocked.example^\n").await;
+    let h = build(&c, "block-common").await.unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.edge_mem_bytes', 20971520) WHERE head_id = ?1",
+                [h],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let m = c.state.config.model().await.unwrap();
+    let mut def = m.edges.get(&a.id).unwrap().clone();
+    def.settings.bundle_budget_mib = 16;
+    apply(&c, EntityKind::Edge, Op::Update(a.id.clone(), serde_json::to_value(&def).unwrap())).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(
+        c.state.edges.publisher.served(&a.id).1.held.map(|h| h.reason),
+        Some(HeldReason::OverBudget)
+    );
+    let held_id = c.state.edges.publisher.current(&a.id).unwrap().config_id.clone();
+    for g in ["routed", "corp"] {
+        apply(&c, EntityKind::UpstreamGroup, Op::Update(g.into(), json!({"id": g, "name": g, "upstreams": ["dot"]}))).await;
+    }
+    apply(&c, EntityKind::Proxy, Op::Delete("relay".into())).await;
+    apply(&c, EntityKind::Proxy, Op::Delete("zone-relay".into())).await;
+    assert_eq!(set_secret(&c, "relay_pw", "relay-password-2").await, StatusCode::OK);
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (served, decision) = c.state.edges.publisher.served(&a.id);
+    assert_eq!(decision.held.map(|h| h.reason), Some(HeldReason::OverBudget));
+    let served = served.unwrap();
+    assert_eq!(served.config_id, held_id, "the held config runs");
+    assert!(served.config.proxies.contains_key("relay") && served.config.proxies.contains_key("zone-relay"));
+    assert!(served.missing_secrets.is_empty(), "{:?}", served.missing_secrets);
+    assert!(
+        eventually(|| async {
+            opened(&a, &kp)
+                .await
+                .is_some_and(|(_, _, v)| v.get("relay_pw").map(String::as_str) == Some("relay-password-2"))
+        })
+        .await,
+        "a held config's proxy credentials still rotate"
+    );
+    let (_, _, values) = opened(&a, &kp).await.unwrap();
+    for n in ["relay_user", "zone_pw"] {
+        assert!(values.contains_key(n), "{n} left the envelope of a held config");
+    }
+}

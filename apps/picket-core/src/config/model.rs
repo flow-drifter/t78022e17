@@ -388,7 +388,8 @@ impl Default for TrafficAlerts {
 // Upstreams and forward zones (edge.md §6)
 
 /// Reserving the proxy field prevents API writes and portable imports from silently
-/// routing directly on consumers which cannot apply an explicit route yet.
+/// routing directly on consumers which cannot apply an explicit route: an upstream's route is
+/// its group's (#66).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirectConnection;
 
@@ -610,9 +611,12 @@ impl Default for UpstreamDef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UpstreamGroupDef {
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    pub proxy: DirectConnection,
+    /// Its route (#66): a proxy id its members' DoT and DoH connections are tunneled through,
+    /// each to the member's own IP with its own TLS name and trust store; `null` for direct (the
+    /// default). Saved, `null` is an explicit direct route and leaving it out inherits;
+    /// `GET upstream-groups/{id}/resolved` shows which. A routed group takes only DoT and DoH
+    /// members. Edges forwarding queries through the group follow it.
+    pub proxy: Option<String>,
     pub id: String,
     pub name: String,
     /// Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH). In the group's JSON:
@@ -641,7 +645,7 @@ pub struct UpstreamGroupDef {
 impl Default for UpstreamGroupDef {
     fn default() -> Self {
         Self {
-            proxy: DirectConnection,
+            proxy: None,
             id: String::new(),
             name: String::new(),
             upstreams: vec![],

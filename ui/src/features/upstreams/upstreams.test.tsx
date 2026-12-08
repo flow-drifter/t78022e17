@@ -418,6 +418,28 @@ describe("an upstream group", () => {
     expect(mutations(calls)[0]!.body).toEqual({ id: "cloudflare", name: "Cloudflare", preset: { id: "cloudflare", params: {} }, strategy: "failover", upstreams: ["q9-doh"], exclude: ["dot-v6a", "dot-v6b"] });
   });
 
+  it("takes a route through a saved proxy, warns about DNS over TLS through an HTTP proxy, and sends it as set here (#66)", async () => {
+    const user = userEvent.setup();
+    const { calls } = core([{ method: "GET", path: "/proxies", body: page([{ id: "relay", name: "Relay", protocol: "http", address: "192.0.2.12:3128" }]) }]);
+    renderApp("/upstream-groups/cloudflare");
+    const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
+    await within(form).findByRole("list", { name: "Members from the preset" }, T);
+    // Inherited: direct, from Picket's defaults.
+    const route = within(form).getByRole("button", { name: "Route" });
+    expect(route).toHaveTextContent("Direct connection (no proxy)");
+    await user.click(route);
+    const picker = within(await screen.findByRole("dialog", { name: "Choose a proxy" }, T));
+    await user.type(picker.getByLabelText("Search proxies"), "rel");
+    await user.click(picker.getByRole("button", { name: /Relay/ }));
+    expect(within(form).getByRole("button", { name: "Route" })).toHaveTextContent("Relay");
+    // Its members are DNS over TLS: an HTTP proxy may refuse port 853.
+    expect(await within(form).findByText(/may be refused through this proxy while DNS over HTTPS works/, {}, T)).toBeInTheDocument();
+    expect(within(form).getByText(/nothing connects directly instead/)).toBeInTheDocument();
+    await user.click(within(form).getByRole("button", { name: "Save upstream group" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ id: "cloudflare", proxy: "relay" });
+  });
+
   it("warns that removing the preset takes its members with it, and changes it after a preview (#12)", async () => {
     const user = userEvent.setup();
     const { calls } = core();

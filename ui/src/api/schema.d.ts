@@ -10162,6 +10162,15 @@ export interface components {
              * @default null
              */
             preset?: unknown;
+            /**
+             * @description Its route (#66): a proxy id its members' DoT and DoH connections are tunneled through,
+             *     each to the member's own IP with its own TLS name and trust store; `null` for direct (the
+             *     default). Saved, `null` is an explicit direct route and leaving it out inherits;
+             *     `GET upstream-groups/{id}/resolved` shows which. A routed group takes only DoT and DoH
+             *     members. Edges forwarding queries through the group follow it.
+             * @default null
+             */
+            proxy?: string | null;
             /** @default fastest */
             strategy?: components["schemas"]["GroupStrategy"];
             /**

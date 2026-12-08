@@ -210,8 +210,10 @@ impl AsyncWrite for Tunnel {
 }
 
 /// The TLS hop to an HTTPS proxy: its certificate's DNS name, if configured (else the IP
-/// [`HttpConnect`] dials is verified), and the client config built from the proxy's trust store
-/// (or the public roots). ALPN is always `http/1.1`: CONNECT is an HTTP/1.1 request.
+/// [`HttpConnect`] dials is verified), and the roots of the proxy's own trust store (or the public
+/// roots). The client config is built here, so the proxy hop always verifies the proxy's
+/// certificate against those roots and never presents a client certificate. ALPN is always
+/// `http/1.1`: CONNECT is an HTTP/1.1 request.
 #[derive(Clone)]
 pub struct ProxyTls {
     name: Option<ServerName<'static>>,
@@ -228,8 +230,8 @@ impl fmt::Debug for ProxyTls {
 
 impl ProxyTls {
     /// `tls_name`: the DNS name on the proxy's certificate (sent as SNI, never looked up); `None`
-    /// to verify the IP the proxy is dialed at.
-    pub fn new(tls_name: Option<&str>, config: &ClientConfig) -> anyhow::Result<Self> {
+    /// to verify the IP the proxy is dialed at. `roots`: what vouches for the proxy's certificate.
+    pub fn new(tls_name: Option<&str>, roots: rustls::RootCertStore) -> anyhow::Result<Self> {
         let name = match tls_name {
             Some(n) => {
                 anyhow::ensure!(
@@ -242,7 +244,11 @@ impl ProxyTls {
             }
             None => None,
         };
-        let mut config = config.clone();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             name,

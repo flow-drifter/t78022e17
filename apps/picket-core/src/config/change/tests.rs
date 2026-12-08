@@ -209,6 +209,21 @@ fn delete_refusals_take_precedence_in_order() {
         matches!(e, CoreError::Conflict(ref s) if s.contains("feed providers p")),
         "{e}"
     );
+    // #66: a group's route is named too.
+    m.upstream_groups.insert(
+        "g".into(),
+        crate::config::model::UpstreamGroupDef {
+            id: "g".into(),
+            proxy: Some("relay".into()),
+            ..Default::default()
+        },
+    );
+    let e = check_delete::<proxy::Proxy>(&m, "relay").unwrap_err();
+    assert!(
+        matches!(e, CoreError::Conflict(ref s) if s.contains("feed providers p") && s.contains("upstream groups g")),
+        "{e}"
+    );
+    m.upstream_groups.remove("g");
     // A system feed provider is refused as one before its feeds are counted.
     m.feed_providers.get_mut("p").unwrap().system = true;
     m.feeds.insert(

@@ -1,0 +1,304 @@
+//! Proxy routes (#66; decision record 0210): the named proxies the edge's config routes upstream
+//! groups through, each built from its definition and the credentials the secrets envelope holds.
+//!
+//! - A routed member holds its proxy's [`Route`]. A config that changes the proxy's definition
+//!   makes a new `Route`, so the members through it are made again with new connections
+//!   ([`super::UpstreamPool::configure`]).
+//! - Credentials resolve against the edge's secrets envelope, which arrives on its own channel
+//!   ([`Routes::set_secrets`]): a rotation rebuilds the route's connector in place. A connection
+//!   opened with the old credentials is closed before its next use ([`Route::is_current`]), and
+//!   the next one authenticates with the new.
+//! - A proxy whose credentials can't be resolved (a secret with no value) fails every connection
+//!   through it. Nothing falls back to a direct connection.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use arc_swap::ArcSwap;
+use picket_api::edge_config::{Proxy, ProxyProtocol};
+use picket_proxy::{Destination, HttpConnect, ProxyTls, Socks5, StreamRoute, Tunnel};
+
+/// A route's connector, built from its definition and resolved credentials.
+pub struct Connector {
+    credentials: Result<Option<(String, String)>, String>,
+    route: Result<StreamRoute, String>,
+}
+
+/// The connector a tunnel was opened with ([`Route::is_current`]).
+#[derive(Clone)]
+pub struct Opened(Arc<Connector>);
+
+/// One named proxy as the edge reaches it now.
+pub struct Route {
+    id: Arc<str>,
+    def: Proxy,
+    connector: ArcSwap<Connector>,
+}
+
+impl Route {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Opens a tunnel to `destination` by `deadline`, with what it was opened with.
+    pub async fn connect(
+        &self,
+        destination: Destination<'_>,
+        deadline: Instant,
+    ) -> Result<(Tunnel, Opened), String> {
+        let connector = self.connector.load_full();
+        let route = connector
+            .route
+            .as_ref()
+            .map_err(|e| format!("proxy {}: {e}", self.id))?;
+        let tunnel = route
+            .connect(destination, deadline)
+            .await
+            .map_err(|e| format!("proxy {}: {e}", self.id))?;
+        Ok((tunnel, Opened(connector)))
+    }
+
+    /// Whether a tunnel opened with `opened` still has the route's credentials: one opened
+    /// before a rotation isn't reused.
+    pub fn is_current(&self, opened: &Opened) -> bool {
+        Arc::ptr_eq(&self.connector.load(), &opened.0)
+    }
+
+    /// Rebuilds the connector when its credentials resolve to other values than before.
+    fn rotate(&self, secrets: &BTreeMap<String, String>) {
+        let credentials = credentials(&self.def, secrets);
+        if self.connector.load().credentials != credentials {
+            self.connector.store(Arc::new(connector(&self.def, credentials)));
+        }
+    }
+}
+
+/// The routes of the config in force.
+#[derive(Default)]
+pub struct Routes {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    routes: HashMap<String, Arc<Route>>,
+    secrets: Arc<BTreeMap<String, String>>,
+}
+
+impl Routes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The route of proxy `id` in the config in force.
+    pub fn get(&self, id: &str) -> Option<Arc<Route>> {
+        self.lock().routes.get(id).cloned()
+    }
+
+    /// Applies a config's proxies: a proxy whose definition is unchanged keeps its route; an
+    /// edited one gets a new route, and one no longer listed is dropped.
+    pub fn configure(&self, proxies: &BTreeMap<String, Proxy>) {
+        let mut g = self.lock();
+        let secrets = Arc::clone(&g.secrets);
+        let mut next = HashMap::new();
+        for (id, def) in proxies {
+            let route = match g.routes.remove(id) {
+                Some(r) if r.def == *def => r,
+                _ => Arc::new(Route {
+                    id: id.as_str().into(),
+                    def: def.clone(),
+                    connector: ArcSwap::from_pointee(connector(def, credentials(def, &secrets))),
+                }),
+            };
+            next.insert(id.clone(), route);
+        }
+        g.routes = next;
+    }
+
+    /// Sets the secret values credentials resolve against (the edge's envelope): a route whose
+    /// credentials change gets a new connector.
+    pub fn set_secrets(&self, values: Arc<BTreeMap<String, String>>) {
+        let mut g = self.lock();
+        for r in g.routes.values() {
+            r.rotate(&values);
+        }
+        g.secrets = values;
+    }
+}
+
+/// A `${secret:name}` reference resolved against `secrets`.
+fn secret(field: &str, value: &str, secrets: &BTreeMap<String, String>) -> Result<String, String> {
+    let name = value
+        .strip_prefix(picket_lookup::secrets::SECRET_PREFIX)
+        .and_then(|t| t.strip_suffix('}'))
+        .ok_or_else(|| format!("its {field} must be a secret reference"))?;
+    secrets
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("its {field} secret {name:?} has no value on this edge"))
+}
+
+/// The proxy's credentials: a typed username as it is, a referenced one and the password
+/// resolved.
+fn credentials(
+    proxy: &Proxy,
+    secrets: &BTreeMap<String, String>,
+) -> Result<Option<(String, String)>, String> {
+    let username = match (&proxy.username, &proxy.username_secret) {
+        (None, None) => None,
+        (Some(u), None) => Some(u.clone()),
+        (None, Some(r)) => Some(secret("username", r, secrets)?),
+        (Some(_), Some(_)) => return Err("a username is typed or a secret, never both".into()),
+    };
+    match (username, &proxy.password) {
+        (None, None) => Ok(None),
+        (Some(u), Some(p)) => Ok(Some((u, secret("password", p, secrets)?))),
+        _ => Err("a username needs a password, and a password a username".into()),
+    }
+}
+
+fn connector(p: &Proxy, credentials: Result<Option<(String, String)>, String>) -> Connector {
+    Connector {
+        route: credentials.clone().and_then(|c| stream_route(p, c)),
+        credentials,
+    }
+}
+
+fn stream_route(p: &Proxy, credentials: Option<(String, String)>) -> Result<StreamRoute, String> {
+    let cap = |e: anyhow::Error| crate::diag::cap_chain(&e);
+    match p.protocol {
+        ProxyProtocol::Socks5 => Socks5::new(p.address, credentials)
+            .map(StreamRoute::Socks5)
+            .map_err(cap),
+        ProxyProtocol::Http => HttpConnect::new(p.address, None, credentials)
+            .map(StreamRoute::Connect)
+            .map_err(cap),
+        ProxyProtocol::Https => {
+            let roots = super::tls::roots(p.trust_store.as_deref(), p.mozilla_roots).map_err(cap)?;
+            let tls = ProxyTls::new(p.tls_server_name.as_deref(), roots).map_err(cap)?;
+            HttpConnect::new(p.address, Some(tls), credentials)
+                .map(StreamRoute::Connect)
+                .map_err(cap)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxies(json: serde_json::Value) -> BTreeMap<String, Proxy> {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn built(r: &Route) -> bool {
+        r.connector.load().route.is_ok()
+    }
+
+    #[test]
+    fn edits_make_a_new_route_and_rotations_rebuild_it_in_place() {
+        let routes = Routes::default();
+        routes.configure(&proxies(serde_json::json!({
+            "p": {"protocol": "http", "address": "127.0.0.1:3128",
+                  "username": "u", "password": "${secret:proxy_pw}"},
+            "q": {"protocol": "socks5", "address": "127.0.0.1:1080"},
+        })));
+        let p = routes.get("p").unwrap();
+        let q = routes.get("q").unwrap();
+        assert!(!built(&p), "no value for its password yet");
+        let secrets = |v: &str| Arc::new(BTreeMap::from([("proxy_pw".to_owned(), v.to_owned())]));
+        routes.set_secrets(secrets("one"));
+        assert!(built(&p));
+        assert!(
+            Arc::ptr_eq(&routes.get("p").unwrap(), &p),
+            "a rotation keeps the route"
+        );
+        // The same values again keep the connector; a rotation replaces it, and only the
+        // rotated proxy's.
+        let (p1, q1) = (Opened(p.connector.load_full()), Opened(q.connector.load_full()));
+        routes.set_secrets(secrets("one"));
+        assert!(p.is_current(&p1));
+        routes.set_secrets(secrets("two"));
+        assert!(!p.is_current(&p1), "opened with the old password");
+        assert!(q.is_current(&q1), "an unrelated proxy keeps its connector");
+        // The same definitions again: the same routes.
+        routes.configure(&proxies(serde_json::json!({
+            "p": {"protocol": "http", "address": "127.0.0.1:3128",
+                  "username": "u", "password": "${secret:proxy_pw}"},
+            "q": {"protocol": "socks5", "address": "127.0.0.1:1080"},
+        })));
+        assert!(Arc::ptr_eq(&routes.get("p").unwrap(), &p));
+        // An edit is a new route, built with the values held; one no longer listed is gone.
+        routes.configure(&proxies(serde_json::json!({
+            "p": {"protocol": "http", "address": "127.0.0.1:3129",
+                  "username": "u", "password": "${secret:proxy_pw}"},
+        })));
+        let p2 = routes.get("p").unwrap();
+        assert!(!Arc::ptr_eq(&p2, &p));
+        assert!(built(&p2));
+        assert!(routes.get("q").is_none());
+        drop(q);
+    }
+
+    /// A typed username stays a literal, even text that reads like a reference; a referenced
+    /// one resolves against the envelope.
+    #[test]
+    fn typed_usernames_stay_literal_and_referenced_ones_resolve() {
+        let secrets = BTreeMap::from([
+            ("u".to_owned(), "from-envelope".to_owned()),
+            ("p".to_owned(), "pw".to_owned()),
+        ]);
+        let one = |json: serde_json::Value| proxies(serde_json::json!({ "a": json }))["a"].clone();
+        let typed = one(
+            serde_json::json!({"protocol": "http", "address": "127.0.0.1:3128",
+            "username": "${secret:u}", "password": "${secret:p}"}),
+        );
+        assert_eq!(
+            credentials(&typed, &secrets).unwrap(),
+            Some(("${secret:u}".to_owned(), "pw".to_owned()))
+        );
+        let referenced = one(
+            serde_json::json!({"protocol": "http", "address": "127.0.0.1:3128",
+            "username_secret": "${secret:u}", "password": "${secret:p}"}),
+        );
+        assert_eq!(
+            credentials(&referenced, &secrets).unwrap(),
+            Some(("from-envelope".to_owned(), "pw".to_owned()))
+        );
+        let both = one(
+            serde_json::json!({"protocol": "http", "address": "127.0.0.1:3128",
+            "username": "x", "username_secret": "${secret:u}", "password": "${secret:p}"}),
+        );
+        assert!(credentials(&both, &secrets).is_err());
+        let literal_password = one(
+            serde_json::json!({"protocol": "http", "address": "127.0.0.1:3128",
+            "username": "x", "password": "pw"}),
+        );
+        assert!(
+            credentials(&literal_password, &secrets).is_err(),
+            "a password is always a reference"
+        );
+    }
+
+    /// A route whose credentials can't be resolved fails its connections, naming the proxy.
+    #[tokio::test]
+    async fn an_unresolved_credential_fails_the_connection() {
+        let routes = Routes::default();
+        routes.configure(&proxies(serde_json::json!({
+            "p": {"protocol": "socks5", "address": "127.0.0.1:1080",
+                  "username": "u", "password": "${secret:gone}"},
+        })));
+        let err = routes
+            .get("p")
+            .unwrap()
+            .connect(
+                Destination::Address("192.0.2.53:853".parse().unwrap()),
+                Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(err.starts_with("proxy p: ") && err.contains("gone"), "{err}");
+    }
+}
