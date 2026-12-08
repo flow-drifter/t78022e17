@@ -195,7 +195,7 @@ export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: E
   void qc.invalidateQueries({ queryKey: qk.issues });
   void qc.invalidateQueries({ queryKey: qk.changes });
   // Statuses derive from definitions.
-  if (!kind || kind === "feeds" || kind === "feed-providers" || kind === "proxies") {
+  if (!kind || kind === "feeds" || kind === "feed-providers" || kind === "proxies" || kind === "sqs-queues") {
     void qc.invalidateQueries({ queryKey: ["feeds"] });
     invalidateProviders(qc);
   }

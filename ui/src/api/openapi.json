@@ -824,7 +824,7 @@
               "$ref": "#/components/schemas/Duration"
             },
             "default": {},
-            "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and\n`lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+            "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and\n`lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
             "type": "object"
           },
           "evidence_per_alert": {
@@ -4809,6 +4809,7 @@
           "upstream",
           "upstream_group",
           "proxy",
+          "sqs_queue",
           "trust_store",
           "network",
           "forward_zone",
@@ -5926,7 +5927,7 @@
             "description": "The feed preset it inherits from, `{\"id\"}` (#70; feed presets take no parameters): the\npreset's `config` and `trigger` apply wherever the provider doesn't set its own, as this\nrelease ships them. Its `files` are copied once, when the preset is installed. Null for\nnone."
           },
           "proxy": {
-            "description": "Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.",
+            "description": "Shared proxy route for downloads. Omit for direct HTTPS. An `sqs` trigger's requests take\nits queue's proxy.",
             "type": [
               "string",
               "null"
@@ -5945,7 +5946,7 @@
             }
           },
           "trust_store": {
-            "description": "The trust store this provider's downloads are checked against (its certificates, beside\nMozilla's roots unless the store turns those off), through its proxy's tunnel when it has\none (SQS keeps the public roots; an HTTPS proxy's own certificate is checked against the\nproxy's trust store). Omit for the public roots (Mozilla's list).",
+            "description": "The trust store this provider's downloads are checked against (its certificates, beside\nMozilla's roots unless the store turns those off), through its proxy's tunnel when it has\none (an HTTPS proxy's own certificate is checked against the proxy's trust store). Omit for\nthe public roots (Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -13642,13 +13643,13 @@
           "sqs": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/TriggerState"
+                "$ref": "#/components/schemas/SqsSubscription"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "An `sqs` trigger: the last receive, message and error; a pending nudge."
+            "description": "An `sqs` trigger: its queue, its last nudge, and the queue's state."
           },
           "trigger": {
             "description": "`dynamic`, `cron` or `sqs`.",
@@ -14019,7 +14020,7 @@
             ]
           },
           "status": {
-            "$ref": "#/components/schemas/QueueStatus"
+            "$ref": "#/components/schemas/QueueStatus2"
           },
           "wait_ms": {
             "description": "Most recently observed admission-to-start and run durations.",
@@ -14150,7 +14151,7 @@
             ]
           },
           "status": {
-            "$ref": "#/components/schemas/QueueStatus"
+            "$ref": "#/components/schemas/QueueStatus2"
           }
         },
         "required": [
@@ -14178,6 +14179,111 @@
         "type": "string"
       },
       "QueueStatus": {
+        "description": "An SQS queue's status (feed-scheduling.md §6, §7).",
+        "properties": {
+          "alert": {
+            "description": "Its `sqs_queue_down` alert is open.",
+            "type": "boolean"
+          },
+          "delete_failing_since": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_message_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_receive_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_unreadable": {
+            "description": "Why the last unreadable message couldn't be read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matched": {
+            "description": "Messages that nudged at least one subscriber.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "polled": {
+            "description": "Core polls it: at least one subscriber is enabled.",
+            "type": "boolean"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "receive_failing_since": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "received": {
+            "description": "Messages received in all (each id once).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subscribers": {
+            "description": "The feed providers subscribed to it, enabled or not.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unmatched": {
+            "description": "Messages that nudged no subscriber (deleted all the same).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unreadable": {
+            "description": "Messages whose body (or SNS `Message`) isn't JSON: they nudge only the subscribers\nwithout `match`, and count as matched or unmatched as well.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "queue",
+          "name",
+          "subscribers",
+          "polled",
+          "received",
+          "matched",
+          "unmatched",
+          "unreadable",
+          "alert"
+        ],
+        "type": "object"
+      },
+      "QueueStatus2": {
         "properties": {
           "state": {
             "$ref": "#/components/schemas/QueueState"
@@ -16881,14 +16987,14 @@
                       "$ref": "#/components/schemas/Duration"
                     },
                     "default": {},
-                    "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and\n`lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+                    "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and\n`lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
                     "type": "object"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and\n`lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
+                "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and\n`lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
               },
               "evidence_per_alert": {
                 "anyOf": [
@@ -18021,6 +18127,126 @@
           }
         ]
       },
+      "SqsMatch": {
+        "additionalProperties": false,
+        "description": "One condition of an `sqs` trigger's `match`.",
+        "properties": {
+          "is": {
+            "description": "A comparison a selected value must pass (`== \"malware\"`, `>= 3`); omit to need only\nthat the path selects something.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "A JSONPath query into the message body (`$.list`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "SqsQueueDef": {
+        "additionalProperties": false,
+        "description": "An AWS SQS queue that feed providers subscribe to (feed-scheduling.md §7): core long-polls it\nonce, whatever the number of subscribers. The secret access key takes only a\n`${secret:name}` reference; the access key id, an identifier rather than a credential, is\ntyped or a reference.",
+        "properties": {
+          "access_key_id": {
+            "description": "An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue\nonly: 16 to 128 letters and digits, or `${secret:name}`.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "proxy": {
+            "description": "The proxy its requests go through (no direct fallback). Omit for direct HTTPS. SQS keeps\nthe public roots.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queue_url": {
+            "description": "`https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>`.",
+            "type": "string"
+          },
+          "secret_access_key": {
+            "description": "`${secret:name}`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "queue_url",
+          "access_key_id",
+          "secret_access_key"
+        ],
+        "type": "object"
+      },
+      "SqsQueueDefPage": {
+        "description": "A page of SqsQueueDef items (cursor pagination).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SqsQueueDef"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "SqsSubscription": {
+        "description": "An `sqs` trigger's subscription (feed-scheduling.md §6).",
+        "properties": {
+          "last_nudge_at": {
+            "description": "Its last nudge, and the id of the message that made it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_nudge_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queue": {
+            "description": "The SQS queue it subscribes to.",
+            "type": "string"
+          },
+          "queue_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueueStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The queue's status, its `sqs_queue_down` alert included; null when the queue doesn't\nexist."
+          }
+        },
+        "required": [
+          "queue"
+        ],
+        "type": "object"
+      },
       "StateSpan": {
         "description": "A span in which the provider wasn't checking as usual.",
         "properties": {
@@ -18762,12 +18988,8 @@
           },
           {
             "additionalProperties": false,
-            "description": "When a message arrives on an AWS SQS queue, and at least every `backstop`\n(feed-scheduling.md §7). The secret access key takes only a `${secret:name}` reference;\nthe access key id, an identifier rather than a credential, is typed or a reference.",
+            "description": "When a message on an SQS queue (an `sqs_queues` object) matches, and at least every\n`backstop` (feed-scheduling.md §7). Several providers may subscribe to one queue; core\nreads it once.",
             "properties": {
-              "access_key_id": {
-                "description": "An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue\nonly: 16 to 128 letters and digits, or `${secret:name}`.",
-                "type": "string"
-              },
               "backstop": {
                 "$ref": "#/components/schemas/Duration",
                 "default": "1h"
@@ -18776,99 +18998,29 @@
                 "const": "sqs",
                 "type": "string"
               },
+              "match": {
+                "description": "Conditions on the message body, all of which must hold for a message to nudge this\nprovider (each `{path, is}`: a JSONPath query and an optional comparison, as\n`http_json` verdicts take). An SNS notification's `Message` is matched in place of its\nenvelope. Empty: every message nudges it, one whose body isn't JSON included.",
+                "items": {
+                  "$ref": "#/components/schemas/SqsMatch"
+                },
+                "type": "array"
+              },
               "min_interval": {
                 "$ref": "#/components/schemas/Duration",
                 "default": "2m"
               },
-              "queue_url": {
-                "description": "`https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>`.",
-                "type": "string"
-              },
-              "secret_access_key": {
-                "description": "`${secret:name}`.",
+              "queue": {
+                "description": "The `sqs_queues` object's id.",
                 "type": "string"
               }
             },
             "required": [
               "kind",
-              "queue_url",
-              "access_key_id",
-              "secret_access_key"
+              "queue"
             ],
             "type": "object"
           }
         ]
-      },
-      "TriggerState": {
-        "description": "The trigger's state kept in `feed_provider_state.trigger_state_json`.",
-        "properties": {
-          "delete_failing_since": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "last_error": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "last_error_at": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "last_message_at": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "last_receive_at": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "messages": {
-            "default": 0,
-            "description": "Messages received in all.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "queue": {
-            "default": null,
-            "description": "The queue the streaks and ids are for.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "receive_failing_since": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "recent_ids": {
-            "default": [],
-            "description": "The newest message ids (at most 1000).",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "type": "object"
       },
       "TrustStoreDef": {
         "additionalProperties": false,
@@ -20426,7 +20578,7 @@
                 "feed_down",
                 "feed_stale",
                 "feed_added",
-                "feed_provider_trigger_down",
+                "sqs_queue_down",
                 "feed_provider_listing_incomplete",
                 "feed_limit_reached",
                 "feed_held",
@@ -30627,6 +30779,7 @@
                 "upstream",
                 "upstream_group",
                 "proxy",
+                "sqs_queue",
                 "trust_store",
                 "network",
                 "forward_zone",
@@ -31253,6 +31406,327 @@
         "summary": "Change settings: a partial nested object; null resets a key. Other lanca.zones rotate the LAN CA root with the rest of the patch, only together with lanca.rotate_from naming the current root's fingerprint (422 without it or with null; 409 lanca_root_changed when it is no longer the current root; 503 while core's clock isn't synchronised; 422 for names in use the new zones wouldn't cover, or any other problem; nothing changes on a refusal). The current zones, sent again, change nothing",
         "tags": [
           "settings"
+        ]
+      }
+    },
+    "/api/ui/v1/sqs-queues": {
+      "get": {
+        "operationId": "listSqsQueues",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page (default 100, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SqsQueueDefPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "List sqs queues",
+        "tags": [
+          "sqs-queues"
+        ]
+      },
+      "post": {
+        "operationId": "createSqsQueues",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SqsQueueDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Create one of the sqs queues",
+        "tags": [
+          "sqs-queues"
+        ]
+      }
+    },
+    "/api/ui/v1/sqs-queues/{id}": {
+      "delete": {
+        "operationId": "deleteSqsQueues",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Delete one of the sqs queues",
+        "tags": [
+          "sqs-queues"
+        ]
+      },
+      "get": {
+        "operationId": "getSqsQueues",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SqsQueueDef"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get one of the sqs queues",
+        "tags": [
+          "sqs-queues"
+        ]
+      },
+      "put": {
+        "operationId": "putSqsQueues",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SqsQueueDef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Outcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Replace one of the sqs queues",
+        "tags": [
+          "sqs-queues"
+        ]
+      }
+    },
+    "/api/ui/v1/sqs-queues/{id}/status": {
+      "get": {
+        "operationId": "getSqsQueueStatus",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueStatus"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "An SQS queue's subscribers, receives, message counts, errors and alert",
+        "tags": [
+          "feeds"
         ]
       }
     },

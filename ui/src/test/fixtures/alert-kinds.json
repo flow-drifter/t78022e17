@@ -1166,9 +1166,9 @@
   "keeps_evidence": false
  },
  {
-  "kind": "feed_provider_trigger_down",
-  "title": "Feed provider trigger failing",
-  "description": "A feed provider's change notifications (its SQS queue) keep failing.",
+  "kind": "sqs_queue_down",
+  "title": "SQS queue failing",
+  "description": "An SQS queue that feed providers subscribe to keeps failing to be read; each subscriber's status shows it.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1178,14 +1178,14 @@
    "overridden": false,
    "min_s": 0,
    "max_s": 604800,
-   "measures": "How long a feed provider's trigger (its SQS queue) must keep failing, counted from the first failure, before the alert is raised.",
+   "measures": "How long an SQS queue's receives or deletes must keep failing, counted from the first failure, before the alert is raised.",
    "reason": null
   },
   "boundary": null,
   "resolves": {
    "how": "condition",
    "condition": null,
-   "when": "Resolved when the provider's change notifications work again, or the provider is deleted."
+   "when": "Resolved when the queue's receives and deletes work again, or the queue is deleted or no enabled feed provider subscribes to it."
   },
   "from_query_records": false,
   "keeps_evidence": false

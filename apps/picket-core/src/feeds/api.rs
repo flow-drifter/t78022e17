@@ -1187,6 +1187,16 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::get(
+                "/sqs-queues/{id}/status",
+                "getSqsQueueStatus",
+                "An SQS queue's subscribers, receives, message counts, errors and alert",
+                "feeds",
+            )
+            .ok::<QueueStatus>(),
+            queue_status,
+        )
+        .route(
+            Op::get(
                 "/feed-providers/{id}/status",
                 "getFeedProviderStatus",
                 "A feed provider's trigger, checks, k, listing and SQS state",
@@ -1711,8 +1721,8 @@ pub struct ProviderStatus {
     pub listing: Option<ListingSummary>,
     /// An open `feed_provider_listing_incomplete`.
     pub listing_incomplete: bool,
-    /// An `sqs` trigger: the last receive, message and error; a pending nudge.
-    pub sqs: Option<super::sqs::TriggerState>,
+    /// An `sqs` trigger: its queue, its last nudge, and the queue's state.
+    pub sqs: Option<SqsSubscription>,
     pub nudged_at: Option<String>,
     /// Its selected files without a feed, by reason (A-41), from the provider's own state, not
     /// from alerts: `GET feed-providers/{id}/skipped` lists them.
@@ -1774,11 +1784,94 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
             whole: l.whole,
         }),
         listing_incomplete: incomplete,
-        sqs: matches!(p.trigger, crate::config::model::Trigger::Sqs { .. })
-            .then(|| super::sqs::status_of(st.trigger_state.as_ref()).unwrap_or_default()),
+        sqs: match p.sqs_queue() {
+            Some(q) => Some(SqsSubscription {
+                queue: q.to_owned(),
+                last_nudge_at: st.last_nudge_at.map(|t| crate::util::ts(&t)),
+                last_nudge_message: st.last_nudge_message.clone(),
+                queue_status: queue_status_of(s, q).await?,
+            }),
+            None => None,
+        },
         nudged_at: st.nudged_at.map(|t| crate::util::ts(&t)),
         skipped: super::discovery::skipped_counts(s, &id).await?,
     })
+}
+
+/// An `sqs` trigger's subscription (feed-scheduling.md §6).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct SqsSubscription {
+    /// The SQS queue it subscribes to.
+    pub queue: String,
+    /// Its last nudge, and the id of the message that made it.
+    pub last_nudge_at: Option<String>,
+    pub last_nudge_message: Option<String>,
+    /// The queue's status, its `sqs_queue_down` alert included; null when the queue doesn't
+    /// exist.
+    pub queue_status: Option<QueueStatus>,
+}
+
+/// An SQS queue's status (feed-scheduling.md §6, §7).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct QueueStatus {
+    pub queue: String,
+    pub name: String,
+    /// The feed providers subscribed to it, enabled or not.
+    pub subscribers: Vec<String>,
+    /// Core polls it: at least one subscriber is enabled.
+    pub polled: bool,
+    #[serde(flatten)]
+    pub state: super::sqs::QueueState,
+    /// Its `sqs_queue_down` alert is open.
+    pub alert: bool,
+}
+
+async fn queue_status_of(s: &SharedState, id: &str) -> ApiResult<Option<QueueStatus>> {
+    let queue = id.to_owned();
+    let read = s
+        .db
+        .read(move |c| {
+            let name: Option<String> = c
+                .query_row("SELECT name FROM sqs_queues WHERE id = ?1", [&queue], |r| r.get(0))
+                .optional()?;
+            let Some(name) = name else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let mut st = c.prepare(
+                "SELECT id, enabled FROM feed_providers
+                 WHERE json_extract(trigger_json, '$.kind') = 'sqs' AND json_extract(trigger_json, '$.queue') = ?1
+                 ORDER BY id",
+            )?;
+            let subscribers: Vec<(String, bool)> = st
+                .query_map([&queue], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let state = super::sqs::load_state(c, &queue)?.unwrap_or_default();
+            let alert: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM alerts WHERE dedupe_key = ?1 AND state = 'open')",
+                [super::sqs::alert_key(&queue)],
+                |r| r.get(0),
+            )?;
+            Ok(Some((name, subscribers, state, alert)))
+        })
+        .await?;
+    Ok(read.map(|(name, subscribers, state, alert)| QueueStatus {
+        queue: id.to_owned(),
+        name,
+        polled: subscribers.iter().any(|(_, enabled)| *enabled),
+        subscribers: subscribers.into_iter().map(|(p, _)| p).collect(),
+        state,
+        alert,
+    }))
+}
+
+async fn queue_status(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<QueueStatus>> {
+    queue_status_of(&s, &id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("no SQS queue {id:?}")))
 }
 
 async fn provider_status(
@@ -2367,7 +2460,7 @@ async fn add_by_url(
                     .find(|f| f.provider.as_deref() == Some(pid) && f.file.as_deref() == Some(http::FILE))
                     .map(|f| f.id.clone())
             };
-            let (model, _) = super::feed_config(&s).await?;
+            let (model, _, _) = super::feed_config(&s).await?;
             let existing = model.feed_providers.values().find(|p| same_url(p)).cloned();
             let had_feed = existing
                 .as_ref()

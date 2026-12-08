@@ -724,6 +724,7 @@ async fn references_and_impact_preview() {
     targets.extend(m.clients.iter().map(|c| (K::Client, c.name.clone())));
     targets.extend(m.profiles.keys().map(|i| (K::Profile, i.clone())));
     targets.extend(m.proxies.keys().map(|i| (K::Proxy, i.clone())));
+    targets.extend(m.sqs_queues.keys().map(|i| (K::SqsQueue, i.clone())));
     targets.extend(m.trust_stores.keys().map(|i| (K::TrustStore, i.clone())));
     targets.extend(m.networks.keys().map(|i| (K::Network, i.clone())));
     targets.extend(m.upstreams.keys().map(|i| (K::Upstream, i.clone())));
@@ -747,6 +748,7 @@ async fn references_and_impact_preview() {
             }
             K::Profile => cut.profiles.remove(&id).is_some(),
             K::Proxy => cut.proxies.remove(&id).is_some(),
+            K::SqsQueue => cut.sqs_queues.remove(&id).is_some(),
             K::TrustStore => cut.trust_stores.remove(&id).is_some(),
             K::Network => cut.networks.remove(&id).is_some(),
             K::Upstream => cut.upstreams.remove(&id).is_some(),

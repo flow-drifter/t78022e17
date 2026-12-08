@@ -1,11 +1,11 @@
 //! Proxies (#38): named routes for outbound connections.
 //!
-//! - **Validation.** A proxy is never deleted while a feed provider, an upstream group or a
-//!   lookup provider uses it (#66); the refusal names them.
+//! - **Validation.** A proxy is never deleted while a feed provider, an SQS queue, an upstream
+//!   group or a lookup provider uses it (#66); the refusal names them.
 //! - **Storage.** The `proxies` row.
 //! - **Sets off.** A change to how the proxy connects (address, protocol, authentication, TLS
 //!   name or trust store) gives every feed provider that uses it a new route
-//!   ([`SetOff::ProviderRoute`]).
+//!   ([`SetOff::ProviderRoute`]), and every SQS queue that uses it a new poll generation.
 
 use anyhow::Result;
 use rusqlite::Transaction;
@@ -47,6 +47,15 @@ impl Handler for Proxy {
                     .values()
                     .filter(|p| uses(&p.proxy))
                     .map(|p| p.id.as_str())
+                    .collect(),
+            ),
+            named(
+                "SQS queues",
+                before
+                    .sqs_queues
+                    .values()
+                    .filter(|q| uses(&q.proxy))
+                    .map(|q| q.id.as_str())
                     .collect(),
             ),
             named(
@@ -128,6 +137,13 @@ pub(super) fn invalidate_consumers(
         .collect::<rusqlite::Result<_>>()?;
     for id in ids {
         invalidate_provider_route(tx, &id, set_off)?;
+    }
+    let mut queues = tx.prepare("SELECT id FROM sqs_queues WHERE proxy_id = ?1")?;
+    let ids: Vec<String> = queues
+        .query_map([proxy], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in ids {
+        super::sqs_queue::new_gen(tx, &id)?;
     }
     Ok(())
 }

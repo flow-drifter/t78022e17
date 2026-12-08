@@ -276,32 +276,34 @@ function Body({ provider, st, oneFile, listsFiles }: { provider: FeedProviderDef
           )}
         </Panel>
       </div>
-      {st.sqs && (
-        <Panel title="Queue messages" description="The provider is checked on each message, and at least as often as the backstop says.">
-          <Facts
-            items={[
-              ["Queue", st.sqs.queue ? <SafeText mono>{st.sqs.queue}</SafeText> : "Not known"],
-              ["Last time the queue was read", st.sqs.last_receive_at ? <TimeAgo value={st.sqs.last_receive_at} /> : "Never"],
-              ["Last message", st.sqs.last_message_at ? <TimeAgo value={st.sqs.last_message_at} /> : "None yet"],
-              ["Messages in all", formatNumber(st.sqs.messages)],
-              [
-                "Last error",
-                st.sqs.last_error ? (
-                  <span>
-                    <SafeText>{st.sqs.last_error}</SafeText> <TimeAgo value={st.sqs.last_error_at} />
-                  </span>
-                ) : (
-                  "None"
-                ),
-              ],
-              ["Reading the queue", st.sqs.receive_failing_since ? <StatusText tone="critical">Failing since {formatTime(st.sqs.receive_failing_since)}</StatusText> : "Working"],
-              ["Deleting read messages", st.sqs.delete_failing_since ? <StatusText tone="attention">Failing since {formatTime(st.sqs.delete_failing_since)}</StatusText> : "Working"],
-              ["A check a message asked for", st.nudged_at ? <TimeAgo value={st.nudged_at} /> : "None waiting"],
-            ]}
-          />
-        </Panel>
-      )}
+      {st.sqs && <QueuePanel sub={st.sqs} nudgedAt={st.nudged_at} />}
     </div>
+  );
+}
+
+/** An `sqs` trigger's queue as this provider sees it: its own last nudge, and the queue's state and alert. */
+function QueuePanel({ sub, nudgedAt }: Readonly<{ sub: NonNullable<ProviderStatus["sqs"]>; nudgedAt: ProviderStatus["nudged_at"] }>) {
+  const q = sub.queue_status;
+  return (
+    <Panel title="Queue messages" description="The provider is checked on each queue message its conditions match, and at least as often as the backstop says.">
+      <Facts
+        items={[
+          ["Queue", <Link key="q" to="/sqs-queues" className="underline underline-offset-2"><SafeText>{q ? `${q.name} · ${q.queue}` : `${sub.queue} (not found)`}</SafeText></Link>],
+          ["Last message that matched", sub.last_nudge_at ? <span key="n"><TimeAgo value={sub.last_nudge_at} /> · <SafeText mono>{sub.last_nudge_message ?? ""}</SafeText></span> : "None yet"],
+          ["A check a message asked for", nudgedAt ? <TimeAgo value={nudgedAt} /> : "None waiting"],
+          ...(q
+            ? ([
+                ["Queue alert", q.alert ? <StatusText key="a" tone="critical">The queue can&apos;t be read</StatusText> : "None"],
+                ["Last time the queue was read", q.last_receive_at ? <TimeAgo value={q.last_receive_at} /> : "Never"],
+                ["Messages", `${formatNumber(q.received)} received · ${formatNumber(q.matched)} matched a subscriber · ${formatNumber(q.unmatched)} matched none · ${formatNumber(q.unreadable)} not JSON`],
+                ["Last error", q.last_error ? <span key="e"><SafeText>{q.last_error}</SafeText> <TimeAgo value={q.last_error_at} /></span> : "None"],
+                ["Reading the queue", q.receive_failing_since ? <StatusText tone="critical">Failing since {formatTime(q.receive_failing_since)}</StatusText> : "Working"],
+                ["Deleting read messages", q.delete_failing_since ? <StatusText tone="attention">Failing since {formatTime(q.delete_failing_since)}</StatusText> : "Working"],
+              ] satisfies [React.ReactNode, React.ReactNode][])
+            : []),
+        ]}
+      />
+    </Panel>
   );
 }
 

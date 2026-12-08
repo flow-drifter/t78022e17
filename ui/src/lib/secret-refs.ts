@@ -1,6 +1,6 @@
 // How Picket's settings refer to a stored secret (#122), kept in this one place: a field that
 // takes a secret stores a reference to it, and the UI shows the secret's name, never the syntax.
-import type { ProxyDef } from "@/api/types";
+import type { ProxyDef, SqsQueueDef } from "@/api/types";
 
 /** Core's rule for a secret's name. */
 export const SECRET_NAME = /^[a-z0-9_-]{1,64}$/;
@@ -44,21 +44,22 @@ export function secretRefs(value: unknown, out = new Set<string>()): Set<string>
   return out;
 }
 
-/** What uses a secret: a provider whose settings name it, or a proxy. */
+/** What uses a secret: a provider whose settings name it, a proxy, or an SQS queue. */
 export interface SecretUser {
-  kind: "Feed provider" | "Lookup provider" | "Proxy";
+  kind: "Feed provider" | "Lookup provider" | "Proxy" | "SQS queue";
   id: string;
   label: string;
 }
 
 /**
  * Who uses each secret, read the way core reads it before it refuses a delete: a feed provider's
- * settings and its change notifications, a lookup provider's settings, and a proxy's sign-in.
+ * settings, a lookup provider's settings, a proxy's sign-in, and an SQS queue's AWS keys.
  */
-export function secretUsers(feedProviders: { id?: string | null; name?: string | null; config?: unknown; trigger?: unknown }[], lookupProviders: { id?: string | null; name?: string | null; config?: unknown }[], proxies: ProxyDef[] = []): Map<string, SecretUser[]> {
+export function secretUsers(feedProviders: { id?: string | null; name?: string | null; config?: unknown }[], lookupProviders: { id?: string | null; name?: string | null; config?: unknown }[], proxies: ProxyDef[] = [], queues: SqsQueueDef[] = []): Map<string, SecretUser[]> {
   const out = new Map<string, SecretUser[]>();
   const add = (name: string, u: SecretUser) => out.set(name, [...(out.get(name) ?? []), u]);
-  for (const p of feedProviders) for (const n of secretRefs([p.config, p.trigger])) add(n, { kind: "Feed provider", id: p.id ?? "", label: p.name || p.id || "" });
+  for (const p of feedProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Feed provider", id: p.id ?? "", label: p.name || p.id || "" });
+  for (const q of queues) for (const n of secretRefs([q.access_key_id, q.secret_access_key])) add(n, { kind: "SQS queue", id: q.id, label: q.name || q.id });
   for (const p of lookupProviders) for (const n of secretRefs(p.config)) add(n, { kind: "Lookup provider", id: p.id ?? "", label: p.name || p.id || "" });
   for (const p of proxies) {
     const auth = p.authentication;

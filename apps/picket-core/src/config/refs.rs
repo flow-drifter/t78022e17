@@ -244,6 +244,21 @@ pub fn edges(m: &Model) -> Vec<Edge> {
             push(K::Proxy, id, "trust_store", "trust", K::TrustStore, t);
         }
     }
+    for (id, q) in &m.sqs_queues {
+        for name in q.secret_refs() {
+            push(
+                K::SqsQueue,
+                id,
+                "secret_access_key",
+                "credential",
+                K::Secret,
+                &name,
+            );
+        }
+        if let Some(proxy) = &q.proxy {
+            push(K::SqsQueue, id, "proxy", "proxy", K::Proxy, proxy);
+        }
+    }
     for (id, u) in &m.upstreams {
         if let Some(t) = &u.trust_store {
             push(K::Upstream, id, "trust_store", "trust", K::TrustStore, t);
@@ -273,6 +288,9 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         }
         if let Some(t) = &p.trust_store {
             push(K::FeedProvider, id, "trust_store", "trust", K::TrustStore, t);
+        }
+        if let Some(q) = p.sqs_queue() {
+            push(K::FeedProvider, id, "trigger.queue", "queue", K::SqsQueue, q);
         }
         for (i, f) in p.files.iter().enumerate() {
             let safety_check_against = f
@@ -379,6 +397,7 @@ pub fn name_of(m: &Model, kind: EntityKind, id: &str) -> Option<String> {
         K::Profile => m.profiles.get(id).map(|e| e.name.clone()),
         K::Upstream => m.upstreams.get(id).map(|e| e.name.clone()),
         K::Proxy => m.proxies.get(id).map(|p| p.name.clone()),
+        K::SqsQueue => m.sqs_queues.get(id).map(|q| q.name.clone()),
         K::TrustStore => m.trust_stores.get(id).map(|t| t.name.clone()),
         K::Network => super::networks::get(m, id).map(|n| n.name.clone()),
         K::UpstreamGroup => m.upstream_groups.get(id).map(|e| e.name.clone()),

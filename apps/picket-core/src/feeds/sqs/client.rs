@@ -18,7 +18,7 @@ use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
 use aws_smithy_types::body::SdkBody;
 use tracing::instrument::WithSubscriber;
 
-use super::{DELETE_BATCH, DeleteRound, MessageIds, PollOwner, SqsError, WAIT_SECONDS};
+use super::{DELETE_BATCH, DeleteRound, MessageIds, PollOwner, Received, SqsError, WAIT_SECONDS};
 use crate::modules::download::client::{HttpError, Req};
 use crate::state::SharedState;
 
@@ -30,7 +30,7 @@ const RECEIVE_REPLY_LIMIT: usize = (6 * MAX_RECEIVE_MESSAGES as usize + 1) << 20
 const MAX_MESSAGE_ID: usize = 1024;
 const MAX_RECEIPT_HANDLE: usize = 8192;
 
-/// One client per task. Each operation reads the provider's route and current credentials.
+/// One client per task. Each operation reads the queue's route and current credentials.
 pub(super) fn client(
     state: &SharedState,
     owner: Arc<PollOwner>,
@@ -46,7 +46,7 @@ pub(super) fn client(
     let credentials = provide_credentials_fn(move || {
         let (state, owner) = (state.clone(), Arc::clone(&owner));
         async move {
-            super::creds(&state, &owner.trigger)
+            super::creds(&state, &owner.queue)
                 .await
                 .map_err(CredentialsError::provider_error)
         }
@@ -115,11 +115,7 @@ impl Transport {
         let http = self
             .state
             .feeds
-            .provider_http(
-                &self.state,
-                &self.owner.provider,
-                crate::feeds::proxy::Selection::Sqs(Arc::clone(&self.owner)),
-            )
+            .queue_http(&self.state, Arc::clone(&self.owner))
             .await
             .map_err(|err| HttpError::Refused(format!("cannot build the SQS HTTP client: {err}")))?;
         let mut resp = http.send_with_redirect_limit(req, 0).await?;
@@ -166,7 +162,7 @@ fn error<E: ProvideErrorMetadata + Error + 'static>(e: SdkError<E>) -> SqsError 
     SqsError(e.to_string())
 }
 
-fn extract_messages(raw: Option<Vec<Message>>) -> Result<Vec<MessageIds>, SqsError> {
+fn extract_messages(raw: Option<Vec<Message>>) -> Result<Vec<Received>, SqsError> {
     let raw = raw.unwrap_or_default();
     if raw.len() > usize::from(MAX_RECEIVE_MESSAGES) {
         return Err(SqsError(format!(
@@ -185,12 +181,15 @@ fn extract_messages(raw: Option<Vec<Message>>) -> Result<Vec<MessageIds>, SqsErr
         {
             return Err(SqsError("SQS message has an invalid ID or receipt handle".into()));
         }
-        messages.push(MessageIds { id, receipt });
+        messages.push(Received {
+            ids: MessageIds { id, receipt },
+            body: message.body,
+        });
     }
     Ok(messages)
 }
 
-pub(super) async fn receive(client: &aws_sdk_sqs::Client, queue: &str) -> Result<Vec<MessageIds>, SqsError> {
+pub(super) async fn receive(client: &aws_sdk_sqs::Client, queue: &str) -> Result<Vec<Received>, SqsError> {
     let output = client
         .receive_message()
         .queue_url(queue)
@@ -400,10 +399,21 @@ mod tests {
 
     #[test]
     fn extract_messages_rejects_missing_empty_or_oversized_fields() {
-        let valid = Message::builder().message_id("m1").receipt_handle("rh1").build();
+        let valid = Message::builder()
+            .message_id("m1")
+            .receipt_handle("rh1")
+            .body("{}")
+            .build();
         let ok = extract_messages(Some(vec![valid.clone(); 10])).unwrap();
         assert_eq!(ok.len(), 10);
-        assert_eq!((ok[0].id.as_str(), ok[0].receipt.as_str()), ("m1", "rh1"));
+        assert_eq!(
+            (
+                ok[0].ids.id.as_str(),
+                ok[0].ids.receipt.as_str(),
+                ok[0].body.as_deref()
+            ),
+            ("m1", "rh1", Some("{}"))
+        );
 
         let missing = Message::builder().message_id("m2").build();
         assert!(extract_messages(Some(vec![valid.clone(), missing])).is_err());

@@ -232,24 +232,34 @@ describe("where a setting takes a secret", () => {
     await waitFor(() => expect(mutations(calls).find((c) => c.path === "/feed-providers")?.body).toMatchObject({ config: { owner: "hagezi", repo: "dns-blocklists", token: "${secret:vt_key}" } }), T);
   });
 
-  it("the SQS trigger: the access key id typed or a secret, the secret key always a secret, the queue URL text", async () => {
+  it("an SQS queue: the access key id typed or a secret, the secret key always a secret, the queue URL text", async () => {
+    const user = userEvent.setup();
+    core();
+    renderApp("/sqs-queues");
+    await user.click(await screen.findByRole("button", { name: "New queue" }, T));
+    const form = within(await screen.findByRole("dialog", { name: "New SQS queue" }, T));
+    expect(form.getByRole("textbox", { name: /^Queue URL/ })).toBeInTheDocument();
+    await user.type(form.getByRole("textbox", { name: /^Access key id/ }), "AKIAIOSFODNN7EXAMPLE");
+    expect(form.getByRole("button", { name: "Use a secret for Access key id" })).toBeInTheDocument();
+    await user.click(form.getByRole("button", { name: "Choose a secret for Secret access key" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Choose a secret" }));
+    // Required: no "No secret".
+    await dialog.findByRole("button", { name: /^vt_key/ }, T);
+    expect(dialog.queryByRole("button", { name: /^No secret/ })).toBeNull();
+    await user.click(dialog.getByRole("button", { name: /^vt_key/ }));
+    expect(form.getByRole("button", { name: "Change the secret for Secret access key" })).toHaveAccessibleDescription(/vt_key/);
+    expect(screen.getByRole("dialog", { name: "New SQS queue" }).textContent).not.toContain("${secret");
+  });
+
+  it("an SQS trigger subscribes to a queue chosen by name", async () => {
     const user = userEvent.setup();
     core();
     renderApp("/new/feed-provider?start=module");
     const form = await screen.findByRole("form", { name: "New feed provider" }, T);
     await user.click(within(form).getByRole("combobox", { name: "Value: kind" }));
     await user.click(await screen.findByRole("option", { name: "sqs" }));
-    expect(within(form).getByRole("textbox", { name: /^Queue url/ })).toBeInTheDocument();
-    await user.type(within(form).getByRole("textbox", { name: /^Access key id/ }), "AKIAIOSFODNN7EXAMPLE");
-    expect(within(form).getByRole("button", { name: "Use a secret for Access key id" })).toBeInTheDocument();
-    await user.click(within(form).getByRole("button", { name: "Choose a secret for Secret access key" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Choose a secret" }));
-    // Required: no "No secret".
-    await dialog.findByRole("button", { name: /^vt_key/ }, T);
-    expect(dialog.queryByRole("button", { name: /^No secret/ })).toBeNull();
-    await user.click(dialog.getByRole("button", { name: /^vt_key/ }));
-    expect(within(form).getByRole("button", { name: "Change the secret for Secret access key" })).toHaveAccessibleDescription(/vt_key/);
-    expect(form.textContent).not.toContain("${secret");
+    expect(within(form).getByRole("combobox", { name: /^Queue/ })).toHaveTextContent("Choose a queue");
+    expect(within(form).getByRole("button", { name: "New queue" })).toBeInTheDocument();
   });
 
   it("an http feed's headers: all but the literal ones always a secret, saying why", async () => {

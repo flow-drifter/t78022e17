@@ -534,9 +534,8 @@ mod tests {
             "hourly listing"
         );
         let sqs = Trigger::Sqs {
-            queue_url: String::new(),
-            access_key_id: String::new(),
-            secret_access_key: String::new(),
+            queue: String::new(),
+            conditions: vec![],
             backstop: DurationStr::hours(1),
             min_interval: DurationStr::minutes(2),
         };

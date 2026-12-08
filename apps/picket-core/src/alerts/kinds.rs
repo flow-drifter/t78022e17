@@ -115,9 +115,9 @@ delayed_kinds! {
         "How long a feed's checks must keep failing, counted from the first failure, before the alert is raised.";
     FEED_PROVIDER_DOWN = "feed_provider_down", 3600,
         "How long a feed provider's checks must keep failing, counted from the first failure, before the alert is raised.";
-    FEED_PROVIDER_TRIGGER_DOWN = "feed_provider_trigger_down", 3600,
-        "How long a feed provider's trigger (its SQS queue) must keep failing, counted from the first failure, before the alert \
-         is raised.";
+    SQS_QUEUE_DOWN = "sqs_queue_down", 3600,
+        "How long an SQS queue's receives or deletes must keep failing, counted from the first failure, before the alert is \
+         raised.";
     DNSSEC_UNAVAILABLE = "dnssec_unavailable", 3600,
         "How long DNSSEC validation must stay stalled (answers wait, none is validated), counted from when it stalled, before \
          the alert is raised.";
@@ -792,15 +792,15 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
-        "feed_provider_trigger_down",
+        "sqs_queue_down",
         O,
         H,
-        "Feed provider trigger failing",
-        "A feed provider's change notifications (its SQS queue) keep failing.",
-        Waits(delayed::FEED_PROVIDER_TRIGGER_DOWN),
+        "SQS queue failing",
+        "An SQS queue that feed providers subscribe to keeps failing to be read; each subscriber's status shows it.",
+        Waits(delayed::SQS_QUEUE_DOWN),
         Condition(
             None,
-            "Resolved when the provider's change notifications work again, or the provider is deleted.",
+            "Resolved when the queue's receives and deletes work again, or the queue is deleted or no enabled feed provider subscribes to it.",
         ),
         NotRaised,
     ),

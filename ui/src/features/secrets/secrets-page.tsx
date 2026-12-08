@@ -72,6 +72,7 @@ function SecretUserLink({ user }: Readonly<{ user: SecretUser }>) {
   const label = <SafeText>{user.label}</SafeText>;
   const className = "underline underline-offset-2";
   if (user.kind === "Proxy") return <Link to="/proxies" className={className}>{label}</Link>;
+  if (user.kind === "SQS queue") return <Link to="/sqs-queues" className={className}>{label}</Link>;
   const to = user.kind === "Feed provider" ? "/feed-providers/$providerId" : "/lookup-providers/$providerId";
   return <Link to={to} params={{ providerId: user.id }} className={className}>{label}</Link>;
 }
@@ -227,14 +228,15 @@ export function SecretsPage() {
   const feedProviders = useEntities("feed-providers");
   const proxies = useEntities("proxies");
   const lookupProviders = useEntities("lookup-providers");
+  const queues = useEntities("sqs-queues");
   const [name, setName] = React.useState("");
   const [value, setValue] = React.useState("");
   const [tried, setTried] = React.useState(false);
   const [deleting, setDeleting] = React.useState<Row | null>(null);
   const valueInput = React.useRef<HTMLInputElement>(null);
   const { outcome, run, clear, busy } = useOutcome();
-  const usersKnown = feedProviders.data !== undefined && lookupProviders.data !== undefined && proxies.data !== undefined;
-  const users = usersKnown ? secretUsers(feedProviders.data, lookupProviders.data, proxies.data) : null;
+  const usersKnown = feedProviders.data !== undefined && lookupProviders.data !== undefined && proxies.data !== undefined && queues.data !== undefined;
+  const users = usersKnown ? secretUsers(feedProviders.data, lookupProviders.data, proxies.data, queues.data) : null;
   const stored = secrets.data ?? [];
   const rows = rowsOf(stored, users);
   const replacing = stored.some((s) => s.name === name && s.has_value && s.writable);

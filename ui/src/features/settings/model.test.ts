@@ -197,7 +197,7 @@ describe("delays before alerting", () => {
     upstream_invalid_spike: 5,
     feed_down: 60,
     feed_provider_down: 60,
-    feed_provider_trigger_down: 60,
+    sqs_queue_down: 60,
     dnssec_unavailable: 60,
     lookup_provider_down: 15,
     lanca_listener_other_root: 10,

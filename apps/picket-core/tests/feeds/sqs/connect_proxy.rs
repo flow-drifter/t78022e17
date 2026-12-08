@@ -169,6 +169,9 @@ async fn http_and_https_proxies_tunnel_downloads_and_signed_queue_operations() {
             def["tls_server_name"] = json!(NAME);
         }
         save_config(&c, Method::POST, "/proxies", &def).await;
+        let mut q_def = super::queue("q", QUEUE);
+        q_def["proxy"] = json!("relay");
+        save_config(&c, Method::POST, "/sqs-queues", &q_def).await;
         let mut feed = provider("1m", "1h");
         feed["proxy"] = json!("relay");
         save_config(&c, Method::POST, "/feed-providers", &feed).await;
@@ -395,7 +398,7 @@ async fn cross_host_redirects_use_the_selected_connect_proxy_and_strip_origin_cr
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn changing_one_providers_protocol_or_tls_identity_preserves_the_other_queue_route() {
+async fn changing_one_proxys_protocol_or_tls_identity_preserves_the_other_queue_route() {
     const BLUE_QUEUE: &str = "https://sqs.us-east-1.amazonaws.com/123456789012/blue";
     let (red, red_queue, _) = servers().await;
     let (blue, blue_queue, _) = servers_for(BLUE_QUEUE).await;
@@ -428,10 +431,13 @@ async fn changing_one_providers_protocol_or_tls_identity_preserves_the_other_que
     )
     .await;
     for (id, proxy, queue) in [("q", "red", QUEUE), ("b", "blue", BLUE_QUEUE)] {
+        let mut q_def = super::queue(id, queue);
+        q_def["proxy"] = json!(proxy);
+        save_config(&c, Method::POST, "/sqs-queues", &q_def).await;
         let mut def = provider("1m", "1h");
         def["id"] = json!(id);
         def["proxy"] = json!(proxy);
-        def["trigger"]["queue_url"] = json!(queue);
+        def["trigger"]["queue"] = json!(id);
         save_config(&c, Method::POST, "/feed-providers", &def).await;
     }
     wait_receives(&red_queue, 1).await;

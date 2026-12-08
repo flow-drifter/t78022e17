@@ -29,6 +29,7 @@ mod lookup_provider;
 mod network;
 mod profile;
 mod proxy;
+mod sqs_queue;
 mod trust_store;
 mod upstream;
 mod upstream_group;
@@ -321,6 +322,10 @@ macro_rules! by_kind {
             }
             EntityKind::Proxy => {
                 type $h = proxy::Proxy;
+                $body
+            }
+            EntityKind::SqsQueue => {
+                type $h = sqs_queue::SqsQueue;
                 $body
             }
             EntityKind::TrustStore => {

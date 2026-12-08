@@ -1,16 +1,26 @@
-//! The `sqs` trigger (feed-scheduling.md §7): one realtime task per enabled `sqs` feed provider
-//! long-polls its AWS SQS queue (`ReceiveMessage`, `WaitTimeSeconds` 20, up to 10 messages) over
-//! the AWS SDK using the feed HTTP client, with signed requests and credentials
-//! going only to the queue's host (never across a redirect).
+//! The `sqs` trigger (feed-scheduling.md §7): feed providers subscribe to an SQS queue (an
+//! `sqs_queues` object), and one realtime task per queue with an enabled subscriber long-polls it
+//! (`ReceiveMessage`, `WaitTimeSeconds` 20, up to 10 messages) over the AWS SDK using the feed
+//! HTTP client, through the queue's proxy when it names one (no direct fallback), with signed
+//! requests and credentials going only to the queue's host (never across a redirect).
 //!
-//! - **A message is a nudge.** Picket keeps its id and receipt handle and discards its body and
-//!   attributes. The task records the nudge
-//!   (`feed_provider_state.nudged_at`) in `core.db`, then deletes the batch (`DeleteMessageBatch`),
-//!   so a restart loses no nudge. The provider is due at once, or when `min_interval` allows; a
-//!   check clears only the nudges recorded before it started (`feeds::check`). A message id seen
-//!   in the last [`RECENT_IDS`] doesn't nudge again (SQS delivers at least once).
-//! - **Pacing:** while a nudge is pending or a check of the provider runs, the task doesn't poll.
-//! - **Backstop:** the provider's due time (`schedule::provider_due`) checks it `backstop` after
+//! - **A message nudges the subscribers it matches.** A subscriber's `match` is a list of
+//!   `{path, is}` conditions on the message body, all of which must hold (the shared JSON matcher,
+//!   [`picket_lookup::json_match`], as `http_json` verdicts use it). An SNS notification's body
+//!   (`"Type": "Notification"` with a `Message` string) is matched by its parsed `Message`. A
+//!   subscriber without `match` is nudged by every message; a body that isn't JSON nudges only
+//!   those, and is counted unreadable with the reason. A message that nudges nobody is counted
+//!   unmatched. Every message is deleted. Picket keeps a message's id and receipt handle and
+//!   discards its body once matched.
+//! - **Nudges are durable before the delete.** The task records each nudge
+//!   (`feed_provider_state.nudged_at`, and the provider's last nudge with the message id) in
+//!   `core.db`, then deletes the batch (`DeleteMessageBatch`), so a restart loses no nudge. Each
+//!   provider is due at once, or when its `min_interval` allows; a check clears only the nudges
+//!   recorded before it started (`feeds::check`). A message id seen in the last [`RECENT_IDS`]
+//!   doesn't nudge again (SQS delivers at least once).
+//! - **Pacing:** the task doesn't poll while every subscriber has a nudge pending or a check
+//!   running.
+//! - **Backstop:** each provider's due time (`schedule::provider_due`) checks it `backstop` after
 //!   its previous check whatever the queue says.
 //! - **Errors:** a failed receive, or a failed entry in a delete reply (which can come with HTTP
 //!   200), is retried after 1, 2, 4 … s, up to 5 min. A nudge that can't be recorded deletes
@@ -21,40 +31,41 @@
 //!   queue's become after the visibility timeout) waits for its message to come back: a message
 //!   whose delete is pending takes the fresh receipt handle it comes back with and waits for the
 //!   pending backoff (no delete, receive and core.db write per loop when the queue hands it back
-//!   at once). Receives failing for 1 h, or deletes failing for 1 h, raise
-//!   `feed_provider_trigger_down`, resolved once both succeed again: a delete streak ends only
-//!   when a delete goes through with nothing left pending (or at a task's start); an entry that
-//!   can't succeed counts as a failure, and one that ages out or is dropped past the cap keeps
-//!   the streak. Pending deletes live in memory, so a task's start ends a delete streak (and, for
-//!   another queue, a receive streak); a trigger changed away from `sqs` or a provider disabled
-//!   ends the trigger state and resolves the alert ([`super::Feeds::reload`]), after the task is
-//!   stopped; a stopped task (its cancellation token cancelled) writes nothing more.
-//! - **A task that ends by itself** (the stored provider no longer has its trigger: an edit not
-//!   reloaded yet, a deletion) removes its own entry while it still holds its generation, and
-//!   [`sync`] starts a task for an entry whose task has finished, so edits A→B→A coalesced into
-//!   one reload, or a delete and re-create between reloads, never leave the queue unread. When
-//!   the stored trigger is already its own again, the ending task starts its successor at once
-//!   (the reload that brought it back may have run while it was still registered).
+//!   at once). Receives failing for 1 h, or deletes failing for 1 h, raise `sqs_queue_down` once
+//!   for the queue (each subscriber's status shows it), resolved once both succeed again: a delete
+//!   streak ends only when a delete goes through with nothing left pending (or at a task's start);
+//!   an entry that can't succeed counts as a failure, and one that ages out or is dropped past the
+//!   cap keeps the streak. Pending deletes live in memory, so a task's start ends a delete streak.
+//!   A queue deleted, or left without an enabled subscriber, ends its streaks and resolves the
+//!   alert ([`sync`]), after its task is stopped; a stopped task (its cancellation token
+//!   cancelled) writes nothing more.
+//! - **A task follows its queue's definition and generation** (`sqs_queue_state.gen`, new at each
+//!   save of the queue and each change to its proxy's connection): an edit stops it and the
+//!   reload starts another. Subscribers are read at each poll, so a subscription edit restarts
+//!   nothing. **A task that ends by itself** (the stored queue is no longer its own, or has no
+//!   enabled subscriber: an edit not reloaded yet, a deletion) removes its own entry while it
+//!   still holds its generation, and [`sync`] starts a task for an entry whose task has finished.
+//!   When the stored queue is already its own again, the ending task starts its successor at
+//!   once (the reload that brought it back may have run while it was still registered).
 //! - **FIFO queues** (`.fifo`) are accepted: the spec's queue URL allows them, and with a delete
 //!   whose receipt handle expired waiting for the message's fresh one they work as nudges. S3
 //!   event notifications can't target them (an AWS restriction), SNS FIFO topics and CI jobs can.
-//! - The trigger's own state (`trigger_state_json`): the queue it is for, the last receive,
-//!   message and error, the message count, the failing streaks and the recent message ids.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 
 use jiff::Timestamp;
+use picket_lookup::json_match::{Comparison, Condition, JsonPath};
 use rusqlite::OptionalExtension;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde::Serialize;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::Cause;
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
-use crate::config::model::Trigger;
+use crate::config::model::{SqsMatch, SqsQueueDef, Trigger};
 use aws_sdk_sqs::config::Credentials;
 
 mod client;
@@ -77,15 +88,22 @@ pub const MAX_PENDING_DELETES: usize = 100;
 /// Entries per `DeleteMessageBatch` (SQS's limit).
 pub const DELETE_BATCH: usize = 10;
 
-/// The running long-poll tasks, by provider.
+/// The running long-poll tasks, by queue.
 #[derive(Default)]
 pub struct Tasks {
-    inner: Mutex<HashMap<String, Task>>,
+    inner: Mutex<Polls>,
     /// The next task's generation: a task that ends by itself removes its own entry only while
     /// it still holds it ([`Tasks::ended`]).
     next_gen: std::sync::atomic::AtomicU64,
     #[cfg(feature = "testkit")]
     pauses: std::sync::Mutex<Vec<(PausePoint, Pause)>>,
+}
+
+#[derive(Default)]
+struct Polls {
+    tasks: HashMap<String, Task>,
+    /// Queues polled since their streaks last ended: one that is no longer wanted ends them.
+    polled: HashSet<String>,
 }
 
 /// Test-only interleavings of reloads, syncs and poll completions.
@@ -122,59 +140,66 @@ type Pause = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
-/// A route revision wakes an affected poller even during receive backoff. An external
-/// secret source is re-read for every network operation independently of this revision.
-#[derive(PartialEq)]
-struct PollSelection {
-    owner: Arc<PollOwner>,
-    proxy_revision: i64,
-}
-
-/// The persisted identity that owns the queue requests and their results. The route may
-/// change while this owner remains active.
-#[derive(PartialEq)]
+/// The persisted queue a task polls: its definition and poll generation. The task owns the
+/// queue's requests and their results while the stored queue is this one and has an enabled
+/// subscriber.
+#[derive(Debug, PartialEq)]
 pub(super) struct PollOwner {
-    provider: String,
-    trigger: Trigger,
-    creation_gen: Option<i64>,
-    trigger_gen: i64,
+    pub(super) queue: SqsQueueDef,
+    poll_gen: i64,
 }
 
 impl PollOwner {
+    pub(super) fn id(&self) -> &str {
+        &self.queue.id
+    }
+
     pub(super) fn is_current(&self, db: &rusqlite::Connection) -> anyhow::Result<bool> {
-        let trigger: Option<String> = db
+        let row: Option<(SqsQueueDef, bool)> = db
             .query_row(
-                "SELECT f.trigger_json FROM feed_providers f
-                 LEFT JOIN feed_provider_state s ON s.provider_id = f.id
-                 WHERE f.id = ?1 AND f.enabled AND s.creation_gen IS ?2 AND coalesce(s.trigger_gen, 0) = ?3",
-                rusqlite::params![self.provider, self.creation_gen, self.trigger_gen],
-                |row| row.get(0),
+                "SELECT q.name, q.queue_url, q.access_key_id, q.secret_access_key, q.proxy_id,
+                        EXISTS (SELECT 1 FROM feed_providers f WHERE f.enabled
+                                AND json_extract(f.trigger_json, '$.kind') = 'sqs'
+                                AND json_extract(f.trigger_json, '$.queue') = q.id)
+                 FROM sqs_queues q JOIN sqs_queue_state s ON s.queue_id = q.id
+                 WHERE q.id = ?1 AND s.gen = ?2",
+                rusqlite::params![self.queue.id, self.poll_gen],
+                |r| {
+                    Ok((
+                        SqsQueueDef {
+                            id: self.queue.id.clone(),
+                            name: r.get(0)?,
+                            queue_url: r.get(1)?,
+                            access_key_id: r.get(2)?,
+                            secret_access_key: r.get(3)?,
+                            proxy: r.get(4)?,
+                        },
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some(trigger) = trigger else {
-            return Ok(false);
-        };
-        Ok(serde_json::from_str::<Trigger>(&trigger)? == self.trigger)
+        Ok(row.is_some_and(|(q, subscribed)| subscribed && q == self.queue))
     }
 }
 
-/// One provider's long-poll task.
+/// One queue's long-poll task.
 struct Task {
-    selection: PollSelection,
-    route: watch::Sender<i64>,
+    owner: Arc<PollOwner>,
     cancel: CancellationToken,
     generation: u64,
     handle: tokio::task::JoinHandle<()>,
 }
 
 impl Tasks {
-    /// True while a task polls for `provider`.
+    /// True while a task polls `queue`.
     #[cfg(feature = "testkit")]
-    pub async fn running(&self, provider: &str) -> bool {
+    pub async fn running(&self, queue: &str) -> bool {
         self.inner
             .lock()
             .await
-            .get(provider)
+            .tasks
+            .get(queue)
             .is_some_and(|t| !t.handle.is_finished())
     }
 
@@ -224,24 +249,25 @@ impl Tasks {
 
     /// A task that ended by itself (`poll` returned without being stopped) removes its entry if
     /// it is still the registered one, so the next [`sync`] starts another.
-    async fn ended(&self, provider: &str, generation: u64) {
+    async fn ended(&self, queue: &str, generation: u64) {
         let mut m = self.inner.lock().await;
-        if m.get(provider).is_some_and(|t| t.generation == generation) {
-            m.remove(provider);
+        if m.tasks.get(queue).is_some_and(|t| t.generation == generation) {
+            m.tasks.remove(queue);
         }
     }
 }
 
-/// Starts a task for each enabled `sqs` provider without one (or whose trigger changed, or whose
-/// task ended by itself) and stops the others.
+/// Starts a task for each queue with an enabled subscriber and without one (or whose definition
+/// or generation changed, or whose task ended by itself), stops the others, and ends the streaks
+/// and alert of a queue no longer polled ([`queue_left`]).
 ///
 /// Syncs run one at a time, each reading the runtime's definitions while it holds the task map:
 /// a reload and an ending task's restart ([`restart_if_back`]) can sync at once, and an older
-/// sync applying what it read before a newer one would put back a task for the old trigger,
-/// which ends at once (its queue isn't the stored one) and leaves no poller (feed-scheduling.md
-/// §7: one task per enabled `sqs` provider). So the last sync applies the runtime's definitions
-/// as they are then. Those are the newest: reloads run one at a time, each in the order it read
-/// the configuration, and each loads what it read before it syncs ([`super::Feeds::reload`]).
+/// sync applying what it read before a newer one would put back a task for the old queue, which
+/// ends at once (its queue isn't the stored one) and leaves no poller. So the last sync applies
+/// the runtime's definitions as they are then. Those are the newest: reloads run one at a time,
+/// each in the order it read the configuration, and each loads what it read before it syncs
+/// ([`super::Feeds::reload`]).
 pub async fn sync(state: &SharedState) {
     let tasks = &state.feeds.sqs;
     let lock = tasks.inner.lock();
@@ -249,50 +275,50 @@ pub async fn sync(state: &SharedState) {
     let lock = tasks.observe_lock(lock, PausePoint::SyncWaiting);
     let mut m = lock.await;
     // The feeds lock is taken inside the task map's; nothing takes them the other way round.
-    let wanted: HashMap<_, _> = state
+    let (wanted, defined): (HashMap<String, Arc<PollOwner>>, HashSet<String>) = state
         .feeds
         .with(|i| {
-            i.providers
+            let subscribed: HashSet<&str> = i
+                .providers
+                .values()
+                .filter_map(|p| p.def.as_ref().filter(|d| d.enabled)?.sqs_queue())
+                .collect();
+            let wanted = i
+                .sqs_queues
                 .iter()
-                .filter_map(|(id, p)| {
-                    let d = p.def.as_ref()?;
-                    (d.enabled && matches!(d.trigger, Trigger::Sqs { .. })).then(|| {
-                        (
-                            id.clone(),
-                            PollSelection {
-                                owner: Arc::new(PollOwner {
-                                    provider: id.clone(),
-                                    trigger: d.trigger.clone(),
-                                    creation_gen: p.generations.route.creation_gen,
-                                    trigger_gen: p.generations.trigger,
-                                }),
-                                proxy_revision: p.generations.route.proxy_gen,
-                            },
-                        )
-                    })
+                .filter(|(id, _)| subscribed.contains(id.as_str()))
+                .map(|(id, (q, poll_gen))| {
+                    (
+                        id.clone(),
+                        Arc::new(PollOwner {
+                            queue: q.clone(),
+                            poll_gen: *poll_gen,
+                        }),
+                    )
                 })
-                .collect()
+                .collect();
+            (wanted, i.sqs_queues.keys().cloned().collect())
         })
         .unwrap_or_default();
     #[cfg(feature = "testkit")]
     tasks.checkpoint(PausePoint::SyncRead).await;
-    m.retain(|id, t| {
+    m.tasks.retain(|id, t| {
         // A task that ended by itself is started again below while it is wanted.
-        if let Some(next) = wanted.get(id)
-            && t.selection.owner == next.owner
-            && !t.handle.is_finished()
-        {
-            if t.selection.proxy_revision != next.proxy_revision {
-                t.selection.proxy_revision = next.proxy_revision;
-                t.route.send_replace(next.proxy_revision);
-            }
+        if wanted.get(id).is_some_and(|next| *next == t.owner) && !t.handle.is_finished() {
             return true;
         }
         t.cancel.cancel();
         false
     });
-    for (id, selection) in wanted {
-        if m.contains_key(&id) {
+    let left: Vec<String> = m
+        .polled
+        .iter()
+        .filter(|q| !wanted.contains_key(*q))
+        .cloned()
+        .collect();
+    for (id, owner) in wanted {
+        m.polled.insert(id.clone());
+        if m.tasks.contains_key(&id) {
             continue;
         }
         let cancel = state.shutdown.child_token();
@@ -301,40 +327,43 @@ pub async fn sync(state: &SharedState) {
             .sqs
             .next_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (route, changes) = watch::channel(selection.proxy_revision);
-        let handle = spawn_poller(
-            state.clone(),
-            Arc::clone(&selection.owner),
-            changes,
-            cancel.clone(),
-            generation,
-        );
-        m.insert(
+        let handle = spawn_poller(state.clone(), Arc::clone(&owner), cancel.clone(), generation);
+        m.tasks.insert(
             id,
             Task {
-                selection,
-                route,
+                owner,
                 cancel,
                 generation,
                 handle,
             },
         );
     }
+    state.feeds.retain_queue_pools(|q| m.tasks.contains_key(q));
+    // The tasks of these queues are stopped above, so nothing they had in flight lands after
+    // their streaks end here.
+    for q in left {
+        m.polled.remove(&q);
+        let by = if defined.contains(&q) {
+            "no enabled feed provider subscribes"
+        } else {
+            "SQS queue deleted"
+        };
+        queue_left(state, &q, by).await;
+    }
 }
 
 fn spawn_poller(
     s: SharedState,
     owner: Arc<PollOwner>,
-    changes: watch::Receiver<i64>,
     cancel: CancellationToken,
     generation: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let gone = poll(s.clone(), Arc::clone(&owner), cancel.clone(), changes).await;
+        let gone = poll(s.clone(), Arc::clone(&owner), cancel.clone()).await;
         if !cancel.is_cancelled() {
             #[cfg(feature = "testkit")]
             s.feeds.sqs.checkpoint(PausePoint::TaskEnding).await;
-            s.feeds.sqs.ended(&owner.provider, generation).await;
+            s.feeds.sqs.ended(owner.id(), generation).await;
             if gone {
                 restart_if_back(&s, owner).await;
             }
@@ -344,10 +373,10 @@ fn spawn_poller(
     })
 }
 
-/// After a task ended because the stored trigger named another queue (or none), a trigger that
-/// is already this one again (an edit undone before its reload) starts a task at once: the
-/// reload that brought it back may have run while the ending task was still registered. Any
-/// other stored trigger waits for its own reload, which starts its task.
+/// After a task ended because the stored queue wasn't its own (or had no enabled subscriber), a
+/// queue that is already this one again (an edit undone before its reload) starts a task at
+/// once: the reload that brought it back may have run while the ending task was still
+/// registered. Any other stored queue waits for its own reload, which starts its task.
 async fn restart_if_back(state: &SharedState, owner: Arc<PollOwner>) {
     if state
         .db
@@ -359,23 +388,195 @@ async fn restart_if_back(state: &SharedState, owner: Arc<PollOwner>) {
     }
 }
 
-/// The trigger's state kept in `feed_provider_state.trigger_state_json`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
-pub struct TriggerState {
-    /// The queue the streaks and ids are for.
-    pub queue: Option<String>,
+/// A queue's poll state (`sqs_queue_state`), as the UI API shows it (feed-scheduling.md §6).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct QueueState {
     pub last_receive_at: Option<String>,
     pub last_message_at: Option<String>,
-    /// Messages received in all.
-    pub messages: u64,
+    /// Messages received in all (each id once).
+    pub received: u64,
+    /// Messages that nudged at least one subscriber.
+    pub matched: u64,
+    /// Messages that nudged no subscriber (deleted all the same).
+    pub unmatched: u64,
+    /// Messages whose body (or SNS `Message`) isn't JSON: they nudge only the subscribers
+    /// without `match`, and count as matched or unmatched as well.
+    pub unreadable: u64,
+    /// Why the last unreadable message couldn't be read.
+    pub last_unreadable: Option<String>,
     pub last_error: Option<String>,
     pub last_error_at: Option<String>,
     pub receive_failing_since: Option<String>,
     pub delete_failing_since: Option<String>,
-    /// The newest message ids (at most 1000).
-    // The bound: RECENT_IDS (a test checks the number above).
-    pub recent_ids: VecDeque<String>,
+}
+
+const STATE_COLUMNS: &str = "last_receive_at, last_message_at, received, matched, unmatched, unreadable,
+     last_unreadable, last_error, last_error_at, receive_failing_since, delete_failing_since";
+
+fn state_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueState> {
+    let n = |i: usize| r.get::<_, i64>(i).map(crate::util::nonneg);
+    Ok(QueueState {
+        last_receive_at: r.get(0)?,
+        last_message_at: r.get(1)?,
+        received: n(2)?,
+        matched: n(3)?,
+        unmatched: n(4)?,
+        unreadable: n(5)?,
+        last_unreadable: r.get(6)?,
+        last_error: r.get(7)?,
+        last_error_at: r.get(8)?,
+        receive_failing_since: r.get(9)?,
+        delete_failing_since: r.get(10)?,
+    })
+}
+
+/// A queue's stored poll state; none for a queue without one.
+pub fn load_state(c: &rusqlite::Connection, queue: &str) -> rusqlite::Result<Option<QueueState>> {
+    c.query_row(
+        &format!("SELECT {STATE_COLUMNS} FROM sqs_queue_state WHERE queue_id = ?1"),
+        [queue],
+        state_of,
+    )
+    .optional()
+}
+
+fn store_state(
+    tx: &rusqlite::Transaction<'_>,
+    queue: &str,
+    st: &QueueState,
+    recent: &VecDeque<String>,
+) -> anyhow::Result<()> {
+    let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    tx.execute(
+        "UPDATE sqs_queue_state SET last_receive_at = ?2, last_message_at = ?3, received = ?4,
+             matched = ?5, unmatched = ?6, unreadable = ?7, last_unreadable = ?8, last_error = ?9,
+             last_error_at = ?10, receive_failing_since = ?11, delete_failing_since = ?12,
+             recent_ids_json = ?13
+         WHERE queue_id = ?1",
+        rusqlite::params![
+            queue,
+            st.last_receive_at,
+            st.last_message_at,
+            n(st.received),
+            n(st.matched),
+            n(st.unmatched),
+            n(st.unreadable),
+            st.last_unreadable,
+            st.last_error,
+            st.last_error_at,
+            st.receive_failing_since,
+            st.delete_failing_since,
+            serde_json::to_string(recent)?,
+        ],
+    )?;
+    Ok(())
+}
+
+fn recent_ids(c: &rusqlite::Connection, queue: &str) -> rusqlite::Result<VecDeque<String>> {
+    let j: Option<String> = c
+        .query_row(
+            "SELECT recent_ids_json FROM sqs_queue_state WHERE queue_id = ?1",
+            [queue],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(j.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
+}
+
+/// The dedupe key of a queue's `sqs_queue_down`.
+pub fn alert_key(queue: &str) -> String {
+    format!("sqs_queue_down:{queue}")
+}
+
+/// An `sqs` trigger's condition as the matcher takes it, or why it can't be one.
+pub fn condition(m: &SqsMatch) -> Result<Condition, String> {
+    let path = JsonPath::parse(&m.path).map_err(|e| format!("path: {e}"))?;
+    let is =
+        m.is.as_deref()
+            .map(Comparison::parse)
+            .transpose()
+            .map_err(|e| format!("is: {e}"))?;
+    Ok(Condition { path, is })
+}
+
+/// One enabled provider subscribed to the queue, as the runtime holds it: its nudges are
+/// recorded only while the stored provider is still this one.
+#[derive(Clone, Debug)]
+struct Subscriber {
+    provider: String,
+    trigger: Trigger,
+    creation_gen: Option<i64>,
+    trigger_gen: i64,
+    /// Its `match` (empty: every message); none when a condition can't be parsed (validation
+    /// refuses that), which matches nothing.
+    conditions: Option<Vec<Condition>>,
+}
+
+impl Subscriber {
+    fn is_current(&self, db: &rusqlite::Connection) -> anyhow::Result<bool> {
+        let trigger: Option<String> = db
+            .query_row(
+                "SELECT f.trigger_json FROM feed_providers f
+                 LEFT JOIN feed_provider_state s ON s.provider_id = f.id
+                 WHERE f.id = ?1 AND f.enabled AND s.creation_gen IS ?2 AND coalesce(s.trigger_gen, 0) = ?3",
+                rusqlite::params![self.provider, self.creation_gen, self.trigger_gen],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(trigger.is_some_and(|t| serde_json::from_str::<Trigger>(&t).ok().as_ref() == Some(&self.trigger)))
+    }
+
+    /// Whether a message whose body reads as `doc` nudges this subscriber.
+    fn wants(&self, doc: &Result<Value, &'static str>) -> bool {
+        match (&self.conditions, doc) {
+            (None, _) => false,
+            (Some(c), Ok(doc)) => c.iter().all(|c| c.holds(doc)),
+            (Some(c), Err(_)) => c.is_empty(),
+        }
+    }
+}
+
+/// The queue's enabled subscribers as the runtime holds them now.
+fn subscribers(state: &SharedState, queue: &str) -> Vec<Subscriber> {
+    state
+        .feeds
+        .with(|i| {
+            let mut v: Vec<Subscriber> = i
+                .providers
+                .iter()
+                .filter_map(|(id, p)| {
+                    let d = p.def.as_ref().filter(|d| d.enabled)?;
+                    let Trigger::Sqs {
+                        queue: q, conditions, ..
+                    } = &d.trigger
+                    else {
+                        return None;
+                    };
+                    (q == queue).then(|| Subscriber {
+                        provider: id.clone(),
+                        trigger: d.trigger.clone(),
+                        creation_gen: p.generations.route.creation_gen,
+                        trigger_gen: p.generations.trigger,
+                        conditions: conditions.iter().map(condition).collect::<Result<_, _>>().ok(),
+                    })
+                })
+                .collect();
+            v.sort_by(|a, b| a.provider.cmp(&b.provider));
+            v
+        })
+        .unwrap_or_default()
+}
+
+/// A message body as the subscribers' conditions read it: its JSON, or an SNS notification's
+/// parsed `Message`; else why it can't be read.
+pub fn document(body: &str) -> Result<Value, &'static str> {
+    let v: Value = serde_json::from_str(body).map_err(|_| "the body isn't JSON")?;
+    if v.get("Type").and_then(Value::as_str) == Some("Notification")
+        && let Some(message) = v.get("Message").and_then(Value::as_str)
+    {
+        return serde_json::from_str(message).map_err(|_| "the SNS notification's Message isn't JSON");
+    }
+    Ok(v)
 }
 
 /// An error a reply carries, without anything the queue sent beyond its error type.
@@ -388,6 +589,21 @@ struct SqsError(String);
 struct MessageIds {
     id: String,
     receipt: String,
+}
+
+/// A received message: its ids and its body, until it is matched.
+#[derive(Debug)]
+struct Received {
+    ids: MessageIds,
+    body: Option<String>,
+}
+
+/// A new message as matched: whom it nudges (indexes into the subscribers), and why its body
+/// couldn't be read.
+struct Matched {
+    id: String,
+    nudges: Vec<usize>,
+    unreadable: Option<&'static str>,
 }
 
 /// What one round of deletes left.
@@ -527,7 +743,6 @@ impl Pending {
 async fn delete_messages(
     state: &SharedState,
     owner: &Arc<PollOwner>,
-    queue: &str,
     cancel: &CancellationToken,
     pending: &mut Pending,
     tried: &[MessageIds],
@@ -536,7 +751,7 @@ async fn delete_messages(
     #[cfg(feature = "testkit")]
     state.feeds.sqs.checkpoint(PausePoint::BeforeDelete).await;
     let Some(round) = cancel
-        .run_until_cancelled(client::delete_all(client, queue, tried))
+        .run_until_cancelled(client::delete_all(client, &owner.queue.queue_url, tried))
         .await
     else {
         return Recorded::Gone;
@@ -560,14 +775,16 @@ pub fn backoff(failures: u32) -> Duration {
     .delay(failures)
 }
 
-/// What one step of the task changes in the trigger's state.
+/// What one step of the task changes in the queue's state.
 enum Event<'a> {
-    /// The task started for this queue: nothing is pending (deletes live in memory), so a delete
-    /// streak ends; another queue's receive streak too.
-    Start(&'a str),
+    /// The task started: nothing is pending (deletes live in memory), so a delete streak ends.
+    Start,
     ReceiveOk,
-    /// New message ids: a nudge (and a successful receive).
-    Nudge(&'a [String]),
+    /// New messages, as matched against `subscribers` (a successful receive).
+    Received {
+        messages: &'a [Matched],
+        subscribers: &'a [Subscriber],
+    },
     ReceiveFailed(&'a str),
     /// Deletes went through with nothing left pending.
     DeleteDone,
@@ -579,13 +796,13 @@ enum Event<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Recorded {
     Stored,
-    /// The task was stopped, or the provider is gone or no longer this trigger: the task ends.
+    /// The task was stopped, or the queue is gone or no longer this one: the task ends.
     Gone,
     /// The database refused it (the caller decides what that means: a nudge deletes nothing).
     Failed,
 }
 
-/// Applies an event to the stored trigger state, the nudge, and `feed_provider_trigger_down`
+/// Applies an event to the queue's stored state, the subscribers' nudges, and `sqs_queue_down`
 /// (in one transaction), unless the task was stopped (`cancel`).
 async fn record(
     state: &SharedState,
@@ -593,31 +810,51 @@ async fn record(
     cancel: &CancellationToken,
     ev: Event<'_>,
 ) -> Recorded {
+    record_nudges(state, owner, cancel, ev).await.0
+}
+
+/// [`record`], with the providers it nudged.
+async fn record_nudges(
+    state: &SharedState,
+    owner: &Arc<PollOwner>,
+    cancel: &CancellationToken,
+    ev: Event<'_>,
+) -> (Recorded, Vec<String>) {
     let now = state.clock.now();
-    let provider = &owner.provider;
+    // Check completion compares this marker with check_started_at (feeds::check::run_inner).
+    let nudged_at = state.clock.now_ts();
+    let queue = owner.id().to_string();
     let owner = Arc::clone(owner);
     let cancel = cancel.clone();
     let threshold = state
         .settings()
         .alerts
-        .threshold(crate::alerts::delayed::FEED_PROVIDER_TRIGGER_DOWN);
+        .threshold(crate::alerts::delayed::SQS_QUEUE_DOWN);
     let alerts = state.alerts.clone();
-
-    let (ids, err, start): (Vec<String>, Option<String>, Option<String>) = match &ev {
-        Event::Nudge(ids) => (ids.to_vec(), None, None),
-        Event::ReceiveFailed(e) | Event::DeleteFailed(e) => (vec![], Some(e.to_string()), None),
-        Event::DeleteDone => (vec![], None, None),
-        Event::Start(q) => (vec![], None, Some(q.to_string())),
-        Event::ReceiveOk => (vec![], None, None),
-    };
-    // Check completion compares this marker with check_started_at (feeds::check::run_inner).
-    let nudged_at = matches!(ev, Event::Nudge(_)).then(|| state.clock.now_ts());
-    let kind = match ev {
-        Event::Start(_) => 4,
-        Event::ReceiveOk | Event::Nudge(_) => 0,
-        Event::ReceiveFailed(_) => 1,
-        Event::DeleteDone => 2,
-        Event::DeleteFailed(_) => 3,
+    // What the transaction needs of the event, owned.
+    enum Step {
+        Start,
+        Receive(Vec<(String, Vec<usize>, Option<&'static str>)>, Vec<Subscriber>),
+        ReceiveFailed(String),
+        DeleteDone,
+        DeleteFailed(String),
+    }
+    let step = match ev {
+        Event::Start => Step::Start,
+        Event::ReceiveOk => Step::Receive(vec![], vec![]),
+        Event::Received {
+            messages,
+            subscribers,
+        } => Step::Receive(
+            messages
+                .iter()
+                .map(|m| (m.id.clone(), m.nudges.clone(), m.unreadable))
+                .collect(),
+            subscribers.to_vec(),
+        ),
+        Event::ReceiveFailed(e) => Step::ReceiveFailed(e.to_string()),
+        Event::DeleteDone => Step::DeleteDone,
+        Event::DeleteFailed(e) => Step::DeleteFailed(e.to_string()),
     };
     let r = state
         .db
@@ -625,65 +862,84 @@ async fn record(
             let tx = c.transaction()?;
             // A stopped task writes nothing (its successor, or nobody, owns the state now): the
             // writer runs one transaction at a time, and whoever stops a task cancels it before
-            // it ends the trigger state (`sqs::sync` before [`trigger_left`]), so a result of a
+            // it ends the queue's state (`sqs::sync` before [`queue_left`]), so a result of a
             // request still in flight never lands after that (README §2 Alerts).
             if cancel.is_cancelled() || !owner.is_current(&tx)? {
                 return Ok::<_, anyhow::Error>(None);
             }
-            let p = &owner.provider;
-            super::store::ensure_provider_state(&tx, p)?;
-            let cur: Option<String> = tx.query_row(
-                "SELECT trigger_state_json FROM feed_provider_state WHERE provider_id = ?1",
-                [p],
-                |r| r.get(0),
-            )?;
-            let mut st: TriggerState = cur.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let q = owner.id();
+            let mut st = load_state(&tx, q)?.unwrap_or_default();
+            let mut recent = recent_ids(&tx, q)?;
             let ts = crate::util::ts(&now);
-            match kind {
-                0 => {
+            let mut nudged = Vec::new();
+            let error = match step {
+                Step::Start => {
+                    st.delete_failing_since = None;
+                    None
+                }
+                Step::Receive(messages, subscribers) => {
                     st.last_receive_at = Some(ts.clone());
                     st.receive_failing_since = None;
-                }
-                1 => {
-                    st.receive_failing_since.get_or_insert(ts.clone());
-                }
-                2 => st.delete_failing_since = None,
-                3 => {
-                    st.delete_failing_since.get_or_insert(ts.clone());
-                }
-                _ => {
-                    st.delete_failing_since = None;
-                    if st.queue != start {
-                        // Another queue: the old one's receive streak and ids say nothing of it.
-                        st.receive_failing_since = None;
-                        st.recent_ids.clear();
-                        st.queue = start.clone();
+                    // A provider edited or disabled since it was read keeps no nudge of this
+                    // queue's (its reload reads it again).
+                    let current = subscribers
+                        .iter()
+                        .map(|s| s.is_current(&tx))
+                        .collect::<anyhow::Result<Vec<bool>>>()?;
+                    let mut last: HashMap<usize, String> = HashMap::new();
+                    for (id, nudges, unreadable) in messages {
+                        st.last_message_at = Some(ts.clone());
+                        st.received = st.received.saturating_add(1);
+                        let hits: Vec<usize> = nudges.into_iter().filter(|i| current[*i]).collect();
+                        if hits.is_empty() {
+                            st.unmatched = st.unmatched.saturating_add(1);
+                        } else {
+                            st.matched = st.matched.saturating_add(1);
+                        }
+                        if let Some(why) = unreadable {
+                            st.unreadable = st.unreadable.saturating_add(1);
+                            st.last_unreadable = Some(why.into());
+                        }
+                        for i in hits {
+                            last.insert(i, id.clone());
+                        }
+                        recent.push_back(id);
                     }
+                    while recent.len() > RECENT_IDS {
+                        recent.pop_front();
+                    }
+                    for (i, message) in last {
+                        let p = &subscribers[i].provider;
+                        super::store::ensure_provider_state(&tx, p)?;
+                        // The nudge is durable before the batch is deleted (feed-scheduling.md §7).
+                        tx.execute(
+                            "UPDATE feed_provider_state SET nudged_at = ?2, due_cause = 'sqs',
+                                 last_nudge_at = ?2, last_nudge_message = ?3
+                             WHERE provider_id = ?1",
+                            rusqlite::params![p, nudged_at, message],
+                        )?;
+                        nudged.push(p.clone());
+                    }
+                    None
                 }
-            }
-            if let Some(e) = &err {
+                Step::ReceiveFailed(e) => {
+                    st.receive_failing_since.get_or_insert(ts.clone());
+                    Some(e)
+                }
+                Step::DeleteDone => {
+                    st.delete_failing_since = None;
+                    None
+                }
+                Step::DeleteFailed(e) => {
+                    st.delete_failing_since.get_or_insert(ts.clone());
+                    Some(e)
+                }
+            };
+            if let Some(e) = &error {
                 st.last_error = Some(crate::util::sanitize_for_message(e, 300));
                 st.last_error_at = Some(ts.clone());
             }
-            if let Some(nudged_at) = nudged_at {
-                st.last_message_at = Some(ts.clone());
-                st.messages = st.messages.saturating_add(ids.len() as u64);
-                for id in &ids {
-                    st.recent_ids.push_back(id.clone());
-                }
-                while st.recent_ids.len() > RECENT_IDS {
-                    st.recent_ids.pop_front();
-                }
-                // The nudge is durable before the batch is deleted (feed-scheduling.md §7).
-                tx.execute(
-                    "UPDATE feed_provider_state SET nudged_at = ?2, due_cause = 'sqs' WHERE provider_id = ?1",
-                    rusqlite::params![p, nudged_at],
-                )?;
-            }
-            tx.execute(
-                "UPDATE feed_provider_state SET trigger_state_json = ?2 WHERE provider_id = ?1",
-                rusqlite::params![p, serde_json::to_string(&st)?],
-            )?;
+            store_state(&tx, q, &st, &recent)?;
             // Receives or deletes failing for its threshold (1 h) raise the alert; both working
             // again resolve it.
             let since = [&st.receive_failing_since, &st.delete_failing_since]
@@ -699,71 +955,102 @@ async fn record(
             .flatten()
             .collect();
             let spec = RaiseSpec::new(
-                "feed_provider_trigger_down",
+                "sqs_queue_down",
                 Severity::Warning,
-                format!("feed_provider_trigger_down:{p}"),
-                format!("Feed provider {p}: its SQS queue can't be read"),
-                json!({"failing": which, "since": since.map(|s| crate::util::ts(&s)), "last_error": st.last_error}),
-            )
-            .feed_provider(p.clone());
+                alert_key(q),
+                format!("SQS queue {q}: it can't be read"),
+                json!({"queue": q, "failing": which, "since": since.map(|s| crate::util::ts(&s)), "last_error": st.last_error}),
+            );
             let mut ch = AlertChanges::default();
             alerts.condition_in(&tx, &spec, since, threshold, now, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
-            Ok(Some(ch))
+            Ok(Some((ch, nudged)))
         })
         .await;
     match r {
-        Ok(Some(ch)) => {
+        Ok(Some((ch, nudged))) => {
             state.alerts.announce(ch);
-            Recorded::Stored
+            (Recorded::Stored, nudged)
         }
-        Ok(None) => Recorded::Gone,
+        Ok(None) => (Recorded::Gone, vec![]),
         Err(e) => {
-            tracing::warn!(provider = %provider, error = %format!("{e:#}"), "cannot record the SQS trigger's state");
-            Recorded::Failed
+            tracing::warn!(queue = %queue, error = %format!("{e:#}"), "cannot record the SQS queue's state");
+            (Recorded::Failed, vec![])
         }
     }
 }
 
-/// Record a successful receive before any delete. Only newly seen messages wake the
-/// provider, and only after their nudge is durable.
+/// Matches the messages not seen before against the subscribers, and records them before any
+/// delete. Only providers whose nudge is durable are woken.
 async fn record_received(
     state: &SharedState,
     owner: &Arc<PollOwner>,
     cancel: &CancellationToken,
-    messages: &[MessageIds],
+    messages: Vec<Received>,
     seen: &VecDeque<String>,
-) -> Recorded {
-    let new_ids: Vec<String> = messages
-        .iter()
-        .filter(|message| !seen.contains(&message.id))
-        .map(|message| message.id.clone())
-        .collect();
-    if new_ids.is_empty() {
-        return record(state, owner, cancel, Event::ReceiveOk).await;
+    subscribers: &[Subscriber],
+) -> (Recorded, Vec<MessageIds>) {
+    let mut ids = Vec::with_capacity(messages.len());
+    let mut matched = Vec::new();
+    let mut new: HashSet<String> = HashSet::new();
+    for m in messages {
+        if !seen.contains(&m.ids.id) && new.insert(m.ids.id.clone()) {
+            let doc = document(m.body.as_deref().unwrap_or_default());
+            matched.push(Matched {
+                id: m.ids.id.clone(),
+                nudges: subscribers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.wants(&doc))
+                    .map(|(i, _)| i)
+                    .collect(),
+                unreadable: doc.err(),
+            });
+        }
+        ids.push(m.ids);
     }
-    let outcome = record(state, owner, cancel, Event::Nudge(&new_ids)).await;
+    if matched.is_empty() {
+        return (record(state, owner, cancel, Event::ReceiveOk).await, ids);
+    }
+    let (outcome, nudged) = record_nudges(
+        state,
+        owner,
+        cancel,
+        Event::Received {
+            messages: &matched,
+            subscribers,
+        },
+    )
+    .await;
     if outcome == Recorded::Stored {
-        tracing::info!(provider = %owner.provider, messages = new_ids.len(), "SQS nudge");
-        state.feeds.want_now(&owner.provider, Cause::Sqs);
+        tracing::info!(queue = %owner.id(), messages = matched.len(), providers = nudged.len(), "SQS messages");
+        for p in &nudged {
+            state.feeds.want_now(p, Cause::Sqs);
+        }
     }
-    outcome
+    (outcome, ids)
 }
 
-/// The ids already seen and whether a nudge is pending.
-async fn stored(state: &SharedState, provider: &str) -> (VecDeque<String>, bool) {
-    let p = provider.to_string();
+/// The queue's recent message ids, and which of `subscribers` have a nudge pending.
+async fn stored(
+    state: &SharedState,
+    queue: &str,
+    subscribers: &[Subscriber],
+) -> (VecDeque<String>, HashSet<String>) {
+    let q = queue.to_string();
+    let providers: Vec<String> = subscribers.iter().map(|s| s.provider.clone()).collect();
     state
         .db
         .read(move |c| {
-            let s = super::store::load_provider_state(c, &p)?;
-            let ids = s
-                .trigger_state
-                .and_then(|v| serde_json::from_value::<TriggerState>(v).ok())
-                .map(|t| t.recent_ids)
-                .unwrap_or_default();
-            Ok::<_, anyhow::Error>((ids, s.nudged_at.is_some()))
+            let ids = recent_ids(c, &q)?;
+            let mut nudged = HashSet::new();
+            for p in providers {
+                if super::store::load_provider_state(c, &p)?.nudged_at.is_some() {
+                    nudged.insert(p);
+                }
+            }
+            Ok::<_, anyhow::Error>((ids, nudged))
         })
         .await
         .unwrap_or_default()
@@ -771,24 +1058,11 @@ async fn stored(state: &SharedState, provider: &str) -> (VecDeque<String>, bool)
 
 /// The credentials: the secret access key resolved from its `${secret:name}` reference, the
 /// access key id as typed or resolved from its reference.
-async fn creds(state: &SharedState, t: &Trigger) -> Result<Credentials, SqsError> {
-    let Trigger::Sqs {
-        access_key_id,
-        secret_access_key,
-        ..
-    } = t
-    else {
-        return Err(SqsError("not an sqs trigger".into()));
-    };
-    let v = serde_json::json!({"a": access_key_id, "s": secret_access_key});
-    let names = crate::config::model::FeedProviderDef {
-        config: v.clone(),
-        ..Default::default()
-    }
-    .secret_refs();
+async fn creds(state: &SharedState, q: &SqsQueueDef) -> Result<Credentials, SqsError> {
+    let v = serde_json::json!({"a": q.access_key_id, "s": q.secret_access_key});
     let values = state
         .config
-        .secret_values(names)
+        .secret_values(q.secret_refs())
         .await
         .map_err(|_| SqsError("the AWS keys' secrets can't be read".into()))?;
     let r = picket_lookup::secrets::resolve(&v, &values)
@@ -807,19 +1081,11 @@ async fn creds(state: &SharedState, t: &Trigger) -> Result<Credentials, SqsError
     Ok(Credentials::new(id, key, None, None, "picket"))
 }
 
-/// One provider's long-poll loop, until it is stopped (`cancel`) or the stored provider is no
-/// longer this trigger (then `true`: [`sync`] starts it again once it is wanted).
-async fn poll(
-    state: SharedState,
-    owner: Arc<PollOwner>,
-    cancel: CancellationToken,
-    mut route: watch::Receiver<i64>,
-) -> bool {
-    let provider = &owner.provider;
-    let Trigger::Sqs { queue_url, .. } = &owner.trigger else {
-        return false;
-    };
-    let Some((region, _, _)) = crate::config::validate::parse_queue_url(queue_url) else {
+/// One queue's long-poll loop, until it is stopped (`cancel`) or the stored queue is no longer
+/// this one (then `true`: [`sync`] starts it again once it is wanted).
+async fn poll(state: SharedState, owner: Arc<PollOwner>, cancel: CancellationToken) -> bool {
+    let queue = owner.id();
+    let Some((region, _, _)) = crate::config::validate::parse_queue_url(&owner.queue.queue_url) else {
         return false;
     };
     let Some(client) = client::client(&state, Arc::clone(&owner), region) else {
@@ -834,9 +1100,8 @@ async fn poll(
     }
     let mut failures = 0u32;
     let mut pending = Pending::default();
-    let mut revision = *route.borrow_and_update();
-    tracing::info!(provider = %provider, "SQS trigger polling");
-    if record(&state, &owner, &cancel, Event::Start(queue_url)).await == Recorded::Gone {
+    tracing::info!(queue = %queue, "SQS queue polling");
+    if record(&state, &owner, &cancel, Event::Start).await == Recorded::Gone {
         return true;
     }
     loop {
@@ -845,32 +1110,33 @@ async fn poll(
         }
         // Deletes that failed are retried on their own backoff, without holding up receives (a
         // message whose delete keeps failing comes back and is ignored by id meanwhile).
-        let current = *route.borrow_and_update();
-        if revision != current {
-            revision = current;
-            failures = 0;
-            pending.next_try = None;
-        }
         let tried = pending.due(state.clock.instant());
         if !tried.is_empty()
-            && delete_messages(&state, &owner, queue_url, &cancel, &mut pending, &tried, &client).await
-                == Recorded::Gone
+            && delete_messages(&state, &owner, &cancel, &mut pending, &tried, &client).await == Recorded::Gone
         {
             return true;
         }
-        // Pacing: no poll while a nudge is pending or a check runs (feed-scheduling.md §7).
+        // Pacing: no poll while every subscriber has a nudge pending or a check running
+        // (feed-scheduling.md §7).
         #[cfg(feature = "testkit")]
         state.feeds.sqs.checkpoint(PausePoint::PollDecision).await;
         let checked = state.feeds.checked.notified();
         tokio::pin!(checked);
         checked.as_mut().enable();
-        let (seen, nudged) = stored(&state, provider).await;
-        if nudged || state.feeds.is_checking(provider) {
+        let subscribers = subscribers(&state, queue);
+        if subscribers.is_empty() {
+            // The reload that left it without one stops this task.
+            return true;
+        }
+        let (seen, nudged) = stored(&state, queue, &subscribers).await;
+        if subscribers
+            .iter()
+            .all(|s| nudged.contains(&s.provider) || state.feeds.is_checking(&s.provider))
+        {
             let tick = pending.next_try.map_or(PAUSE_TICK, |t| {
                 t.saturating_duration_since(state.clock.instant()).min(PAUSE_TICK)
             });
             tokio::select! {
-                _ = route.changed() => {}
                 () = &mut checked => {}
                 () = sleep(&state, &cancel, tick.max(Duration::from_millis(50))) => {}
             }
@@ -878,8 +1144,7 @@ async fn poll(
         }
         let r = tokio::select! {
             _ = cancel.cancelled() => return false,
-            _ = route.changed() => continue,
-            r = client::receive(&client, queue_url) => r,
+            r = client::receive(&client, &owner.queue.queue_url) => r,
         };
         let msgs = match r {
             Ok(messages) => messages,
@@ -890,16 +1155,17 @@ async fn poll(
                 {
                     return true;
                 }
-                sleep_receive_backoff(&state, &cancel, &mut route, backoff(failures)).await;
+                sleep_receive_backoff(&state, &cancel, backoff(failures)).await;
                 continue;
             }
         };
-        match record_received(&state, &owner, &cancel, &msgs, &seen).await {
+        let (outcome, msgs) = record_received(&state, &owner, &cancel, msgs, &seen, &subscribers).await;
+        match outcome {
             Recorded::Gone => return true,
             Recorded::Failed => {
                 // Leave the messages in SQS so they can return after their visibility timeout.
                 failures += 1;
-                sleep_receive_backoff(&state, &cancel, &mut route, backoff(failures)).await;
+                sleep_receive_backoff(&state, &cancel, backoff(failures)).await;
                 continue;
             }
             Recorded::Stored => failures = 0,
@@ -908,8 +1174,7 @@ async fn poll(
         // the pending backoff (feed-scheduling.md §7 Errors); the others are deleted now.
         let fresh: Vec<MessageIds> = msgs.iter().filter(|m| !pending.refresh(m)).cloned().collect();
         if !fresh.is_empty() {
-            if delete_messages(&state, &owner, queue_url, &cancel, &mut pending, &fresh, &client).await
-                == Recorded::Gone
+            if delete_messages(&state, &owner, &cancel, &mut pending, &fresh, &client).await == Recorded::Gone
             {
                 return true;
             }
@@ -926,77 +1191,46 @@ async fn poll(
             let deadline = state.clock.instant() + wait;
             #[cfg(feature = "testkit")]
             state.feeds.sqs.checkpoint(PausePoint::RedeliveryWait(wait)).await;
-            wait_for_retry(&state, &cancel, &mut route, deadline).await;
+            sleep_until(&state, &cancel, deadline).await;
         }
     }
 }
 
 async fn sleep(state: &SharedState, cancel: &CancellationToken, d: Duration) {
+    sleep_until(state, cancel, state.clock.instant() + d).await;
+}
+
+async fn sleep_until(state: &SharedState, cancel: &CancellationToken, deadline: tokio::time::Instant) {
     cancel
-        .run_until_cancelled(state.clock.sleep_until(state.clock.instant() + d))
+        .run_until_cancelled(state.clock.sleep_until(deadline))
         .await;
 }
 
-async fn sleep_receive_backoff(
-    state: &SharedState,
-    cancel: &CancellationToken,
-    route: &mut watch::Receiver<i64>,
-    d: Duration,
-) {
+async fn sleep_receive_backoff(state: &SharedState, cancel: &CancellationToken, d: Duration) {
     let deadline = state.clock.instant() + d;
     #[cfg(feature = "testkit")]
     state.feeds.sqs.checkpoint(PausePoint::ReceiveBackoff).await;
-    wait_for_retry(state, cancel, route, deadline).await;
+    sleep_until(state, cancel, deadline).await;
 }
 
-async fn wait_for_retry(
-    state: &SharedState,
-    cancel: &CancellationToken,
-    route: &mut watch::Receiver<i64>,
-    deadline: tokio::time::Instant,
-) {
-    tokio::select! {
-        _ = cancel.cancelled() => {},
-        _ = route.changed() => {},
-        () = state.clock.sleep_until(deadline) => {},
-    }
-}
-
-/// A provider's trigger changed away from `sqs`, or the provider was disabled (another queue's
-/// task records its own start): its `feed_provider_trigger_down` resolves (`by`) and the receive
-/// and delete streaks end, as nothing reads the queue any more (feed-scheduling.md §7, README §2
-/// Alerts). The caller stopped the task first ([`sync`]), so nothing it had in flight lands
-/// after this.
-pub(crate) async fn trigger_left(state: &SharedState, provider: &str, by: &'static str) {
+/// A queue deleted, or left without an enabled subscriber: its `sqs_queue_down` resolves (`by`)
+/// and the receive and delete streaks end, as nothing reads the queue any more
+/// (feed-scheduling.md §7, README §2 Alerts). The caller stopped the task first ([`sync`]), so
+/// nothing it had in flight lands after this.
+async fn queue_left(state: &SharedState, queue: &str, by: &'static str) {
     let alerts = state.alerts.clone();
-    let p = provider.to_string();
+    let q = queue.to_string();
     let r = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let cur: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT trigger_state_json FROM feed_provider_state WHERE provider_id = ?1",
-                    [&p],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(Some(j)) = cur {
-                let mut st: TriggerState = serde_json::from_str(&j).unwrap_or_default();
-                st.receive_failing_since = None;
-                st.delete_failing_since = None;
-                tx.execute(
-                    "UPDATE feed_provider_state SET trigger_state_json = ?2 WHERE provider_id = ?1",
-                    rusqlite::params![p, serde_json::to_string(&st)?],
-                )?;
-            }
-            let mut ch = AlertChanges::default();
-            alerts.resolve_in(
-                &tx,
-                &format!("feed_provider_trigger_down:{p}"),
-                Some(&json!({"by": by})),
-                &mut ch,
+            tx.execute(
+                "UPDATE sqs_queue_state SET receive_failing_since = NULL, delete_failing_since = NULL
+                 WHERE queue_id = ?1",
+                [&q],
             )?;
+            let mut ch = AlertChanges::default();
+            alerts.resolve_in(&tx, &alert_key(&q), Some(&json!({"by": by})), &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
             Ok::<_, anyhow::Error>(ch)
@@ -1005,19 +1239,9 @@ pub(crate) async fn trigger_left(state: &SharedState, provider: &str, by: &'stat
     match r {
         Ok(ch) => state.alerts.announce(ch),
         Err(e) => {
-            tracing::warn!(provider = %provider, error = %format!("{e:#}"), "cannot end the SQS trigger's state")
+            tracing::warn!(queue = %queue, error = %format!("{e:#}"), "cannot end the SQS queue's state")
         }
     }
-}
-
-/// The SQS trigger's status for the UI (feed-scheduling.md §6): the last receive, message and
-/// error.
-pub fn status_of(t: Option<&serde_json::Value>) -> Option<TriggerState> {
-    t.and_then(|v| serde_json::from_value::<TriggerState>(v.clone()).ok())
-        .map(|mut s| {
-            s.recent_ids.clear();
-            s
-        })
 }
 
 /// The time a nudge was recorded, if one is pending (tests).
@@ -1028,6 +1252,68 @@ pub fn nudged(state: &super::store::ProviderState) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sub(conditions: &[(&str, Option<&str>)]) -> Subscriber {
+        let conditions: Vec<SqsMatch> = conditions
+            .iter()
+            .map(|(path, is)| SqsMatch {
+                path: (*path).into(),
+                is: is.map(str::to_owned),
+            })
+            .collect();
+        Subscriber {
+            provider: "p".into(),
+            trigger: Trigger::default(),
+            creation_gen: None,
+            trigger_gen: 0,
+            conditions: conditions.iter().map(condition).collect::<Result<_, _>>().ok(),
+        }
+    }
+
+    /// #322: a body is its JSON, an SNS notification its parsed `Message`; a subscriber is
+    /// nudged when every condition holds, one without conditions by every message, unreadable
+    /// ones included.
+    #[test]
+    fn messages_match_their_subscribers() {
+        let plain = document(r#"{"list": "malware-domains", "version": 3, "lists": [{"full": true}]}"#);
+        let sns = document(
+            &json!({"Type": "Notification", "Message": r#"{"list": "malware-domains", "version": 2}"#})
+                .to_string(),
+        );
+        let bad_sns = document(&json!({"Type": "Notification", "Message": "x"}).to_string());
+        let unreadable = document("not json");
+        assert_eq!(unreadable, Err("the body isn't JSON"));
+        assert_eq!(bad_sns, Err("the SNS notification's Message isn't JSON"));
+        assert_eq!(sns.as_ref().unwrap()["version"], 2);
+        // A `Type` other than Notification is the message itself.
+        assert_eq!(
+            document(r#"{"Type": "Other", "Message": "{}"}"#).unwrap()["Type"],
+            "Other"
+        );
+
+        let everything = sub(&[]);
+        let list = sub(&[
+            ("$.list", Some(r#"== "malware-domains""#)),
+            ("$.version", Some(">= 3")),
+        ]);
+        let full = sub(&[("$.lists[?@.full == true]", None)]);
+        let broken = sub(&[("list", None)]);
+        for doc in [&plain, &sns, &bad_sns, &unreadable] {
+            assert!(everything.wants(doc));
+            assert!(!broken.wants(doc));
+        }
+        assert!(list.wants(&plain));
+        assert!(!list.wants(&sns), "version 2");
+        assert!(!list.wants(&unreadable));
+        assert!(full.wants(&plain) && !full.wants(&sns));
+        assert!(
+            condition(&SqsMatch {
+                path: "$.a".into(),
+                is: Some("~ 1".into())
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn backoff_doubles_to_five_minutes() {
@@ -1267,37 +1553,41 @@ mod tests {
         )
         .await
         .unwrap();
-        let trigger = Trigger::Sqs {
+        let queue = SqsQueueDef {
+            id: "q".into(),
+            name: "Q".into(),
             queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/lists".into(),
             access_key_id: "${secret:aws_id}".into(),
             secret_access_key: "${secret:aws_key}".into(),
+            proxy: None,
+        };
+        let trigger = serde_json::to_string(&Trigger::Sqs {
+            queue: "q".into(),
+            conditions: vec![],
             backstop: picket_api::DurationStr::hours(1),
             min_interval: picket_api::DurationStr::minutes(1),
-        };
-        let trigger_json = serde_json::to_string(&trigger).unwrap();
+        })
+        .unwrap();
         headless
             .db
             .write(move |c| {
                 c.execute(
-                    "INSERT INTO feed_providers(id, name, enabled, module, config_json, trigger_json, files_json)
-                     VALUES ('q', 'Q', 1, 'http', '{\"url\":\"https://lists.example/a.txt\"}', ?1, '[]')",
-                    [&trigger_json],
-                )?;
-                c.execute(
-                    "INSERT INTO feed_provider_state(provider_id, creation_gen, trigger_gen)
-                     VALUES ('q', 1, 0)",
+                    "INSERT INTO sqs_queues(id, name, queue_url, access_key_id, secret_access_key)
+                     VALUES ('q', 'Q', 'https://sqs.us-east-1.amazonaws.com/123456789012/lists',
+                             '${secret:aws_id}', '${secret:aws_key}')",
                     [],
+                )?;
+                c.execute("INSERT INTO sqs_queue_state(queue_id, gen) VALUES ('q', 1)", [])?;
+                c.execute(
+                    "INSERT INTO feed_providers(id, name, enabled, module, config_json, trigger_json, files_json)
+                     VALUES ('p', 'P', 1, 'http', '{\"url\":\"https://lists.example/a.txt\"}', ?1, '[]')",
+                    [&trigger],
                 )?;
                 Ok::<_, anyhow::Error>(())
             })
             .await
             .unwrap();
-        let owner = Arc::new(PollOwner {
-            provider: "q".into(),
-            trigger,
-            creation_gen: Some(1),
-            trigger_gen: 0,
-        });
+        let owner = Arc::new(PollOwner { queue, poll_gen: 1 });
         (dir, headless, time, owner, CancellationToken::new())
     }
 
@@ -1314,8 +1604,8 @@ mod tests {
                          first_seen, last_seen, count, state
                      )
                      SELECT
-                         'condition', 'warning', 'feed_provider_trigger_down',
-                         'feed_provider_trigger_down:cap-' || n, 'cap', '{}',
+                         'condition', 'warning', 'sqs_queue_down',
+                         'sqs_queue_down:cap-' || n, 'cap', '{}',
                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 'resolved'
                      FROM seq",
                     [crate::alerts::MAX_PER_KIND],
@@ -1344,7 +1634,7 @@ mod tests {
         assert_eq!(outcome, Recorded::Stored);
         let alert = state
             .alerts
-            .get_by_key("feed_provider_trigger_down:q")
+            .get_by_key("sqs_queue_down:q")
             .await
             .unwrap()
             .expect("alert stored");
@@ -1353,7 +1643,7 @@ mod tests {
         assert_eq!(announced.len(), 1, "{events:?}");
         assert_eq!(announced[0].level, "INFO");
         assert_eq!(announced[0].message, "alert raised");
-        assert_eq!(announced[0].kind.as_deref(), Some("feed_provider_trigger_down"));
+        assert_eq!(announced[0].kind.as_deref(), Some("sqs_queue_down"));
         assert_eq!(announced[0].id, Some(alert.id));
         assert_eq!(announced[0].count, Some(1));
         assert_eq!(state.alerts.dropped(), 0);
@@ -1370,7 +1660,7 @@ mod tests {
         assert_eq!(outcome, Recorded::Stored);
         let resolved = state
             .alerts
-            .get_by_key("feed_provider_trigger_down:q")
+            .get_by_key("sqs_queue_down:q")
             .await
             .unwrap()
             .expect("alert retained");
@@ -1379,7 +1669,7 @@ mod tests {
         assert_eq!(announced.len(), 1, "{events:?}");
         assert_eq!(announced[0].level, "INFO");
         assert_eq!(announced[0].message, "alert resolved");
-        assert_eq!(announced[0].kind.as_deref(), Some("feed_provider_trigger_down"));
+        assert_eq!(announced[0].kind.as_deref(), Some("sqs_queue_down"));
         assert_eq!(announced[0].id, Some(alert.id));
         assert_eq!(state.alerts.dropped(), 0);
     }
@@ -1402,7 +1692,7 @@ mod tests {
         assert!(
             state
                 .alerts
-                .get_by_key("feed_provider_trigger_down:q")
+                .get_by_key("sqs_queue_down:q")
                 .await
                 .unwrap()
                 .is_none(),
@@ -1413,7 +1703,7 @@ mod tests {
         assert_eq!(announced.len(), 1, "{events:?}");
         assert_eq!(announced[0].level, "WARN");
         assert!(announced[0].message.starts_with("alert dropped:"), "{events:?}");
-        assert_eq!(announced[0].kind.as_deref(), Some("feed_provider_trigger_down"));
+        assert_eq!(announced[0].kind.as_deref(), Some("sqs_queue_down"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1438,7 +1728,7 @@ mod tests {
                          parent_id INTEGER REFERENCES test_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
                      );
                      CREATE TRIGGER test_fail_sqs_commit
-                     AFTER UPDATE OF trigger_state_json ON feed_provider_state
+                     AFTER UPDATE OF last_error ON sqs_queue_state
                      BEGIN
                          INSERT INTO test_commit_child(parent_id) VALUES (999);
                      END;",
@@ -1455,7 +1745,7 @@ mod tests {
         assert!(
             state
                 .alerts
-                .get_by_key("feed_provider_trigger_down:q")
+                .get_by_key("sqs_queue_down:q")
                 .await
                 .unwrap()
                 .is_none()
@@ -1512,7 +1802,7 @@ mod tests {
         assert!(
             state
                 .alerts
-                .get_by_key("feed_provider_trigger_down:q")
+                .get_by_key("sqs_queue_down:q")
                 .await
                 .unwrap()
                 .is_none()
@@ -1520,15 +1810,12 @@ mod tests {
         assert_eq!(state.alerts.dropped(), 0);
         assert!(alert_events(&events).is_empty(), "{events:?}");
 
-        // Stale owner (trigger generation moved on): returns Gone without writing or announcing,
-        // both when uncapped and when the kind cap is full.
+        // Stale owner (the queue's generation moved on): returns Gone without writing or
+        // announcing, both when uncapped and when the kind cap is full.
         state
             .db
             .write(|c| {
-                c.execute(
-                    "UPDATE feed_provider_state SET trigger_gen = trigger_gen + 1 WHERE provider_id = 'q'",
-                    [],
-                )?;
+                c.execute("UPDATE sqs_queue_state SET gen = 2 WHERE queue_id = 'q'", [])?;
                 Ok::<_, anyhow::Error>(())
             })
             .await
@@ -1539,7 +1826,7 @@ mod tests {
         assert!(
             state
                 .alerts
-                .get_by_key("feed_provider_trigger_down:q")
+                .get_by_key("sqs_queue_down:q")
                 .await
                 .unwrap()
                 .is_none()

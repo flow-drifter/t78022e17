@@ -69,6 +69,7 @@ pub const ENTITY_ROUTES: &[EntityRoute] = &[
     entity::<model::ListenerDef>(EntityKind::Listener, "listeners", "Listeners"),
     entity::<model::ProfileDef>(EntityKind::Profile, "profiles", "Profiles"),
     entity::<model::ProxyDef>(EntityKind::Proxy, "proxies", "Proxies"),
+    entity::<model::SqsQueueDef>(EntityKind::SqsQueue, "sqs-queues", "SQS queues"),
     entity::<model::TrustStoreDef>(EntityKind::TrustStore, "trust-stores", "Trust stores"),
     entity::<model::NetworkDef>(EntityKind::Network, "networks", "Networks"),
     entity::<model::UpstreamDef>(EntityKind::Upstream, "upstreams", "Upstreams"),

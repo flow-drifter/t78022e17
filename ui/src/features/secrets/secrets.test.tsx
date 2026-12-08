@@ -26,7 +26,7 @@ const secret = (name: string, has_value: boolean, extra: Record<string, unknown>
 });
 const HAGEZI = (fixtures["/feed-providers"] as { items: Record<string, unknown>[] }).items[0]!;
 
-/** A core with secrets, a feed provider that names two of them and a lookup provider that names one. */
+/** A core with secrets, a feed provider that names one, an SQS queue that names one never stored, and a lookup provider that names one. */
 function core(extra: Route[] = [], more: ReturnType<typeof secret>[] = []) {
   const stored = [secret("gh_token", true), secret("spare", true), secret("vt_key", false), ...more];
   const routes: Route[] = [
@@ -35,7 +35,12 @@ function core(extra: Route[] = [], more: ReturnType<typeof secret>[] = []) {
     {
       method: "GET",
       path: "/feed-providers",
-      body: page([{ ...HAGEZI, config: { ...(HAGEZI.config as object), token: "${secret:gh_token}" }, trigger: { kind: "webhook", secret: "${secret:hook_secret}" } }]),
+      body: page([{ ...HAGEZI, config: { ...(HAGEZI.config as object), token: "${secret:gh_token}" } }]),
+    },
+    {
+      method: "GET",
+      path: "/sqs-queues",
+      body: page([{ id: "lists", name: "Lists queue", queue_url: "https://sqs.eu-west-1.amazonaws.com/123456789012/lists", access_key_id: "AKIAIOSFODNN7EXAMPLE", secret_access_key: "${secret:hook_secret}" }]),
     },
     { method: "GET", path: "/lookup-providers", body: page([{ id: "vt", name: "VirusTotal", config: { headers: [{ name: "x-apikey", value: "${secret:vt_key}" }] } }]) },
     {
@@ -71,13 +76,18 @@ describe("what uses a secret", () => {
     expect([...secretRefs("no reference, $secret:x or ${other:x}")]).toEqual([]);
   });
 
-  it("is a feed provider by its settings or change notifications, or a lookup provider by its settings", () => {
-    const users = secretUsers([{ id: "gh", name: "GitHub", config: { token: "${secret:t}" }, trigger: { secret: "${secret:hook}" } }], [{ id: "vt", name: "", config: { key: "${secret:t}" } }]);
+  it("is a feed provider or a lookup provider by its settings, or an SQS queue by its AWS keys", () => {
+    const users = secretUsers(
+      [{ id: "gh", name: "GitHub", config: { token: "${secret:t}" } }],
+      [{ id: "vt", name: "", config: { key: "${secret:t}" } }],
+      [],
+      [{ id: "lists", name: "Lists", queue_url: "https://sqs.eu-west-1.amazonaws.com/123456789012/lists", access_key_id: "AKIAEXAMPLEEXAMPLE", secret_access_key: "${secret:hook}" }],
+    );
     expect(users.get("t")).toEqual([
       { kind: "Feed provider", id: "gh", label: "GitHub" },
       { kind: "Lookup provider", id: "vt", label: "vt" },
     ]);
-    expect(users.get("hook")).toEqual([{ kind: "Feed provider", id: "gh", label: "GitHub" }]);
+    expect(users.get("hook")).toEqual([{ kind: "SQS queue", id: "lists", label: "Lists" }]);
   });
 
   it("counts only a proxy's selected global secret references", () => {
@@ -106,10 +116,10 @@ describe("Secrets", () => {
     expect(empty).toHaveTextContent("No value");
     expect(within(empty).getByRole("link", { name: "VirusTotal" })).toHaveAttribute("href", "/lookup-providers/vt");
     expect(await row("spare")).toHaveTextContent("Nothing");
-    // Named by the provider's change notifications, never stored.
+    // Named by an SQS queue's secret access key, never stored.
     const missing = await row("hook_secret");
     expect(missing).toHaveTextContent("Not stored");
-    expect(within(missing).getByRole("link", { name: "HaGeZi" })).toBeInTheDocument();
+    expect(within(missing).getByRole("link", { name: "Lists queue" })).toHaveAttribute("href", "/sqs-queues");
     expect(within(missing).queryByRole("button", { name: "Delete hook_secret" })).toBeNull();
     expect(within(missing).getByRole("button", { name: "Set the value of hook_secret" })).toBeInTheDocument();
   });

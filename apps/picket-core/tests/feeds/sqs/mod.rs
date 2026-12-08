@@ -3,7 +3,8 @@
 //! nudge and one check, the nudge recorded in core.db before the batch is deleted (so a restart
 //! between receive and check loses none), a redelivered message id ignored, a delete reply with
 //! failed entries retried, a nudge during a check, the backstop, receives failing raising
-//! `feed_provider_trigger_down`, and a queue a second provider can't use.
+//! `sqs_queue_down`, and several providers subscribed to one queue with one poll and per-provider
+//! matches (`subscribers`).
 
 use crate::common;
 
@@ -34,6 +35,8 @@ const BODY: &str = "SECRET-MESSAGE-BODY {\"Records\": []}";
 struct Queue {
     /// (id, receipt) waiting.
     waiting: VecDeque<(String, String)>,
+    /// Message bodies by id ([`BODY`] for the others).
+    bodies: std::collections::HashMap<String, String>,
     /// Receipts deleted, in order.
     deleted: Vec<String>,
     /// Receipts whose delete fails (once each).
@@ -69,6 +72,8 @@ struct Queue {
     hold_delete: Option<(tokio::sync::oneshot::Sender<()>, CancellationToken)>,
     /// Receives of [`OTHER`].
     other_receives: tokio::sync::watch::Sender<usize>,
+    /// Hold every receive's reply until this is cancelled.
+    hold_receives: Option<CancellationToken>,
 }
 
 impl Queue {
@@ -76,6 +81,12 @@ impl Queue {
         self.next += 1;
         self.waiting
             .push_back((id.to_string(), format!("rh-{id}-{}", self.next)));
+    }
+
+    /// A message with its own body.
+    fn push_body(&mut self, id: &str, body: &str) {
+        self.bodies.insert(id.to_string(), body.to_string());
+        self.push(id);
     }
 }
 
@@ -179,6 +190,16 @@ fn handle(q: &Mutex<Queue>, s: &Seen, queue_url: &str) -> Reply {
     match s.header("x-amz-target") {
         Some("AmazonSQS.ReceiveMessage") => {
             q.receives.send_modify(|n| *n += 1);
+            if let Some(release) = q.hold_receives.clone() {
+                return Reply {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
+                    body: ReplyBody::Gated {
+                        chunk: bytes::Bytes::from_static(b"{\"Messages\": []}"),
+                        release,
+                    },
+                };
+            }
             if let Some(reply) = q.receive_reply.take() {
                 return reply;
             }
@@ -210,7 +231,10 @@ fn handle(q: &Mutex<Queue>, s: &Seen, queue_url: &str) -> Reply {
             }
             let msgs: Vec<Value> = batch
                 .into_iter()
-                .map(|(id, rh)| json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": BODY}))
+                .map(|(id, rh)| {
+                    let body = q.bodies.get(&id).map_or(BODY, String::as_str);
+                    json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": body})
+                })
                 .collect();
             let text = json!({"Messages": msgs}).to_string();
             if msgs.is_empty() {
@@ -361,11 +385,29 @@ async fn secrets(c: &Core) {
     }
 }
 
+/// The queue object `id` for `url`.
+fn queue(id: &str, url: &str) -> Value {
+    json!({"id": id, "name": id.to_uppercase(), "queue_url": url, "access_key_id": "${secret:aws_id}",
+           "secret_access_key": "${secret:aws_key}"})
+}
+
+/// Provider `q` (its list at `/a.txt`), subscribed to queue `q` without a match.
 fn provider(min_interval: &str, backstop: &str) -> Value {
-    json!({"id": "q", "name": "Q", "module": "http", "config": {"url": format!("https://{LISTS}/a.txt")},
+    let mut p = subscriber("q", "q", json!([]), min_interval, backstop);
+    p["config"]["url"] = json!(format!("https://{LISTS}/a.txt"));
+    p
+}
+
+/// Provider `id`, subscribed to `queue` with `matches` (its own list URL).
+fn subscriber(id: &str, queue: &str, matches: Value, min_interval: &str, backstop: &str) -> Value {
+    json!({"id": id, "name": id.to_uppercase(), "module": "http", "config": {"url": format!("https://{LISTS}/{id}.txt")},
            "files": [{"match": "response", "feed": {"format": "plain"}}],
-           "trigger": {"kind": "sqs", "queue_url": QUEUE, "access_key_id": "${secret:aws_id}",
-                       "secret_access_key": "${secret:aws_key}", "backstop": backstop, "min_interval": min_interval}})
+           "trigger": {"kind": "sqs", "queue": queue, "match": matches, "backstop": backstop, "min_interval": min_interval}})
+}
+
+/// Creates the queue object `q` for [`QUEUE`].
+async fn create_queue(c: &Core) {
+    save_config(c, Method::POST, "/sqs-queues", &queue("q", QUEUE)).await;
 }
 
 async fn q_i64(c: &Core, sql: &str) -> i64 {
@@ -470,6 +512,7 @@ async fn start_with_time(
     let c = core_with(srv, patch, time).await;
     q.lock().unwrap().db = Some(c.dir.path().join("core.db"));
     secrets(&c).await;
+    create_queue(&c).await;
     let r = ui(&c, Method::POST, "/feed-providers")
         .json(&provider("1m", "1h"))
         .send()
@@ -507,6 +550,7 @@ async fn start_manual(
     if configure_secrets {
         secrets(&c).await;
     }
+    create_queue(&c).await;
     let r = ui(&c, Method::POST, "/feed-providers")
         .json(&provider("1m", "1h"))
         .send()
@@ -531,19 +575,24 @@ async fn start_manual(
 }
 
 async fn edit_provider(c: &Core, f: impl FnOnce(&mut Value)) {
+    edit(c, "/feed-providers/q", f).await;
+}
+
+/// Edits queue `q`.
+async fn edit_queue(c: &Core, f: impl FnOnce(&mut Value)) {
+    edit(c, "/sqs-queues/q", f).await;
+}
+
+async fn edit(c: &Core, path: &str, f: impl FnOnce(&mut Value)) {
     let r = client()
-        .get(common::feeds::url(c, "/feed-providers/q"))
+        .get(common::feeds::url(c, path))
         .header("cookie", c.cookie())
         .send()
         .await
         .unwrap();
     let mut p: Value = r.json().await.unwrap();
     f(&mut p);
-    let r = ui(c, Method::PUT, "/feed-providers/q")
-        .json(&p)
-        .send()
-        .await
-        .unwrap();
+    let r = ui(c, Method::PUT, path).json(&p).send().await.unwrap();
     let st = r.status();
     assert_eq!(st, StatusCode::OK, "{}", r.text().await.unwrap());
 }
@@ -559,11 +608,11 @@ async fn reloaded(c: &Core) {
     .await;
 }
 
-/// Messages counted in the trigger's state.
+/// Messages counted in queue `q`'s state.
 async fn messages(c: &Core) -> i64 {
     q_i64(
         c,
-        "SELECT coalesce(json_extract(trigger_state_json, '$.messages'), 0) FROM feed_provider_state WHERE provider_id = 'q'",
+        "SELECT coalesce((SELECT received FROM sqs_queue_state WHERE queue_id = 'q'), 0)",
     )
     .await
 }
@@ -578,21 +627,24 @@ async fn serve_nudge(c: &Core) {
     .await;
 }
 
-/// The trigger's stored state.
+/// Queue `q`'s stored state, as its status shows it, with its recent ids.
 async fn trigger_state(c: &Core) -> Value {
-    let j: String = c
+    let (mut v, recent): (Value, String) = c
         .state
         .db
         .read(|db| {
-            Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT trigger_state_json FROM feed_provider_state WHERE provider_id = 'q'",
+            let state = picket_core::feeds::sqs::load_state(db, "q")?.unwrap();
+            let recent: String = db.query_row(
+                "SELECT recent_ids_json FROM sqs_queue_state WHERE queue_id = 'q'",
                 [],
                 |r| r.get(0),
-            )?)
+            )?;
+            Ok::<_, anyhow::Error>((serde_json::to_value(state)?, recent))
         })
         .await
         .unwrap();
-    serde_json::from_str(&j).unwrap()
+    v["recent_ids"] = serde_json::from_str(&recent).unwrap();
+    v
 }
 
 /// A loopback proxy with one fixed target. Only this proxy knows the target's port.
@@ -677,4 +729,5 @@ mod connect_proxy;
 mod proxy_routes;
 mod receives;
 mod schedule_writes;
+mod subscribers;
 mod trigger_edits;

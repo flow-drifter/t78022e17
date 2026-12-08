@@ -596,7 +596,7 @@ export const ALERT_KIND: Record<string, string> = {
   feed_limit_reached: "Provider's feed limit reached",
   feed_provider_down: "A feed provider cannot be reached",
   feed_provider_listing_incomplete: "Provider's file listing incomplete",
-  feed_provider_trigger_down: "A feed provider's change notifications fail",
+  sqs_queue_down: "An SQS queue can't be read",
   feed_rebuilt: "Feed entries rebuilt after damage",
   feed_redirect_added: "Feed now redirects names",
   feed_rules_dropped: "Rules dropped by the rule policy",
