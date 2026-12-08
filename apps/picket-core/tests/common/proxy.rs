@@ -74,7 +74,7 @@ impl Proxy {
         let auths = Arc::new(Mutex::new(Vec::new()));
         let require: Arc<Mutex<Option<String>>> = Arc::default();
         let log = Arc::clone(&tunnels);
-        let (alog, req) = (Arc::clone(&auths), Arc::clone(&require));
+        let (auth_log, req) = (Arc::clone(&auths), Arc::clone(&require));
         let accepted: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
         let count = Arc::clone(&accepted);
         let stop = tokio_util::sync::CancellationToken::new();
@@ -90,27 +90,31 @@ impl Proxy {
                     },
                 };
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let (log, tls, alog, req) =
-                    (Arc::clone(&log), tls.clone(), Arc::clone(&alog), Arc::clone(&req));
+                let (log, tls, auth_log, req) = (
+                    Arc::clone(&log),
+                    tls.clone(),
+                    Arc::clone(&auth_log),
+                    Arc::clone(&req),
+                );
                 held.spawn(async move {
                     match kind {
                         Kind::Socks5 => {
                             let mut s = tcp;
-                            if let Some((to, dest)) = socks5(&mut s, &alog, &req).await {
+                            if let Some((to, dest)) = socks5(&mut s, &auth_log, &req).await {
                                 log.lock().unwrap().push(dest);
                                 relay(s, to).await;
                             }
                         }
                         Kind::Http => {
                             let mut s = tcp;
-                            if let Some((to, dest)) = connect(&mut s, &alog, &req).await {
+                            if let Some((to, dest)) = connect(&mut s, &auth_log, &req).await {
                                 log.lock().unwrap().push(dest);
                                 relay(s, to).await;
                             }
                         }
                         Kind::Https => {
                             let Ok(mut s) = tls.accept(tcp).await else { return };
-                            if let Some((to, dest)) = connect(&mut s, &alog, &req).await {
+                            if let Some((to, dest)) = connect(&mut s, &auth_log, &req).await {
                                 log.lock().unwrap().push(dest);
                                 relay(s, to).await;
                             }
