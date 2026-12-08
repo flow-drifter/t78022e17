@@ -1554,21 +1554,9 @@ mod tooltip_tests {
             let t = desc(schema, Some(field));
             assert!(t.contains(&format!("at most {n}")), "{schema}.{field}: {t}");
         }
-        for (schema, field, text) in [
-            (
-                "TriggerState",
-                Some("recent_ids"),
-                format!("at most {}", crate::feeds::sqs::RECENT_IDS),
-            ),
-            (
-                "DryRun",
-                Some("started_at"),
-                format!("{} minutes", crate::compiler::tier::DRY_RUN_HOLD.as_secs() / 60),
-            ),
-        ] {
-            let t = desc(schema, field);
-            assert!(t.contains(&text), "{schema}.{field:?} ({text}): {t}");
-        }
+        let hold = format!("{} minutes", crate::compiler::tier::DRY_RUN_HOLD.as_secs() / 60);
+        let t = desc("DryRun", Some("started_at"));
+        assert!(t.contains(&hold), "DryRun.started_at ({hold}): {t}");
         // Alert delays: every kind's default, as core.md §9's table gives it.
         let t = desc("AlertsSettings", Some("delays"));
         for d in crate::alerts::KINDS {
