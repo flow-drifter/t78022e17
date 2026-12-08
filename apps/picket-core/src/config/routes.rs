@@ -13,6 +13,8 @@
 //!   the proxy unreachable; one that reaches it (an answer, or the proxy refusing the
 //!   credentials or the destination) marks it reachable again. Each change is sent once
 //!   ([`ProxyDialer::reach_changes`]); core raises and resolves `proxy_unreachable` from them.
+//!   When that write fails, core forgets what it knew of the proxy, so the next connection
+//!   through it sends its state again and the alert is written then (#313).
 //!   A dial runs in its own task to its own deadline, so a proxy that stalls is found even when
 //!   the query that started it gave up first.
 //! - **HTTP clients' reach** (#303). Feed and lookup providers' requests go through reqwest's
@@ -316,6 +318,8 @@ pub fn spawn_reach_alerts(state: crate::state::SharedState) {
                     };
                     if let Err(e) = done {
                         tracing::warn!(proxy = %id, error = %e, "updating proxy_unreachable failed");
+                        // The next connection through it sends what it finds again, and retries.
+                        state.config.retain_proxy_reach(|p| p != id);
                     }
                 }
             }

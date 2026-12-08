@@ -638,6 +638,78 @@ async fn a_feed_providers_proxy_that_cant_be_reached_raises_proxy_unreachable() 
     );
 }
 
+/// #313: a `proxy_unreachable` raise that fails (Alerts at the kind's cap) is retried: once
+/// there is room, the next failed connection through the proxy raises it, though core had
+/// already seen the proxy unreachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_proxy_unreachable_raise_is_retried_by_the_next_connection() {
+    let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
+    let relay = Proxy::start(Kind::Http).await;
+    let mut feed_http = lists.http_options();
+    feed_http.resolve.clear();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            feed_http,
+            ..options()
+        },
+    )
+    .await;
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": relay.addr.to_string()}),
+    )
+    .await;
+    relay.offline().await;
+    // `proxy_unreachable` at its cap: the raise is refused.
+    let fill = |sql: &'static str| {
+        c.state.db.write(move |db| {
+            db.execute(sql, [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    fill(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+         INSERT INTO alerts(type, severity, kind, dedupe_key, title, details_json, first_seen, last_seen, count, state)
+         SELECT 'operational', 'warning', 'proxy_unreachable', 'filler:' || i, 'filler', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 'resolved' FROM n",
+    )
+    .await
+    .unwrap();
+    let dropped = c.state.alerts.dropped();
+    let port = lists.addr.port();
+    proxied_provider(&c, "p1", port).await;
+    assert!(
+        eventually(|| async { c.state.alerts.dropped() > dropped }).await,
+        "the raise is refused"
+    );
+    assert!(!alert_open(&c, "proxy_unreachable:relay").await);
+
+    fill("DELETE FROM alerts WHERE dedupe_key LIKE 'filler:%'")
+        .await
+        .unwrap();
+    // A later failed connection through the proxy raises it (one that failed before core
+    // forgot the proxy's reach may not: check again).
+    let mut raised = false;
+    for _ in 0..10 {
+        common::feeds::check_provider(&c, "p1").await;
+        assert!(eventually(|| async { !c.state.feeds.is_checking("p1") }).await);
+        for _ in 0..50 {
+            raised = alert_open(&c, "proxy_unreachable:relay").await;
+            if raised {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if raised {
+            break;
+        }
+    }
+    assert!(raised, "a later connection raises proxy_unreachable");
+}
+
 /// #66: a direct HTTP provider with its own DNS group resolves the API's host through that
 /// group's member, dialed through the group's proxy; nothing else knows the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
