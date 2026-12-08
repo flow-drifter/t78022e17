@@ -1,5 +1,6 @@
 //! Stream connectors (decision record 0210): open a byte tunnel through a SOCKS5 or HTTP(S)
-//! CONNECT proxy to one destination, for DNS transports (DoT and DoH to an upstream's configured
+//! CONNECT proxy to one destination, or through an mTLS relay to its fixed origin
+//! ([`crate::MtlsTunnel`]), for DNS transports (DoT and DoH to an upstream's configured
 //! IP) and for HTTP clients that dial their own connections (the edge's lookup HTTP client, to a
 //! destination name the proxy resolves).
 //!
@@ -96,9 +97,10 @@ pub enum ProxyError {
         #[source]
         source: io::Error,
     },
-    /// The HTTPS proxy's TLS handshake failed: its certificate isn't trusted for its TLS name or
-    /// IP, or it doesn't speak TLS.
-    #[error("TLS to HTTPS proxy {proxy}: {detail}")]
+    /// The TLS handshake with an HTTPS proxy or an mTLS relay failed: its certificate isn't
+    /// trusted for its TLS name or IP, it doesn't speak TLS (1.3, for a relay), or a relay
+    /// refused the client certificate.
+    #[error("TLS to proxy {proxy}: {detail}")]
     ProxyTls { proxy: SocketAddr, detail: String },
     /// The proxy refused the configured credentials, or wants some when none are configured.
     #[error("proxy authentication: {0}")]
@@ -138,10 +140,31 @@ impl ProxyError {
 }
 
 /// An open tunnel: the stream to the proxy, plain or inside the HTTPS proxy's TLS, after the
-/// handshake. Bytes written go to the destination.
+/// handshake, or the session with an mTLS relay. Bytes written go to the destination.
 pub enum Tunnel {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Relay(Box<crate::relay::Relayed>),
+}
+
+impl Tunnel {
+    /// Has `f` hear whether the proxy took this tunnel, when that is known only at its first read:
+    /// an mTLS relay may refuse the client certificate after the TLS 1.3 handshake, so its
+    /// refusal arrives as an alert on the first read ([`ProxyError::ProxyTls`]); any other first
+    /// read (bytes, the end, another error) shows it reached. `Err(f)` for any other tunnel, which
+    /// [`StreamRoute::connect`]'s result already settles.
+    pub fn on_first_read<F>(&mut self, f: F) -> Result<(), F>
+    where
+        F: FnOnce(Result<(), &ProxyError>) + Send + Sync + 'static,
+    {
+        match self {
+            Self::Relay(r) => {
+                r.on_first_read(Box::new(f));
+                Ok(())
+            }
+            _ => Err(f),
+        }
+    }
 }
 
 impl fmt::Debug for Tunnel {
@@ -149,6 +172,7 @@ impl fmt::Debug for Tunnel {
         f.write_str(match self {
             Self::Plain(_) => "Tunnel::Plain",
             Self::Tls(_) => "Tunnel::Tls",
+            Self::Relay(_) => "Tunnel::Relay",
         })
     }
 }
@@ -164,6 +188,7 @@ impl AsyncRead for Tunnel {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Relay(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -173,6 +198,7 @@ impl AsyncWrite for Tunnel {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Relay(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -184,6 +210,7 @@ impl AsyncWrite for Tunnel {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Relay(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
         }
     }
 
@@ -191,6 +218,7 @@ impl AsyncWrite for Tunnel {
         match self {
             Self::Plain(s) => s.is_write_vectored(),
             Self::Tls(s) => s.is_write_vectored(),
+            Self::Relay(s) => s.is_write_vectored(),
         }
     }
 
@@ -198,6 +226,7 @@ impl AsyncWrite for Tunnel {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Relay(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
@@ -205,6 +234,7 @@ impl AsyncWrite for Tunnel {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Relay(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -363,30 +393,39 @@ impl HttpConnect {
         Ok(stream)
     }
 
-    /// The HTTPS proxy's TLS handshake by `deadline`, checked against its trust: a failure or a
-    /// timeout is the proxy itself ([`ProxyError::ProxyTls`]).
+    /// The HTTPS proxy's TLS handshake by `deadline`, checked against its trust.
     async fn tls_handshake(
         &self,
         tls: &ProxyTls,
         tcp: TcpStream,
         deadline: Instant,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ProxyError> {
-        let name = tls
-            .name
-            .clone()
-            .unwrap_or_else(|| ServerName::IpAddress(self.address.ip().into()));
-        let handshake = tokio_rustls::TlsConnector::from(Arc::clone(&tls.config)).connect(name, tcp);
-        match tokio::time::timeout_at(deadline, handshake).await {
-            Ok(Ok(s)) => Ok(s),
-            Ok(Err(e)) => Err(ProxyError::ProxyTls {
-                proxy: self.address,
-                detail: e.to_string(),
-            }),
-            Err(_) => Err(ProxyError::ProxyTls {
-                proxy: self.address,
-                detail: "the TLS handshake timed out".into(),
-            }),
-        }
+        tls_handshake(&tls.config, tls.name.clone(), self.address, tcp, deadline).await
+    }
+}
+
+/// The TLS handshake with the proxy at `proxy` by `deadline`, its certificate checked for `name`
+/// (else its IP, and no SNI is sent): a failure or a timeout is the proxy itself
+/// ([`ProxyError::ProxyTls`]).
+pub(crate) async fn tls_handshake(
+    config: &Arc<ClientConfig>,
+    name: Option<ServerName<'static>>,
+    proxy: SocketAddr,
+    tcp: TcpStream,
+    deadline: Instant,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ProxyError> {
+    let name = name.unwrap_or_else(|| ServerName::IpAddress(proxy.ip().into()));
+    let handshake = tokio_rustls::TlsConnector::from(Arc::clone(config)).connect(name, tcp);
+    match tokio::time::timeout_at(deadline, handshake).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(ProxyError::ProxyTls {
+            proxy,
+            detail: e.to_string(),
+        }),
+        Err(_) => Err(ProxyError::ProxyTls {
+            proxy,
+            detail: "the TLS handshake timed out".into(),
+        }),
     }
 }
 
@@ -526,6 +565,9 @@ fn check_reply(head: &[u8], port: u16, authenticated: bool) -> Result<Reply, Pro
 pub enum StreamRoute {
     Socks5(Socks5),
     Connect(HttpConnect),
+    /// The relay's fixed origin, whatever the destination: the destination's own TLS inside the
+    /// tunnel checks that the origin is the one meant.
+    Mtls(crate::MtlsTunnel),
 }
 
 impl StreamRoute {
@@ -534,6 +576,7 @@ impl StreamRoute {
         match self {
             Self::Socks5(s) => s.address(),
             Self::Connect(c) => c.address(),
+            Self::Mtls(m) => m.address(),
         }
     }
 
@@ -546,16 +589,18 @@ impl StreamRoute {
         match self {
             Self::Socks5(s) => s.connect(destination, deadline).await.map(Tunnel::Plain),
             Self::Connect(c) => c.connect(destination, deadline).await,
+            Self::Mtls(m) => m.connect(deadline).await,
         }
     }
 
-    /// Whether the proxy itself can be reached (TCP, and an HTTPS proxy's TLS), without asking
-    /// it for a tunnel: how a consumer whose client hides the hop that failed (an HTTP client's
+    /// Whether the proxy itself can be reached (TCP, and an HTTPS proxy's or a relay's TLS),
+    /// without asking it for a tunnel: how a consumer whose client hides the hop that failed (an HTTP client's
     /// connect error) tells a proxy it can't reach from a destination that failed.
     pub async fn reach(&self, deadline: impl Into<Instant>) -> Result<(), ProxyError> {
         match self {
             Self::Socks5(s) => dial(s.address(), deadline.into()).await.map(drop),
             Self::Connect(c) => c.reach(deadline).await,
+            Self::Mtls(m) => m.reach(deadline).await,
         }
     }
 }

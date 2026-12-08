@@ -10,15 +10,25 @@ import { Switch } from "@/components/ui/switch";
 import { Checkbox } from "@/components/ui/checkbox";
 import { SafeText } from "@/components/patterns/text";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { IdField, useDerivedId } from "@/features/lists/id-field";
 import { SecretField, TextOrSecretField } from "@/features/secrets/secret-fields";
 import { secretNameOf } from "@/lib/secret-refs";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
+import { PROTOCOLS, isProtocol } from "./proxy-endpoint";
+
+type Auth = NonNullable<ProxyDef["authentication"]>;
 
 /** The username as its field holds it: typed text, or the reference to a stored secret. */
 function initialUsername(auth: ProxyDef["authentication"]): string {
-  if (auth && "username_secret" in auth) return auth.username_secret;
-  return auth?.username ?? "";
+  if (!auth || "client_certificate" in auth) return "";
+  if ("username_secret" in auth) return auth.username_secret;
+  return auth.username;
+}
+
+/** An mTLS tunnel's client certificate (#327), if `auth` is one. */
+function clientCertificate(auth: ProxyDef["authentication"]): Extract<Auth, { client_certificate: string }> | undefined {
+  return auth && "client_certificate" in auth ? auth : undefined;
 }
 
 function validatePlainUsername(username: string, protocol: NonNullable<ProxyDef["protocol"]>) {
@@ -60,24 +70,35 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
   const [tlsName, setTlsName] = React.useState(saved?.tls_server_name ?? "");
   const [trustStore, setTrustStore] = React.useState<string | null>(saved?.trust_store ?? null);
   const [address, setAddress] = React.useState(saved?.address ?? "");
-  const [authenticated, setAuthenticated] = React.useState(Boolean(saved?.authentication));
+  const savedCertificate = clientCertificate(saved?.authentication);
+  const [authenticated, setAuthenticated] = React.useState(Boolean(saved?.authentication) && !savedCertificate);
+  const [certificate, setCertificate] = React.useState(savedCertificate?.client_certificate ?? "");
+  const [clientKey, setClientKey] = React.useState(savedCertificate?.client_key_secret ?? "");
+  const mtls = protocol === "mtls_tunnel";
+  // An HTTPS proxy and an mTLS tunnel's relay present a certificate of their own to check.
+  const ownTls = protocol === "https" || mtls;
   // Typed text or a stored secret's reference; the password is always a stored secret's.
   const [username, setUsername] = React.useState(initialUsername(saved?.authentication));
   // A stored literal that reads as a reference stays a literal until the field is changed.
-  const [literal, setLiteral] = React.useState(Boolean(saved?.authentication && !("username_secret" in saved.authentication)));
+  const [literal, setLiteral] = React.useState(Boolean(saved?.authentication && "username" in saved.authentication));
   const isPlain = literal || secretNameOf(username) === null;
   const usernameError = isPlain ? validatePlainUsername(username, protocol) : undefined;
   const validUsername = Boolean(username) && !usernameError;
-  const [password, setPassword] = React.useState(saved?.authentication?.password_secret ?? "");
+  const [password, setPassword] = React.useState(saved?.authentication && "password_secret" in saved.authentication ? saved.authentication.password_secret : "");
+  const missingCertificate = mtls && (!certificate.trim() || !clientKey);
   const submit = async (event: React.SubmitEvent) => {
     event.preventDefault();
     event.stopPropagation();
     if (!address.trim()) return;
     const body: ProxyDef = { name: name.trim(), id: id.id, address: address.trim(), protocol, reachable_from: reachOf(reachCore, reachEdges, reachListed) };
-    if (protocol === "https" && tlsName.trim()) body.tls_server_name = tlsName.trim();
-    // Only an HTTPS proxy has a certificate of its own to check (core refuses a store on the others).
-    if (protocol === "https" && trustStore) body.trust_store = trustStore;
-    if (authenticated) {
+    if (ownTls && tlsName.trim()) body.tls_server_name = tlsName.trim();
+    // Only an HTTPS proxy or an mTLS tunnel has a certificate of its own to check (core refuses a
+    // store on the others).
+    if (ownTls && trustStore) body.trust_store = trustStore;
+    if (mtls) {
+      if (missingCertificate) return;
+      body.authentication = { client_certificate: certificate.trim() + "\n", client_key_secret: clientKey };
+    } else if (authenticated) {
       if (!validUsername || !password) return;
       body.authentication = isPlain
         ? { username, password_secret: password }
@@ -102,10 +123,10 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
           </div>
           <div className="grid gap-3 sm:grid-cols-[8rem_1fr]">
             <Field label="Protocol">{(c) => <IdSelect {...c} value={protocol}
-              options={[{ value: "socks5", label: "SOCKS5" }, { value: "http", label: "HTTP" }, { value: "https", label: "HTTPS" }]}
-              onChange={(v) => { if (v === "socks5" || v === "http" || v === "https") setProtocol(v); }} />}</Field>
+              options={PROTOCOLS}
+              onChange={(v) => { if (v && isProtocol(v)) setProtocol(v); }} />}</Field>
             <Field label="Proxy address" required>
-              {(c) => <Input {...c} className="font-mono" required placeholder={{socks5: "192.0.2.10:1080", http: "192.0.2.10:3128", https: "192.0.2.10:8443"}[protocol]} value={address} onChange={(e) => setAddress(e.target.value)} />}
+              {(c) => <Input {...c} className="font-mono" required placeholder={{socks5: "192.0.2.10:1080", http: "192.0.2.10:3128", https: "192.0.2.10:8443", mtls_tunnel: "192.0.2.10:443"}[protocol]} value={address} onChange={(e) => setAddress(e.target.value)} />}
             </Field>
           </div>
           <p className="text-small text-muted-foreground">Use an IPv4 or bracketed IPv6 address and port, the same from everywhere that reaches it.</p>
@@ -143,20 +164,31 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
               </ul>
             )}
           </fieldset>
-          {protocol === "https" &&
+          {mtls && <p className="text-small text-muted-foreground">
+            The relay forwards every connection to one origin of its own choosing. Everything routed through it must be served there: each request still checks its destination's own certificate inside.
+          </p>}
+          {ownTls &&
             <Field label="TLS server name" help="The name on the proxy's certificate. Leave blank to verify the IP address.">
               {(c) => <Input {...c} placeholder="proxy.example.com" autoComplete="off" spellCheck={false} value={tlsName} onChange={(e) => setTlsName(e.target.value)} />}
             </Field>}
-          {protocol === "https" &&
+          {ownTls &&
             <Field label="Trust store" help="The certificate authorities that vouch for this proxy's own certificate.">
               {(c) => <TrustStorePicker {...c} value={trustStore} onChange={setTrustStore}
                 purpose="The certificate authorities that vouch for this proxy's own certificate. They never vouch for the servers reached through it." />}
             </Field>}
-          <label className="flex items-center gap-2 text-body font-medium">
+          {mtls && <>
+            <Field label="Client certificate" required help="The PEM certificate chain shown to the relay, never to the servers reached through it. Visible in configuration and exports.">
+              {(c) => <Textarea {...c} required rows={6} spellCheck={false} placeholder="-----BEGIN CERTIFICATE-----" className="font-mono text-small" value={certificate} onChange={(e) => setCertificate(e.target.value)} />}
+            </Field>
+            <Field label="Client key" required help="Its PEM private key, always a stored secret.">
+              {(control) => <SecretField control={control} label="Client key" value={clientKey} onChange={(v) => setClientKey(v ?? "")} />}
+            </Field>
+          </>}
+          {!mtls && <label className="flex items-center gap-2 text-body font-medium">
             <Switch checked={authenticated} onCheckedChange={setAuthenticated} />
             Proxy authentication
-          </label>
-          {authenticated && <>
+          </label>}
+          {!mtls && authenticated && <>
             <Field label="Username" required help={isPlain ? "Typed here, visible in configuration and exports; or a stored secret." : undefined} error={usernameError}>
               {(control) => <TextOrSecretField control={control} label="Username" value={username} literal={literal} onChange={(v) => { setLiteral(false); setUsername(v ?? ""); }} />}
             </Field>
@@ -168,7 +200,7 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
           {save.error && <p role="alert" className="text-small text-critical-foreground">{errorMessage(save.error)}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose} disabled={save.isPending}>Cancel</Button>
-            <Button type="submit" disabled={!name.trim() || !address.trim() || !id.valid || save.isPending || (authenticated && (!validUsername || !password))}>{saved ? "Save proxy" : "Create proxy"}</Button>
+            <Button type="submit" disabled={!name.trim() || !address.trim() || !id.valid || save.isPending || missingCertificate || (!mtls && authenticated && (!validUsername || !password))}>{saved ? "Save proxy" : "Create proxy"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

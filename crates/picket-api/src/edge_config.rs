@@ -665,6 +665,10 @@ pub enum ProxyProtocol {
     Socks5,
     Http,
     Https,
+    /// A TLS relay that requires a client certificate and forwards every connection to one
+    /// fixed origin (#327): the destination is never sent.
+    #[serde(rename = "mtls_tunnel")]
+    MtlsTunnel,
 }
 
 /// A named outbound proxy as an edge reaches it (#66): a numeric address, so reaching it never
@@ -675,11 +679,11 @@ pub struct Proxy {
     pub protocol: ProxyProtocol,
     /// Numeric IPv4 or IPv6 address and TCP port.
     pub address: std::net::SocketAddr,
-    /// HTTPS proxies: the DNS name on its certificate (SNI, never looked up); `None` verifies
-    /// the address's IP.
+    /// HTTPS proxies and mTLS relays: the DNS name on its certificate (SNI, never looked up);
+    /// `None` verifies the address's IP.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
-    /// HTTPS proxies: PEM certificates its own certificate is checked against (core resolves
+    /// HTTPS proxies and mTLS relays: PEM certificates its own certificate is checked against (core resolves
     /// the proxy's trust store to them), alone or beside Mozilla's with `mozilla_roots`; `None` =
     /// the Mozilla roots. Never a destination's roots.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -696,6 +700,12 @@ pub struct Proxy {
     /// Always a `${secret:name}` reference. With a username, none: an unauthenticated proxy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// mTLS relays: the PEM certificate chain shown to the relay (never to a destination).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_certificate: Option<String>,
+    /// mTLS relays: its private key, always a `${secret:name}` reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
 }
 
 impl Default for Proxy {
@@ -709,6 +719,8 @@ impl Default for Proxy {
             username: None,
             username_secret: None,
             password: None,
+            client_certificate: None,
+            client_key: None,
         }
     }
 }
@@ -716,10 +728,14 @@ impl Default for Proxy {
 impl Proxy {
     /// The secret names its credentials reference (never a typed username).
     pub fn secret_refs(&self) -> impl Iterator<Item = &str> {
-        [self.username_secret.as_deref(), self.password.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.strip_prefix("${secret:")?.strip_suffix('}'))
+        [
+            self.username_secret.as_deref(),
+            self.password.as_deref(),
+            self.client_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.strip_prefix("${secret:")?.strip_suffix('}'))
     }
 }
 

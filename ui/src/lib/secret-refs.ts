@@ -65,10 +65,11 @@ export function secretUsers(feedProviders: { id?: string | null; name?: string |
   return out;
 }
 
-/** The secrets a proxy's sign-in names: its password, and its username when that is a secret. */
+/** The secrets a proxy's sign-in names: its password, and its username when that is a secret; an mTLS tunnel's client key. */
 function proxySecrets(p: ProxyDef): Set<string> {
   const auth = p.authentication;
   if (!auth) return new Set();
+  if ("client_certificate" in auth) return secretRefs([auth.client_key_secret]);
   return secretRefs("username_secret" in auth ? [auth.password_secret, auth.username_secret] : [auth.password_secret]);
 }
 

@@ -730,6 +730,7 @@ async fn save_config(c: &Core, method: Method, path: &str, body: &Value) {
 }
 
 mod connect_proxy;
+mod mtls_tunnel;
 mod proxy_routes;
 mod receives;
 mod schedule_writes;

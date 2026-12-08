@@ -781,3 +781,153 @@ async fn a_direct_http_provider_resolves_through_its_dns_group() {
     );
     assert_eq!(api.seen().len(), 1);
 }
+
+/// Saves trust store `id` holding `relay`'s own certificate, and mTLS tunnel `id` to it with the
+/// client certificate `certificate` and its key stored as secret `<id>_key` without its line
+/// breaks, as a single-line field keeps it (#327).
+async fn mtls_tunnel(
+    c: &common::Core,
+    id: &str,
+    relay: &picket_core::modules::download::testkit::TestRelay,
+    (certificate, key): (&str, &str),
+) {
+    send(
+        c,
+        Method::PUT,
+        &format!("/secrets/{id}_key"),
+        json!({"value": key.replace('\n', "")}),
+    )
+    .await;
+    send(c, Method::POST, "/trust-stores",
+        json!({"id": format!("{id}-ca"), "name": format!("{id} CA"), "pem": relay.root_pem, "mozilla_roots": false}))
+    .await;
+    send(c, Method::POST, "/proxies",
+        json!({"id": id, "name": id, "protocol": "mtls_tunnel", "address": relay.addr.to_string(),
+        "tls_server_name": "relay.test", "trust_store": format!("{id}-ca"),
+        "authentication": {"client_certificate": certificate, "client_key_secret": format!("${{secret:{id}_key}}")}}))
+    .await;
+}
+
+/// #327: core's resolver group routed through an mTLS tunnel. The relay forwards to the DoH
+/// member whatever address the upstream names (save warns that it isn't used); a direct feed
+/// provider's host resolves through it. The member's own name and trust store are checked inside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cores_resolver_dials_its_group_through_an_mtls_tunnel() {
+    use picket_core::modules::download::testkit::TestRelay;
+    let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
+    let (member, member_ca) = doh("resolver.example").await;
+    let relay = TestRelay::start(member.addr).await;
+    let mut feed_http = lists.http_options();
+    feed_http.resolve.clear();
+    feed_http.test_dns_port = lists.addr.port();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            feed_http,
+            ..options()
+        },
+    )
+    .await;
+    mtls_tunnel(&c, "relay", &relay, (&relay.client_pem, &relay.client_key_pem)).await;
+    send(
+        &c,
+        Method::POST,
+        "/trust-stores",
+        json!({"id": "member-ca", "name": "Member CA", "pem": member_ca}),
+    )
+    .await;
+    // An address nothing listens on: only the relay says where the member is.
+    send(
+        &c,
+        Method::POST,
+        "/upstreams",
+        json!({"id": "doh-1", "name": "doh-1", "protocol": "doh",
+        "ip": "192.0.2.53", "port": 443, "tls_host": "resolver.example", "path": "/dns-query",
+        "trust_store": "member-ca", "operator": "member"}),
+    )
+    .await;
+    let r = common::feeds::ui(&c, Method::POST, "/upstream-groups")
+        .json(
+            &json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["doh-1"],
+        "strategy": "failover", "proxy": "relay"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let text = r.text().await.unwrap();
+    assert!(text.contains("proxy_fixed_origin"), "{text}");
+    send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"resolver": {"group": "core-dns"}}),
+    )
+    .await;
+
+    provider(&c, "p1", "lists.example").await;
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await,
+        "the download"
+    );
+    assert!(
+        asked(&member, "lists.example") >= 1,
+        "the member resolved the host"
+    );
+    assert!(relay.forwarded.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert!(!alert_open(&c, "proxy_unreachable:relay").await);
+}
+
+/// #327: a relay that refuses the client certificate (after its TLS 1.3 handshake) is the
+/// relay's failure: a feed provider's download through it fails and core raises
+/// `proxy_unreachable`; nothing reaches the lists directly. With a certificate it takes, the
+/// download goes through and the alert resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_mtls_relay_that_refuses_the_client_certificate_raises_proxy_unreachable() {
+    use picket_core::modules::download::testkit::TestRelay;
+    let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
+    let relay = TestRelay::start(lists.addr).await;
+    let mut feed_http = lists.http_options();
+    feed_http.resolve.clear();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            feed_http,
+            ..options()
+        },
+    )
+    .await;
+    let (stranger, stranger_key) = TestRelay::stranger();
+    mtls_tunnel(&c, "relay", &relay, (&stranger, &stranger_key)).await;
+    let port = lists.addr.port();
+    proxied_provider(&c, "p1", port).await;
+    assert!(eventually(|| async { checks(&c, "p1").await >= 1 && !c.state.feeds.is_checking("p1") }).await);
+    assert_eq!(accepted_runs(&c, "p1").await, 0);
+    assert!(
+        eventually(|| async { alert_open(&c, "proxy_unreachable:relay").await }).await,
+        "core raises proxy_unreachable"
+    );
+    assert!(lists.seen().is_empty(), "nothing reached the lists");
+
+    send(
+        &c,
+        Method::PUT,
+        "/secrets/relay_key",
+        json!({"value": relay.client_key_pem}),
+    )
+    .await;
+    send(&c, Method::PUT, "/proxies/relay",
+        json!({"id": "relay", "name": "relay", "protocol": "mtls_tunnel", "address": relay.addr.to_string(),
+        "tls_server_name": "relay.test", "trust_store": "relay-ca",
+        "authentication": {"client_certificate": relay.client_pem, "client_key_secret": "${secret:relay_key}"}}))
+    .await;
+    proxied_provider(&c, "p2", port).await;
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p2").await >= 1 }).await,
+        "the download"
+    );
+    assert!(
+        eventually(|| async { !alert_open(&c, "proxy_unreachable:relay").await }).await,
+        "a download through the relay resolves it"
+    );
+}

@@ -5,7 +5,8 @@
 //! proxy's trust store, apart from the destination's inside its tunnel.
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
+use picket_proxy::Credentials;
 use rusqlite::OptionalExtension;
 
 use super::{Feeds, sqs::PollOwner};
@@ -205,29 +206,50 @@ pub(crate) async fn resolve_proxy(
             .secret_values(auth.secret_fields().map(|(_, name)| name.clone()).collect())
             .await?;
         picket_lookup::secrets::remember_values(&values);
-        let username = match auth {
-            ProxyAuth::PlainUsername { username, .. } => username,
-            ProxyAuth::SecretUsername { username_secret, .. } => values
-                .get(username_secret)
-                .context("Proxy username secret is unavailable")?,
-        };
-        let password = values
-            .get(auth.password_secret())
-            .context("Proxy password secret is unavailable")?;
-        Some((username.clone(), password.clone()))
+        Some(
+            auth.credentials(|n| values.get(n).cloned())
+                .map_err(|e| anyhow::anyhow!("Proxy credentials are unavailable: {e}"))?,
+        )
     } else {
         None
     };
+    let basic = credentials.clone().and_then(Credentials::basic);
     match proxy.protocol {
-        ProxyProtocol::Socks5 => Ok(HttpRoute::Socks5(Socks5::new(proxy.address, credentials)?)),
+        ProxyProtocol::Socks5 => Ok(HttpRoute::Socks5(Socks5::new(proxy.address, basic)?)),
         ProxyProtocol::Http | ProxyProtocol::Https => HttpRoute::connect_proxy(
             proxy.address,
             proxy.protocol == ProxyProtocol::Https,
             proxy.tls_server_name.as_deref(),
-            credentials,
+            basic,
         )?
         // Only the proxy's own certificate: destinations keep the provider's roots.
         .with_proxy_trust_store(proxy_trust_store),
+        ProxyProtocol::MtlsTunnel => {
+            let (
+                Some(ProxyAuth::ClientCertificate {
+                    client_certificate, ..
+                }),
+                Some(Credentials::ClientKey(key)),
+            ) = (&proxy.authentication, credentials)
+            else {
+                bail!("an mTLS relay needs its client certificate and key");
+            };
+            // The relay's own certificate, checked against its trust store (the public roots
+            // without one); destinations keep the provider's roots inside its tunnel.
+            let roots = crate::modules::download::client::store_roots(
+                proxy_trust_store.as_ref().map(|t| t.pem.as_str()),
+                proxy_trust_store.as_ref().is_some_and(|t| t.mozilla_roots),
+                &[],
+                "the proxy's trust store",
+            )?;
+            Ok(HttpRoute::Relay(picket_proxy::MtlsTunnel::new(
+                proxy.address,
+                proxy.tls_server_name.as_deref(),
+                roots,
+                client_certificate,
+                &key,
+            )?))
+        }
     }
 }
 

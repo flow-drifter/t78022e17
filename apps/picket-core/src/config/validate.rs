@@ -2121,30 +2121,40 @@ fn proxy_rules(m: &Model, o: &mut Out) {
                 "Use a unicast proxy IP and a nonzero TCP port.".into(),
             );
         }
+        // Only an HTTPS proxy or an mTLS relay presents a certificate of its own (decision
+        // record 0220).
+        let has_tls = matches!(p.protocol, ProxyProtocol::Https | ProxyProtocol::MtlsTunnel);
         if let Some(name) = &p.tls_server_name
-            && (p.protocol != ProxyProtocol::Https || !picket_download::client::valid_tls_name(name))
+            && (!has_tls || !picket_download::client::valid_tls_name(name))
         {
             o.err(
                 "proxy",
                 id,
                 Some("tls_server_name"),
                 "bad_tls_server_name",
-                "Enter a DNS certificate name for an HTTPS proxy, or omit the name.".into(),
+                "Enter a DNS certificate name for an HTTPS proxy or mTLS tunnel, or omit the name.".into(),
             );
         }
-        if let Some(auth) = &p.authentication {
-            check_proxy_auth(m, o, id, p.protocol, auth);
+        match &p.authentication {
+            Some(auth) => check_proxy_auth(m, o, id, p.protocol, auth),
+            None if p.protocol == ProxyProtocol::MtlsTunnel => o.err(
+                "proxy",
+                id,
+                Some("authentication"),
+                "client_certificate_missing",
+                "An mTLS tunnel needs a client certificate and its key.".into(),
+            ),
+            None => {}
         }
-        // Only an HTTPS proxy presents a certificate of its own (decision record 0220).
         if let Some(ts) = &p.trust_store {
             trust_store_ref(m, o, "proxy", id, ts);
-            if p.protocol != ProxyProtocol::Https {
+            if !has_tls {
                 o.err(
                     "proxy",
                     id,
                     Some("trust_store"),
                     "trust_store_not_https",
-                    "only an HTTPS proxy has a certificate of its own to check: remove the trust store, or make it an HTTPS proxy".into(),
+                    "only an HTTPS proxy or mTLS tunnel has a certificate of its own to check: remove the trust store, or change the protocol".into(),
                 );
             }
         }
@@ -2166,6 +2176,44 @@ fn proxy_rules(m: &Model, o: &mut Out) {
 }
 
 fn check_proxy_auth(m: &Model, o: &mut Out, id: &str, protocol: ProxyProtocol, auth: &ProxyAuth) {
+    // A client certificate authenticates an mTLS tunnel to its relay, and only that; a username
+    // and password authenticate any other proxy, never a relay.
+    let certificate = matches!(auth, ProxyAuth::ClientCertificate { .. });
+    if certificate != (protocol == ProxyProtocol::MtlsTunnel) {
+        let message = if certificate {
+            "Only an mTLS tunnel takes a client certificate: remove it, or change the protocol."
+        } else {
+            "An mTLS tunnel takes a client certificate and its key, not a username and password."
+        };
+        o.err(
+            "proxy",
+            id,
+            Some("authentication"),
+            "bad_authentication",
+            message.into(),
+        );
+    }
+    if let ProxyAuth::ClientCertificate {
+        client_certificate, ..
+    } = auth
+    {
+        // CERTIFICATE blocks only, as a trust store takes them: a key pasted beside the chain
+        // would be stored in clear, so it is refused.
+        let problem = match super::trust::parse(client_certificate) {
+            Ok(chain) if chain.is_empty() => Some("no certificate".to_owned()),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        if let Some(problem) = problem {
+            o.err(
+                "proxy",
+                id,
+                Some("authentication.client_certificate"),
+                "bad_client_certificate",
+                format!("Enter the client certificate chain as PEM CERTIFICATE blocks only, never its key ({problem})."),
+            );
+        }
+    }
     if let ProxyAuth::PlainUsername { username, .. } = auth {
         let error = if !(1..=255).contains(&username.len()) {
             Some("A proxy username must contain 1–255 UTF-8 bytes.")
@@ -2286,6 +2334,17 @@ fn group_route_rules(m: &Model, o: &mut Out) {
                     format!(
                         "upstream {:?} is plain DNS; a proxied group takes DoT and DoH members only, since the proxy could read and change plain answers",
                         u.id
+                    ),
+                );
+            } else if proxy.protocol == ProxyProtocol::MtlsTunnel {
+                o.warn(
+                    e,
+                    id,
+                    Some("proxy"),
+                    "proxy_fixed_origin",
+                    format!(
+                        "upstream {:?} goes through mTLS tunnel {pid:?}, whose relay chooses where it connects: its address {} and port {} aren't used, and the relay's origin must serve its TLS name",
+                        u.id, u.ip, u.port
                     ),
                 );
             } else if u.protocol == UpstreamProtocol::Dot && proxy.protocol != ProxyProtocol::Socks5 {
@@ -3812,6 +3871,19 @@ mod tests {
             codes(&m, "upstream_group", "http-dot"),
             [(Severity::Warning, "proxy_dot_port".to_owned())]
         );
+        // #327: through an mTLS tunnel every member warns that its address isn't used, and DoT
+        // doesn't warn about the port: nothing is asked of the relay.
+        m.proxies
+            .insert("relay".into(), proxy("relay", ProxyProtocol::MtlsTunnel));
+        m.upstream_groups
+            .insert("relayed".into(), group("relayed", &["dot", "doh"], Some("relay")));
+        assert_eq!(
+            codes(&m, "upstream_group", "relayed"),
+            [
+                (Severity::Warning, "proxy_fixed_origin".to_owned()),
+                (Severity::Warning, "proxy_fixed_origin".to_owned())
+            ]
+        );
         m.upstream_groups
             .insert("plain".into(), group("plain", &["tcp"], Some("socks")));
         assert_eq!(
@@ -3844,6 +3916,85 @@ mod tests {
             assert_eq!(codes(&m, "settings", key), [], "{key}");
         }
         assert_eq!(codes(&m, "lookup_provider", "lp"), []);
+    }
+
+    /// #327: an mTLS tunnel takes a client certificate (PEM) and key secret, never a username or
+    /// password; no other proxy takes a client certificate. Its TLS name and trust store are its
+    /// relay's, as an HTTPS proxy's are.
+    #[test]
+    fn an_mtls_tunnel_authenticates_with_a_client_certificate_only() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = rcgen::CertificateParams::new(vec!["picket.client".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap()
+            .pem();
+        let cert = |certificate: &str| ProxyAuth::ClientCertificate {
+            client_certificate: certificate.into(),
+            client_key_secret: "relay_key".into(),
+        };
+        let basic = ProxyAuth::PlainUsername {
+            username: "u".into(),
+            password_secret: "pw".into(),
+        };
+        let codes = |protocol: ProxyProtocol, authentication: Option<ProxyAuth>| -> Vec<String> {
+            let mut m = Model::default();
+            for name in ["relay_key", "pw"] {
+                m.secrets.insert(
+                    name.into(),
+                    crate::config::model::SecretMeta {
+                        has_value: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            m.proxies.insert(
+                "p".into(),
+                ProxyDef {
+                    id: "p".into(),
+                    name: "p".into(),
+                    protocol,
+                    tls_server_name: Some("relay.example".into()),
+                    address: "192.0.2.10:443".parse().unwrap(),
+                    authentication,
+                    trust_store: None,
+                    reachable_from: Default::default(),
+                },
+            );
+            let mut o = Out(Vec::new());
+            proxy_rules(&m, &mut o);
+            o.0.into_iter().map(|i| i.code).collect()
+        };
+        assert_eq!(
+            codes(ProxyProtocol::MtlsTunnel, Some(cert(&pem))),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            codes(ProxyProtocol::MtlsTunnel, None),
+            ["client_certificate_missing"]
+        );
+        assert_eq!(
+            codes(ProxyProtocol::MtlsTunnel, Some(basic.clone())),
+            ["bad_authentication"]
+        );
+        // Not a certificate, or a key pasted beside it (it would be stored in clear).
+        for bad in [
+            "not a certificate".to_owned(),
+            format!("{pem}{}", key.serialize_pem()),
+        ] {
+            assert_eq!(
+                codes(ProxyProtocol::MtlsTunnel, Some(cert(&bad))),
+                ["bad_client_certificate"]
+            );
+        }
+        for other in [ProxyProtocol::Https, ProxyProtocol::Http, ProxyProtocol::Socks5] {
+            let mut want = vec!["bad_authentication"];
+            if other != ProxyProtocol::Https {
+                want.insert(0, "bad_tls_server_name");
+            }
+            assert_eq!(codes(other, Some(cert(&pem))), want, "{other:?}");
+        }
+        assert_eq!(codes(ProxyProtocol::Https, Some(basic)), Vec::<String>::new());
     }
 
     /// #66: a lookup provider's `proxy` and `dns_group` are an HTTP module's: they name a proxy

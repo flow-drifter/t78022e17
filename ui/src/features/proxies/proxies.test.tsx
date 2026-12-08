@@ -216,3 +216,32 @@ it("shows a listed edge that no longer exists so it can be cleared (#66)", async
   await user.click(dialog.getByRole("button", { name: "Save proxy" }));
   await waitFor(() => expect(store.list()[0]).toMatchObject({ reachable_from: { core: true, edges: ["e-01"] } }));
 });
+
+it("creates an mTLS tunnel with a client certificate and a stored key, never a username or password (#327)", async () => {
+  const user = userEvent.setup();
+  const store = entityStore("proxies", []);
+  const items = [{ name: "relay-key", has_value: true, reference: "${secret:relay-key}" }];
+  mockApi([...store.routes, { method: "GET", path: "/secrets", body: { items } }]);
+  renderApp("/proxies");
+  await user.click(await screen.findByRole("button", { name: "New proxy" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText(/^Name/), "Relay");
+  await user.click(dialog.getByRole("combobox", { name: "Protocol" }));
+  await user.click(await screen.findByRole("option", { name: "mTLS tunnel" }));
+  await user.type(dialog.getByLabelText(/^Proxy address/), "203.0.113.10:443");
+  expect(dialog.queryByRole("switch", { name: "Proxy authentication" })).toBeNull();
+  expect(dialog.getByLabelText("TLS server name")).toBeVisible();
+  expect(dialog.getByRole("button", { name: "Create proxy" })).toBeDisabled();
+  await user.type(dialog.getByLabelText(/^Client certificate/), "-----BEGIN CERTIFICATE-----");
+  await user.click(dialog.getByRole("button", { name: "Choose a secret for Client key" }));
+  const picker = within(await screen.findByRole("dialog", { name: "Choose a secret" }));
+  await user.click(picker.getByRole("button", { name: /relay-key/ }));
+  await user.click(dialog.getByRole("button", { name: "Create proxy" }));
+  await waitFor(() => expect(store.list()).toHaveLength(1));
+  expect(store.list()[0]).toMatchObject({
+    protocol: "mtls_tunnel",
+    authentication: { client_certificate: "-----BEGIN CERTIFICATE-----\n", client_key_secret: "${secret:relay-key}" },
+  });
+  expect(await screen.findByText("mTLS tunnel")).toBeVisible();
+  expect(screen.getByText("Client certificate")).toBeVisible();
+});

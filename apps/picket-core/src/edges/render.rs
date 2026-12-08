@@ -279,14 +279,23 @@ pub fn proxy_secrets(model: &Model, ids: &BTreeSet<String>) -> Vec<String> {
 }
 
 /// A proxy as an edge reaches it (#66): its credentials as `${secret:name}` references (a
-/// typed username as itself), resolved against the edge's sealed envelope; an HTTPS proxy's
-/// trust store as its certificates.
+/// typed username as itself, an mTLS relay's client certificate as its PEM), resolved against
+/// the edge's sealed envelope; an HTTPS proxy's or relay's trust store as its certificates.
 fn edge_proxy(model: &Model, p: &crate::config::model::ProxyDef) -> picket_api::edge_config::Proxy {
     use crate::config::model::{ProxyAuth, ProxyProtocol};
     use picket_api::edge_config::ProxyProtocol as Wire;
     let reference = |name: &str| format!("{}{name}}}", picket_lookup::secrets::SECRET_PREFIX);
+    let (mut client_certificate, mut client_key) = (None, None);
     let (username, username_secret, password) = match &p.authentication {
         None => (None, None, None),
+        Some(ProxyAuth::ClientCertificate {
+            client_certificate: certificate,
+            client_key_secret,
+        }) => {
+            client_certificate = Some(certificate.clone());
+            client_key = Some(reference(client_key_secret));
+            (None, None, None)
+        }
         // A typed username stays a literal, whatever it reads like.
         Some(ProxyAuth::PlainUsername {
             username,
@@ -307,6 +316,7 @@ fn edge_proxy(model: &Model, p: &crate::config::model::ProxyDef) -> picket_api::
             ProxyProtocol::Socks5 => Wire::Socks5,
             ProxyProtocol::Http => Wire::Http,
             ProxyProtocol::Https => Wire::Https,
+            ProxyProtocol::MtlsTunnel => Wire::MtlsTunnel,
         },
         address: p.address,
         tls_server_name: p.tls_server_name.clone(),
@@ -315,6 +325,8 @@ fn edge_proxy(model: &Model, p: &crate::config::model::ProxyDef) -> picket_api::
         username,
         username_secret,
         password,
+        client_certificate,
+        client_key,
     }
 }
 

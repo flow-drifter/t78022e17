@@ -43,20 +43,18 @@ tokio-util.workspace = true
 tower = { workspace = true, features = ["filter"] }
 tracing.workspace = true
 url.workspace = true
-hyper = { workspace = true, optional = true }
-hyper-util = { workspace = true, optional = true }
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy"] }
 http-body-util = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, optional = true }
+tokio-rustls.workspace = true
 
 [features]
-testkit = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:rcgen", "dep:tokio-rustls"]
+testkit = ["dep:http-body-util", "dep:rcgen", "picket-proxy/testkit"]
 
 [dev-dependencies]
 tempfile.workspace = true
+picket-proxy = { workspace = true, features = ["http-client", "testkit"] }
 picket-api = { workspace = true, features = ["testkit"] }
-hyper.workspace = true
-hyper-util.workspace = true
 http-body-util.workspace = true
 rcgen.workspace = true
-tokio-rustls.workspace = true
