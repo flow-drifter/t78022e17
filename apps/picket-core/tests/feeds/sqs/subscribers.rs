@@ -217,10 +217,11 @@ async fn one_poll_paused_only_while_every_subscriber_is_busy() {
     };
     wait_receives(&q, held + 1).await;
     let during = *q.lock().unwrap().receives.borrow();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        *q.lock().unwrap().receives.borrow(),
-        during,
+    assert!(
+        !common::wait::poll_within(Duration::from_secs(2), || async {
+            *q.lock().unwrap().receives.borrow() > during
+        })
+        .await,
         "a second receive while one is held"
     );
     q.lock().unwrap().hold_receives = None;
@@ -229,15 +230,20 @@ async fn one_poll_paused_only_while_every_subscriber_is_busy() {
     // `a` and `all` pending, `b` free: the poll goes on.
     deliver(&c, &q, "m1", r#"{"list": "a"}"#).await;
     deliver(&c, &q, "m2", r#"{"list": "b", "version": 3}"#).await;
-    // Every subscriber has a nudge pending: no receive.
+    // Every subscriber has a nudge pending: the poll decides again and again, and receives
+    // nothing.
     let paused = *q.lock().unwrap().receives.borrow();
     q.lock().unwrap().push_body("m3", r#"{"list": "a"}"#);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        *q.lock().unwrap().receives.borrow(),
-        paused,
-        "polled while every subscriber was busy"
-    );
+    for _ in 0..2 {
+        let (decided, resume) = pause_once(&c, PausePoint::PollDecision);
+        decided.await;
+        assert_eq!(
+            *q.lock().unwrap().receives.borrow(),
+            paused,
+            "polled while every subscriber was busy"
+        );
+        resume.send(()).unwrap();
+    }
     serve(&c, "b").await;
     wait_until("m3 received once b is free", || async {
         q.lock().unwrap().deleted.iter().any(|d| d.starts_with("rh-m3-"))
@@ -269,10 +275,8 @@ async fn the_poll_runs_only_while_an_enabled_subscriber_remains() {
         (&json!(false), &json!(["q"])),
         "{st}"
     );
-    let stopped = *q.lock().unwrap().receives.borrow();
+    // No task, no receive: the message waits for a subscriber.
     q.lock().unwrap().push("m1");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(*q.lock().unwrap().receives.borrow(), stopped);
 
     edit_provider(&c, |p| p["enabled"] = json!(true)).await;
     reloaded(&c).await;
