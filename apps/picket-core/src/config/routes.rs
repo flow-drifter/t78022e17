@@ -16,9 +16,9 @@
 //!   A dial runs in its own task to its own deadline, so a proxy that stalls is found even when
 //!   the query that started it gave up first.
 //! - **HTTP clients' reach** (#303). Feed and lookup providers' requests go through reqwest's
-//!   proxy, which doesn't say which hop a connect failure was: an answer marks the proxy
-//!   reachable, and a connect failure (or a request given up first) has core check the proxy itself (TCP and an HTTPS proxy's
-//!   TLS, [`StreamRoute::reach`]), at most once each [`PROBE_EVERY`] per proxy.
+//!   proxy, which doesn't say which hop a failure was: an answer marks the proxy reachable, and
+//!   a request that failed or was given up first has core check the proxy itself (TCP and an
+//!   HTTPS proxy's TLS, [`StreamRoute::reach`]), at most once each [`PROBE_EVERY`] per proxy.
 
 use std::collections::HashMap;
 use std::io;
@@ -36,7 +36,7 @@ use super::model::{ProxyAuth, ProxyProtocol};
 use super::shared::{ProxyRef, Refs};
 use super::sources::Sources;
 
-/// How often at most a proxy is checked after an HTTP client's connect failure (module docs).
+/// How often at most a proxy is checked after an HTTP client's failed request (module docs).
 const PROBE_EVERY: Duration = Duration::from_secs(30);
 
 /// How long such a check may take to reach the proxy.
@@ -49,7 +49,7 @@ pub type ReachChange = (String, Result<(), String>);
 struct Reach {
     /// Proxy → whether the last connection through it reached it.
     last: Mutex<HashMap<String, bool>>,
-    /// Proxy → when an HTTP client's connect failure last had it checked.
+    /// Proxy → when an HTTP client's failed request last had it checked.
     probed: Mutex<HashMap<String, Instant>>,
     tx: tokio::sync::mpsc::UnboundedSender<ReachChange>,
     rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ReachChange>>>,
@@ -236,8 +236,8 @@ impl Dialer for ProxyDialer {
         Box::pin(async move { dial.await.map_err(io::Error::other)? })
     }
 
-    fn http_outcome(&self, proxy: &str, connected: bool) {
-        if connected {
+    fn http_outcome(&self, proxy: &str, answered: bool) {
+        if answered {
             self.reach.observe(proxy, Ok(()));
             return;
         }
