@@ -26,7 +26,7 @@ const HTML: &str = include_str!("captive-portal.html");
 fn spec_cfg() -> Value {
     json!({"method": "GET", "url": "https://api.example.net/v1/domain/{domain}",
            "headers": {"Authorization": "Bearer ${secret:key}"},
-           "verdict": {"pointer": "/risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}})
+           "verdict": {"path": "$.risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}})
 }
 
 fn cfg(v: Value) -> Config {
@@ -50,7 +50,7 @@ fn status_table() {
         v(ok(200, HIGH)).unwrap().verdict,
         Verdict::Block {
             score: Some(8.5),
-            reason: "/risk_score >= 7.0".into()
+            reason: "$.risk_score >= 7.0".into()
         }
     );
     assert_eq!(v(ok(200, LOW)).unwrap().verdict, Verdict::Clean);
@@ -62,7 +62,7 @@ fn status_table() {
     assert_eq!(
         v(ok(200, NO_SCORE)).unwrap().verdict,
         Verdict::Unknown,
-        "missing pointer"
+        "the path selects nothing"
     );
     assert!(
         matches!(v(ok(200, HTML)), Err(LookupError::Failed(_))),
@@ -122,7 +122,7 @@ fn status_table() {
 fn config_debug_leaves_secrets_out() {
     let v = json!({"url": "https://api.example/v1/{domain}?key=SECRET1&format=json",
                    "headers": {"X-Api-Key": "SECRET2"},
-                   "verdict": {"pointer": "/risk", "block_if": ">= 7"}});
+                   "verdict": {"path": "$.risk", "block_if": ">= 7"}});
     let c = cfg(v.clone());
     let raw: super::RawConfig = serde_json::from_value(v).unwrap();
     let text = format!("{c:?} {raw:?}");
@@ -152,7 +152,7 @@ fn config_debug_redacts_secrets_in_host_path_and_comparisons() {
     .collect();
     let v = json!({"url": "https://${secret:dqs}.zen.example/url/${secret:ipqs}/{domain}",
                    "headers": {"X-Key": "${secret:hdr}"},
-                   "verdict": {"pointer": "/v", "block_if": "== \"${secret:token}\""}});
+                   "verdict": {"path": "$.v", "block_if": "== \"${secret:token}\""}});
     let resolved = crate::secrets::resolve(&v, &secrets).unwrap().config;
     let c = cfg(resolved.clone());
     let raw: super::RawConfig = serde_json::from_value(resolved).unwrap();
@@ -170,26 +170,26 @@ fn config_debug_redacts_secrets_in_host_path_and_comparisons() {
 #[test]
 fn reason_keeps_block_if_as_written() {
     let c = cfg(json!({"url": "https://x.example/{domain}",
-                       "verdict": {"pointer": "/s", "block_if": "  == true  "}}));
+                       "verdict": {"path": "$.s", "block_if": "  == true  "}}));
     assert_eq!(
         c.decide(&json!({"s": true})),
         Verdict::Block {
             score: None,
-            reason: "/s   == true  ".into()
+            reason: "$.s   == true  ".into()
         }
     );
 }
 
 #[test]
-fn comparisons_and_pointers() {
+fn comparisons_and_paths() {
     let c = cfg(json!({"url": "https://x.example/{domain}",
-                       "verdict": {"pointer": "/data/0/category", "block_if": "== \"malicious\""}}));
+                       "verdict": {"path": "$.data[0].category", "block_if": "== \"malicious\""}}));
     let doc = json!({"data": [{"category": "malicious"}]});
     assert_eq!(
         c.decide(&doc),
         Verdict::Block {
             score: None,
-            reason: "/data/0/category == \"malicious\"".into()
+            reason: "$.data[0].category == \"malicious\"".into()
         }
     );
     assert_eq!(
@@ -198,14 +198,35 @@ fn comparisons_and_pointers() {
     );
     // block_if is checked first.
     let c = cfg(json!({"url": "https://x.example/{domain}",
-                       "verdict": {"pointer": "/s", "block_if": ">= 5", "clean_if": ">= 1"}}));
+                       "verdict": {"path": "$.s", "block_if": ">= 5", "clean_if": ">= 1"}}));
     assert!(matches!(c.decide(&json!({"s": 6})), Verdict::Block { .. }));
     assert_eq!(c.decide(&json!({"s": 2})), Verdict::Clean);
     // Only clean_if.
     let c = cfg(json!({"url": "https://x.example/{domain}",
-                       "verdict": {"pointer": "/listed", "clean_if": "== false"}}));
+                       "verdict": {"path": "$.listed", "clean_if": "== false"}}));
     assert_eq!(c.decide(&json!({"listed": false})), Verdict::Clean);
     assert_eq!(c.decide(&json!({"listed": true})), Verdict::Unknown);
+    // An array answer blocks when any element matches; values of another type give Unknown.
+    let c = cfg(json!({"url": "https://x.example/{domain}",
+                       "verdict": {"path": "$.categories[*]", "block_if": "== \"malware\""}}));
+    assert_eq!(
+        c.decide(&json!({"categories": ["phishing", "malware"]})),
+        Verdict::Block {
+            score: None,
+            reason: "$.categories[*] == \"malware\"".into()
+        }
+    );
+    assert_eq!(c.decide(&json!({"categories": ["phishing"]})), Verdict::Unknown);
+    assert_eq!(c.decide(&json!({"categories": []})), Verdict::Unknown);
+    assert_eq!(c.decide(&json!({"categories": [1, true]})), Verdict::Unknown);
+    // A Block's score is the first selected value that passes block_if.
+    let c = cfg(json!({"url": "https://x.example/{domain}",
+                       "verdict": {"path": "$.matches[*].score", "block_if": ">= 7", "clean_if": "< 3"}}));
+    assert!(matches!(
+        c.decide(&json!({"matches": [{"score": 2}, {"score": 9}, {"score": 8}]})),
+        Verdict::Block { score: Some(s), .. } if s == 9.0
+    ));
+    assert_eq!(c.decide(&json!({"matches": [{"score": 2}, {"score": 5}]})), Verdict::Clean);
 }
 
 #[test]
@@ -213,7 +234,7 @@ fn request_formation() {
     let c = cfg(
         json!({"method": "POST", "url": "https://api.example.net/v1/{domain}/info?d={domain}&k=1",
                        "headers": {"Authorization": "Bearer abc", "Accept": "application/vnd.x+json"},
-                       "verdict": {"pointer": "/s", "block_if": ">= 1"}}),
+                       "verdict": {"path": "$.s", "block_if": ">= 1"}}),
     );
     let req = c.request("a b/c?d#e").unwrap();
     assert_eq!(req.method, http::Method::POST);
@@ -241,7 +262,7 @@ fn config_checks() {
         serde_json::from_value::<Config>(json!({"url": url, "headers": headers, "verdict": verdict}))
             .map_err(|e| e.to_string())
     };
-    let v = json!({"pointer": "/s", "block_if": ">= 1"});
+    let v = json!({"path": "$.s", "block_if": ">= 1"});
     assert!(base("https://x.example/{domain}", json!({}), v.clone()).is_ok());
     for (url, why) in [
         ("http://x.example/{domain}", "https"),
@@ -272,10 +293,12 @@ fn config_checks() {
         );
     }
     for (verdict, why) in [
-        (json!({"pointer": "s", "block_if": ">= 1"}), "pointer"),
-        (json!({"pointer": "/s"}), "block_if, clean_if or both"),
-        (json!({"pointer": "/s", "block_if": "about 7"}), "block_if"),
-        (json!({"pointer": "/s", "clean_if": "< x"}), "clean_if"),
+        (json!({"path": "/s", "block_if": ">= 1"}), "verdict.path: not a JSONPath query"),
+        (json!({"path": "$..a..b", "block_if": ">= 1"}), "verdict.path: at most 1 descendant"),
+        (json!({"path": format!("$.{}", "a".repeat(600)), "block_if": ">= 1"}), "verdict.path: path over 512 bytes"),
+        (json!({"path": "$.s"}), "block_if, clean_if or both"),
+        (json!({"path": "$.s", "block_if": "about 7"}), "block_if"),
+        (json!({"path": "$.s", "clean_if": "< x"}), "clean_if"),
     ] {
         let e = base("https://x.example/{domain}", json!({}), verdict.clone()).unwrap_err();
         assert!(e.contains(why), "{verdict}: {e}");

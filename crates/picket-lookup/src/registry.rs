@@ -272,10 +272,10 @@ mod tests {
         let cfg = serde_json::json!({
             "url": "https://api.example.net/v1/domain/{domain}?key=${secret:k}",
             "headers": {"Authorization": "Bearer ${secret:am_rt}"},
-            "verdict": {"pointer": "/risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}
+            "verdict": {"path": "$.risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}
         });
         r.validate_config("http_json", &cfg).unwrap();
-        let bad = serde_json::json!({"url": "https://x/{domain}", "verdict": {"pointer": "x"}});
+        let bad = serde_json::json!({"url": "https://x/{domain}", "verdict": {"path": "x"}});
         assert!(matches!(
             r.validate_config("http_json", &bad),
             Err(ConfigError::Invalid(_))

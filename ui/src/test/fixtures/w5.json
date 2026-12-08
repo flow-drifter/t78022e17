@@ -660,13 +660,14 @@
          "null"
         ]
        },
-       "pointer": {
-        "description": "A JSON Pointer (RFC 6901) to the value compared, e.g. `/risk_score`.",
+       "path": {
+        "description": "A JSONPath query (RFC 9535) selecting the values compared, e.g. `$.risk_score` or\n`$.categories[*]`; a comparison holds when any selected value passes it.",
+        "maxLength": 512,
         "type": "string"
        }
       },
       "required": [
-       "pointer"
+       "path"
       ],
       "type": "object"
      }

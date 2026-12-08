@@ -258,7 +258,7 @@ fn delete_refusals_take_precedence_in_order() {
 fn only_a_save_that_asks_clears_cached_verdicts() {
     let (_dir, mut c) = db();
     let body = json!({"id": "lp", "name": "lp", "module": "http_json",
-        "config": {"url": "https://x/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}}});
+        "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}}});
     let created = ok(&mut c, EntityKind::LookupProvider, Op::Create(body.clone()));
     assert_eq!(created.set_off, []);
     let cache_generation = |c: &Connection| {

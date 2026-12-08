@@ -15,13 +15,15 @@ use serde_json::json;
 static CONFIGS: LazyLock<Vec<Config>> = LazyLock::new(|| {
     [
         json!({"url": "https://api.example.net/v1/domain/{domain}",
-               "verdict": {"pointer": "/risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}}),
+               "verdict": {"path": "$.risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}}),
         json!({"url": "https://api.example.net/{domain}",
-               "verdict": {"pointer": "/data/0/category", "block_if": "== \"malicious\"", "clean_if": "!= \"malicious\""}}),
+               "verdict": {"path": "$.data[0].category", "block_if": "== \"malicious\"", "clean_if": "!= \"malicious\""}}),
         json!({"url": "https://api.example.net/?q={domain}",
-               "verdict": {"pointer": "", "clean_if": "== true"}}),
+               "verdict": {"path": "$", "clean_if": "== true"}}),
         json!({"url": "https://api.example.net/{domain}",
-               "verdict": {"pointer": "/a~1b/~0/1", "block_if": "!= 0"}}),
+               "verdict": {"path": "$['a/b']['~'][1]", "block_if": "!= 0"}}),
+        json!({"url": "https://api.example.net/{domain}",
+               "verdict": {"path": "$..categories[*]", "block_if": "== \"malware\"", "clean_if": "== \"benign\""}}),
     ]
     .into_iter()
     .map(|v| serde_json::from_value(v).unwrap())

@@ -12,6 +12,7 @@
 //!   ([`client`]).
 //! - [`selftest`]: self-test judgement and the decision logic core uses.
 //! - [`cron`]: the one cron parser for self-tests and core's `cron` feed triggers.
+//! - [`json_match`]: JSONPath conditions over JSON documents (`http_json` verdicts).
 //! - Modules: [`registry::modules::http_json`] and [`registry::modules::dns`] (with the
 //!   `quad9` and `nextdns` presets).
 
@@ -29,6 +30,7 @@
 pub mod client;
 pub mod cron;
 pub mod ctx;
+pub mod json_match;
 pub mod module;
 pub mod name;
 pub mod registry;

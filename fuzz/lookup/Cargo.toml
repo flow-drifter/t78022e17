@@ -1,7 +1,7 @@
 # cargo-fuzz targets for picket-lookup (README §2 Untrusted input: every decoder of untrusted input
-# is fuzzed): http_json response handling, JSON Pointer evaluation (against serde_json's pointer as
-# an oracle), comparison parsing, Retry-After, dns configs and rules over arbitrary answers, and
-# `${secret:…}` resolution with redaction.
+# is fuzzed): http_json response handling, JSONPath parsing and evaluation (json_match), comparison
+# parsing, Retry-After, dns configs and rules over arbitrary answers, and `${secret:…}` resolution
+# with redaction.
 # Its own workspace; the main workspace doesn't build it.
 #
 #   cargo +nightly fuzz run --fuzz-dir lookup http_json_response   (from fuzz/)
@@ -43,8 +43,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "json_pointer"
-path = "fuzz_targets/json_pointer.rs"
+name = "json_path"
+path = "fuzz_targets/json_path.rs"
 test = false
 doc = false
 bench = false

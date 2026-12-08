@@ -1774,7 +1774,7 @@ async fn versions_reach_edge_configs_within_budgets() {
         json!({
             "id": "lp", "name": "lp", "module": "http_json",
             "config": {"url": "https://lookup.example/{domain}",
-                       "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+                       "verdict": {"path": "$.risk", "block_if": ">= 7"}},
             "recheck": {"enabled": false}
         }),
     )

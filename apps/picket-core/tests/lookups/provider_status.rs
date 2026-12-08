@@ -28,7 +28,7 @@ async fn runtime_loaded(c: &Core, loaded: impl Fn(&picket_core::config::Model) -
 
 fn http_json(id: &str) -> Value {
     json!({"id": id, "name": id, "module": "http_json",
-        "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+        "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
         "recheck": {"enabled": false}})
 }
 

@@ -211,7 +211,7 @@ async fn trust_store_crud_and_refusals() {
     .await;
     refused_with(st, &v, "trust_store_dns");
     let (st, v) = send(&c, Method::POST, "/lookup-providers", lookup("http_json",
-        json!({"url": "https://risk.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}}))).await;
+        json!({"url": "https://risk.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}}))).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     let (_, lp) = get(&c, "/lookup-providers/lp").await;
     assert_eq!(lp["trust_store"], "lan-ca", "{lp}");
@@ -477,7 +477,7 @@ async fn providers_trust_only_their_store() {
     // A lookup provider on core.
     let lookup = |store: &str| {
         json!({"id": "risk", "name": "Risk", "module": "http_json", "trust_store": store, "recheck": {"enabled": false},
-               "config": {"url": format!("https://{LISTS}/risk/{{domain}}"), "verdict": {"pointer": "/risk", "block_if": ">= 7"}}})
+               "config": {"url": format!("https://{LISTS}/risk/{{domain}}"), "verdict": {"path": "$.risk", "block_if": ">= 7"}}})
     };
     let (st, v) = send(&c, Method::POST, "/lookup-providers", lookup("lists-ca")).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");

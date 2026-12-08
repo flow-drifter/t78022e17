@@ -89,7 +89,7 @@ fn feed(id: &str) -> Value {
 
 fn provider(id: &str) -> Value {
     json!({"id": id, "name": id, "module": "http_json",
-           "config": {"url": "https://x/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}}})
+           "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}}})
 }
 
 #[test]
@@ -726,7 +726,7 @@ fn system_objects_and_journal() {
     .unwrap();
     let mut lp = provider("lp");
     lp["config"] = json!({"url": "https://x/{domain}", "headers": {"Authorization": "Bearer ${secret:am_rt}", "X-Token": "inline-token-123"},
-                          "verdict": {"pointer": "/risk", "block_if": ">= 7"}});
+                          "verdict": {"path": "$.risk", "block_if": ">= 7"}});
     // A credential written in clear is refused (README §2 Secrets).
     refused(
         c.create(EntityKind::LookupProvider, lp.clone()),
@@ -751,7 +751,7 @@ fn system_objects_and_journal() {
     let g1 = m.lookup_providers["lp"].cache_generation.clone();
     let mut lp = provider("lp");
     lp["config"] = json!({"url": "https://x/{domain}", "headers": {"Authorization": "Bearer ${secret:am_rt}", "X-Token": "${secret:am_rt}"},
-                          "verdict": {"pointer": "/risk", "block_if": ">= 7"}});
+                          "verdict": {"path": "$.risk", "block_if": ">= 7"}});
     lp["before_answer_timeout_ms"] = json!(200);
     c.update(EntityKind::LookupProvider, "lp", lp).unwrap();
     let g2 = store::load_model(&c.conn).unwrap().lookup_providers["lp"]
@@ -2173,7 +2173,7 @@ fn credentials_only_as_secret_references() {
     );
     let mut p = provider("p4");
     p["config"] = json!({"url": "https://x/{domain}?api_key=${secret:k}", "headers": {"Authorization": "Bearer ${secret:k}"},
-                         "verdict": {"pointer": "/risk", "block_if": ">= 7"}});
+                         "verdict": {"path": "$.risk", "block_if": ">= 7"}});
     c.ok(EntityKind::LookupProvider, p);
 }
 
@@ -2395,9 +2395,9 @@ fn lookup_provider_configs_follow_their_module_schema() {
     let mut p = provider("lp");
     p["config"] = json!({"url": "https://x/{domain}"});
     refused(c.create(EntityKind::LookupProvider, p.clone()), "bad_config");
-    p["config"] = json!({"url": "http://x/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}});
+    p["config"] = json!({"url": "http://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}});
     refused(c.create(EntityKind::LookupProvider, p.clone()), "bad_config");
-    p["config"] = json!({"url": "https://x/{domain}", "verdict": {"pointer": "risk", "block_if": ">= 7"}});
+    p["config"] = json!({"url": "https://x/{domain}", "verdict": {"path": "/risk", "block_if": ">= 7"}});
     refused(c.create(EntityKind::LookupProvider, p.clone()), "bad_config");
     // A dns provider's config is checked too.
     let mut d = provider("dq");
@@ -2412,7 +2412,7 @@ fn lookup_provider_configs_follow_their_module_schema() {
     refused(c.create(EntityKind::LookupProvider, u), "unknown_module");
     // Secret references are checked with placeholders in their place.
     p["config"] = json!({"url": "https://x/{domain}", "headers": {"Authorization": "Bearer ${secret:k}"},
-                         "verdict": {"pointer": "/risk", "block_if": ">= 7"}});
+                         "verdict": {"path": "$.risk", "block_if": ">= 7"}});
     c.ok(EntityKind::LookupProvider, p);
 }
 

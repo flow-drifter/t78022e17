@@ -3217,7 +3217,7 @@ async fn http_json_lookups_use_the_edges_http_client_and_resolver() {
     cfg["profiles"]["default"]["before_answer_budget_ms"] = 3000.into();
     cfg["lookup_providers"] = json!({"api": {"module": "http_json", "cache_generation": "0123456789abcdef",
         "config": {"url": format!("https://api.test:{api_port}/v1/domain/{{domain}}"),
-                   "verdict": {"pointer": "/risk", "block_if": ">= 7", "clean_if": "< 4"}},
+                   "verdict": {"path": "$.risk", "block_if": ">= 7", "clean_if": "< 4"}},
         "before_answer_timeout_ms": 3000, "after_answer_timeout_ms": 5000, "scope": {"exclude_bundles": []}}});
     let env = start(cfg, |t| t.dns.http_roots = Some(cert.clone())).await;
     let m = udp_q(env.dns(), &Q::new("bad.example", 1)).await;

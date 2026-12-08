@@ -498,7 +498,7 @@ async fn an_http_provider_tunnels_through_its_own_proxy_by_name() {
     let body = |proxy: Option<Value>| {
         let mut b = json!({"id": "api", "name": "API", "module": "http_json",
             "config": {"url": format!("https://api.example:{}/{{domain}}", api.addr.port()),
-                       "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+                       "verdict": {"path": "$.risk", "block_if": ">= 7"}},
             "recheck": {"enabled": false}});
         if let Some(p) = proxy {
             b["proxy"] = p;
@@ -691,7 +691,7 @@ async fn a_direct_http_provider_resolves_through_its_dns_group() {
         json!({"id": "api", "name": "API", "module": "http_json",
         "dns_group": "names",
         "config": {"url": format!("https://api.example:{}/{{domain}}", api.addr.port()),
-                   "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+                   "verdict": {"path": "$.risk", "block_if": ">= 7"}},
         "recheck": {"enabled": false}}),
     )
     .await;
