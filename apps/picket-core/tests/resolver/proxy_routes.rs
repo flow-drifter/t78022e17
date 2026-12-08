@@ -594,15 +594,26 @@ async fn a_feed_providers_proxy_that_cant_be_reached_raises_proxy_unreachable() 
     feed_http.resolve.clear();
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
-        picket_core::run::StartOptions { feed_http, ..options() },
+        picket_core::run::StartOptions {
+            feed_http,
+            ..options()
+        },
     )
     .await;
-    send(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "http",
-        "address": relay.addr.to_string()}))
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": relay.addr.to_string()}),
+    )
     .await;
     let port = lists.addr.port();
     proxied_provider(&c, "p1", port).await;
-    assert!(eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await, "the download");
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await,
+        "the download"
+    );
     assert!(!relay.tunnels().is_empty(), "through the proxy");
     assert!(!alert_open(&c, "proxy_unreachable:relay").await);
 
@@ -617,7 +628,10 @@ async fn a_feed_providers_proxy_that_cant_be_reached_raises_proxy_unreachable() 
 
     let _back = Proxy::start_at(Kind::Http, relay.addr).await;
     proxied_provider(&c, "p3", port).await;
-    assert!(eventually(|| async { accepted_runs(&c, "p3").await >= 1 }).await, "the download");
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p3").await >= 1 }).await,
+        "the download"
+    );
     assert!(
         eventually(|| async { !alert_open(&c, "proxy_unreachable:relay").await }).await,
         "a download through the proxy resolves it"
