@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
-import { clientEntryFor, devicesChangedLine, devicesUsingProfile, inRange, protectionFor } from "./protection";
+import { clientEntryFor, devicesChangedLine, devicesUsingProfile, impactLine, inRange, protectionFor } from "./protection";
 
 // Which protection a device gets, worked out from the configuration as it is now (DESIGN §4).
 
@@ -90,6 +90,12 @@ describe("protection", () => {
     expect(devicesChangedLine({ items, window_s: 259_200, complete: true }, label)).toBe(
       "2 seen devices change protection: 192.168.1.50 from profile p1 (client entry lan) to profile p2 (client entry office); Tablet from profile p1 (client entry tablet) to the default profile (default).",
     );
-    expect(devicesChangedLine({ items: items.slice(1), window_s: 259_200, complete: false }, label, "tablet")).toBe("No other device seen in the last 3 days changes protection. Not every seen device was read, so there may be more.");
+    expect(devicesChangedLine({ items: items.slice(1), window_s: 259_200, complete: false }, label, "tablet")).toBe("No other device among those read from the last 3 days changes protection; not every seen device was read.");
+  });
+
+  it("tells a preview not read yet from one that changes nothing that selects a profile", () => {
+    const answer = (devices_changed: unknown) => ({ data: { accepted: true, refusal: null, issues: [], affected: { profiles: [], clients: [], devices_seen: null, devices_changed, edges: [], builds: [] }, feeds_added: [], feeds_deleted: [], notes: [] } as never, error: null });
+    expect(impactLine({ error: null }, (k) => k)).toBe("Which seen devices this changes is not known yet.");
+    expect(impactLine(answer(null), (k) => k)).toBe("It changes no device's protection.");
   });
 });
