@@ -17,9 +17,8 @@
 //!   blocked whole.
 //!
 //! Anything else (another buffer, a second content, a negation, `flowbits:isset`, a keyword this
-//! module doesn't know, header addresses together with a payload match, `pass` rules, rules
-//! their authors rate `confidence Low`, and rules about a malware kill-switch domain, which must
-//! keep resolving) isn't
+//! module doesn't know, header addresses together with a payload match, `pass` rules, and rules
+//! about a malware kill-switch domain, which must keep resolving) isn't
 //! copied: blocking the whole name or address would block more than the rule does. Such a rule
 //! is a warning ([`WarnReason::Unconverted`]), never a parse error. Commented-out rules are
 //! comments.
@@ -197,10 +196,6 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
         if n == "msg" && is_kill_switch(value) {
             return None;
         }
-        // A rule its authors rate low-confidence is a lead, not a block.
-        if n == "metadata" && is_low_confidence(value) {
-            return None;
-        }
         if NEUTRAL.contains(&n) {
             continue;
         }
@@ -282,15 +277,6 @@ fn is_kill_switch(msg: &str) -> bool {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     m.contains("killswitch")
-}
-
-/// True for `metadata:… confidence Low, …`.
-fn is_low_confidence(metadata: &str) -> bool {
-    metadata.split(',').any(|kv| {
-        let mut w = kv.split_whitespace();
-        w.next().is_some_and(|k| k.eq_ignore_ascii_case("confidence"))
-            && w.next().is_some_and(|v| v.eq_ignore_ascii_case("low"))
-    })
 }
 
 /// The rule for a rule's one matcher, when it is on a name buffer (module docs).
@@ -746,18 +732,6 @@ mod tests {
             DNS,
             "msg:\"Kill-Switch lookup\"; dns.query; content:\"ks.example\"; bsize:10;",
         ));
-        // A low-confidence rule (ET: phishing "possibly" hosted on a whole hosting domain).
-        not_converted(&rule(
-            DNS,
-            "dns.query; dotprefix; content:\".host.example\"; endswith; metadata:created_at 2023_01_01, confidence Low, signature_severity Major;",
-        ));
-        assert!(
-            read(&rule(
-                DNS,
-                "dns.query; content:\"ok.example\"; bsize:10; metadata:confidence Medium;"
-            ))
-            .is_ok()
-        );
     }
 
     #[test]
