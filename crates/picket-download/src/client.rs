@@ -657,6 +657,18 @@ impl Http {
         Ok(())
     }
 
+    /// One hop: the route guard's check, then the request; the proxy's watch hears how it went.
+    async fn exchange(&self, rb: reqwest::RequestBuilder) -> Result<reqwest::Response, HttpError> {
+        if let Some(guard) = &self.opts.route_guard {
+            guard.check().await?;
+        }
+        let sent = rb.send().await;
+        if let Some(watch) = &self.opts.proxy_watch {
+            watch.observe(&sent);
+        }
+        sent.map_err(HttpError::from_reqwest)
+    }
+
     /// Signed requests set a zero redirect limit so their headers and body stay at the signed origin.
     pub async fn send_with_redirect_limit(&self, req: Req, max_redirects: usize) -> Result<Resp, HttpError> {
         let mut url = req.url.clone();
@@ -682,16 +694,7 @@ impl Http {
             if let Some(b) = &body {
                 rb = rb.body(b.clone());
             }
-            let exchange = async {
-                if let Some(guard) = &self.opts.route_guard {
-                    guard.check().await?;
-                }
-                let sent = rb.send().await;
-                if let Some(watch) = &self.opts.proxy_watch {
-                    watch.observe(&sent);
-                }
-                sent.map_err(HttpError::from_reqwest)
-            };
+            let exchange = self.exchange(rb);
             // Until the response head arrives, the resolver group's lookup included: its budget
             // comes on top, as it does for connecting.
             let head_by = self.opts.response_timeout + resolver::lookup_budget(self.opts.resolver.as_ref());
