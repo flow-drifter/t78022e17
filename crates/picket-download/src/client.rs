@@ -90,6 +90,46 @@ pub struct HttpOptions {
     /// How core's DNS clients dial a routed group's members (#66). `None`: nothing goes through
     /// a proxy, so a route fails, never goes direct.
     pub dialer: Option<crate::client::resolver::Dialers>,
+    /// Who hears whether each request through `proxy` connected (#303).
+    pub proxy_watch: Option<ProxyWatch>,
+}
+
+/// Proxy `proxy` as its dialer watches it (#303): told after each request through it whether
+/// it connected. reqwest doesn't say whether a connect failure was the proxy's or the
+/// destination's, so the dialer checks the proxy itself ([`resolver::Dialer::http_outcome`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProxyWatch {
+    pub proxy: String,
+    pub dialer: crate::client::resolver::Dialers,
+}
+
+impl ProxyWatch {
+    /// Sends `rb` through the proxy and tells the dialer what it found: an answer, a connect
+    /// failure, or nothing about the proxy. A send dropped before it finished (its caller gave up,
+    /// perhaps before a silent proxy's connect timeout) counts as a connect failure, so the
+    /// dialer checks the proxy itself.
+    pub async fn send(&self, rb: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+        let mut unfinished = Unfinished(Some(self));
+        let sent = rb.send().await;
+        unfinished.0 = None;
+        match &sent {
+            Ok(_) => self.dialer.0.http_outcome(&self.proxy, true),
+            Err(e) if e.is_connect() => self.dialer.0.http_outcome(&self.proxy, false),
+            Err(_) => {}
+        }
+        sent
+    }
+}
+
+/// A [`ProxyWatch::send`] still running: dropped so, its proxy is checked.
+struct Unfinished<'a>(Option<&'a ProxyWatch>);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some(watch) = self.0 {
+            watch.dialer.0.http_outcome(&watch.proxy, false);
+        }
+    }
 }
 
 impl Default for HttpOptions {
@@ -113,6 +153,7 @@ impl Default for HttpOptions {
             route_guard: None,
             resolver: None,
             dialer: None,
+            proxy_watch: None,
         }
     }
 }
@@ -633,6 +674,18 @@ impl Http {
         Ok(())
     }
 
+    /// One hop: the route guard's check, then the request; the proxy's watch hears how it went.
+    async fn exchange(&self, rb: reqwest::RequestBuilder) -> Result<reqwest::Response, HttpError> {
+        if let Some(guard) = &self.opts.route_guard {
+            guard.check().await?;
+        }
+        let sent = match &self.opts.proxy_watch {
+            Some(watch) => watch.send(rb).await,
+            None => rb.send().await,
+        };
+        sent.map_err(HttpError::from_reqwest)
+    }
+
     /// Signed requests set a zero redirect limit so their headers and body stay at the signed origin.
     pub async fn send_with_redirect_limit(&self, req: Req, max_redirects: usize) -> Result<Resp, HttpError> {
         let mut url = req.url.clone();
@@ -658,12 +711,7 @@ impl Http {
             if let Some(b) = &body {
                 rb = rb.body(b.clone());
             }
-            let exchange = async {
-                if let Some(guard) = &self.opts.route_guard {
-                    guard.check().await?;
-                }
-                rb.send().await.map_err(HttpError::from_reqwest)
-            };
+            let exchange = self.exchange(rb);
             // Until the response head arrives, the resolver group's lookup included: its budget
             // comes on top, as it does for connecting.
             let head_by = self.opts.response_timeout + resolver::lookup_budget(self.opts.resolver.as_ref());
@@ -838,6 +886,10 @@ pub mod resolver {
             destination: SocketAddr,
             deadline: tokio::time::Instant,
         ) -> futures_util::future::BoxFuture<'static, std::io::Result<picket_proxy::Tunnel>>;
+
+        /// A request through `proxy` on an HTTP client of its own (reqwest's proxy) got an
+        /// answer (`connected`) or failed to connect or was given up first, the hop unknown (#303).
+        fn http_outcome(&self, proxy: &str, connected: bool);
     }
 
     /// A [`Dialer`] in the options and routes clients are built with; equal when it is the
@@ -1615,5 +1667,82 @@ mod tests {
         );
         assert!(!doh.seen().is_empty(), "the healthy member answered");
         assert_eq!(lists.seen().len(), 1);
+    }
+
+    /// Records what [`ProxyWatch`] tells it; dials nothing.
+    #[derive(Default)]
+    struct Outcomes(std::sync::Mutex<Vec<(String, bool)>>);
+
+    impl resolver::Dialer for Outcomes {
+        fn dial(
+            &self,
+            _: &str,
+            _: SocketAddr,
+            _: tokio::time::Instant,
+        ) -> futures_util::future::BoxFuture<'static, std::io::Result<picket_proxy::Tunnel>> {
+            Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
+        }
+
+        fn http_outcome(&self, proxy: &str, connected: bool) {
+            self.0.lock().unwrap().push((proxy.to_owned(), connected));
+        }
+    }
+
+    /// #303: a request through a watched proxy reports an answer, a connect failure, and a send
+    /// its caller gave up on before it finished (a proxy that never answers its connection).
+    #[tokio::test]
+    async fn a_watched_proxy_hears_answers_failures_and_sends_given_up() {
+        let outcomes = Arc::new(Outcomes::default());
+        let watch = ProxyWatch {
+            proxy: "relay".into(),
+            dialer: resolver::Dialers(Arc::clone(&outcomes) as Arc<dyn resolver::Dialer>),
+        };
+        let reached = || outcomes.0.lock().unwrap().drain(..).collect::<Vec<_>>();
+        let relay = |r: bool| vec![("relay".to_owned(), r)];
+        // A proxy that accepts and never answers: the caller gives up first.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = |proxy: SocketAddr| {
+            reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!("http://{proxy}")).unwrap())
+                .build()
+                .unwrap()
+        };
+        let silent_client = client(silent.local_addr().unwrap());
+        let given_up = tokio::time::timeout(
+            Duration::from_millis(200),
+            watch.send(silent_client.get("http://lists.example/")),
+        )
+        .await;
+        assert!(given_up.is_err());
+        assert_eq!(reached(), relay(false), "given up: checked as a failure");
+        // Nothing listens: a connect failure.
+        let closed = silent.local_addr().unwrap();
+        drop(silent);
+        assert!(
+            watch
+                .send(client(closed).get("http://lists.example/"))
+                .await
+                .is_err()
+        );
+        assert_eq!(reached(), relay(false));
+        // A proxy that answers (here with its own 502): reached.
+        let answering = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = answering.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = answering.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let _n = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(
+            watch
+                .send(client(addr).get("http://lists.example/"))
+                .await
+                .is_ok()
+        );
+        assert_eq!(reached(), relay(true));
     }
 }

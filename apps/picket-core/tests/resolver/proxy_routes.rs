@@ -6,6 +6,8 @@
 //!   fails and nothing asks the member directly.
 //! - A `dns` lookup provider asks its group's member through the group's HTTPS proxy.
 //! - The DNSSEC audit asks through its group's proxy with the credentials as they are now.
+//! - A feed or HTTP lookup provider whose own proxy can't be reached raises `proxy_unreachable`
+//!   (#303).
 
 use crate::common;
 
@@ -269,6 +271,18 @@ async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
     );
 }
 
+/// An `http` feed provider through proxy `relay`, its list at `lists.example`.
+async fn proxied_provider(c: &common::Core, id: &str, port: u16) {
+    let r = common::feeds::ui(c, Method::POST, "/feed-providers")
+        .json(&json!({"id": id, "name": id, "module": "http", "proxy": "relay",
+            "config": {"url": format!("https://lists.example:{port}/{id}.txt")},
+            "files": [{"match": "response", "feed": {"format": "plain"}}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+}
+
 async fn alert_open(c: &common::Core, key: &str) -> bool {
     count(
         c,
@@ -451,8 +465,9 @@ async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation()
 /// #66: an HTTP lookup provider tunnels through its own HTTP proxy by name, core never
 /// resolving the API's host, with the proxy's credentials as they are now: a rotated password
 /// gives it a new client, and its next request authenticates with the new one. With the proxy
-/// offline its lookups fail and nothing reaches the API directly. Its route has provenance:
-/// inherited (direct), explicit direct, or a named proxy.
+/// offline its lookups fail, nothing reaches the API directly, and core raises
+/// `proxy_unreachable` (#303); an answer through it once it is back resolves that. Its route has
+/// provenance: inherited (direct), explicit direct, or a named proxy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_http_provider_tunnels_through_its_own_proxy_by_name() {
     let api = TestServer::start(&["api.example"], |_| Reply::ok(r#"{"risk": 9}"#)).await;
@@ -550,6 +565,77 @@ async fn an_http_provider_tunnels_through_its_own_proxy_by_name() {
         .await;
     assert!(!matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
     assert_eq!(api.seen().len(), before, "nothing reached the API directly");
+    // Core checked the proxy itself: its alert names it.
+    assert!(
+        eventually(|| async { alert_open(&c, "proxy_unreachable:api-relay").await }).await,
+        "core raises proxy_unreachable"
+    );
+
+    // Back where it was: an answer through it resolves the alert.
+    let back = Proxy::start_at(Kind::Http, http.addr).await;
+    back.require_basic("api-user", "pw-2");
+    let a = client.lookup_async("back.example", AsyncOptions::default()).await;
+    assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+    assert!(
+        eventually(|| async { !alert_open(&c, "proxy_unreachable:api-relay").await }).await,
+        "an answer through the proxy resolves it"
+    );
+}
+
+/// #303: a feed provider's downloads go through its own proxy; with the proxy offline its check
+/// fails and core, checking the proxy itself, raises `proxy_unreachable`. A download through the
+/// proxy once it is back resolves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feed_providers_proxy_that_cant_be_reached_raises_proxy_unreachable() {
+    let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
+    let relay = Proxy::start(Kind::Http).await;
+    let mut feed_http = lists.http_options();
+    // Only the proxy can reach the lists, by name.
+    feed_http.resolve.clear();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            feed_http,
+            ..options()
+        },
+    )
+    .await;
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": relay.addr.to_string()}),
+    )
+    .await;
+    let port = lists.addr.port();
+    proxied_provider(&c, "p1", port).await;
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await,
+        "the download"
+    );
+    assert!(!relay.tunnels().is_empty(), "through the proxy");
+    assert!(!alert_open(&c, "proxy_unreachable:relay").await);
+
+    relay.offline().await;
+    proxied_provider(&c, "p2", port).await;
+    assert!(eventually(|| async { checks(&c, "p2").await >= 1 && !c.state.feeds.is_checking("p2") }).await);
+    assert_eq!(accepted_runs(&c, "p2").await, 0);
+    assert!(
+        eventually(|| async { alert_open(&c, "proxy_unreachable:relay").await }).await,
+        "core raises proxy_unreachable"
+    );
+
+    let _back = Proxy::start_at(Kind::Http, relay.addr).await;
+    proxied_provider(&c, "p3", port).await;
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p3").await >= 1 }).await,
+        "the download"
+    );
+    assert!(
+        eventually(|| async { !alert_open(&c, "proxy_unreachable:relay").await }).await,
+        "a download through the proxy resolves it"
+    );
 }
 
 /// #66: a direct HTTP provider with its own DNS group resolves the API's host through that

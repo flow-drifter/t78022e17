@@ -35,7 +35,7 @@ use picket_lookup::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::modules::download::client::HttpOptions;
+use crate::modules::download::client::{HttpOptions, ProxyWatch};
 
 /// Most response headers kept (README §2 Bounded).
 const MAX_HEADERS: usize = 100;
@@ -143,12 +143,15 @@ impl picket_lookup::Clock for WallClock {
     }
 }
 
-/// A lookup provider's own HTTP route on core (#66): through its proxy (the route resolved
-/// with its credentials, or why it can't be), or direct with its names resolved through its
+/// A lookup provider's own HTTP route on core (#66): through its proxy (its id, and the route
+/// resolved with its credentials or why it can't be), or direct with its names resolved through its
 /// `dns_group`. A provider with neither follows core's resolver.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProviderRoute {
-    Proxy(Result<crate::modules::download::client::HttpRoute, String>),
+    Proxy(
+        String,
+        Result<crate::modules::download::client::HttpRoute, String>,
+    ),
     Group(crate::modules::download::client::resolver::ResolverGroup),
 }
 
@@ -187,10 +190,15 @@ impl LiveOptions {
         let mut opts = (*g.1).clone();
         let opts = match g.2.get(provider) {
             None => Ok(opts),
-            Some(ProviderRoute::Proxy(Err(e))) => Err(e.clone()),
-            Some(ProviderRoute::Proxy(Ok(route))) => {
+            Some(ProviderRoute::Proxy(_, Err(e))) => Err(e.clone()),
+            Some(ProviderRoute::Proxy(id, Ok(route))) => {
                 // The proxy resolves the destination's name: no resolver, no host overrides.
                 opts.proxy = Some(route.clone());
+                // Its requests tell core's dialer whether they reached the proxy (#303).
+                opts.proxy_watch = opts.dialer.clone().map(|dialer| ProxyWatch {
+                    proxy: id.clone(),
+                    dialer,
+                });
                 opts.resolver = None;
                 opts.resolve.clear();
                 Ok(opts)
@@ -255,11 +263,12 @@ pub struct CoreHttp {
     built: Mutex<(u64, Result<Built, String>)>,
 }
 
-/// A provider's HTTP client, and the proxy it goes through.
+/// A provider's HTTP client, the proxy it goes through, and who hears whether it was reached.
 #[derive(Clone)]
 struct Built {
     client: reqwest::Client,
     proxy: Option<crate::modules::download::client::HttpRoute>,
+    proxy_watch: Option<ProxyWatch>,
 }
 
 impl Built {
@@ -267,6 +276,7 @@ impl Built {
         Ok(Self {
             client: build_http(opts)?,
             proxy: opts.proxy.clone(),
+            proxy_watch: opts.proxy_watch.clone(),
         })
     }
 }
@@ -388,7 +398,11 @@ impl CoreHttp {
         if let Some(b) = req.body {
             rb = rb.body(b);
         }
-        let resp = rb.send().await.map_err(|e| {
+        let sent = match &built.proxy_watch {
+            Some(watch) => watch.send(rb).await,
+            None => rb.send().await,
+        };
+        let resp = sent.map_err(|e| {
             if e.is_connect() {
                 HttpError::Connect(reqwest_text(e))
             } else {
