@@ -130,7 +130,7 @@ fn render(
     })
 }
 
-/// The detail for an answer, under [`crate::DETAIL_MAX`] bytes serialised (providers.md §4 "Detail").
+/// The detail for an answer, under [`picket_provider_sdk::lookup::DETAIL_MAX`] bytes serialised (providers.md §4 "Detail").
 pub fn build(server: &Server, transport: UpstreamProtocol, f: &LookupFacts, rule: Option<&str>) -> Value {
     let mut last = Value::Null;
     for s in SHAPES {

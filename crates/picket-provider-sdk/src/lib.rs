@@ -10,7 +10,7 @@
 //! - Shared: [`secrets`] (`${secret:name}` references), [`Clock`], [`Category`], module ids,
 //!   [`cron`] schedules, [`json_match`] (JSONPath conditions), [`time`] (Picket's timestamp
 //!   forms) and [`upstream`] (DNS server addressing).
-//! - [`testkit`] (feature `testkit`): a scripted HTTPS server and its client, a manual clock, a
+//! - `testkit` (feature `testkit`): a scripted HTTPS server and its client, a manual clock, a
 //!   temporary staging directory and mock lookup clients.
 //!
 //! The host gives a module everything through these types: its proxies and the values of its

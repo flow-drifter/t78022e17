@@ -15,7 +15,7 @@ Reads a verdict from a JSON API (providers.md §5 `http_json`).
 - `headers`: at most 32; values may reference secrets as `${secret:name}`, resolved by the
   `LookupClient` just before the call. `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`,
   `Upgrade` and `TE` belong to the client. `Accept: application/json` is added unless set.
-- `verdict.path`: a JSONPath query (RFC 9535, through the shared `picket_lookup::json_match`), e.g.
+- `verdict.path`: a JSONPath query (RFC 9535, through the shared `picket_provider_sdk::json_match`), e.g.
   `$.risk_score` or `$.categories[*]`; at most 512 bytes, one descendant segment (`..`), three
   union commas, brackets nested at most four deep and no `$` inside a filter (see `json_match`
   for why). The regex functions `match()` and `search()` aren't built in. `block_if` (checked first) and `clean_if`: a

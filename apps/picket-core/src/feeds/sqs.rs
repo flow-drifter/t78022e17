@@ -6,7 +6,7 @@
 //!
 //! - **A message nudges the subscribers it matches.** A subscriber's `match` is a list of
 //!   `{path, is}` conditions on the message body, all of which must hold (the shared JSON matcher,
-//!   [`picket_lookup::json_match`], as `http_json` verdicts use it). An SNS notification's body
+//!   [`picket_provider_sdk::json_match`], as `http_json` verdicts use it). An SNS notification's body
 //!   (`"Type": "Notification"` with a `Message` string) is matched by its parsed `Message`. A
 //!   subscriber without `match` is nudged by every message; a body that isn't JSON nudges only
 //!   those, and is counted unreadable with the reason. A message that nudges nobody is counted
