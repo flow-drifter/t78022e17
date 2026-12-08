@@ -52,6 +52,8 @@ tarbal = "tarbal"
 exammple = "exammple"
 limt = "limt"
 serie = "serie"
+# A DNS label from an Emerging Threats rule (`thre3`), used as Suricata test input.
+thre = "thre"
 
 [default.extend-identifiers]
 WRONLY = "WRONLY"
