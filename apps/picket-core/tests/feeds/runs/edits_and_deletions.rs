@@ -166,8 +166,13 @@ async fn a_job_from_before_a_deletion_changes_nothing_in_the_feed_created_again(
             break;
         }
     }
+    // Only the job's own steps, awaited above, store a run or entries. Its guard, dropped,
+    // forgets a run it opened and didn't finish (in a task of its own): wait for that.
     drop(job);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_until("the job's run, if left open, to be forgotten", || async {
+        q_i64(&c, "SELECT count(*) FROM feed_runs_open WHERE feed_id = ?1", "x").await == 0
+    })
+    .await;
     let keys = open_keys(&c, "x");
     let list = run_list(&c, "x").await;
     assert!(

@@ -92,7 +92,8 @@ async fn category_answered_ignores_blocks_from_before_a_flush() {
     })
     .await;
     s.post(vec![s.query("bad.flushed.example")]).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The answer's check against Blocks ran before the ack; a Block left to scan would be next.
+    blocks_checked(&s.c).await;
     assert_eq!(
         q::<i64>(
             &s.c,
@@ -182,8 +183,7 @@ async fn a_flush_during_a_block_scan_raises_nothing() {
     s.post(vec![s.query("bad.scan.example"), s.query("bad.calm.example")])
         .await;
     // No background worker from here on: the test runs the Block checker's passes.
-    s.c.stop.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop_workers(&s.c).await;
     // Older partitions held exclusively stall the scan (each up to its busy timeout) after it
     // found the answer in the current hour and before its commit.
     let store = picket_core::logs::LogStore::new(&s.c.state.data_dir);

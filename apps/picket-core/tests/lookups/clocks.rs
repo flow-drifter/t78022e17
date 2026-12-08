@@ -79,7 +79,8 @@ async fn lookups_wait_for_a_synchronised_clock_before_discarding() {
     picket_core::lookups::verdict_sets::plan(&s.c.state)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A base the plan (or the publisher's own loop) submitted would run in the heavy lane.
+    common::wait::idle(&s.c).await;
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM verdict_set_state").await, 0);
     s.c.state.clock.pin(true);
     picket_core::lookups::verdict_sets::plan(&s.c.state)
@@ -198,7 +199,7 @@ async fn self_tests_wait_for_a_synchronised_clock() {
     )
     .await;
     wait_for("the save-time self-test", 20, || async { module.calls() >= 1 }).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    self_test_recorded(&s.c, "q9").await;
     let before = module.calls();
     s.c.state.clock.pin(false);
     let mut p = http_json(json!({"after_answer_timeout_ms": 9000}));
@@ -213,13 +214,41 @@ async fn self_tests_wait_for_a_synchronised_clock() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The runtime has loaded the save and made its test due (the scheduler wakes for it).
+    assert!(
+        s.c.state
+            .lookups
+            .reloaded(&s.c.state, Duration::from_secs(10))
+            .await,
+        "the lookups runtime loaded the save"
+    );
     assert_eq!(module.calls(), before, "no test on an unsynchronised clock");
+    let synced_at = Timestamp::now();
     s.c.state.clock.pin(true);
     wait_for("the save's test once synchronised", 30, || async {
         module.calls() > before
     })
     .await;
+    // The save's test ran once, after the clock was synchronised. One run while it wasn't would
+    // have taken the save's turn: the next scheduled one is on 1 January (its cron).
+    let last = || async {
+        q::<Option<String>>(
+            &s.c,
+            "SELECT last_self_test_json FROM lookup_providers WHERE id = 'q9'",
+        )
+        .await
+        .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+        .unwrap_or_default()
+    };
+    wait_for("the save's test recorded", 30, || async {
+        last().await["at"]
+            .as_str()
+            .and_then(|t| t.parse::<Timestamp>().ok())
+            .is_some_and(|at| at >= synced_at)
+    })
+    .await;
+    assert_eq!(last().await["trigger"], "save", "{}", last().await);
+    assert_eq!(module.calls(), before + 1, "one test, once synchronised");
 }
 
 /// W2 — README §2 Clocks; core.md §7 Execution: a call that fails after the clock lost its

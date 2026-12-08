@@ -125,14 +125,14 @@ async fn pinning_pending_and_key_mismatch() {
     // An unknown key: no service, listed as pending with its claimed name.
     let (cert, key, fp) = edge_identity("garage-edge");
     assert_eq!(request(port, cert.clone(), key.clone_key()).await, "");
-    let mut pending = vec![];
-    for _ in 0..50 {
-        pending = picket_core::edges::list_pending(&c.state.db).await.unwrap();
-        if !pending.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    common::wait::poll("the unknown key is listed as pending", || async {
+        !picket_core::edges::list_pending(&c.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    let pending = picket_core::edges::list_pending(&c.state.db).await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].key, fp);
     assert_eq!(pending[0].claimed_name.as_deref(), Some("garage-edge"));
@@ -153,16 +153,15 @@ async fn pinning_pending_and_key_mismatch() {
         .unwrap();
     let (imp_cert, imp_key, imp_fp) = edge_identity("ucg");
     assert_eq!(request(port, imp_cert, imp_key).await, "");
-    let mut alert = None;
-    for _ in 0..50 {
+    let mismatch = || async {
         let list = c.state.alerts.list(Default::default(), None, 10).await.unwrap();
-        alert = list.into_iter().find(|a| a.kind == "edge_key_mismatch");
-        if alert.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let alert = alert.expect("edge_key_mismatch raised");
+        list.into_iter().find(|a| a.kind == "edge_key_mismatch")
+    };
+    common::wait::poll("edge_key_mismatch is raised", || async {
+        mismatch().await.is_some()
+    })
+    .await;
+    let alert = mismatch().await.expect("edge_key_mismatch raised");
     assert_eq!(alert.details["key"], imp_fp.as_str());
     assert_eq!(serde_json::to_value(alert.alert_type).unwrap(), "security");
 
@@ -220,20 +219,27 @@ async fn one_host_cannot_flood_alerts_or_the_pending_list() {
         let (cert, key, _) = edge_identity("ucg");
         assert_eq!(request(port, cert, key).await, "");
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let alerts = c
-        .state
-        .alerts
-        .list(
-            picket_core::alerts::AlertFilter {
-                kind: Some("edge_key_mismatch".into()),
-                ..Default::default()
-            },
-            None,
-            100,
-        )
-        .await
-        .unwrap();
+    // Core closes an unknown key's connection once it has recorded the key and raised the
+    // alert; the poll covers a request that stopped waiting for that (after 5 s).
+    let mismatches = || async {
+        c.state
+            .alerts
+            .list(
+                picket_core::alerts::AlertFilter {
+                    kind: Some("edge_key_mismatch".into()),
+                    ..Default::default()
+                },
+                None,
+                100,
+            )
+            .await
+            .unwrap()
+    };
+    common::wait::poll("the keys claiming the edge's name are counted", || async {
+        mismatches().await.iter().any(|a| a.count >= 2)
+    })
+    .await;
+    let alerts = mismatches().await;
     assert_eq!(alerts.len(), 1, "one alert per edge");
     assert!(
         alerts[0].count >= 2 && alerts[0].count <= 40,

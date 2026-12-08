@@ -588,13 +588,11 @@ async fn current_bundle(c: &common::Core) -> Option<(String, String, Value)> {
 }
 
 async fn wait_current_bundle(c: &common::Core) -> (String, String, Value) {
-    for _ in 0..1200 {
-        if let Some(b) = current_bundle(c).await {
-            return b;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("no bundle got a version");
+    common::wait::poll("a bundle to get a version", || async {
+        current_bundle(c).await.is_some()
+    })
+    .await;
+    current_bundle(c).await.unwrap()
 }
 
 async fn scrape(c: &common::Core) -> (String, prom::Scrape) {

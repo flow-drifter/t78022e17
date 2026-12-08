@@ -383,20 +383,16 @@ async fn failed_login_limit_and_alert() {
         sign_in(&c.base("http"), "nope").await.status(),
         StatusCode::UNAUTHORIZED
     );
-    let mut found = None;
-    for _ in 0..50 {
-        found = c
-            .state
+    // The alert is raised in a task of its own.
+    let get = || async {
+        c.state
             .alerts
             .get_by_key("ui_auth_failures:127.0.0.1")
             .await
-            .unwrap();
-        if found.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let a = found.expect("ui_auth_failures raised");
+            .unwrap()
+    };
+    common::wait::poll("ui_auth_failures raised", || async { get().await.is_some() }).await;
+    let a = get().await.unwrap();
     assert_eq!(a.kind, "ui_auth_failures");
     assert_eq!(serde_json::to_value(a.alert_type).unwrap(), "security");
     assert_eq!(serde_json::to_value(a.severity).unwrap(), "warning");
@@ -432,7 +428,13 @@ async fn a_burst_of_guesses_cannot_outrun_the_failed_login_limit() {
         sign_in(&c.base("http"), &c.init.password).await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Every guess has its answer, so each failure it counted is counted. Had they reached the 10
+    // failures, the alert would have been due then, and once due it isn't due again within its
+    // window. So it comes due only now, after a few more failures.
+    assert!(
+        (0..10).any(|_| c.state.auth.record_failure_at(ip, now).alert),
+        "the queued guesses were verified after the block: the alert was due during the burst"
+    );
     assert!(
         c.state
             .alerts
@@ -440,7 +442,7 @@ async fn a_burst_of_guesses_cannot_outrun_the_failed_login_limit() {
             .await
             .unwrap()
             .is_none(),
-        "the queued guesses were verified after the block"
+        "the queued guesses raised ui_auth_failures"
     );
 }
 
@@ -705,7 +707,15 @@ async fn failed_websocket_upgrades_give_their_slot_back() {
         );
         assert!(r.is_err(), "the upgrade failed");
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A failed upgrade frees its slot when axum drops the upgrade callback, in a task of its own.
+    assert!(
+        common::wait::poll_within(Duration::from_secs(60), || async {
+            picket_core::web::events::open_streams() == 0
+        })
+        .await,
+        "slots leaked: {} open",
+        picket_core::web::events::open_streams()
+    );
     let mut r = format!("ws://127.0.0.1:{port}/api/ui/v1/events")
         .into_client_request()
         .unwrap();
@@ -1581,13 +1591,13 @@ async fn managed_web_certificate_follows_web_names_while_running() {
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while served_names(&c) != vec!["ui.home.arpa"] {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("certificate refresh");
+    assert!(
+        common::wait::poll_within(Duration::from_secs(10), || async {
+            served_names(&c) == vec!["ui.home.arpa"]
+        })
+        .await,
+        "certificate refresh"
+    );
     // Nothing changed since: no new certificate.
     assert!(!picket_core::web::refresh_web_cert(&c.state).unwrap());
 }
@@ -1697,6 +1707,48 @@ async fn next_job(
     .await
 }
 
+/// The `job` events up to a no-op job's end, which the pacing sends after every report queued
+/// before it: once it is in, no older report is left to send.
+async fn job_events_drained(
+    c: &common::Core,
+    rx: &mut tokio::sync::broadcast::Receiver<picket_core::state::UiEvent>,
+) -> Vec<Value> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let marker = N.fetch_add(1, Ordering::Relaxed).to_string();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("drain", &marker, picket_core::scheduler::Priority::P3, || async {
+            Ok(())
+        });
+    let job = format!("drain:{marker}");
+    let mut got = Vec::new();
+    loop {
+        let e = next_job(rx).await.expect("the drain job's end");
+        if e["job"] == job.as_str() {
+            if e["phase"] == "end" {
+                return got;
+            }
+        } else {
+            got.push(e);
+        }
+    }
+}
+
+/// A core whose start-up work, and the `job` events it reported, are over, and a receiver of the
+/// events that come after.
+async fn quiet_core() -> (
+    common::Core,
+    tokio::sync::broadcast::Receiver<picket_core::state::UiEvent>,
+) {
+    let c = start_core(plain()).await;
+    common::settled(&c).await;
+    let mut rx = c.state.events.subscribe();
+    job_events_drained(&c, &mut rx).await;
+    (c, rx)
+}
+
 /// F6 (api.md §7 UI WebSocket `job`): each heavy job's start and end reach the event bus with the
 /// fields `GET jobs` returns; a burst is paced (at most one event per gap), each job's end stands
 /// for its start not sent yet (`coalesced`), reports past the bound are counted in `dropped`, and
@@ -1704,18 +1756,7 @@ async fn next_job(
 #[tokio::test(flavor = "multi_thread")]
 async fn job_events_report_heavy_jobs_paced_and_coalesced() {
     use picket_core::scheduler::Priority;
-    let c = start_core(plain()).await;
-    let mut rx = c.state.events.subscribe();
-    // Let the start-up jobs pass, and their last events.
-    let idle = || {
-        let h = c.state.scheduler.heavy.stats();
-        h.queued == 0 && h.running.is_none()
-    };
-    for _ in 0..3 {
-        common::feeds::wait_until("the heavy lane idle", || async { idle() }).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    while rx.try_recv().is_ok() {}
+    let (c, mut rx) = quiet_core().await;
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
     let g = gate.clone();
     c.state
@@ -1792,9 +1833,7 @@ async fn job_events_report_heavy_jobs_paced_and_coalesced() {
     assert!(start["run"].is_u64(), "{start}");
     assert_eq!(end["run"], start["run"], "a run's start and end carry its id");
     // A burst of 300 jobs: paced and coalesced, the last event showing the lane idle.
-    common::feeds::wait_until("the heavy lane idle", || async { idle() }).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    while rx.try_recv().is_ok() {}
+    job_events_drained(&c, &mut rx).await;
     let t0 = std::time::Instant::now();
     for i in 0..300 {
         c.state
@@ -1834,14 +1873,9 @@ async fn job_events_report_heavy_jobs_paced_and_coalesced() {
         last["heavy_depth"] == 0 && last["heavy_running"].is_null(),
         "the newest report comes last, the lane idle: {last}"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    while let Ok(e) = rx.try_recv() {
+    for e in job_events_drained(&c, &mut rx).await {
         // Other core jobs can start at any time. The burst's final event must stay final.
-        assert!(
-            e.kind != "job" || e.data["kind"] != "burst",
-            "a stale burst report: {}",
-            e.data
-        );
+        assert!(e["kind"] != "burst", "a stale burst report: {e}");
     }
 }
 
@@ -1897,17 +1931,7 @@ async fn dotted_client_routes_get_the_ui_and_missing_assets_404() {
 #[tokio::test(flavor = "multi_thread")]
 async fn job_events_never_lose_another_jobs_end() {
     use picket_core::scheduler::Priority;
-    let c = start_core(plain()).await;
-    let mut rx = c.state.events.subscribe();
-    let idle = || {
-        let h = c.state.scheduler.heavy.stats();
-        h.queued == 0 && h.running.is_none()
-    };
-    for _ in 0..3 {
-        common::feeds::wait_until("the heavy lane idle", || async { idle() }).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    while rx.try_recv().is_ok() {}
+    let (c, mut rx) = quiet_core().await;
     let g1 = std::sync::Arc::new(tokio::sync::Notify::new());
     let g2 = std::sync::Arc::new(tokio::sync::Notify::new());
     let (a, b) = (g1.clone(), g2.clone());
@@ -2161,16 +2185,16 @@ async fn forwarded_addresses_allow_hosts_and_refresh_verified_tls() {
         );
     }
     let expected = "192.168.42.5".parse().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let swap = c.state.web_cert.get().unwrap();
-            let key = swap.0.load_full();
-            let (_, cert) = x509_parser::parse_x509_certificate(key.cert[0].as_ref()).unwrap();
-            let has_ip = cert.subject_alternative_name().unwrap().unwrap().value.general_names.iter().any(|g| matches!(g, x509_parser::extensions::GeneralName::IPAddress(ip) if *ip == [192, 168, 42, 5]));
-            if has_ip { break; }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }).await.expect("certificate refresh");
+    let has_ip = || async {
+        let swap = c.state.web_cert.get().unwrap();
+        let key = swap.0.load_full();
+        let (_, cert) = x509_parser::parse_x509_certificate(key.cert[0].as_ref()).unwrap();
+        cert.subject_alternative_name().unwrap().unwrap().value.general_names.iter().any(|g| matches!(g, x509_parser::extensions::GeneralName::IPAddress(ip) if *ip == [192, 168, 42, 5]))
+    };
+    assert!(
+        common::wait::poll_within(Duration::from_secs(10), has_ip).await,
+        "certificate refresh"
+    );
     let (_, ips) = picket_core::web::web_cert_sans(&c.state);
     assert!(ips.contains(&expected));
     assert!(ips.contains(&"fd00::5".parse().unwrap()));
@@ -2220,17 +2244,13 @@ async fn forwarded_addresses_allow_hosts_and_refresh_verified_tls() {
         .await
         .unwrap();
     assert!(r.status().is_success());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let tcp = tokio::net::TcpStream::connect(c.web()).await.unwrap();
-            let name =
-                rustls_pki_types::ServerName::IpAddress(std::net::Ipv4Addr::new(192, 168, 42, 5).into());
-            if connector.connect(name, tcp).await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("certificate refresh after removal");
+    let refused = || async {
+        let tcp = tokio::net::TcpStream::connect(c.web()).await.unwrap();
+        let name = rustls_pki_types::ServerName::IpAddress(std::net::Ipv4Addr::new(192, 168, 42, 5).into());
+        connector.connect(name, tcp).await.is_err()
+    };
+    assert!(
+        common::wait::poll_within(Duration::from_secs(10), refused).await,
+        "certificate refresh after removal"
+    );
 }

@@ -49,8 +49,9 @@ async fn cron_feeds_honour_expires_from_the_new_file() {
         })
         .await
         .unwrap();
-    // "Check now": a full GET with the same content is unchanged, and a download.
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // "Check now": a full GET with the same content is unchanged, and a download. Its time is
+    // read after the clock has moved past the first one's.
+    wall_clock_past(&at1).await;
     check_now(&c, "cr").await;
     let at2: String = c
         .state
@@ -268,7 +269,15 @@ async fn an_http_cooldown_holds_its_origin_and_spares_other_hosts() {
         );
         assert_eq!(c.state.feeds.next_due(id), Some(until), "{id}");
     }
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    // A scheduling turn now, as the feeds' loop takes one, starts no check of either: a check it
+    // starts is marked in progress at once.
+    let _ = picket_core::feeds::check_turn(&c.state);
+    for id in ["lim", "sib"] {
+        assert!(
+            !c.state.feeds.is_checking(id),
+            "{id}: a check started during the pause"
+        );
+    }
     assert!(
         !srv.seen().iter().any(|s| s.host.starts_with(HOST)),
         "no request to the cooling-down origin: {:?}",
@@ -405,7 +414,10 @@ async fn a_stalled_upload_holds_no_lock() {
         .body(reqwest::Body::wrap_stream(stalled))
         .send();
     let stalled_task = tokio::spawn(req);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_until("the stalled upload to spool its body", || async {
+        spooling(&c, "m").len() == 1
+    })
+    .await;
     let r = tokio::time::timeout(
         Duration::from_secs(10),
         ui(&c, Method::PUT, "/feeds/m/file")
@@ -639,7 +651,10 @@ async fn manual_uploads_are_bounded_in_number_and_spool_bytes() {
     let stalled: Vec<_> = (0..MAX_UPLOADS)
         .map(|_| tokio::spawn(put(stalled_body(start.clone()))))
         .collect();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_until("every upload slot taken by a stalled upload", || async {
+        spooling(&c, "m").len() == MAX_UPLOADS
+    })
+    .await;
     let r = put(reqwest::Body::from("b.example\n")).await.unwrap();
     assert_eq!(
         r.status(),
@@ -676,7 +691,11 @@ async fn manual_uploads_are_bounded_in_number_and_spool_bytes() {
     let spools: Vec<_> = (0..2)
         .map(|_| tokio::spawn(put_on(stalled_body(big(1_040_000)))))
         .collect();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Each spool takes its share of the shared bytes before it writes them.
+    wait_until("both big spools to hold their bodies' start", || async {
+        spooling(&c, "m").iter().filter(|n| **n >= 1_040_000).count() == 2
+    })
+    .await;
     let r = put_on(reqwest::Body::from(big(300_000))).await.unwrap();
     assert_eq!(
         r.status(),

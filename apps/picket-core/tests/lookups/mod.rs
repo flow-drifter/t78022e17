@@ -30,21 +30,49 @@ fn ts_at(t: Timestamp) -> String {
     picket_api::time::format_micros(&t)
 }
 
-async fn wait_for<F, Fut>(what: &str, secs: u64, mut f: F)
+async fn wait_for<F, Fut>(what: &str, secs: u64, f: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
     // Generous on purpose (returns as soon as the condition holds): CI's shared runner and a
     // loaded build machine have both missed the nominal deadlines.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs * 3);
-    while tokio::time::Instant::now() < deadline {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(f().await, "timed out waiting for {what}");
+    assert!(
+        common::wait::poll_within(Duration::from_secs(secs * 3), f).await,
+        "timed out waiting for {what}"
+    );
+}
+
+/// Stops the core's background workers (the Block checker, the queue dispatcher, the evidence
+/// backfills, ...) and waits until they have ended: every task that held the core's state has
+/// dropped it, so only the test's handle is left. A test then runs a worker's passes itself.
+async fn stop_workers(c: &Core) {
+    c.stop.cancel();
+    common::wait::poll("every core task to end after the stop", || async {
+        Arc::strong_count(&c.state) == 1
+    })
+    .await;
+}
+
+/// Waits until the Block checker has checked every Block in core.db (`answers_checked` 2): a
+/// Block an ingest stored before its ack has then been scanned, and whatever its scan raises is
+/// committed.
+async fn blocks_checked(c: &Core) {
+    common::wait::poll("every Block checked", || async {
+        q::<i64>(c, "SELECT count(*) FROM lookup_blocks WHERE answers_checked <> 2").await == 0
+    })
+    .await;
+}
+
+/// Waits until provider `id`'s self-test has run to its end: its result is in core.db.
+async fn self_test_recorded(c: &Core, id: &str) {
+    let sql = format!(
+        "SELECT count(*) FROM lookup_providers WHERE id = '{id}' AND last_self_test_json IS NOT NULL"
+    );
+    common::wait::poll("the self-test's result recorded", || async {
+        q::<i64>(c, &sql).await == 1
+    })
+    .await;
 }
 
 async fn q<T: rusqlite::types::FromSql + Send + 'static>(c: &Core, sql: &str) -> T {

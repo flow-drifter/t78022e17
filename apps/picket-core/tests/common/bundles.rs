@@ -2,7 +2,6 @@
 //! loading a published head from core's blob store with picket-bundle's reader.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use picket_bundle::page::MemPages;
 use picket_bundle::{Bundle, Head};
@@ -115,24 +114,14 @@ pub async fn save(c: &Core, feed: &str, content: &str) {
 /// Waits (generously: CI is slow, and tests may run as root on a shared machine) until `f` holds,
 /// polling. For a condition over builds, heavy jobs or the configuration, prefer
 /// `super::wait::Signals::until`, which wakes on core's own signals.
-pub async fn wait<F, Fut>(what: &str, mut f: F)
+pub async fn wait<F, Fut>(what: &str, f: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
     // A deadline, not a number of polls: a slow check (a large bundle's tables) must not shorten
     // it, and a 75,000-key build plus its re-rank can take minutes on a loaded CI machine.
-    let end = tokio::time::Instant::now() + Duration::from_secs(600);
-    while tokio::time::Instant::now() < end {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    if f().await {
-        return;
-    }
-    panic!("timed out waiting for {what}");
+    super::wait::poll(what, f).await;
 }
 
 /// The bundle's build row: (status, head, feed runs).

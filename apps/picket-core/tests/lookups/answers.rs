@@ -99,7 +99,8 @@ async fn category_answered_fires_in_either_order() {
     hit["lookups"] = json!([{"provider": "q9", "verdict": "block", "reason": "blocked", "cached": true,
                              "obtained_at": at, "gen": s.generation("q9"), "ms": 0, "timed_out": false, "retry": false}]);
     s.post(vec![hit]).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The ingest is done at the ack; a Block it stored would be scanned by the Block checker.
+    blocks_checked(&s.c).await;
     assert_eq!(count_of("category_answered:provider:q9:other.org").await, 1);
     // A profile that alerts on no provider raises nothing.
     s.post(vec![s.late("q9", "bad.quiet.net", "block", &now_ts())])
@@ -107,7 +108,8 @@ async fn category_answered_fires_in_either_order() {
     let mut quiet = s.query("bad.quiet.net");
     quiet["profile"] = json!("quiet");
     s.post(vec![quiet]).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The answer's own check ran before the ack; the Block's scan is what remains.
+    blocks_checked(&s.c).await;
     assert_eq!(count_of("category_answered:provider:q9:quiet.net").await, 0);
     // A name with no registrable domain keys on the full name.
     s.post(vec![s.late("q9", "bad-host", "block", &now_ts())]).await;
@@ -203,8 +205,7 @@ async fn answer_alerts_store_their_evidence_rule_with_the_alert() {
     })
     .await;
     // No worker runs from here on.
-    s.c.stop.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop_workers(&s.c).await;
     let query: picket_api::logs::QueryRecord =
         serde_json::from_value(s.query("bad.evidence.example")).unwrap();
     let info = picket_core::lookups::ingest::QueryInfo::of(&query, false);
@@ -268,6 +269,17 @@ async fn a_batch_spanning_many_boots_is_applied_once() {
 /// partition, as log ingest does before its lookup step runs, and returns the record.
 fn answer_in_partition(c: &Core, edge: &str, seq: u64, qname: &str) -> picket_api::logs::QueryRecord {
     answer_at(c, edge, seq, qname, &now_ts())
+}
+
+/// How many of this process's open descriptors refer to one of `paths` (Linux:
+/// `/proc/self/fd`). A Block's scan opens the partitions one at a time, newest first, so this
+/// shows how far it got.
+fn opened(paths: &[std::path::PathBuf]) -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .filter(|l| paths.contains(l))
+        .count()
 }
 
 /// [`answer_in_partition`] at time `ts`.
@@ -367,8 +379,7 @@ async fn an_answer_counts_once_whether_the_scan_or_the_ingest_sees_it_first() {
     )
     .await;
     // No background worker from here on: the test orders the scan and the ingest.
-    s.c.stop.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop_workers(&s.c).await;
     let generation = s.generation("q9");
     let info = |r: &picket_api::logs::QueryRecord| picket_core::lookups::ingest::QueryInfo::of(r, false);
 
@@ -448,8 +459,7 @@ async fn answers_with_equal_times_are_counted_once() {
     )
     .await;
     // No background worker from here on: the test orders the scans and the ingest.
-    s.c.stop.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop_workers(&s.c).await;
     let generation = s.generation("q9");
     let (name, key) = ("bad.equal.example", "category_answered:provider:q9:equal.example");
     insert_block(&s.c, name, &generation).await;
@@ -486,8 +496,7 @@ async fn a_running_scan_keeps_the_counted_answers_it_holds() {
         by_name(),
     )
     .await;
-    s.c.stop.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop_workers(&s.c).await;
     let generation = s.generation("q9");
     let (name, key) = (
         "bad.racing.example",
@@ -505,6 +514,8 @@ async fn a_running_scan_keeps_the_counted_answers_it_holds() {
     assert_eq!(alert_count(&s.c, key).await, 99);
     let store = picket_core::logs::LogStore::new(&s.c.state.data_dir);
     let mut held = Vec::new();
+    // The scan opens the held partitions only once it has read the current hour.
+    let mut held_paths = Vec::new();
     for h in 1..=5 {
         let hour = picket_core::logs::partition::hour_start(
             &(Timestamp::now() - jiff::SignedDuration::from_hours(h)),
@@ -514,7 +525,9 @@ async fn a_running_scan_keeps_the_counted_answers_it_holds() {
             .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")
             .unwrap();
         held.push(part);
+        held_paths.push(std::fs::canonicalize(store.path_for(&hour)).unwrap());
     }
+    let ours = opened(&held_paths);
     insert_block(&s.c, name, &generation).await;
     let st = s.c.state.clone();
     let scan = tokio::spawn(async move { picket_core::lookups::answered::pass(&st).await.unwrap() });
@@ -527,8 +540,12 @@ async fn a_running_scan_keeps_the_counted_answers_it_holds() {
             == 1
     })
     .await;
-    // The scan has read the current hour (answers 1–99) and waits on the held partitions.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // The scan has read the current hour (answers 1–99) and waits on the held partitions: it
+    // has one of them open.
+    common::wait::poll("the scan to reach the held partitions", || async {
+        opened(&held_paths) > ours
+    })
+    .await;
     let infos: Vec<_> = (100..=300)
         .map(|seq| info(&answer_in_partition(&s.c, &s.edge.id, seq, name)))
         .collect();

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::edge::FakeEdge;
+use futures_util::FutureExt as _;
 use hickory_net::proto::rr::RecordType;
 use jiff::Timestamp;
 use picket_core::config::Actor;
@@ -79,19 +80,12 @@ async fn events_until(
 }
 
 /// Waits (generously: CI runs as root on a slower shared machine) until `f` holds.
-async fn eventually<F, Fut>(mut f: F) -> bool
+async fn eventually<F, Fut>(f: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let end = tokio::time::Instant::now() + Duration::from_secs(45);
-    while tokio::time::Instant::now() < end {
-        if f().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    f().await
+    common::wait::poll_within(Duration::from_secs(45), f).await
 }
 
 struct EdgeDirs {
@@ -366,14 +360,7 @@ async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
         eventually(|| async { edge_root(&edge).as_deref() == Some(old.as_str()) }).await,
         "the edge serves a certificate from the first root"
     );
-    let mut reached = false;
-    for _ in 0..50 {
-        if lan_client_reaches(&c.state).await.is_ok() {
-            reached = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let reached = eventually(|| async { lan_client_reaches(&c.state).await.is_ok() }).await;
     assert!(reached, "{:?}", lan_client_reaches(&c.state).await);
     // The edge serving the certificate (and a client reaching it) comes before core has the
     // edge's report naming its root: core shows the listener once that report arrives.
@@ -942,17 +929,12 @@ async fn a_rotation_outlives_its_caller_and_installs_only_its_own_root() {
         )
         .await
     });
-    // Give the second rotation every chance to stage and queue its transaction meanwhile.
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "test wait bounded by timeout; timeout expiry is expected"
-    )]
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while c.state.db.pending_writes() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    // The first rotation, its caller gone, still holds the rotation lock while its transaction
+    // waits: the second can't stage or queue anything until it ends.
+    assert!(
+        c.state.lanca_rt.hold().now_or_never().is_none(),
+        "the first rotation holds the rotation lock"
+    );
     release_tx.send(()).unwrap();
     barrier.await.unwrap();
     // The second was asked for from the root the first replaced.
@@ -1490,7 +1472,12 @@ async fn a_clock_lost_while_the_rotation_waits_for_its_checks_makes_no_root() {
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // The rotation holds its lock from its start. Its first clock check comes right after, before
+    // any wait, and passes; then its checks wait for a reader.
+    common::wait::poll("the rotation to take its lock", || async {
+        c.state.lanca_rt.hold().now_or_never().is_none()
+    })
+    .await;
     assert!(!rotation.is_finished(), "the rotation waits for a reader");
     c.state.clock.pin(false);
     for r in releases {

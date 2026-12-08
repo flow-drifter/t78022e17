@@ -676,11 +676,11 @@ async fn a_rebuild_preserves_each_imports_domains_as_flags() {
     };
 
     import("one.example\n", 1).await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "ag-dom").await;
     // Re-importing the identical blob advances `last_seen_*` while keeping the earlier `first_seen_at`.
     import("one.example\n", 2).await;
     let one_last_run = newest_run(&c, "ag-dom").await["id"].as_u64().unwrap();
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "ag-dom").await;
 
     def["format_options"] = json!({"domains_as": "subdomains"});
     update_feed(&c, "ag-dom", def).await;
@@ -713,7 +713,7 @@ async fn a_rebuild_preserves_each_imports_domains_as_flags() {
 
     // Full segment loss replays each import with its own `domains_as` flags and exact timestamps,
     // even after an earlier `rebuild` run row exists in `feed_runs`.
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "ag-dom").await;
     let view = testkit::view(&c.state, "ag-dom").unwrap();
     for seg in &view.segs {
         std::fs::remove_file(seg.path()).unwrap();
@@ -1141,7 +1141,7 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
         c.state.feeds.config_seen().get() >= gen_after
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "ag-elig").await;
     import("ag-elig", "x.example\n", 3).await;
     let before_elig = open_snapshot("ag-elig");
     assert_eq!(before_elig.len(), 1);
@@ -1218,14 +1218,14 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     )
     .await;
     import("life-no-exp", "x.example\n", 1).await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-no-exp").await;
     set_body("/life1.txt", Some("y.example\n"));
     check_now(&c, "life-no-exp").await;
     wait_until("listing drops x", || async {
         runs(&c, "life-no-exp").await == 2 && !c.state.feeds.is_busy("life-no-exp")
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-no-exp").await;
     import("life-no-exp", "x.example\n", 3).await;
     let before_no_exp = open_snapshot("life-no-exp");
     let x_no_exp = before_no_exp.iter().find(|r| r.0 == "example.x").unwrap();
@@ -1258,7 +1258,7 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     )
     .await;
     import("life-exp", "x.example\n", 1).await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-exp").await;
     set_body("/life2.txt", Some("y.example\n"));
     check_now(&c, "life-exp").await;
     wait_until("listing drops x", || async {
@@ -1271,7 +1271,7 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
         runs(&c, "life-exp").await == 3 && !c.state.feeds.is_busy("life-exp")
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-exp").await;
     import("life-exp", "x.example\n", 4).await;
     let before_exp = open_snapshot("life-exp");
     let x_exp = before_exp.iter().find(|r| r.0 == "example.x").unwrap();
@@ -1493,14 +1493,14 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     .await;
     import("life-same-blob", "x.example\n", 1).await;
     let t1_first = open_snapshot("life-same-blob")[0].2.clone();
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-same-blob").await;
     set_body("/same-blob.txt", Some("x.example\n"));
     check_now(&c, "life-same-blob").await;
     wait_until("identical listing", || async {
         runs(&c, "life-same-blob").await == 2 && !c.state.feeds.is_busy("life-same-blob")
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-same-blob").await;
     import("life-same-blob", "x.example\n", 3).await;
     let before_same = open_snapshot("life-same-blob");
     assert_eq!(before_same[0].2, t1_first);
@@ -1533,7 +1533,7 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     )
     .await;
     import("life-pre-exp", "x.example\n", 1).await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-pre-exp").await;
     set_body("/pre-exp.txt", Some("y1.example\n"));
     check_now(&c, "life-pre-exp").await;
     wait_until("first listing drops x", || async {
@@ -1546,21 +1546,21 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
         runs(&c, "life-pre-exp").await == 3 && !c.state.feeds.is_busy("life-pre-exp")
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-pre-exp").await;
     import("life-pre-exp", "x.example\n", 4).await;
     let t4_first = open_snapshot("life-pre-exp")
         .into_iter()
         .find(|r| r.0 == "example.x")
         .unwrap()
         .2;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-pre-exp").await;
     set_body("/pre-exp.txt", Some("y2.example\n"));
     check_now(&c, "life-pre-exp").await;
     wait_until("second listing drops x", || async {
         runs(&c, "life-pre-exp").await == 5 && !c.state.feeds.is_busy("life-pre-exp")
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    clock_past_runs(&c, "life-pre-exp").await;
     import("life-pre-exp", "x.example\n", 6).await;
     let x_before_pre_exp = open_snapshot("life-pre-exp")
         .into_iter()

@@ -136,6 +136,55 @@ async fn newest_run(c: &Core, feed: &str) -> Value {
     v["items"][0].clone()
 }
 
+/// Waits until the wall clock is past the newest time a run of `feed` stamped (`downloaded_at`:
+/// an import's run time, a download's time, a re-ingest's or an expiry's start; all read the
+/// system clock in these cores), so the next run's times differ from it.
+async fn clock_past_runs(c: &Core, feed: &str) {
+    let newest: String = {
+        let f = feed.to_string();
+        c.state
+            .db
+            .read(move |db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT max(downloaded_at) FROM feed_runs WHERE feed_id = ?1",
+                    [f],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    wall_clock_past(&newest).await;
+}
+
+/// Waits until the system wall clock is past `t`, a stored timestamp.
+async fn wall_clock_past(t: &str) {
+    let t: Timestamp = t.parse().unwrap();
+    common::wait::poll("the wall clock to pass an earlier stamp", || async move {
+        Timestamp::now() > t
+    })
+    .await;
+}
+
+/// The bytes each manual upload of `feed` has spooled so far: an upload past its admission (its
+/// slot and spool share taken) spools its body into one staged file in `staging/`
+/// (`manual::spool_body`), which grows as the body arrives.
+fn spooling(c: &Core, feed: &str) -> Vec<u64> {
+    let prefix = format!("feed-{feed}-");
+    let Ok(dir) = std::fs::read_dir(c.state.data_dir.join("staging")) else {
+        return vec![];
+    };
+    dir.filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&prefix) && name.ends_with(".part")
+        })
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .collect()
+}
+
 /// Replay's rule (storage.md §3): an entry is live at run r when `first_run ≤ r < removed_run`,
 /// so no entry may be closed by a run older than the one that added it.
 fn assert_replayable(c: &Core, feed: &str) {

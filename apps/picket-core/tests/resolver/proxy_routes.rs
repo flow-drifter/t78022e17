@@ -696,13 +696,10 @@ async fn a_failed_proxy_unreachable_raise_is_retried_by_the_next_connection() {
     for _ in 0..10 {
         common::feeds::check_provider(&c, "p1").await;
         assert!(eventually(|| async { !c.state.feeds.is_checking("p1") }).await);
-        for _ in 0..50 {
-            raised = alert_open(&c, "proxy_unreachable:relay").await;
-            if raised {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        raised = common::wait::poll_within(std::time::Duration::from_secs(5), || async {
+            alert_open(&c, "proxy_unreachable:relay").await
+        })
+        .await;
         if raised {
             break;
         }

@@ -631,7 +631,9 @@ fn cert_valid_for(name: &str, secs: u64) -> String {
 /// each configuration change, so a save is enough; `check_expiry` is the daily check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn certificate_expiry_raises_and_resolves_alerts() {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    // The checks read core's clock: the test moves it past the certificate's end.
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
     // A short-lived certificate: it expires a few seconds in.
     let short = cert_valid_for("short-lived", 3);
     put_entity(
@@ -676,7 +678,7 @@ async fn certificate_expiry_raises_and_resolves_alerts() {
     assert_eq!(open_cert_alerts(&c).await.len(), 1);
 
     // It expires: the daily check moves it to the critical kind.
-    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    time.step_wall(jiff::SignedDuration::from_hours(1));
     picket_core::config::trust::check_expiry(&c.state).await.unwrap();
     let alerts = open_cert_alerts(&c).await;
     assert_eq!(alerts.len(), 1, "{alerts:?}");

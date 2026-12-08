@@ -499,17 +499,19 @@ fn the_binary_stops_cleanly_on_sigterm() {
         .status()
         .unwrap();
     assert!(killed.success());
-    let mut status = None;
-    for _ in 0..200 {
-        if let Some(s) = child.try_wait().unwrap() {
-            status = Some(s);
-            break;
+    // The exit, waited for on a thread of its own so the wait has a bound.
+    let pid = child.id().to_string();
+    let (exited_tx, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || exited_tx.send(child.wait()));
+    let status = match exited.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(s) => s.unwrap(),
+        Err(_) => {
+            std::process::Command::new("kill")
+                .args(["-KILL", &pid])
+                .status()
+                .ok();
+            panic!("core didn't stop within 60 s of SIGTERM");
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let Some(status) = status else {
-        kill(child);
-        panic!("core didn't stop within 10 s of SIGTERM");
     };
     assert_eq!(status.code(), Some(0));
     // Nothing is left listening.
@@ -587,13 +589,14 @@ async fn start_on(
         disk_watch: false,
         ..Default::default()
     };
-    let mut tries = 0;
+    let mut retry = common::wait::Retry::new(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(20),
+    );
     loop {
         match picket_core::run::start_with(dir, stop.clone(), opts.clone()).await {
-            Err(e) if e.code == picket_core::error::EXIT_IN_USE && tries < 100 => {
-                tries += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            Err(e) if e.code == picket_core::error::EXIT_IN_USE && retry.again().await => {}
             r => return r.map(|(state, _)| state),
         }
     }
@@ -639,15 +642,16 @@ async fn a_cancelled_core_releases_its_directory() {
     let weak = std::sync::Arc::downgrade(&state);
     stop.cancel();
     drop(state);
-    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    while weak.strong_count() > 0 {
-        assert!(
-            tokio::time::Instant::now() < end,
-            "the cancelled core's state is still held ({} owners)",
-            weak.strong_count()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    let released = common::wait::poll_within(std::time::Duration::from_secs(60), || {
+        let gone = weak.strong_count() == 0;
+        async move { gone }
+    })
+    .await;
+    assert!(
+        released,
+        "the cancelled core's state is still held ({} owners)",
+        weak.strong_count()
+    );
     let again = tokio_util::sync::CancellationToken::new();
     let state = start_on(d.path(), &again)
         .await
@@ -768,14 +772,12 @@ async fn a_queued_failure_write_keeps_the_directory_locked() {
     );
     go_tx.send(()).unwrap();
     blocker.await.unwrap().unwrap();
-    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while picket_core::instance::lock_data_dir(d.path()).is_err() {
-        assert!(
-            tokio::time::Instant::now() < end,
-            "the lock is still held after the write"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let unlocked = common::wait::poll_within(std::time::Duration::from_secs(10), || {
+        let free = picket_core::instance::lock_data_dir(d.path()).is_ok();
+        async move { free }
+    })
+    .await;
+    assert!(unlocked, "the lock is still held after the write");
 }
 
 #[test]

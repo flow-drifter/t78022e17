@@ -550,7 +550,13 @@ async fn a_log_post_whose_key_was_replaced_while_its_body_arrived_stores_nothing
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     let body = common::edge::gzip(text.as_bytes());
     let mut post = partial_log_post(&a, &body, body.len() / 2).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The edge's slot is taken once the post has passed its pin check and its handler waits for
+    // the rest of the body. A probe that finds the slot free gives it back at once.
+    common::wait::poll("the post's handler holds the edge's slot", || async {
+        use futures_util::FutureExt as _;
+        c.state.logs.admit(&a.id).now_or_never().is_none()
+    })
+    .await;
     let new = FakeEdge::new(&c, "edge-a");
     replace_key(&c, &a.id, &new.fingerprint).await;
     {

@@ -394,13 +394,20 @@ async fn the_heartbeat_interval_runs_from_arrival_not_from_a_late_commit() {
     // README §2 Bounded, api.md §3 (CC7): a heartbeat is stored when the interval has passed
     // since the last stored one arrived, however long the writer took to commit it.
     let c = common::start_core(plain()).await;
-    c.state.edges.hub.set_heartbeat_interval(Duration::from_secs(1));
+    let interval = Duration::from_secs(1);
+    c.state.edges.hub.set_heartbeat_interval(interval);
     let a = FakeEdge::registered(&c, "edge-a").await;
     let (mut ws, _) = a.session(hello("b1")).await;
     let (release, rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
     let db = c.state.db.clone();
     let held = tokio::spawn(async move {
         db.write(move |_| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = entered_tx.send(());
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "test wait bounded by timeout; timeout expiry is expected"
@@ -410,19 +417,45 @@ async fn the_heartbeat_interval_runs_from_arrival_not_from_a_late_commit() {
         })
         .await
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    entered.await.expect("the writer is held");
+    let free = c.state.db.write_queue_free();
     let t0 = Timestamp::now();
     send(
         &mut ws,
         json!({"type": "heartbeat", "data": heartbeat("b1", t0, 1000, 1)}),
     )
     .await;
-    // The writer commits the first heartbeat 1.8 s after it arrived …
-    tokio::time::sleep(Duration::from_millis(1800)).await;
+    // The first heartbeat has arrived once its write waits for the writer (other core work
+    // may queue a write too) …
+    common::wait::poll("the first heartbeat's write waits for the writer", || async {
+        c.state.db.write_queue_free() < free
+    })
+    .await;
+    let queued = tokio::time::Instant::now();
+    // … and the writer commits it only once the interval has passed since then …
+    common::wait::poll("the interval passes with the first heartbeat queued", || async {
+        queued.elapsed() >= interval
+    })
+    .await;
     release.send(()).unwrap();
     held.await.unwrap().unwrap();
-    // … and the second arrives 2 s after the first: the interval (1 s) has passed.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first = || c.state.edges.hub.live(&a.id);
+    common::wait::poll("the first heartbeat is stored", || async {
+        first().heartbeat.is_some_and(|h| h.up_ms == 1000)
+    })
+    .await;
+    // Its write, which saw it stored, has ended once the writer runs a later one.
+    c.state.db.write(|_| Ok::<_, anyhow::Error>(())).await.unwrap();
+    // … so the second, right after the commit, arrives the interval after the first, but much
+    // less than the interval after the first's commit. (Core stamps a heartbeat's arrival
+    // before the time it records; past that time plus the interval, the interval has passed
+    // since the arrival, whatever else queued above.)
+    let arrived = first().heartbeat_at.expect("the first heartbeat's time");
+    common::wait::poll(
+        "the interval passes since the first heartbeat arrived",
+        || async { Timestamp::now() >= arrived + interval },
+    )
+    .await;
     send(
         &mut ws,
         json!({"type": "heartbeat", "data": heartbeat("b1", t0 + jiff::SignedDuration::from_secs(2), 3000, 2)}),

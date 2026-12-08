@@ -3,8 +3,6 @@
 //! the records name; records go in through `POST /v1/logs`. The background analysis is paused, so
 //! each test runs the analysis itself ([`picket_core::logs::analysis::drain`]).
 
-use std::time::Duration;
-
 use base64::Engine;
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -251,14 +249,13 @@ pub async fn run_retention(c: &crate::common::Core) {
         picket_core::scheduler::Priority::P3,
         Box::new(picket_core::retention::RetentionJob::of(&c.state, false)),
     );
-    for _ in 0..1000 {
-        let st = c.state.scheduler.heavy.stats();
-        if st.completed > before && st.queued == 0 && st.running.is_none() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the retention job never finished");
+    let s = c.state.clone();
+    super::wait::Signals::of(&s)
+        .until("the retention job to finish", || {
+            let st = s.scheduler.heavy.stats();
+            async move { st.completed > before && st.queued == 0 && st.running.is_none() }
+        })
+        .await;
 }
 
 pub fn answer_wire(qname: &str, chain: &[&str], addrs: &[[u8; 4]]) -> Vec<u8> {

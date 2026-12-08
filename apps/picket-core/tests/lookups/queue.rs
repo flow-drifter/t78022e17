@@ -373,13 +373,15 @@ async fn persisted_work_resumes_after_a_restart() {
         disk_watch: false,
         ..Default::default()
     };
-    let mut tries = 0;
+    // Another test's child process can briefly hold the directory lock (`common::start_core_in`).
+    let mut retry = common::wait::Retry::new(
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+        Duration::from_millis(20),
+    );
     let (state, _info) = loop {
         match picket_core::run::start_with(dir.path(), stop.clone(), opts.clone()).await {
-            Err(e) if e.code == picket_core::error::EXIT_IN_USE && tries < 100 => {
-                tries += 1;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            Err(e) if e.code == picket_core::error::EXIT_IN_USE && retry.again().await => {}
             r => break r.unwrap(),
         }
     };

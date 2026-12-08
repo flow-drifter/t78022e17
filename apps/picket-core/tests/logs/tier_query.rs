@@ -115,6 +115,7 @@ async fn the_summary_holds_no_core_db_reader_while_it_reads_partitions() {
             .join("logs")
             .join(picket_core::logs::partition::partition_file_name(&old));
     drop(picket_core::logs::Partition::open(&path).unwrap());
+    let real = std::fs::canonicalize(&path).unwrap();
     let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
     let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
     let locker = std::thread::spawn(move || {
@@ -130,14 +131,27 @@ async fn the_summary_holds_no_core_db_reader_while_it_reads_partitions() {
         c.execute_batch("ROLLBACK").unwrap();
     });
     locked_rx.recv().unwrap();
+    // The descriptors this process holds on the partition: the locker's, then the summary's too.
+    let opened = move || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .filter(|t| *t == real)
+            .count()
+    };
+    let held = opened();
     let req = ui(
         &s.c,
         reqwest::Method::GET,
         "/query-summary?device=tablet&window=24h",
     );
     let summary = tokio::spawn(async move { req.send().await.map(|r| r.status()) });
-    // The summary is inside its partition scan, waiting on the lock (a 5 s busy timeout).
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // The summary is inside its partition scan, waiting on the lock (a 5 s busy timeout), once it
+    // has opened the partition: it reads core.db before, not after.
+    common::wait::poll("the summary to open the locked partition", || async {
+        opened() > held
+    })
+    .await;
     let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
     let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
     let go_rx = std::sync::Arc::new(std::sync::Mutex::new(go_rx));
@@ -297,7 +311,8 @@ async fn a_first_split_waits_for_its_dry_run() {
     .await
     .unwrap();
     assert!(!eff.cold_capable(), "{eff:?}");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Nothing more is built while the dry runs stay paused.
+    common::idle(&s.c).await;
     assert_eq!(build_state(&s, "b1").await.0, before.0, "still held");
     // The dry run, submitted as soon as the bundles are looked at (a configuration change, a
     // start, or the analysis loop's backstop); its report builds the split.
@@ -596,16 +611,14 @@ async fn check_cold_share(c: &common::Core) {
         picket_core::scheduler::Priority::P3,
         Box::new(picket_core::logs::cold_share::ColdShareJob::new(c.state.clone())),
     );
-    let end = tokio::time::Instant::now() + Duration::from_secs(120);
-    while tokio::time::Instant::now() < end {
-        let s = c.state.scheduler.heavy.stats();
-        if s.completed > before && s.queued == 0 && s.running.is_none() {
-            assert_eq!(s.failed, 0);
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the cold-share check never finished");
+    let s = c.state.clone();
+    common::wait::Signals::of(&s)
+        .until("the cold-share check to finish", || {
+            let st = s.scheduler.heavy.stats();
+            async move { st.completed > before && st.queued == 0 && st.running.is_none() }
+        })
+        .await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
 }
 
 /// core.md §9 `bundle_cold_share` (operational, warning; bundles.md §6): blocks a bundle's cold

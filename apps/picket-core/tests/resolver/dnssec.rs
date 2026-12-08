@@ -2310,7 +2310,18 @@ async fn cross_check_results_are_stored_as_checks_end_in_turns_sized_to_the_rate
     for n in ["fast.example.com", "slow.example.com"] {
         s.post(vec![sinkholed(n)]).await;
         picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        // The next item is queued later, so the turn takes them in this order (`next_at`).
+        let at: jiff::Timestamp = s
+            .sql::<String>(&format!(
+                "SELECT next_at FROM crosscheck_queue WHERE qname = '{n}'"
+            ))
+            .await
+            .parse()
+            .unwrap();
+        common::wait::poll("the clock to pass the queued item's time", || async {
+            s.c.state.clock.now() > at
+        })
+        .await;
     }
     assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 2);
     let st = s.c.state.clone();

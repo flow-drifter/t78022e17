@@ -1304,8 +1304,13 @@ async fn a_provider_pointed_elsewhere_starts_new_epochs() {
     })
     .await;
     settle(&c, "p").await;
-    // Another url points elsewhere. Keep its epoch timestamp distinct.
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // Another url points elsewhere. Keep its epoch timestamp distinct: the edit stamps it with
+    // the system clock, once that has moved past the first epoch.
+    let epoch0_at: Timestamp = epoch0.parse().unwrap();
+    common::wait::poll("the wall clock to pass the first epoch", || async move {
+        Timestamp::now() > epoch0_at
+    })
+    .await;
     let (st, v) = put(
         &c,
         "/feed-providers/p",

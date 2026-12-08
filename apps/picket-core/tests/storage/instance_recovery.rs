@@ -217,8 +217,8 @@ async fn validated(c: &Core, id: &str) -> Value {
 /// The start the re-executed process makes: on a copy of `c`'s directory (an in-process core
 /// never releases its directory), with `c` stopped first.
 async fn restart(c: Core, srv: &TestServer) -> Core {
+    // The snapshot is one consistent state whether `c` still runs or not (`snapshot_dir`).
     c.stop.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let dir = tempfile::tempdir().unwrap();
     common::snapshot_dir(c.dir.path(), dir.path());
     let init = c.init.clone();
@@ -863,7 +863,6 @@ async fn a_recovered_instance_that_fails_to_start_is_rolled_back() {
     let id = op["id"].as_str().unwrap().to_string();
     assert_eq!(validated(&a, &id).await["phase"], "accepted");
     a.stop.cancel();
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let dir = tempfile::tempdir().unwrap();
     common::snapshot_dir(a.dir.path(), dir.path());
     // Something the validation couldn't see: the accepted candidate's database changes to one this
@@ -985,22 +984,22 @@ async fn the_process_restarts_in_place() {
     let r = common::sign_in(&base, &init.password).await;
     let cookie = common::cookie_for(&session(&r));
     // The start confirms the install right after its listeners: it reads completed within moments.
-    let mut v = Value::Null;
-    for _ in 0..100 {
-        v = common::client()
+    let view = || async {
+        common::client()
             .get(format!("{base}/api/ui/v1/instance/recovery"))
             .header("cookie", &cookie)
             .send()
             .await
             .unwrap()
-            .json()
+            .json::<Value>()
             .await
-            .unwrap();
-        if v["recent"][0]["phase"] == "completed" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+            .unwrap()
+    };
+    wait_until("the install to read completed", || async {
+        view().await["recent"][0]["phase"] == "completed"
+    })
+    .await;
+    let v = view().await;
     assert_eq!(v["recent"][0]["phase"], "completed", "{v}");
     let child = guard.0.as_mut().unwrap();
     assert!(child.try_wait().unwrap().is_none(), "the same process runs on");

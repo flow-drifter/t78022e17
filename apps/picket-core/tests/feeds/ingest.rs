@@ -951,7 +951,7 @@ async fn an_overlapping_discard_before_the_commit_is_busy() {
     feed_free(&c, "rd").await;
     let before = discard_effects(&c, "rd").await;
     let (release, gate) = std::sync::mpsc::channel::<()>();
-    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
     let db = c.state.db.clone();
     let writer = tokio::spawn(async move {
         db.write(move |_| {
@@ -961,9 +961,7 @@ async fn an_overlapping_discard_before_the_commit_is_busy() {
         })
         .await
     });
-    while started.try_recv().is_err() {
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    started.await.unwrap();
     let first = post(&c, &path, Value::Null);
     let overlap = async {
         // The first discard took the feed and waits for the writer to commit.
