@@ -48,6 +48,16 @@ An HTTP lookup provider (`http_json`) has two routes, independent of each other,
 
 A `dns` provider takes neither (`proxy_not_http`, `dns_group_not_http`): its queries go to its servers' group, through that group's route. Core reads a provider's proxy credentials at each reload of the lookup clients (each configuration change); a new value, a proxy edit or a route change gives the providers new clients. An edge's provider follows its route's credential rotation as its groups' members do: a pooled connection opened with the old credentials isn't reused. A proxy the configuration lacks, or one that fails, fails the provider's requests: nothing connects directly.
 
-## Remaining integration
+## Where a proxy can be reached (#66)
 
-- Where a proxy can be reached from (`reachable_from`), its save check, and the alerts for a proxy core or an edge can't reach.
+A proxy records where it can be reached from: `reachable_from` is `{"core": bool, "edges": "all" | [edge ids]}`, default core alone (feed providers on core were its only users before). Save refuses a consumer whose proxy leaves out where it runs (`proxy_unreachable_from`), naming the consumer, the proxy and the location:
+
+- Every edge runs every profile's group and the groups of the forward zones the profiles list, every sync lookup provider's own proxy, its DNS group, and a `dns` provider's servers' group: their proxies must be reachable from every edge.
+- Core runs every feed provider and every lookup provider (its own proxy, its DNS group, a `dns` provider's servers' group), and its resolver, the cross-check and the DNSSEC audit: their proxies must be reachable from core.
+
+The check runs on every save, so narrowing a proxy's `reachable_from`, routing a group, choosing a group for a profile or forward zone, or adding an edge is refused the same way. An edge listed that doesn't exist warns (`unknown_edge`).
+
+A location reports a proxy it can't reach, so a wrong `reachable_from` shows as the proxy rather than as its consumers' failures. Only a failure to reach or verify the proxy itself (TCP or its TLS) counts; the proxy refusing the credentials or the destination, or a failure beyond it, shows it reachable.
+
+- An edge holds the `proxy_unreachable` condition for the proxy, set by a connection through its route that failed to reach the proxy and cleared by the next one that reached it, or when the config no longer names the proxy. Core raises `edge_proxy_unreachable` naming the proxy and the edge, after it has held for a minute.
+- Core raises `proxy_unreachable` at once when a connection its resolver, the cross-check, the DNSSEC audit or a `dns` provider opened through the proxy fails to reach it, and resolves it when one reaches it again or the proxy is deleted. Core knows nothing of a proxy's reach when it starts, so it resolves the alerts an earlier run left open; the next failing connection raises them again. Feed providers' and lookup providers' HTTP requests go through reqwest, which hides which hop failed: they report a failure as their own.

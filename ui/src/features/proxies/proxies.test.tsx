@@ -176,3 +176,43 @@ it("lists the feed providers, upstream groups and lookup providers that use a pr
   expect(screen.queryByRole("link", { name: "Quad9" })).toBeNull();
   expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
 });
+
+it("saves where a proxy can be reached from, and shows it in the list (#66)", async () => {
+  const user = userEvent.setup();
+  const store = entityStore("proxies", [{ id: "relay", name: "Egress", address: "192.0.2.12:1080" }]);
+  mockApi([
+    ...store.routes,
+    { method: "GET", path: "/edges", body: { items: [{ id: "e-01", name: "Lab edge" }, { id: "e-02", name: "Office edge" }] } },
+    { method: "GET", path: "/feed-providers", body: { items: [] } },
+    { method: "GET", path: "/upstream-groups", body: { items: [] } },
+    { method: "GET", path: "/lookup-providers", body: { items: [] } },
+  ]);
+  renderApp("/proxies");
+  expect(await screen.findByText("core")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("checkbox", { name: "Core" })).toBeChecked();
+  await user.click(dialog.getByRole("combobox", { name: "Edges" }));
+  await user.click(await screen.findByRole("option", { name: "Chosen edges" }));
+  await user.click(dialog.getByRole("checkbox", { name: "Office edge" }));
+  await user.click(dialog.getByRole("button", { name: "Save proxy" }));
+  await waitFor(() => expect(store.list()[0]).toMatchObject({ reachable_from: { core: true, edges: ["e-02"] } }));
+});
+
+it("shows a listed edge that no longer exists so it can be cleared (#66)", async () => {
+  const user = userEvent.setup();
+  const store = entityStore("proxies", [{ id: "relay", name: "Egress", address: "192.0.2.12:1080", reachable_from: { core: true, edges: ["gone", "e-01"] } }]);
+  mockApi([
+    ...store.routes,
+    { method: "GET", path: "/edges", body: { items: [{ id: "e-01", name: "Lab edge" }] } },
+    { method: "GET", path: "/feed-providers", body: { items: [] } },
+    { method: "GET", path: "/upstream-groups", body: { items: [] } },
+    { method: "GET", path: "/lookup-providers", body: { items: [] } },
+  ]);
+  renderApp("/proxies");
+  await user.click(await screen.findByRole("button", { name: "Edit" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.click(await dialog.findByRole("checkbox", { name: "gone (no longer exists)" }));
+  await user.click(dialog.getByRole("button", { name: "Save proxy" }));
+  await waitFor(() => expect(store.list()[0]).toMatchObject({ reachable_from: { core: true, edges: ["e-01"] } }));
+});

@@ -991,6 +991,56 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_proxy_unreachable",
+  "title": "Edge can't reach a proxy",
+  "description": "An edge can't connect to a proxy its upstream groups or lookup providers route through, so they fail there; nothing connects directly instead. A wrong reachable_from on the proxy shows here.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 60,
+   "effective_s": 60,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "proxy_unreachable",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "proxy_unreachable",
+  "title": "Core can't reach a proxy",
+  "description": "A connection core's resolver, the cross-check, the DNSSEC audit or a dns lookup provider opened through a proxy couldn't reach or verify the proxy itself, so it failed; nothing connects directly instead.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when such a connection fails to reach the proxy."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when a connection through the proxy reaches it again, the proxy is deleted, or core restarts."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "release_invalid",
   "title": "Bundled edge release invalid",
   "description": "The edge release bundled with core failed verification, so no edge is offered it.",

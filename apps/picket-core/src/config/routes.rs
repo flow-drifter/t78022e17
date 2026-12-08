@@ -9,10 +9,17 @@
 //!   its credentials' revisions ([`super::shared::group_route`]).
 //! - **No fallback.** A proxy that is gone, a credential with no value, or a proxy that fails
 //!   fails the connection: nothing connects directly instead.
+//! - **Reach.** A connection that can't reach or verify the proxy itself (TCP or its TLS) marks
+//!   the proxy unreachable; one that reaches it (an answer, or the proxy refusing the
+//!   credentials or the destination) marks it reachable again. Each change is sent once
+//!   ([`ProxyDialer::reach_changes`]); core raises and resolves `proxy_unreachable` from them.
+//!   A dial runs in its own task to its own deadline, so a proxy that stalls is found even when
+//!   the query that started it gave up first.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
@@ -24,15 +31,67 @@ use super::model::{ProxyAuth, ProxyProtocol};
 use super::shared::{ProxyRef, Refs};
 use super::sources::Sources;
 
+/// Whether a proxy was reached (`Ok`), or why not, as a connection through it found.
+pub type ReachChange = (String, Result<(), String>);
+
+/// What core's connections found out about each proxy's reach, and where changes go.
+struct Reach {
+    /// Proxy → whether the last connection through it reached it.
+    last: Mutex<HashMap<String, bool>>,
+    tx: tokio::sync::mpsc::UnboundedSender<ReachChange>,
+    rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ReachChange>>>,
+}
+
+impl Reach {
+    /// Notes what a connection through `id` found, sending it when it changed.
+    fn observe(&self, id: &str, outcome: Result<(), String>) {
+        let reached = outcome.is_ok();
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.insert(id.to_owned(), reached) != Some(reached) {
+            #[expect(clippy::let_underscore_must_use, reason = "nobody listens in tests")]
+            let _ = self.tx.send((id.to_owned(), outcome));
+        }
+    }
+}
+
 /// Dials through core's proxies (module docs).
 pub struct ProxyDialer {
     refs: Arc<ArcSwap<Refs>>,
     sources: Arc<Sources>,
+    reach: Arc<Reach>,
 }
 
 impl ProxyDialer {
     pub fn new(refs: Arc<ArcSwap<Refs>>, sources: Arc<Sources>) -> Arc<Self> {
-        Arc::new(Self { refs, sources })
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new(Self {
+            refs,
+            sources,
+            reach: Arc::new(Reach {
+                last: Mutex::default(),
+                tx,
+                rx: Mutex::new(Some(rx)),
+            }),
+        })
+    }
+
+    /// Forgets what connections found about proxies `keep` refuses (deleted ones): a proxy made
+    /// again under the same id starts afresh.
+    pub fn retain_reach(&self, keep: impl Fn(&str) -> bool) {
+        self.reach
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| keep(id));
+    }
+
+    /// The changes of each proxy's reach (module docs), for the one consumer that takes them.
+    pub fn reach_changes(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<ReachChange>> {
+        self.reach
+            .rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// This dialer as the options and routes of core's clients take it.
@@ -104,10 +163,16 @@ impl ProxyDialer {
             .await
             .map_err(|_| fail("its definition and credentials weren't read in time".into()))?
             .map_err(fail)?;
-        route
-            .connect(Destination::Address(destination), deadline)
-            .await
-            .map_err(|e| fail(e.to_string()))
+        let outcome = route.connect(Destination::Address(destination), deadline).await;
+        self.reach.observe(
+            id,
+            match &outcome {
+                Err(e) if e.proxy_unreachable() => Err(e.to_string()),
+                // A refusal (the credentials, the port) or a failure beyond it: reached.
+                _ => Ok(()),
+            },
+        );
+        outcome.map_err(|e| fail(e.to_string()))
     }
 }
 
@@ -118,15 +183,101 @@ impl Dialer for ProxyDialer {
         destination: SocketAddr,
         deadline: Instant,
     ) -> BoxFuture<'static, io::Result<Tunnel>> {
-        let (refs, sources, proxy) = (
-            Arc::clone(&self.refs),
-            Arc::clone(&self.sources),
-            proxy.to_owned(),
-        );
-        Box::pin(async move {
-            ProxyDialer { refs, sources }
-                .tunnel(&proxy, destination, deadline)
-                .await
-        })
+        let me = ProxyDialer {
+            refs: Arc::clone(&self.refs),
+            sources: Arc::clone(&self.sources),
+            reach: Arc::clone(&self.reach),
+        };
+        let proxy = proxy.to_owned();
+        // Its own task: a caller that gives up first leaves the dial to finish by its deadline
+        // and say what it found about the proxy.
+        let dial = tokio::spawn(async move { me.tunnel(&proxy, destination, deadline).await });
+        Box::pin(async move { dial.await.map_err(io::Error::other)? })
     }
+}
+
+/// The dedupe key of core's `proxy_unreachable` alert for proxy `id`.
+pub fn unreachable_key(id: &str) -> String {
+    format!("proxy_unreachable:{id}")
+}
+
+/// Raises `proxy_unreachable` for a proxy core's connections can't reach and resolves it once
+/// one reaches it again or the proxy is deleted (#66). Core knows nothing of a proxy's reach
+/// when it starts, so an alert an earlier run left open is resolved then; the next connection
+/// that fails raises it again.
+pub fn spawn_reach_alerts(state: crate::state::SharedState) {
+    let Some(mut changes) = state.config.proxy_reach_changes() else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Err(e) = resolve_open(&state, |_| true).await {
+            tracing::warn!(error = %e, "resolving proxy alerts left open failed");
+        }
+        let mut commits = state.config.subscribe();
+        loop {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => return,
+                changed = commits.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    // A deleted proxy's alert ends, and what its connections found is forgotten.
+                    let refs = state.config.refs();
+                    if refs.loaded {
+                        state.config.retain_proxy_reach(|id| refs.proxies.contains_key(id));
+                    }
+                    if refs.loaded
+                        && let Err(e) = resolve_open(&state, |id| !refs.proxies.contains_key(id)).await
+                    {
+                        tracing::warn!(error = %e, "resolving a deleted proxy's alert failed");
+                    }
+                }
+                change = changes.recv() => {
+                    let Some((id, outcome)) = change else { return };
+                    let key = unreachable_key(&id);
+                    let done = match outcome {
+                        Ok(()) => state.alerts.resolve(&key, None).await.map(|_| ()),
+                        // A proxy deleted meanwhile raises nothing.
+                        Err(_) if !state.config.refs().proxies.contains_key(&id) => Ok(()),
+                        Err(error) => state
+                            .alerts
+                            .raise(crate::alerts::RaiseSpec::new(
+                                "proxy_unreachable",
+                                crate::alerts::Severity::Warning,
+                                key,
+                                format!("Core can't reach proxy {id}; its connections through it fail (check the proxy's reachable_from)"),
+                                serde_json::json!({"proxy": id, "error": crate::util::sanitize_for_message(&error, 300)}),
+                            ))
+                            .await
+                            .map(|_| ()),
+                    };
+                    if let Err(e) = done {
+                        tracing::warn!(proxy = %id, error = %e, "updating proxy_unreachable failed");
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Resolves the open `proxy_unreachable` alerts of the proxies `which` selects.
+async fn resolve_open(state: &crate::state::SharedState, which: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+    let keys: Vec<String> = state
+        .db
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT dedupe_key FROM alerts WHERE state = 'open' AND kind = 'proxy_unreachable'",
+            )?;
+            let keys = st
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>(keys)
+        })
+        .await?;
+    for key in keys {
+        if key.strip_prefix("proxy_unreachable:").is_some_and(&which) {
+            state.alerts.resolve(&key, None).await?;
+        }
+    }
+    Ok(())
 }

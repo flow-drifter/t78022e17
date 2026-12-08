@@ -449,7 +449,7 @@ pub struct AlertsSettings {
     /// (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
     /// Kinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,
     /// `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-    /// `edge_helper_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and
+    /// `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and
     /// `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
     /// `feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;
     /// `lookup_provider_down` 15 min; any other kind at once.

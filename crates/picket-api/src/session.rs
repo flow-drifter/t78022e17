@@ -593,6 +593,11 @@ pub mod condition_kind {
     /// reach the SSD again (for `backlog`, after a check interval with no line turned away),
     /// or when the SSD stops passing (`ssd_unavailable` says so).
     pub const DIAG_OFF_SSD: &str = "diag_off_ssd";
+    /// A proxy the edge's config routes through can't be reached from the edge (TCP or its TLS
+    /// fails, #66): key the proxy id; detail `{"error": …}`. Set by a connection that failed to
+    /// reach the proxy, and cleared by the next one that reached it (an answer, or a refusal of
+    /// the credentials or the destination), or when the config no longer names the proxy.
+    pub const PROXY_UNREACHABLE: &str = "proxy_unreachable";
 }
 
 /// Activation attempts on the same targets the edge may not live through before it refuses

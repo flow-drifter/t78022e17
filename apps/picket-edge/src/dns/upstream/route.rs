@@ -10,13 +10,20 @@
 //!   the next one authenticates with the new.
 //! - A proxy whose credentials can't be resolved (a secret with no value) fails every connection
 //!   through it. Nothing falls back to a direct connection.
+//! - A connection that can't reach the proxy itself (TCP or its TLS) holds `proxy_unreachable`
+//!   for the proxy (api.md §3) until a connection through it reaches it, so a proxy the edge
+//!   can't reach shows as the proxy, not as its consumers' failures. The attempt runs to its own
+//!   deadline even when the query that started it gives up first, so a proxy that stalls is
+//!   found too; a route the config replaced or removed reports nothing.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use picket_api::edge_config::{Proxy, ProxyProtocol};
+use picket_api::session::condition_kind;
 use picket_proxy::{Destination, HttpConnect, ProxyTls, Socks5, StreamRoute, Tunnel};
 
 /// A route's connector, built from its definition and resolved credentials.
@@ -41,6 +48,9 @@ pub struct Route {
     id: Arc<str>,
     def: Proxy,
     connector: ArcSwap<Connector>,
+    conditions: Arc<crate::conditions::Conditions>,
+    /// The config replaced or removed it: what its attempts find no longer speaks for the proxy.
+    retired: AtomicBool,
 }
 
 impl Route {
@@ -50,20 +60,66 @@ impl Route {
 
     /// Opens a tunnel to `destination` by `deadline`, with what it was opened with.
     pub async fn connect(
-        &self,
+        self: &Arc<Self>,
         destination: Destination<'_>,
         deadline: Instant,
     ) -> Result<(Tunnel, Opened), String> {
         let connector = self.connector.load_full();
-        let route = connector
-            .route
-            .as_ref()
-            .map_err(|e| format!("proxy {}: {e}", self.id))?;
-        let tunnel = route
-            .connect(destination, deadline)
-            .await
-            .map_err(|e| format!("proxy {}: {e}", self.id))?;
-        Ok((tunnel, Opened(connector)))
+        if let Err(e) = &connector.route {
+            return Err(format!("proxy {}: {e}", self.id));
+        }
+        let owned = match destination {
+            Destination::Address(a) => Ok(a),
+            Destination::Name { host, port } => Err((host.to_owned(), port)),
+        };
+        let (me, c) = (Arc::clone(self), Arc::clone(&connector));
+        // Its own task: a caller that gives up first leaves it to finish by its deadline and
+        // say what it found about the proxy.
+        let outcome = tokio::spawn(async move {
+            let Ok(route) = &c.route else {
+                return Err(None);
+            };
+            let destination = match &owned {
+                Ok(a) => Destination::Address(*a),
+                Err((host, port)) => Destination::Name { host, port: *port },
+            };
+            let outcome = route.connect(destination, deadline).await;
+            me.observe(&outcome);
+            outcome.map_err(Some)
+        })
+        .await
+        .map_err(|e| format!("proxy {}: {e}", self.id))?;
+        match outcome {
+            Ok(tunnel) => Ok((tunnel, Opened(connector))),
+            Err(Some(e)) => Err(format!("proxy {}: {e}", self.id)),
+            Err(None) => Err(format!("proxy {}: no route", self.id)),
+        }
+    }
+
+    /// What an attempt found out about the proxy itself: a refusal (the credentials, the port)
+    /// or a failure beyond it shows the proxy reachable.
+    fn observe<T>(&self, outcome: &Result<T, picket_proxy::ProxyError>) {
+        if self.retired.load(SeqCst) {
+            return;
+        }
+        match outcome {
+            Err(e) if e.proxy_unreachable() => {
+                self.conditions.set(
+                    condition_kind::PROXY_UNREACHABLE,
+                    Some(&self.id),
+                    Some(serde_json::json!({ "error": crate::diag::cap(e) })),
+                );
+                // Retired meanwhile: `Routes::configure` retires before it clears, so either its
+                // clear came after this set, or this sees the route retired and takes it back.
+                if self.retired.load(SeqCst) {
+                    self.conditions
+                        .clear(condition_kind::PROXY_UNREACHABLE, Some(&self.id));
+                }
+            }
+            _ => self
+                .conditions
+                .clear(condition_kind::PROXY_UNREACHABLE, Some(&self.id)),
+        }
     }
 
     /// Whether a tunnel opened with `opened` still has the route's credentials: one opened
@@ -82,9 +138,9 @@ impl Route {
 }
 
 /// The routes of the config in force.
-#[derive(Default)]
 pub struct Routes {
     inner: Mutex<Inner>,
+    conditions: Arc<crate::conditions::Conditions>,
 }
 
 #[derive(Default)]
@@ -94,6 +150,13 @@ struct Inner {
 }
 
 impl Routes {
+    pub fn new(conditions: Arc<crate::conditions::Conditions>) -> Self {
+        Self {
+            inner: Mutex::default(),
+            conditions,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -112,13 +175,27 @@ impl Routes {
         for (id, def) in proxies {
             let route = match g.routes.remove(id) {
                 Some(r) if r.def == *def => r,
-                _ => Arc::new(Route {
-                    id: id.as_str().into(),
-                    def: def.clone(),
-                    connector: ArcSwap::from_pointee(connector(def, credentials(def, &secrets))),
-                }),
+                replaced => {
+                    // An edited proxy's old route reports nothing more; the new one starts afresh.
+                    if let Some(old) = replaced {
+                        old.retired.store(true, SeqCst);
+                        self.conditions.clear(condition_kind::PROXY_UNREACHABLE, Some(id));
+                    }
+                    Arc::new(Route {
+                        id: id.as_str().into(),
+                        def: def.clone(),
+                        connector: ArcSwap::from_pointee(connector(def, credentials(def, &secrets))),
+                        conditions: Arc::clone(&self.conditions),
+                        retired: AtomicBool::new(false),
+                    })
+                }
             };
             next.insert(id.clone(), route);
+        }
+        // A proxy the config no longer names holds no condition, and its route reports none.
+        for (id, route) in &g.routes {
+            route.retired.store(true, SeqCst);
+            self.conditions.clear(condition_kind::PROXY_UNREACHABLE, Some(id));
         }
         g.routes = next;
     }
@@ -195,6 +272,11 @@ fn stream_route(p: &Proxy, credentials: Option<(String, String)>) -> Result<Stre
 mod tests {
     use super::*;
 
+    fn conditions() -> Arc<crate::conditions::Conditions> {
+        let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
+        crate::conditions::Conditions::new(logs)
+    }
+
     fn proxies(json: serde_json::Value) -> BTreeMap<String, Proxy> {
         serde_json::from_value(json).unwrap()
     }
@@ -205,7 +287,7 @@ mod tests {
 
     #[test]
     fn edits_make_a_new_route_and_rotations_rebuild_it_in_place() {
-        let routes = Routes::default();
+        let routes = Routes::new(conditions());
         routes.configure(&proxies(serde_json::json!({
             "p": {"protocol": "http", "address": "127.0.0.1:3128",
                   "username": "u", "password": "${secret:proxy_pw}"},
@@ -291,7 +373,7 @@ mod tests {
     /// A route whose credentials can't be resolved fails its connections, naming the proxy.
     #[tokio::test]
     async fn an_unresolved_credential_fails_the_connection() {
-        let routes = Routes::default();
+        let routes = Routes::new(conditions());
         routes.configure(&proxies(serde_json::json!({
             "p": {"protocol": "socks5", "address": "127.0.0.1:1080",
                   "username": "u", "password": "${secret:gone}"},
@@ -307,5 +389,81 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.starts_with("proxy p: ") && err.contains("gone"), "{err}");
+    }
+
+    /// #66: a proxy that can't be reached holds `proxy_unreachable` until a connection through
+    /// it reaches it; one that answers but refuses (its credentials, the port) is reachable; a
+    /// proxy the config no longer names holds nothing.
+    #[tokio::test]
+    async fn an_unreachable_proxy_holds_its_condition_until_it_is_reached() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let conditions = conditions();
+        let routes = Routes::new(Arc::clone(&conditions));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        routes.configure(&proxies(serde_json::json!({
+            "p": {"protocol": "http", "address": addr.to_string()},
+        })));
+        let route = routes.get("p").unwrap();
+        let soon = || Instant::now() + std::time::Duration::from_secs(2);
+        let dest = Destination::Address("192.0.2.53:853".parse().unwrap());
+        assert!(route.connect(dest, soon()).await.is_err());
+        let held = || conditions.is_set(condition_kind::PROXY_UNREACHABLE, Some("p"));
+        assert!(held());
+        // Back, refusing the port: it answered, so it is reachable.
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let server = tokio::spawn(async move {
+            for reply in [&b"HTTP/1.1 403 Forbidden\r\n\r\n"[..], b"HTTP/1.1 200 OK\r\n\r\n"] {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 256];
+                let _n = c.read(&mut buf).await.unwrap();
+                c.write_all(reply).await.unwrap();
+            }
+        });
+        let err = route.connect(dest, soon()).await.err().unwrap();
+        assert!(err.contains("853"), "{err}");
+        assert!(!held(), "it answered");
+        assert!(route.connect(dest, soon()).await.is_ok());
+        assert!(!held());
+        server.await.unwrap();
+        // Unreachable again, then gone from the config: nothing held.
+        assert!(route.connect(dest, soon()).await.is_err());
+        assert!(held());
+        routes.configure(&BTreeMap::new());
+        assert!(!held());
+        // A route the config removed reports nothing, even what a late attempt finds.
+        assert!(route.connect(dest, soon()).await.is_err());
+        assert!(!held());
+    }
+
+    /// #66: an HTTPS proxy that takes TCP and never finishes its TLS is unreachable, and found
+    /// so even when the query that tried it gave up first: the attempt runs to its own deadline.
+    #[tokio::test]
+    async fn a_stalled_proxy_is_found_after_its_caller_gave_up() {
+        let conditions = conditions();
+        let routes = Routes::new(Arc::clone(&conditions));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((c, _)) = listener.accept().await {
+                held.push(c);
+            }
+        });
+        routes.configure(&proxies(serde_json::json!({
+            "p": {"protocol": "https", "address": addr.to_string(), "tls_server_name": "proxy.test"},
+        })));
+        let route = routes.get("p").unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_millis(400);
+        let dest = Destination::Address("192.0.2.53:443".parse().unwrap());
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            route.connect(dest, deadline),
+        )
+        .await;
+        assert!(gave_up.is_err(), "the caller gave up first");
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(conditions.is_set(condition_kind::PROXY_UNREACHABLE, Some("p")));
     }
 }

@@ -1325,6 +1325,7 @@ mod tests {
             address: "192.0.2.10:3128".parse().unwrap(),
             authentication,
             trust_store: None,
+            reachable_from: Default::default(),
         };
         m.proxies.insert(
             "grp".into(),
@@ -1422,6 +1423,7 @@ mod tests {
                     password_secret: "relay_pw".into(),
                 }),
                 trust_store: None,
+                reachable_from: Default::default(),
             },
         );
         m.upstream_groups.get_mut("quad9").unwrap().proxy = Some("relay".into());
@@ -1461,6 +1463,7 @@ mod tests {
                     password_secret: "api_pw".into(),
                 }),
                 trust_store: None,
+                reachable_from: Default::default(),
             },
         );
         let lp = m.lookup_providers.get_mut("am-rt").unwrap();

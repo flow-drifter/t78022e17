@@ -2984,7 +2984,7 @@ export interface components {
              *     (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
              *     Kinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,
              *     `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-             *     `edge_helper_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and
+             *     `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and
              *     `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
              *     `feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;
              *     `lookup_provider_down` 15 min; any other kind at once.
@@ -3010,6 +3010,11 @@ export interface components {
              */
             feed_stale_days?: number;
         };
+        /**
+         * @description `"all"`.
+         * @enum {string}
+         */
+        AllEdges: "all";
         /** @description A temporary allow core asked an edge to make. */
         AllowGrant: {
             block_id?: string | null;
@@ -4426,6 +4431,8 @@ export interface components {
             /** @description By provider (`target`). */
             verdict_sets: components["schemas"]["RolloutItem"][];
         };
+        /** @description Every edge (`"all"`), or the listed edge ids. */
+        EdgeSet: components["schemas"]["AllEdges"] | string[];
         /** @description An `edge_status` event's data (api.md §7): an edge's session or live state changed. */
         EdgeStatusEvent: {
             edge: string;
@@ -7968,6 +7975,15 @@ export interface components {
             name: string;
             /** @default socks5 */
             protocol?: components["schemas"]["ProxyProtocol"];
+            /**
+             * @description Where it can be reached from (#66); default core alone. A save that would run it
+             *     somewhere outside this is refused.
+             * @default {
+             *       "core": true,
+             *       "edges": []
+             *     }
+             */
+            reachable_from?: components["schemas"]["ReachableFrom"];
             /** @description DNS identity on the HTTPS proxy certificate. Omit to verify the address IP. */
             tls_server_name?: string | null;
             /**
@@ -8214,6 +8230,22 @@ export interface components {
             is_default: boolean;
             profile: string;
             range: components["schemas"]["RangeUsed"];
+        };
+        /**
+         * @description Where a proxy can be reached from (#66): core, every edge, or listed edges, in any
+         *     combination. A consumer that runs somewhere outside it can't be saved with the proxy.
+         */
+        ReachableFrom: {
+            /**
+             * @description Core reaches it (feed providers, core's lookups and DNS clients); default true.
+             * @default true
+             */
+            core?: boolean;
+            /**
+             * @description The edges that reach it: `"all"`, or a list of edge ids (empty: none).
+             * @default []
+             */
+            edges?: components["schemas"]["EdgeSet"];
         };
         /** @description One device a profile reached. */
         Reached: {
@@ -9212,7 +9244,7 @@ export interface components {
                  *     (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
                  *     Kinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,
                  *     `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-                 *     `edge_helper_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and
+                 *     `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and
                  *     `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
                  *     `feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;
                  *     `lookup_provider_down` 15 min; any other kind at once.
@@ -10619,7 +10651,7 @@ export interface operations {
                  */
                 from?: string;
                 /** @description An alert kind. */
-                kind?: "dnssec_bogus" | "upstream_disagrees" | "category_answered" | "category_blocked" | "broad_allow" | "upstream_invalid_spike" | "edge_key_mismatch" | "feed_rules_dropped" | "feed_redirect_added" | "ui_auth_failures" | "edge_offline" | "edge_update_failed" | "edge_activation_failed" | "recovery_unavailable" | "edge_listener_rejected" | "edge_listener_failed" | "edge_upstream_down" | "edge_spool_evicting" | "edge_memory_low" | "edge_fw_set_full" | "edge_fw_repairs" | "edge_fw_drift" | "edge_helper_unreachable" | "edge_ssd_unavailable" | "edge_diag_off_ssd" | "edge_cold_unchecked" | "edge_crash_loop" | "edge_panic" | "edge_redirect_missing" | "edge_unifi_conflict" | "edge_fw_layout_unknown" | "edge_fw_catch_all" | "edge_helper_disabled" | "edge_page_file_refetched" | "edge_tls_version_refused" | "edge_firmware_unsupported" | "edge_firmware_check_failed" | "edge_secrets_unavailable" | "edge_oom_killed" | "release_invalid" | "feed_provider_down" | "feed_down" | "feed_stale" | "feed_added" | "feed_provider_trigger_down" | "feed_provider_listing_incomplete" | "feed_limit_reached" | "feed_held" | "feed_rebuilt" | "bundle_build_failed" | "bundle_over_budget" | "bundle_cold_share" | "broad_block" | "allow_override" | "bundle_guardrail" | "safety_finding" | "lookup_provider_down" | "lookup_self_test_failed" | "dnssec_unavailable" | "lanca_listener_other_root" | "trust_store_certificate_expiring" | "trust_store_certificate_expired" | "attribution_mismatch" | "attribution_unavailable" | "wire_mismatch" | "transition_false_block" | "transition_false_allow" | "core_disk_low" | "alert_evidence_full";
+                kind?: "dnssec_bogus" | "upstream_disagrees" | "category_answered" | "category_blocked" | "broad_allow" | "upstream_invalid_spike" | "edge_key_mismatch" | "feed_rules_dropped" | "feed_redirect_added" | "ui_auth_failures" | "edge_offline" | "edge_update_failed" | "edge_activation_failed" | "recovery_unavailable" | "edge_listener_rejected" | "edge_listener_failed" | "edge_upstream_down" | "edge_spool_evicting" | "edge_memory_low" | "edge_fw_set_full" | "edge_fw_repairs" | "edge_fw_drift" | "edge_helper_unreachable" | "edge_ssd_unavailable" | "edge_diag_off_ssd" | "edge_cold_unchecked" | "edge_crash_loop" | "edge_panic" | "edge_redirect_missing" | "edge_unifi_conflict" | "edge_fw_layout_unknown" | "edge_fw_catch_all" | "edge_helper_disabled" | "edge_page_file_refetched" | "edge_tls_version_refused" | "edge_firmware_unsupported" | "edge_firmware_check_failed" | "edge_secrets_unavailable" | "edge_oom_killed" | "edge_proxy_unreachable" | "proxy_unreachable" | "release_invalid" | "feed_provider_down" | "feed_down" | "feed_stale" | "feed_added" | "feed_provider_trigger_down" | "feed_provider_listing_incomplete" | "feed_limit_reached" | "feed_held" | "feed_rebuilt" | "bundle_build_failed" | "bundle_over_budget" | "bundle_cold_share" | "broad_block" | "allow_override" | "bundle_guardrail" | "safety_finding" | "lookup_provider_down" | "lookup_self_test_failed" | "dnssec_unavailable" | "lanca_listener_other_root" | "trust_store_certificate_expiring" | "trust_store_certificate_expired" | "attribution_mismatch" | "attribution_unavailable" | "wire_mismatch" | "transition_false_block" | "transition_false_allow" | "core_disk_low" | "alert_evidence_full";
                 /** @description Items per page (default 100, 1 to 500; else 400). */
                 limit?: number;
                 /** @description info, warning or critical. */
