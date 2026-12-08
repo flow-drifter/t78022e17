@@ -7,6 +7,7 @@
 //! | this one | the runtime: rebuild triggers and debounce, the DNS-change tracking of pruned lists, the jobs that write the files, the DNS oracle over the bundles' compiled keys |
 //! | [`render`] | the list text: conversion, exact cancellation, pruning, warnings (pure) |
 //! | [`serve`] | `GET /lists/<bundle>.txt`, `/lists/profiles/<profile>.txt`, `…-all.txt` |
+//! | [`rules`] | `GET /lists/<bundle>.rules`: a bundle's Suricata rules, read from its feeds' downloads |
 //!
 //! **Builds** (heavy lane P0, debounced 10 s): a bundle list after a build that read changed
 //! `browser` entries; a profile's lists when one of its bundles' `browser` rules change, or its
@@ -32,6 +33,7 @@
 //! the rules dropped in conversion and, pruned, the rules left out as DNS-blocked).
 
 pub mod render;
+pub mod rules;
 pub mod serve;
 
 use std::collections::{BTreeSet, HashMap, HashSet};

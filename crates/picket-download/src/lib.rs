@@ -34,14 +34,16 @@ pub enum FeedFormat {
     Hosts,
     Plain,
     MispWarninglist,
+    Suricata,
 }
 
 impl FeedFormat {
-    pub const ALL: [FeedFormat; 4] = [
+    pub const ALL: [FeedFormat; 5] = [
         FeedFormat::Adblock,
         FeedFormat::Hosts,
         FeedFormat::Plain,
         FeedFormat::MispWarninglist,
+        FeedFormat::Suricata,
     ];
 
     /// The format's name in the API (`misp-warninglist`).
@@ -51,6 +53,7 @@ impl FeedFormat {
             FeedFormat::Hosts => "hosts",
             FeedFormat::Plain => "plain",
             FeedFormat::MispWarninglist => "misp-warninglist",
+            FeedFormat::Suricata => "suricata",
         }
     }
 }

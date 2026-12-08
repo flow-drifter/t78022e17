@@ -29,6 +29,9 @@ pub enum WarnReason {
     InvalidModifierValue,
     /// A value Picket can't express: a host-IP mapping whose name isn't a key name.
     UnsupportedValue,
+    /// A Suricata rule with conditions a name or address rule can't express: it stays in the
+    /// bundle's rules file only ([`crate::suricata`]).
+    Unconverted,
 }
 
 /// Something worth knowing about a rule that is kept (it doesn't drop the rule).

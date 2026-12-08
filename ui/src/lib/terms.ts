@@ -66,6 +66,7 @@ export const FEED_FORMAT: Terms = {
   adblock: { label: "Adblock", help: "Adblock-style rules: DNS, IP and browser rules." },
   hosts: { label: "Hosts", help: "Hosts-file lines: an address and a name." },
   plain: { label: "Plain domains", help: "One domain or address per line." },
+  suricata: { label: "Suricata rules", help: "Suricata IDS rules. Rules that match only a DNS name, TLS SNI, HTTP host or certificate CN become name blocks, rules that match only listed addresses become IP blocks, and the bundle publishes every rule as written in its rules file." },
   "misp-warninglist": { label: "MISP warninglist", help: "A MISP warninglist file. It becomes reference data only in a reference bundle." },
 };
 

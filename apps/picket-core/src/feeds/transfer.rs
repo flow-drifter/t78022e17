@@ -142,10 +142,10 @@ fn enum_str<T: Serialize>(v: &T) -> String {
     }
 }
 
-/// The comment marker of a line format's directives and header (`#` for hosts).
+/// The comment marker of a line format's directives and header (`#` for hosts and Suricata).
 pub fn comment(format: FeedFormat) -> &'static str {
     match format {
-        FeedFormat::Hosts => "#",
+        FeedFormat::Hosts | FeedFormat::Suricata => "#",
         _ => "!",
     }
 }

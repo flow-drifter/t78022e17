@@ -6,7 +6,7 @@ use libfuzzer_sys::fuzz_target;
 use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
 
 fuzz_target!(|data: &[u8]| {
-    for format in [Format::Adblock, Format::Hosts, Format::Plain] {
+    for format in [Format::Adblock, Format::Hosts, Format::Plain, Format::Suricata] {
         for domains_as in [DomainsAs::Exact, DomainsAs::Subdomains] {
             let cfg = ParseConfig {
                 max_line_len: 512,

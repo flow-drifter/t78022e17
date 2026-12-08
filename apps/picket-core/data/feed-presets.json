@@ -76,6 +76,32 @@
     }
   },
   {
+    "id": "emerging-threats-open",
+    "title": "Emerging Threats Open (Suricata)",
+    "description": "Proofpoint's ET Open Suricata rules for security blocking: malware, exploit kit, phishing, mobile malware, coin miner and current-event rules become name blocks for DNS filtering, and the botnet C2, compromised host, Spamhaus DROP, DShield, CINS Army and Cobalt Strike address lists become IP blocks, so the edge never answers with those addresses and its firewall never opens them. The rules as written are served at /lists/<bundle>.rules.",
+    "bundle": "block-common",
+    "provider": {
+      "id": "emerging-threats",
+      "name": "Emerging Threats Open",
+      "module": "http",
+      "config": {"url": "https://rules.emergingthreats.net/open/suricata/emerging.rules.tar.gz", "archive": "tar"},
+      "files": [
+        {"match": "rules/emerging-malware.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open malware"}},
+        {"match": "rules/emerging-exploit_kit.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open exploit kits"}},
+        {"match": "rules/emerging-phishing.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open phishing"}},
+        {"match": "rules/emerging-mobile_malware.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open mobile malware"}},
+        {"match": "rules/emerging-coinminer.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open coin miners"}},
+        {"match": "rules/emerging-current_events.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open current events"}},
+        {"match": "rules/botcc.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open botnet command and control"}},
+        {"match": "rules/compromised.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open compromised hosts"}},
+        {"match": "rules/drop.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open Spamhaus DROP"}},
+        {"match": "rules/dshield.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open DShield top attackers"}},
+        {"match": "rules/ciarmy.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open CINS Army"}},
+        {"match": "rules/threatview_CS_c2.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open Cobalt Strike C2 (Threatview)"}}
+      ]
+    }
+  },
+  {
     "id": "private-ipv4",
     "title": "Private IPv4 (DNS rebinding)",
     "description": "Blocks public names that answer with private, loopback, link-local or CGNAT IPv4 addresses. Names in a profile's forward zones aren't filtered, so local names still resolve.",

@@ -1086,6 +1086,8 @@ pub struct BundleStatus {
     pub stats: Option<serde_json::Value>,
     /// The browser list's URL path, when the bundle has one.
     pub browser_list: Option<String>,
+    /// The Suricata rules file's URL path, when the bundle has `suricata` feeds.
+    pub rules_file: Option<String>,
     /// Open guardrail and build alerts of the bundle.
     pub open_alerts: i64,
 }
@@ -1136,6 +1138,7 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 feed_runs: r.map(|r| r.feed_runs.clone()).unwrap_or_default(),
                 stats: r.and_then(|r| r.stats.clone()),
                 browser_list: s.has_browser_list().then(|| format!("/lists/{}.txt", d.id)),
+                rules_file: crate::lists::rules::url_path(d, &model),
                 open_alerts: open.get(&d.id).copied().unwrap_or(0),
             }
         })

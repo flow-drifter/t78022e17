@@ -11,7 +11,7 @@
 //! - [`modifiers`], [`rewrite`]: `$dnstype`, `$client`, `$ctag`, `$denyallow`, `$dnsrewrite`;
 //!   [`entity`], [`psl`]: `$denyallow` entities and the public suffix list they need.
 //! - [`rule`]: the rule model and its storage identity; [`classify`]: rules.md §2.
-//! - [`formats`], [`misp`]: streaming parsers (feeds.md §4), first-seen directives, counts.
+//! - [`formats`], [`misp`], [`suricata`]: streaming parsers (feeds.md §4), first-seen directives, counts.
 //! - [`badfilter`], [`policy`]: `$badfilter` resolution and cross-feed cancellations; `rule_policy`.
 //! - [`order`]: urlfilter's matched-rule order, which decides between rewrites.
 //! - [`matcher`]: the reference matcher for one bundle (per query, or for any query as warn and
@@ -64,6 +64,7 @@ pub mod psl;
 pub mod rewrite;
 pub mod rrtype;
 pub mod rule;
+pub mod suricata;
 
 pub use flags::{Flags, Level};
 pub use matcher::{BundleMatcher, BundlePurpose, MatchResult, Outcome, Role, RuleMatch};
