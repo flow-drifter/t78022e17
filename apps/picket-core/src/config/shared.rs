@@ -104,7 +104,15 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
     let Resolver::Group(r) = &m.settings.resolver else {
         return None;
     };
-    let (order, members) = match (m.upstream_groups.get(&r.group), complete_members(m, &r.group)) {
+    Some(resolver_group(m, &r.group))
+}
+
+/// Upstream group `id` as core resolves names through it (core's resolver, or a lookup
+/// provider's `dns_group`, #66): its members, all DoT or DoH, in its order, and its route. A
+/// group that is gone, too large or holds a plain member has no member, so no client builds and
+/// nothing falls back to the host's resolver.
+pub fn resolver_group(m: &Model, id: &str) -> ResolverGroup {
+    let (order, members) = match (m.upstream_groups.get(id), complete_members(m, id)) {
         (Some(g), Some(members)) => {
             let resolved: Option<Vec<ResolverUpstream>> =
                 members.into_iter().map(|u| resolver_upstream(m, u)).collect();
@@ -122,12 +130,30 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
     } else {
         members
     };
-    Some(ResolverGroup {
-        route: group_route(m, &r.group),
-        id: r.group.clone(),
+    ResolverGroup {
+        route: group_route(m, id),
+        id: id.to_owned(),
         order,
         members,
-    })
+    }
+}
+
+/// A lookup provider's own proxy for its HTTP requests (#66): an HTTP module's only. A `dns`
+/// provider's queries follow its servers' group's route.
+pub fn provider_proxy(p: &LookupProviderDef) -> Option<&str> {
+    (p.module != picket_lookup::modules::dns::ID)
+        .then_some(p.proxy.as_deref())
+        .flatten()
+}
+
+/// The upstream group an HTTP provider's host names resolve through, when it chose one (#66):
+/// its `dns_group` while it connects directly. A provider with its own proxy has the proxy
+/// resolve them, and a `dns` provider asks its servers' group: neither uses a `dns_group`.
+pub fn provider_dns_group(p: &LookupProviderDef) -> Option<&str> {
+    if provider_proxy(p).is_some() || p.module == picket_lookup::modules::dns::ID {
+        return None;
+    }
+    p.dns_group.as_deref()
 }
 
 /// A proxy as core dials it (#66): its definition, and its trust store as certificates.
@@ -267,7 +293,8 @@ pub fn dnssec(m: &Model) -> CoreGroup {
 /// cross-check judges come from these).
 pub fn forwarding_upstreams(m: &Model) -> BTreeMap<String, BTreeSet<String>> {
     // The groups every edge's config carries for forwarding: the same set the renderer uses.
-    let groups = crate::edges::render::edge_groups(m);
+    // A lookup provider's `dns_group` resolves its names; it forwards no query.
+    let groups = crate::edges::render::forwarding_groups(m);
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for g in &groups {
         if let Some(def) = m.upstream_groups.get(g) {

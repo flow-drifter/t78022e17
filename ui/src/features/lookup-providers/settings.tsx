@@ -8,8 +8,9 @@ import { AttentionCallout } from "@/components/patterns/attention";
 import { FormSection } from "@/components/patterns/form";
 import { ProvenanceAside, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useEntities } from "@/api/queries";
+import { useEntities, useSettings } from "@/api/queries";
 import type { BundleDef, LookupProviderDef } from "@/api/types";
 import { nextRuns, parseCron } from "@/lib/cron";
 import { formatTime, humanize } from "@/lib/format";
@@ -19,7 +20,8 @@ import { escapeControl } from "@/lib/text";
 import type { ListsFormApi } from "@/features/lists/entity-form";
 import { NameIdFields } from "@/features/lists/id-field";
 import { isPlain, keysOf, under } from "@/features/lists/inherit";
-import { MAX_ASKED_MEMBERS, groupTransport, lookupGroupProblem } from "@/features/network/references";
+import { MAX_ASKED_MEMBERS, encryptedGroupProblem, groupTransport, lookupGroupProblem } from "@/features/network/references";
+import { ProxyPicker } from "@/features/proxies/proxy-picker";
 import { WithSecretFields } from "@/features/secrets/secret-fields";
 import { GroupPicker } from "@/features/upstreams/group-picker";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
@@ -38,6 +40,8 @@ export const LOOKUP_LABELS: Record<string, string> = {
   category: "Category",
   config: "Connection",
   trust_store: "Trust store",
+  proxy: "Proxy",
+  dns_group: "Names resolve through",
   fail_mode: "When it cannot answer in time",
   before_answer_timeout_ms: "Time to wait before answering",
   after_answer_timeout_ms: "Time to wait after answering",
@@ -187,9 +191,12 @@ function ServersField({ p, module, suggest }: { p: FieldRenderProps; module?: Lo
       problem={lookupGroupProblem}
       suggest={suggest}
     >
-      {(g, upstreams) =>
-        groupTransport(g.upstreams ?? [], upstreams) === "plain" ? <AttentionCallout item={{ tone: "attention", title: "This group is plain DNS", effect: plainDnsWarning(module) }} /> : null
-      }
+      {(g, upstreams) => (
+        <>
+          <GroupRoute group={g.id ?? ""} lead="Its verdict queries go to the group's upstreams" />
+          {groupTransport(g.upstreams ?? [], upstreams) === "plain" ? <AttentionCallout item={{ tone: "attention", title: "This group is plain DNS", effect: plainDnsWarning(module) }} /> : null}
+        </>
+      )}
     </GroupPicker>
   );
 }
@@ -386,7 +393,112 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
           )}
         </Field>
       )}
+      {(api.v.module ?? "") !== "" && api.v.module !== "dns" && <LookupRoutes api={api} live={live} />}
     </FormSection>
+  );
+}
+
+/**
+ * An HTTP provider's two routes (#66), each with where its value comes from: its own proxy for
+ * its requests (the proxy resolves the destination's name), and, when direct, the upstream group
+ * its names resolve through (inherited: core's resolver on core, the default profile's group on
+ * an edge), and so that group's route. The two are independent.
+ */
+function LookupRoutes({ api, live }: Readonly<{ api: LookupForm; live: boolean }>) {
+  const proxy = typeof api.v.proxy === "string" ? api.v.proxy : null;
+  const group = typeof api.v.dns_group === "string" ? api.v.dns_group : null;
+  return (
+    <>
+      <SettingField
+        label={LOOKUP_LABELS.proxy ?? "Proxy"}
+        help="Its HTTPS requests, on core and on every edge that runs it, go through this proxy, which resolves the service's name itself. Direct: they connect from where the lookup runs."
+        provenance={api.prov("proxy", (x) => (typeof x === "string" ? x : "Direct"))}
+        onReset={() => api.reset("proxy")}
+        live={live}
+        {...api.field("proxy")}
+      >
+        {(control) => (
+          <ProxyPicker
+            {...control}
+            value={proxy}
+            onChange={(p) => api.set("proxy", p)}
+            purpose="Use a saved proxy for this provider's requests on core and on edges, or connect directly. Its DNS group's route doesn't change this."
+          />
+        )}
+      </SettingField>
+      {proxy !== null && <p className="text-small text-muted-foreground" data-slot="effective-route">Its names: resolved by proxy {proxy}, never by a DNS group.</p>}
+      {proxy === null && (
+        <GroupPicker
+          label={LOOKUP_LABELS.dns_group ?? "Names resolve through"}
+          help={
+            group === null
+              ? "Inherited: core's resolver on core, the default profile's group on an edge. Choose a group to resolve the provider's names through it everywhere, and through its route."
+              : "Its names resolve through this group, on core and on edges, and through the group's route. Clear it to inherit again."
+          }
+          purpose="The provider's host names resolve through this group's upstreams, on core and on every edge that runs it, through the group's route. Groups of encrypted upstreams are offered."
+          field={api.field("dns_group")}
+          value={group}
+          onChange={(id) => (id === null ? api.reset("dns_group") : api.set("dns_group", id))}
+          problem={encryptedGroupProblem}
+          noneLabel="Inherited (core's resolver, the default profile's group on an edge)"
+        >
+          {(g) => (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <GroupRoute group={g.id ?? ""} lead="Its names resolve through the group's upstreams" />
+              <Button type="button" variant="outline" size="sm" onClick={() => api.reset("dns_group")}>
+                Inherit again
+              </Button>
+            </div>
+          )}
+        </GroupPicker>
+      )}
+      {proxy === null && group === null && <InheritedRoutes />}
+    </>
+  );
+}
+
+/** A group's effective route in words: its proxy, or direct (#66). */
+function routeWords(groupId: string | null, groups: { id?: string; proxy?: string | null }[] | undefined, proxies: { id: string; name: string }[] | undefined): string {
+  if (groupId === null) return "directly, by the host's resolver";
+  const g = groups?.find((x) => x.id === groupId);
+  if (!g) return groups ? `through group ${groupId}, which doesn't exist` : "…";
+  const p = typeof g.proxy === "string" ? g.proxy : null;
+  if (p === null) return "directly";
+  const named = proxies?.find((x) => x.id === p);
+  const proxy = named ? named.name + " (" + p + ")" : p;
+  return `through proxy ${proxy}`;
+}
+
+/** The chosen group's effective route (#66): what its connections go through. */
+function GroupRoute({ group, lead }: Readonly<{ group: string; lead: string }>) {
+  const groups = useEntities("upstream-groups");
+  const proxies = useEntities("proxies");
+  return (
+    <p className="text-small text-muted-foreground" data-slot="effective-route">
+      {lead} {routeWords(group, groups.data, proxies.data)}.
+    </p>
+  );
+}
+
+/**
+ * Where an inheriting provider's names resolve, with each group's route (#66): core's resolver
+ * on core, the default profile's group on an edge.
+ */
+function InheritedRoutes() {
+  const settings = useSettings();
+  const profiles = useEntities("profiles");
+  const groups = useEntities("upstream-groups");
+  const proxies = useEntities("proxies");
+  const s = settings.data?.settings;
+  if (!s) return null;
+  const resolver = !s.resolver || s.resolver === "system" ? null : s.resolver.group;
+  const defaultProfile = profiles.data?.find((p) => p.id === s.default_profile);
+  const edgeGroup = defaultProfile?.upstream_group ?? null;
+  return (
+    <p className="text-small text-muted-foreground" data-slot="effective-route">
+      On core its names resolve {resolver === null ? "through the host's resolver, directly" : `through core's resolver group ${resolver}, ${routeWords(resolver, groups.data, proxies.data)}`}. On an edge they resolve{" "}
+      {edgeGroup === null ? "through the edge's default group" : `through the default profile's group ${edgeGroup}, ${routeWords(edgeGroup, groups.data, proxies.data)}`}.
+    </p>
   );
 }
 

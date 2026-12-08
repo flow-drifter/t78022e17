@@ -448,6 +448,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     trust_store_rules(m, &mut o);
     group_rules(m, &mut o);
     group_route_rules(m, &mut o);
+    provider_route_rules(m, &mut o);
     edge_upstream_rules(m, &mut o);
     zone_rules(m, &mut o);
     feed_provider_rules(m, &mut o);
@@ -2315,6 +2316,90 @@ fn group_route_rules(m: &Model, o: &mut Out) {
     }
 }
 
+/// #66: a lookup provider's own routes, an HTTP module's only: its `proxy` names a proxy that
+/// exists, and its `dns_group` a group of 1 to 8 DoT or DoH members (core resolves its names
+/// through it too). A `dns` provider's queries follow its servers' group, so it takes neither.
+fn provider_route_rules(m: &Model, o: &mut Out) {
+    let e = "lookup_provider";
+    for (id, p) in &m.lookup_providers {
+        let dns = p.module == picket_lookup::modules::dns::ID;
+        if dns && p.proxy.is_some() {
+            o.err(
+                e,
+                id,
+                Some("proxy"),
+                "proxy_not_http",
+                "a `dns` provider's queries follow its upstream group's route; only an HTTP module takes a proxy".into(),
+            );
+        }
+        if dns && p.dns_group.is_some() {
+            o.err(
+                e,
+                id,
+                Some("dns_group"),
+                "dns_group_not_http",
+                "a `dns` provider's queries go to its servers' group; only an HTTP module resolves host names through a DNS group".into(),
+            );
+        }
+        if let Some(pid) = super::shared::provider_proxy(p)
+            && !m.proxies.contains_key(pid)
+        {
+            o.err(
+                e,
+                id,
+                Some("proxy"),
+                "unknown_proxy",
+                "The selected proxy does not exist.".into(),
+            );
+        }
+        if let Some(g) = p.dns_group.as_deref().filter(|_| !dns) {
+            let Some(def) = m.upstream_groups.get(g) else {
+                o.err(
+                    e,
+                    id,
+                    Some("dns_group"),
+                    "unknown_upstream_group",
+                    format!("dns_group names no upstream group {g:?}"),
+                );
+                continue;
+            };
+            // Only what it resolves through: a proxied provider has the proxy resolve its names.
+            if super::shared::provider_dns_group(p).is_none() {
+                continue;
+            }
+            if def
+                .upstreams
+                .iter()
+                .filter_map(|u| m.upstreams.get(u))
+                .any(|u| !u.protocol.is_encrypted())
+            {
+                o.err(
+                    e,
+                    id,
+                    Some("dns_group"),
+                    "group_not_encrypted",
+                    format!(
+                        "upstream group {g:?} holds plain upstreams; a provider's names resolve through DoT and DoH upstreams only (core resolves them too)"
+                    ),
+                );
+            }
+            let max = super::shared::MAX_CORE_GROUP_MEMBERS;
+            if def.upstreams.is_empty() || def.upstreams.len() > max {
+                o.err(
+                    e,
+                    id,
+                    Some("dns_group"),
+                    "group_size",
+                    format!(
+                        "upstream group {g:?} has {} members; a provider's names resolve through a group of 1 to {max}",
+                        def.upstreams.len()
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// A group's preset members (#12, `net_live`): ids that fit, slots it excludes that its preset
 /// has, and upstreams of its own that aren't another group's members.
 fn owned_rules(m: &Model, o: &mut Out, id: &str, g: &UpstreamGroupDef) {
@@ -3542,6 +3627,92 @@ mod tests {
             assert_eq!(codes(&m, "settings", key), [], "{key}");
         }
         assert_eq!(codes(&m, "lookup_provider", "lp"), []);
+    }
+
+    /// #66: a lookup provider's `proxy` and `dns_group` are an HTTP module's: they name a proxy
+    /// and a group that exist, the group of 1 to 8 DoT or DoH members; a `dns` provider takes
+    /// neither.
+    #[test]
+    fn provider_routes_are_http_only_and_their_group_resolves_names() {
+        use picket_api::edge_config::UpstreamProtocol as P;
+        let mut m = Model::default();
+        for (id, protocol) in [("dot", P::Dot), ("udp", P::Udp)] {
+            m.upstreams.insert(
+                id.into(),
+                UpstreamDef {
+                    id: id.into(),
+                    name: id.into(),
+                    protocol,
+                    ip: "192.0.2.53".parse().unwrap(),
+                    tls_host: Some("dns.example".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        for (id, member) in [("enc", "dot"), ("plain", "udp")] {
+            m.upstream_groups.insert(
+                id.into(),
+                UpstreamGroupDef {
+                    id: id.into(),
+                    name: id.into(),
+                    upstreams: vec![member.into()],
+                    ..Default::default()
+                },
+            );
+        }
+        m.proxies.insert(
+            "relay".into(),
+            ProxyDef {
+                id: "relay".into(),
+                name: "relay".into(),
+                protocol: ProxyProtocol::Http,
+                tls_server_name: None,
+                address: "192.0.2.10:3128".parse().unwrap(),
+                authentication: None,
+                trust_store: None,
+            },
+        );
+        let codes = |m: &Model| -> Vec<String> {
+            let mut o = Out(Vec::new());
+            provider_route_rules(m, &mut o);
+            o.0.into_iter().map(|i| i.code).collect()
+        };
+        let provider = |module: &str, proxy: Option<&str>, dns_group: Option<&str>| LookupProviderDef {
+            id: "lp".into(),
+            name: "lp".into(),
+            module: module.into(),
+            proxy: proxy.map(str::to_owned),
+            dns_group: dns_group.map(str::to_owned),
+            ..Default::default()
+        };
+        let mut with = |p: LookupProviderDef| {
+            m.lookup_providers.insert("lp".into(), p);
+            codes(&m)
+        };
+        assert_eq!(
+            with(provider("http_json", Some("relay"), None)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            with(provider("http_json", None, Some("enc"))),
+            Vec::<String>::new()
+        );
+        assert_eq!(with(provider("http_json", Some("gone"), None)), ["unknown_proxy"]);
+        assert_eq!(
+            with(provider("http_json", None, Some("gone"))),
+            ["unknown_upstream_group"]
+        );
+        assert_eq!(
+            with(provider("http_json", None, Some("plain"))),
+            ["group_not_encrypted"]
+        );
+        // A proxied provider has the proxy resolve its names: its group isn't used.
+        assert_eq!(
+            with(provider("http_json", Some("relay"), Some("plain"))),
+            Vec::<String>::new()
+        );
+        assert_eq!(with(provider("dns", Some("relay"), None)), ["proxy_not_http"]);
+        assert_eq!(with(provider("dns", None, Some("enc"))), ["dns_group_not_http"]);
     }
 
     #[test]

@@ -9203,6 +9203,15 @@
             "default": {},
             "description": "The module's config; `${secret:name}` references resolve against secrets."
           },
+          "dns_group": {
+            "default": null,
+            "description": "HTTP modules: the upstream group its host names resolve through when it connects\ndirectly (#66), and so that group's route; `null` inherits (core's resolver on core, the\ndefault profile's group on an edge). `GET lookup-providers/{id}/resolved` shows which.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket-ref": "upstream_group"
+          },
           "fail_mode": {
             "$ref": "#/components/schemas/FailMode",
             "default": "open"
@@ -9235,6 +9244,15 @@
           "preset": {
             "default": null,
             "description": "The preset the provider inherits from, `{\"id\", \"params\"}` (#12): its module config and\nsuggested category apply wherever the provider doesn't set its own, as this release builds\nthem; null for none."
+          },
+          "proxy": {
+            "default": null,
+            "description": "HTTP modules (`http_json`): the proxy its HTTPS requests tunnel through, on core and on\nedges, the destination name resolved by the proxy (#66); `null` for direct (the\ndefault). Independent of `dns_group`'s route. Saved, `null` is an explicit direct route\nand leaving it out inherits.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket-ref": "proxy"
           },
           "recheck": {
             "$ref": "#/components/schemas/Recheck",

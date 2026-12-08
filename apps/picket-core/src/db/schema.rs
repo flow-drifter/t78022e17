@@ -95,9 +95,11 @@ pub struct Schema {
 /// attempts, a tiering dry run records the incarnation and run it belongs to, and
 /// `config_revision` counts saved configuration changes (#148).
 /// Version 31: an upstream group records its effective route (`upstream_groups.proxy_id`, #66).
+/// Version 32: a lookup provider records its effective routes (`lookup_providers.proxy_id`,
+/// `dns_group_id`, #66).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 31,
+    version: 32,
     sql: CORE_SQL,
 };
 
@@ -714,7 +716,11 @@ CREATE TABLE lookup_providers (
     -- NULL: a row written without one (adopted with every field set here, `config::live`).
     intent_json TEXT,
     -- The trust store its HTTPS requests trust alone (managed, never in the intent; #11).
-    trust_store_id TEXT
+    trust_store_id TEXT,
+    -- Its effective routes (#66): the proxy its HTTP requests tunnel through, and the upstream
+    -- group its host names resolve through when direct; NULL for direct and inherited.
+    proxy_id TEXT,
+    dns_group_id TEXT
 ) STRICT;
 
 -- value_enc: XChaCha20-Poly1305 when secrets.key exists, else the plain value with a marker

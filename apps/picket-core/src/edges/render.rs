@@ -226,6 +226,24 @@ pub enum RenderError {
 /// forward zones the profiles list. Every edge renders every profile, so the set is the same for
 /// each edge.
 pub fn edge_groups(model: &Model) -> BTreeSet<String> {
+    let mut groups = forwarding_groups(model);
+    // And those its sync HTTP providers resolve their names through (`dns_group`, #66).
+    for pid in sync_providers(model) {
+        if let Some(g) = model
+            .lookup_providers
+            .get(&pid)
+            .and_then(crate::config::shared::provider_dns_group)
+            .filter(|g| model.upstream_groups.contains_key(*g))
+        {
+            groups.insert(g.to_owned());
+        }
+    }
+    groups
+}
+
+/// The groups edges forward clients' queries through: each profile's, and those of the forward
+/// zones the profiles list.
+pub fn forwarding_groups(model: &Model) -> BTreeSet<String> {
     let mut groups = BTreeSet::new();
     for p in model.profiles.values() {
         groups.insert(p.edge.upstream_group.clone());
@@ -238,16 +256,17 @@ pub fn edge_groups(model: &Model) -> BTreeSet<String> {
     groups
 }
 
-/// The proxies every edge routes through (#66): its groups' routes, and those of the groups its
-/// `dns` lookup providers ask. Every edge renders every profile, so the set is the same for each
-/// edge.
+/// The proxies every edge routes through (#66): its groups' routes, those of the groups its
+/// `dns` lookup providers ask, and its sync HTTP providers' own proxies. Every edge renders every
+/// profile, so the set is the same for each edge.
 pub fn edge_proxies(model: &Model) -> BTreeSet<String> {
+    let sync = sync_providers(model);
+    let providers = || sync.iter().filter_map(|p| model.lookup_providers.get(p));
     edge_groups(model)
         .into_iter()
-        .chain(sync_providers(model).iter().filter_map(|p| {
-            crate::config::shared::lookup_group(model.lookup_providers.get(p)?).map(str::to_owned)
-        }))
+        .chain(providers().filter_map(|p| crate::config::shared::lookup_group(p).map(str::to_owned)))
         .filter_map(|g| model.upstream_groups.get(&g)?.proxy.clone())
+        .chain(providers().filter_map(|p| crate::config::shared::provider_proxy(p).map(str::to_owned)))
         .collect()
 }
 
@@ -531,9 +550,15 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     // restarts without core, and a rotation is a new config.
                     trust_store: trust.pem,
                     mozilla_roots: trust.mozilla_roots,
+                    // Its own routes (#66): an inherited DNS group is none, the edge's default.
+                    proxy: crate::config::shared::provider_proxy(lp).map(str::to_owned),
+                    dns_group: crate::config::shared::provider_dns_group(lp).map(str::to_owned),
                     settings: lp.settings.clone(),
                 },
             );
+            if let Some(p) = crate::config::shared::provider_proxy(lp).and_then(|p| model.proxies.get(p)) {
+                cfg.proxies.insert(p.id.clone(), edge_proxy(model, p));
+            }
             // A `dns` provider's servers dial through their group's route (#66).
             if let Some(p) = crate::config::shared::lookup_group(lp)
                 .and_then(|g| model.upstream_groups.get(g)?.proxy.as_ref())
@@ -1414,6 +1439,56 @@ mod tests {
         assert!(r.config.proxies.contains_key("relay"));
         assert!(r.secrets.contains_key("relay_pw"));
         assert!(edge_proxies(&m).contains("relay"));
+    }
+
+    /// #66: an HTTP provider's own proxy goes to the edge with its credentials in the envelope,
+    /// and it takes no DNS group (the proxy resolves its names); a direct one with its own DNS
+    /// group gets that group, and one that inherits gets none (the edge's default).
+    #[test]
+    fn a_providers_own_routes_go_to_the_edge() {
+        use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol};
+        let mut m = model();
+        m.proxies.insert(
+            "api".into(),
+            ProxyDef {
+                id: "api".into(),
+                name: "api".into(),
+                protocol: ProxyProtocol::Socks5,
+                tls_server_name: None,
+                address: "192.0.2.10:1080".parse().unwrap(),
+                authentication: Some(ProxyAuth::PlainUsername {
+                    username: "edge".into(),
+                    password_secret: "api_pw".into(),
+                }),
+                trust_store: None,
+            },
+        );
+        let lp = m.lookup_providers.get_mut("am-rt").unwrap();
+        lp.proxy = Some("api".into());
+        lp.dns_group = Some("quad9".into());
+        let mut s = state();
+        s.secrets.insert("api_pw".into(), value("pw", "r-1"));
+        let r = render(&m, "e-01", &s).unwrap();
+        let c = &r.config.lookup_providers["am-rt"];
+        assert_eq!((c.proxy.as_deref(), c.dns_group.as_deref()), (Some("api"), None));
+        assert!(r.config.proxies.contains_key("api") && r.secrets.contains_key("api_pw"));
+        assert!(
+            !r.config.upstream_groups.contains_key("quad9"),
+            "unused: the proxy resolves"
+        );
+        // Direct: its own DNS group, and that group goes with it.
+        m.lookup_providers.get_mut("am-rt").unwrap().proxy = None;
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(
+            r.config.lookup_providers["am-rt"].dns_group.as_deref(),
+            Some("quad9")
+        );
+        assert!(r.config.upstream_groups.contains_key("quad9"));
+        assert!(r.config.proxies.is_empty());
+        // Inherited: none, the edge's default.
+        m.lookup_providers.get_mut("am-rt").unwrap().dns_group = None;
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.lookup_providers["am-rt"].dns_group, None);
     }
 
     #[test]

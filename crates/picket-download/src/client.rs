@@ -506,6 +506,42 @@ pub fn user_agent() -> String {
     format!("picket/{}", picket_api::release_version())
 }
 
+/// The TLS configuration of a client of `opts` (no ALPN set): the destinations' roots, and with
+/// an HTTPS proxy a verifier that checks the proxy's own name against the proxy's trust store
+/// and every other name against the destinations' roots (decision record 0220). Core's lookup
+/// HTTP client builds a provider's proxied client with it too (#66).
+pub fn client_tls(opts: &HttpOptions) -> anyhow::Result<rustls::ClientConfig> {
+    let roots = roots(opts)?;
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let tls = match opts.proxy.as_ref().and_then(HttpRoute::https_proxy) {
+        // reqwest checks the proxy hop and the destinations with this one configuration: the
+        // proxy's own name goes to the proxy's roots, every other name to the destinations'.
+        Some((name, store)) => {
+            let proxy_roots = store_roots(
+                store.map(|t| t.pem.as_str()),
+                store.is_some_and(|t| t.mozilla_roots),
+                &opts.extra_roots,
+                "the proxy's trust store",
+            )?;
+            let verifier = SplitVerifier {
+                proxy_name: name,
+                proxy: WebPkiServerVerifier::builder_with_provider(Arc::new(proxy_roots), provider.clone())
+                    .build()?,
+                destination: WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                    .build()?,
+            };
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+                .with_no_client_auth()
+        }
+        None => builder.with_root_certificates(roots).with_no_client_auth(),
+    };
+    Ok(tls)
+}
+
 impl Http {
     pub fn new(opts: HttpOptions) -> anyhow::Result<Self> {
         if opts.proxy.is_some() {
@@ -531,37 +567,7 @@ impl Http {
         resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
         proxy: Option<reqwest::Proxy>,
     ) -> anyhow::Result<Self> {
-        let roots = roots(&opts)?;
-        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()?;
-        let mut tls = match opts.proxy.as_ref().and_then(HttpRoute::https_proxy) {
-            // reqwest checks the proxy hop and the destinations with this one configuration: the
-            // proxy's own name goes to the proxy's roots, every other name to the destinations'.
-            Some((name, store)) => {
-                let proxy_roots = store_roots(
-                    store.map(|t| t.pem.as_str()),
-                    store.is_some_and(|t| t.mozilla_roots),
-                    &opts.extra_roots,
-                    "the proxy's trust store",
-                )?;
-                let verifier = SplitVerifier {
-                    proxy_name: name,
-                    proxy: WebPkiServerVerifier::builder_with_provider(
-                        Arc::new(proxy_roots),
-                        provider.clone(),
-                    )
-                    .build()?,
-                    destination: WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-                        .build()?,
-                };
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(verifier))
-                    .with_no_client_auth()
-            }
-            None => builder.with_root_certificates(roots).with_no_client_auth(),
-        };
+        let mut tls = client_tls(&opts)?;
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let mut b = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)

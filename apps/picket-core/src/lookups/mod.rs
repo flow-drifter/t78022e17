@@ -324,6 +324,11 @@ impl Lookups {
             .flat_map(LookupProviderDef::secret_refs)
             .collect();
         let secrets = state.config.secret_values(names).await?;
+        // Each provider's own route (#66), its proxy's credentials read now: a rotation or an
+        // edit gives every provider a new client.
+        if self.http.set_routes(provider_routes(state, &model).await) {
+            tracing::info!("lookup providers' connections follow their routes' change");
+        }
         let lookups = state.lookups.clone();
         state
             .db
@@ -367,6 +372,8 @@ impl Lookups {
                     // connections.
                     trust_store: trust.pem,
                     mozilla_roots: trust.mozilla_roots,
+                    proxy: crate::config::shared::provider_proxy(p).map(str::to_owned),
+                    dns_group: crate::config::shared::provider_dns_group(p).map(str::to_owned),
                 };
                 let mine: BTreeMap<String, String> = p
                     .secret_refs()
@@ -434,6 +441,40 @@ fn saved_view(p: &LookupProviderDef) -> LookupProviderDef {
 /// A provider's share of the light lane: its `max_inflight`, at most the lane's own size.
 fn lane_limit(p: &LookupProviderDef) -> usize {
     (p.settings.limits.max_inflight as usize).clamp(1, crate::scheduler::LightLane::CONCURRENCY)
+}
+
+/// Each lookup provider's own HTTP route (#66): its proxy with its credentials read now (or why
+/// it can't be used, which fails its requests), or its DNS group with core's dialer attached.
+async fn provider_routes(state: &AppState, model: &Model) -> BTreeMap<String, clients::ProviderRoute> {
+    use crate::config::shared;
+    let mut out = BTreeMap::new();
+    for (id, p) in &model.lookup_providers {
+        if let Some(pid) = shared::provider_proxy(p) {
+            let route = match model.proxies.get(pid) {
+                None => Err(format!("proxy {pid} doesn't exist")),
+                Some(def) => {
+                    let trust = def.trust_store.as_ref().map(|_| {
+                        let r = crate::config::trust::roots_of(model, def.trust_store.as_deref());
+                        crate::modules::download::client::ProxyTrust {
+                            pem: r.pem.unwrap_or_default(),
+                            mozilla_roots: r.mozilla_roots,
+                        }
+                    });
+                    crate::feeds::proxy::resolve_proxy(&state.config, def, trust)
+                        .await
+                        .map_err(|e| format!("proxy {pid}: {e:#}"))
+                }
+            };
+            out.insert(id.clone(), clients::ProviderRoute::Proxy(route));
+        } else if let Some(g) = shared::provider_dns_group(p) {
+            let mut group = shared::resolver_group(model, g);
+            if let Some(r) = &mut group.route {
+                r.dialer = Some(state.config.dialer());
+            }
+            out.insert(id.clone(), clients::ProviderRoute::Group(group));
+        }
+    }
+    out
 }
 
 /// The HTTP options lookup clients use: the feed client's (test roots and host overrides) with

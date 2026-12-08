@@ -134,6 +134,14 @@ pub struct UpstreamNames {
 }
 
 impl UpstreamNames {
+    /// Names that resolve through `resolver`'s upstreams.
+    pub(crate) fn new(resolver: Weak<Resolver>) -> Self {
+        Self {
+            resolver,
+            group: ArcSwap::from_pointee(None),
+        }
+    }
+
     /// Names that resolve nothing (tests that use IP literals only).
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
@@ -150,13 +158,22 @@ impl UpstreamNames {
 
     /// The A and AAAA addresses of `host` (A first).
     pub async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        self.lookup_in(host, None).await
+    }
+
+    /// The A and AAAA addresses of `host` (A first), through `group` when given (a provider's
+    /// `dns_group`, #66), else through the edge's default.
+    pub async fn lookup_in(&self, host: &str, group: Option<&str>) -> Result<Vec<IpAddr>, String> {
         let resolver = self.resolver.upgrade().ok_or("shutting down")?;
-        let group = self
-            .group
-            .load_full()
-            .as_ref()
-            .clone()
-            .ok_or("no upstream group to resolve with")?;
+        let group: Arc<str> = match group {
+            Some(g) => g.into(),
+            None => self
+                .group
+                .load_full()
+                .as_ref()
+                .clone()
+                .ok_or("no upstream group to resolve with")?,
+        };
         let name = picket_wire::WireName::from_text(host).map_err(|_| format!("bad host name {host:?}"))?;
         // The group now: a provider's host is resolved outside any query's snapshot.
         let g = resolver
@@ -223,12 +240,15 @@ impl EdgeConnections {
             // connection, the DNS client a transport per server it queries (#44). Its roots are
             // the provider's trust store when it names one, alone or beside the Mozilla roots as
             // the store says (#73); a new store is a new client.
-            let http = Arc::new(super::http_client::EdgeHttpClient::with_trust_store(
-                Arc::clone(&me.names),
-                spec.trust_store.as_deref().map(Arc::from),
-                spec.mozilla_roots,
-                me.http_roots.clone(),
-            ));
+            let http = Arc::new(
+                super::http_client::EdgeHttpClient::with_trust_store(
+                    Arc::clone(&me.names),
+                    spec.trust_store.as_deref().map(Arc::from),
+                    spec.mozilla_roots,
+                    me.http_roots.clone(),
+                )
+                .routed(spec.proxy.as_deref(), spec.dns_group.as_deref()),
+            );
             let mut made = me.http.lock().unwrap_or_else(|p| p.into_inner());
             made.retain(|_, w| w.strong_count() > 0);
             made.insert(provider.to_owned(), Arc::downgrade(&http));
@@ -272,10 +292,7 @@ impl Lookups {
             clients: ArcSwap::from_pointee(HashMap::new()),
             registry,
             connections: Arc::new(EdgeConnections {
-                names: Arc::new(UpstreamNames {
-                    resolver,
-                    group: ArcSwap::from_pointee(None),
-                }),
+                names: Arc::new(UpstreamNames::new(resolver)),
                 http_roots: http_roots.map(Arc::from),
                 http: Mutex::new(HashMap::new()),
             }),

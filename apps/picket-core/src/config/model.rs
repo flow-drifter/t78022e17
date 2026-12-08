@@ -1264,9 +1264,17 @@ impl BundleDef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct LookupProviderDef {
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    pub proxy: DirectConnection,
+    /// HTTP modules (`http_json`): the proxy its HTTPS requests tunnel through, on core and on
+    /// edges, the destination name resolved by the proxy (#66); `null` for direct (the
+    /// default). Independent of `dns_group`'s route. Saved, `null` is an explicit direct route
+    /// and leaving it out inherits.
+    #[schemars(extend("x-picket-ref" = "proxy"))]
+    pub proxy: Option<String>,
+    /// HTTP modules: the upstream group its host names resolve through when it connects
+    /// directly (#66), and so that group's route; `null` inherits (core's resolver on core, the
+    /// default profile's group on an edge). `GET lookup-providers/{id}/resolved` shows which.
+    #[schemars(extend("x-picket-ref" = "upstream_group"))]
+    pub dns_group: Option<String>,
     /// HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked
     /// against, on core and on edges (its certificates, beside Mozilla's roots unless the store
     /// turns those off); omit for the public roots (Mozilla's list). Managed: it never inherits
@@ -1303,7 +1311,8 @@ pub struct LookupProviderDef {
 impl Default for LookupProviderDef {
     fn default() -> Self {
         Self {
-            proxy: DirectConnection,
+            proxy: None,
+            dns_group: None,
             trust_store: None,
             id: String::new(),
             name: String::new(),

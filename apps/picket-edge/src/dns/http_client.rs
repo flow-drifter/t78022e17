@@ -10,6 +10,13 @@
 //! - Host names resolve through the edge's own upstreams, unfiltered; IP literals are used as is.
 //! - Each lookup provider has its own client and so its own connections and TLS sessions. The
 //!   TLS configuration is built for the client's first connection, not before (#44).
+//! - **Its own route** (#66): a provider with a proxy tunnels every request through the edge's
+//!   route for it, the destination's name sent to the proxy to resolve, never looked up here;
+//!   its TLS runs inside the tunnel against the provider's own roots. A direct provider's names
+//!   resolve through its DNS group (`dns_group`), and so through that group's route. A proxy that
+//!   isn't in the config, or that fails, fails the request: nothing connects directly. Pooled
+//!   connections through a proxy since edited, or opened with credentials since rotated, aren't
+//!   reused.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -29,6 +36,7 @@ use tokio::net::TcpStream;
 use picket_lookup::{HttpClient, HttpError, HttpRequest, HttpResponse};
 
 use super::lookups::UpstreamNames;
+use super::upstream::route::{Opened, Route};
 
 /// Most response header bytes (HTTP/2 header list; HTTP/1.1 read buffer).
 const MAX_HEADER_BYTES: usize = 64 << 10;
@@ -87,10 +95,16 @@ enum Sender {
 struct Pool {
     h2: HashMap<Origin, http2::SendRequest<Full<Bytes>>>,
     h1: HashMap<Origin, Vec<http1::SendRequest<Full<Bytes>>>>,
+    /// Through a proxy: the route its connections were opened through, and with what.
+    route: Option<(Arc<Route>, Opened)>,
 }
 
 pub struct EdgeHttpClient {
     names: Arc<UpstreamNames>,
+    /// The proxy its requests tunnel through (#66); `None`: direct.
+    proxy: Option<Arc<str>>,
+    /// The group its names resolve through when direct; `None`: the edge's default.
+    dns_group: Option<Arc<str>>,
     /// The provider's trust store (PEM): its only roots, or beside the Mozilla roots with
     /// `mozilla_roots` (#73). `None`: the Mozilla roots.
     trust_store: Option<Arc<str>>,
@@ -121,6 +135,8 @@ impl EdgeHttpClient {
     ) -> Self {
         Self {
             names,
+            proxy: None,
+            dns_group: None,
             trust_store,
             mozilla_roots,
             extra_roots,
@@ -128,6 +144,24 @@ impl EdgeHttpClient {
             tls_builds: AtomicU32::new(0),
             pool: tokio::sync::Mutex::new(Pool::default()),
         }
+    }
+
+    /// Routed (#66): through proxy `proxy` when set, else names resolved through `dns_group`
+    /// when set.
+    pub fn routed(mut self, proxy: Option<&str>, dns_group: Option<&str>) -> Self {
+        self.proxy = proxy.map(Arc::from);
+        self.dns_group = dns_group.map(Arc::from);
+        self
+    }
+
+    /// The edge's route through the provider's proxy now: `Err` when the config doesn't define
+    /// it (the request fails, never goes direct).
+    fn route(&self) -> Result<Option<Arc<Route>>, HttpError> {
+        let Some(id) = &self.proxy else { return Ok(None) };
+        self.names
+            .route(id)
+            .map(Some)
+            .ok_or_else(|| HttpError::Connect(format!("proxy {id} isn't in the edge's config")))
     }
 
     /// The TLS configuration, built once on first use (concurrent first uses wait for the one
@@ -156,6 +190,19 @@ impl EdgeHttpClient {
 
     async fn pooled(&self, o: &Origin) -> Option<Sender> {
         let mut p = self.pool.lock().await;
+        // Connections through a proxy since edited, or with credentials since rotated, go.
+        if let Some((route, opened)) = &p.route
+            && !(self
+                .route()
+                .ok()
+                .flatten()
+                .is_some_and(|now| Arc::ptr_eq(&now, route))
+                && route.is_current(opened))
+        {
+            p.h2.clear();
+            p.h1.clear();
+            p.route = None;
+        }
         if let Some(s) = p.h2.get(o) {
             if !s.is_closed() {
                 return Some(Sender::H2(s.clone()));
@@ -192,9 +239,16 @@ impl EdgeHttpClient {
     }
 
     async fn connect(&self, o: &Origin, dest: &Dest, deadline: Instant) -> Result<Sender, HttpError> {
+        if let Some(route) = self.route()? {
+            return self.connect_routed(route, o, dest, deadline).await;
+        }
         let addrs: Vec<IpAddr> = match dest.ip {
             Some(ip) => vec![ip],
-            None => self.names.lookup(&dest.name).await.map_err(HttpError::Connect)?,
+            None => self
+                .names
+                .lookup_in(&dest.name, self.dns_group.as_deref())
+                .await
+                .map_err(HttpError::Connect)?,
         };
         let mut last = HttpError::Connect("no address".into());
         for ip in addrs.into_iter().take(4) {
@@ -239,6 +293,47 @@ impl EdgeHttpClient {
             };
         }
         Err(last)
+    }
+
+    /// Through the provider's proxy: the destination's name goes to the proxy (no local
+    /// lookup), TLS to the destination inside the tunnel.
+    async fn connect_routed(
+        &self,
+        route: Arc<Route>,
+        o: &Origin,
+        dest: &Dest,
+        deadline: Instant,
+    ) -> Result<Sender, HttpError> {
+        let destination = match dest.ip {
+            Some(ip) => picket_proxy::Destination::Address(SocketAddr::new(ip, o.port)),
+            None => picket_proxy::Destination::Name {
+                host: &dest.name,
+                port: o.port,
+            },
+        };
+        let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+        let (tunnel, opened) = route
+            .connect(destination, limit)
+            .await
+            .map_err(HttpError::Connect)?;
+        let Some(tls) = self.tls() else {
+            return Err(HttpError::Refused("no TLS configuration".into()));
+        };
+        let stream = tokio::time::timeout_at(
+            deadline.into(),
+            tokio_rustls::TlsConnector::from(Arc::clone(tls)).connect(dest.tls.clone(), tunnel),
+        )
+        .await
+        .map_err(|_| HttpError::Timeout)?
+        .map_err(|e| HttpError::Connect(format!("TLS: {}", crate::diag::cap(e))))?;
+        let sender = if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+            h2(stream, deadline).await
+        } else {
+            h1(stream, deadline).await
+        }?;
+        // What its pooled connections were opened with.
+        self.pool.lock().await.route = Some((route, opened));
+        Ok(sender)
     }
 }
 
@@ -594,5 +689,136 @@ mod tests {
         );
         assert_eq!(beside.send(request(&url)).await.unwrap().status, 200);
         server.abort();
+    }
+
+    /// #66: a provider with a proxy sends each request through it, the destination's name
+    /// resolved by the proxy (the client's own names resolve nothing here); with the proxy
+    /// offline the request fails and nothing reaches the server directly; a proxy the config
+    /// doesn't define fails the request too.
+    #[tokio::test]
+    async fn a_routed_provider_tunnels_by_name_and_never_falls_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["api.example".to_owned(), "127.0.0.1".to_owned()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        let key = rustls_pki_types::PrivateKeyDer::try_from(kp.serialize_der()).unwrap();
+        let mut sc = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+        sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            while let Ok((c, _)) = api.accept().await {
+                counted.fetch_add(1, SeqCst);
+                let Ok(tls) = acceptor.accept(c).await else {
+                    continue;
+                };
+                let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from_static(
+                        b"ok",
+                    ))))
+                });
+                tokio::spawn(async move {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "test server; the client may hang up"
+                    )]
+                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        // An HTTP CONNECT proxy that resolves `api.example` itself.
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let proxy_task = tokio::spawn(async move {
+            let mut held = tokio::task::JoinSet::new();
+            while let Ok((mut c, _)) = proxy.accept().await {
+                let log = Arc::clone(&log);
+                held.spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        head.push(c.read_u8().await.unwrap());
+                    }
+                    let head = String::from_utf8(head).unwrap();
+                    log.lock().unwrap().push(head.lines().next().unwrap().to_owned());
+                    let mut up = tokio::net::TcpStream::connect(api_addr).await.unwrap();
+                    c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                    #[expect(clippy::let_underscore_must_use, reason = "test relay")]
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+                });
+            }
+        });
+        // The edge's routes, as its config gives them.
+        let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
+        let pool = super::super::upstream::UpstreamPool::new(
+            crate::metrics::Metrics::new(),
+            crate::conditions::Conditions::new(logs),
+        );
+        let cfg: picket_api::edge_config::EdgeConfig = serde_json::from_value(serde_json::json!({
+            "proxies": {"p": {"protocol": "http", "address": proxy_addr.to_string()}},
+        }))
+        .unwrap();
+        assert!(pool.configure(&cfg).is_empty());
+        let resolver = super::super::resolve::Resolver::new(
+            super::super::cache::DnsCache::new(Default::default()),
+            Arc::clone(&pool),
+        );
+        let names = Arc::new(UpstreamNames::new(Arc::downgrade(&resolver)));
+        let url = format!("https://api.example:{}/v1/x", api_addr.port());
+        let routed = |proxy: &str| {
+            EdgeHttpClient::with_trust_store(Arc::clone(&names), Some(cert.pem().into()), false, None)
+                .routed(Some(proxy), None)
+        };
+        let c = routed("p");
+        let r = c.send(request(&url)).await.unwrap();
+        assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("CONNECT api.example:{} HTTP/1.1", api_addr.port())]
+        );
+        let e = routed("missing").send(request(&url)).await.unwrap_err();
+        assert!(
+            matches!(&e, HttpError::Connect(m) if m.contains("missing")),
+            "{e:?}"
+        );
+        proxy_task.abort();
+        // The API by its address: reachable directly, as an unrouted control request shows, so
+        // a fallback to a direct connection would reach it.
+        let by_ip = format!("https://127.0.0.1:{}/v1/x", api_addr.port());
+        let direct = EdgeHttpClient::with_trust_store(
+            Arc::new(UpstreamNames::detached()),
+            Some(cert.pem().into()),
+            false,
+            None,
+        );
+        let before = accepts.load(SeqCst);
+        let r = direct.send(request(&by_ip)).await.unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            accepts.load(SeqCst),
+            before + 1,
+            "the control request reached the API"
+        );
+        let before = accepts.load(SeqCst);
+        let fresh = routed("p");
+        assert!(fresh.send(request(&by_ip)).await.is_err(), "proxy offline");
+        assert!(fresh.send(request(&url)).await.is_err(), "proxy offline");
+        assert_eq!(accepts.load(SeqCst), before, "nothing connected directly");
     }
 }

@@ -73,7 +73,7 @@ pub mod metrics;
 pub mod misp;
 pub mod pending;
 pub mod presets;
-mod proxy;
+pub(crate) mod proxy;
 pub mod purge;
 pub mod rebuild;
 pub mod retention;

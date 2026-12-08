@@ -269,3 +269,114 @@ async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation()
         .expect("an answer");
     assert_eq!(relay.tunnels().len(), tunnels, "a direct server isn't routed");
 }
+
+/// #66: an HTTP lookup provider tunnels through its own HTTP proxy by name, core never
+/// resolving the API's host, with the proxy's credentials as they are now: a rotated password
+/// gives it a new client, and its next request authenticates with the new one. With the proxy
+/// offline its lookups fail and nothing reaches the API directly. Its route has provenance:
+/// inherited (direct), explicit direct, or a named proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http_provider_tunnels_through_its_own_proxy_by_name() {
+    let api = TestServer::start(&["api.example"], |_| Reply::ok(r#"{"risk": 9}"#)).await;
+    let http = Proxy::start(Kind::Http).await;
+    http.require_basic("api-user", "pw-1");
+    let mut feed_http = api.http_options();
+    // Core has no address for the API: only the proxy can reach it, by name.
+    feed_http.resolve.clear();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions { feed_http, ..options() },
+    )
+    .await;
+    c.state.clock.pin(true);
+    send(&c, Method::PUT, "/secrets/api_pw", json!({"value": "pw-1"})).await;
+    send(&c, Method::POST, "/proxies", json!({"id": "api-relay", "name": "API relay", "protocol": "http",
+        "address": http.addr.to_string(),
+        "authentication": {"username": "api-user", "password_secret": "${secret:api_pw}"}}))
+    .await;
+    let body = |proxy: Option<Value>| {
+        let mut b = json!({"id": "api", "name": "API", "module": "http_json",
+            "config": {"url": format!("https://api.example:{}/{{domain}}", api.addr.port()),
+                       "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+            "recheck": {"enabled": false}});
+        if let Some(p) = proxy {
+            b["proxy"] = p;
+        }
+        b
+    };
+    send(&c, Method::POST, "/lookup-providers", body(None)).await;
+    let (_, v) = get(&c, "/lookup-providers/api/resolved").await;
+    assert_eq!(v["effective"]["proxy"], Value::Null, "{v}");
+    assert_eq!(v["provenance"]["proxy"]["source"], "default", "inherited: {v}");
+    send(&c, Method::PUT, "/lookup-providers/api", body(Some(Value::Null))).await;
+    let (_, v) = get(&c, "/lookup-providers/api/resolved").await;
+    assert_eq!(v["provenance"]["proxy"]["source"], "override", "explicit direct: {v}");
+    send(&c, Method::PUT, "/lookup-providers/api", body(Some(json!("api-relay")))).await;
+    let (_, v) = get(&c, "/lookup-providers/api/resolved").await;
+    assert_eq!(v["effective"]["proxy"], "api-relay", "{v}");
+    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+
+    let client = c.state.lookups.client("api").expect("core runs the provider");
+    let a = client.lookup_async("bad.example", AsyncOptions::default()).await;
+    assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+    assert_eq!(api.seen().len(), 1, "the API answered through the proxy");
+    assert_eq!(http.tunnels(), [format!("api.example:{}", api.addr.port())], "by name, never an address");
+    assert_eq!(http.auths(), [basic("api-user", "pw-1")]);
+
+    // A rotation: the proxy takes the new password only, and the provider's next request sends it.
+    http.require_basic("api-user", "pw-2");
+    send(&c, Method::PUT, "/secrets/api_pw", json!({"value": "pw-2"})).await;
+    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    let a = client.lookup_async("rotated.example", AsyncOptions::default()).await;
+    assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+    assert_eq!(http.auths().last(), Some(&basic("api-user", "pw-2")));
+
+    // Its proxy goes offline: the lookup fails, and nothing reaches the API directly.
+    http.offline().await;
+    let before = api.seen().len();
+    let a = client.lookup_async("other.example", AsyncOptions::default()).await;
+    assert!(!matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+    assert_eq!(api.seen().len(), before, "nothing reached the API directly");
+}
+
+/// #66: a direct HTTP provider with its own DNS group resolves the API's host through that
+/// group's member, dialed through the group's proxy; nothing else knows the host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_http_provider_resolves_through_its_dns_group() {
+    let api = TestServer::start(&["api.example"], |_| Reply::ok(r#"{"risk": 9}"#)).await;
+    let (member, member_ca) = doh("names.example").await;
+    let socks = Proxy::start(Kind::Socks5).await;
+    let mut feed_http = api.http_options();
+    feed_http.resolve.clear();
+    feed_http.test_dns_port = api.addr.port();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions { feed_http, ..options() },
+    )
+    .await;
+    c.state.clock.pin(true);
+    send(&c, Method::POST, "/trust-stores", json!({"id": "member-ca", "name": "Member CA", "pem": member_ca})).await;
+    send(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "socks5",
+        "address": socks.addr.to_string()}))
+    .await;
+    put_entity(&c, "upstreams", "n1", json!({"id": "n1", "name": "n1", "protocol": "doh", "ip": member.addr.ip(),
+        "port": member.addr.port(), "tls_host": "names.example", "path": "/dns-query", "trust_store": "member-ca",
+        "operator": "names"}))
+    .await;
+    put_entity(&c, "upstream-groups", "names", json!({"id": "names", "name": "Names", "upstreams": ["n1"],
+        "proxy": "relay"}))
+    .await;
+    send(&c, Method::POST, "/lookup-providers", json!({"id": "api", "name": "API", "module": "http_json",
+        "dns_group": "names",
+        "config": {"url": format!("https://api.example:{}/{{domain}}", api.addr.port()),
+                   "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+        "recheck": {"enabled": false}}))
+    .await;
+    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    let client = c.state.lookups.client("api").expect("core runs the provider");
+    let a = client.lookup_async("bad.example", AsyncOptions::default()).await;
+    assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+    assert!(asked(&member, "api.example") >= 1, "its group resolved the host");
+    assert!(socks.tunnels().contains(&member.addr.to_string()), "{:?}", socks.tunnels());
+    assert_eq!(api.seen().len(), 1);
+}

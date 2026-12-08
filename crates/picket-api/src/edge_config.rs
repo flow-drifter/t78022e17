@@ -922,6 +922,15 @@ pub struct LookupProviderConfig {
     /// With `trust_store`: Mozilla's roots are trusted too (the store's `mozilla_roots`, #73).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mozilla_roots: bool,
+    /// HTTP modules: an id in [`EdgeConfig::proxies`] the provider's HTTPS requests tunnel
+    /// through, destination names resolved by the proxy (#66); `None` for direct. Independent
+    /// of `dns_group`'s route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// HTTP modules: the upstream group its host names resolve through when it connects
+    /// directly (#66); `None`: the edge's default (the default profile's group).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_group: Option<String>,
     #[serde(flatten)]
     pub settings: LookupSettings,
 }
