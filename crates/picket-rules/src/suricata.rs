@@ -10,11 +10,11 @@
 //!   ends (`bsize` equal to its length, `startswith` with `endswith`, `depth` equal to its length,
 //!   `isdataat:!1,relative`) is the exact name (an address there is an `ip` indicator);
 //!   `dotprefix` with `.name` and an end anchor is the name and its subdomains; `.name` with an
-//!   end anchor is its subdomains only; a whole domain under a larger `bsize` (the rule matches
-//!   names around it) is the domain and its subdomains; any other content is an escaped
-//!   `/regex/` rule, and a `pcre` its own regex (when Go's syntax takes it). A `CN=` content is
-//!   the name after it; a certificate subject content that is just a domain is the domain and
-//!   its subdomains.
+//!   end anchor is its subdomains only; a whole domain with an end anchor, or under a larger
+//!   `bsize` (the rule matches names around it), is the domain and its subdomains; any other
+//!   content is an escaped `/regex/` rule, and a `pcre` its own regex (when Go's syntax takes
+//!   it). A `CN=` content is the name after it; a certificate subject content that is just a
+//!   domain is the domain and its subdomains.
 //! - **Several name conditions.** Contents and a `pcre` anchored at the end (`…$/`) on the name
 //!   are the `pcre`'s regex: the contents are its prefilters. A `.domain` content with an end
 //!   anchor and only negated contents beside it (`content:!"www"`) is the domain as above: the
@@ -422,6 +422,9 @@ fn name_content(text: &str, start: bool, end: bool, dotprefix: bool, strict: boo
                 Err(_) => exact(text, DomainsAs::Exact, strict),
             },
             (false, true, Some(base)) => exact(&format!("*.{base}"), DomainsAs::Exact, strict),
+            // A whole domain at the end: the domain and its subdomains, not every name ending in
+            // its text (`/panhardware\.com$/` would also block `oakspanhardware.com`).
+            (false, true, None) if is_domain(text) => exact(text, DomainsAs::Subdomains, strict),
             (false, true, None) => regex_items(&format!("{}$", escape(text)), strict),
             (true, false, _) => regex_items(&format!("^{}", escape(text)), strict),
             (false, false, _) => regex_items(&escape(text), strict),
@@ -686,9 +689,15 @@ mod tests {
 
     #[test]
     fn regexes() {
+        // A whole domain at the end: the domain and its subdomains.
         assert_eq!(
-            regex(&rule(DNS, "dns.query; content:\"bad.example\"; endswith;")),
-            "/bad\\.example$/"
+            name(&rule(DNS, "dns.query; content:\"panhardware.com\"; endswith;")),
+            ("com.panhardware".into(), Flags::B_EXACT | Flags::B_SUBS)
+        );
+        // Text that isn't a whole domain: names ending in it.
+        assert_eq!(
+            regex(&rule(DNS, "dns.query; content:\"-cdn\"; endswith;")),
+            "/-cdn$/"
         );
         assert_eq!(
             regex(&rule(DNS, "dns.query; content:\"bad.example\"; startswith;")),
