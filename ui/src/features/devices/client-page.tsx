@@ -206,9 +206,9 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
           open={confirming}
           onOpenChange={setConfirming}
           title={`Delete the client entry ${saved.name}?`}
-          effect="The devices it names follow the default profile once edges apply the change. Rules that match the client's name or tags stop matching them."
+          effect={`The devices it names fall through to another entry or the default profile once edges apply the change. Rules that match the client's name or tags stop matching them.${gone && !gone.complete ? " Not every seen device was read, so more may change than are listed." : ""}`}
           consumers={consumers}
-          none="No device seen in the retained query log is named by this entry."
+          none="No device seen in the last 3 days changes protection."
           confirmLabel="Delete client"
           destructive
           onConfirm={() => {
