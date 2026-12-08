@@ -1751,6 +1751,11 @@
       },
       "BundleDef": {
         "properties": {
+          "description": {
+            "default": "",
+            "description": "What the bundle is for, in plain text: at most 500 characters, no control characters.\nEmpty for none.",
+            "type": "string"
+          },
           "feeds": {
             "default": [],
             "items": {

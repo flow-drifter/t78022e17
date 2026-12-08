@@ -18,7 +18,7 @@ function core(extra: Route[] = []) {
   const base = mockApi().fixtures;
   const items = (base["/bundles"] as { items: Rec[] }).items;
   const status = base["/bundles/block-common/status"] as Rec;
-  const spare = { ...items.find((b) => b.id === "block-common"), id: "spare", name: "Spare blocks", system: false, feeds: [{ feed: "manual-block" }] };
+  const spare = { ...items.find((b) => b.id === "block-common"), id: "spare", name: "Spare blocks", description: "Blocks kept for a later trial", system: false, feeds: [{ feed: "manual-block" }] };
   const bundles = entityStore("bundles", [...items, spare]);
   const profiles = entityStore("profiles", (base["/profiles"] as { items: Rec[] }).items);
   const api = mockApi([
@@ -44,6 +44,7 @@ describe("the bundle collection", () => {
     expect(row("Common blocks")).toHaveTextContent("Block");
     await waitFor(() => expect(within(row("Common blocks")).getAllByRole("link", { name: "default" })[0]).toHaveAttribute("href", "/profiles/default"), T);
     expect(row("Spare blocks")).toHaveTextContent("No profile: changes no reply");
+    expect(row("Spare blocks")).toHaveTextContent("Blocks kept for a later trial");
     expect(row("Lookup exclusions")).toHaveTextContent("Lookup providers' scope");
     expect(row("Common warninglist")).toHaveTextContent("Safety checks");
     expect(row("Common IDS rules")).toHaveTextContent("IDS");
@@ -127,6 +128,21 @@ describe("a bundle's page", () => {
 });
 
 describe("a bundle's settings", () => {
+  it("shows the bundle's description on its page and saves a new one with its name (#315)", async () => {
+    const user = userEvent.setup();
+    const { calls, bundles } = core();
+    renderApp("/bundles/spare?tab=settings");
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    expect(screen.getAllByText("Blocks kept for a later trial").length).toBeGreaterThan(0);
+    const box = screen.getByLabelText("Description");
+    expect(box).toHaveValue("Blocks kept for a later trial");
+    await user.clear(box);
+    await user.type(box, "Ads seen on the TV");
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(bundles.get("spare")).toMatchObject({ name: "Spare blocks", description: "Ads seen on the TV" });
+  });
+
   it("shows only what applies to the bundle's purpose", async () => {
     core();
     const first = renderApp("/bundles/allow-common?tab=settings");

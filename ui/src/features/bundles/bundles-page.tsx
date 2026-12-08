@@ -55,6 +55,7 @@ function columns(statusOf: Map<string, BundleStatus> | null, profiles: ProfileDe
             {b.system && <StatusBadge title="Picket made this bundle and needs it. It can be edited, not deleted.">System</StatusBadge>}
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(b.id ?? "")}</span>
+          {b.description && <SafeText className="max-w-prose text-small text-muted-foreground">{b.description}</SafeText>}
         </span>
       ),
     },

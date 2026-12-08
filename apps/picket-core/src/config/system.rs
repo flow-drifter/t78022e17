@@ -88,17 +88,33 @@ fn system_feeds() -> Vec<(FeedDef, &'static str)> {
 }
 
 fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef {
-    let name = match id {
-        "lookup-exclude" => "Lookup exclusions",
-        "allow-common" => "Common allows",
-        "block-common" => "Common blocks",
-        "warn-common" => "Common warninglist",
-        "ids-common" => "Common IDS rules",
-        other => other,
+    let (name, description) = match id {
+        "lookup-exclude" => (
+            "Lookup exclusions",
+            "Names to keep from lookup providers: exclude it in a provider's scope and these names are never sent to that provider. It never blocks or allows. Starts with the Lookup exclusions feed's local names (local, lan, arpa, home.arpa).",
+        ),
+        "allow-common" => (
+            "Common allows",
+            "Names answered even when a block bundle lists them, for the profiles that allow with it. Starts with the Manual allow feed.",
+        ),
+        "block-common" => (
+            "Common blocks",
+            "Names blocked for the profiles that block with it. Starts with the Manual block feed and the Canaries feed, which asks browsers not to turn on their own encrypted DNS by themselves, and Apple devices not to use iCloud Private Relay.",
+        ),
+        "warn-common" => (
+            "Common warninglist",
+            "Well-known names that block lists must not catch: by default, security feeds are checked against it in list safety checks. Reference data on core only: it never blocks, allows or raises alerts itself, and edges never get it. Starts with the Manual warn feed.",
+        ),
+        "ids-common" => (
+            "Common IDS rules",
+            "A Suricata rules file for a firewall's IDS, built from its Suricata feeds and served at /lists/ids-common.rules. It never blocks or allows, and edges never get it.",
+        ),
+        other => (other, ""),
     };
     BundleDef {
         id: id.into(),
         name: name.into(),
+        description: description.into(),
         purpose,
         feeds: feeds
             .iter()
@@ -219,6 +235,10 @@ mod tests {
             .collect();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(m.bundles["block-common"].feeds.len(), 2);
+        // Each says what it is for (#315).
+        for (id, ..) in SYSTEM_BUNDLES {
+            assert!(!m.bundles[*id].description.is_empty(), "{id}");
+        }
         assert_eq!(m.upstream_groups[CLOUDFLARE_GROUP].upstreams.len(), 5);
         // Its members come from the `cloudflare` group preset, owned by the group (#12).
         let member = &m.upstreams["cloudflare--dot-v6a"];

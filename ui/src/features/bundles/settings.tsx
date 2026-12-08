@@ -17,6 +17,7 @@ export type BundleForm = ListsFormApi<"bundles">;
 
 export const BUNDLE_LABELS: Record<string, string> = {
   name: "Name",
+  description: "Description",
   id: "Id",
   purpose: "Purpose",
   feeds: "Feeds",
@@ -55,7 +56,15 @@ function specs(v: BundleDef): Record<"purpose" | "cap" | "shard", SettingSpec> {
   };
 }
 
-/** Name, id (while creating) and purpose. */
+const DESCRIPTION: SettingSpec = {
+  path: "description",
+  label: BUNDLE_LABELS.description ?? "Description",
+  own: true,
+  help: "What this bundle is for, shown beside its name. Plain text, at most 500 characters. Optional.",
+  control: { kind: "text", placeholder: "Blocks ads and trackers on the children's devices" },
+};
+
+/** Name, description, id (while creating) and purpose. */
 export function BundleBasics({ api }: { api: BundleForm }) {
   const s = specs(api.v);
   return (
@@ -65,6 +74,7 @@ export function BundleBasics({ api }: { api: BundleForm }) {
       ) : (
         <Setting api={api} spec={{ path: "name", label: "Name", own: true, help: "What people call the bundle. Its id never changes.", control: { kind: "text" } }} />
       )}
+      <Setting api={api} spec={DESCRIPTION} />
       <Setting api={api} spec={s.purpose} />
     </FormSection>
   );

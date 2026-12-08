@@ -1280,6 +1280,9 @@ pub struct BundleFeed {
 pub struct BundleDef {
     pub id: String,
     pub name: String,
+    /// What the bundle is for, in plain text: at most 500 characters, no control characters.
+    /// Empty for none.
+    pub description: String,
     pub purpose: BundlePurpose,
     pub feeds: Vec<BundleFeed>,
     /// Keys per shard; 0 = one shard.
@@ -1296,6 +1299,7 @@ impl Default for BundleDef {
         Self {
             id: String::new(),
             name: String::new(),
+            description: String::new(),
             purpose: BundlePurpose::Block,
             feeds: vec![],
             max_shard_keys: 1_000_000,
