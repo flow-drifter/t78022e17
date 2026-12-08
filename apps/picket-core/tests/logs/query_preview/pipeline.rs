@@ -67,7 +67,7 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
         json!({"id":"sample","name":"Sample","upstreams":["loopback"]}),
     )
     .await;
-    put_entity(&c,"lookup-providers","reputation",json!({"id":"reputation","name":"Reputation","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"pointer":"/risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
+    put_entity(&c,"lookup-providers","reputation",json!({"id":"reputation","name":"Reputation","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"path":"$.risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
     save(&c, &format!("{RULES}||192.0.2.88^\n||rewrite.preview.demo^$dnsrewrite=192.0.2.70\n||rewrite.preview.demo^$dnsrewrite=2001:db8::70\n||negative.preview.demo^$dnsrewrite=NXDOMAIN\n")).await;
     for id in [
         "preview-profile",

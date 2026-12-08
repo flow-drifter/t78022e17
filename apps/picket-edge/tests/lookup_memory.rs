@@ -81,7 +81,7 @@ fn dns_config() -> Value {
 
 fn http_config(port: u16) -> Value {
     json!({"url": format!("https://127.0.0.1:{port}/v1/{{domain}}"),
-        "verdict": {"pointer": "/risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}})
+        "verdict": {"path": "$.risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}})
 }
 
 /// A config listing `listed` providers and attaching `attached` of them `before_answer` to one profile.

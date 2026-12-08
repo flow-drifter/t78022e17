@@ -6,7 +6,7 @@ Reads a verdict from a JSON API (providers.md §5 `http_json`).
 {"method": "GET",
  "url": "https://api.example.net/v1/domain/{domain}",
  "headers": {"Authorization": "Bearer ${secret:key}"},
- "verdict": {"pointer": "/risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}}
+ "verdict": {"path": "$.risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}}
 ```
 
 - `method`: `GET` (default) or `POST` (no body).
@@ -15,16 +15,21 @@ Reads a verdict from a JSON API (providers.md §5 `http_json`).
 - `headers`: at most 32; values may reference secrets as `${secret:name}`, resolved by the
   `LookupClient` just before the call. `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`,
   `Upgrade` and `TE` belong to the client. `Accept: application/json` is added unless set.
-- `verdict.pointer`: a JSON Pointer (RFC 6901). `block_if` (checked first) and `clean_if`: a
+- `verdict.path`: a JSONPath query (RFC 9535, through the shared `picket_lookup::json_match`), e.g.
+  `$.risk_score` or `$.categories[*]`; at most 512 bytes, one descendant segment (`..`), three
+  union commas, brackets nested at most four deep and no `$` inside a filter (see `json_match`
+  for why). The regex functions `match()` and `search()` aren't built in. `block_if` (checked first) and `clean_if`: a
   numeric comparison (`<`, `<=`, `>`, `>=`, `==`, `!=` against a JSON number), string equality
-  (`== "malicious"`, `!= "ok"`) or boolean equality (`== true`). A value of another type never
+  (`== "malicious"`, `!= "ok"`) or boolean equality (`== true`). A comparison holds when **any**
+  value the path selects passes it, so `{"path": "$.categories[*]", "block_if": "== \"malware\""}`
+  blocks an answer whose `categories` list holds `"malware"`. A value of another type never
   matches. At least one of the two must be set.
-- A Block's reason is the pointer and the `block_if` text (`/risk_score >= 7.0`); its score is the
-  value when it is a number. The detail is `None`.
+- A Block's reason is the path and the `block_if` text (`$.risk_score >= 7.0`); its score is the
+  first value that passed `block_if`, when it is a number. The detail is `None`.
 
 | Answer | Result |
 |---|---|
-| 200 | Parsed. A missing pointer or no matching comparison → Unknown; a body that isn't JSON → `Failed` |
+| 200 | Parsed. A path that selects nothing or no matching comparison → Unknown; a body that isn't JSON → `Failed` |
 | 404 | Unknown |
 | 429 | `Rejected` with `Retry-After` (seconds or an HTTP date; none or unreadable → `None`): the provider pauses |
 | 5xx, a timeout, a transport error, a body over 256 KiB | `Failed` (counts against health) |

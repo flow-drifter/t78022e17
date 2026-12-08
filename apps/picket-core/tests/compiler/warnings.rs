@@ -403,7 +403,7 @@ async fn the_configuration_view_says_why_a_new_object_waits() {
         "lookup-providers",
         "lp",
         json!({"id": "lp", "name": "lp", "module": "http_json",
-            "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+            "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
             "recheck": {"enabled": false}}),
     )
     .await;

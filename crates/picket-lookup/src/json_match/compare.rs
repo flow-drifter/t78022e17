@@ -1,6 +1,6 @@
-//! `block_if` / `clean_if` comparisons (providers.md §5 `http_json`): numeric comparisons
-//! (`>= 7.0`, `< 4.0`, …) and string equality (`== "malicious"`). Booleans compare by equality
-//! too (`== true`). A value of another type than the operand never matches.
+//! Comparisons (`>= 7.0`, `< 4.0`, `== "malicious"`) for [`super::Condition`] and `http_json`'s
+//! `block_if` / `clean_if` (providers.md §5): numeric comparisons and string equality. Booleans
+//! compare by equality too (`== true`). A value of another type than the operand never matches.
 
 use std::fmt;
 

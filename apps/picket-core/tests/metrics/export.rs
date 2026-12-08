@@ -516,7 +516,7 @@ struct Ids {
 
 fn http_provider(id: &str) -> Value {
     json!({"id": id, "name": id, "module": "http_json",
-           "config": {"url": "https://lookup.invalid/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+           "config": {"url": "https://lookup.invalid/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
            "recheck": {"enabled": false}})
 }
 

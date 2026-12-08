@@ -130,7 +130,7 @@ async fn the_real_edge_activates_a_published_verdict_set_and_answers_from_it() {
         .apply(
             EntityKind::LookupProvider,
             Op::Create(json!({"id": "q9", "name": "Q9", "module": "http_json",
-                "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+                "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
                 "recheck": {"enabled": false}})),
             Actor::cli(),
             None,
@@ -431,7 +431,7 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
         .apply(
             EntityKind::LookupProvider,
             Op::Create(json!({"id": "q9", "name": "Q9", "module": "http_json",
-                "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+                "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
                 "recheck": {"enabled": false}})),
             Actor::cli(),
             None,

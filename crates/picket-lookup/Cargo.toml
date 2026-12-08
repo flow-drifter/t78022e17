@@ -22,6 +22,8 @@ async-trait.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# `json_match`: JSONPath queries for `http_json` verdicts
+serde_json_path.workspace = true
 schemars.workspace = true
 tokio.workspace = true
 # the edge's RAM tier: S3-FIFO with a byte weigher (edge.md §10)

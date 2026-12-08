@@ -1,13 +1,14 @@
 //! `http_json` (providers.md §5): reads a verdict from a JSON API.
 //!
 //! Config: `{method, url: "https://api.example.net/v1/domain/{domain}", headers: {"Authorization":
-//! "Bearer ${secret:key}"}, verdict: {pointer: "/risk_score", block_if: ">= 7.0", clean_if: "<
-//! 4.0"}}`. `pointer` is a JSON Pointer (RFC 6901); comparisons are numeric or string equality
-//! (booleans by equality too), and `block_if` is checked first. Redirects aren't followed.
+//! "Bearer ${secret:key}"}, verdict: {path: "$.risk_score", block_if: ">= 7.0", clean_if: "<
+//! 4.0"}}`. `path` is a JSONPath query ([`crate::json_match`]); a comparison holds when any value
+//! the path selects passes it. Comparisons are numeric or string equality (booleans by equality
+//! too), and `block_if` is checked first. Redirects aren't followed.
 //!
 //! | Answer | Result |
 //! |---|---|
-//! | 200 | Parsed. A missing pointer or no matching comparison → Unknown; a body that isn't JSON → `Failed`. |
+//! | 200 | Parsed. A path that selects nothing or no matching comparison → Unknown; a body that isn't JSON → `Failed`. |
 //! | 404 | Unknown |
 //! | 429 | `Rejected`, with its `Retry-After` in seconds or as an HTTP date (none or unreadable: `None`) |
 //! | 5xx, a timeout or a transport error | `Failed` (counts against health) |
@@ -15,8 +16,6 @@
 //!
 //! The detail is `None`. Error messages never quote the URL, headers or body.
 
-pub mod compare;
-pub mod pointer;
 pub mod retry_after;
 
 use std::collections::BTreeMap;
@@ -36,8 +35,7 @@ use serde_json::Value;
 use crate::ctx::{HttpError, HttpRequest, HttpResponse, LookupCtx};
 use crate::module::{Answer, LookupError, LookupModule, Verdict};
 
-pub use compare::{CompareError, Comparison};
-pub use pointer::{JsonPointer, PointerError};
+use crate::json_match::{Comparison, Condition, JsonPath};
 
 /// The module id.
 pub const ID: &str = "http_json";
@@ -106,8 +104,10 @@ pub struct RawConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RawVerdict {
-    /// A JSON Pointer (RFC 6901) to the value compared, e.g. `/risk_score`.
-    pub pointer: String,
+    /// A JSONPath query (RFC 9535) selecting the values compared, e.g. `$.risk_score` or
+    /// `$.categories[*]`; a comparison holds when any selected value passes it.
+    #[schemars(length(max = 512))]
+    pub path: String,
     /// Checked first: e.g. `>= 7.0` or `== "malicious"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_if: Option<String>,
@@ -137,10 +137,9 @@ pub struct Config {
     method: Method,
     url: String,
     headers: Arc<HeaderMap>,
-    pointer: JsonPointer,
-    block_if: Option<Comparison>,
-    clean_if: Option<Comparison>,
-    /// A Block's reason: the pointer and the `block_if` text.
+    block_if: Option<Condition>,
+    clean_if: Option<Condition>,
+    /// A Block's reason: the path and the `block_if` text.
     reason: String,
 }
 
@@ -151,7 +150,6 @@ impl std::fmt::Debug for Config {
                 .field("method", &self.method)
                 .field("url", &template_for_logs(&self.url))
                 .field("headers", &crate::header_names(&self.headers))
-                .field("pointer", &self.pointer)
                 .field("block_if", &self.block_if)
                 .field("clean_if", &self.clean_if)
                 .finish_non_exhaustive()
@@ -228,11 +226,17 @@ impl TryFrom<RawConfig> for Config {
         if !headers.contains_key(ACCEPT) {
             headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         }
-        let pointer =
-            JsonPointer::parse(&raw.verdict.pointer).map_err(|e| err(format!("verdict.pointer: {e}")))?;
-        let parse = |field: &str, s: &Option<String>| -> Result<Option<Comparison>, ConfigError> {
+        let path = JsonPath::parse(&raw.verdict.path).map_err(|e| err(format!("verdict.path: {e}")))?;
+        let parse = |field: &str, s: &Option<String>| -> Result<Option<Condition>, ConfigError> {
             s.as_deref()
-                .map(|t| Comparison::parse(t).map_err(|e| err(format!("verdict.{field}: {e}"))))
+                .map(|t| {
+                    Comparison::parse(t)
+                        .map(|is| Condition {
+                            path: path.clone(),
+                            is: Some(is),
+                        })
+                        .map_err(|e| err(format!("verdict.{field}: {e}")))
+                })
                 .transpose()
         };
         let block_if = parse("block_if", &raw.verdict.block_if)?;
@@ -240,18 +244,17 @@ impl TryFrom<RawConfig> for Config {
         if block_if.is_none() && clean_if.is_none() {
             return Err(err("verdict: set block_if, clean_if or both"));
         }
-        // The pointer and the comparison as written, untrimmed: the client redacts the reason, and
+        // The path and the comparison as written, untrimmed: the client redacts the reason, and
         // a secret resolved into `block_if` with its own surrounding spaces must stay whole for
         // that (README §2 "Secrets"; review round 2, CR7).
         let reason = match &raw.verdict.block_if {
-            Some(b) => format!("{} {b}", raw.verdict.pointer),
+            Some(b) => format!("{} {b}", raw.verdict.path),
             None => String::new(),
         };
         Ok(Self {
             method: raw.method,
             url: raw.url,
             headers: Arc::new(headers),
-            pointer,
             block_if,
             clean_if,
             reason,
@@ -322,12 +325,7 @@ impl Config {
 
     /// The verdict a JSON document gives (providers.md §5 `http_json`, 200 row).
     pub fn decide(&self, doc: &Value) -> Verdict {
-        let Some(v) = self.pointer.resolve(doc) else {
-            return Verdict::Unknown;
-        };
-        if let Some(b) = &self.block_if
-            && b.matches(v)
-        {
+        if let Some(v) = self.block_if.as_ref().and_then(|b| b.first(doc)) {
             let score = v
                 .as_f64()
                 .filter(|_| v.is_number())
@@ -338,9 +336,7 @@ impl Config {
                 reason: self.reason.clone(),
             };
         }
-        if let Some(c) = &self.clean_if
-            && c.matches(v)
-        {
+        if self.clean_if.as_ref().is_some_and(|c| c.holds(doc)) {
             return Verdict::Clean;
         }
         Verdict::Unknown

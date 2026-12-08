@@ -631,7 +631,7 @@ mod tests {
             "d1": provider("dns", serde_json::json!({"transport": "udp", "servers": [{"ip": "127.0.0.1", "port": 9}],
                 "qtype": "A", "rules": [{"id": "b", "when": {"ede": [15]}, "verdict": "block"}]})),
             "h1": provider("http_json", serde_json::json!({"url": format!("https://127.0.0.1:{port}/v1/{{domain}}"),
-                "verdict": {"pointer": "/risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}})),
+                "verdict": {"path": "$.risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}})),
         });
         let registry = Arc::new(Registry::builtin());
         let (logs, _rx) = LogProducer::new("b".into(), Arc::default());

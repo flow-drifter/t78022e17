@@ -397,7 +397,7 @@ mod tests {
             json!({"url": "https://github.com/o/r/blob/main/list.txt", "owner": "o", "token": ""}),
             json!({"transport": "dot", "servers": [{"ip": "9.9.9.9", "tls_host": "dns.quad9.net"}],
                    "self_test": {"name": "isitblocked.org", "expect": "block", "cron": "0 * * * *"}}),
-            json!({"verdict": {"pointer": "/risk_score", "block_if": ">= 7.0"}, "min_risk_score": 7.0}),
+            json!({"verdict": {"path": "$.risk_score", "block_if": ">= 7.0"}, "min_risk_score": 7.0}),
         ] {
             assert_eq!(find_literal(&v), None, "{v}");
         }

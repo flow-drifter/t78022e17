@@ -342,7 +342,7 @@ async fn preview_has_no_provider_upstream_grant_log_metrics_or_config_side_effec
     let mut registry = Registry::builtin();
     registry.insert(module.clone());
     c.state.lookups.set_registry(&c.state, registry).await;
-    put_entity(&c,"lookup-providers","preview-provider",json!({"id":"preview-provider","name":"Preview provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"pointer":"/risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
+    put_entity(&c,"lookup-providers","preview-provider",json!({"id":"preview-provider","name":"Preview provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"path":"$.risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
     let mut p = profile();
     p["lookup_providers"] = json!([{"provider":"preview-provider","timing":"before_answer"}]);
     p["firewall"] = json!({"add_entries":true,"confirm_before_answer":true,"grace_s":120});
@@ -1171,7 +1171,7 @@ async fn provider_scopes_short_circuit_and_provider_verdicts_precede_sample_fail
         json!({"id":"unbuilt-preview-scope","name":"Unbuilt scope","purpose":"lookup_scope","feeds":[]}),
     )
     .await;
-    put_entity(&c,"lookup-providers","preview-scope-provider",json!({"id":"preview-scope-provider","name":"Scope provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"pointer":"/risk","block_if":">= 7"}},"scope":{"include_bundles":["unbuilt-preview-scope"]},"recheck":{"enabled":false}})).await;
+    put_entity(&c,"lookup-providers","preview-scope-provider",json!({"id":"preview-scope-provider","name":"Scope provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"path":"$.risk","block_if":">= 7"}},"scope":{"include_bundles":["unbuilt-preview-scope"]},"recheck":{"enabled":false}})).await;
     let mut p = profile();
     p["lookup_providers"] = json!([{"provider":"preview-scope-provider","timing":"before_answer"}]);
     put_entity(&c, "profiles", "preview-profile", p.clone()).await;
@@ -1463,7 +1463,7 @@ async fn client_membership_changes_keep_the_querying_device_fixed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proposed_previews_honor_key_bound_edge_lookup_capabilities() {
     let (c, edge) = setup().await;
-    put_entity(&c,"lookup-providers","preview-provider",json!({"id":"preview-provider","name":"Preview provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"pointer":"/risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
+    put_entity(&c,"lookup-providers","preview-provider",json!({"id":"preview-provider","name":"Preview provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"path":"$.risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
     common::settled(&c).await;
     let mut p = profile();
     p["lookup_providers"] = json!([{"provider":"preview-provider","timing":"before_answer"}]);

@@ -30,7 +30,7 @@ fn plain() -> Option<Value> {
 fn provider(id: &str, secret: &str) -> Value {
     json!({"id": id, "name": id, "module": "http_json",
         "config": {"url": "https://lookup.example/{domain}", "headers": {"X-Token": format!("${{secret:{secret}}}")},
-                   "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+                   "verdict": {"path": "$.risk", "block_if": ">= 7"}},
         "recheck": {"enabled": false}})
 }
 

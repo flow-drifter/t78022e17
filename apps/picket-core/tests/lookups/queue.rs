@@ -420,7 +420,7 @@ async fn two_providers_from_one_module_keep_their_own_caches() {
         vec![
             http_json(json!({})),
             http_json(json!({"id": "am", "name": "AM",
-                "config": {"url": "https://other.example/v1/{domain}", "verdict": {"pointer": "/score", "block_if": ">= 9"}}})),
+                "config": {"url": "https://other.example/v1/{domain}", "verdict": {"path": "$.score", "block_if": ">= 9"}}})),
         ],
         json!({"id": "kids", "name": "Kids", "lookup_providers": [
             {"provider": "q9", "timing": "after_answer"}, {"provider": "am", "timing": "after_answer"}]}),

@@ -1228,7 +1228,7 @@ async fn sync_lookup_blocks_raise_category_blocked_per_traffic_alerts_lookup_pro
             "lookup-providers",
             id,
             json!({"id": id, "name": id, "module": "http_json", "category": category,
-                   "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+                   "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
                    "recheck": {"enabled": false}}),
         )
         .await;

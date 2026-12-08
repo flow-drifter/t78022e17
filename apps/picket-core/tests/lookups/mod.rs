@@ -75,7 +75,7 @@ fn counter(c: &Core, name: &str, labels: &[(&str, &str)]) -> f64 {
 
 fn http_json(extra: Value) -> Value {
     let mut v = json!({"id": "q9", "name": "Q9", "module": "http_json",
-        "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+        "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
         "recheck": {"enabled": false}});
     if let (Value::Object(m), Value::Object(e)) = (&mut v, extra) {
         m.extend(e);
@@ -249,7 +249,7 @@ fn recording() -> (Arc<ScriptedModule>, CallLog) {
 /// An `http_json` provider `id` whose config URL names it.
 fn named_provider(id: &str, extra: Value) -> Value {
     let mut v = http_json(json!({"id": id, "name": id.to_uppercase(),
-        "config": {"url": format!("https://{id}.example/{{domain}}"), "verdict": {"pointer": "/risk", "block_if": ">= 7"}}}));
+        "config": {"url": format!("https://{id}.example/{{domain}}"), "verdict": {"path": "$.risk", "block_if": ">= 7"}}}));
     if let (Value::Object(m), Value::Object(e)) = (&mut v, extra) {
         m.extend(e);
     }

@@ -243,7 +243,7 @@ async fn clean_window_including_verdict_set_heads_raises_nothing() {
             "id": "q9",
             "name": "Q9",
             "module": "http_json",
-            "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+            "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
             "cache": {"clean_ttl_s": 86400, "block_ttl_s": 86400},
             "recheck": {"enabled": false}
         }),
@@ -486,7 +486,7 @@ async fn indeterminate_only_window_raises_nothing_and_counts_separately() {
             "id": "q9",
             "name": "Q9",
             "module": "http_json",
-            "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+            "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
             "cache": {"clean_ttl_s": 86400, "block_ttl_s": 86400},
             "recheck": {"enabled": false}
         }),
@@ -932,7 +932,7 @@ async fn failed_revert_keeps_open_after_degraded_classifies_mixed_state_and_pins
             "id": "q9",
             "name": "Q9",
             "module": "http_json",
-            "config": {"url": "https://lookup.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+            "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
             "cache": {"clean_ttl_s": 86400, "block_ttl_s": 86400},
             "recheck": {"enabled": false}
         }),
