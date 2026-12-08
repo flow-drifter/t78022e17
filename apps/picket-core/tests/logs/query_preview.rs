@@ -1,0 +1,1737 @@
+//! Query preview parity, bounded input, retained policy and observable read-only guarantees.
+//! Responses and core completion signals are the barriers; no elapsed-time windows or sleeps.
+mod pipeline;
+
+use crate::common;
+use common::bundles::{get, load, manual_feed, network, put_entity, ui};
+use common::edge::FakeEdge;
+use common::{Core, FileSave};
+use picket_core::clock::ManualTime;
+use picket_lookup::testkit::ScriptedModule;
+use picket_lookup::{Answer, Registry, Verdict};
+use picket_rules::QueryCtx;
+use picket_rules::matcher::{Outcome, host_mapping_rewrites};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+const RULES: &str = "|exact.preview.demo|\n||tree.preview.demo^\n@@||safe.tree.preview.demo^\n||cancelled.preview.demo^\n||cancelled.preview.demo^$badfilter\n192.0.2.9 mapped.preview.demo\n||typed.preview.demo^$dnstype=AAAA\n||tagged.preview.demo^$ctag=child\n||alias-target.preview.demo^\n||allowed.preview.demo^\n";
+
+async fn save(c: &Core, text: &str) {
+    save_feed(c, "preview-feed", text).await;
+}
+
+async fn save_feed(c: &Core, feed: &str, text: &str) {
+    let (_, file) = get(c, &format!("/feeds/{feed}/file")).await;
+    let before = common::bundles::runs(c, feed).await;
+    let mut signals = common::wait::Signals::of(&c.state);
+    let mut request = ui(c, Method::PUT, &format!("/feeds/{feed}/file")).header("content-type", "text/plain");
+    if let Some(v) = file["version"].as_str() {
+        request = request.base_version(v);
+    }
+    let r = request.body(text.to_string()).send().await.unwrap();
+    let status = r.status();
+    let answer: Value = r.json().await.unwrap();
+    assert!(status.is_success(), "{answer}");
+    if answer["changed"] == true {
+        // A manual upload first marks the feed busy, then queues its heavy job from another
+        // task. Core-wide idle alone can precede that queue. Wait for this save's completion.
+        signals
+            .until("the uploaded feed run to complete", || async {
+                common::bundles::runs(c, feed).await > before && !c.state.feeds.is_busy(feed)
+            })
+            .await;
+    }
+    common::settled(c).await;
+}
+
+async fn setup() -> (Core, FakeEdge) {
+    let time = ManualTime::new();
+    let c = common::start_core_at(
+        Some(json!({"web":{"tls":"off"},"default_profile":"default"})),
+        &time,
+    )
+    .await;
+    c.state.clock.pin(true);
+    let edge = FakeEdge::registered(&c, "preview-edge").await;
+    edge.report_modules(&c).await;
+    manual_feed(&c, "preview-feed", json!({})).await;
+    manual_feed(&c, "preview-allow-feed", json!({})).await;
+    put_entity(&c,"bundles","preview-block",json!({"id":"preview-block","name":"Preview block","purpose":"block","feeds":[{"feed":"preview-feed"}]})).await;
+    put_entity(&c,"bundles","preview-allow",json!({"id":"preview-allow","name":"Preview allow","purpose":"allow","feeds":[{"feed":"preview-allow-feed"}]})).await;
+    put_entity(&c, "profiles", "preview-profile", profile()).await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"default_profile":"preview-profile"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    save(&c, RULES).await;
+    save_feed(&c, "preview-allow-feed", "||allowed.preview.demo^\n").await;
+    (c, edge)
+}
+
+fn profile() -> Value {
+    json!({"id":"preview-profile","name":"Preview","block":["preview-block"],"allow":["preview-allow"]})
+}
+fn body(edge: &FakeEdge, name: &str) -> Value {
+    json!({"edge":edge.id,"device":"192.0.2.20","name":name,"qtype":"A","policy":"serving"})
+}
+/// Writes straight to the store, around validation, then waits for the publisher's render: data
+/// past what an edge runs, which saves refuse (decision record 0130) but an edge may still be
+/// sent (an older release's save), so the preview must match what the edge cuts of it.
+async fn store_around_validation<F>(c: &Core, write: F)
+where
+    F: FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<()> + Send + 'static,
+{
+    c.state
+        .db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            write(&tx)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    c.state.edges.publisher.trigger(None);
+    common::settled(c).await;
+}
+
+async fn request(c: &Core, b: &Value) -> (StatusCode, Value) {
+    let r = ui(c, Method::POST, "/preview").json(b).send().await.unwrap();
+    let status = r.status();
+    let text = r.text().await.unwrap();
+    let v = serde_json::from_str(&text).unwrap_or_else(|e| panic!("preview {status}: {text}: {e}"));
+    (status, v)
+}
+async fn preview(c: &Core, b: Value) -> Value {
+    let (s, v) = request(c, &b).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_matcher_and_compiled_edge_policy_agree() {
+    let (c, edge) = setup().await;
+    let served = c.state.edges.publisher.current(&edge.id).unwrap();
+    let (block, pages, _) = load(&c, &served.manifest.bundles["preview-block"]);
+    let (allow, allow_pages, _) = load(&c, &served.manifest.bundles["preview-allow"]);
+    for (n, qt) in [
+        ("exact.preview.demo", 1),
+        ("sub.exact.preview.demo", 1),
+        ("sub.tree.preview.demo", 1),
+        ("safe.tree.preview.demo", 1),
+        ("cancelled.preview.demo", 1),
+        ("mapped.preview.demo", 1),
+        ("mapped.preview.demo", 28),
+        ("typed.preview.demo", 1),
+        ("typed.preview.demo", 28),
+        ("allowed.preview.demo", 1),
+    ] {
+        let qn = picket_wire::QName::from_text(n).unwrap();
+        let labels: Vec<_> = qn.labels().collect();
+        let ctx = QueryCtx {
+            qtype: qt,
+            client_ip: Some("192.0.2.20".parse().unwrap()),
+            ..QueryCtx::default()
+        };
+        let allowed = allow.lookup_labels_full(&labels, &ctx, &allow_pages).outcome == Outcome::Allow;
+        if n == "allowed.preview.demo" {
+            assert!(allowed, "the allow bundle must be populated");
+        }
+        let d = block.lookup_labels_full(&labels, &ctx, &pages);
+        let expected = if allowed {
+            "answer"
+        } else {
+            match &d.outcome {
+                Outcome::Block => "block_response",
+                Outcome::HostMapping(ips) if !host_mapping_rewrites(qt, ips, true) => "block_response",
+                _ => "answer",
+            }
+        };
+        let mut b = body(&edge, n);
+        b["qtype"] = json!(picket_wire::types::TypeText(qt).to_string());
+        let r = preview(&c, b).await;
+        assert_eq!(r["before"]["outcome"], expected, "{n} {qt}: {r}");
+        assert_eq!(r["before"]["selection"]["profile"], "preview-profile");
+        assert_eq!(
+            r["before"]["policy"]["serving_heads"]["preview-block"],
+            served.manifest.bundles["preview-block"]
+        );
+        assert_eq!(r["before"]["policy"]["confirmation"], "unconfirmed");
+        if n == "cancelled.preview.demo" {
+            assert!(r["before"]["stages"].to_string().contains("badfilter"), "{r}");
+        }
+    }
+    let session = c
+        .state
+        .edges
+        .hub
+        .register(
+            &edge.id,
+            &edge.fingerprint,
+            None,
+            "127.0.0.1:12345".parse().unwrap(),
+            "preview-test",
+        )
+        .unwrap();
+    c.state.edges.hub.update_live(&edge.id, |live| {
+        live.last_seen = Some(c.state.clock.now());
+        live.versions = Some(picket_api::logs::Versions {
+            config: served.config_id.clone(),
+            bundles: served
+                .manifest
+                .bundles
+                .iter()
+                .map(|(b, h)| (b.clone(), picket_api::logs::BundleVersion::Plain(h.clone())))
+                .collect(),
+            ..Default::default()
+        });
+    });
+    assert_eq!(
+        preview(&c, body(&edge, "exact.preview.demo")).await["before"]["policy"]["confirmation"],
+        "confirmed"
+    );
+    c.state.edges.hub.update_live(&edge.id, |live| {
+        live.versions.as_mut().unwrap().config = "0000000000000000".into()
+    });
+    assert_eq!(
+        preview(&c, body(&edge, "exact.preview.demo")).await["before"]["policy"]["confirmation"],
+        "unconfirmed"
+    );
+    c.state.edges.hub.unregister(&edge.id, session.id);
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sample_checks_cname_chain_mappings_allow_and_profile_bypass() {
+    let (c, edge) = setup().await;
+    let mut b = body(&edge, "clean.preview.demo");
+    b["sample_answer"] = json!([
+        {"name":"clean.preview.demo","type":"CNAME","data":"alias-target.preview.demo","ttl":90},
+        {"name":"alias-target.preview.demo","type":"A","data":"192.0.2.44","ttl":60}
+    ]);
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    assert_eq!(r["before"]["winning_rule"]["stage"], "cname");
+    assert_eq!(r["before"]["sample_returned"], false);
+    // An unrelated answer owner is scrubbed before policy evaluation, as at the edge.
+    b["sample_answer"] =
+        json!([{"name":"alias-target.preview.demo","type":"A","data":"192.0.2.44","ttl":60}]);
+    assert_eq!(preview(&c, b.clone()).await["before"]["outcome"], "answer");
+    // Allow bundles skip response checks by default.
+    b["name"] = json!("allowed.preview.demo");
+    b["sample_answer"] =
+        json!([{"name":"allowed.preview.demo","type":"CNAME","data":"alias-target.preview.demo","ttl":60}]);
+    assert_eq!(preview(&c, b.clone()).await["before"]["outcome"], "answer");
+    b["name"] = json!("clean.preview.demo");
+    b["sample_answer"] = json!([
+        {"name":"clean.preview.demo","type":"CNAME","data":"cycle.preview.demo","ttl":60},
+        {"name":"cycle.preview.demo","type":"CNAME","data":"clean.preview.demo","ttl":60}
+    ]);
+    assert_eq!(preview(&c, b.clone()).await["before"]["outcome"], "servfail");
+    let mut all = profile();
+    all["response_checks"] = json!("all");
+    put_entity(&c, "profiles", "preview-profile", all).await;
+    common::settled(&c).await;
+    b["name"] = json!("allowed.preview.demo");
+    b["sample_answer"] =
+        json!([{"name":"allowed.preview.demo","type":"CNAME","data":"alias-target.preview.demo","ttl":60}]);
+    assert_eq!(
+        preview(&c, b.clone()).await["before"]["outcome"],
+        "block_response"
+    );
+    put_entity(
+        &c,
+        "profiles",
+        "preview-bypass",
+        json!({"id":"preview-bypass","name":"No filtering"}),
+    )
+    .await;
+    common::settled(&c).await;
+    b["profile"] = json!("preview-bypass");
+    b["name"] = json!("exact.preview.demo");
+    assert_eq!(preview(&c, b).await["before"]["outcome"], "answer");
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serving_proposed_historical_and_source_selection_are_explicit() {
+    let (c, edge) = setup().await;
+    let old = c
+        .state
+        .edges
+        .publisher
+        .current(&edge.id)
+        .unwrap()
+        .manifest
+        .bundles["preview-block"]
+        .clone();
+    let mut b = body(&edge, "exact.preview.demo");
+    b["after"] = json!("proposed");
+    let mut changed = profile();
+    changed["block"] = json!([]);
+    b["proposed_change"] = json!({"kind":"profile","id":"preview-profile","op":"put","body":changed});
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "block_response");
+    assert_eq!(r["after"]["outcome"], "answer");
+    assert_eq!(r["after"]["policy"]["kind"], "proposed");
+    assert_eq!(
+        c.state.config.model().await.unwrap().profiles["preview-profile"]
+            .edge
+            .block,
+        vec!["preview-block"]
+    );
+    let mut bundle_change = body(&edge, "exact.preview.demo");
+    bundle_change["after"] = json!("proposed");
+    bundle_change["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{"id":"preview-block","name":"Empty proposal","purpose":"block","feeds":[]}});
+    let proposal = preview(&c, bundle_change).await;
+    assert_eq!(proposal["before"]["outcome"], "block_response");
+    assert_eq!(proposal["after"]["outcome"], "answer");
+    assert_eq!(
+        proposal["after"]["policy"]["proposed_feed_runs"]["preview-block"],
+        json!({})
+    );
+    assert!(
+        proposal["after"]["policy"]["evaluated_heads"]
+            .get("preview-block")
+            .is_none()
+    );
+    save(&c, "||new.preview.demo^\n").await;
+    b["after"] = json!({"head":old});
+    b.as_object_mut().unwrap().remove("proposed_change");
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "answer");
+    assert_eq!(r["after"]["outcome"], "block_response");
+    assert_eq!(r["after"]["policy"]["kind"], "historical_bundle");
+    b["after"] = json!({"head":"0000000000000000"});
+    let (status, r) = request(&c, &b).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(r["error"]["code"], "version_not_retained");
+    put_entity(&c,"clients","preview-client",json!({"name":"preview-client","macs":["02:00:00:00:00:11"],"profile":"preview-profile","tags":["child"]})).await;
+    common::settled(&c).await;
+    let mut b = body(&edge, "tagged.preview.demo");
+    b["device"] = json!("preview-client");
+    b["address"] = json!("192.0.2.20");
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["selection"]["reason"], "client_mac");
+    assert_eq!(r["before"]["selection"]["client"], "preview-client");
+    put_entity(&c,"clients","preview-range",json!({"name":"preview-range","source_ips":["192.0.2.0/24"],"tags":["child"],"profile":"preview-profile"})).await;
+    common::settled(&c).await;
+    save(&c, RULES).await;
+    let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
+    assert_eq!(r["before"]["selection"]["reason"], "client_range");
+    assert_eq!(
+        r["before"]["outcome"], "block_response",
+        "source-range naming supplies matcher tags: {r}"
+    );
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_has_no_provider_upstream_grant_log_metrics_or_config_side_effects() {
+    let (c, edge) = setup().await;
+    let module = ScriptedModule::new("http_json", |_, _, _| {
+        Box::pin(async {
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
+        })
+    });
+    let mut registry = Registry::builtin();
+    registry.insert(module.clone());
+    c.state.lookups.set_registry(&c.state, registry).await;
+    put_entity(&c,"lookup-providers","preview-provider",json!({"id":"preview-provider","name":"Preview provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"pointer":"/risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
+    let mut p = profile();
+    p["lookup_providers"] = json!([{"provider":"preview-provider","timing":"before_answer"}]);
+    p["firewall"] = json!({"add_entries":true,"confirm_before_answer":true,"grace_s":120});
+    put_entity(&c, "profiles", "preview-profile", p).await;
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    put_entity(&c,"upstreams","preview-upstream",json!({"id":"preview-upstream","name":"Counting upstream","protocol":"udp","ip":"127.0.0.1","operator":"lan","port":udp.local_addr().unwrap().port()})).await;
+    put_entity(
+        &c,
+        "upstream-groups",
+        "preview-upstream-group",
+        json!({"id":"preview-upstream-group","name":"Counting group","upstreams":["preview-upstream"]}),
+    )
+    .await;
+    let mut p =
+        serde_json::to_value(&c.state.config.model().await.unwrap().profiles["preview-profile"]).unwrap();
+    p["upstream_group"] = json!("preview-upstream-group");
+    put_entity(&c, "profiles", "preview-profile", p).await;
+    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
+    ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
+    put_entity(&c, "edges", &edge.id, ed).await;
+    common::settled(&c).await;
+    let snapshot = |c: &Core| {
+        let state = c.state.clone();
+        async move {
+            state
+                .db
+                .read(|db| {
+                    let mut v = vec![];
+                    for table in [
+                        "config_changes",
+                        "edge_grants",
+                        "temp_allows",
+                        "lookup_queue",
+                        "lookup_verdicts",
+                        "edge_configs",
+                    ] {
+                        v.push(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                            r.get::<_, i64>(0)
+                        })?);
+                    }
+                    Ok::<_, anyhow::Error>(v)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let before = snapshot(&c).await;
+    let metrics = c.state.metrics.counters.totals();
+    let generation = *c.state.config.subscribe().borrow();
+    let mut b = body(&edge, "clean.preview.demo");
+    b["sample_answer"] = json!([{"name":"clean.preview.demo","type":"A","data":"192.0.2.70","ttl":60}]);
+    b["after"] = json!("proposed");
+    b["proposed_change"] = json!({"kind":"profile","id":"preview-profile","op":"put","body":profile()});
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "unknown", "{r}");
+    assert_eq!(r["before"]["providers"][0]["provider"], "preview-provider");
+    assert_eq!(r["before"]["providers"][0]["called"], false);
+    assert_eq!(r["before"]["grants"][0]["client_ttl"], 60, "{r}");
+    assert_eq!(r["before"]["grants"][0]["timeout_s"], 181);
+    for qt in ["TXT", "ANY"] {
+        let mut other = body(&edge, "clean.preview.demo");
+        other["qtype"] = json!(qt);
+        let r = preview(&c, other).await;
+        assert_eq!(r["before"]["outcome"], "unknown");
+        assert_eq!(r["before"]["providers"][0]["would_consult"], false);
+        assert_eq!(r["before"]["providers"][0]["cached_verdict_unknown"], true);
+    }
+    assert_eq!(module.calls(), 0, "provider counting mock");
+    let mut buf = [0; 512];
+    let mut upstream_calls = 0;
+    while udp.recv_from(&mut buf).is_ok() {
+        upstream_calls += 1;
+    }
+    assert_eq!(
+        upstream_calls, 0,
+        "upstream counting mock, after response completion"
+    );
+    assert_eq!(
+        snapshot(&c).await,
+        before,
+        "no grant, verdict, config or journal writes"
+    );
+    assert_eq!(c.state.metrics.counters.totals(), metrics);
+    assert_eq!(*c.state.config.subscribe().borrow(), generation);
+    let (_, logs) = get(&c, "/logs").await;
+    assert!(logs["items"].as_array().unwrap().is_empty(), "{logs}");
+    assert!(
+        !c.state.edges.hub.connected(&edge.id),
+        "preview completes without an edge round trip"
+    );
+    // Mappings grant only the addresses the edge would synthesize, with clamped TTLs.
+    let r = preview(&c, body(&edge, "mapped.preview.demo")).await;
+    assert_eq!(r["before"]["host_mapping_rewrites"], true);
+    assert_eq!(r["before"]["grants"][0]["address"], "192.0.2.9");
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_uses_ui_auth_csrf_and_rejects_unbounded_or_invalid_inputs() {
+    let (c, edge) = setup().await;
+    let b = body(&edge, "clean.preview.demo");
+    let url = format!("{}/api/ui/v1/preview", c.base("http"));
+    let http = common::client();
+    assert_eq!(
+        http.post(&url)
+            .header("cookie", c.cookie())
+            .json(&b)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.post(&url)
+            .header("X-Picket-UI", "1")
+            .json(&b)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for (field, value) in [
+        ("name", json!("x".repeat(254))),
+        ("qtype", json!("not-a-type")),
+        (
+            "proposed_change",
+            json!({"kind":"bundle","id":"unused","op":"delete"}),
+        ),
+        (
+            "sample_answer",
+            json!(vec![
+                json!({"name":"clean.preview.demo","type":"A","data":"192.0.2.1","ttl":60});
+                65
+            ]),
+        ),
+        (
+            "sample_answer",
+            json!([{"name":"clean.preview.demo","type":"HTTPS","data":"1 .","ttl":60}]),
+        ),
+    ] {
+        let mut invalid = b.clone();
+        invalid[field] = value;
+        assert_eq!(request(&c, &invalid).await.0, StatusCode::BAD_REQUEST);
+    }
+    let mut invalid_head = b.clone();
+    for invalid in [json!({"head":"a".repeat(64), "extra":true}), json!("historical")] {
+        invalid_head["policy"] = invalid;
+        let (status, error) = request(&c, &invalid_head).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+        assert_eq!(error["error"]["code"], "invalid");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("hexadecimal head")
+        );
+    }
+    let mut absolute = b.clone();
+    absolute["name"] = json!(format!(
+        "{}.{}.{}.{}.",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    ));
+    assert_eq!(request(&c, &absolute).await.0, StatusCode::OK);
+    let long_name = format!("{}.{}.{}.demo", "a".repeat(60), "b".repeat(60), "c".repeat(60));
+    let mut oversized = b.clone();
+    oversized["sample_answer"] = json!(vec![
+        json!({"name":long_name,"type":"CNAME","data":long_name,"ttl":60});
+        50
+    ]);
+    let (status, r) = request(&c, &oversized).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(r["error"]["message"].as_str().unwrap().contains("16384"));
+    c.stop.cancel();
+}
+
+/// Review regressions: local-name parity and uncertainty survive the local-response exits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_children_and_any_follow_the_edges_early_paths() {
+    let (c, edge) = setup().await;
+    put_entity(&c,"listeners","preview-dot",json!({"id":"preview-dot","name":"Preview DoT","proto":"dot","bind":"192.0.2.1:853","ips":["192.0.2.1"],"edges":[edge.id],"tls":{"managed":"dns.home.arpa"}})).await;
+    common::settled(&c).await;
+    let serving = c.state.edges.publisher.current(&edge.id).unwrap();
+    let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
+    for (name, qt, rc, ip) in [
+        ("a.LoCaLhOsT", "AAAA", "NOERROR", Some("::1")),
+        ("LOCALHOST", "A", "NOERROR", Some("127.0.0.1")),
+        ("localhost", "TXT", "NOERROR", None),
+        ("test", "A", "NXDOMAIN", None),
+        ("unit.onion", "A", "NXDOMAIN", None),
+        ("invalid", "A", "NXDOMAIN", None),
+    ] {
+        let mut b = body(&edge, name);
+        b["qtype"] = json!(qt);
+        let r = preview(&c, b).await;
+        let answer = &r["before"]["response"];
+        assert_eq!(answer["source"], "local", "{name}");
+        assert_eq!(answer["rcode"], rc);
+        assert_eq!(answer["addresses"], json!(ip.into_iter().collect::<Vec<_>>()));
+    }
+    for n in ["dns.home.arpa", "strict.dns.home.arpa", "STRICT.DNS.HOME.ARPA."] {
+        let r = preview(&c, body(&edge, n)).await;
+        let qname = picket_wire::QName::from_text(n).unwrap();
+        let actual = runtime.managed_answer(qname.as_name()).unwrap();
+        assert_eq!(r["before"]["response"]["source"], "managed_listener", "{r}");
+        assert_eq!(r["before"]["response"]["addresses"], json!(actual.ips));
+        assert!(
+            r["before"]["unknowns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap().contains("MAC identity"))
+        );
+    }
+    for n in ["a.strict.dns.home.arpa", "unmanaged.home.arpa"] {
+        let r = preview(&c, body(&edge, n)).await;
+        assert!(
+            runtime
+                .managed_answer(picket_wire::QName::from_text(n).unwrap().as_name())
+                .is_none()
+        );
+        assert_eq!(r["before"]["response"]["rcode"], "NXDOMAIN");
+        assert!(!r["before"]["unknowns"].as_array().unwrap().is_empty());
+    }
+    let mut b = body(&edge, "clean.preview.demo");
+    b["qtype"] = json!("ANY");
+    for sample in [
+        Value::Null,
+        json!([{"name":"clean.preview.demo","type":"CNAME","data":"alias-target.preview.demo","ttl":60}]),
+    ] {
+        if sample.is_null() {
+            b.as_object_mut().unwrap().remove("sample_answer");
+        } else {
+            b["sample_answer"] = sample;
+        }
+        let r = preview(&c, b.clone()).await;
+        assert_eq!(r["before"]["response"]["source"], "minimal_any");
+        assert!(r["before"]["winning_rule"].is_null());
+        assert!(
+            r["before"]["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["stage"] == "query")
+        );
+        assert!(
+            r["before"]["unknowns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| !v.as_str().unwrap().contains("Upstream answer"))
+        );
+    }
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn samples_use_each_edges_rrset_limit_and_rewrites_grant_only_served_types() {
+    let (c, edge) = setup().await;
+    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
+    ed["limits"] = json!({"max_rrset_records":1});
+    ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
+    put_entity(&c, "edges", &edge.id, ed.clone()).await;
+    common::settled(&c).await;
+    let mut b = body(&edge, "clean.preview.demo");
+    b["sample_answer"] = json!([
+        {"name":"clean.preview.demo","type":"A","data":"192.0.2.1","ttl":60},
+        {"name":"clean.preview.demo","type":"A","data":"192.0.2.2","ttl":60}
+    ]);
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "servfail", "{r}");
+    assert_eq!(r["before"]["sample_returned"], false);
+    assert!(r["before"]["grants"].as_array().unwrap().is_empty());
+    ed["limits"]["max_rrset_records"] = json!(2);
+    put_entity(&c, "edges", &edge.id, ed).await;
+    common::settled(&c).await;
+    assert_eq!(preview(&c, b).await["before"]["outcome"], "answer");
+    save(&c,"||rewrite.preview.demo^$dnsrewrite=192.0.2.70\n||rewrite.preview.demo^$dnsrewrite=2001:db8::70\n||v6.preview.demo^$dnsrewrite=2001:db8::70\n||refused.preview.demo^$dnsrewrite=REFUSED\n").await;
+    for (qt, expected) in [
+        ("A", vec!["192.0.2.70"]),
+        ("AAAA", vec!["2001:db8::70"]),
+        ("TXT", vec![]),
+        ("ANY", vec![]),
+    ] {
+        let mut b = body(&edge, "rewrite.preview.demo");
+        b["qtype"] = json!(qt);
+        let r = preview(&c, b).await;
+        let actual: Vec<_> = r["before"]["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["address"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected, "{qt}: {r}");
+    }
+    let r = preview(&c, body(&edge, "v6.preview.demo")).await;
+    assert!(r["before"]["grants"].as_array().unwrap().is_empty());
+    assert_eq!(r["before"]["response"]["records"], json!([]));
+    assert_eq!(
+        preview(&c, body(&edge, "refused.preview.demo")).await["before"]["outcome"],
+        "refused"
+    );
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_overrides_and_unknown_admission_do_not_claim_a_refusal() {
+    let (c, edge) = setup().await;
+    // A 17-character IPv6 device key with six colon-separated parts is an address, not a MAC.
+    let mut v6 = body(&edge, "clean.preview.demo");
+    v6["device"] = json!("2001:db8::ab:cd:e");
+    let r = preview(&c, v6).await;
+    assert_eq!(r["source"]["address"], "2001:db8::ab:cd:e", "{r}");
+    assert_eq!(r["source"]["address_from"], "device_key");
+    assert!(r["source"]["mac"].is_null(), "{r}");
+    assert_eq!(r["source"]["mac_from"], "unknown");
+    assert!(
+        r["before"]["unknowns"].as_array().unwrap().iter().any(|u| u
+            .as_str()
+            .unwrap()
+            .starts_with("Edge neighbour MAC identity is unknown")),
+        "{r}"
+    );
+    let mut p = profile();
+    p["admitted_sources"] = network(&c, "doc-net", &["192.0.2.0/24"]).await;
+    put_entity(&c, "profiles", "preview-profile", p).await;
+    common::settled(&c).await;
+    let mut b = body(&edge, "clean.preview.demo");
+    b["address"] = json!("198.51.100.1");
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "refused");
+    b["profile"] = json!("preview-profile");
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["selection"]["reason"], "none");
+    assert_eq!(r["before"]["outcome"], "refused");
+    b.as_object_mut().unwrap().remove("address");
+    b.as_object_mut().unwrap().remove("profile");
+    b["device"] = json!("02:00:00:00:00:99");
+    b["sample_answer"] = json!([{"name":"clean.preview.demo","type":"A","data":"192.0.2.1","ttl":60}]);
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "unknown");
+    assert!(r["before"]["sample_returned"].is_null());
+    assert_eq!(r["before"]["selection"]["reason"], "unknown_address");
+    assert!(r["before"]["response"].get("rcode").is_none());
+    b["profile"] = json!("not-a-profile");
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "refused");
+    assert_eq!(r["before"]["selection"]["reason"], "none");
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proposed_labels_scope_heads() {
+    let (c, edge) = setup().await;
+    let mut b = body(&edge, "clean.preview.demo");
+    b["profile"] = json!("preview-profile");
+    b["after"] = json!("proposed");
+    b["proposed_change"] = json!({"kind":"profile","id":"preview-profile","op":"put","body":profile()});
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["selection"]["profile"], "preview-profile", "{r}");
+    assert_eq!(r["after"]["selection"]["profile"], "preview-profile", "{r}");
+    let mut p = profile();
+    p["block"] = json!([]);
+    b["proposed_change"]["body"] = p;
+    let r = preview(&c, b).await;
+    assert!(
+        r["before"]["policy"]["evaluated_heads"]
+            .get("preview-block")
+            .is_some()
+    );
+    assert!(
+        r["after"]["policy"]["evaluated_heads"]
+            .get("preview-block")
+            .is_none()
+    );
+    let m = c.state.config.model().await.unwrap();
+    let desired: std::collections::BTreeSet<_> = picket_core::edges::render::edge_bundles(&m)
+        .into_iter()
+        .filter(|id| id != "preview-block")
+        .collect();
+    assert!(
+        r["after"]["policy"]["evaluated_heads"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|id| desired.contains(id))
+    );
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work_budget() {
+    use picket_core::compiler::{
+        source::View,
+        spec::{self, Spec},
+    };
+    let (c, edge) = setup().await;
+    put_entity(
+        &c,
+        "clients",
+        "preview-common",
+        json!({"name":"preview-common","source_ips":["192.0.2.0/24"],"tags":["common"]}),
+    )
+    .await;
+    let rules = (0..140)
+        .map(|i| format!("||cap.preview.demo^$ctag=common|tag{i}\n"))
+        .collect::<String>();
+    save(&c, &rules).await;
+    let r = preview(&c, body(&edge, "cap.preview.demo")).await;
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    assert_eq!(
+        r["before"]["winning_rule"]["matches"].as_array().unwrap().len(),
+        128
+    );
+    assert!(!r["before"]["notes"].as_array().unwrap().is_empty());
+    // Both bundles except the query. The edge attributes the pass to the first one.
+    let exceptions = rules.replace("||cap.", "@@||pass.");
+    save(&c, &format!("{rules}{exceptions}")).await;
+    put_entity(&c, "bundles", "second-exception", json!({"id":"second-exception","name":"Second exception","purpose":"block","feeds":[{"feed":"preview-feed"}]})).await;
+    common::bundles::build(&c, "second-exception").await.unwrap();
+    let mut p = profile();
+    p["block"] = json!(["preview-block", "second-exception"]);
+    p["response_checks"] = json!("all");
+    put_entity(&c, "profiles", "preview-profile", p).await;
+    common::settled(&c).await;
+    let mut b = body(&edge, "pass.preview.demo");
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["winning_rule"]["bundle"], "preview-block");
+    b["sample_answer"] =
+        json!([{"name":"pass.preview.demo","type":"CNAME","data":"cap.preview.demo","ttl":60}]);
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["winning_rule"]["stage"], "cname");
+    assert_eq!(r["before"]["notes"].as_array().unwrap().len(), 1);
+    let model = c.state.config.model().await.unwrap();
+    let entries = c.state.entries.clone();
+    c.state
+        .db
+        .read(move |db| {
+            let spec = Spec::of(&model.bundles["preview-block"], &model);
+            let snapshot = spec::snapshot(&entries, &spec);
+            let view = View::new(&entries, &spec, &snapshot.runs);
+            let mut work = 3;
+            let mut bad = 0;
+            assert!(
+                view.preview_rules(
+                    db,
+                    &["demo.preview.cap".into()],
+                    false,
+                    &mut Default::default(),
+                    &mut work,
+                    &mut bad
+                )?
+                .is_none()
+            );
+            assert_eq!(work, 0, "visits stop before accumulating the whole matching key");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    // The work bound is shared across the values of a proposed result, and is distinct from
+    // the display-only match bound above.
+    manual_feed(&c, "preview-budget-feed", json!({})).await;
+    let rules = (0..4200)
+        .map(|i| format!("||budget.preview.demo^$ctag=tag{i}\n"))
+        .collect::<String>();
+    save_feed(&c, "preview-budget-feed", &rules).await;
+    let mut b = body(&edge, "budget.preview.demo");
+    b["policy"] = json!("proposed");
+    b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{"id":"preview-block","name":"Bounded proposal","purpose":"block","feeds":[{"feed":"preview-budget-feed"}]}});
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "unknown");
+    assert!(
+        r["before"]["unknowns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("4096-entry work bound"))
+    );
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rewrite_hints_grant_only_valid_encoded_records_of_the_query_type() {
+    let (c, edge) = setup().await;
+    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
+    ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
+    put_entity(&c, "edges", &edge.id, ed).await;
+    save(&c, "||hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;1 . alpn=h2 ipv4hint=192.0.2.71 ipv6hint=2001:db8::71\n||hints.preview.demo^$dnsrewrite=NOERROR;SVCB;1 . ipv4hint=192.0.2.73\n||bad-hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;1 . ipv4hint=192.0.2.74 port=invalid\n||alias-hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;0 alias.example ipv4hint=192.0.2.75\n").await;
+    for (name, qt, expected, records) in [
+        (
+            "hints.preview.demo",
+            "HTTPS",
+            vec!["192.0.2.71", "2001:db8::71"],
+            1,
+        ),
+        ("hints.preview.demo", "SVCB", vec!["192.0.2.73"], 1),
+        ("hints.preview.demo", "A", vec![], 0),
+        ("hints.preview.demo", "AAAA", vec![], 0),
+        ("hints.preview.demo", "TXT", vec![], 0),
+        ("bad-hints.preview.demo", "HTTPS", vec![], 0),
+        ("alias-hints.preview.demo", "HTTPS", vec![], 1),
+    ] {
+        let mut b = body(&edge, name);
+        b["qtype"] = json!(qt);
+        let r = preview(&c, b).await;
+        let actual: Vec<_> = r["before"]["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["address"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected, "{name} {qt}: {r}");
+        assert_eq!(
+            r["before"]["response"]["records"].as_array().unwrap().len(),
+            records,
+            "{name} {qt}: {r}"
+        );
+    }
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_test_zone_and_rewrite_targets_use_the_same_preview_route() {
+    let (c, edge) = setup().await;
+    let group = c
+        .state
+        .config
+        .model()
+        .await
+        .unwrap()
+        .upstream_groups
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    put_entity(
+        &c,
+        "forward-zones",
+        "lab",
+        json!({
+            "id":"lab", "zone":"lab.test", "group":group, "fallback":"default"
+        }),
+    )
+    .await;
+    let mut p = profile();
+    p["forward_zones"] = json!(["lab"]);
+    put_entity(&c, "profiles", "preview-profile", p.clone()).await;
+    save(&c, "||alias.example.com^$dnsrewrite=NOERROR;CNAME;app.lab.test\n").await;
+    let zone = json!({"source":"forward_zone","zone":"lab","group":group,"fallback":"none"});
+    let direct = preview(&c, body(&edge, "app.lab.test")).await;
+    assert_eq!(direct["before"]["response"], zone);
+    let mut alias = body(&edge, "alias.example.com");
+    let answer = preview(&c, alias.clone()).await;
+    assert_eq!(answer["before"]["response"]["target"], zone);
+    alias["qtype"] = json!("CNAME");
+    let answer = preview(&c, alias).await;
+    assert_eq!(answer["before"]["response"]["source"], "rewrite");
+    assert!(answer["before"]["response"].get("target").is_none());
+
+    // A root forward in an already stored configuration cannot capture private names.
+    p["forward_zones"] = json!(["root", "lab"]);
+    let profile = serde_json::from_value(p).unwrap();
+    store_around_validation(&c, move |tx| {
+        picket_core::config::store::write_zone(
+            tx,
+            &picket_core::config::model::ForwardZoneDef {
+                id: "root".into(),
+                zone: ".".into(),
+                group,
+                ..Default::default()
+            },
+        )?;
+        picket_core::config::store::write_profile(tx, &profile)?;
+        Ok(())
+    })
+    .await;
+    let other = preview(&c, body(&edge, "outside.test")).await;
+    assert_eq!(
+        other["before"]["response"],
+        json!({"source":"local","rcode":"NXDOMAIN","addresses":[]})
+    );
+    let public = preview(&c, body(&edge, "ordinary.example.com")).await;
+    assert_eq!(public["before"]["response"]["zone"], "root");
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn meta_queries_are_rejected_before_policy_evaluation() {
+    let (c, edge) = setup().await;
+    let mut b = body(&edge, "exact.preview.demo");
+    for qt in ["OPT", "AXFR", "IXFR", "TSIG", "TKEY", "NXNAME", "MAILA", "MAILB"] {
+        b["qtype"] = json!(qt);
+        let (status, r) = request(&c, &b).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{qt}: {r}");
+        assert!(
+            r["error"]["message"].as_str().unwrap().contains("NOTIMP"),
+            "{qt}: {r}"
+        );
+    }
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sample_grants_use_the_first_scrubbed_duplicate_ttl() {
+    let (c, edge) = setup().await;
+    let mut p = profile();
+    p["ttl"] = json!({"min":0,"max":3600});
+    p["firewall"] = json!({"add_entries":true,"grace_s":7,"confirm_before_answer":false});
+    put_entity(&c, "profiles", "preview-profile", p).await;
+    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
+    ed["firewall"] = json!({"interfaces":[{"name":"lan0","mode":"enforce"}]});
+    put_entity(&c, "edges", &edge.id, ed).await;
+    common::settled(&c).await;
+    for (qt, ip) in [("A", "192.0.2.90"), ("AAAA", "2001:db8::90")] {
+        for (first, duplicate) in [(60, 600), (600, 60)] {
+            let mut b = body(&edge, "clean.preview.demo");
+            b["qtype"] = json!(qt);
+            b["sample_answer"] = json!([
+                {"name":"clean.preview.demo","type":qt,"data":ip,"ttl":first},
+                {"name":"clean.preview.demo","type":qt,"data":ip,"ttl":duplicate}
+            ]);
+            let r = preview(&c, b).await;
+            assert_eq!(r["before"]["outcome"], "answer", "{r}");
+            let grants = r["before"]["grants"].as_array().unwrap();
+            assert_eq!(grants.len(), 1, "{r}");
+            assert_eq!(grants[0]["client_ttl"], first, "{r}");
+            assert_eq!(grants[0]["timeout_s"], first + 7, "{r}");
+        }
+    }
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inferred_source_belongs_to_the_newest_observed_event() {
+    let (c, edge) = setup().await;
+    let mut p = profile();
+    p["admitted_sources"] = network(&c, "one-host", &["192.0.2.10/32"]).await;
+    put_entity(&c, "profiles", "preview-profile", p).await;
+    common::settled(&c).await;
+    let now = c.state.clock.now();
+    let key = "02:00:00:00:00:9a";
+    let lines: Vec<_> = [(1, "192.0.2.200", 2), (2, "192.0.2.10", 1)].into_iter().map(|(seq, ip, age)| {
+        json!({"t":"q","ts":picket_core::util::ts(&(now - jiff::SignedDuration::from_secs(age))),"boot":"preview-ip","seq":seq,"listener":"lan-dns","proto":"udp","source_addr":ip,"device":key,"profile":"preview-profile","qname":"clean.preview.demo","qtype":"A","do":false,"rcode":"NOERROR","decision":"allow","reason":null,"answers":[],"targets":[],"truncated":false,"cname":[],"lookups":[],"upstream":null,"fw":null,"us":{"total":1,"filter":1}})
+    }).collect();
+    let response = edge.post_logs(&lines).await;
+    assert!(
+        response.status().is_success(),
+        "{}",
+        response.text().await.unwrap()
+    );
+    let mut b = body(&edge, "clean.preview.demo");
+    b["device"] = json!(key);
+    b["qtype"] = json!("ANY");
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["selection"]["profile"], "preview-profile", "{r}");
+    assert_eq!(r["before"]["response"]["source"], "minimal_any", "{r}");
+    assert_eq!(
+        r["source"],
+        json!({"address":"192.0.2.10","address_from":"last_seen","last_seen_at":lines[1]["ts"],"mac":key,"mac_from":"device_key"})
+    );
+    // Equal timestamps use boot and sequence, including across different listener groups.
+    for (boot, seq, listener, ip, expected) in [
+        ("preview-ip", 3, "lan-dns", "192.0.2.200", "refused"),
+        ("preview-ip", 4, "lan-dns", "192.0.2.10", "minimal_any"),
+        ("preview-ip", 5, "other-lan", "192.0.2.200", "refused"),
+        ("zzz-preview", 1, "lan-dns", "192.0.2.10", "minimal_any"),
+    ] {
+        let mut event = lines[1].clone();
+        event["boot"] = json!(boot);
+        event["seq"] = json!(seq);
+        event["listener"] = json!(listener);
+        event["source_addr"] = json!(ip);
+        let response = edge.post_logs(&[event]).await;
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+        let mut b = body(&edge, "clean.preview.demo");
+        b["device"] = json!(key);
+        b["qtype"] = json!("ANY");
+        let r = preview(&c, b).await;
+        assert_eq!(r["source"]["address"], ip);
+        if expected == "refused" {
+            assert_eq!(r["before"]["outcome"], expected, "{boot} {seq}: {r}");
+        } else {
+            assert_eq!(r["before"]["response"]["source"], expected, "{boot} {seq}: {r}");
+        }
+    }
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_address_cannot_make_a_skipped_mac_profile_look_definitive() {
+    let (c, edge) = setup().await;
+    let mac = "02:00:00:00:00:9b";
+    let mut assigned = profile();
+    assigned["admitted_sources"] = network(&c, "doc-net", &["192.0.2.0/24"]).await;
+    put_entity(&c, "profiles", "preview-profile", assigned).await;
+    let by_mac = network(&c, "by-mac", &[mac]).await;
+    put_entity(
+        &c,
+        "profiles",
+        "preview-fallback",
+        json!({"id":"preview-fallback","name":"Fallback","admitted_sources":by_mac}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "clients",
+        "unknown-source",
+        json!({"name":"unknown-source","macs":[mac],"profile":"preview-profile"}),
+    )
+    .await;
+    let response = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"default_profile":"preview-fallback"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    common::settled(&c).await;
+    let mut b = body(&edge, "exact.preview.demo");
+    b["device"] = json!(mac);
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "unknown", "{r}");
+    assert!(r["before"]["selection"]["profile"].is_null(), "{r}");
+    assert_eq!(r["before"]["selection"]["reason"], "unknown_address");
+    b["address"] = json!("192.0.2.10");
+    assert_eq!(
+        preview(&c, b.clone()).await["before"]["outcome"],
+        "block_response"
+    );
+    b["address"] = json!("198.51.100.10");
+    assert_eq!(
+        preview(&c, b.clone()).await["before"]["selection"]["profile"],
+        "preview-fallback"
+    );
+    let mut assigned = profile();
+    assigned["admitted_sources"] = by_mac;
+    put_entity(&c, "profiles", "preview-profile", assigned).await;
+    common::settled(&c).await;
+    b.as_object_mut().unwrap().remove("address");
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["selection"]["profile"], "preview-profile", "{r}");
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_address_leaves_client_range_rules_undecided() {
+    let (c, edge) = setup().await;
+    let mac = "02:00:00:00:00:99";
+    let mut p = profile();
+    p["admitted_sources"] = network(&c, "by-mac", &[mac]).await;
+    put_entity(&c, "profiles", "preview-profile", p).await;
+    let client_rules =
+        "||client.preview.demo^$client=192.0.2.0/24\n||notclient.preview.demo^$client=~192.0.2.0/24\n";
+    save(&c, &format!("{RULES}{client_rules}")).await;
+    common::settled(&c).await;
+    // A changed definition (dns rules only) takes the proposed matcher path over the same feed.
+    let proposed = json!({"kind":"bundle","id":"preview-block","op":"put","body":{"id":"preview-block","name":"Preview block","purpose":"block","feeds":[{"feed":"preview-feed","rule_types":["dns"]}]}});
+    for (name, rule, inside, outside) in [
+        (
+            "client.preview.demo",
+            "||client.preview.demo^$client=192.0.2.0/24",
+            "block_response",
+            "answer",
+        ),
+        (
+            "notclient.preview.demo",
+            "||notclient.preview.demo^$client=~192.0.2.0/24",
+            "answer",
+            "block_response",
+        ),
+    ] {
+        let mut b = body(&edge, name);
+        b["device"] = json!(mac);
+        b["sample_answer"] = json!([{"name":name,"type":"A","data":"198.51.100.1","ttl":60}]);
+        b["after"] = json!("proposed");
+        b["proposed_change"] = proposed.clone();
+        let r = preview(&c, b.clone()).await;
+        assert_eq!(r["source"]["address_from"], "unknown", "{r}");
+        for side in ["before", "after"] {
+            let result = &r[side];
+            assert_eq!(result["selection"]["profile"], "preview-profile", "{side}: {r}");
+            assert_eq!(result["outcome"], "unknown", "{side}: {r}");
+            assert!(result["sample_returned"].is_null(), "{side}: {r}");
+            assert!(
+                result["unknowns"].as_array().unwrap().iter().any(|u| {
+                    let u = u.as_str().unwrap();
+                    u.contains(rule) && u.contains("$client address condition")
+                }),
+                "{side}: {r}"
+            );
+        }
+        // With an address the result is definite, as the edge decides it there.
+        for (address, expected) in [("192.0.2.10", inside), ("198.51.100.20", outside)] {
+            b["address"] = json!(address);
+            let r = preview(&c, b.clone()).await;
+            for side in ["before", "after"] {
+                assert_eq!(r[side]["outcome"], expected, "{side} at {address}: {r}");
+                assert_eq!(r[side]["sample_returned"], expected == "answer", "{side}: {r}");
+            }
+        }
+    }
+    // A name no address-conditioned rule covers stays definite without an address.
+    let mut b = body(&edge, "exact.preview.demo");
+    b["device"] = json!(mac);
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_scopes_short_circuit_and_provider_verdicts_precede_sample_failure() {
+    let (c, edge) = setup().await;
+    put_entity(
+        &c,
+        "bundles",
+        "unbuilt-preview-scope",
+        json!({"id":"unbuilt-preview-scope","name":"Unbuilt scope","purpose":"lookup_scope","feeds":[]}),
+    )
+    .await;
+    put_entity(&c,"lookup-providers","preview-scope-provider",json!({"id":"preview-scope-provider","name":"Scope provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"pointer":"/risk","block_if":">= 7"}},"scope":{"include_bundles":["unbuilt-preview-scope"]},"recheck":{"enabled":false}})).await;
+    let mut p = profile();
+    p["lookup_providers"] = json!([{"provider":"preview-scope-provider","timing":"before_answer"}]);
+    put_entity(&c, "profiles", "preview-profile", p.clone()).await;
+    common::settled(&c).await;
+    let mut b = body(&edge, "allowed.preview.demo");
+    b["sample_answer"] = json!([{"name":"allowed.preview.demo","type":"A","data":"192.0.2.70","ttl":60}]);
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "answer", "{r}");
+    assert_eq!(r["before"]["sample_returned"], true);
+    assert!(
+        !r["before"]["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["stage"] == "provider_scope")
+    );
+    // A matching exclusion makes the provider's unavailable include inputs irrelevant.
+    let mut lp = serde_json::to_value(
+        &c.state.config.model().await.unwrap().lookup_providers["preview-scope-provider"],
+    )
+    .unwrap();
+    lp["scope"]["exclude_bundles"] = json!(["preview-block"]);
+    put_entity(&c, "lookup-providers", "preview-scope-provider", lp.clone()).await;
+    let mut exclusion = profile();
+    exclusion["block"] = json!([]);
+    exclusion["lookup_providers"] = p["lookup_providers"].clone();
+    put_entity(&c, "profiles", "preview-profile", exclusion.clone()).await;
+    common::settled(&c).await;
+    b["name"] = json!("exact.preview.demo");
+    b["sample_answer"] = json!([{"name":"exact.preview.demo","type":"A","data":"192.0.2.70","ttl":60}]);
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "answer", "{r}");
+    assert!(
+        !r["before"]["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["bundle"] == "unbuilt-preview-scope")
+    );
+    // With no scope exclusions/includes, a sync provider can block before a bad sample.
+    lp["scope"] = json!({});
+    put_entity(&c, "lookup-providers", "preview-scope-provider", lp).await;
+    common::settled(&c).await;
+    let mut cyclic = body(&edge, "clean.preview.demo");
+    cyclic["sample_answer"] = json!([
+        {"name":"clean.preview.demo","type":"CNAME","data":"cycle.preview.demo","ttl":60},
+        {"name":"cycle.preview.demo","type":"CNAME","data":"clean.preview.demo","ttl":60}
+    ]);
+    let r = preview(&c, cyclic).await;
+    assert_eq!(r["before"]["outcome"], "unknown", "{r}");
+    assert!(r["before"]["sample_returned"].is_null());
+    assert!(r["before"]["response"].get("invalid_sample").is_some());
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proposed_work_budget_is_cumulative_across_query_and_cname_calls() {
+    let (c, edge) = setup().await;
+    manual_feed(&c, "preview-cumulative-feed", json!({})).await;
+    let rules = ["first.budget.demo", "second.budget.demo"]
+        .into_iter()
+        .flat_map(|name| (0..2500).map(move |i| format!("||{name}^$ctag=absent{i}\n")))
+        .collect::<String>();
+    save_feed(&c, "preview-cumulative-feed", &rules).await;
+    let mut b = body(&edge, "first.budget.demo");
+    b["policy"] = json!("proposed");
+    b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{"id":"preview-block","name":"Cumulative proposal","purpose":"block","feeds":[{"feed":"preview-cumulative-feed"}]}});
+    let first = preview(&c, b.clone()).await;
+    assert_eq!(first["before"]["outcome"], "answer", "{first}");
+    b["sample_answer"] = json!([
+        {"name":"first.budget.demo","type":"CNAME","data":"second.budget.demo","ttl":60},
+        {"name":"second.budget.demo","type":"A","data":"192.0.2.80","ttl":60}
+    ]);
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "unknown", "{r}");
+    assert!(
+        r["before"]["unknowns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("4096-entry work bound")),
+        "{r}"
+    );
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proposed_bundle_reuses_pattern_rows_for_sample_addresses() {
+    let (c, edge) = setup().await;
+    manual_feed(&c, "patterns", json!({})).await;
+    let rules = (0..1500)
+        .map(|i| format!("||p{i}x*.pattern.demo^\n"))
+        .collect::<String>();
+    save_feed(&c, "patterns", &rules).await;
+    let mut b = body(&edge, "clean.preview.demo");
+    b["policy"] = json!("proposed");
+    b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{"id":"preview-block","name":"Patterns","purpose":"block","feeds":[{"feed":"patterns"}]}});
+    b["sample_answer"] = json!([
+        {"name":"clean.preview.demo","type":"A","data":"192.0.2.1","ttl":60},
+        {"name":"clean.preview.demo","type":"A","data":"192.0.2.2","ttl":60}
+    ]);
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "answer", "{r}");
+    assert_eq!(r["before"]["sample_returned"], true);
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_sample_is_decided_even_after_the_displayed_trace_ends() {
+    let (c, edge) = setup().await;
+    for id in ["extra-one", "extra-two"] {
+        put_entity(
+            &c,
+            "bundles",
+            id,
+            json!({"id":id,"name":id,"purpose":"block","feeds":[{"feed":"preview-allow-feed"}]}),
+        )
+        .await;
+        common::bundles::build(&c, id).await.unwrap();
+    }
+    let mut p = profile();
+    p["block"] = json!(["extra-one", "extra-two", "preview-block"]);
+    put_entity(&c, "profiles", "preview-profile", p).await;
+    let mut ed = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
+    ed["limits"] = json!({"max_rrset_records":64});
+    put_entity(&c, "edges", &edge.id, ed).await;
+    common::settled(&c).await;
+    let mut b = body(&edge, "clean.preview.demo");
+    b["sample_answer"] = (1..=64)
+        .map(|i| json!({"name":"clean.preview.demo","type":"A","data":format!("192.0.2.{i}"),"ttl":60}))
+        .collect();
+    let first = preview(&c, b.clone()).await;
+    assert_eq!(first["before"]["outcome"], "answer", "{first}");
+    assert_eq!(first["before"]["sample_returned"], true);
+    assert_eq!(first["before"]["stages"].as_array().unwrap().len(), 256);
+    save(&c, "||192.0.2.64^\n").await;
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    assert_eq!(r["before"]["winning_rule"]["value"], "192.0.2.64");
+    assert_eq!(r["before"]["winning_rule"]["bundle"], "preview-block");
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forward_zone_and_listener_limits_match_the_serving_edge() {
+    let (c, edge) = setup().await;
+    let limit = picket_edge::dns::runtime::bounds::MAX_ZONES_PER_PROFILE;
+    let group = c
+        .state
+        .config
+        .model()
+        .await
+        .unwrap()
+        .upstream_groups
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    // Seed the definitions in one fixture transaction, then attach the zones around validation too:
+    // a save refuses more than an edge runs.
+    let edge_id = edge.id.clone();
+    let ids = c
+        .state
+        .db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            let mut ids = Vec::new();
+            for i in 0..=limit {
+                let id = format!("preview-zone-{i}");
+                picket_core::config::store::write_zone(
+                    &tx,
+                    &picket_core::config::model::ForwardZoneDef {
+                        id: id.clone(),
+                        zone: if i == limit {
+                            "exact.preview.demo".into()
+                        } else {
+                            format!("z{i}.forward.preview.demo")
+                        },
+                        group: group.clone(),
+                        ..Default::default()
+                    },
+                )?;
+                ids.push(id);
+            }
+            let listeners = picket_edge::dns::runtime::bounds::MAX_LISTENERS;
+            for i in 0..=listeners {
+                let managed = i == 0 || i == listeners;
+                let listener = serde_json::from_value(json!({
+                    "id": format!("preview-limit-{i:03}"),
+                    "name": format!("Limit {i}"),
+                    "proto": if managed { "dot" } else { "dns" },
+                    "bind": format!("192.0.2.1:{}", 5600 + i),
+                    "ips": ["192.0.2.1"],
+                    "edges": [edge_id],
+                    "tls": if managed { json!({"managed":format!("limit{i}.home.arpa")}) } else { json!(null) }
+                }))?;
+                picket_core::config::store::write_listener(&tx, &listener)?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(ids)
+        })
+        .await
+        .unwrap();
+    let mut p = profile();
+    p["forward_zones"] = json!(ids);
+    let def: picket_core::config::model::ProfileDef = serde_json::from_value(p).unwrap();
+    store_around_validation(&c, move |tx| picket_core::config::store::write_profile(tx, &def)).await;
+    let serving = c.state.edges.publisher.current(&edge.id).unwrap();
+    assert_eq!(
+        serving.config.profiles["preview-profile"].forward_zones.len(),
+        limit + 1
+    );
+    let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
+    let actual = runtime.profile("preview-profile").unwrap();
+    for n in [
+        "child.z0.forward.preview.demo".to_owned(),
+        format!("child.z{}.forward.preview.demo", limit - 1),
+    ] {
+        let qn = picket_wire::QName::from_text(&n).unwrap();
+        let zone = actual.zones.longest_match(qn.as_name()).unwrap();
+        let r = preview(&c, body(&edge, &n)).await;
+        assert_eq!(r["before"]["response"]["source"], "forward_zone", "{r}");
+        assert_eq!(r["before"]["response"]["zone"], zone.id.as_ref(), "{r}");
+    }
+    let qn = picket_wire::QName::from_text("exact.preview.demo").unwrap();
+    assert!(actual.zones.longest_match(qn.as_name()).is_none());
+    let r = preview(&c, body(&edge, "exact.preview.demo")).await;
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    let listener_limit = picket_edge::dns::runtime::bounds::MAX_LISTENERS;
+    assert!(serving.config.listeners.len() > listener_limit);
+    for (name, admitted) in [
+        ("limit0.home.arpa".to_owned(), true),
+        (format!("limit{listener_limit}.home.arpa"), false),
+    ] {
+        let qn = picket_wire::QName::from_text(&name).unwrap();
+        assert_eq!(runtime.managed_answer(qn.as_name()).is_some(), admitted);
+        let r = preview(&c, body(&edge, &name)).await;
+        if admitted {
+            assert_eq!(r["before"]["response"]["source"], "managed_listener", "{r}");
+        } else {
+            assert_eq!(r["before"]["response"]["source"], "local", "{r}");
+            assert_eq!(r["before"]["response"]["rcode"], "NXDOMAIN", "{r}");
+        }
+    }
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_membership_changes_keep_the_querying_device_fixed() {
+    let (c, edge) = setup().await;
+    put_entity(
+        &c,
+        "profiles",
+        "preview-fallback",
+        json!({"id":"preview-fallback","name":"Fallback"}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "clients",
+        "tablet",
+        json!({"name":"tablet","macs":["02:00:00:00:00:a1"],"profile":"preview-profile"}),
+    )
+    .await;
+    let response = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"default_profile":"preview-fallback"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    common::settled(&c).await;
+    let mut b = body(&edge, "exact.preview.demo");
+    b["device"] = json!("tablet");
+    b["address"] = json!("192.0.2.20");
+    b["after"] = json!("proposed");
+    b["proposed_change"] = json!({"kind":"client","id":"tablet","op":"put","body":{"name":"tablet","macs":["02:00:00:00:00:b1"],"profile":"preview-profile"}});
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    assert_eq!(
+        r["source"],
+        json!({"address":"192.0.2.20","address_from":"request","last_seen_at":null,"mac":"02:00:00:00:00:a1","mac_from":"client_first_mac"})
+    );
+    assert_eq!(r["before"]["selection"]["client"], "tablet", "{r}");
+    assert_eq!(r["after"]["selection"]["profile"], "preview-fallback", "{r}");
+    assert_eq!(r["after"]["outcome"], "answer", "{r}");
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proposed_previews_honor_key_bound_edge_lookup_capabilities() {
+    let (c, edge) = setup().await;
+    put_entity(&c,"lookup-providers","preview-provider",json!({"id":"preview-provider","name":"Preview provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"pointer":"/risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
+    common::settled(&c).await;
+    let mut p = profile();
+    p["lookup_providers"] = json!([{"provider":"preview-provider","timing":"before_answer"}]);
+    let mut b = body(&edge, "clean.preview.demo");
+    b["after"] = json!("proposed");
+    b["proposed_change"] = json!({"kind":"profile","id":"preview-profile","op":"put","body":p});
+    let key = c.state.config.model().await.unwrap().edges[&edge.id].key.clone();
+    // Only the current key's report authorizes a module: a superseded key's report counts as no
+    // report, which authorizes none.
+    for (reported, current_key, accepted) in [
+        (vec![], true, false),
+        (vec!["http_json".to_owned()], true, true),
+        (vec!["http_json".to_owned()], false, false),
+        (vec![], false, false),
+    ] {
+        c.state.edges.hub.update_live(&edge.id, |live| {
+            live.hello = Some(picket_core::edges::hub::HelloInfo {
+                lookup_modules: reported,
+                ..Default::default()
+            });
+            live.hello_key = Some(if current_key {
+                key.clone()
+            } else {
+                "superseded-key".into()
+            });
+        });
+        let (status, r) = request(&c, &b).await;
+        assert_eq!(status.is_success(), accepted, "{status}: {r}");
+        if !accepted {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{r}");
+        }
+    }
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_listener_answers_filter_families_and_report_nodata() {
+    let (c, edge) = setup().await;
+    for (ips, cases) in [
+        (
+            json!(["192.0.2.1"]),
+            vec![
+                ("A", vec!["192.0.2.1"]),
+                ("AAAA", vec![]),
+                ("TXT", vec![]),
+                ("ANY", vec![]),
+            ],
+        ),
+        (
+            json!(["192.0.2.1", "2001:db8::1"]),
+            vec![("A", vec!["192.0.2.1"]), ("AAAA", vec!["2001:db8::1"])],
+        ),
+        (
+            json!(
+                (1..=32)
+                    .map(|i| format!("192.0.2.{i}"))
+                    .chain(std::iter::once("2001:db8::1".into()))
+                    .collect::<Vec<_>>()
+            ),
+            vec![("AAAA", vec![])],
+        ),
+    ] {
+        let listener = json!({"id":"preview-dot","name":"Preview DoT","proto":"dot","bind":"192.0.2.1:853","ips":ips,"edges":[edge.id],"tls":{"managed":"dns.home.arpa"}});
+        if ips.as_array().unwrap().len() > picket_api::edge_limits::LISTENER_IPS {
+            let def: picket_core::config::model::ListenerDef = serde_json::from_value(listener).unwrap();
+            store_around_validation(&c, move |tx| picket_core::config::store::write_listener(tx, &def)).await;
+        } else {
+            put_entity(&c, "listeners", "preview-dot", listener).await;
+        }
+        common::settled(&c).await;
+        for (qt, expected) in cases {
+            let mut b = body(&edge, "strict.dns.home.arpa");
+            b["qtype"] = json!(qt);
+            let r = preview(&c, b).await;
+            assert_eq!(r["before"]["response"]["addresses"], json!(expected), "{qt}: {r}");
+            assert_eq!(r["before"]["response"]["rcode"], "NOERROR", "{r}");
+            assert_eq!(r["before"]["response"]["nodata"], expected.is_empty(), "{r}");
+        }
+    }
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_rule_tags_use_only_the_edges_first_64_entries() {
+    let (c, edge) = setup().await;
+    for retained in [false, true] {
+        let mut tags: Vec<_> = (0..65).map(|i| format!("padding{i}")).collect();
+        tags[if retained { 63 } else { 64 }] = "child".into();
+        let client: picket_core::config::model::ClientDef = serde_json::from_value(
+            json!({"name":"tag-limit","source_ips":["192.0.2.0/24"],"tags":tags,"profile":"preview-profile"}),
+        )
+        .unwrap();
+        store_around_validation(&c, move |tx| {
+            picket_core::config::store::write_client(tx, &client)
+        })
+        .await;
+        let serving = c.state.edges.publisher.current(&edge.id).unwrap();
+        let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
+        let device = runtime.device("192.0.2.20".parse().unwrap(), None);
+        let client = runtime.clients.naming_client(&device).unwrap();
+        assert_eq!(client.tags.len(), 64);
+        assert_eq!(client.tags.iter().any(|t| t.as_ref() == "child"), retained);
+        let r = preview(&c, body(&edge, "tagged.preview.demo")).await;
+        assert_eq!(
+            r["before"]["outcome"],
+            if retained { "block_response" } else { "answer" },
+            "{r}"
+        );
+    }
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_beyond_the_edges_limit_do_not_select_profiles() {
+    let (c, edge) = setup().await;
+    put_entity(
+        &c,
+        "profiles",
+        "preview-fallback",
+        json!({"id":"preview-fallback","name":"Fallback"}),
+    )
+    .await;
+    let response = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"default_profile":"preview-fallback"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    common::settled(&c).await;
+    let limit = picket_edge::dns::profiles::MAX_CLIENTS;
+    c.state
+        .db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            for i in 0..=limit {
+                picket_core::config::store::write_client(
+                    &tx,
+                    &picket_core::config::model::ClientDef {
+                        name: format!("limit-{i:04}"),
+                        position: Some(u32::try_from(i).unwrap()),
+                        macs: vec![format!("02:00:00:00:{:02x}:{:02x}", i / 256, i % 256)],
+                        profile: (i == limit).then(|| "preview-profile".into()),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let mut p = profile();
+    p["ttl"] = json!({"min":0,"max":1234});
+    put_entity(&c, "profiles", "preview-profile", p).await;
+    common::settled(&c).await;
+    let serving = c.state.edges.publisher.current(&edge.id).unwrap();
+    assert_eq!(serving.config.clients.len(), limit + 1);
+    let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
+    let mac_text = format!("02:00:00:00:{:02x}:{:02x}", limit / 256, limit % 256);
+    let mac = picket_edge::neighbours::parse_mac(&mac_text).unwrap();
+    let device = runtime.device("192.0.2.20".parse().unwrap(), Some(mac));
+    assert_eq!(
+        runtime.choose(None, &device),
+        picket_edge::dns::profiles::Choice::Profile("preview-fallback".into())
+    );
+    let mut b = body(&edge, "exact.preview.demo");
+    b["device"] = json!(mac_text);
+    b["address"] = json!("192.0.2.20");
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["selection"]["profile"], "preview-fallback", "{r}");
+    assert_eq!(r["before"]["outcome"], "answer", "{r}");
+    c.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_source_prefixes_keep_the_edges_first_owner() {
+    let (c, edge) = setup().await;
+    put_entity(
+        &c,
+        "profiles",
+        "preview-fallback",
+        json!({"id":"preview-fallback","name":"Fallback"}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "preview-denied",
+        json!({"id":"preview-denied","name":"Denied","admitted_sources":network(&c, "test-net-2", &["198.51.100.0/24"]).await}),
+    )
+    .await;
+    let response = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"default_profile":"preview-fallback"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    for (first_profile, ranges, expected) in [
+        (None, vec!["192.0.2.0/24"], "preview-fallback"),
+        (Some("preview-denied"), vec!["192.0.2.0/24"], "preview-fallback"),
+        (None, vec!["192.0.2.0/24", "192.0.2.0/25"], "preview-profile"),
+        (None, vec!["::ffff:192.0.2.0/120"], "preview-fallback"),
+    ] {
+        put_entity(
+            &c,
+            "clients",
+            "range-first",
+            json!({"name":"range-first","source_ips":["192.0.2.0/24"],"profile":first_profile}),
+        )
+        .await;
+        put_entity(
+            &c,
+            "clients",
+            "range-second",
+            json!({"name":"range-second","source_ips":ranges,"profile":"preview-profile"}),
+        )
+        .await;
+        common::settled(&c).await;
+        let serving = c.state.edges.publisher.current(&edge.id).unwrap();
+        let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
+        let device = runtime.device("192.0.2.20".parse().unwrap(), None);
+        assert_eq!(
+            runtime.choose(None, &device),
+            picket_edge::dns::profiles::Choice::Profile(expected.into())
+        );
+        let r = preview(&c, body(&edge, "exact.preview.demo")).await;
+        assert_eq!(r["before"]["selection"]["profile"], expected, "{r}");
+        assert_eq!(
+            r["before"]["outcome"],
+            if expected == "preview-profile" {
+                "block_response"
+            } else {
+                "answer"
+            },
+            "{r}"
+        );
+    }
+    c.stop.cancel();
+}
+
+/// #238: query preview evaluates the query name (`1.2.3.4`) and then the sample answer address
+/// (`1.2.3.4`) against the same served bundle and shared `ReplayCaches`; the address stage must
+/// still hit an IP range rule covering `1.2.3.4` rather than reusing the query name's candidates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_separates_same_text_query_name_and_answer_address() {
+    let (c, edge) = setup().await;
+    manual_feed(&c, "preview-cidr-feed", json!({"format": "plain"})).await;
+    save_feed(&c, "preview-cidr-feed", "1.2.3.0/24\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "preview-block",
+        json!({"id":"preview-block","name":"Preview block","purpose":"block","feeds":[{"feed":"preview-feed"},{"feed":"preview-cidr-feed"}]}),
+    )
+    .await;
+    common::settled(&c).await;
+
+    let mut b = body(&edge, "1.2.3.4");
+    b["sample_answer"] = json!([
+        {"name": "1.2.3.4", "type": "A", "ttl": 60, "data": "1.2.3.4"}
+    ]);
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    assert_eq!(r["before"]["winning_rule"]["stage"], "answer_ip", "{r}");
+    assert_eq!(r["before"]["winning_rule"]["bundle"], "preview-block", "{r}");
+    assert_eq!(
+        r["before"]["winning_rule"]["matches"][0]["rule"], "1.2.3.0/24",
+        "{r}"
+    );
+    c.stop.cancel();
+}

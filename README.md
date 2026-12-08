@@ -261,7 +261,8 @@ cargo nextest run --profile ci --cargo-profile ci --workspace --locked
 cargo test --profile ci --workspace --doc --locked
 ```
 
-`picket-core`'s integration tests build as one test binary (`tests/main.rs` declares each file);
+`picket-core`'s integration tests build as one test binary, in a folder per feature
+(`tests/feeds/`, `tests/logs/`, ...: `tests/main.rs` declares the folders, each `mod.rs` its files);
 nextest runs each test in its own process and kills one still running after 5 minutes
 (`.config/nextest.toml`). The `ci` profile optimises the rules, bundle and wire crates, and
 `picket-schedule` is built at opt-level 3 in every dev build (its backtests are CPU-bound);

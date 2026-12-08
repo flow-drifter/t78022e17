@@ -1,0 +1,450 @@
+//! Edge sessions (api.md §2): the session flow, one session per edge, key changes and deletions
+//! ending sessions, connection shares, capped message rates, and the heartbeat interval.
+
+use super::*;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_flow_changed_after_an_edit_and_one_session_per_edge() {
+    let c = common::start_core(plain()).await;
+    // The system bundles' first builds publish config objects of their own: on a loaded machine
+    // they land late, so the `changed` counted below would be theirs.
+    common::settled(&c).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, welcome) = a.session(hello("b1")).await;
+    assert_eq!(welcome["edge_id"], a.id.as_str());
+    assert_eq!(welcome["edge_name"], "edge-a");
+    assert_eq!(welcome["core_version"], picket_api::VERSION);
+    assert!(welcome["server_time"].as_str().is_some());
+    let version: Option<String> = q1(
+        &c,
+        "SELECT edge_version FROM edge_boots WHERE edge_id = ?1 AND boot = 'b1'",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert_eq!(version.as_deref(), Some(picket_api::VERSION));
+
+    let (st, etag1, _) = a.config(None).await;
+    assert_eq!(st, 200);
+    let etag1 = etag1.unwrap();
+
+    // A heartbeat lands in edge_status and the live state.
+    send(
+        &mut ws,
+        json!({"type": "heartbeat", "data": heartbeat("b1", Timestamp::now(), 1000, 3)}),
+    )
+    .await;
+    assert!(
+        eventually(|| async {
+            q1::<Option<String>>(
+                &c,
+                "SELECT heartbeat_json FROM edge_status WHERE edge_id = ?1",
+                vec![a.id.clone()],
+            )
+            .await
+            .flatten()
+            .is_some()
+        })
+        .await
+    );
+    let view = picket_core::edges::status::view(&c.state, &a.id).await.unwrap();
+    assert!(view.online);
+    assert!(view.session.is_some());
+    assert_eq!(view.hello.as_ref().unwrap().arch, "x86_64");
+
+    // A config edit → `changed` with the new ETag; the edge fetches it with If-None-Match. Each
+    // `changed` names the object current when it was sent; the edit's is the one whose object
+    // holds the client (any other publication is skipped, as the edge would refetch).
+    add_client(&c, "office-pc").await;
+    let mut last = etag1.clone();
+    let etag2 = loop {
+        let etag2 = recv_changed(&mut ws, &last).await.expect("changed");
+        let (st, etag, body) = a.config(Some(&etag1)).await;
+        assert_eq!(st, 200);
+        let has = body["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["name"] == "office-pc");
+        if has && etag.as_deref() == Some(etag2.as_str()) {
+            break etag2;
+        }
+        last = etag2;
+    };
+    assert_eq!(a.config(Some(&etag2)).await.0, 304);
+
+    // A newer session replaces the older, which is closed; the newer gets `changed`.
+    let (mut ws2, _) = a.session(hello("b1")).await;
+    assert!(closed(&mut ws).await, "the older session closes");
+    add_client(&c, "tablet").await;
+    recv_changed(&mut ws2, &etag2)
+        .await
+        .expect("changed on the newer session");
+
+    // A deleted edge loses its session.
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(a.id.clone()), Actor::cli(), None)
+        .await
+        .unwrap();
+    assert!(closed(&mut ws2).await, "a deleted edge's session closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_change_or_a_deletion_ends_waiting_and_open_sessions() {
+    // api.md §1 Key change (A1): the old key stops working at once, for a session already up and
+    // for one that upgraded and still waits to send its hello.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let rid = picket_core::edges::requests::revoke_allow(&c.state, &a.id, "a-1")
+        .await
+        .unwrap();
+    let (mut open, _) = a.session(hello("b1")).await;
+    let mut waiting = a.connect().await;
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &new.fingerprint).await;
+    assert!(closed(&mut open).await, "the open session ends");
+    // The waiting session's hello gets no session, and changes nothing: no status, no alert, no
+    // acknowledgement of a revoke list it learned earlier, no boot.
+    let mut h = hello("b2");
+    h["applied"] = json!({"revoked_allows": rid});
+    h["conditions"] =
+        json!([{"kind": "memory_low", "since": ts(Timestamp::now() - jiff::SignedDuration::from_hours(1))}]);
+    send(&mut waiting, json!({"type": "hello", "data": h})).await;
+    assert!(common::edge::recv_type(&mut waiting, "welcome").await.is_none());
+    assert_ne!(
+        c.state.edges.hub.live(&a.id).hello.map(|h| h.boot).as_deref(),
+        Some("b2")
+    );
+    assert!(!alert_open(&c, &format!("edge_memory_low:{}", a.id)).await);
+    let acked: Option<Option<String>> = q1(
+        &c,
+        "SELECT revoke_acked_at FROM temp_allows WHERE edge_id = ?1 AND allow_id = 'a-1'",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert_eq!(acked, Some(None));
+    let b2: Option<i64> = q1(
+        &c,
+        "SELECT 1 FROM edge_boots WHERE edge_id = ?1 AND boot = 'b2'",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert!(b2.is_none());
+    // The old key is refused on new requests; the new key gets a session.
+    assert!(a.http.get(a.url(&a.config_path())).send().await.is_err());
+    let (_ws, _) = new.session(hello("b3")).await;
+
+    // A deleted edge: its open session ends, a waiting one gets nothing.
+    let d = FakeEdge::registered(&c, "edge-d").await;
+    let (mut open_d, _) = d.session(hello("d1")).await;
+    let mut waiting_d = d.connect().await;
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(d.id.clone()), Actor::cli(), None)
+        .await
+        .unwrap();
+    assert!(closed(&mut open_d).await);
+    send(&mut waiting_d, json!({"type": "hello", "data": hello("d2")})).await;
+    assert!(common::edge::recv_type(&mut waiting_d, "welcome").await.is_none());
+    let d2: Option<i64> = q1(
+        &c,
+        "SELECT 1 FROM edge_boots WHERE edge_id = ?1 AND boot = 'd2'",
+        vec![d.id.clone()],
+    )
+    .await;
+    assert!(d2.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_sessions_keep_their_connection_share() {
+    // README §2 Bounded (A3): an upgraded session keeps its connection's share of the port, so
+    // sessions waiting for their hello can't push one address past its share.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let mut held = Vec::new();
+    for _ in 0..picket_core::edge_api::MAX_CONNECTIONS_PER_IP {
+        held.push(a.connect().await);
+    }
+    assert!(
+        a.http.get(a.url(&a.config_path())).send().await.is_err(),
+        "this address's share is held by its sessions"
+    );
+    drop(held);
+    assert!(
+        eventually(|| async { a.http.get(a.url(&a.config_path())).send().await.is_ok() }).await,
+        "the share comes back when the sessions end"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_messages_are_stored_at_a_capped_rate() {
+    // README §2 Bounded, api.md §3 (A4): heartbeats sooner than the interval after the last
+    // stored one only update the live copy; hellos are admitted at a capped rate per edge.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let now = Timestamp::now();
+    for i in 0..5u64 {
+        let hb = heartbeat(
+            "b1",
+            now + jiff::SignedDuration::from_secs(i as i64),
+            1000 * (i + 1),
+            10 * i,
+        );
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    }
+    assert!(
+        eventually(|| async {
+            c.state
+                .edges
+                .hub
+                .live(&a.id)
+                .heartbeat
+                .is_some_and(|h| h.up_ms == 5000)
+        })
+        .await,
+        "the live copy shows the last heartbeat"
+    );
+    let edge = a.id.clone();
+    let samples: i64 = c
+        .state
+        .metrics_db
+        .read(move |conn| {
+            conn.query_row("SELECT count(*) FROM samples WHERE edge_id = ?1", [edge], |r| {
+                r.get(0)
+            })
+            .map_err(anyhow::Error::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(samples, 1, "one heartbeat stored per interval");
+    let stored: Option<String> = q1(
+        &c,
+        "SELECT heartbeat_json FROM edge_status WHERE edge_id = ?1",
+        vec![a.id.clone()],
+    )
+    .await;
+    let stored: Value = serde_json::from_str(&stored.unwrap()).unwrap();
+    assert_eq!(stored["up_ms"], 1000);
+    drop(ws);
+    // A reconnect loop with a fresh boot each time: a burst, then refused.
+    let mut welcomed = 0;
+    for i in 0..15 {
+        let mut ws = a.connect().await;
+        send(&mut ws, json!({"type": "hello", "data": hello(&format!("r{i}"))})).await;
+        if common::edge::recv_type(&mut ws, "welcome").await.is_some() {
+            welcomed += 1;
+        }
+    }
+    let burst = picket_core::edges::hub::HELLO_BURST as i64;
+    assert_eq!(welcomed, burst - 1, "the first session took one hello");
+    let boots: Option<i64> = q1(
+        &c,
+        "SELECT count(*) FROM edge_boots WHERE edge_id = ?1",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert_eq!(boots, Some(burst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hellos_from_a_replaced_key_spend_none_of_the_edges_tokens() {
+    // README §2 Bounded, api.md §1 (CC6): an edge's hello tokens are taken only by hellos from
+    // its registered key, so sessions of an old key that upgraded before the key change can't
+    // lock the edge's new key out.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let burst = picket_core::edges::hub::HELLO_BURST as usize;
+    let mut waiting = Vec::new();
+    for _ in 0..burst {
+        waiting.push(a.connect().await);
+    }
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &new.fingerprint).await;
+    for (i, ws) in waiting.iter_mut().enumerate() {
+        send(ws, json!({"type": "hello", "data": hello(&format!("old{i}"))})).await;
+        assert!(common::edge::recv_type(ws, "welcome").await.is_none());
+    }
+    drop(waiting);
+    let mut ws = new.connect().await;
+    send(&mut ws, json!({"type": "hello", "data": hello("b1")})).await;
+    assert!(
+        common::edge::recv_type(&mut ws, "welcome").await.is_some(),
+        "the new key gets its session"
+    );
+}
+
+/// Sends a hello on each of `edge`'s waiting sessions at once; each is closed for its key (1008),
+/// none for the rate (1013).
+async fn refused_for_the_key(edge: &FakeEdge, waiting: &mut [common::edge::Ws]) {
+    for (i, ws) in waiting.iter_mut().enumerate() {
+        send(
+            ws,
+            json!({"type": "hello", "data": hello(&format!("{}-{i}", edge.id))}),
+        )
+        .await;
+    }
+    for ws in waiting.iter_mut() {
+        assert_eq!(
+            common::edge::close_code(ws).await,
+            Some(1008),
+            "closed for the key"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_change_takes_effect_with_its_commit() {
+    // #102: the key registry refreshes on the writer with the commit, so a replaced key, or a
+    // deleted edge's, is refused from the moment the change commits. Its hellos, all sent at
+    // once, are each closed for the key (1008), never for the rate (1013): none registers or
+    // spends the edge's tokens on a registry the change hasn't reached, and the new key gets its
+    // session.
+    let c = common::start_core(plain()).await;
+    let hub = &c.state.edges.hub;
+    let burst = picket_core::edges::hub::HELLO_BURST as usize;
+
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let mut waiting = Vec::new();
+    for _ in 0..burst {
+        waiting.push(a.connect().await);
+    }
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &new.fingerprint).await;
+    assert!(
+        !hub.pins(&a.id, &a.fingerprint),
+        "the old key is refused as soon as the change commits"
+    );
+    assert!(hub.pins(&a.id, &new.fingerprint));
+    refused_for_the_key(&a, &mut waiting).await;
+    assert_eq!(hub.hellos_refused(), 0, "refused for the key, never for the rate");
+    let mut ws = new.connect().await;
+    send(&mut ws, json!({"type": "hello", "data": hello("b1")})).await;
+    assert!(
+        common::edge::recv_type(&mut ws, "welcome").await.is_some(),
+        "the new key gets its session"
+    );
+
+    let d = FakeEdge::registered(&c, "edge-d").await;
+    let mut waiting = Vec::new();
+    for _ in 0..burst {
+        waiting.push(d.connect().await);
+    }
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(d.id.clone()), Actor::cli(), None)
+        .await
+        .unwrap();
+    assert!(
+        !hub.pins(&d.id, &d.fingerprint),
+        "a deleted edge's key is refused as soon as the deletion commits"
+    );
+    refused_for_the_key(&d, &mut waiting).await;
+    assert_eq!(hub.hellos_refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_registry_asks_the_database() {
+    // #102: when a commit's refresh fails, the registry may still pin a replaced key. Marked
+    // stale, it vouches for nothing: the old key's hellos are closed for the key (1008) before
+    // they take a token, the new key and another edge get their sessions, confirmed by the
+    // database.
+    let c = common::start_core(plain()).await;
+    let hub = &c.state.edges.hub;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let b = FakeEdge::registered(&c, "edge-b").await;
+    let mut waiting = Vec::new();
+    for _ in 0..picket_core::edges::hub::HELLO_BURST as usize {
+        waiting.push(a.connect().await);
+    }
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &new.fingerprint).await;
+    // The watch has handled the change, so nothing refreshes the registry below.
+    let committed = *c.state.config.subscribe().borrow();
+    let mut seen = c.state.edges.config_seen.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), seen.wait_for(|g| *g >= committed))
+        .await
+        .expect("the edge watch handles the key change")
+        .unwrap();
+    // The registry as a failed refresh leaves it: the old key still pinned, marked stale.
+    hub.note_registered(
+        &picket_core::edges::hub::Registered {
+            id: a.id.clone(),
+            name: "edge-a".into(),
+            fingerprint: a.fingerprint.clone(),
+        },
+        &hub.registry_generation(),
+    );
+    hub.mark_registry_stale();
+    assert!(hub.pins(&a.id, &a.fingerprint) && hub.registry_stale());
+    refused_for_the_key(&a, &mut waiting).await;
+    assert_eq!(hub.hellos_refused(), 0, "refused for the key, never for the rate");
+    for (edge, boot) in [(&new, "n1"), (&b, "b1")] {
+        let mut ws = edge.connect().await;
+        send(&mut ws, json!({"type": "hello", "data": hello(boot)})).await;
+        assert!(
+            common::edge::recv_type(&mut ws, "welcome").await.is_some(),
+            "{boot}: confirmed by the database"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_heartbeat_interval_runs_from_arrival_not_from_a_late_commit() {
+    // README §2 Bounded, api.md §3 (CC7): a heartbeat is stored when the interval has passed
+    // since the last stored one arrived, however long the writer took to commit it.
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::from_secs(1));
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let (release, rx) = std::sync::mpsc::channel::<()>();
+    let db = c.state.db.clone();
+    let held = tokio::spawn(async move {
+        db.write(move |_| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test wait bounded by timeout; timeout expiry is expected"
+            )]
+            let _ = rx.recv_timeout(Duration::from_secs(30));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t0 = Timestamp::now();
+    send(
+        &mut ws,
+        json!({"type": "heartbeat", "data": heartbeat("b1", t0, 1000, 1)}),
+    )
+    .await;
+    // The writer commits the first heartbeat 1.8 s after it arrived …
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+    // … and the second arrives 2 s after the first: the interval (1 s) has passed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send(
+        &mut ws,
+        json!({"type": "heartbeat", "data": heartbeat("b1", t0 + jiff::SignedDuration::from_secs(2), 3000, 2)}),
+    )
+    .await;
+    assert!(
+        eventually(|| async {
+            c.state
+                .edges
+                .hub
+                .live(&a.id)
+                .heartbeat
+                .is_some_and(|h| h.up_ms == 3000)
+        })
+        .await
+    );
+    let stored: Option<String> = q1(
+        &c,
+        "SELECT heartbeat_json FROM edge_status WHERE edge_id = ?1",
+        vec![a.id.clone()],
+    )
+    .await;
+    let stored: Value = serde_json::from_str(&stored.unwrap()).unwrap();
+    assert_eq!(stored["up_ms"], 3000, "the second heartbeat was stored");
+}

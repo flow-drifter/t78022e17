@@ -1,0 +1,1504 @@
+//! Attribution replay, its bounds and the check of unchecked cold lookups (core.md §6, §9;
+//! bundles.md §2, §6; build-and-test.md §5 rows "Attribution" and "Hot and cold parts"); review
+//! fix-w5a items N12 (one compiled-pattern budget), N15 (allows by an exception), N19 (capped
+//! replays skip the self-check) and N20 (cold checks only for names that reached the cold stage),
+//! and a bundle version an edge keeps running past retention.
+//!
+//! Each test uses the logs fixture ([`common::logs::Setup`]): records go in through
+//! `POST /v1/logs` and the test runs the analysis itself.
+
+use crate::common;
+
+use common::bundles::{build, manual_feed, put_entity, save, wait};
+use common::logs::{Setup, short};
+use jiff::Timestamp;
+use serde_json::{Value, json};
+
+/// Re-renders the edge's config after a profile change and returns the new config id, once the
+/// published config holds `profile`.
+async fn publish(s: &Setup, profile: &str) -> String {
+    s.c.state.edges.publisher.render(&s.c.state, None).await.unwrap();
+    let mut id = String::new();
+    wait(&format!("a config with profile {profile}"), || {
+        let cur = s.c.state.edges.publisher.current(&s.edge.id);
+        let ok = cur
+            .as_ref()
+            .is_some_and(|p| p.config.profiles.contains_key(profile));
+        if let Some(p) = &cur {
+            id = p.config_id.clone();
+        }
+        async move { ok }
+    })
+    .await;
+    id
+}
+
+/// One record's stored attribution: (status, matches_json).
+fn attribution(s: &Setup, at: Timestamp, seq: u64) -> (String, Value) {
+    let status: String = s.part(at, &format!("SELECT status FROM attribution WHERE seq = {seq}"));
+    let m: String = s.part(
+        at,
+        &format!("SELECT matches_json FROM attribution WHERE seq = {seq}"),
+    );
+    (status, serde_json::from_str(&m).unwrap())
+}
+
+/// A record of profile `profile` under `versions` (`pv`).
+fn rec(
+    s: &Setup,
+    seq: u64,
+    at: Timestamp,
+    qname: &str,
+    decision: &str,
+    reason: Value,
+    pv: (&str, &Value),
+) -> Value {
+    let (profile, versions) = pv;
+    let mut r = s.q("b-a", seq, at, qname, decision, reason);
+    r["profile"] = json!(profile);
+    r["versions"] = versions.clone();
+    r
+}
+
+/// N15 and N20 (core.md §6 "an allow by an allow bundle or exception"; rules.md §5 step 5;
+/// bundles.md §6 "Cold lookup"): an allow by a block-bundle exception is attributed with the
+/// exception decisive and passes the self-check; a cold check covers only the names whose cold
+/// stage the edge reached: no CNAME target after an exception pass under `skip_after_allow`
+/// (logged as such, or found by replay for an edge that didn't log it), every one under `all`;
+/// no target an allow bundle allows, and none an exception in the same bundle lets through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
+    let s = Setup::new(None).await;
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n@@||ok.ads.example^\n",
+    )
+    .await;
+    let b1 = build(&s.c, "b1").await.expect("b1 head");
+    manual_feed(&s.c, "f-allow", json!({"category": "privacy"})).await;
+    save(&s.c, "f-allow", "||allowed-target.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "allow-b",
+        json!({"id": "allow-b", "name": "allow-b", "purpose": "allow", "feeds": [{"feed": "f-allow"}]}),
+    )
+    .await;
+    let allow_head = build(&s.c, "allow-b").await.expect("allow head");
+    manual_feed(&s.c, "f-cold", json!({"category": "security"})).await;
+    save(
+        &s.c,
+        "f-cold",
+        "||coldhit.example^\n||allowed-target.example^\n@@||safe.coldhit.example^\n",
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-cold",
+        json!({"id": "b-cold", "name": "b-cold", "feeds": [{"feed": "f-cold", "tier": "cold"}]}),
+    )
+    .await;
+    let cold_head = build(&s.c, "b-cold").await.expect("cold head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "p3",
+        json!({"id": "p3", "name": "p3", "allow": ["allow-b"], "block": ["b1", "b-cold"]}),
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "profiles",
+        "p4",
+        json!({"id": "p4", "name": "p4", "allow": ["allow-b"], "block": ["b1", "b-cold"],
+               "response_checks": "all"}),
+    )
+    .await;
+    publish(&s, "p3").await;
+    let config = publish(&s, "p4").await;
+    let versions = json!({"config": short(&config), "bundles": {
+        "b1": short(&b1), "allow-b": short(&allow_head), "b-cold": short(&cold_head)}});
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let exc = json!({"step": 3, "bundle": "b1", "key": "ok.ads.example", "kind": "subs", "stage": "query"});
+    let with_cname = |mut r: Value, target: &str| {
+        r["cname"] = json!([target]);
+        r["answers"] = json!(["192.0.2.5"]);
+        r["cold_unchecked"] = json!(["b-cold"]);
+        r
+    };
+    let lines = vec![
+        // 1: an exception pass, attributed.
+        rec(
+            &s,
+            1,
+            now,
+            "www.ok.ads.example",
+            "allow",
+            exc.clone(),
+            ("p3", &versions),
+        ),
+        // 2: an exception pass under skip_after_allow: its CNAME target wasn't checked.
+        with_cname(
+            rec(
+                &s,
+                2,
+                now,
+                "www.ok.ads.example",
+                "allow",
+                exc.clone(),
+                ("p3", &versions),
+            ),
+            "coldhit.example",
+        ),
+        // 3: the same from an edge that logged no reason: the replay finds the exception.
+        with_cname(
+            rec(
+                &s,
+                3,
+                now,
+                "www.ok.ads.example",
+                "allow",
+                Value::Null,
+                ("p3", &versions),
+            ),
+            "coldhit.example",
+        ),
+        // 4: under `all` the target was checked: a missed block.
+        with_cname(
+            rec(
+                &s,
+                4,
+                now,
+                "www.ok.ads.example",
+                "allow",
+                exc.clone(),
+                ("p4", &versions),
+            ),
+            "www.coldhit.example",
+        ),
+        // 5: a target the allow bundle allows never reached the cold stage.
+        with_cname(
+            rec(
+                &s,
+                5,
+                now,
+                "plain.example",
+                "allow",
+                Value::Null,
+                ("p3", &versions),
+            ),
+            "allowed-target.example",
+        ),
+        // 6: a target the cold bundle's own (hot) exception lets through neither.
+        with_cname(
+            rec(
+                &s,
+                6,
+                now,
+                "plain2.example",
+                "allow",
+                Value::Null,
+                ("p3", &versions),
+            ),
+            "safe.coldhit.example",
+        ),
+    ];
+    s.post(lines).await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "complete", "{m}");
+    assert_eq!(m["self_check"], "ok", "{m}");
+    assert_eq!(m["decisive"], json!([3, "b1"]), "{m}");
+    let decisive: Vec<&Value> = m["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["role"] == "decisive")
+        .collect();
+    assert_eq!(decisive.len(), 1, "{m}");
+    assert_eq!(decisive[0]["text"], "@@||ok.ads.example^", "{m}");
+    assert_eq!(decisive[0]["feed"], "f-sec");
+    assert!(
+        m["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["text"] == "||ads.example^" && x["role"] == "overridden" && x["by"] == "exception"),
+        "{m}"
+    );
+    let mismatch: i64 = s
+        .scalar_core("SELECT count(*) FROM alerts WHERE kind = 'attribution_mismatch'")
+        .await;
+    assert_eq!(mismatch, 0, "an exception pass passes the self-check");
+    let cold = |seq: u64| s.part::<String>(now, &format!("SELECT cold_check FROM events WHERE seq = {seq}"));
+    assert_eq!(cold(2), "ok", "skip_after_allow: the target wasn't checked");
+    assert_eq!(
+        cold(3),
+        "ok",
+        "the replay finds the exception the edge didn't log"
+    );
+    assert_eq!(cold(4), "missed", "`all` checks the target after an exception");
+    assert_eq!(cold(5), "ok", "an allow bundle allowed the target");
+    assert_eq!(cold(6), "ok", "the bundle's exception let the target through");
+    assert_eq!(
+        s.metric_total("cold_missed_blocks", "\"bundle\":\"b-cold\"")
+            .await,
+        1.0
+    );
+    let hits: i64 = s
+        .scalar_core("SELECT count(*) FROM bundle_key_hits WHERE bundle_id = 'b-cold'")
+        .await;
+    assert_eq!(hits, 1, "only the real miss promotes its key");
+}
+
+/// N19 (core.md §6 step 4; README §2 Bounded): a value with more candidate rules than replay
+/// reads ([`picket_core::logs::replay::MAX_CANDIDATES`]) is replayed partially: its attribution
+/// is `incomplete` and skips the self-check, so no `attribution_mismatch` only a person could
+/// clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capped_replays_are_incomplete_and_skip_the_self_check() {
+    let s = Setup::new(None).await;
+    let n = picket_core::logs::replay::MAX_CANDIDATES + 1;
+    let mut text = String::from("||ads.example^\n||tracker.example^\n");
+    for i in 0..n {
+        text.push_str(&format!(
+            "||capped.example^$client=10.{}.{}.{}\n",
+            i / 65536,
+            (i / 256) % 256,
+            i % 256
+        ));
+    }
+    save(&s.c, "f-sec", &text).await;
+    let head = build(&s.c, "b1").await.expect("b1 head");
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let mut r = s.q(
+        "b-p",
+        1,
+        now,
+        "capped.example",
+        "block",
+        json!({"step": 3, "bundle": "b1", "key": "capped.example", "kind": "rich", "stage": "query"}),
+    );
+    r["versions"] = json!({"config": short(&s.config), "bundles": {"b1": short(&head)}});
+    s.post(vec![r]).await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "incomplete", "{m}");
+    assert_eq!(m["self_check"], "skipped", "{m}");
+    let mismatch: i64 = s
+        .scalar_core("SELECT count(*) FROM alerts WHERE kind = 'attribution_mismatch'")
+        .await;
+    assert_eq!(mismatch, 0);
+}
+
+/// N12 (core.md §6: patterns "compiled lazily, LRU-cached …, 32 MB cap"): the compiled regexes a
+/// replay uses are charged to the one budget, and clearing the caches gives the charge back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compiled_patterns_share_one_budget_given_back_on_clear() {
+    let s = Setup::new(None).await;
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n/^ad[0-9]+\\.example$/\n",
+    )
+    .await;
+    let head = build(&s.c, "b1").await.expect("b1 head");
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let mut r = s.q(
+        "b-1",
+        1,
+        now,
+        "ad1.example",
+        "block",
+        json!({"step": 3, "bundle": "b1", "key": "/^ad[0-9]+\\.example$/", "kind": "pattern", "stage": "query"}),
+    );
+    r["versions"] = json!({"config": short(&s.config), "bundles": {"b1": short(&head)}});
+    s.post(vec![r]).await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "complete", "{m}");
+    assert_eq!(m["self_check"], "ok", "{m}");
+    let budget = &s.c.state.analysis.caches.budget;
+    assert!(budget.used() > 0 && budget.used() <= budget.max());
+    assert_eq!(
+        budget.len(),
+        1,
+        "one regex, shared by the feed run's patterns and the matcher"
+    );
+    assert_eq!(
+        budget.builds(),
+        1,
+        "the candidate matcher compiled no copy of its own"
+    );
+    s.c.state.analysis.caches.clear();
+    assert_eq!(budget.used(), 0, "clear gives the compiled bytes back");
+}
+
+/// build-and-test.md §5 "Attribution": an edge kept on one head past retention keeps complete
+/// attribution (core.md §6 step 1; storage.md §4: a version an edge reports active stays, with
+/// the feed runs and closed entries it needs), on real history: the rule the head was built from
+/// is gone from the feed's newer runs. Once the edge runs a newer head and retention collects
+/// the old one, a record on it is `unavailable` and raises `attribution_unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_an_edge_keeps_running_past_retention_attributes_completely() {
+    use picket_core::retention::RetentionHook;
+    let s = Setup::new(None).await;
+    let old = s.b1.clone();
+    // The edge reports the head active.
+    let (mut ws, _) = s.edge.session(common::edge::hello("b-r")).await;
+    let mut hb = common::edge::heartbeat("b-r", Timestamp::now(), 1000, 1);
+    hb["versions"] = json!({"config": short(&s.config), "bundles": {"b1": short(&old)}});
+    common::edge::send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let want = short(&old);
+    let sr = &s;
+    wait("the edge's reported versions", || {
+        let want = want.clone();
+        async move {
+            sr.scalar_core::<Option<String>>("SELECT versions_json FROM edge_status")
+                .await
+                .is_some_and(|v| v.contains(&want))
+        }
+    })
+    .await;
+    // The feeds move on: `||ads.example^` leaves f-sec (and f-priv), so b1 gets newer heads.
+    save(
+        &s.c,
+        "f-sec",
+        "||tracker.example^\n||198.51.100.7^\n||new.example^\n",
+    )
+    .await;
+    save(
+        &s.c,
+        "f-priv",
+        "||tracker.example^$badfilter\n|tracker.example^\n",
+    )
+    .await;
+    let newer = build(&s.c, "b1").await.expect("newer head");
+    assert_ne!(newer, old);
+    // Everything is old enough to go, unless in use.
+    let backdate = || async {
+        s.c.state
+            .db
+            .write(|db| {
+                db.execute_batch(
+                    "UPDATE feed_runs SET downloaded_at = '2020-01-01T00:00:00.000000Z',
+                        confirmed_at = '2020-01-01T00:00:00.000000Z', updated_at = '2020-01-01T00:00:00.000000Z';
+                     UPDATE bundle_versions SET published_at = '2020-01-01T00:00:00.000000Z',
+                        superseded_at = '2020-01-01T00:00:00.000000Z', last_used_at = '2020-01-01T00:00:00.000000Z'
+                        WHERE superseded_at IS NOT NULL;",
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    };
+    let sweep = || async {
+        let b = picket_core::compiler::retention::BundleRetention::of(&s.c.state);
+        while b
+            .step(&picket_core::retention::RetentionCx::of(&s.c.state))
+            .await
+            .unwrap()
+            == picket_core::scheduler::Step::More
+        {}
+        let f = picket_core::feeds::retention::FeedRetention::of(&s.c.state);
+        while f
+            .step(&picket_core::retention::RetentionCx::of(&s.c.state))
+            .await
+            .unwrap()
+            == picket_core::scheduler::Step::More
+        {}
+    };
+    backdate().await;
+    sweep().await;
+    let kept: i64 = s
+        .scalar_core(&format!(
+            "SELECT count(*) FROM bundle_versions WHERE bundle_id = 'b1' AND head_id = '{old}'"
+        ))
+        .await;
+    assert_eq!(kept, 1, "a head the edge runs stays past the window");
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let mut r = s.block("b-r", 1, now, "www.ads.example", "ads.example");
+    r["versions"] = json!({"config": short(&s.config), "bundles": {"b1": short(&old)}});
+    s.post(vec![r]).await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "complete", "{m}");
+    assert_eq!(m["self_check"], "ok", "{m}");
+    let decisive: Vec<&Value> = m["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["role"] == "decisive")
+        .collect();
+    assert_eq!(decisive.len(), 1, "{m}");
+    assert_eq!(decisive[0]["feed"], "f-sec", "{m}");
+    assert_eq!(decisive[0]["text"], "||ads.example^", "{m}");
+    // The edge moves to the newer head and forgets the old one: its status as a later heartbeat
+    // leaves it, written once the session is over (heartbeats are stored at the hub's interval);
+    // retention collects the old one.
+    drop(ws);
+    wait("the session's end", || {
+        let gone = s.c.state.edges.hub.session(&s.edge.id).is_none();
+        async move { gone }
+    })
+    .await;
+    // The config core serves names the newer head (rendered after the build).
+    wait("a config naming the newer head", || {
+        let ok =
+            s.c.state
+                .edges
+                .publisher
+                .current(&s.edge.id)
+                .is_some_and(|p| p.manifest.bundles.get("b1").is_some_and(|h| *h == newer));
+        async move { ok }
+    })
+    .await;
+    let now_v = json!({"config": short(&s.config), "bundles": {"b1": short(&newer)}}).to_string();
+    s.c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE edge_status SET versions_json = ?1, previous_versions_json = NULL",
+                [now_v],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    backdate().await;
+    sweep().await;
+    let kept: i64 = s
+        .scalar_core(&format!(
+            "SELECT count(*) FROM bundle_versions WHERE bundle_id = 'b1' AND head_id = '{old}'"
+        ))
+        .await;
+    assert_eq!(kept, 0, "out of use past the window: collected");
+    s.c.state.analysis.caches.clear();
+    let mut r = s.block("b-r", 2, now, "x.ads.example", "ads.example");
+    r["versions"] = json!({"config": short(&s.config), "bundles": {"b1": short(&old)}});
+    s.post(vec![r]).await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 2);
+    assert_eq!(status, "unavailable", "{m}");
+    let key = format!("attribution_unavailable:{}:b1:{}", s.edge.id, short(&old));
+    assert!(s.alert(&key).await.is_some(), "attribution_unavailable raised");
+}
+
+/// #187: the self-check compares replay with what the edge could evaluate, and more than the
+/// step and bundle. `b-cold` holds `cold`-tier keys (`ok.ads.example`, subsumed under
+/// `ads.example`; `coldhit.example`) and a key merged from a plain block and a rich rule
+/// (`mixed.example`, hot); records list it in `cold_unchecked`.
+///
+/// - The issue's scenario: an exception pass in `b1` ahead of `b-cold`, whose cold rules would
+///   block the name, passes (it was a mismatch).
+/// - An edge without `b-cold`'s cold part loaded blocks with the next bundle: passes; one that
+///   skipped `b-cold`'s hot merged key is a mismatch.
+/// - A step-5 cold read in the listed bundle passes (the logged bundle keeps its cold part for
+///   the deciding value), and so does a hot merged key there; the same read logged without
+///   `cold` is a mismatch.
+/// - The responsible rule: a parent the compile kept for a subsumed child passes, a key replay
+///   doesn't find decisive is a mismatch, and so is another decision.
+/// - A listed bundle without a cold member is `unverified`; every result is counted. A listed
+///   bundle after the decisive one never hides a mismatch: the ladder stopped before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_self_check_compares_what_the_edge_could_evaluate() {
+    let s = Setup::new(None).await;
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n@@||ok.ads.example^\n||sub.ads.example^\n||tracker.example^\n||198.51.100.7^\n",
+    )
+    .await;
+    let b1 = build(&s.c, "b1").await.expect("b1 head");
+    manual_feed(&s.c, "f-cold", json!({"category": "security"})).await;
+    save(
+        &s.c,
+        "f-cold",
+        "||ads.example^\n||ok.ads.example^\n||coldhit.example^\n||mixed.example^\n||mixed.example^$dnstype=AAAA\n",
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-cold",
+        json!({"id": "b-cold", "name": "b-cold", "feeds": [{"feed": "f-cold", "tier": "cold"}]}),
+    )
+    .await;
+    let cold_head = build(&s.c, "b-cold").await.expect("cold head");
+    manual_feed(&s.c, "f-two", json!({"category": "security"})).await;
+    save(&s.c, "f-two", "||ads.example^\n||mixed.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b2",
+        json!({"id": "b2", "name": "b2", "feeds": [{"feed": "f-two"}]}),
+    )
+    .await;
+    let b2 = build(&s.c, "b2").await.expect("b2 head");
+    for (id, block) in [
+        ("pe", json!(["b1", "b-cold"])),
+        ("pn", json!(["b-cold", "b2"])),
+        ("p5", json!(["b-cold"])),
+        ("pl", json!(["b1", "b2"])),
+    ] {
+        put_entity(
+            &s.c,
+            "profiles",
+            id,
+            json!({"id": id, "name": id, "block": block}),
+        )
+        .await;
+    }
+    publish(&s, "pe").await;
+    publish(&s, "pn").await;
+    publish(&s, "p5").await;
+    let config = publish(&s, "pl").await;
+    let versions = json!({"config": short(&config), "bundles": {
+        "b1": short(&b1), "b-cold": short(&cold_head), "b2": short(&b2)}});
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let listed = |mut r: Value, bundles: &[&str]| {
+        r["cold_unchecked"] = json!(bundles);
+        r
+    };
+    let reason = |step: u8, bundle: &str, key: &str, kind: &str| json!({"step": step, "bundle": bundle, "key": key, "kind": kind, "stage": "query"});
+    let step5 = |key: &str, cold: bool| {
+        let mut r = json!({"step": 5, "bundle": "b-cold", "key": key, "kind": "exact",
+                           "stage": "cname", "value": key});
+        if cold {
+            r["cold"] = json!(true);
+        }
+        r
+    };
+    let cname = |mut r: Value, target: &str| {
+        r["cname"] = json!([target]);
+        r["answers"] = json!(["192.0.2.5"]);
+        r
+    };
+    let pv = |p| (p, &versions);
+    let lines = vec![
+        // 1: the issue's scenario.
+        listed(
+            rec(
+                &s,
+                1,
+                now,
+                "www.ok.ads.example",
+                "allow",
+                reason(3, "b1", "ok.ads.example", "subs"),
+                pv("pe"),
+            ),
+            &["b-cold"],
+        ),
+        // 2: b-cold's cold part not loaded: b2 blocked.
+        listed(
+            rec(
+                &s,
+                2,
+                now,
+                "www.ads.example",
+                "block",
+                reason(3, "b2", "ads.example", "subs"),
+                pv("pn"),
+            ),
+            &["b-cold"],
+        ),
+        // 3: b-cold's merged key is hot: the edge had it.
+        listed(
+            rec(
+                &s,
+                3,
+                now,
+                "mixed.example",
+                "block",
+                reason(3, "b2", "mixed.example", "exact"),
+                pv("pn"),
+            ),
+            &["b-cold"],
+        ),
+        // 4: a step-5 cold read in the listed bundle (the query name's cold check failed).
+        listed(
+            cname(
+                rec(
+                    &s,
+                    4,
+                    now,
+                    "www.cdn.example",
+                    "block",
+                    step5("coldhit.example", true),
+                    pv("p5"),
+                ),
+                "coldhit.example",
+            ),
+            &["b-cold"],
+        ),
+        // 5: a step-5 block by the hot merged key there.
+        listed(
+            cname(
+                rec(
+                    &s,
+                    5,
+                    now,
+                    "www.cdn2.example",
+                    "block",
+                    step5("mixed.example", false),
+                    pv("p5"),
+                ),
+                "mixed.example",
+            ),
+            &["b-cold"],
+        ),
+        // 6: the cold read of 4, logged as hot.
+        listed(
+            cname(
+                rec(
+                    &s,
+                    6,
+                    now,
+                    "www.cdn3.example",
+                    "block",
+                    step5("coldhit.example", false),
+                    pv("p5"),
+                ),
+                "coldhit.example",
+            ),
+            &["b-cold"],
+        ),
+        // 7: the compile subsumed `sub.ads.example` under `ads.example`: the edge logs the parent.
+        rec(
+            &s,
+            7,
+            now,
+            "x.sub.ads.example",
+            "block",
+            reason(3, "b1", "ads.example", "subs"),
+            pv("pe"),
+        ),
+        // 8: a key replay doesn't find decisive.
+        rec(
+            &s,
+            8,
+            now,
+            "www.ads.example",
+            "block",
+            reason(3, "b1", "www.ads.example", "exact"),
+            pv("pe"),
+        ),
+        // 9: another decision.
+        rec(
+            &s,
+            9,
+            now,
+            "ads.example",
+            "rewrite",
+            reason(3, "b1", "ads.example", "exact"),
+            pv("pe"),
+        ),
+        // 10: b1 has no cold member, yet is listed.
+        listed(
+            rec(
+                &s,
+                10,
+                now,
+                "www.ads.example",
+                "block",
+                reason(3, "b1", "ads.example", "subs"),
+                pv("pe"),
+            ),
+            &["b1"],
+        ),
+        // 11: the wrong key of 8, with b2 (no cold member) listed after the decisive b1.
+        listed(
+            rec(
+                &s,
+                11,
+                now,
+                "www.ads.example",
+                "block",
+                reason(3, "b1", "www.ads.example", "exact"),
+                pv("pl"),
+            ),
+            &["b2"],
+        ),
+    ];
+    s.post(lines).await;
+    s.drain().await;
+    let check = |seq: u64| {
+        let (status, m) = attribution(&s, now, seq);
+        let why = m["self_check_reason"].as_str().map(str::to_string);
+        (
+            status,
+            m["self_check"].as_str().unwrap_or_default().to_string(),
+            why,
+            m,
+        )
+    };
+    for (seq, want, why) in [
+        (1, "ok", None),
+        (2, "ok", None),
+        (3, "mismatch", Some("ladder")),
+        (4, "ok", None),
+        (5, "ok", None),
+        (6, "mismatch", Some("ladder")),
+        (7, "ok", None),
+        (8, "mismatch", Some("key")),
+        (9, "mismatch", Some("decision")),
+        (10, "unverified", Some("cold_listing")),
+        (11, "mismatch", Some("key")),
+    ] {
+        let (status, got, got_why, m) = check(seq);
+        assert_eq!(status, "complete", "record {seq}: {m}");
+        assert_eq!(
+            (got.as_str(), got_why.as_deref()),
+            (want, why),
+            "record {seq}: {m}"
+        );
+    }
+    // The issue's scenario: the exception decides, b-cold's cold rule still shows.
+    let (_, _, _, m) = check(1);
+    assert_eq!(m["decisive"], json!([3, "b1"]), "{m}");
+    assert!(
+        m["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["bundle"] == "b-cold" && x["role"] == "also_matched"),
+        "{m}"
+    );
+    // The edge view never changes the cold check: record 2's cold lookup was a missed block.
+    let cold2: String = s.part(now, "SELECT cold_check FROM events WHERE seq = 2");
+    assert_eq!(cold2, "missed");
+    for (result, reason, n) in [
+        ("ok", "", 5.0),
+        ("mismatch", "ladder", 2.0),
+        ("mismatch", "key", 2.0),
+        ("mismatch", "decision", 1.0),
+        ("unverified", "cold_listing", 1.0),
+    ] {
+        let label = format!("\"reason\":\"{reason}\",\"result\":\"{result}\"");
+        assert_eq!(
+            s.metric_total("attribution_self_checks", &label).await,
+            n,
+            "{result} {reason}"
+        );
+    }
+    let mismatch: i64 = s
+        .scalar_core("SELECT count(*) FROM alerts WHERE kind = 'attribution_mismatch'")
+        .await;
+    assert!(mismatch >= 1, "mismatches raise attribution_mismatch");
+}
+
+/// #187: mid-activation a key's hot shard and cold shard can come from different heads. `b-mv`'s
+/// first head has its member `hot`, the second `cold` (the key is demoted). With the hot shards
+/// still on the first head and the cold shards on the second, the edge's hot part has the key:
+/// a hot block passes and a cold read is a mismatch (judging by the second head's tiers and cold
+/// part alone said the opposite). With the hot shards on the second head and its cold shards
+/// moving (`[first, second]`), the key is cold: a cold read passes and a hot block is a mismatch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_moved_mid_activation_is_judged_at_its_hot_shards_head() {
+    use common::bundles::load;
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-mv", json!({"category": "security"})).await;
+    save(&s.c, "f-mv", "||moved.example^\n").await;
+    let def = |tier: &str| json!({"id": "b-mv", "name": "b-mv", "feeds": [{"feed": "f-mv", "tier": tier}]});
+    put_entity(&s.c, "bundles", "b-mv", def("hot")).await;
+    let first = build(&s.c, "b-mv").await.expect("first head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "pm",
+        json!({"id": "pm", "name": "pm", "block": ["b-mv"]}),
+    )
+    .await;
+    put_entity(&s.c, "bundles", "b-mv", def("cold")).await;
+    let second = build(&s.c, "b-mv").await.expect("second head");
+    let config = publish(&s, "pm").await;
+    let (_, _, h1) = load(&s.c, &first);
+    let (_, _, h2) = load(&s.c, &second);
+    assert!(h1.cold_shard_dir.is_empty() && !h2.cold_shard_dir.is_empty());
+    let shards = |h: &picket_bundle::Head, v: Value| -> Value {
+        h.shard_dir
+            .iter()
+            .map(|e| (e.shard.to_string(), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let cold_shards = |v: Value| -> Value {
+        h2.cold_shard_dir
+            .iter()
+            .map(|e| (e.shard.to_string(), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let (s1, s2) = (json!(short(&first)), json!(short(&second)));
+    let versions = |hot: Value, cold: Value| {
+        json!({"config": short(&config), "bundles": {"b-mv": {
+            "head": short(&second), "shards": hot, "cold_shards": cold, "ip_shards": {}, "segments": {}}}})
+    };
+    // The hot shards on the first head, the cold shards on the second.
+    let demoting = versions(shards(&h1, s1.clone()), cold_shards(s2.clone()));
+    // The hot shards on the second head, its cold shards moving.
+    let moving = versions(shards(&h2, s2.clone()), cold_shards(json!([s1, s2])));
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let reason = |cold: bool| {
+        let mut r =
+            json!({"step": 3, "bundle": "b-mv", "key": "moved.example", "kind": "exact", "stage": "query"});
+        if cold {
+            r["cold"] = json!(true);
+        }
+        r
+    };
+    let lines = vec![
+        rec(
+            &s,
+            1,
+            now,
+            "moved.example",
+            "block",
+            reason(false),
+            ("pm", &demoting),
+        ),
+        rec(
+            &s,
+            2,
+            now,
+            "moved.example",
+            "block",
+            reason(true),
+            ("pm", &demoting),
+        ),
+        rec(
+            &s,
+            3,
+            now,
+            "moved.example",
+            "block",
+            reason(true),
+            ("pm", &moving),
+        ),
+        rec(
+            &s,
+            4,
+            now,
+            "moved.example",
+            "block",
+            reason(false),
+            ("pm", &moving),
+        ),
+    ];
+    s.post(lines).await;
+    s.drain().await;
+    for (seq, want, why) in [
+        (1, "ok", None),
+        (2, "mismatch", Some("cold")),
+        (3, "ok", None),
+        (4, "mismatch", Some("cold")),
+    ] {
+        let (status, m) = attribution(&s, now, seq);
+        assert_eq!(status, "complete", "record {seq}: {m}");
+        let got = (m["self_check"].as_str(), m["self_check_reason"].as_str());
+        assert_eq!(got, (Some(want), why), "record {seq}: {m}");
+    }
+}
+
+/// #153 step 5 (§3.2, §6.8): mid-activation the bundle's layer holds the overrides of the heads
+/// its parts came from, so an exception the new head dropped still allows while the parts swap.
+/// The record lists those heads under `transition`: replay counts their allow items, so the
+/// layer-decided exception is attributed and passes the self-check. Without the layer (the same
+/// parts, no `transition`), the same record is a mismatch: the parts alone block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layer_decided_exception_is_replayed_from_its_transition_heads() {
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-ly", json!({"category": "security"})).await;
+    save(
+        &s.c,
+        "f-ly",
+        "||ads.example^\n@@||ok.ads.example^\n||other.example^\n",
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-ly",
+        json!({"id": "b-ly", "name": "b-ly", "feeds": [{"feed": "f-ly"}]}),
+    )
+    .await;
+    let first = build(&s.c, "b-ly").await.expect("first head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "ply",
+        json!({"id": "ply", "name": "ply", "block": ["b-ly"]}),
+    )
+    .await;
+    // The exception goes in the second head.
+    save(&s.c, "f-ly", "||ads.example^\n||other.example^\n").await;
+    let second = build(&s.c, "b-ly").await.expect("second head");
+    let config = publish(&s, "ply").await;
+    let (_, _, h2) = common::bundles::load(&s.c, &second);
+    let shards: Value = h2
+        .shard_dir
+        .iter()
+        .map(|e| (e.shard.to_string(), json!(short(&second))))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    let parts = |transition: Value| {
+        json!({"config": short(&config), "bundles": {"b-ly": {
+            "head": short(&second), "shards": shards.clone(), "ip_shards": {}, "segments": {},
+            "transition": transition}}})
+    };
+    let layered = parts(json!([short(&first), short(&second)]));
+    let bare = parts(json!([]));
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let reason =
+        json!({"step": 3, "bundle": "b-ly", "key": "ok.ads.example", "kind": "subs", "stage": "query"});
+    let lines = vec![
+        rec(
+            &s,
+            1,
+            now,
+            "www.ok.ads.example",
+            "allow",
+            reason.clone(),
+            ("ply", &layered),
+        ),
+        rec(&s, 2, now, "www.ok.ads.example", "allow", reason, ("ply", &bare)),
+    ];
+    s.post(lines).await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "complete", "{m}");
+    assert_eq!(
+        (m["self_check"].as_str(), m["self_check_reason"].as_str()),
+        (Some("ok"), None),
+        "{m}"
+    );
+    assert_eq!(m["decisive"], json!([3, "b-ly"]), "{m}");
+    let (_, m) = attribution(&s, now, 2);
+    assert_eq!(m["self_check"].as_str(), Some("mismatch"), "{m}");
+}
+
+/// Union mode (#153 §3.5, §6.8): while an allow bundle's parts swap, the version it ran before
+/// still allows, and the record names it under `previous`. `b-un`'s first head allows
+/// `old.example`, its second only `new.example`; the edge, asked about `old.example` between the
+/// two, allows by the retained first head. Replay asks the retained version after the bundle's
+/// own parts (cached apart from them: one record, one bundle, one value), so the allow is
+/// attributed and passes the self-check. Without `previous`, the same record is a mismatch: the
+/// parts alone don't allow, and `b-ub` blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_union_modes_allow_is_replayed_from_the_retained_version() {
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-un", json!({"category": "security"})).await;
+    save(&s.c, "f-un", "||old.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-un",
+        json!({"id": "b-un", "name": "b-un", "purpose": "allow", "feeds": [{"feed": "f-un"}]}),
+    )
+    .await;
+    let first = build(&s.c, "b-un").await.expect("first head");
+    save(&s.c, "f-un", "||new.example^\n").await;
+    let second = build(&s.c, "b-un").await.expect("second head");
+    manual_feed(&s.c, "f-ub", json!({"category": "security"})).await;
+    save(&s.c, "f-ub", "||old.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-ub",
+        json!({"id": "b-ub", "name": "b-ub", "feeds": [{"feed": "f-ub"}]}),
+    )
+    .await;
+    let block = build(&s.c, "b-ub").await.expect("block head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "pun",
+        json!({"id": "pun", "name": "pun", "allow": ["b-un"], "block": ["b-ub"]}),
+    )
+    .await;
+    let config = publish(&s, "pun").await;
+    let (_, _, h2) = common::bundles::load(&s.c, &second);
+    let shards: Value = h2
+        .shard_dir
+        .iter()
+        .map(|e| (e.shard.to_string(), json!(short(&second))))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    let versions = |previous: Option<Value>| {
+        let mut b =
+            json!({"head": short(&second), "shards": shards.clone(), "ip_shards": {}, "segments": {}});
+        if let Some(p) = previous {
+            b["previous"] = p;
+        }
+        json!({"config": short(&config), "bundles": {"b-un": b, "b-ub": short(&block)}})
+    };
+    let union = versions(Some(json!(short(&first))));
+    let bare = versions(None);
+    let (outcome, mut reason) =
+        edge_decides(&s.c, &first, "old.example", None, 1).expect("the first head decides");
+    assert_eq!(outcome, picket_rules::matcher::Outcome::Allow);
+    reason["step"] = json!(2);
+    reason["bundle"] = json!("b-un");
+    reason["stage"] = json!("query");
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let lines = vec![
+        rec(
+            &s,
+            1,
+            now,
+            "old.example",
+            "allow",
+            reason.clone(),
+            ("pun", &union),
+        ),
+        rec(&s, 2, now, "old.example", "allow", reason, ("pun", &bare)),
+    ];
+    s.post(lines).await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "complete", "{m}");
+    assert_eq!(
+        (m["self_check"].as_str(), m["self_check_reason"].as_str()),
+        (Some("ok"), None),
+        "{m}"
+    );
+    assert_eq!(m["decisive"], json!([2, "b-un"]), "{m}");
+    let (_, m) = attribution(&s, now, 2);
+    assert_eq!(m["self_check"].as_str(), Some("mismatch"), "{m}");
+}
+
+/// The transitional runtime (#153 §3.9, §6.8): in a degraded transition each profile allows by
+/// the running config's list followed by the target's new bundles, and the record says so under
+/// `versions.transitional`. The published config's profile allows with nothing; the record's
+/// transitional list names `b-ta`, which allows `t.example`, so the edge's allow is replayed with
+/// it and passes the self-check. Without `transitional`, the same record is a mismatch: `b-tb`
+/// blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transitional_allow_list_is_replayed_from_the_records_versions() {
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-ta", json!({"category": "security"})).await;
+    save(&s.c, "f-ta", "||t.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-ta",
+        json!({"id": "b-ta", "name": "b-ta", "purpose": "allow", "feeds": [{"feed": "f-ta"}]}),
+    )
+    .await;
+    let allow = build(&s.c, "b-ta").await.expect("allow head");
+    manual_feed(&s.c, "f-tb", json!({"category": "security"})).await;
+    save(&s.c, "f-tb", "||t.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-tb",
+        json!({"id": "b-tb", "name": "b-tb", "feeds": [{"feed": "f-tb"}]}),
+    )
+    .await;
+    let block = build(&s.c, "b-tb").await.expect("block head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "pta",
+        json!({"id": "pta", "name": "pta", "block": ["b-tb"]}),
+    )
+    .await;
+    let config = publish(&s, "pta").await;
+    let bundles = json!({"b-ta": short(&allow), "b-tb": short(&block)});
+    let transitional =
+        json!({"config": short(&config), "bundles": bundles, "transitional": {"pta": ["b-ta"]}});
+    let bare = json!({"config": short(&config), "bundles": bundles});
+    let (outcome, mut reason) = edge_decides(&s.c, &allow, "t.example", None, 1).expect("b-ta decides");
+    assert_eq!(outcome, picket_rules::matcher::Outcome::Allow);
+    reason["step"] = json!(2);
+    reason["bundle"] = json!("b-ta");
+    reason["stage"] = json!("query");
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let lines = vec![
+        rec(
+            &s,
+            1,
+            now,
+            "t.example",
+            "allow",
+            reason.clone(),
+            ("pta", &transitional),
+        ),
+        rec(&s, 2, now, "t.example", "allow", reason, ("pta", &bare)),
+    ];
+    s.post(lines).await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "complete", "{m}");
+    assert_eq!(
+        (m["self_check"].as_str(), m["self_check_reason"].as_str()),
+        (Some("ok"), None),
+        "{m}"
+    );
+    assert_eq!(m["decisive"], json!([2, "b-ta"]), "{m}");
+    let (_, m) = attribution(&s, now, 2);
+    assert_eq!(m["self_check"].as_str(), Some("mismatch"), "{m}");
+}
+
+/// The edge's own decision for a query in a published head: picket-bundle's matcher (the
+/// edge's), cold stage included, with its reason as the edge logs it (`key`, `kind`, `cold`).
+/// `ip` asks about an answer address instead of the name.
+fn edge_decides(
+    c: &common::Core,
+    head: &str,
+    name: &str,
+    ip: Option<&str>,
+    qtype: u16,
+) -> Option<(picket_rules::matcher::Outcome, Value)> {
+    use common::bundles::load;
+    let (b, pages, _) = load(c, head);
+    let ctx = picket_rules::modifiers::QueryCtx {
+        qtype,
+        client_ip: Some("192.0.2.10".parse().unwrap()),
+        client_names: &[],
+        client_tags: &[],
+    };
+    let (d, labels): (_, Vec<&[u8]>) = match ip {
+        Some(ip) => {
+            let addr: std::net::IpAddr = ip.parse().unwrap();
+            let d = b.lookup_ip(addr, &ctx);
+            let d = if d.cold == picket_bundle::ColdCheck::Needed {
+                d.with_cold(b.lookup_ip_cold(addr, &pages))
+            } else {
+                d
+            };
+            (d, ip.split('.').map(str::as_bytes).collect())
+        }
+        None => {
+            let labels: Vec<&[u8]> = name.split('.').map(str::as_bytes).collect();
+            (b.lookup_labels_full(&labels, &ctx, &pages), labels)
+        }
+    };
+    let r = d.reason?;
+    let mut reason = json!({"key": r.key_text(&b, &labels), "kind": r.kind});
+    if r.cold {
+        reason["cold"] = json!(true);
+    }
+    Some((d.outcome, reason))
+}
+
+/// #187 (differential): the self-check agrees with the edge's own matcher. Each query goes
+/// through the published heads with picket-bundle's matcher, its reason (decision, key text,
+/// kind, cold) is logged as the edge logs it, and replay's self-check is `ok`: a wildcard
+/// pattern, a regex, `$dnsrewrite`, a hosts mapping answered with addresses and one blocked,
+/// a step-2 allow, and at step 5 an address and an address range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_self_check_agrees_with_the_edges_matcher() {
+    use picket_rules::matcher::Outcome;
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-diff", json!({"category": "security"})).await;
+    save(
+        &s.c,
+        "f-diff",
+        "||ad*.example^\n/^track[0-9]+\\.example$/\n||rw.example^$dnsrewrite=NOERROR;A;192.0.2.9\n||192.0.2.77^\n",
+    )
+    .await;
+    manual_feed(
+        &s.c,
+        "f-hosts",
+        json!({"category": "security", "format": "hosts"}),
+    )
+    .await;
+    save(&s.c, "f-hosts", "192.0.2.44 hm.example\n").await;
+    manual_feed(
+        &s.c,
+        "f-plain",
+        json!({"category": "security", "format": "plain"}),
+    )
+    .await;
+    save(&s.c, "f-plain", "198.51.100.0/24\n").await;
+    manual_feed(&s.c, "f-allow", json!({"category": "security"})).await;
+    save(&s.c, "f-allow", "||allowed.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-diff",
+        json!({"id": "b-diff", "name": "b-diff",
+               "feeds": [{"feed": "f-diff"}, {"feed": "f-hosts"}, {"feed": "f-plain"}]}),
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-allow",
+        json!({"id": "b-allow", "name": "b-allow", "purpose": "allow", "feeds": [{"feed": "f-allow"}]}),
+    )
+    .await;
+    let diff = build(&s.c, "b-diff").await.expect("b-diff head");
+    let allow = build(&s.c, "b-allow").await.expect("b-allow head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "pd",
+        json!({"id": "pd", "name": "pd", "allow": ["b-allow"], "block": ["b-diff"]}),
+    )
+    .await;
+    let config = publish(&s, "pd").await;
+    let null_ip =
+        s.c.state
+            .edges
+            .publisher
+            .current(&s.edge.id)
+            .and_then(|p| p.config.profiles.get("pd").map(|p| p.block_response.kind))
+            == Some(picket_api::edge_config::BlockResponseType::NullIp);
+    let versions = json!({"config": short(&config), "bundles": {
+        "b-diff": short(&diff), "b-allow": short(&allow)}});
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    // (qname, qtype, answer address, the bundle and head that decide, what it must be)
+    type Case<'a> = (&'a str, u16, Option<&'a str>, &'a str, &'a str, &'a str);
+    let cases: Vec<Case<'_>> = vec![
+        ("ads7.example", 1, None, "b-diff", &diff, "pattern"),
+        ("track12.example", 1, None, "b-diff", &diff, "regex"),
+        ("rw.example", 1, None, "b-diff", &diff, "dnsrewrite"),
+        ("hm.example", 1, None, "b-diff", &diff, "hosts, A"),
+        ("hm.example", 28, None, "b-diff", &diff, "hosts, AAAA"),
+        ("allowed.example", 1, None, "b-allow", &allow, "allow bundle"),
+        ("cdn.example", 1, Some("192.0.2.77"), "b-diff", &diff, "address"),
+        (
+            "cdn.example",
+            1,
+            Some("198.51.100.20"),
+            "b-diff",
+            &diff,
+            "address range",
+        ),
+    ];
+    let mut lines = Vec::new();
+    for (i, (qname, qtype, ip, bundle, head, what)) in cases.iter().enumerate() {
+        let (outcome, mut reason) = edge_decides(&s.c, head, qname, *ip, *qtype)
+            .unwrap_or_else(|| panic!("{what}: the edge's matcher decides"));
+        let (step, decision) = match (&outcome, ip) {
+            (Outcome::Allow, _) => (2, "allow"),
+            (_, Some(_)) => (5, "block"),
+            (Outcome::Block, None) => (3, "block"),
+            (Outcome::Rewrite(_), None) => (3, "rewrite"),
+            (Outcome::HostMapping(ips), None) => (
+                3,
+                if picket_rules::matcher::host_mapping_rewrites(*qtype, ips, null_ip) {
+                    "rewrite"
+                } else {
+                    "block"
+                },
+            ),
+            (o, _) => panic!("{what}: {o:?}"),
+        };
+        reason["step"] = json!(step);
+        reason["bundle"] = json!(bundle);
+        reason["stage"] = json!(if ip.is_some() { "answer_ip" } else { "query" });
+        let seq = u64::try_from(i).unwrap() + 1;
+        let mut r = rec(&s, seq, now, qname, decision, reason, ("pd", &versions));
+        if *qtype == 28 {
+            r["qtype"] = json!("AAAA");
+        }
+        if let Some(ip) = ip {
+            r["reason"]["value"] = json!(ip);
+            r["answers"] = json!([ip]);
+        }
+        lines.push(r);
+    }
+    s.post(lines.clone()).await;
+    s.drain().await;
+    for (i, (_, _, _, _, _, what)) in cases.iter().enumerate() {
+        let seq = u64::try_from(i).unwrap() + 1;
+        let (status, m) = attribution(&s, now, seq);
+        let logged = &lines[i];
+        assert_eq!(status, "complete", "{what}: {logged} → {m}");
+        assert_eq!(
+            (m["self_check"].as_str(), m["self_check_reason"].as_str()),
+            (Some("ok"), None),
+            "{what}: {logged} → {m}"
+        );
+    }
+}
+
+/// #238: replay's candidate cache never shares entries between a name and an IP address with the
+/// same text (e.g. query name `1.2.3.4` and answer IP `1.2.3.4`) in either order:
+/// 1. Name first, then address (within one response-phase block and one trial check): the answer
+///    IP still hits its IP range rule (`1.2.3.0/24`).
+/// 2. Address first, then name (split-head `versions` where the IP shard carries `1.2.3.4` while
+///    the domain shard does not): the later name query does not inherit the IP shard's rule and
+///    still attributes to the downstream domain bundle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_candidate_cache_separates_same_text_name_and_address() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+
+    // Bundle with an IP range covering 1.2.3.4 (used both as an enforcing bundle and trial bundle).
+    manual_feed(&s.c, "f-cidr", json!({"category": "security", "format": "plain"})).await;
+    save(&s.c, "f-cidr", "1.2.3.0/24\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-cidr",
+        json!({"id": "b-cidr", "name": "b-cidr", "feeds": [{"feed": "f-cidr"}]}),
+    )
+    .await;
+    let b_cidr = build(&s.c, "b-cidr").await.expect("b-cidr head");
+
+    // Split-head bundle: head v1 has no rule for 1.2.3.4; head v2 adds IP literal `1.2.3.4`.
+    manual_feed(&s.c, "f-split", json!({"category": "security"})).await;
+    save(&s.c, "f-split", "||placeholder.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-split",
+        json!({"id": "b-split", "name": "b-split", "feeds": [{"feed": "f-split"}]}),
+    )
+    .await;
+    let split_v1 = build(&s.c, "b-split").await.expect("b-split v1 head");
+    save(&s.c, "f-split", "||placeholder.example^\n||1.2.3.4^\n").await;
+    let split_v2 = build(&s.c, "b-split").await.expect("b-split v2 head");
+
+    // Downstream bundle that blocks the name `1.2.3.4` via parent suffix `3.4`.
+    manual_feed(&s.c, "f-name", json!({"category": "security"})).await;
+    save(&s.c, "f-name", "||3.4^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-name",
+        json!({"id": "b-name", "name": "b-name", "feeds": [{"feed": "f-name"}]}),
+    )
+    .await;
+    let b_name = build(&s.c, "b-name").await.expect("b-name head");
+
+    put_entity(
+        &s.c,
+        "profiles",
+        "p-cidr",
+        json!({"id": "p-cidr", "name": "p-cidr", "block": ["b-cidr"]}),
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "profiles",
+        "p-trial-cidr",
+        json!({"id": "p-trial-cidr", "name": "p-trial-cidr", "trial_bundles": ["b-cidr"]}),
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "profiles",
+        "p-split",
+        json!({"id": "p-split", "name": "p-split", "block": ["b-split", "b-name"]}),
+    )
+    .await;
+    publish(&s, "p-cidr").await;
+    publish(&s, "p-trial-cidr").await;
+    let config = publish(&s, "p-split").await;
+
+    let now = time.now() - jiff::SignedDuration::from_secs(30);
+    let cidr_versions = json!({"config": short(&config), "bundles": {"b-cidr": short(&b_cidr)}});
+    let split_versions = json!({
+        "config": short(&config),
+        "bundles": {
+            "b-split": {
+                "head": short(&split_v1),
+                "shards": {},
+                "ip_shards": {"v4/1": short(&split_v2)},
+                "segments": {}
+            },
+            "b-name": short(&b_name)
+        }
+    });
+
+    // 1. Name first, then address (within one record): query name is `1.2.3.4`, answer IP is
+    //    `1.2.3.4`, blocked by IP range `1.2.3.0/24` at step 5.
+    let mut name_then_ip = rec(
+        &s,
+        1,
+        now,
+        "1.2.3.4",
+        "block",
+        json!({"step": 5, "bundle": "b-cidr", "key": "1.2.3.4", "kind": "ip",
+               "stage": "answer_ip", "value": "1.2.3.4"}),
+        ("p-cidr", &cidr_versions),
+    );
+    name_then_ip["answers"] = json!(["1.2.3.4"]);
+
+    // 2. Trial check with the same shape: allowed record whose query name and answer IP are both
+    //    `1.2.3.4`, checked against trial bundle `b-cidr` (`1.2.3.0/24`).
+    let mut trial_rec = rec(
+        &s,
+        2,
+        now,
+        "1.2.3.4",
+        "allow",
+        Value::Null,
+        ("p-trial-cidr", &cidr_versions),
+    );
+    trial_rec["answers"] = json!(["1.2.3.4"]);
+
+    // 3 & 4. Address first, then name (across records sharing the same versions and cache):
+    //    Record 3 looks up IP `1.2.3.4` in `b-split` (hits `1.2.3.4` from `ip_shards["v4/1"]`
+    //    at v2). Record 4 then looks up query name `1.2.3.4` in `b-split` (domain shard is at v1,
+    //    no match) and must fall through to `b-name`.
+    let mut ip_first = rec(
+        &s,
+        3,
+        now,
+        "other.example",
+        "block",
+        json!({"step": 5, "bundle": "b-split", "key": "1.2.3.4", "kind": "ip",
+               "stage": "answer_ip", "value": "1.2.3.4"}),
+        ("p-split", &split_versions),
+    );
+    ip_first["answers"] = json!(["1.2.3.4"]);
+    let name_second = rec(
+        &s,
+        4,
+        now,
+        "1.2.3.4",
+        "block",
+        json!({"step": 3, "bundle": "b-name", "key": "3.4", "kind": "subs", "stage": "query"}),
+        ("p-split", &split_versions),
+    );
+
+    s.post(vec![name_then_ip, trial_rec, ip_first, name_second]).await;
+    assert_eq!(s.drain().await, 4);
+
+    // Order 1 (attribution): IP range rule matched at answer_ip and passed self-check.
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "complete", "{m}");
+    assert_eq!(m["self_check"], "ok", "{m}");
+    assert_eq!(m["decisive"], json!([5, "b-cidr"]), "{m}");
+    assert!(
+        m["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["role"] == "decisive" && x["stage"] == "answer_ip" && x["text"] == "1.2.3.0/24"),
+        "{m}"
+    );
+
+    // Order 1 (trial): would-block recorded for answer_ip `1.2.3.0/24`.
+    let wb_count: i64 = s.part(now, "SELECT count(*) FROM would_blocks WHERE seq = 2");
+    assert_eq!(
+        wb_count, 1,
+        "trial check must record would-block for answer IP 1.2.3.4"
+    );
+    let wb_bundle: String = s.part(now, "SELECT bundle_id FROM would_blocks WHERE seq = 2");
+    let wb_stage: String = s.part(now, "SELECT stage FROM would_blocks WHERE seq = 2");
+    let wb_key: String = s.part(now, "SELECT key FROM would_blocks WHERE seq = 2");
+    assert_eq!(
+        (wb_bundle.as_str(), wb_stage.as_str(), wb_key.as_str()),
+        ("b-cidr", "answer_ip", "1.2.3.0/24")
+    );
+
+    // Order 2 (attribution): IP-first succeeded on b-split, and name-second attributed to b-name.
+    let (status3, m3) = attribution(&s, now, 3);
+    assert_eq!(status3, "complete", "{m3}");
+    assert_eq!(m3["self_check"], "ok", "{m3}");
+    assert_eq!(m3["decisive"], json!([5, "b-split"]), "{m3}");
+
+    let (status4, m4) = attribution(&s, now, 4);
+    assert_eq!(status4, "complete", "{m4}");
+    assert_eq!(m4["self_check"], "ok", "{m4}");
+    assert_eq!(m4["decisive"], json!([3, "b-name"]), "{m4}");
+}

@@ -8,3 +8,7 @@ reconstructed scaffolding.
 
 All IP addresses use RFC 5737 documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`,
 `203.0.113.0/24`) and RFC 3849 IPv6 documentation prefixes (`2001:db8::/32`).
+
+Used by `picket-edge-helper`'s layout tests (`apps/picket-edge-helper/tests/fixtures.rs`, through
+`tests/common/mod.rs`, and a unit test in `src/iptables/layout.rs`) and by `picket-edge`'s
+`tests/helperkit`.

@@ -87,7 +87,7 @@ Option 3, and explicit signals.
 
 ## Consequences
 
-- `tests/compiler_lifecycle.rs` tests publication, retirement, failure and retry, a wall-clock
+- `tests/compiler/lifecycle.rs` tests publication, retirement, failure and retry, a wall-clock
   step, and requests merged during a build. Nothing in it sleeps; the 5 min retry takes no real
   time.
 - Every caller of `settled`, `bundles::settle` and `bundles::build` now wakes on signals rather

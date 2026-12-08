@@ -107,7 +107,7 @@ are left out when the checkpoint failed.
   the log restarts. A WAL that starts from zero after each run grows again as writes come; that
   cost is one hourly regrowth, not a peak.
 - The tests drive these through the retention job and assert on its report
-  (`tests/retention.rs` `a_run_reclaims_free_pages_down_to_the_reserve_and_shrinks_the_wal` and
+  (`tests/storage/retention.rs` `a_run_reclaims_free_pages_down_to_the_reserve_and_shrinks_the_wal` and
   `the_reserve_keeps_room_for_the_last_days_builds`, the unit tests in `retention.rs`,
   the unit tests in `db/mod.rs` including `checkpoints_defer_to_readers_and_truncate_the_wal`,
   and the plan test in `db/schema.rs`). The storage redesign

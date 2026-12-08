@@ -193,7 +193,7 @@ Done:
     records may run ahead of its own hello.
 
   Test: `a_revert_that_cant_run_raises_recovery_unavailable_until_its_leftover_ends`
-  (`tests/edge_protocol.rs`): raised once with its title and details, unchanged by the same
+  (`tests/edges/protocol/conditions.rs`): raised once with its title and details, unchanged by the same
   record again and by other events (a new attempt, its failure, another boot's completion);
   resolved by `activation_completed`, reopened by the next leftover and resolved by
   `activation_reverted`; kept by a hello of the same boot, resolved by one from a new boot; a
@@ -235,7 +235,7 @@ Done:
     transitional runtime serves, else empty, and empty after the swap, forward and after a
     revert); `an_excluded_bundle_split_by_a_degraded_transition_keeps_its_names_excluded` that
     the records name O's version of `e` under `previous` while it swaps in union mode, only O's,
-    and none after the swap. Core (`tests/logs_attribution.rs`):
+    and none after the swap. Core (`tests/logs/attribution.rs`):
     `a_union_modes_allow_is_replayed_from_the_retained_version` (an allow only the retained head
     gives is attributed and passes the self-check; one record asks the bundle and its retained
     version for the same value, so a shared cache entry would fail it; without `previous` the
@@ -846,7 +846,7 @@ to revert (`at_once > 0`, `reverted == 0`); the `step_by_step` and degraded vari
 2ee9d210 (admission by the plan) the plain variant never covered a revert; batches there need
 bundles large enough for MiB budgets (the gate's random headroom variant, below, "The gate").
 The plain variant's new coverage check was accepted by the owner on 2026-12-03.
-Fixed: `query_preview::pipeline::published_policy_and_sample_agree_with_wire_replies`
+Fixed: `logs::query_preview::pipeline::published_policy_and_sample_agree_with_wire_replies`
 (picket-core) failed every run at d08a3b10. Since a01bcd40 (one snapshot per query, item 6) a
 query reads its lookup clients and upstream groups from `ActiveState.services`, and the test's
 hand-built state left them empty, so the edge consulted no provider where the preview said it

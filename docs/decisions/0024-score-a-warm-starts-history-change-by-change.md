@@ -168,7 +168,7 @@ of a small feed:
 ## Consequences
 
 - A new feed with a regular history starts on the matching periodic candidate. Its first checks
-  already close in on the learned window. Core test: `feed_stale::a_rebuild_keeps_the_warm_start`
+  already close in on the learned window. Core test: `feeds::stale::a_rebuild_keeps_the_warm_start`
   checks a daily history through `GET /feeds/{id}/schedule`, before and after a rebuild.
 - **Existing feeds switch at the first rebuild after deploy.** The start-up rebuild replays each
   feed's stored warm-start records through the new `observe`, so a feed can move to a periodic

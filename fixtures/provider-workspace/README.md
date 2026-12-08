@@ -26,3 +26,6 @@ scripts/check-packages.sh contents
 
 The contents stage starts the packaged core, fetches its UI and checks the two catalogue
 endpoints against those IDs. The updater retains its own dependency allowlist.
+
+`scripts/check-provider-workspace.sh` builds this workspace (CI's `provider` check, when a change
+reaches its path dependencies).

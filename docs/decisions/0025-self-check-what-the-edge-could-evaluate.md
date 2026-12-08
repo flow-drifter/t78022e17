@@ -148,7 +148,7 @@ A record without a logged key is `unverified` (`no_key`).
 - API: `self_check_reason` is added, and `self_check` gains `unverified`. The OpenAPI document is
   regenerated, and the query log's evidence panel shows the reason.
 - Attributions stored before this change have no reason, and keep their old result.
-- Test: `tests/logs_attribution.rs` `the_self_check_compares_what_the_edge_could_evaluate`
+- Test: `tests/logs/attribution.rs` `the_self_check_compares_what_the_edge_could_evaluate`
   covers ten records:
   - the issue's scenario;
   - a cold part that was not loaded;

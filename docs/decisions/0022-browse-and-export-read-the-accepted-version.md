@@ -71,7 +71,7 @@ inside the export's read transaction and passed back before the body streams.
   set replay and bundle builds read.
 - `GET /feeds/{id}/export` becomes `async`, and its first byte waits for the snapshot to open.
 - `IngestJob::applied` (doc-hidden) lets tests stop a run just before its final transaction.
-- Tests in `tests/feed_runs.rs`:
+- Tests in `tests/feeds/runs/unfinished_runs.rs`:
   - `browsing_and_export_show_the_accepted_version_during_a_run` (replace mode: crash undo,
     cancellation, success, the next run);
   - `an_aggregate_feeds_unfinished_run_shows_no_new_dates`;

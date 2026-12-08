@@ -156,7 +156,7 @@ after typed text) went with it: a secret field holds exactly one reference.
 
 Added: `lib/secret-refs.test.ts` (references, which headers and fields always take a secret, core's
 descriptions without the syntax). Core: an SQS trigger's access key id may be typed
-(`tests/validation.rs`). `scripts/layout.test.mjs` covers the dialog at phone width.
+(`tests/config/validation.rs`). `scripts/layout.test.mjs` covers the dialog at phone width.
 
 ## Named trust stores — #11 (decision record 0220)
 

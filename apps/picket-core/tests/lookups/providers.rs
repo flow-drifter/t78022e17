@@ -1,0 +1,655 @@
+//! Lookup providers as the UI and alerts show them: self-tests, status and errors,
+//! `lookup_provider_down`, call durations, the UI endpoints and a new resolver.
+
+use super::*;
+
+/// Self-tests (providers.md §4; build-and-test.md §5 "Lookup self-tests"): a wrong verdict is
+/// tested again; a second wrong verdict raises `lookup_self_test_failed` with the answer's detail
+/// and the flush action; an error while it is raised keeps it raised; the next pass resolves it.
+/// Test now runs through the API; the last result is kept on the provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_tests_raise_on_two_wrong_verdicts_and_resolve() {
+    let mode = Arc::new(AtomicU8::new(0));
+    let m2 = mode.clone();
+    let module = ScriptedModule::with_self_test(
+        "http_json",
+        SelfTest {
+            name: "malware.testcategory.example".into(),
+            expect: Expect::Block,
+            cron: "0 0 1 1 *".into(),
+        },
+        move |_cfg, _name, _n| {
+            let m = m2.load(Ordering::SeqCst);
+            Box::pin(async move {
+                match m {
+                    0 => Ok(Answer {
+                        verdict: Verdict::Clean,
+                        detail: Some(json!({"rule": "none"})),
+                    }),
+                    1 => Err(LookupError::Failed(anyhow::anyhow!("connection reset"))),
+                    _ => Ok(Answer {
+                        verdict: Verdict::Block {
+                            score: None,
+                            reason: "malware".into(),
+                        },
+                        detail: None,
+                    }),
+                }
+            })
+        },
+    );
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        module,
+    )
+    .await;
+    let test = || async {
+        let r = common::bundles::ui(&s.c, Method::POST, "/lookup-providers/q9/test")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json::<Value>().await.unwrap()
+    };
+    let key = "lookup_self_test_failed:q9";
+    let open = || async {
+        s.c.state
+            .alerts
+            .get_by_key(key)
+            .await
+            .unwrap()
+            .is_some_and(|a| a.state == picket_core::alerts::AlertState::Open)
+    };
+    // The save-time run may come first; start from a known state with two manual runs.
+    let v = test().await;
+    assert_eq!(v["result"], "wrong");
+    let v = test().await;
+    assert_eq!(v["result"], "wrong");
+    assert_eq!(v["state"], "failing");
+    assert!(open().await, "two wrong verdicts raise the alert");
+    let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    assert_eq!(a.details["detail"]["rule"], "none");
+    assert_eq!(a.details["flush"]["action"], "lookup-providers/q9/flush");
+    // An error isn't a pass: the alert stays.
+    mode.store(1, Ordering::SeqCst);
+    let v = test().await;
+    assert_eq!(v["result"], "error");
+    assert_eq!(v["state"], "failing");
+    assert!(open().await);
+    // A pass resolves it.
+    mode.store(2, Ordering::SeqCst);
+    let v = test().await;
+    assert_eq!(v["result"], "pass");
+    assert!(!open().await);
+    let st: Value = common::bundles::get(&s.c, "/lookup-providers/q9/status").await.1;
+    assert_eq!(st["last_self_test"]["result"], "pass");
+    assert_eq!(st["self_test"]["name"], "malware.testcategory.example");
+    // A self-test's result is never cached or stored as a verdict.
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 0);
+}
+
+/// #148: a self-test whose call fails shows `error` with the failure's reason at once and is
+/// tested again 5 min later; Test now confirms sooner, and a second failure raises
+/// `lookup_self_test_failed` with the reason (no flush action: an error cached no verdicts); the
+/// next pass resolves it. A wrong verdict confirmed by a failed call offers the flush: the wrong
+/// verdict may be cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_test_errors_show_their_reason_and_alert_when_confirmed() {
+    let fail = Arc::new(AtomicU8::new(0));
+    let f2 = fail.clone();
+    let module = ScriptedModule::with_self_test(
+        "http_json",
+        SelfTest {
+            name: "malware.testcategory.example".into(),
+            expect: Expect::Block,
+            cron: "0 0 1 1 *".into(),
+        },
+        move |_cfg, _name, _n| {
+            // 0: the expected Block; 1: the call fails; 2: a wrong verdict (Clean).
+            let mode = f2.load(Ordering::SeqCst);
+            Box::pin(async move {
+                match mode {
+                    1 => Err(LookupError::Failed(anyhow::anyhow!("Network is unreachable"))),
+                    2 => Ok(Answer {
+                        verdict: Verdict::Clean,
+                        detail: None,
+                    }),
+                    _ => Ok(Answer {
+                        verdict: Verdict::Block {
+                            score: None,
+                            reason: "malware".into(),
+                        },
+                        detail: None,
+                    }),
+                }
+            })
+        },
+    );
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        module,
+    )
+    .await;
+    // The save-time run passes before the provider starts failing.
+    wait_for("the save-time self-test", 10, || async {
+        let st: Value = common::bundles::get(&s.c, "/lookup-providers/q9/status").await.1;
+        st["last_self_test"]["trigger"] == "save"
+    })
+    .await;
+    fail.store(1, Ordering::SeqCst);
+    let test = || async {
+        let r = common::bundles::ui(&s.c, Method::POST, "/lookup-providers/q9/test")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json::<Value>().await.unwrap()
+    };
+    let key = "lookup_self_test_failed:q9";
+    let alert = || async { s.c.state.alerts.get_by_key(key).await.unwrap() };
+
+    let before = jiff::Timestamp::now();
+    let v = test().await;
+    assert_eq!(v["result"], "error", "{v}");
+    assert!(
+        v["why"].as_str().unwrap().contains("Network is unreachable"),
+        "{v}"
+    );
+    assert_eq!(v["state"], "suspect");
+    let next: jiff::Timestamp = v["next_at"].as_str().unwrap().parse().unwrap();
+    let wait = next.duration_since(before);
+    assert!(
+        wait >= jiff::SignedDuration::from_secs(290) && wait <= jiff::SignedDuration::from_secs(310),
+        "the confirmation runs 5 min later: {wait:?}"
+    );
+    assert!(alert().await.is_none(), "one error raises nothing");
+    let st: Value = common::bundles::get(&s.c, "/lookup-providers/q9/status").await.1;
+    assert_eq!(st["last_self_test"]["result"], "error");
+    assert!(
+        st["last_self_test"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("Network is unreachable")
+    );
+
+    // Test now confirms it: the alert, with the reason.
+    let v = test().await;
+    assert_eq!(
+        (v["result"].as_str(), v["state"].as_str()),
+        (Some("error"), Some("failing"))
+    );
+    let a = alert().await.expect("raised");
+    assert_eq!(a.state, picket_core::alerts::AlertState::Open);
+    assert!(a.title.contains("Network is unreachable"), "{}", a.title);
+    assert_eq!(a.details["result"], "error");
+    assert!(
+        a.details["why"]
+            .as_str()
+            .unwrap()
+            .contains("Network is unreachable")
+    );
+    assert!(a.details.get("flush").is_none(), "{}", a.details);
+
+    // A wrong verdict later in the same incident adds the action without raising the alert again.
+    fail.store(2, Ordering::SeqCst);
+    assert_eq!(test().await["result"], "wrong");
+    let updated = alert().await.unwrap();
+    assert_eq!(updated.id, a.id);
+    assert_eq!(updated.count, a.count);
+    assert_eq!(updated.title, a.title);
+    assert_eq!(updated.details["why"], a.details["why"]);
+    assert_eq!(updated.details["flush"]["action"], "lookup-providers/q9/flush");
+
+    // The next pass resolves it.
+    fail.store(0, Ordering::SeqCst);
+    let v = test().await;
+    assert_eq!(
+        (v["result"].as_str(), v["state"].as_str()),
+        (Some("pass"), Some("ok"))
+    );
+    let recovered = alert().await.unwrap();
+    assert_eq!(recovered.state, picket_core::alerts::AlertState::Resolved);
+    assert_eq!(recovered.details["flush"], updated.details["flush"]);
+
+    // A new error-only incident starts without a flush action. A manual resolution keeps the
+    // action for a wrong verdict in this incident, even after the provider passes again.
+    fail.store(1, Ordering::SeqCst);
+    test().await;
+    test().await;
+    let reopened = alert().await.unwrap();
+    assert_eq!(reopened.state, picket_core::alerts::AlertState::Open);
+    assert!(reopened.details.get("flush").is_none());
+    fail.store(2, Ordering::SeqCst);
+    test().await;
+    let resolved = s.c.state.alerts.resolve_id(reopened.id).await.unwrap();
+    assert_eq!(resolved.details["flush"]["action"], "lookup-providers/q9/flush");
+    fail.store(0, Ordering::SeqCst);
+    test().await;
+    assert_eq!(alert().await.unwrap().details["flush"], resolved.details["flush"]);
+
+    // A wrong verdict, then a failed call: confirmed, with the flush (the wrong verdict may be
+    // cached) and a title that says both.
+    fail.store(2, Ordering::SeqCst);
+    let v = test().await;
+    assert_eq!(
+        (v["result"].as_str(), v["state"].as_str()),
+        (Some("wrong"), Some("suspect"))
+    );
+    fail.store(1, Ordering::SeqCst);
+    let v = test().await;
+    assert_eq!(
+        (v["result"].as_str(), v["state"].as_str()),
+        (Some("error"), Some("failing"))
+    );
+    let a = alert().await.unwrap();
+    assert_eq!(a.state, picket_core::alerts::AlertState::Open);
+    assert_eq!(
+        a.details["flush"]["action"], "lookup-providers/q9/flush",
+        "{}",
+        a.details
+    );
+    assert!(
+        a.title.contains("a wrong verdict, then a failed call"),
+        "{}",
+        a.title
+    );
+    fail.store(0, Ordering::SeqCst);
+    let v = test().await;
+    assert_eq!(v["result"], "pass");
+    assert_eq!(v["wrong_since_pass"], false, "a pass clears it");
+}
+
+/// The UI endpoints (api.md §7, core.md §12): modules with schemas and presets, a preset's
+/// built config (nothing changes), status, temporary allows with their revoke state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ui_endpoints() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let (st, mods) = common::bundles::get(&s.c, "/lookup-modules").await;
+    assert_eq!(st, 200);
+    let dns = mods
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "dns")
+        .unwrap();
+    let presets: Vec<&str> = dns["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        presets.contains(&"quad9") && presets.contains(&"nextdns"),
+        "{presets:?}"
+    );
+    assert!(dns["config_schema"].is_object());
+    let changes_before: i64 = q(&s.c, "SELECT count(*) FROM config_changes").await;
+    let r = common::bundles::ui(&s.c, Method::POST, "/lookup-modules/dns/presets/quad9")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let built: Value = r.json().await.unwrap();
+    assert!(built["config"].is_object(), "{built}");
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count(*) FROM config_changes").await,
+        changes_before,
+        "changes nothing"
+    );
+    let r = common::bundles::ui(&s.c, Method::POST, "/lookup-modules/dns/presets/nope")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    // Status.
+    s.post(vec![s.query("bad.status.example")]).await;
+    // L16: the call count moves before the item's row goes; wait for both.
+    wait_for("the lookup to settle", 20, || async {
+        s.module.calls() == 1 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    let (st, v) = common::bundles::get(&s.c, "/lookup-providers/q9/status").await;
+    assert_eq!(st, 200);
+    assert_eq!(v["breaker"], "closed");
+    assert_eq!(v["calls"], 1);
+    assert_eq!(v["queue"], 0);
+    assert_eq!(
+        common::bundles::get(&s.c, "/lookup-providers/nope/status")
+            .await
+            .0,
+        404
+    );
+    // Temporary allows from the edge's log, with a revoke pending.
+    s.post(vec![json!({"t": "allow", "ts": now_ts(), "boot": "b1", "seq": s.next(), "action": "created",
+        "allow_id": "a-1", "source_addr": "192.168.1.140", "device": "emma-tablet", "kind": "dns",
+        "target": "ads.example.com", "expires_at": ts_at(Timestamp::now() + jiff::SignedDuration::from_hours(1)), "via": "extension"})])
+        .await;
+    let r = common::bundles::ui(
+        &s.c,
+        Method::POST,
+        &format!("/edges/{}/allows/a-1/revoke", s.edge.id),
+    )
+    .json(&json!({}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200);
+    let (st, v) = common::bundles::get(&s.c, "/temp-allows").await;
+    assert_eq!(st, 200);
+    let a = &v["items"][0];
+    assert_eq!(a["allow_id"], "a-1");
+    assert_eq!(a["state"], "active");
+    assert_eq!(a["revoke_pending"], true);
+    assert_eq!(a["target"], "ads.example.com");
+    let (_, v) = common::bundles::get(&s.c, "/temp-allows?state=recent").await;
+    assert!(v["items"].as_array().unwrap().is_empty());
+}
+
+/// L9 — README §2 "Settings reach their user"; core.md §11: a new `resolver` reaches the
+/// existing lookup clients' connection options. #11: it names a shared upstream group, and an
+/// edit to one of the group's upstreams reaches them too, with no change to the setting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_resolver_reaches_existing_lookup_clients() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    assert!(s.c.state.lookups.http_options().resolver.is_none());
+    let send = |method: Method, path: &str, body: Value| {
+        let req = common::bundles::ui(&s.c, method, path).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            assert!(r.status().is_success(), "{:?}", r.text().await);
+        }
+    };
+    let up = |ip: &str| json!({"id": "r1", "name": "r1", "protocol": "dot", "ip": ip, "port": 853, "tls_host": "dns.example", "operator": "example"});
+    send(Method::POST, "/upstreams", up("192.0.2.53")).await;
+    send(
+        Method::POST,
+        "/upstream-groups",
+        json!({"id": "core", "name": "Core", "upstreams": ["r1"]}),
+    )
+    .await;
+    send(Method::PUT, "/settings", json!({"resolver": {"group": "core"}})).await;
+    let member_ip = |ip: &'static str| {
+        let st = s.c.state.clone();
+        move || {
+            let st = st.clone();
+            async move {
+                st.lookups.http_options().resolver.as_ref().is_some_and(|g| {
+                    g.id == "core" && g.members.len() == 1 && g.members[0].ip.to_string() == ip
+                })
+            }
+        }
+    };
+    wait_for(
+        "the new resolver in the lookup clients' options",
+        10,
+        member_ip("192.0.2.53"),
+    )
+    .await;
+    send(Method::PUT, "/upstreams/r1", up("192.0.2.54")).await;
+    wait_for(
+        "the edited upstream in the lookup clients' options",
+        10,
+        member_ip("192.0.2.54"),
+    )
+    .await;
+}
+
+/// L11 — api.md §7 paging: a state filter fills each page and keeps a cursor while matching rows
+/// remain, however many rows of another state come first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temp_allows_pages_with_a_state_filter() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    let now = Timestamp::now();
+    let allow = |id: String, created: Timestamp, expires: Timestamp, seq: u64| {
+        json!({"t": "allow", "ts": ts_at(created), "boot": "b1", "seq": seq, "action": "created",
+            "allow_id": id, "source_addr": "192.168.1.140", "kind": "dns", "target": "x.example.org",
+            "expires_at": ts_at(expires), "via": "extension"})
+    };
+    let mut rows = vec![allow(
+        "old-active".into(),
+        now - jiff::SignedDuration::from_mins(20),
+        now + jiff::SignedDuration::from_hours(1),
+        s.next(),
+    )];
+    for i in 0..9 {
+        rows.push(allow(
+            format!("expired-{i}"),
+            now - jiff::SignedDuration::from_mins(10) + jiff::SignedDuration::from_secs(i),
+            now - jiff::SignedDuration::from_mins(5),
+            s.next(),
+        ));
+    }
+    s.post(rows).await;
+    let (st, body) = common::bundles::get(&s.c, "/temp-allows?state=active&limit=1").await;
+    assert_eq!(st, 200);
+    assert_eq!(body["items"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["items"][0]["allow_id"], "old-active");
+    // Every ended one, two per page.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let path = match &cursor {
+            Some(c) => format!("/temp-allows?state=recent&limit=2&cursor={c}"),
+            None => "/temp-allows?state=recent&limit=2".into(),
+        };
+        let (st, body) = common::bundles::get(&s.c, &path).await;
+        assert_eq!(st, 200);
+        for i in body["items"].as_array().unwrap() {
+            seen.push(i["allow_id"].as_str().unwrap().to_string());
+        }
+        cursor = body["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 9, "{seen:?}");
+}
+
+/// L12 — core.md §12 status: a timed-out call is one error, never two (the client's `errors`
+/// already counts calls that ran out of `after_answer_timeout_ms`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_counts_a_timeout_once() {
+    let module = ScriptedModule::new("http_json", |_, _, _| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
+        })
+    });
+    let s = Setup::new(
+        http_json(json!({"after_answer_timeout_ms": 5, "after_answer_max_attempts": 1})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        module,
+    )
+    .await;
+    s.post(vec![s.query("timeout.example.org")]).await;
+    wait_for("the failed call to settle", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    let (_, body) = common::bundles::get(&s.c, "/lookup-providers/q9/status").await;
+    assert_eq!(body["error_rate"].as_f64(), Some(1.0), "{body}");
+}
+
+/// One heartbeat reporting provider q9's `paused` and `rejected` totals.
+async fn lookup_beat(ws: &mut common::edge::Ws, paused: u64, rejected: u64, up: u64) {
+    let mut hb = common::edge::heartbeat("b1", Timestamp::now(), up, 0);
+    hb["metrics"]["lookups"] = json!({"q9": {"paused": paused, "rejected": rejected}});
+    common::edge::send(ws, json!({"type": "heartbeat", "data": hb})).await;
+}
+
+/// L13 — core.md §9 `lookup_provider_down` ("paused by rejections, for 15 min"): an edge
+/// reporting the provider paused counts while its pause is fresh; a sample between two pauses
+/// (the edge's pause no longer fresh, but the provider down less than `UP_GRACE` ago) doesn't
+/// restart the 15 minutes; one after `UP_GRACE` without a pause does (U6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_down_counts_edge_pauses_and_keeps_its_timer_across_gaps() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let (mut ws, _) = s.edge.session(common::edge::hello("b1")).await;
+    let edge_id = s.edge.id.clone();
+    let seen = |n: u64| {
+        let st = s.c.state.clone();
+        let e = edge_id.clone();
+        async move {
+            st.edges
+                .hub
+                .live(&e)
+                .heartbeat
+                .as_ref()
+                .and_then(|h| h.metrics.lookups.get("q9").map(|m| m.paused))
+                == Some(n)
+        }
+    };
+    lookup_beat(&mut ws, 0, 0, 1000).await;
+    wait_for("the first heartbeat", 10, || seen(0)).await;
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+    assert!(s.c.state.lookups.runtime("q9").down_since.is_none());
+    // The edge answered lookups as paused since its last heartbeat.
+    lookup_beat(&mut ws, 7, 1, 31_000).await;
+    wait_for("the paused heartbeat", 10, || seen(7)).await;
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+    let since = s.c.state.lookups.runtime("q9").down_since;
+    assert!(since.is_some(), "an edge's pause counts");
+    let paused_at = tokio::time::Instant::now();
+    // A heartbeat whose totals didn't move.
+    lookup_beat(&mut ws, 7, 1, 61_000).await;
+    wait_for("the quiet heartbeat", 10, || async {
+        s.c.state
+            .edges
+            .hub
+            .live(&edge_id)
+            .heartbeat
+            .as_ref()
+            .is_some_and(|h| h.up_ms == 61_000)
+    })
+    .await;
+    // Sampled past EDGE_PAUSE_FRESH (the edge no longer counts as paused) but within UP_GRACE of
+    // the last sample that found the provider down: the timer goes on.
+    let gap = picket_core::lookups::EDGE_PAUSE_FRESH + Duration::from_secs(5);
+    assert!(gap < picket_core::lookups::UP_GRACE);
+    picket_core::lookups::sample_at(&s.c.state, paused_at + gap)
+        .await
+        .unwrap();
+    let rt = s.c.state.lookups.runtime("q9");
+    assert_eq!(rt.down_since, since, "a gap between pauses keeps the timer");
+    // Up for UP_GRACE: the 15 minutes start again at the next pause.
+    picket_core::lookups::sample_at(
+        &s.c.state,
+        paused_at + gap + picket_core::lookups::UP_GRACE + Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    assert!(
+        s.c.state.lookups.runtime("q9").down_since.is_none(),
+        "up for UP_GRACE ends the timer"
+    );
+}
+
+/// L14 — providers.md §4 Self-tests ("when the provider is saved"): a save that changes only
+/// settings runs the self-test too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settings_only_save_runs_the_self_test() {
+    let module = ScriptedModule::with_self_test(
+        "http_json",
+        SelfTest {
+            name: "malware.testcategory.example".into(),
+            expect: Expect::Block,
+            cron: "0 0 1 1 *".into(),
+        },
+        |_cfg, _name, _n| {
+            Box::pin(async move {
+                Ok(Answer {
+                    verdict: Verdict::Block {
+                        score: None,
+                        reason: "malware".into(),
+                    },
+                    detail: None,
+                })
+            })
+        },
+    );
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        module.clone(),
+    )
+    .await;
+    wait_for("the save-time self-test", 20, || async { module.calls() >= 1 }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = module.calls();
+    let mut p = http_json(json!({"after_answer_timeout_ms": 9000}));
+    p["id"] = json!("q9");
+    s.c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Update("q9".into(), p),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    wait_for("the self-test after the settings save", 20, || async {
+        module.calls() > before
+    })
+    .await;
+}
+
+/// L15 — core.md §10, §12; api.md §7: core's own call durations are kept as a histogram per
+/// provider, charted by percentile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_call_durations_are_charted() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    s.post(vec![s.query("timed.example.org")]).await;
+    wait_for("the call", 20, || async {
+        s.module.calls() == 1 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+    let (st, body) = common::bundles::get(&s.c, "/metrics?series=lookup_call_ms.p50&window=1h").await;
+    assert_eq!(st, 200, "{body}");
+    let line = body["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["labels"]["provider"] == "q9")
+        .cloned()
+        .unwrap_or_else(|| panic!("no q9 line: {body}"));
+    assert!(
+        line["points"].as_array().unwrap().iter().any(|p| !p[1].is_null()),
+        "{line}"
+    );
+}

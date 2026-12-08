@@ -1,7 +1,7 @@
 // #131: the page's sign-in state when a sign-in, a password change or a sign-out made here, or
 // another tab's, changes this browser's session cookie while other requests are out, and the order
 // those changes are sent and applied in (api/session.ts). The page's state only: core's cookie
-// handling (a `session_expired` sets no cookie) is core's tests/sessions.rs. Core's answer to the
+// handling (a `session_expired` sets no cookie) is core's tests/api/sessions.rs. Core's answer to the
 // page's own check of its session (`confirm`, an idle-neutral `GET session`) is modelled by `core`.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { noteSessionView, noteUnauthenticated, OutcomeUnknown, session, SKIPPED, withDeadline, type Confirmation } from "./session";

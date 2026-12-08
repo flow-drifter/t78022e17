@@ -1,7 +1,9 @@
 # fixtures/wire
 
 Recorded DNS exchanges for picket-wire's tests, allocation budgets and fuzz seeds
-(build-and-test.md §4, §5).
+(build-and-test.md §4, §5). Two parsers read them: `crates/picket-wire/src/testutil.rs`, for the
+pipeline tests (`src/tests/fixtures.rs`), and `tests/alloc_budget.rs`'s own `queries` and
+`recorded`. A change to the format changes both.
 
 Each `<name>.txt` holds one upstream exchange: comment lines (`#`) with what it is and where it was
 recorded, then `query <hex>` (the query exactly as picket-wire's upstream query writer builds it:

@@ -56,7 +56,7 @@ format once retention deletes old inserting runs, though their entries stay open
 - No schema change. Loading a version reads one more column per member run.
 - `Match.format` is described in the API as the replayed run's format. The OpenAPI document is
   regenerated.
-- Test: `tests/logs_analysis.rs` `delayed_attribution_keeps_each_rules_format`. The record is
+- Test: `tests/logs/analysis.rs` `delayed_attribution_keeps_each_rules_format`. The record is
   analysed after one feed's format is edited and the other feed is deleted and created again in
   another format.
 - Test: `a_version_recording_a_sweep_takes_the_format_its_rows_were_read_in`. The version
