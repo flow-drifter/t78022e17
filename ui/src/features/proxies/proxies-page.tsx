@@ -2,7 +2,7 @@ import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { PlusIcon } from "lucide-react";
 import { useDeleteEntity, useEntities } from "@/api/queries";
-import type { FeedProviderDef, ProxyDef } from "@/api/types";
+import type { ProxyDef } from "@/api/types";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Confirm } from "@/components/patterns/confirm";
 import { Empty, PageHeader } from "@/components/patterns/page";
@@ -11,8 +11,24 @@ import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { ProxyEditor } from "./proxy-editor";
 
+/** One consumer of a proxy: a feed provider or an upstream group (#66), by its page. */
+export interface ProxyUser {
+  kind: "feed_provider" | "upstream_group";
+  id: string;
+  name: string;
+}
+
+const USER_WORD: Record<ProxyUser["kind"], string> = { feed_provider: "Feed provider", upstream_group: "Upstream group" };
+
+function UserLink({ u }: Readonly<{ u: ProxyUser }>) {
+  const text = <SafeText>{u.name || u.id}</SafeText>;
+  const cls = "underline underline-offset-2";
+  if (u.kind === "feed_provider") return <Link to="/feed-providers/$providerId" params={{ providerId: u.id }} className={cls}>{text}</Link>;
+  return <Link to="/upstream-groups/$groupId" params={{ groupId: u.id }} className={cls}>{text}</Link>;
+}
+
 interface ProxyActions {
-  consumers: (id: string) => FeedProviderDef[] | undefined;
+  consumers: (id: string) => ProxyUser[] | undefined;
   usageUnavailable: boolean;
   edit: (proxy: ProxyDef) => void;
   remove: (id: string) => void;
@@ -28,12 +44,12 @@ function proxyColumns({ consumers, usageUnavailable, edit, remove, deleting }: P
     { id: "users", header: "Used by", priority: "detail", cell: (p) => {
       const users = consumers(p.id);
       if (!users) return usageUnavailable ? "Unavailable" : "Loading…";
-      return users.length ? <ul>{users.map((u) => <li key={u.id}><Link to="/feed-providers/$providerId" params={{ providerId: u.id ?? "" }} className="underline underline-offset-2"><SafeText>{u.name || u.id || ""}</SafeText></Link></li>)}</ul> : "Unused";
+      return users.length ? <ul>{users.map((u) => <li key={`${u.kind}:${u.id}`}><span className="text-small text-muted-foreground">{USER_WORD[u.kind]} · </span><UserLink u={u} /></li>)}</ul> : "Unused";
     }},
     { id: "actions", header: "Actions", headerHidden: true, priority: "action", align: "right", cell: (p) => <div className="flex justify-end gap-2">
       <Button variant="outline" size="sm" onClick={() => edit(p)}>Edit</Button>
       <Confirm title={'Delete ' + p.name + '?'} description="This removes the shared proxy from Picket." confirmLabel="Delete proxy" destructive onConfirm={() => remove(p.id)}>
-        <Button variant="outline" size="sm" title={consumers(p.id)?.length ? "Choose another route for these providers before deleting this proxy." : undefined} disabled={deleting || consumers(p.id)?.length !== 0}>Delete</Button>
+        <Button variant="outline" size="sm" title={consumers(p.id)?.length ? "Choose another route for what uses it before deleting this proxy." : undefined} disabled={deleting || consumers(p.id)?.length !== 0}>Delete</Button>
       </Confirm>
     </div> },
   ];
@@ -42,20 +58,28 @@ function proxyColumns({ consumers, usageUnavailable, edit, remove, deleting }: P
 export function ProxiesPage() {
   const proxies = useEntities("proxies");
   const feeds = useEntities("feed-providers");
+  const groups = useEntities("upstream-groups");
   const remove = useDeleteEntity("proxies");
   const [editor, setEditor] = React.useState<ProxyDef | "new" | null>(null);
   const columns = proxyColumns({
-    consumers: (id) => feeds.data?.filter((p) => p.proxy === id),
-    usageUnavailable: feeds.isError,
+    consumers: (id) => {
+      if (!feeds.data || !groups.data) return undefined;
+      return [
+        ...feeds.data.filter((p) => p.proxy === id).map((p): ProxyUser => ({ kind: "feed_provider", id: p.id ?? "", name: p.name ?? "" })),
+        ...groups.data.filter((g) => g.proxy === id).map((g): ProxyUser => ({ kind: "upstream_group", id: g.id ?? "", name: g.name ?? "" })),
+      ];
+    },
+    usageUnavailable: feeds.isError || groups.isError,
     edit: setEditor,
     remove: remove.mutate,
     deleting: remove.isPending,
   });
   return (
     <>
-      <PageHeader title="Proxies" description="Manage shared proxies for feed downloads and SQS requests." actions={<Button onClick={() => setEditor("new")}><PlusIcon /> New proxy</Button>} />
+      <PageHeader title="Proxies" description="Shared proxies for feed downloads and SQS requests, and for upstream groups." actions={<Button onClick={() => setEditor("new")}><PlusIcon /> New proxy</Button>} />
       {remove.error && <ErrorState error={remove.error} />}
       {feeds.error && <ErrorState error={feeds.error} onRetry={() => void feeds.refetch()} />}
+      {groups.error && <ErrorState error={groups.error} onRetry={() => void groups.refetch()} />}
       {proxies.error && <ErrorState error={proxies.error} onRetry={() => void proxies.refetch()} />}
       {proxies.isPending && <LoadingState />}
       {proxies.data &&

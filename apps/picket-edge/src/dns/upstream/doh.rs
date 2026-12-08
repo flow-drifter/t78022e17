@@ -10,6 +10,9 @@
 //! - HTTP/2 PINGs carry DoT's idle-suspect rule: while a query is open on a connection that has
 //!   read nothing for [`SUSPECT_IDLE`], it is pinged, and closed unless the ping is acknowledged
 //!   within [`SUSPECT_MAX`]; the query then retries once on a fresh connection.
+//! - A routed server (a member of a group with a proxy, #66) is dialed through the proxy's
+//!   tunnel to its configured IP, TLS to its own name and trust store inside it. A connection
+//!   opened with proxy credentials since rotated isn't used again.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -25,6 +28,7 @@ use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::net::TcpStream;
 
+use super::route::{Opened, Route};
 use super::stream::{CONNECT_TIMEOUT, SUSPECT_IDLE, SUSPECT_MAX};
 use super::transport::{MAX_ANSWER, TxError};
 
@@ -57,6 +61,8 @@ pub const KEEP_ALIVE: KeepAlive = KeepAlive {
 struct Cached {
     generation: u64,
     sender: SendRequest<Full<Bytes>>,
+    /// Through a proxy: what its tunnel was opened with.
+    opened: Option<Opened>,
 }
 
 pub struct DohTransport {
@@ -65,6 +71,8 @@ pub struct DohTransport {
     name: ServerName<'static>,
     uri: http::Uri,
     keep_alive: KeepAlive,
+    /// The proxy it is dialed through; `None`: direct.
+    route: Option<Arc<Route>>,
     /// The last generation made, and the open connection.
     conn: Mutex<(u64, Option<Cached>)>,
     /// One connect at a time.
@@ -81,6 +89,12 @@ impl DohTransport {
         mozilla_roots: bool,
     ) -> Result<Self> {
         Self::with_keep_alive(addr, tls_host, path, trust_store, mozilla_roots, KEEP_ALIVE)
+    }
+
+    /// Dialed through `route` when one is given.
+    pub fn routed(mut self, route: Option<Arc<Route>>) -> Self {
+        self.route = route;
+        self
     }
 
     fn with_keep_alive(
@@ -110,6 +124,7 @@ impl DohTransport {
             name,
             uri,
             keep_alive,
+            route: None,
             conn: Mutex::new((0, None)),
             connect_lock: tokio::sync::Mutex::new(()),
             backoff: Mutex::new(Backoff {
@@ -119,19 +134,32 @@ impl DohTransport {
         })
     }
 
-    async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, TxError> {
+    async fn connect(&self) -> Result<(SendRequest<Full<Bytes>>, Option<Opened>), TxError> {
         {
             let b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
             if b.next_allowed.is_some_and(|t| Instant::now() < t) {
                 return Err(TxError::Connect("reconnect backing off".into()));
             }
         }
+        let limit = Instant::now() + CONNECT_TIMEOUT;
         let fut = async {
-            let tcp = TcpStream::connect(self.addr)
-                .await
-                .map_err(|e| TxError::Connect(crate::diag::cap(e)))?;
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort socket tuning")]
-            let _ = tcp.set_nodelay(true);
+            let (tcp, opened) = match &self.route {
+                None => {
+                    let tcp = TcpStream::connect(self.addr)
+                        .await
+                        .map_err(|e| TxError::Connect(crate::diag::cap(e)))?;
+                    #[expect(clippy::let_underscore_must_use, reason = "best-effort socket tuning")]
+                    let _ = tcp.set_nodelay(true);
+                    (picket_proxy::Tunnel::from(tcp), None)
+                }
+                Some(r) => {
+                    let (t, o) = r
+                        .connect(picket_proxy::Destination::Address(self.addr), limit)
+                        .await
+                        .map_err(TxError::Connect)?;
+                    (t, Some(o))
+                }
+            };
             let tls = tokio_rustls::TlsConnector::from(Arc::clone(&self.config))
                 .connect(self.name.clone(), tcp)
                 .await
@@ -152,9 +180,9 @@ impl DohTransport {
                 )]
                 let _ = conn.await;
             });
-            Ok::<_, TxError>(sender)
+            Ok::<_, TxError>((sender, opened))
         };
-        let r = match tokio::time::timeout(CONNECT_TIMEOUT, fut).await {
+        let r = match tokio::time::timeout_at(limit.into(), fut).await {
             Ok(r) => r,
             Err(_) => Err(TxError::Connect("connect timed out".into())),
         };
@@ -185,19 +213,27 @@ impl DohTransport {
         if let Some(c) = self.current(failed) {
             return Ok(c);
         }
-        let s = self.connect().await?;
+        let (s, opened) = self.connect().await?;
         let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         g.0 += 1;
         let generation = g.0;
         g.1 = Some(Cached {
             generation,
             sender: s.clone(),
+            opened,
         });
         Ok((generation, s))
     }
 
     fn current(&self, failed: Option<u64>) -> Option<(u64, SendRequest<Full<Bytes>>)> {
-        let g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        // A tunnel opened with proxy credentials since rotated isn't reused (dropping the last
+        // sender closes it once its open streams finish).
+        if let (Some(c), Some(r)) = (g.1.as_ref(), &self.route)
+            && !c.opened.as_ref().is_some_and(|o| r.is_current(o))
+        {
+            g.1 = None;
+        }
         g.1.as_ref()
             .filter(|c| !c.sender.is_closed() && failed != Some(c.generation))
             .map(|c| (c.generation, c.sender.clone()))

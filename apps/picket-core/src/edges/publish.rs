@@ -1274,10 +1274,17 @@ impl SharedInputs {
         // The model's references, and those of each edge's served config: a held config
         // (`render::keep`) may name a secret the model no longer references (a provider moved
         // to another one, or detached), and its edge keeps using that value until the hold ends.
+        // The proxies' credentials go to the edges that route through them (#66), in the same
+        // envelope: the model's, and those a held config's proxies name. A proxy only core uses
+        // is never read for an edge.
         let mut names: BTreeSet<String> = model
             .lookup_providers
             .values()
             .flat_map(|p| p.secret_refs())
+            .chain(crate::edges::render::proxy_secrets(
+                model,
+                &crate::edges::render::edge_proxies(model),
+            ))
             .collect();
         for e in model.edges.keys() {
             if let Some(p) = state.edges.publisher.current(e) {
@@ -1286,6 +1293,12 @@ impl SharedInputs {
                         .lookup_providers
                         .values()
                         .flat_map(|lp| crate::config::model::secret_refs_in(&lp.config)),
+                );
+                names.extend(
+                    p.config
+                        .proxies
+                        .values()
+                        .flat_map(|px| px.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
                 );
             }
         }

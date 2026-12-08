@@ -2577,6 +2577,7 @@ dependencies = [
  "picket-edge",
  "picket-edge-helper",
  "picket-lookup",
+ "picket-proxy",
  "picket-rules",
  "picket-wire",
  "plan153-peak-alloc",

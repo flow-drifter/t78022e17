@@ -253,6 +253,9 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         for u in &g.upstreams {
             push(K::UpstreamGroup, id, "upstreams", "member", K::Upstream, u);
         }
+        if let Some(proxy) = &g.proxy {
+            push(K::UpstreamGroup, id, "proxy", "proxy", K::Proxy, proxy);
+        }
     }
     for (id, z) in &m.forward_zones {
         push(
@@ -427,4 +430,33 @@ pub fn reaching(m: &Model, kind: EntityKind, targets: &BTreeSet<(EntityKind, Str
         .filter(|(k, _)| *k == kind)
         .map(|(_, id)| id)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::UpstreamGroupDef;
+
+    /// #66: a group's route is a reference, so the proxy's "Used by" lists the group.
+    #[test]
+    fn a_groups_route_references_its_proxy() {
+        let mut m = Model::default();
+        m.upstream_groups.insert(
+            "g".into(),
+            UpstreamGroupDef {
+                id: "g".into(),
+                proxy: Some("relay".into()),
+                ..Default::default()
+            },
+        );
+        let used_by: Vec<(EntityKind, String, String)> = of(&m, EntityKind::Proxy, "relay")
+            .used_by
+            .into_iter()
+            .map(|r| (r.kind, r.id, r.field))
+            .collect();
+        assert_eq!(
+            used_by,
+            [(EntityKind::UpstreamGroup, "g".to_owned(), "proxy".to_owned())]
+        );
+    }
 }

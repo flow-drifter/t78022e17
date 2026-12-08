@@ -19362,6 +19362,14 @@
             "default": null,
             "description": "The group preset it inherits from, `{\"id\", \"params\"}` (#12, `config::presets`): its\nmembers (owned upstreams `<group>--<slot>`) and strategy; null for none."
           },
+          "proxy": {
+            "default": null,
+            "description": "Its route (#66): a proxy id its members' DoT and DoH connections are tunneled through,\neach to the member's own IP with its own TLS name and trust store; `null` for direct (the\ndefault). Saved, `null` is an explicit direct route and leaving it out inherits;\n`GET upstream-groups/{id}/resolved` shows which. A routed group takes only DoT and DoH\nmembers. Edges forwarding queries through the group follow it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "strategy": {
             "$ref": "#/components/schemas/GroupStrategy",
             "default": "fastest"

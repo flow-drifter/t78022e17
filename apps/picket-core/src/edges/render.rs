@@ -129,6 +129,7 @@ impl EdgeState {
                 .lookup_providers
                 .values()
                 .flat_map(|p| p.secret_refs())
+                .chain(proxy_secrets(model, &edge_proxies(model)))
                 .map(|n| {
                     let v = Read::Value {
                         value: String::new(),
@@ -235,6 +236,63 @@ pub fn edge_groups(model: &Model) -> BTreeSet<String> {
         }
     }
     groups
+}
+
+/// The proxies every edge routes through (#66): its groups' routes. Every edge renders every
+/// profile, so the set is the same for each edge.
+pub fn edge_proxies(model: &Model) -> BTreeSet<String> {
+    edge_groups(model)
+        .iter()
+        .filter_map(|g| model.upstream_groups.get(g)?.proxy.clone())
+        .collect()
+}
+
+/// The secrets the credentials of proxies `ids` reference.
+pub fn proxy_secrets(model: &Model, ids: &BTreeSet<String>) -> Vec<String> {
+    ids.iter()
+        .filter_map(|id| model.proxies.get(id)?.authentication.as_ref())
+        .flat_map(|a| a.secret_fields().map(|(_, n)| n.clone()).collect::<Vec<_>>())
+        .collect()
+}
+
+/// A proxy as an edge reaches it (#66): its credentials as `${secret:name}` references (a
+/// typed username as itself), resolved against the edge's sealed envelope; an HTTPS proxy's
+/// trust store as its certificates.
+fn edge_proxy(model: &Model, p: &crate::config::model::ProxyDef) -> picket_api::edge_config::Proxy {
+    use crate::config::model::{ProxyAuth, ProxyProtocol};
+    use picket_api::edge_config::ProxyProtocol as Wire;
+    let reference = |name: &str| format!("{}{name}}}", picket_lookup::secrets::SECRET_PREFIX);
+    let (username, username_secret, password) = match &p.authentication {
+        None => (None, None, None),
+        // A typed username stays a literal, whatever it reads like.
+        Some(ProxyAuth::PlainUsername {
+            username,
+            password_secret,
+        }) => (Some(username.clone()), None, Some(reference(password_secret))),
+        Some(ProxyAuth::SecretUsername {
+            username_secret,
+            password_secret,
+        }) => (
+            None,
+            Some(reference(username_secret)),
+            Some(reference(password_secret)),
+        ),
+    };
+    let trust = crate::config::trust::roots_of(model, p.trust_store.as_deref());
+    picket_api::edge_config::Proxy {
+        protocol: match p.protocol {
+            ProxyProtocol::Socks5 => Wire::Socks5,
+            ProxyProtocol::Http => Wire::Http,
+            ProxyProtocol::Https => Wire::Https,
+        },
+        address: p.address,
+        tls_server_name: p.tls_server_name.clone(),
+        trust_store: trust.pem,
+        mozilla_roots: trust.mozilla_roots,
+        username,
+        username_secret,
+        password,
+    }
 }
 
 /// The bundles every edge's config object names heads for (the profiles' allow and block
@@ -404,8 +462,13 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     upstreams: def.upstreams.clone(),
                     strategy: def.strategy,
                     optimistic: def.optimistic,
+                    proxy: def.proxy.clone(),
                 },
             );
+            // Edges get only the proxies of the groups they run (#66).
+            if let Some(p) = def.proxy.as_ref().and_then(|p| model.proxies.get(p)) {
+                cfg.proxies.insert(p.id.clone(), edge_proxy(model, p));
+            }
             for u in &def.upstreams {
                 if let Some(ud) = model.upstreams.get(u) {
                     // The trust store as its certificates and whether Mozilla's roots go beside
@@ -562,10 +625,16 @@ fn finish(
     let mut missing_secrets = Vec::new();
     let mut unavailable_secrets = Vec::new();
     let mut secrets = BTreeMap::new();
+    // The proxies' credentials go in the same envelope as the providers' (#66).
     let names: BTreeSet<String> = cfg
         .lookup_providers
         .values()
         .flat_map(|p| crate::config::model::secret_refs_in(&p.config))
+        .chain(
+            cfg.proxies
+                .values()
+                .flat_map(|p| p.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
+        )
         .collect();
     for n in names {
         match state.secrets.get(&n) {
@@ -1203,6 +1272,99 @@ mod tests {
         assert_eq!(c.config_id, a.config_id);
         assert_eq!(c.secrets["am_rt"], "r-am-2");
         assert_ne!(c.manifest, a.manifest);
+    }
+
+    /// #66: a routed group takes its proxy to the edge with credential references only (the
+    /// values go in the sealed envelope), an HTTPS proxy's trust store as its certificates; a
+    /// proxy nothing on the edge uses stays on core, and its credentials aren't read.
+    #[test]
+    fn edges_get_the_proxies_their_groups_route_through_with_credential_references() {
+        use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol};
+        let mut m = model();
+        let proxy = |id: &str, protocol, authentication| ProxyDef {
+            id: id.into(),
+            name: id.into(),
+            protocol,
+            tls_server_name: None,
+            address: "192.0.2.10:3128".parse().unwrap(),
+            authentication,
+            trust_store: None,
+        };
+        m.proxies.insert(
+            "grp".into(),
+            proxy(
+                "grp",
+                ProxyProtocol::Socks5,
+                Some(ProxyAuth::PlainUsername {
+                    username: "edge".into(),
+                    password_secret: "proxy_pw".into(),
+                }),
+            ),
+        );
+        m.proxies.insert(
+            "zone".into(),
+            proxy(
+                "zone",
+                ProxyProtocol::Https,
+                Some(ProxyAuth::SecretUsername {
+                    username_secret: "zone_user".into(),
+                    password_secret: "zone_pw".into(),
+                }),
+            ),
+        );
+        m.proxies.insert(
+            "unused".into(),
+            proxy(
+                "unused",
+                ProxyProtocol::Http,
+                Some(ProxyAuth::PlainUsername {
+                    username: "core".into(),
+                    password_secret: "core_pw".into(),
+                }),
+            ),
+        );
+        let group = m.profiles["adults"].edge.upstream_group.clone();
+        m.upstream_groups.get_mut(&group).unwrap().proxy = Some("grp".into());
+        let zone_group = m.forward_zones["localdomain"].group.clone();
+        assert_ne!(zone_group, group);
+        // A group no edge runs keeps its route on core.
+        m.upstream_groups.get_mut("quad9").unwrap().proxy = Some("unused".into());
+        let mut s = state();
+        for (n, v) in [("proxy_pw", "pw-1"), ("zone_user", "user-1"), ("zone_pw", "pw-2")] {
+            s.secrets.insert(n.into(), value(v, &format!("r-{n}")));
+        }
+        let r = render(&m, "e-01", &s).unwrap();
+        let c = &r.config;
+        assert_eq!(c.upstream_groups[&group].proxy.as_deref(), Some("grp"));
+        assert_eq!(c.proxies.keys().collect::<Vec<_>>(), ["grp"]);
+        assert_eq!(c.proxies["grp"].username.as_deref(), Some("edge"));
+        assert_eq!(c.proxies["grp"].username_secret, None);
+        assert_eq!(c.proxies["grp"].password.as_deref(), Some("${secret:proxy_pw}"));
+        assert!(r.secrets.contains_key("proxy_pw"));
+        let bytes = String::from_utf8(r.config_bytes.clone()).unwrap();
+        assert!(!bytes.contains("pw-1"), "the value travels in the envelope only");
+        assert!(!c.upstream_groups.contains_key("quad9"));
+        assert!(
+            !proxy_secrets(&m, &edge_proxies(&m)).contains(&"core_pw".to_owned()),
+            "a proxy no edge uses is never read for an edge"
+        );
+        // A forward zone's group routes too, with its username as a reference.
+        m.upstream_groups.get_mut(&zone_group).unwrap().proxy = Some("zone".into());
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.proxies.keys().collect::<Vec<_>>(), ["grp", "zone"]);
+        assert_eq!(r.config.proxies["zone"].username, None);
+        assert_eq!(
+            r.config.proxies["zone"].username_secret.as_deref(),
+            Some("${secret:zone_user}")
+        );
+        assert!(r.secrets.contains_key("zone_user") && r.secrets.contains_key("zone_pw"));
+        // Direct again: no proxy, no credential.
+        for g in [&group, &zone_group] {
+            m.upstream_groups.get_mut(g).unwrap().proxy = None;
+        }
+        let r = render(&m, "e-01", &s).unwrap();
+        assert!(r.config.proxies.is_empty());
+        assert!(!r.secrets.contains_key("proxy_pw"));
     }
 
     #[test]
