@@ -21,7 +21,7 @@ import type { ClientDef, SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
-import { devicesChangedLine, devicesUsingProfile, protectionFor, type Protection } from "./protection";
+import { devicesUsingProfile, impactLine, protectionFor, type Protection } from "./protection";
 
 /** The devices the edges saw in the retained query log. */
 export function useSeenDevices() {
@@ -200,7 +200,6 @@ function DefaultProfile() {
   const changed = choice !== undefined && choice !== current;
   // Who a change of the default reaches, as core works it out.
   const impact = useConfigImpact(changed ? { kind: "settings", op: "put", body: { default_profile: next } } : null);
-  const moved = impact.data?.affected.devices_changed;
   const submit = () =>
     void action
       .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, async () => {
@@ -233,9 +232,8 @@ function DefaultProfile() {
         {changed && (
           <>
             <ImpactNote
-              unknown={impact.error ? "Which seen devices this changes could not be read." : impact.data?.refusal ? `Core would refuse it: ${impact.data.refusal.message}` : !moved ? "Which seen devices this changes is not known yet." : null}
               lines={[
-                moved && devicesChangedLine(moved, label),
+                impactLine(impact, label),
                 `It also changes any device no client entry gives a profile that connects later${next === null ? ": its queries will be refused" : ""}.`,
                 "Devices a client entry gives a profile keep it.",
                 "Edges use it once they apply the change; an offline edge follows when it reconnects.",

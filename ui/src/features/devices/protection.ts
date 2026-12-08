@@ -155,3 +155,12 @@ export function devicesChangedLine(changed: DevicesChanged, label: (key: string)
 export function devicesUsingProfile<T extends { configured?: SeenDevice["configured"] | null }>(profileId: string, devices: T[]): T[] {
   return devices.filter((d) => d.configured?.profile === profileId);
 }
+
+/** Core's answer to a preview (`POST /config/impact`) as one line: the seen devices it moves, or why that is not known. */
+export function impactLine(q: { data?: components["schemas"]["Impact"]; error: unknown }, label: (key: string) => string, except?: string): string {
+  const changed = q.data?.affected.devices_changed;
+  if (q.error) return "Which seen devices this changes could not be read.";
+  if (q.data?.refusal) return `Core would refuse it: ${q.data.refusal.message}`;
+  if (!changed) return "Which seen devices this changes is not known yet.";
+  return devicesChangedLine(changed, label, except);
+}

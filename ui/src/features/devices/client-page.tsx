@@ -23,7 +23,7 @@ import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { CLIENTS_FOLLOW, useDeviceLabel, useSeenDevices } from "./devices-page";
 import { PRIVATE_MAC_TEXT, deviceLabel, isHyperVMac, isPrivateMac, newClientOf, normalizeMac } from "./mac";
-import { configuredText, devicesChangedLine } from "./protection";
+import { configuredText, impactLine } from "./protection";
 import type { NewClientSearch } from "./search";
 
 type Change = components["schemas"]["ImpactBody"];
@@ -71,18 +71,17 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     profile: draft.profile,
     tags: draft.tags,
   };
-  const change: Change | null = !draftName ? null : saved ? { kind: "client", op: "put", id: saved.name ?? draftName, body: clientBody } : { kind: "client", op: "create", body: clientBody };
+  const edit: Change = saved ? { kind: "client", op: "put", id: saved.name ?? draftName, body: clientBody } : { kind: "client", op: "create", body: clientBody };
+  const change = draftName ? edit : null;
   const impact = useConfigImpact(change);
-  const changed = impact.data?.affected.devices_changed;
-  const refusal = impact.data?.refusal;
-  const previewDevice = changed?.items[0]?.key ?? draft.macs[0] ?? draft.source_ips.find((ip) => !ip.includes("/"));
+  const previewDevice = impact.data?.affected.devices_changed?.items[0]?.key ?? draft.macs[0] ?? draft.source_ips.find((ip) => !ip.includes("/"));
   return (
     <ImpactNote
       title="Who this entry reaches"
-      unknown={!change ? "Name the entry to see which seen devices it changes." : impact.error ? "Which seen devices this entry changes could not be read." : !impact.data ? "Which seen devices this entry changes is not known yet." : null}
+      unknown={change ? null : "Name the entry to see which seen devices it changes."}
       lines={[
         draft.macs.length === 0 && draft.source_ips.length === 0 && "It lists no MAC address and no source range, so it names no device.",
-        refusal ? `Core would refuse it: ${refusal.message}` : changed && devicesChangedLine(changed, label),
+        impactLine(impact, label),
         "It also applies to devices not seen yet that it names.",
         "Edges use it once they apply the change; an offline edge follows when it reconnects.",
       ]}

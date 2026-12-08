@@ -25,7 +25,7 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { Activity } from "./activity";
 import { useDeviceLabel, useSeenDevices } from "./devices-page";
 import { DeviceMacs, MacBadges, deviceLabel, normalizeMac } from "./mac";
-import { devicesChangedLine, protectionOf, type Protection } from "./protection";
+import { impactLine, protectionOf, type Protection } from "./protection";
 
 /**
  * What a profile does, in the terms an operator chose it for. `device`: the device whose page
@@ -235,13 +235,7 @@ function ChangeProfile({ device, p, profiles }: { device: SeenDevice; p: Protect
             title="What this change does"
             lines={[
               `This device goes from ${current ? `profile ${current}` : defaultProfile ? `the default profile (${defaultProfile})` : "no profile"} to ${result ? `profile ${result}` : "no profile: its queries will be refused"}.`,
-              impact.error
-                ? "Which other seen devices change with it could not be read."
-                : impact.data?.refusal
-                  ? `Core would refuse it: ${impact.data.refusal.message}`
-                  : impact.data?.affected.devices_changed
-                    ? devicesChangedLine(impact.data.affected.devices_changed, label, device.key)
-                    : "Which other seen devices change with it is not known yet.",
+              impactLine(impact, label, device.key),
               "Edges use the new profile once they apply the change; an offline edge keeps the old one until it reconnects. Answers already cached on devices are not recalled.",
             ]}
             action={<QueryPreviewTrigger key={device.key} device={device.key} edge={device.edge ?? undefined} proposedChange={proposed} />}
