@@ -90,6 +90,21 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   );
 }
 
+/** The seen devices a delete moves, as core's preview of it lists them. */
+function consumersOf(q: { data?: components["schemas"]["Impact"]; error: unknown }, label: (key: string) => string): Consumers {
+  if (q.error) return { state: "unknown", why: "the seen devices could not be read" };
+  if (q.data?.refusal) return { state: "unknown", why: q.data.refusal.message };
+  if (!q.data) return { state: "loading" };
+  const items = (q.data.affected.devices_changed?.items ?? []).map((d) => ({
+    kind: "Device",
+    label: label(d.key),
+    to: "/devices/$deviceKey" as const,
+    params: { deviceKey: d.key },
+    effect: `goes from ${configuredText(d.before)} to ${configuredText(d.after)}`,
+  }));
+  return { state: "known", items };
+}
+
 /**
  * The client entry form, on the shared form patterns (DESIGN §6.8): typed inputs for MAC
  * addresses and source ranges, the impact before saving, problems by field and in a summary, the
@@ -132,20 +147,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
   const deleting = useConfigImpact(saved && confirming ? { kind: "client", op: "delete", id: saved.name ?? "" } : null);
   const label = useDeviceLabel();
   const gone = deleting.data?.affected.devices_changed;
-  const consumers: Consumers = deleting.error
-    ? { state: "unknown", why: "the seen devices could not be read" }
-    : !deleting.data
-      ? { state: "loading" }
-      : {
-          state: "known",
-          items: (gone?.items ?? []).map((d) => ({
-            kind: "Device",
-            label: label(d.key),
-            to: "/devices/$deviceKey" as const,
-            params: { deviceKey: d.key },
-            effect: `goes from ${configuredText(d.before)} to ${configuredText(d.after)}`,
-          })),
-        };
+  const consumers = consumersOf(deleting, label);
   return (
     <>
       <FormShell
