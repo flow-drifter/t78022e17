@@ -104,19 +104,15 @@ pub struct ProxyWatch {
 }
 
 impl ProxyWatch {
-    /// Sends `rb` through the proxy and tells the dialer what it found: an answer, a connect
-    /// failure, or nothing about the proxy. A send dropped before it finished (its caller gave up,
-    /// perhaps before a silent proxy's connect timeout) counts as a connect failure, so the
-    /// dialer checks the proxy itself.
+    /// Sends `rb` through the proxy and tells the dialer whether it got an answer. Any failure
+    /// has the dialer check the proxy itself: a connect failure, a pooled tunnel the proxy reset
+    /// as it went down, or a send dropped before it finished (its caller gave up, perhaps before
+    /// a silent proxy's connect timeout).
     pub async fn send(&self, rb: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
         let mut unfinished = Unfinished(Some(self));
         let sent = rb.send().await;
         unfinished.0 = None;
-        match &sent {
-            Ok(_) => self.dialer.0.http_outcome(&self.proxy, true),
-            Err(e) if e.is_connect() => self.dialer.0.http_outcome(&self.proxy, false),
-            Err(_) => {}
-        }
+        self.dialer.0.http_outcome(&self.proxy, sent.is_ok());
         sent
     }
 }
@@ -888,7 +884,7 @@ pub mod resolver {
         ) -> futures_util::future::BoxFuture<'static, std::io::Result<picket_proxy::Tunnel>>;
 
         /// A request through `proxy` on an HTTP client of its own (reqwest's proxy) got an
-        /// answer (`connected`) or failed to connect or was given up first, the hop unknown (#303).
+        /// answer (`connected`), or failed or was given up first, the hop unknown (#303).
         fn http_outcome(&self, proxy: &str, connected: bool);
     }
 
@@ -1688,8 +1684,9 @@ mod tests {
         }
     }
 
-    /// #303: a request through a watched proxy reports an answer, a connect failure, and a send
-    /// its caller gave up on before it finished (a proxy that never answers its connection).
+    /// #303: a request through a watched proxy reports an answer, a connect failure, a connection
+    /// the proxy closed, and a send its caller gave up on before it finished (a proxy that never
+    /// answers its connection).
     #[tokio::test]
     async fn a_watched_proxy_hears_answers_failures_and_sends_given_up() {
         let outcomes = Arc::new(Outcomes::default());
@@ -1724,6 +1721,17 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_eq!(reached(), relay(false));
+        // A proxy that closes the connection unanswered (as one going down resets a pooled
+        // tunnel): no connect failure, still a failure.
+        let closing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closing.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, _) = closing.accept().await.unwrap();
+            drop(s);
+        });
+        let sent = watch.send(client(addr).get("http://lists.example/")).await;
+        assert!(sent.is_err_and(|e| !e.is_connect()));
         assert_eq!(reached(), relay(false));
         // A proxy that answers (here with its own 502): reached.
         let answering = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
