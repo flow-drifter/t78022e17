@@ -51,11 +51,12 @@ LITERAL = re.compile(
     r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'",
     re.S,
 )
-USE = re.compile(r"\buse\s+([^;]*);")
-# A path of two or more segments, once the spaces around `::` are gone (`join_paths`).
-PATH = re.compile(r"(?<![\w:])(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+")
+USE = re.compile(r"\buse\b([^;]*);")
+# A run of identifiers and `::`, once the spaces around `::` are gone (`join_paths`): a path when
+# it has two or more segments (`path_segments`).
+WORDS = re.compile(r"[\w:]+")
 # The innermost `prefix::{a, b}` of a use tree.
-GROUP = re.compile(r"((?:\w+::)*)\{([^{}]*)\}")
+GROUP = re.compile(r"([\w:]*)\{([^{}]*)\}")
 
 
 def strip(src: str) -> str:
@@ -80,7 +81,17 @@ def block_end(src: str, start: int) -> int:
 
 def join_paths(code: str) -> str:
     """`code` without the spaces around `::`, newlines kept (so lines still count)."""
-    return re.sub(r"[ \t]*::[ \t]*", "::", code)
+    for spaced in (" ::", ":: ", "\t::", "::\t"):
+        while spaced in code:
+            code = code.replace(spaced, "::")
+    return code
+
+
+def path_segments(words: str) -> tuple[str, ...] | None:
+    """The segments of `words` when it is a path of two or more (`::tokio::time` included)."""
+    segs = words.removeprefix("::").split("::")
+    ok = len(segs) >= 2 and all(s and not s[0].isdigit() for s in segs)
+    return tuple(segs) if ok else None
 
 
 def use_bindings(tree: str) -> list[tuple[tuple[str, ...], str]]:
@@ -139,10 +150,11 @@ def names_sleep(segs: tuple[str, ...], aliases: dict[str, tuple[str, ...]]) -> s
 def check_source(rel: str, src: str) -> list[str]:
     code = join_paths(strip(src))
     found, aliases, spans = scan_uses(code)
-    for m in PATH.finditer(code):
+    for m in WORDS.finditer(code):
+        segs = path_segments(m.group(0))
         what = None
-        if not any(m.start() in s for s in spans):
-            what = names_sleep(tuple(s for s in m.group(0).split("::") if s), aliases)
+        if segs and not any(m.start() in s for s in spans):
+            what = names_sleep(segs, aliases)
         if what:
             found.append((m.start(), what))
     lines = sorted({(code.count("\n", 0, pos) + 1, what) for pos, what in found})
