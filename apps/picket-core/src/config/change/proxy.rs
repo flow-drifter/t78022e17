@@ -1,7 +1,7 @@
 //! Proxies (#38): named routes for outbound connections.
 //!
-//! - **Validation.** A proxy is never deleted while a feed provider or an upstream group uses
-//!   it (#66); the refusal names them.
+//! - **Validation.** A proxy is never deleted while a feed provider, an upstream group or a
+//!   lookup provider uses it (#66); the refusal names them.
 //! - **Storage.** The `proxies` row.
 //! - **Sets off.** A change to how the proxy connects (address, protocol, authentication, TLS
 //!   name or trust store) gives every feed provider that uses it a new route
@@ -56,6 +56,15 @@ impl Handler for Proxy {
                     .values()
                     .filter(|g| uses(&g.proxy))
                     .map(|g| g.id.as_str())
+                    .collect(),
+            ),
+            named(
+                "lookup providers",
+                before
+                    .lookup_providers
+                    .values()
+                    .filter(|p| crate::config::shared::provider_proxy(p) == Some(id))
+                    .map(|p| p.id.as_str())
                     .collect(),
             ),
         ]

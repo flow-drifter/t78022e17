@@ -23,7 +23,7 @@
 //!   `application/dns-message` to `https://<tls_host>:<port><path>`, connected to the IP). The
 //!   answer goes back unchecked: the module checks it with the edge's upstream-answer code.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -143,38 +143,87 @@ impl picket_lookup::Clock for WallClock {
     }
 }
 
+/// A lookup provider's own HTTP route on core (#66): through its proxy (the route resolved
+/// with its credentials, or why it can't be), or direct with its names resolved through its
+/// `dns_group`. A provider with neither follows core's resolver.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProviderRoute {
+    Proxy(Result<crate::modules::download::client::HttpRoute, String>),
+    Group(crate::modules::download::client::resolver::ResolverGroup),
+}
+
+/// The options' version, core's options, and each provider's own route.
+type Current = (u64, Arc<HttpOptions>, Arc<BTreeMap<String, ProviderRoute>>);
+
 /// Core's current connection options for lookup providers (module docs), shared by the factory
-/// and every provider's HTTP client.
+/// and every provider's HTTP client, and each provider's own route.
 #[derive(Default)]
 pub struct LiveOptions {
-    current: Mutex<(u64, Arc<HttpOptions>)>,
+    current: Mutex<Current>,
 }
 
 impl LiveOptions {
     pub fn new(opts: HttpOptions) -> Self {
         Self {
-            current: Mutex::new((0, Arc::new(opts))),
+            current: Mutex::new((0, Arc::new(opts), Arc::default())),
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Current> {
+        self.current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The options now, and their version.
     pub fn get(&self) -> (u64, Arc<HttpOptions>) {
-        self.current
-            .lock()
-            .map(|g| (g.0, g.1.clone()))
-            .unwrap_or_else(|p| {
-                let g = p.into_inner();
-                (g.0, g.1.clone())
-            })
+        let g = self.lock();
+        (g.0, g.1.clone())
+    }
+
+    /// The options for provider `provider` now, its own route applied, and their version.
+    fn for_provider(&self, provider: &str) -> (u64, Result<HttpOptions, String>) {
+        let g = self.lock();
+        let mut opts = (*g.1).clone();
+        let opts = match g.2.get(provider) {
+            None => Ok(opts),
+            Some(ProviderRoute::Proxy(Err(e))) => Err(e.clone()),
+            Some(ProviderRoute::Proxy(Ok(route))) => {
+                // The proxy resolves the destination's name: no resolver, no host overrides.
+                opts.proxy = Some(route.clone());
+                opts.resolver = None;
+                opts.resolve.clear();
+                Ok(opts)
+            }
+            Some(ProviderRoute::Group(group)) => {
+                opts.resolver = Some(group.clone());
+                Ok(opts)
+            }
+        };
+        (g.0, opts)
     }
 
     /// Replaces the options when they differ; true when they did (a new version).
     pub fn set(&self, opts: HttpOptions) -> bool {
-        let mut g = self.current.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.lock();
         if same_options(&g.1, &opts) {
             return false;
         }
-        *g = (g.0.wrapping_add(1), Arc::new(opts));
+        g.0 = g.0.wrapping_add(1);
+        g.1 = Arc::new(opts);
+        true
+    }
+
+    /// Replaces the providers' own routes when they differ (a proxy, its definition or its
+    /// credentials, or a DNS group changed); true when they did: every provider's client is
+    /// built again.
+    pub fn set_routes(&self, routes: BTreeMap<String, ProviderRoute>) -> bool {
+        let mut g = self.lock();
+        if *g.2 == routes {
+            return false;
+        }
+        g.0 = g.0.wrapping_add(1);
+        g.2 = Arc::new(routes);
         true
     }
 }
@@ -196,22 +245,48 @@ fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
 /// and rebuilt when they change.
 pub struct CoreHttp {
     live: Option<Arc<LiveOptions>>,
+    /// The provider it serves: its own route ([`ProviderRoute`]) applies.
+    provider: String,
     /// The provider's trust store (PEM): the only roots its requests trust, or beside the Mozilla
     /// roots with `mozilla_roots`; `None` for the Mozilla roots. A new store gives the provider a
     /// new client (`ProviderSpec::trust_store`).
     trust_store: Option<String>,
     mozilla_roots: bool,
-    built: Mutex<(u64, Result<reqwest::Client, String>)>,
+    built: Mutex<(u64, Result<Built, String>)>,
+}
+
+/// A provider's HTTP client, and the proxy it goes through.
+#[derive(Clone)]
+struct Built {
+    client: reqwest::Client,
+    proxy: Option<crate::modules::download::client::HttpRoute>,
+}
+
+impl Built {
+    fn of(opts: &HttpOptions) -> anyhow::Result<Self> {
+        Ok(Self {
+            client: build_http(opts)?,
+            proxy: opts.proxy.clone(),
+        })
+    }
 }
 
 impl CoreHttp {
     /// A client that follows `live` (module docs), trusting `trust_store` when set: alone, or
     /// beside the Mozilla roots with `mozilla_roots`.
-    pub fn following(live: Arc<LiveOptions>, trust_store: Option<String>, mozilla_roots: bool) -> Self {
-        let (v, opts) = live.get();
-        let built = build_http(&with_roots(&opts, &trust_store, mozilla_roots)).map_err(|e| format!("{e:#}"));
+    pub fn following(
+        live: Arc<LiveOptions>,
+        provider: &str,
+        trust_store: Option<String>,
+        mozilla_roots: bool,
+    ) -> Self {
+        let (v, opts) = live.for_provider(provider);
+        let built = opts.and_then(|o| {
+            Built::of(&with_roots(&o, &trust_store, mozilla_roots)).map_err(|e| format!("{e:#}"))
+        });
         Self {
             live: Some(live),
+            provider: provider.to_owned(),
             trust_store,
             mozilla_roots,
             built: Mutex::new((v, built)),
@@ -222,22 +297,25 @@ impl CoreHttp {
     pub fn new(opts: &HttpOptions) -> anyhow::Result<Self> {
         Ok(Self {
             live: None,
+            provider: String::new(),
             trust_store: opts.trust_store.clone(),
             mozilla_roots: opts.mozilla_roots,
-            built: Mutex::new((0, Ok(build_http(opts)?))),
+            built: Mutex::new((0, Ok(Built::of(opts)?))),
         })
     }
 
     /// The client for the current options (rebuilt first when they changed).
-    fn client(&self) -> Result<reqwest::Client, HttpError> {
+    fn client(&self) -> Result<Built, HttpError> {
         let mut g = self.built.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(live) = &self.live {
-            let (v, opts) = live.get();
+            let (v, opts) = live.for_provider(&self.provider);
             if v != g.0 {
                 *g = (
                     v,
-                    build_http(&with_roots(&opts, &self.trust_store, self.mozilla_roots))
-                        .map_err(|e| format!("{e:#}")),
+                    opts.and_then(|o| {
+                        Built::of(&with_roots(&o, &self.trust_store, self.mozilla_roots))
+                            .map_err(|e| format!("{e:#}"))
+                    }),
                 );
             }
         }
@@ -255,16 +333,12 @@ fn with_roots(opts: &HttpOptions, trust_store: &Option<String>, mozilla_roots: b
     }
 }
 
-/// Builds the HTTP client of `opts` (module docs).
+/// Builds the HTTP client of `opts` (module docs). With a proxy (#66), every request tunnels
+/// through it by name, the proxy's own certificate checked against its trust store and the
+/// destination's against the provider's roots; no name is resolved here.
 fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
-    anyhow::ensure!(
-        opts.proxy.is_none(),
-        "core lookup providers do not support an HTTP proxy yet"
-    );
-    let tls = tls_config(
-        crate::modules::download::client::roots(opts)?,
-        &[b"h2", b"http/1.1"],
-    )?;
+    let mut tls = crate::modules::download::client::client_tls(opts)?;
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let mut b = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .https_only(true)
@@ -281,6 +355,9 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
         )
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(8);
+    if let Some(route) = &opts.proxy {
+        return Ok(route.configure_http(b)?.build()?);
+    }
     for (host, addr) in &opts.resolve {
         b = b.resolve(host, *addr);
     }
@@ -298,8 +375,13 @@ impl CoreHttp {
         if req.url.scheme() != "https" {
             return Err(HttpError::Refused("lookup providers are HTTPS only".into()));
         }
-        let client = self.client()?;
-        let mut rb = client.request(req.method.clone(), req.url.clone());
+        let built = self.client()?;
+        if let Some(route) = &built.proxy {
+            route
+                .validate_http_destination(&req.url)
+                .map_err(|e| HttpError::Refused(format!("{e:#}")))?;
+        }
+        let mut rb = built.client.request(req.method.clone(), req.url.clone());
         for (k, v) in req.headers.iter() {
             rb = rb.header(k.clone(), v.clone());
         }
@@ -675,7 +757,12 @@ impl DnsServerClient for CoreDns {
 pub fn factory(live: Arc<LiveOptions>) -> picket_lookup::ConnectionFactory {
     Arc::new(move |spec: &picket_lookup::ProviderSpec| {
         let provider = spec.id.as_str();
-        let http = CoreHttp::following(live.clone(), spec.trust_store.clone(), spec.mozilla_roots);
+        let http = CoreHttp::following(
+            live.clone(),
+            provider,
+            spec.trust_store.clone(),
+            spec.mozilla_roots,
+        );
         if let Ok(g) = http.built.lock()
             && let Err(e) = &g.1
         {
@@ -917,7 +1004,7 @@ mod tests {
             ..HttpOptions::default()
         };
         let live = Arc::new(LiveOptions::new(opts("127.0.0.1")));
-        let h = CoreHttp::following(live.clone(), None, false);
+        let h = CoreHttp::following(live.clone(), "p", None, false);
         let req = || HttpRequest {
             method: http::Method::GET,
             url: url::Url::parse(&format!("https://lookup.example:{port}/")).unwrap(),

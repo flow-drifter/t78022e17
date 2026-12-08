@@ -339,6 +339,20 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         if let Some(t) = &p.trust_store {
             push(K::LookupProvider, id, "trust_store", "trust", K::TrustStore, t);
         }
+        // Its own routes (#66): an HTTP module's only.
+        if let Some(proxy) = super::shared::provider_proxy(p) {
+            push(K::LookupProvider, id, "proxy", "proxy", K::Proxy, proxy);
+        }
+        if let Some(g) = super::shared::provider_dns_group(p) {
+            push(
+                K::LookupProvider,
+                id,
+                "dns_group",
+                "upstream_group",
+                K::UpstreamGroup,
+                g,
+            );
+        }
         if let Some(g) = super::shared::lookup_group(p) {
             push(
                 K::LookupProvider,
@@ -458,5 +472,35 @@ mod tests {
             used_by,
             [(EntityKind::UpstreamGroup, "g".to_owned(), "proxy".to_owned())]
         );
+        // A lookup provider's own routes too (#66 part 4).
+        m.lookup_providers.insert(
+            "lp".into(),
+            crate::config::model::LookupProviderDef {
+                id: "lp".into(),
+                module: "http_json".into(),
+                proxy: Some("relay".into()),
+                dns_group: Some("g".into()),
+                ..Default::default()
+            },
+        );
+        let used_by: Vec<(EntityKind, String)> = of(&m, EntityKind::Proxy, "relay")
+            .used_by
+            .into_iter()
+            .map(|r| (r.kind, r.id))
+            .collect();
+        assert!(
+            used_by.contains(&(EntityKind::LookupProvider, "lp".to_owned())),
+            "{used_by:?}"
+        );
+        // Its DNS group is held only while it connects directly: the proxy resolves its names.
+        let holds = |m: &Model| {
+            of(m, EntityKind::UpstreamGroup, "g")
+                .used_by
+                .iter()
+                .any(|r| r.kind == EntityKind::LookupProvider && r.field == "dns_group")
+        };
+        assert!(!holds(&m));
+        m.lookup_providers.get_mut("lp").unwrap().proxy = None;
+        assert!(holds(&m));
     }
 }

@@ -218,12 +218,22 @@ fn delete_refusals_take_precedence_in_order() {
             ..Default::default()
         },
     );
+    m.lookup_providers.insert(
+        "lp".into(),
+        crate::config::model::LookupProviderDef {
+            id: "lp".into(),
+            module: "http_json".into(),
+            proxy: Some("relay".into()),
+            ..Default::default()
+        },
+    );
     let e = check_delete::<proxy::Proxy>(&m, "relay").unwrap_err();
     assert!(
-        matches!(e, CoreError::Conflict(ref s) if s.contains("feed providers p") && s.contains("upstream groups g")),
+        matches!(e, CoreError::Conflict(ref s) if s.contains("feed providers p") && s.contains("upstream groups g") && s.contains("lookup providers lp")),
         "{e}"
     );
     m.upstream_groups.remove("g");
+    m.lookup_providers.remove("lp");
     // A system feed provider is refused as one before its feeds are counted.
     m.feed_providers.get_mut("p").unwrap().system = true;
     m.feeds.insert(

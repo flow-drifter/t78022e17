@@ -6677,6 +6677,13 @@ export interface components {
              * @default {}
              */
             config?: unknown;
+            /**
+             * @description HTTP modules: the upstream group its host names resolve through when it connects
+             *     directly (#66), and so that group's route; `null` inherits (core's resolver on core, the
+             *     default profile's group on an edge). `GET lookup-providers/{id}/resolved` shows which.
+             * @default null
+             */
+            dns_group?: string | null;
             /** @default open */
             fail_mode?: components["schemas"]["FailMode"];
             /** @default  */
@@ -6708,6 +6715,14 @@ export interface components {
              * @default null
              */
             preset?: unknown;
+            /**
+             * @description HTTP modules (`http_json`): the proxy its HTTPS requests tunnel through, on core and on
+             *     edges, the destination name resolved by the proxy (#66); `null` for direct (the
+             *     default). Independent of `dns_group`'s route. Saved, `null` is an explicit direct route
+             *     and leaving it out inherits.
+             * @default null
+             */
+            proxy?: string | null;
             /**
              * @default {
              *       "after": [

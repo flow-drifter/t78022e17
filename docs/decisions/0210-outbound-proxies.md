@@ -39,8 +39,15 @@ To roll back, stop the new core and wait for it to exit before restarting the ol
 
 **Core.** Core's resolver (feed, SQS and lookup-provider names) runs hickory with a runtime that dials every member's DoT and DoH connection through the group's route and sends no UDP. The cross-check, the DNSSEC audit and `dns` lookup providers carry the group's proxy on each server (`DnsServer::proxy`): core's DNS client (`CoreDns`) dials a routed server through a new tunnel for each query, and an edge dials a `dns` provider's routed server through its own route for the proxy, which it receives with the provider. Core reads a proxy's definition (`Refs::proxies`) and credentials (from their sources) each time it dials, so an edit or a rotation reaches the next connection. Core's resolver keeps its members' connections, so its group's route names the proxy's definition and the revisions of its credentials (`secrets.revision`): an edit or a rotation of a stored credential is a new route, and the clients built for the old one are rebuilt. A credential supplied by an external source reaches the next connection. The host's resolver (`resolver: "system"`) can't carry a route.
 
+## Lookup providers (#66)
+
+An HTTP lookup provider (`http_json`) has two routes, independent of each other, each a live-defaults override with a `null` code default (inherited, explicit `null`, or a value; no preset sets them; core stores the effective values in `lookup_providers.proxy_id` and `dns_group_id`):
+
+- **`proxy`:** the proxy its HTTPS requests tunnel through, on core and on every edge that runs it. Core uses feed providers' `HttpRoute` (SOCKS5, HTTP or HTTPS CONNECT, the proxy's own certificate checked against its trust store and the destination's against the provider's): the destination's name goes to the proxy, which resolves it; nothing looks it up locally. An edge dials its own route for the proxy with the destination's name (SOCKS5 address type 3, or `CONNECT host:port`), the provider's TLS inside the tunnel. Edges receive the proxy with the provider and its credentials in the envelope.
+- **`dns_group`:** the upstream group its host names resolve through while it connects directly, and so through that group's route; inherited, core's resolver on core and the default profile's group on an edge. It takes 1 to 8 DoT or DoH members (core resolves through it too). A provider with a proxy has the proxy resolve its names: its `dns_group` is neither sent to edges nor used.
+
+A `dns` provider takes neither (`proxy_not_http`, `dns_group_not_http`): its queries go to its servers' group, through that group's route. Core reads a provider's proxy credentials at each reload of the lookup clients (each configuration change); a new value, a proxy edit or a route change gives the providers new clients. An edge's provider follows its route's credential rotation as its groups' members do: a pooled connection opened with the old credentials isn't reused. A proxy the configuration lacks, or one that fails, fails the provider's requests: nothing connects directly.
+
 ## Remaining integration
 
-- Lookup providers need their own HTTP route picker on core and edges.
-- Keep the provider's HTTP proxy independent of its DNS group's proxy. Direct provider HTTP can resolve through a proxied group. With a provider HTTP proxy, the destination name goes to the proxy without a local lookup. A DNS verdict provider's query must reach its selected DNS group.
-- Test both a download provider and a lookup provider resolving on core through a selected group over DoT and DoH.
+- Where a proxy can be reached from (`reachable_from`), its save check, and the alerts for a proxy core or an edge can't reach.

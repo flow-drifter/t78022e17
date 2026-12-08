@@ -655,7 +655,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         let mut st = conn.prepare(
             "SELECT id, name, module, config_json, before_answer_timeout_ms, after_answer_timeout_ms, fail_mode, retries,
                     recheck_json, scope_json, cache_json, limits_json, breaker_json, after_answer_max_attempts,
-                    category, cache_generation, preset_json, last_self_test_json, intent_json, trust_store_id
+                    category, cache_generation, preset_json, last_self_test_json, intent_json, trust_store_id,
+                    proxy_id, dns_group_id
              FROM lookup_providers",
         )?;
         let rows = st.query_map([], |r| {
@@ -673,7 +674,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             settings.breaker = json("provider breaker", r.get(12)?);
             settings.after_answer_max_attempts = u32::try_from(r.get::<_, i64>(13)?).unwrap_or(5);
             Ok(LookupProviderDef {
-                proxy: DirectConnection,
+                proxy: r.get(20)?,
+                dns_group: r.get(21)?,
                 trust_store: r.get(19)?,
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -1030,8 +1032,8 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
     tx.execute(
         "INSERT INTO lookup_providers(id, name, module, config_json, before_answer_timeout_ms, after_answer_timeout_ms, fail_mode,
             retries, recheck_json, scope_json, cache_json, limits_json, breaker_json, after_answer_max_attempts, category,
-            cache_generation, preset_json, last_self_test_json, intent_json, trust_store_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+            cache_generation, preset_json, last_self_test_json, intent_json, trust_store_id, proxy_id, dns_group_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, module = excluded.module,
             config_json = excluded.config_json, before_answer_timeout_ms = excluded.before_answer_timeout_ms,
             after_answer_timeout_ms = excluded.after_answer_timeout_ms, fail_mode = excluded.fail_mode, retries = excluded.retries,
@@ -1039,7 +1041,8 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
             limits_json = excluded.limits_json, breaker_json = excluded.breaker_json,
             after_answer_max_attempts = excluded.after_answer_max_attempts, category = excluded.category,
             cache_generation = excluded.cache_generation, preset_json = excluded.preset_json,
-            intent_json = excluded.intent_json, trust_store_id = excluded.trust_store_id",
+            intent_json = excluded.intent_json, trust_store_id = excluded.trust_store_id,
+            proxy_id = excluded.proxy_id, dns_group_id = excluded.dns_group_id",
         params![
             p.id,
             p.name,
@@ -1060,7 +1063,9 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
             p.preset.as_ref().map(to_json).transpose()?,
             p.last_self_test.as_ref().map(to_json).transpose()?,
             to_json(&super::live::stored_of(p))?,
-            p.trust_store
+            p.trust_store,
+            p.proxy,
+            p.dns_group
         ],
     )?;
     Ok(())

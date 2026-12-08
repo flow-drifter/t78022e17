@@ -222,7 +222,7 @@ impl ProviderRoute {
     }
 }
 
-async fn resolve_proxy(
+pub(crate) async fn resolve_proxy(
     config: &ConfigStore,
     proxy: &ProxyDef,
     proxy_trust_store: Option<ProxyTrust>,

@@ -29,6 +29,13 @@ pub struct Connector {
 #[derive(Clone)]
 pub struct Opened(Arc<Connector>);
 
+impl Opened {
+    /// Whether both were opened with the same connector.
+    pub fn same(&self, other: &Opened) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// One named proxy as the edge reaches it now.
 pub struct Route {
     id: Arc<str>,

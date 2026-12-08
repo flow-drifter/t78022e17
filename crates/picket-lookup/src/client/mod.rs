@@ -117,6 +117,12 @@ pub struct ProviderSpec {
     pub trust_store: Option<String>,
     /// With `trust_store`: Mozilla's roots too (the store's `mozilla_roots`, #73).
     pub mozilla_roots: bool,
+    /// HTTP modules: the proxy its requests tunnel through (#66); `None` for direct. A change
+    /// gives the provider new connections.
+    pub proxy: Option<String>,
+    /// HTTP modules: the upstream group its host names resolve through when direct (#66);
+    /// `None`: the side's default. A change gives the provider new connections.
+    pub dns_group: Option<String>,
 }
 
 impl ProviderSpec {
@@ -130,6 +136,8 @@ impl ProviderSpec {
             settings: c.settings.clone(),
             trust_store: c.trust_store.clone(),
             mozilla_roots: c.mozilla_roots,
+            proxy: c.proxy.clone(),
+            dns_group: c.dns_group.clone(),
         }
     }
 }
@@ -223,6 +231,9 @@ struct Spec {
     /// The trust store the connections were built with.
     trust_store: Option<String>,
     mozilla_roots: bool,
+    /// The routes the connections were built with (#66).
+    proxy: Option<String>,
+    dns_group: Option<String>,
     /// The config with secrets resolved, or why it couldn't be (no call is made then).
     resolved: Result<Arc<Value>, Arc<str>>,
     redactor: Arc<Redactor>,
@@ -539,7 +550,9 @@ impl LookupClient {
         let config_changed = old.module_id != spec.module
             || old.raw_config != spec.config
             || old.trust_store != spec.trust_store
-            || old.mozilla_roots != spec.mozilla_roots;
+            || old.mozilla_roots != spec.mozilla_roots
+            || old.proxy != spec.proxy
+            || old.dns_group != spec.dns_group;
         let generation_changed = *old.generation != *spec.generation;
         let opts = ClientOptions {
             role: self.inner.role,
@@ -1411,6 +1424,8 @@ fn build_spec(
         raw_config: spec.config.clone(),
         trust_store: spec.trust_store.clone(),
         mozilla_roots: spec.mozilla_roots,
+        proxy: spec.proxy.clone(),
+        dns_group: spec.dns_group.clone(),
         resolved,
         redactor,
         ctx,
