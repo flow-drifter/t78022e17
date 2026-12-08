@@ -86,7 +86,7 @@ async fn hourly_job_ages_out_foundation_data() {
 
     // The heavy lane first finishes what start-up queued (the manual feeds' runs).
     let idle = |s: &picket_core::scheduler::HeavyStats| s.queued == 0 && s.running.is_none();
-    for _ in 0..500 {
+    common::wait::poll("start-up's feed runs to end", || {
         let feeds_busy = [
             "manual-allow",
             "manual-block",
@@ -96,23 +96,23 @@ async fn hourly_job_ages_out_foundation_data() {
         ]
         .iter()
         .any(|f| c.state.feeds.is_busy(f));
-        if idle(&c.state.scheduler.heavy.stats()) && !feeds_busy {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        let done = idle(&c.state.scheduler.heavy.stats()) && !feeds_busy;
+        async move { done }
+    })
+    .await;
     let before = c.state.scheduler.heavy.stats();
     c.state.scheduler.heavy.submit(
         Priority::P3,
         Box::new(picket_core::retention::RetentionJob::of(&c.state, true)),
     );
-    for _ in 0..200 {
-        let s = c.state.scheduler.heavy.stats();
-        if s.completed > before.completed && idle(&s) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // The heavy lane's activity signal moves with every job's end.
+    common::wait::Signals::of(&c.state)
+        .until("the retention job to end", || {
+            let s = c.state.scheduler.heavy.stats();
+            let done = s.completed > before.completed && idle(&s);
+            async move { done }
+        })
+        .await;
     let mut stats = c.state.scheduler.heavy.stats();
     stats.completed -= before.completed;
     stats.failed -= before.failed;

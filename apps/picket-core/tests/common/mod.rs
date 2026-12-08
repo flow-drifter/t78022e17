@@ -6,9 +6,11 @@
 //! - `bundles::settle` waits for a bundle to be built at its feeds' newest runs;
 //! - `wait::next_build` waits for how a build ended;
 //! - `wait::Signals::until` waits for any other condition over builds, heavy jobs or the
-//!   configuration.
+//!   configuration;
+//! - `wait::poll` and its siblings poll state no signal covers, with a bound.
 //!
-//! A sleep only stands in for "nothing more happens", and only where nothing signals it.
+//! No test sleeps for "done" or "nothing more happens": only the polling helpers in [`wait`]
+//! sleep, and CI checks it (`scripts/check-core-test-sleeps.py`, decision 0004).
 //!
 //! **Time.** [`start_core_at`] starts a core on a manual clock
 //! (`picket_core::clock::ManualTime`). The compiler's failure retries and build stamps then move
@@ -289,13 +291,14 @@ pub async fn start_core_in(
     // execs, including the data-directory lock `init` just released, so `run`'s lock can see it
     // as held for a moment. Production never re-locks a directory within one process; here
     // a short retry on "in use" (exit 75) rides out that window.
-    let mut tries = 0;
+    let mut retry = wait::Retry::new(
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+        Duration::from_millis(20),
+    );
     let (state, info) = loop {
         match picket_core::run::start_with(dir.path(), stop.clone(), opts.clone()).await {
-            Err(e) if e.code == picket_core::error::EXIT_IN_USE && tries < 100 => {
-                tries += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            Err(e) if e.code == picket_core::error::EXIT_IN_USE && retry.again().await => {}
             r => break r.unwrap(),
         }
     };
@@ -405,19 +408,15 @@ fn start_line_edge_port(line: &str) -> Option<u16> {
 
 /// Waits until `probe` sees `fp` on `port`.
 pub fn wait_for_core(port: u16, fp: &str) {
-    for _ in 0..200 {
+    wait::poll_blocking(&format!("core on port {port} to come up"), || {
         let out = run_bin(&[
             "probe",
             &format!("https://127.0.0.1:{port}"),
             "--expect-identity",
             fp,
         ]);
-        if out.status.code() == Some(0) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("core on port {port} never came up");
+        out.status.code() == Some(0)
+    });
 }
 
 pub fn kill(mut c: Child) {

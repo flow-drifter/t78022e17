@@ -685,7 +685,7 @@ async fn alert_effects_follow_their_reports_in_commit_order() {
     };
     let key = format!("edge_update_failed:{}", a.id);
     assert!(
-        within(Duration::from_secs(60), || async {
+        common::wait::poll_within(Duration::from_secs(60), || async {
             record().await.contains("\"r2\"")
         })
         .await
@@ -697,7 +697,7 @@ async fn alert_effects_follow_their_reports_in_commit_order() {
     let mut ws2 = a.connect().await;
     send(&mut ws2, json!({"type": "hello", "data": h})).await;
     assert!(
-        within(Duration::from_secs(60), || async {
+        common::wait::poll_within(Duration::from_secs(60), || async {
             record().await.contains("\"r3\"") && alert_open(&c, &key).await
         })
         .await,
@@ -732,22 +732,6 @@ async fn alert_effects_follow_their_reports_in_commit_order() {
         }
     }
     assert!(welcome.is_some(), "the replacement session's welcome");
-}
-
-/// Polls `f` until it is true or `bound` passes (a generous bound: CI machines are slow).
-async fn within<F, Fut>(bound: Duration, mut f: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let end = tokio::time::Instant::now() + bound;
-    while tokio::time::Instant::now() < end {
-        if f().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    f().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1041,10 +1025,17 @@ async fn the_watcher_never_resolves_a_crash_loop_raised_after_its_read() {
         })
         .await
         .unwrap();
+    // A barrier on the writer, and a signal once it holds the writer.
     let hold = |db: picket_core::db::Db| {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
         let h = tokio::spawn(async move {
             db.write(move |_| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
+                let _ = entered_tx.send(());
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "test wait bounded by timeout; timeout expiry is expected"
@@ -1054,28 +1045,45 @@ async fn the_watcher_never_resolves_a_crash_loop_raised_after_its_read() {
             })
             .await
         });
-        (tx, h)
+        (tx, entered, h)
     };
-    let pause = || tokio::time::sleep(Duration::from_millis(400));
+    // Waits until more than `n` writes wait for the writer. While a barrier holds it, the queue
+    // only grows, so a write the test expects to queue makes it more than `n` (other core
+    // work may queue writes too).
+    let queued = |n: usize, what: &'static str| {
+        let db = c.state.db.clone();
+        async move { common::wait::poll(what, || async { db.pending_writes() > n }).await }
+    };
+    let pending = || c.state.db.pending_writes();
+    // Core's startup work first.
+    common::wait::settled(&c).await;
     // The watcher queues behind a first barrier; a second barrier queues behind the watcher's
     // first write, so after that write the watcher reads the boots and waits behind it.
-    let (release1, h1) = hold(c.state.db.clone());
-    pause().await;
+    let (release1, entered1, h1) = hold(c.state.db.clone());
+    entered1.await.expect("the first barrier holds the writer");
+    let before = pending();
     let st = c.state.clone();
     let watcher = tokio::spawn(async move { picket_core::edges::status::watch_once(&st).await });
-    pause().await;
-    let (release2, h2) = hold(c.state.db.clone());
-    pause().await;
+    queued(before, "the watcher's first write waits behind the first barrier").await;
+    let before = pending();
+    let (release2, entered2, h2) = hold(c.state.db.clone());
+    queued(
+        before,
+        "the second barrier waits behind the watcher's first write",
+    )
+    .await;
     release1.send(()).unwrap();
     h1.await.unwrap().unwrap();
-    pause().await;
+    entered2.await.expect("the second barrier holds the writer");
+    queued(0, "the watcher's next write waits behind the second barrier").await;
     // A hello counting 4 starts, from a new boot, queues behind the second barrier, ahead of
     // the watcher's resolve.
+    let before = pending();
     let mut ws = a.connect().await;
     let mut h = hello("b1");
     h["starts"] = json!(4);
     send(&mut ws, json!({"type": "hello", "data": h})).await;
-    pause().await;
+    queued(before, "the hello's write waits behind the second barrier").await;
     release2.send(()).unwrap();
     h2.await.unwrap().unwrap();
     assert!(common::edge::recv_type(&mut ws, "welcome").await.is_some());

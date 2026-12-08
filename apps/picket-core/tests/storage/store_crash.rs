@@ -82,13 +82,16 @@ async fn core_on(
         time,
         ..Default::default()
     };
-    let mut tries = 0;
+    // Another test's forked child may hold a copy of the directory's lock for a moment (as
+    // `common::start_core_with` rides out).
+    let mut retry = common::wait::Retry::new(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(20),
+    );
     let (state, info) = loop {
         match picket_core::run::start_with(dir.path(), stop.clone(), opts.clone()).await {
-            Err(e) if e.code == picket_core::error::EXIT_IN_USE && tries < 100 => {
-                tries += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            Err(e) if e.code == picket_core::error::EXIT_IN_USE && retry.again().await => {}
             r => break r.unwrap(),
         }
     };

@@ -79,7 +79,8 @@ async fn lookups_wait_for_a_synchronised_clock_before_discarding() {
     picket_core::lookups::verdict_sets::plan(&s.c.state)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A base the plan (or the publisher's own loop) submitted would run in the heavy lane.
+    common::wait::idle(&s.c).await;
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM verdict_set_state").await, 0);
     s.c.state.clock.pin(true);
     picket_core::lookups::verdict_sets::plan(&s.c.state)
@@ -198,8 +199,10 @@ async fn self_tests_wait_for_a_synchronised_clock() {
     )
     .await;
     wait_for("the save-time self-test", 20, || async { module.calls() >= 1 }).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    self_test_recorded(&s.c, "q9").await;
     let before = module.calls();
+    let saves = s.c.state.lookups.self_test_saves();
+    let mut turned = s.c.state.lookups.self_test_turned();
     s.c.state.clock.pin(false);
     let mut p = http_json(json!({"after_answer_timeout_ms": 9000}));
     p["id"] = json!("q9");
@@ -213,7 +216,11 @@ async fn self_tests_wait_for_a_synchronised_clock() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The scheduler's first turn after the save has looked at it, on the unsynchronised clock.
+    tokio::time::timeout(common::wait::LIMIT, turned.wait_for(|t| *t > saves))
+        .await
+        .expect("the self-test scheduler takes a turn after the save")
+        .unwrap();
     assert_eq!(module.calls(), before, "no test on an unsynchronised clock");
     s.c.state.clock.pin(true);
     wait_for("the save's test once synchronised", 30, || async {

@@ -169,7 +169,9 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
     let mut h = hello("b4");
     h["arch"] = json!("aarch64");
     let (_ws4, _) = arm.session(h).await;
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Its hello marked its config for a render before the welcome: once the publisher is idle,
+    // that render is done.
+    common::wait::settled(&c).await;
     assert!(arm.config(None).await.2["release"].is_null());
 
     // The tarball and its signature are served (immutable, ETag = BLAKE3).
@@ -333,20 +335,18 @@ async fn a_bundled_release_failing_its_check_offers_nothing_and_alerts() {
 
 /// Runs one retention job to its end (heavy lane, P3).
 async fn run_retention(c: &common::Core) {
+    let mut signals = common::wait::Signals::of(&c.state);
     let before = c.state.scheduler.heavy.stats().completed;
     c.state.scheduler.heavy.submit(
         picket_core::scheduler::Priority::P3,
         Box::new(picket_core::retention::RetentionJob::of(&c.state, false)),
     );
-    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-    while tokio::time::Instant::now() < end {
-        let s = c.state.scheduler.heavy.stats();
-        if s.completed > before && s.queued == 0 && s.running.is_none() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the retention job never finished");
+    signals
+        .until("the retention job to finish", || async {
+            let s = c.state.scheduler.heavy.stats();
+            s.completed > before && s.queued == 0 && s.running.is_none()
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -974,11 +974,10 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
         std::time::Duration::from_millis(10),
         std::time::Duration::from_millis(50),
     ));
-    let t0 = std::time::Instant::now();
-    while releases.retries() < 1 {
-        assert!(t0.elapsed() < std::time::Duration::from_secs(60), "no retry");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    common::wait::poll("the background retry makes an attempt", || async {
+        releases.retries() >= 1
+    })
+    .await;
     assert!(
         releases.storage_failed(),
         "an attempt that didn't commit keeps it marked"
@@ -1183,12 +1182,15 @@ async fn a_start_removes_blob_files_no_row_names() {
         disk_watch: false,
         ..Default::default()
     };
-    let mut tries = 0;
+    let mut retry = common::wait::Retry::new(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(500),
+    );
     let _core = loop {
         match picket_core::run::start_with(dir.path(), stop.clone(), opts.clone()).await {
-            Err(e) if e.code == picket_core::error::EXIT_IN_USE && tries < 100 => {
-                tries += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Err(e) if e.code == picket_core::error::EXIT_IN_USE => {
+                assert!(retry.again().await, "the port stays in use: {e:?}");
             }
             r => break r.unwrap(),
         }

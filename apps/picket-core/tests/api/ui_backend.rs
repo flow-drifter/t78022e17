@@ -24,19 +24,15 @@ fn ts(t: jiff::Timestamp) -> String {
 }
 
 /// Polls `f` until it holds, generously (CI is slow and the host can stall for seconds).
-async fn until<F, Fut>(what: &str, mut f: F)
+async fn until<F, Fut>(what: &str, f: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    while tokio::time::Instant::now() < end {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(f().await, "timed out waiting for {what}");
+    assert!(
+        common::wait::poll_within(std::time::Duration::from_secs(60), f).await,
+        "timed out waiting for {what}"
+    );
 }
 
 fn enc(s: &str) -> String {

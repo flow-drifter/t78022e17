@@ -6,6 +6,8 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::wait::Retry;
+
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ED25519, PublicKeyData};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -226,17 +228,12 @@ impl FakeEdge {
     pub async fn post_logs(&self, lines: &[Value]) -> reqwest::Response {
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
         let body = gzip(text.as_bytes());
-        let end = tokio::time::Instant::now() + LOG_RETRY_FOR;
-        let mut wait = Duration::from_millis(100);
+        let mut retry = Retry::new(LOG_RETRY_FOR, Duration::from_millis(100), Duration::from_secs(2));
         loop {
             let r = self.post_raw_logs(body.clone()).await;
-            if r.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE
-                || tokio::time::Instant::now() + wait > end
-            {
+            if r.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE || !retry.again().await {
                 return r;
             }
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(Duration::from_secs(2));
         }
     }
 
@@ -400,19 +397,12 @@ pub fn gzip(b: &[u8]) -> Vec<u8> {
 /// Polls `f` until it is true or 60 s pass: generous, since CI runs the suite as root on a slower
 /// shared machine and the dev host can stall every process for seconds (only the time to a
 /// failure grows).
-pub async fn eventually<F, Fut>(mut f: F) -> bool
+pub async fn eventually<F, Fut>(f: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let end = tokio::time::Instant::now() + Duration::from_secs(60);
-    while tokio::time::Instant::now() < end {
-        if f().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    f().await
+    super::wait::poll_within(Duration::from_secs(60), f).await
 }
 
 /// An `answer` record and its id.

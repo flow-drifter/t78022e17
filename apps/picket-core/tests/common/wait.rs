@@ -18,12 +18,19 @@
 //!   including one that found the bundle up to date. [`next_build`] waits for a bundle's next
 //!   one. Subscribe before asking for the build.
 //!
-//! Nothing here sleeps: a condition is checked again only when core changed something it
-//! signals. So a condition must depend only on state that changes together with one of the
+//! The signal helpers don't sleep: a condition is checked again only when core changed something
+//! it signals. So a condition must depend only on state that changes together with one of the
 //! signals: a build, a heavy job (feed runs, retention), an edge config render, or a
 //! configuration commit and the reactions to it. For other state, such as an edge's session or
-//! a download server's requests, wait on that component's own signal, or use `bundles::wait`,
-//! which polls.
+//! a download server's requests, wait on that component's own signal, or poll it with a bound.
+//!
+//! **Bounded polling.** [`poll`], [`poll_within`], [`poll_blocking`] and [`Retry`] are the only
+//! places the integration tests sleep on the wall clock, and CI enforces it
+//! (`scripts/check-core-test-sleeps.py`). Each re-checks a condition and stops at a deadline.
+//! A sleep elsewhere stands in for "the work is done" or "nothing more happens" and passes or
+//! fails with the machine's load (decision 0004). For a negative check, wait for what would have
+//! done the thing (the run, the build, the render, the response) and then check it didn't, or
+//! drive a [`picket_core::clock::ManualTime`] past the deadline.
 //!
 //! **Manual time.** Start a core with `StartOptions { time: Some(ManualTime::new()), .. }` (or
 //! [`super::start_core_at`]). The compiler's failure retries, the times its builds and failures
@@ -33,7 +40,7 @@
 //! what follows the clock.
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use picket_core::compiler::BuildEvent;
 use picket_core::state::SharedState;
@@ -227,4 +234,80 @@ pub async fn next_build(c: &Core, events: &mut broadcast::Receiver<BuildEvent>, 
             pending(&c.state)
         )
     })
+}
+
+/// How long [`poll`] and [`poll_within`] wait between checks.
+const POLL_EVERY: Duration = Duration::from_millis(50);
+
+/// Polls `check` until it holds, for state no core signal covers. Panics after [`LIMIT`], naming
+/// `what`.
+pub async fn poll<F, Fut>(what: &str, check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if !poll_within(LIMIT, check).await {
+        panic!("{what}: not reached within {} s", LIMIT.as_secs());
+    }
+}
+
+/// Polls `check` until it holds or `within` passes, and says whether it held. The check runs once
+/// more at the deadline.
+pub async fn poll_within<F, Fut>(within: Duration, mut check: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let end = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < end {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(POLL_EVERY).await;
+    }
+    check().await
+}
+
+/// [`poll`] for a check that blocks (a child process, the file system) outside an async context.
+pub fn poll_blocking(what: &str, mut check: impl FnMut() -> bool) {
+    let end = Instant::now() + LIMIT;
+    while Instant::now() < end {
+        if check() {
+            return;
+        }
+        std::thread::sleep(POLL_EVERY * 5);
+    }
+    if !check() {
+        panic!("{what}: not reached within {} s", LIMIT.as_secs());
+    }
+}
+
+/// Paces the retries of an action that failed for a reason outside the test (a busy database, a
+/// lock another test's child process briefly holds), waiting longer each time up to a deadline.
+pub struct Retry {
+    end: tokio::time::Instant,
+    wait: Duration,
+    max: Duration,
+}
+
+impl Retry {
+    /// Waits `first` before the first retry, doubling up to `max`, for `within` in all.
+    pub fn new(within: Duration, first: Duration, max: Duration) -> Self {
+        Self {
+            end: tokio::time::Instant::now() + within,
+            wait: first,
+            max,
+        }
+    }
+
+    /// Waits before the next try and says whether to make it: false, without waiting, once the
+    /// wait would end past the deadline.
+    pub async fn again(&mut self) -> bool {
+        if tokio::time::Instant::now() + self.wait > self.end {
+            return false;
+        }
+        tokio::time::sleep(self.wait).await;
+        self.wait = (self.wait * 2).min(self.max);
+        true
+    }
 }

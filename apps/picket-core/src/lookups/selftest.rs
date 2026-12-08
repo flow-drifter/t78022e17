@@ -21,6 +21,7 @@
 //! boot clock days ahead would hold the tests for days). **Test now** runs whenever asked.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -72,6 +73,10 @@ pub struct SelfTests {
     pub wake: Notify,
     next: std::sync::Mutex<HashMap<String, (Timestamp, &'static str)>>,
     running: std::sync::Mutex<HashSet<String>>,
+    /// Saves so far ([`SelfTests::due_now`]).
+    saves: AtomicU64,
+    /// The saves the scheduler's last turn had seen when it started ([`SelfTests::turned`]).
+    turned: tokio::sync::watch::Sender<u64>,
 }
 
 impl SelfTests {
@@ -80,7 +85,19 @@ impl SelfTests {
         if let Ok(mut n) = self.next.lock() {
             n.insert(provider.to_string(), (crate::util::now(), "save"));
         }
+        self.saves.fetch_add(1, Ordering::SeqCst);
         self.wake.notify_one();
+    }
+
+    /// Saves so far: once [`SelfTests::turned`] reaches it, the scheduler has taken a turn
+    /// after the last of them and started the tests they made due.
+    pub fn saves(&self) -> u64 {
+        self.saves.load(Ordering::SeqCst)
+    }
+
+    /// The saves the scheduler's last turn had seen when it started, published when it ends.
+    pub fn turned(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.turned.subscribe()
     }
 
     /// At start: a suspect test's retest is due 5 min after it (it survives restarts); otherwise
@@ -151,6 +168,7 @@ fn next_scheduled(state: &AppState, provider: &str, after: Timestamp) -> Option<
 pub async fn run(state: SharedState) {
     let mut was_unsynced = false;
     loop {
+        let saves = state.lookups.selftests.saves();
         let synced = state.clock.synced();
         if synced && was_unsynced {
             // The times were worked out on an unsynchronised clock: again, now. A save's test is
@@ -206,6 +224,7 @@ pub async fn run(state: SharedState) {
                 r.remove(id);
             }
         }
+        state.lookups.selftests.turned.send_replace(saves);
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = state.lookups.selftests.wake.notified() => {}

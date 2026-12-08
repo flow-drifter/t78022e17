@@ -2443,13 +2443,10 @@ async fn a_release_waiting_for_a_place_in_a_full_writer_queue_is_asked_to_retry_
             tokio::spawn(async move { db.write(|_| Ok::<_, anyhow::Error>(())).await.unwrap() })
         })
         .collect();
-    let full = tokio::time::timeout(Duration::from_secs(10), async {
-        while c.state.db.write_queue_free() > 0 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+    common::wait::poll("the writer's queue fills", || async {
+        c.state.db.write_queue_free() == 0
     })
     .await;
-    assert!(full.is_ok(), "the writer's queue fills");
     let waits = csr.notify_queue_wait();
     let queued = csr.pause_at(ReleaseQueued);
     let asked = tokio::time::Instant::now();
@@ -2513,13 +2510,10 @@ async fn a_csr_dropped_while_its_release_waits_gives_the_last_allowance_back() {
         .expect("the release check is queued on the writer");
     assert_eq!(csr.remaining(&a.id, ia), 0, "admitted: the unit is taken");
     drop(post);
-    let back = tokio::time::timeout(Duration::from_secs(10), async {
-        while csr.remaining(&a.id, ia) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    common::wait::poll("the dropped request gives its unit back", || async {
+        csr.remaining(&a.id, ia) != 0
     })
     .await;
-    assert!(back.is_ok(), "the dropped request gave its unit back");
     queued.resume.notify_one();
     let_writer_go(&c, go, held).await;
     assert_eq!(
@@ -2618,13 +2612,10 @@ async fn a_registry_retry_already_on_its_way_when_held_follows_nothing() {
     tokio::time::timeout(Duration::from_secs(10), began.notified())
         .await
         .expect("a retry sets out");
-    let queued = tokio::time::timeout(Duration::from_secs(10), async {
-        while c.state.db.write_queue_free() >= free {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+    common::wait::poll("the retry's job is queued", || async {
+        c.state.db.write_queue_free() < free
     })
     .await;
-    assert!(queued.is_ok(), "its job is queued");
     hub.hold_registry_retry(true);
     let_writer_go(&c, go, held).await;
     assert!(hub.registry_stale(), "the held retry followed nothing");
@@ -2725,20 +2716,25 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
     hub.mark_registry_stale();
     let pin = csr.pause_at(RowRead);
     let queued = csr.pause_at(ReleaseQueued);
-    let held_for = Duration::from_millis(400);
     let reads = csr.release_reads();
     let asked = tokio::time::Instant::now();
     let waits = async {
         tokio::time::timeout(Duration::from_secs(10), pin.reached.notified())
             .await
             .expect("the pin check reads the row");
-        // The request arrived before this; the handler begins after `resumed`.
-        tokio::time::sleep(held_for).await;
+        // The request arrived before `reached`; the handler begins after `resumed`, once the
+        // clock has moved past `reached`.
+        let reached = tokio::time::Instant::now();
+        common::wait::poll("the clock moves past the pin check's read", || async {
+            reached.elapsed() > Duration::ZERO
+        })
+        .await;
         let resumed = tokio::time::Instant::now();
-        // As the writer decides: ended `held_for` / 2 ago counted from the arrival, `held_for` / 2
-        // to go counted from the handler's start.
+        // As the writer decides: midway between the time since `reached` (less than since the
+        // arrival) and since `resumed` (more than since the handler's start), so it has ended
+        // counted from the arrival, though not from the handler's start.
         let budget = c.state.edges.csr.clone();
-        csr.on_release_read(move || budget.set_release_within(resumed.elapsed() + held_for / 2));
+        csr.on_release_read(move || budget.set_release_within((reached.elapsed() + resumed.elapsed()) / 2));
         pin.resume.notify_one();
         tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
             .await
@@ -2850,13 +2846,10 @@ async fn a_csr_whose_signing_outlasts_its_deadline_gives_its_unit_back_only_once
     retried_in_time(&r, asked);
     assert_eq!(csr.remaining(&a.id, ia), 0, "still with the signing");
     go.send(()).unwrap();
-    let back = tokio::time::timeout(Duration::from_secs(10), async {
-        while csr.remaining(&a.id, ia) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    common::wait::poll("the unit is given back once signed", || async {
+        csr.remaining(&a.id, ia) != 0
     })
     .await;
-    assert!(back.is_ok(), "given back once signed");
     csr.set_release_within(CSR_RELEASE_WITHIN);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance");
     assert_eq!(post_csr(&a).await.unwrap().status(), 429);

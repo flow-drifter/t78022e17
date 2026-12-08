@@ -29,7 +29,7 @@ pub fn ui(c: &Core, method: Method, path: &str) -> reqwest::RequestBuilder {
 }
 
 /// Waits (generously: CI is slow) until `f` holds.
-pub async fn wait_until<F, Fut>(what: &str, mut f: F)
+pub async fn wait_until<F, Fut>(what: &str, f: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -39,15 +39,8 @@ where
     // polls was exactly the `min_interval` several tests configure, so a step that waited out
     // one had no margin at all — and short of nextest's limit, so a stalled step still fails
     // here with its name.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        if f().await {
-            return;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("timed out waiting for {what}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    if !super::wait::poll_within(Duration::from_secs(120), f).await {
+        panic!("timed out waiting for {what}");
     }
 }
 

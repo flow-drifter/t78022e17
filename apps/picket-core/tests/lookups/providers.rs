@@ -470,9 +470,13 @@ async fn temp_allows_pages_with_a_state_filter() {
 /// already counts calls that ran out of `after_answer_timeout_ms`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_counts_a_timeout_once() {
-    let module = ScriptedModule::new("http_json", |_, _, _| {
+    // The answer comes only when the test releases it, long after the 5 ms timeout.
+    let release = Arc::new(tokio::sync::Notify::new());
+    let held = release.clone();
+    let module = ScriptedModule::new("http_json", move |_, _, _| {
+        let held = held.clone();
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            held.notified().await;
             Ok(Answer {
                 verdict: Verdict::Clean,
                 detail: None,
@@ -492,6 +496,7 @@ async fn status_counts_a_timeout_once() {
     .await;
     let (_, body) = common::bundles::get(&s.c, "/lookup-providers/q9/status").await;
     assert_eq!(body["error_rate"].as_f64(), Some(1.0), "{body}");
+    release.notify_waiters();
 }
 
 /// One heartbeat reporting provider q9's `paused` and `rejected` totals.
@@ -603,7 +608,7 @@ async fn a_settings_only_save_runs_the_self_test() {
     )
     .await;
     wait_for("the save-time self-test", 20, || async { module.calls() >= 1 }).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    self_test_recorded(&s.c, "q9").await;
     let before = module.calls();
     let mut p = http_json(json!({"after_answer_timeout_ms": 9000}));
     p["id"] = json!("q9");

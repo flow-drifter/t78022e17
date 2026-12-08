@@ -838,15 +838,10 @@ async fn an_accepted_provider_import_survives_a_full_heavy_lane_and_a_restart() 
     .await;
     // What a start does with it, from the record alone.
     picket_core::feeds::resume_imports_now(&c.state).await;
-    let mut applied = false;
-    for _ in 0..150 {
-        if entries(&c, "agg").iter().any(|e| e.1 == "imported.example") && !c.state.feeds.is_busy("agg") {
-            applied = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(applied, "the start resumed the import from its record");
+    wait_until("the start to resume the import from its record", || async {
+        entries(&c, "agg").iter().any(|e| e.1 == "imported.example") && !c.state.feeds.is_busy("agg")
+    })
+    .await;
     assert_eq!(pending_imports(&c).await, 0, "the run took its record with it");
     let run = get_json(&c, "/feeds/agg/runs?limit=1").await["items"][0].clone();
     assert_eq!(
@@ -935,7 +930,11 @@ async fn an_import_is_bound_to_the_feed_and_settings_it_was_checked_against() {
         pending_imports(&c).await == 0
     })
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // A run that took the old import would hold the feed and the heavy lane until it ended.
+    wait_until("the feed's runs to end", || async {
+        !c.state.feeds.is_busy("agg") && c.state.scheduler.heavy.idle()
+    })
+    .await;
     assert!(
         !entries(&c, "agg").iter().any(|e| e.1.contains("old-feed")),
         "the feed created again took the deleted one's import"
@@ -947,12 +946,36 @@ async fn an_import_is_bound_to_the_feed_and_settings_it_was_checked_against() {
         c.state.feeds.is_busy("agg")
     })
     .await;
+    // The import's body is sent in two parts: the import is checked against the feed before its
+    // body is read, and admitted when its body starts spooling into `staging/`.
+    let (body_tx, body_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let parts = futures_util::stream::unfold(body_rx, |mut rx| async move {
+        let part = rx.recv().await?;
+        Some((
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())),
+            rx,
+        ))
+    });
+    body_tx.send("raced").unwrap();
     let c2 = std::sync::Arc::new(c);
     let c3 = c2.clone();
     let req = tokio::spawn(async move {
-        import(&c3, "/feeds/agg/import?mode=merge", b"raced.example\n".to_vec()).await
+        let r = ui(&c3, Method::POST, "/feeds/agg/import?mode=merge")
+            .header("content-type", "text/plain")
+            .body(reqwest::Body::wrap_stream(parts))
+            .send()
+            .await
+            .unwrap();
+        let st = r.status();
+        (st, r.json::<Value>().await.unwrap_or(Value::Null))
     });
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    wait_until("the import checked and its body arriving", || async {
+        std::fs::read_dir(c2.state.data_dir.join("staging")).is_ok_and(|d| {
+            d.filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with("feed-agg-"))
+        })
+    })
+    .await;
     put_feed(&c2, "agg", |v| {
         v["format_options"] = json!({"domains_as": "subdomains"})
     })
@@ -964,6 +987,8 @@ async fn an_import_is_bound_to_the_feed_and_settings_it_was_checked_against() {
             .is_some_and(|d| d.format_options.domains_as.is_some())
     })
     .await;
+    body_tx.send(".example\n").unwrap();
+    drop(body_tx);
     gate.notify_one();
     let (st, v) = req.await.unwrap();
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
@@ -1361,7 +1386,7 @@ async fn an_import_run_is_set_up_for_its_feed_as_registered() {
     let (_srv, c, content) = import_target(false).await;
     let (mut job, gate) = queued_import_job(&c, content).await;
     let (release, held) = std::sync::mpsc::channel::<()>();
-    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
     let db = c.state.db.clone();
     let writer = tokio::spawn(async move {
         db.write(move |_| {
@@ -1371,9 +1396,7 @@ async fn an_import_run_is_set_up_for_its_feed_as_registered() {
         })
         .await
     });
-    while started.try_recv().is_err() {
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    started.await.unwrap();
     let db = c.state.db.clone();
     let edit = tokio::spawn(async move {
         db.write(|db| {

@@ -279,6 +279,13 @@ jobs:
       - name: typos
         run: typos
 
+      # Core's integration tests wait on completion signals or poll with a bound, never on a
+      # fixed sleep (#309, decision 0004). The script's own tests show what it rejects.
+      - name: No direct sleeps in core's integration tests
+        run: |
+          python3 -m unittest scripts/test_check_core_test_sleeps.py
+          python3 scripts/check-core-test-sleeps.py
+
       - name: Install zizmor (pinned prebuilt)
         if: &lint-workflows github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.workflows == 'true'
         run: scripts/install-ci-tool.sh zizmor

@@ -16,14 +16,10 @@ async fn core() -> Core {
 /// Waits until the lookups runtime has loaded what was committed (`loaded` holds of its model):
 /// a reload still pending would otherwise read a later direct write to core.db.
 async fn runtime_loaded(c: &Core, loaded: impl Fn(&picket_core::config::Model) -> bool) {
-    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !loaded(&c.state.lookups.model()) {
-        assert!(
-            tokio::time::Instant::now() < until,
-            "the lookups runtime never loaded the commit"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    common::wait::poll("the lookups runtime to load the commit", || async {
+        loaded(&c.state.lookups.model())
+    })
+    .await;
 }
 
 fn http_json(id: &str) -> Value {

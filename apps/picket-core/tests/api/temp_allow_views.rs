@@ -12,19 +12,15 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 /// Polls `f` until it holds, generously (CI is slow and the host can stall for seconds).
-async fn until<F, Fut>(what: &str, mut f: F)
+async fn until<F, Fut>(what: &str, f: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let end = tokio::time::Instant::now() + Duration::from_secs(60);
-    while tokio::time::Instant::now() < end {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(f().await, "timed out waiting for {what}");
+    assert!(
+        common::wait::poll_within(Duration::from_secs(60), f).await,
+        "timed out waiting for {what}"
+    );
 }
 
 fn allow_rec(seq: u64, id: &str, device: &str, client: &str, action: &str, expires: Timestamp) -> Value {

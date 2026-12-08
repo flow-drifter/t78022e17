@@ -535,18 +535,12 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
 }
 
 /// [`eventually`] with room for builds and activations on a slow shared machine.
-async fn eventually_long<F, Fut>(mut f: F) -> bool
+async fn eventually_long<F, Fut>(f: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    for _ in 0..1200 {
-        if f().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    f().await
+    common::wait::poll_within(Duration::from_secs(120), f).await
 }
 
 /// With the real edge: an allow the extension creates is committed to the edge's allow store as

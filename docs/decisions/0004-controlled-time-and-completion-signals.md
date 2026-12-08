@@ -107,3 +107,7 @@ Option 3, and explicit signals.
   idle instead: nothing marked and no render running. The old quiet period was shorter than the
   publisher's 300 ms debounce, so it never covered that render.
 - `Compiler::now()` takes the clock (`now(&state.clock)`).
+- No core integration test sleeps for "done" or "nothing more happens" (#309). Only the
+  bounded polling helpers in `tests/common/wait.rs` (`poll`, `poll_within`, `poll_blocking`,
+  `Retry`) sleep. `scripts/check-core-test-sleeps.py` fails CI on any other direct sleep under
+  `apps/picket-core/tests/`, including one reached through a `use`.

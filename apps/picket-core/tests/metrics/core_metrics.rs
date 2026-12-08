@@ -42,10 +42,8 @@ async fn core_samples_its_resources_and_job_durations() {
     }
     // Startup jobs and the live sampler run concurrently. Count only this test's
     // jobs across all samples: a background drain may split the two observations.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let (count, sum): (i64, f64) = c
-            .state
+    let stored = || async {
+        c.state
             .metrics_db
             .read(|db| {
                 Ok::<_, anyhow::Error>(db.query_row(
@@ -53,20 +51,21 @@ async fn core_samples_its_resources_and_job_durations() {
                      FROM histograms h JOIN series s ON s.id = h.series_id
                      WHERE s.name = 'job_ms' AND json_extract(s.labels_json, '$.kind') = 'resource_test'",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
                 )?)
             })
             .await
-            .unwrap();
-        if (count, sum) == (2, 1240.0) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "two jobs must be stored exactly once, totaling 1240 ms: count={count}, sum={sum}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+            .unwrap()
+    };
+    let done = common::wait::poll_within(std::time::Duration::from_secs(10), || async {
+        stored().await == (2, 1240.0)
+    })
+    .await;
+    let (count, sum): (i64, f64) = stored().await;
+    assert!(
+        done,
+        "two jobs must be stored exactly once, totaling 1240 ms: count={count}, sum={sum}"
+    );
     // The UI charts them.
     let (st, v) = get(
         &c,
