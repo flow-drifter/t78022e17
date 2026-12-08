@@ -413,6 +413,10 @@ pub enum ProxyProtocol {
     Socks5,
     Http,
     Https,
+    /// A TLS relay that requires a client certificate and forwards every connection to one
+    /// fixed origin (#327): no proxy protocol, and the destination is never sent.
+    #[serde(rename = "mtls_tunnel")]
+    MtlsTunnel,
 }
 
 /// Where a proxy can be reached from (#66): core, every edge, or listed edges, in any
@@ -480,16 +484,17 @@ pub struct ProxyDef {
     pub name: String,
     #[serde(default)]
     pub protocol: ProxyProtocol,
-    /// DNS identity on the HTTPS proxy certificate. Omit to verify the address IP.
+    /// DNS identity on the HTTPS proxy's or mTLS relay's certificate (sent as SNI, never looked
+    /// up). Omit to verify the address IP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
     /// Numeric IPv4 or bracketed IPv6 address and TCP port.
     #[serde(deserialize_with = "proxy_address")]
     pub address: std::net::SocketAddr,
-    /// Omit for an unauthenticated proxy.
+    /// Omit for an unauthenticated proxy. An mTLS relay takes its client certificate here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication: Option<ProxyAuth>,
-    /// HTTPS proxies: the trust store that vouches for the proxy's own certificate (its
+    /// HTTPS proxies and mTLS relays: the trust store that vouches for the proxy's own certificate (its
     /// certificates, beside Mozilla's roots unless the store turns those off); never for a
     /// destination inside its tunnel. Omit for the public roots (Mozilla's list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,7 +515,9 @@ fn proxy_address<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::net::Soc
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
-#[serde(expecting = "a proxy password secret reference and exactly one of username or username_secret")]
+#[serde(
+    expecting = "a proxy password secret reference and exactly one of username or username_secret, or a client_certificate and client_key_secret"
+)]
 pub enum ProxyAuth {
     SecretUsername {
         /// Global secret reference for the proxy username.
@@ -530,28 +537,65 @@ pub enum ProxyAuth {
         #[schemars(with = "String")]
         password_secret: String,
     },
+    /// An mTLS relay's client certificate (#327), shown to the relay only, never to a destination
+    /// inside its tunnel.
+    ClientCertificate {
+        /// PEM certificate chain, visible in configuration and portable exports.
+        client_certificate: String,
+        /// Global secret reference for its PEM private key.
+        #[serde(with = "proxy_secret")]
+        #[schemars(with = "String")]
+        client_key_secret: String,
+    },
 }
 
 impl ProxyAuth {
-    pub fn password_secret(&self) -> &String {
-        match self {
-            Self::SecretUsername { password_secret, .. } | Self::PlainUsername { password_secret, .. } => {
-                password_secret
+    pub fn secret_fields(&self) -> impl Iterator<Item = (&'static str, &String)> {
+        let (first, second) = match self {
+            Self::SecretUsername {
+                username_secret,
+                password_secret,
+            } => (
+                Some(("authentication.username_secret", username_secret)),
+                ("authentication.password_secret", password_secret),
+            ),
+            Self::PlainUsername { password_secret, .. } => {
+                (None, ("authentication.password_secret", password_secret))
             }
-        }
+            Self::ClientCertificate {
+                client_key_secret, ..
+            } => (None, ("authentication.client_key_secret", client_key_secret)),
+        };
+        first.into_iter().chain(std::iter::once(second))
     }
 
-    pub fn secret_fields(&self) -> impl Iterator<Item = (&'static str, &String)> {
-        let user = match self {
-            Self::SecretUsername { username_secret, .. } => {
-                Some(("authentication.username_secret", username_secret))
-            }
-            Self::PlainUsername { .. } => None,
-        };
-        user.into_iter().chain(std::iter::once((
-            "authentication.password_secret",
-            self.password_secret(),
-        )))
+    /// The credentials these secrets give, `value` reading a secret's value by name: what a
+    /// proxy is dialed with.
+    pub fn credentials(
+        &self,
+        value: impl Fn(&str) -> Option<String>,
+    ) -> Result<picket_proxy::Credentials, &'static str> {
+        Ok(match self {
+            Self::PlainUsername {
+                username,
+                password_secret,
+            } => picket_proxy::Credentials::Basic(
+                username.clone(),
+                value(password_secret).ok_or("its password secret has no value")?,
+            ),
+            Self::SecretUsername {
+                username_secret,
+                password_secret,
+            } => picket_proxy::Credentials::Basic(
+                value(username_secret).ok_or("its username secret has no value")?,
+                value(password_secret).ok_or("its password secret has no value")?,
+            ),
+            Self::ClientCertificate {
+                client_key_secret, ..
+            } => picket_proxy::Credentials::ClientKey(
+                value(client_key_secret).ok_or("its client key secret has no value")?,
+            ),
+        })
     }
 }
 

@@ -13731,6 +13731,25 @@
               "password_secret"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "An mTLS relay's client certificate (#327), shown to the relay only, never to a destination\ninside its tunnel.",
+            "properties": {
+              "client_certificate": {
+                "description": "PEM certificate chain, visible in configuration and portable exports.",
+                "type": "string"
+              },
+              "client_key_secret": {
+                "description": "Global secret reference for its PEM private key.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "client_certificate",
+              "client_key_secret"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -13751,7 +13770,7 @@
                 "type": "null"
               }
             ],
-            "description": "Omit for an unauthenticated proxy."
+            "description": "Omit for an unauthenticated proxy. An mTLS relay takes its client certificate here."
           },
           "id": {
             "type": "string"
@@ -13772,14 +13791,14 @@
             "description": "Where it can be reached from (#66); default core alone. A save that would run it\nsomewhere outside this is refused."
           },
           "tls_server_name": {
-            "description": "DNS identity on the HTTPS proxy certificate. Omit to verify the address IP.",
+            "description": "DNS identity on the HTTPS proxy's or mTLS relay's certificate (sent as SNI, never looked\nup). Omit to verify the address IP.",
             "type": [
               "string",
               "null"
             ]
           },
           "trust_store": {
-            "description": "HTTPS proxies: the trust store that vouches for the proxy's own certificate (its\ncertificates, beside Mozilla's roots unless the store turns those off); never for a\ndestination inside its tunnel. Omit for the public roots (Mozilla's list).",
+            "description": "HTTPS proxies and mTLS relays: the trust store that vouches for the proxy's own certificate (its\ncertificates, beside Mozilla's roots unless the store turns those off); never for a\ndestination inside its tunnel. Omit for the public roots (Mozilla's list).",
             "type": [
               "string",
               "null"
@@ -13818,12 +13837,21 @@
       },
       "ProxyProtocol": {
         "description": "Protocol spoken to the proxy. Existing objects use SOCKS5.",
-        "enum": [
-          "socks5",
-          "http",
-          "https"
-        ],
-        "type": "string"
+        "oneOf": [
+          {
+            "enum": [
+              "socks5",
+              "http",
+              "https"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "mtls_tunnel",
+            "description": "A TLS relay that requires a client certificate and forwards every connection to one\nfixed origin (#327): no proxy protocol, and the destination is never sent.",
+            "type": "string"
+          }
+        ]
       },
       "PublicSuffixRule": {
         "description": "One rule behind a public-suffix block: its text and source line, as the feed lists it now.",

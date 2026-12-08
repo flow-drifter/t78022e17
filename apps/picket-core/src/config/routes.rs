@@ -17,6 +17,8 @@
 //!   through it sends its state again and the alert is written then (#313).
 //!   A dial runs in its own task to its own deadline, so a proxy that stalls is found even when
 //!   the query that started it gave up first.
+//!   An mTLS relay may refuse the client certificate after its handshake (#327): a tunnel
+//!   through one is judged at its first read instead.
 //! - **HTTP clients' reach** (#303). Feed and lookup providers' requests go through reqwest's
 //!   proxy, which doesn't say which hop a failure was: an answer marks the proxy reachable, and
 //!   a request that failed or was given up first has core check the proxy itself (TCP and an
@@ -31,7 +33,9 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
 use picket_download::client::resolver::{Dialer, Dialers};
-use picket_proxy::{Destination, HttpConnect, ProxyTls, Socks5, StreamRoute, Tunnel};
+use picket_proxy::{
+    Credentials, Destination, HttpConnect, MtlsTunnel, ProxyTls, Socks5, StreamRoute, Tunnel,
+};
 use tokio::time::Instant;
 
 use super::model::{ProxyAuth, ProxyProtocol};
@@ -122,7 +126,7 @@ impl ProxyDialer {
     }
 
     /// The credentials of `p` as its sources give them now.
-    async fn credentials(&self, p: &ProxyRef) -> Result<Option<(String, String)>, String> {
+    async fn credentials(&self, p: &ProxyRef) -> Result<Option<Credentials>, String> {
         let Some(auth) = &p.def.authentication else {
             return Ok(None);
         };
@@ -132,18 +136,7 @@ impl ProxyDialer {
             .values(&names)
             .await
             .map_err(|e| format!("its credentials can't be read: {e}"))?;
-        let username = match auth {
-            ProxyAuth::PlainUsername { username, .. } => username.clone(),
-            ProxyAuth::SecretUsername { username_secret, .. } => values
-                .get(username_secret)
-                .cloned()
-                .ok_or("its username secret has no value")?,
-        };
-        let password = values
-            .get(auth.password_secret())
-            .cloned()
-            .ok_or("its password secret has no value")?;
-        Ok(Some((username, password)))
+        Ok(Some(auth.credentials(|n| values.get(n).cloned())?))
     }
 
     /// Proxy `id` as a stream route, read now: its credentials only with the definition they
@@ -159,25 +152,47 @@ impl ProxyDialer {
     }
 
     /// Proxy `p` as a stream route with `credentials`.
-    fn stream_route(p: &ProxyRef, credentials: Option<(String, String)>) -> Result<StreamRoute, String> {
+    fn stream_route(p: &ProxyRef, credentials: Option<Credentials>) -> Result<StreamRoute, String> {
         let msg = |e: anyhow::Error| format!("{e:#}");
+        let roots = || {
+            picket_download::client::store_roots(
+                p.trust.pem.as_deref(),
+                p.trust.mozilla_roots,
+                &[],
+                "the proxy's trust store",
+            )
+            .map_err(msg)
+        };
+        let basic = credentials.clone().and_then(Credentials::basic);
         Ok(match p.def.protocol {
-            ProxyProtocol::Socks5 => {
-                StreamRoute::Socks5(Socks5::new(p.def.address, credentials).map_err(msg)?)
-            }
+            ProxyProtocol::Socks5 => StreamRoute::Socks5(Socks5::new(p.def.address, basic).map_err(msg)?),
             ProxyProtocol::Http => {
-                StreamRoute::Connect(HttpConnect::new(p.def.address, None, credentials).map_err(msg)?)
+                StreamRoute::Connect(HttpConnect::new(p.def.address, None, basic).map_err(msg)?)
             }
             ProxyProtocol::Https => {
-                let roots = picket_download::client::store_roots(
-                    p.trust.pem.as_deref(),
-                    p.trust.mozilla_roots,
-                    &[],
-                    "the proxy's trust store",
+                let tls = ProxyTls::new(p.def.tls_server_name.as_deref(), roots()?).map_err(msg)?;
+                StreamRoute::Connect(HttpConnect::new(p.def.address, Some(tls), basic).map_err(msg)?)
+            }
+            ProxyProtocol::MtlsTunnel => {
+                let (
+                    Some(ProxyAuth::ClientCertificate {
+                        client_certificate, ..
+                    }),
+                    Some(Credentials::ClientKey(key)),
+                ) = (&p.def.authentication, credentials)
+                else {
+                    return Err("an mTLS relay needs its client certificate and key".into());
+                };
+                StreamRoute::Mtls(
+                    MtlsTunnel::new(
+                        p.def.address,
+                        p.def.tls_server_name.as_deref(),
+                        roots()?,
+                        client_certificate,
+                        &key,
+                    )
+                    .map_err(msg)?,
                 )
-                .map_err(msg)?;
-                let tls = ProxyTls::new(p.def.tls_server_name.as_deref(), roots).map_err(msg)?;
-                StreamRoute::Connect(HttpConnect::new(p.def.address, Some(tls), credentials).map_err(msg)?)
             }
         })
     }
@@ -190,36 +205,53 @@ impl ProxyDialer {
             .await
             .map_err(|_| fail("its definition and credentials weren't read in time".into()))?
             .map_err(fail)?;
-        let outcome = route.connect(Destination::Address(destination), deadline).await;
-        self.reach.observe(
-            id,
-            match &outcome {
-                Err(e) if e.proxy_unreachable() => Err(e.to_string()),
-                // A refusal (the credentials, the port) or a failure beyond it: reached.
-                _ => Ok(()),
-            },
-        );
+        let mut outcome = route.connect(Destination::Address(destination), deadline).await;
+        // A relay's refusal of the client certificate comes with the tunnel's first read.
+        let settled = match &mut outcome {
+            Ok(tunnel) => {
+                let (reach, id) = (Arc::clone(&self.reach), id.to_owned());
+                tunnel
+                    .on_first_read(move |r| reach.observe(&id, reached(r)))
+                    .is_ok()
+            }
+            Err(_) => false,
+        };
+        if !settled {
+            self.reach.observe(id, reached(outcome.as_ref().map(drop)));
+        }
         outcome.map_err(|e| fail(e.to_string()))
     }
 
     /// Checks whether proxy `id` can be reached now (TCP and an HTTPS proxy's TLS; no
-    /// credentials needed) and notes what it found. A proxy that is gone isn't checked.
+    /// credentials needed, but for an mTLS relay's client key) and notes what it found. A proxy
+    /// that is gone isn't checked.
     async fn probe(&self, id: &str) {
         let Some(p) = self.refs.load().proxies.get(id).cloned() else {
             return;
         };
-        let route = match Self::stream_route(&p, None) {
+        let route = match p.def.protocol {
+            ProxyProtocol::MtlsTunnel => self.route(id).await,
+            _ => Self::stream_route(&p, None),
+        };
+        let route = match route {
             Ok(route) => route,
             Err(e) => {
                 tracing::debug!(proxy = %id, error = %e, "proxy can't be checked");
                 return;
             }
         };
-        let outcome = match route.reach(Instant::now() + PROBE_TIMEOUT).await {
-            Err(e) if e.proxy_unreachable() => Err(e.to_string()),
-            _ => Ok(()),
-        };
-        self.reach.observe(id, outcome);
+        let outcome = route.reach(Instant::now() + PROBE_TIMEOUT).await;
+        self.reach.observe(id, reached(outcome.as_ref().map(drop)));
+    }
+}
+
+/// Whether a connection's outcome reached the proxy: only a failure to reach or verify the proxy
+/// itself (TCP or its TLS) didn't; a refusal (the credentials, the port) or a failure beyond it
+/// did.
+fn reached(outcome: Result<(), &picket_proxy::ProxyError>) -> Result<(), String> {
+    match outcome {
+        Err(e) if e.proxy_unreachable() => Err(e.to_string()),
+        _ => Ok(()),
     }
 }
 

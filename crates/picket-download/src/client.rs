@@ -15,6 +15,9 @@
 //!
 //! Errors never carry a URL (`reqwest::Error::without_url`): a URL may hold a resolved secret.
 //!
+//! Through an mTLS relay (#327) requests go through [`RelayClient`] rather than reqwest, with the
+//! same redirects, deadlines, limits and route guard.
+//!
 //! [`Ctx::stage`]: super::Ctx::stage
 
 use std::net::SocketAddr;
@@ -30,6 +33,68 @@ pub use picket_proxy::{
     Socks5,
     http::{HttpRoute, ProxyTrust, valid_tls_name},
 };
+pub use relay::RelayClient;
+
+mod relay;
+
+/// How a client's requests go out: reqwest (direct, or through a SOCKS5 or HTTP(S) proxy), or
+/// connections of its own through an mTLS relay (#327). Cheap to clone.
+#[derive(Clone)]
+pub enum Transport {
+    Reqwest(reqwest::Client),
+    Relay(RelayClient),
+}
+
+impl Transport {
+    /// Sends `req` and returns once its response head arrived.
+    pub async fn execute(&self, req: reqwest::Request) -> Result<reqwest::Response, SendError> {
+        match self {
+            Self::Reqwest(c) => c.execute(req).await.map_err(SendError::Reqwest),
+            Self::Relay(c) => c.execute(req).await.map_err(SendError::Relay),
+        }
+    }
+}
+
+/// Why a [`Transport`] got no response.
+#[derive(Debug)]
+pub enum SendError {
+    Reqwest(reqwest::Error),
+    Relay(relay::BoxError),
+}
+
+impl SendError {
+    /// No connection to the destination could be opened.
+    pub fn is_connect(&self) -> bool {
+        match self {
+            Self::Reqwest(e) => e.is_connect(),
+            Self::Relay(e) => e
+                .downcast_ref::<hyper_util::client::legacy::Error>()
+                .is_some_and(hyper_util::client::legacy::Error::is_connect),
+        }
+    }
+
+    /// The error and its first sources, never a URL: a URL may hold a resolved secret.
+    pub fn text(self) -> String {
+        match self {
+            Self::Reqwest(e) => {
+                let e = e.without_url();
+                chain_text(e.to_string(), std::error::Error::source(&e))
+            }
+            Self::Relay(e) => chain_text(e.to_string(), e.source()),
+        }
+    }
+}
+
+/// `msg` followed by the first four of its sources.
+fn chain_text(mut msg: String, mut src: Option<&(dyn std::error::Error + 'static)>) -> String {
+    for _ in 0..4 {
+        let Some(s) = src else { break };
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        src = s.source();
+    }
+    msg
+}
 
 /// Host admission check shared by every clone of a provider's connection pool.
 #[derive(Clone)]
@@ -105,12 +170,12 @@ pub struct ProxyWatch {
 }
 
 impl ProxyWatch {
-    /// Sends `rb` through the proxy and tells the dialer whether it got an answer. A send that
-    /// failed, or was dropped before it finished (its caller gave up, perhaps before a silent
-    /// proxy's connect timeout), has the dialer check the proxy itself.
-    pub async fn send(&self, rb: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    /// Awaits `sent`, a request through the proxy, and tells the dialer whether it got an
+    /// answer. A send that failed, or was dropped before it finished (its caller gave up, perhaps
+    /// before a silent proxy's connect timeout), has the dialer check the proxy itself.
+    pub async fn send<T, E>(&self, sent: impl Future<Output = Result<T, E>>) -> Result<T, E> {
         let mut unfinished = Unfinished(Some(self));
-        let sent = rb.send().await;
+        let sent = sent.await;
         unfinished.0 = None;
         self.dialer.0.http_outcome(&self.proxy, sent.is_ok());
         sent
@@ -173,29 +238,29 @@ pub enum HttpError {
 
 impl HttpError {
     fn from_reqwest(e: reqwest::Error) -> Self {
-        if e.is_timeout() {
+        Self::from_send(SendError::Reqwest(e))
+    }
+
+    /// A send's failure: the route guard's refusal as it was, anything else as text without the
+    /// URL (the source chain: connect errors, TLS alerts).
+    fn from_send(e: SendError) -> Self {
+        if matches!(&e, SendError::Reqwest(e) if e.is_timeout()) {
             return Self::Timeout("waiting for the server");
         }
-        let e = e.without_url();
-        // The source chain (connect errors, TLS alerts) without the URL.
-        let mut msg = e.to_string();
-        let mut src = std::error::Error::source(&e);
-        let mut depth = 0;
+        let mut src: Option<&(dyn std::error::Error + 'static)> = match &e {
+            SendError::Reqwest(e) => std::error::Error::source(e),
+            SendError::Relay(e) => Some(e.as_ref()),
+        };
         while let Some(s) = src {
             match s.downcast_ref::<Self>() {
                 Some(Self::RouteChanged) => return Self::RouteChanged,
                 Some(Self::Refused(reason)) => return Self::Refused(reason.clone()),
                 _ => {}
             }
-            if depth < 4 {
-                msg.push_str(": ");
-                msg.push_str(&s.to_string());
-            }
             src = s.source();
-            depth += 1;
         }
         Self::Transport(crate::sanitize_for_message(
-            &picket_lookup::secrets::redact_resolved(&msg),
+            &picket_lookup::secrets::redact_resolved(&e.text()),
             400,
         ))
     }
@@ -403,7 +468,7 @@ impl Resp {
 /// The client. Cheap to clone.
 #[derive(Clone)]
 pub struct Http {
-    client: reqwest::Client,
+    client: Transport,
     opts: Arc<HttpOptions>,
 }
 
@@ -606,6 +671,20 @@ impl Http {
     ) -> anyhow::Result<Self> {
         let mut tls = client_tls(&opts)?;
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        if let Some(HttpRoute::Relay(relay)) = &opts.proxy {
+            let client = RelayClient::new(
+                relay.clone(),
+                tls,
+                opts.route_guard.clone(),
+                opts.connect_timeout,
+                Duration::from_secs(60),
+                4,
+            );
+            return Ok(Self {
+                client: Transport::Relay(client),
+                opts: Arc::new(opts),
+            });
+        }
         let mut b = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .https_only(true)
@@ -643,7 +722,7 @@ impl Http {
             }
         }
         Ok(Self {
-            client: b.build()?,
+            client: Transport::Reqwest(b.build()?),
             opts: Arc::new(opts),
         })
     }
@@ -671,15 +750,16 @@ impl Http {
     }
 
     /// One hop: the route guard's check, then the request; the proxy's watch hears how it went.
-    async fn exchange(&self, rb: reqwest::RequestBuilder) -> Result<reqwest::Response, HttpError> {
+    async fn exchange(&self, req: reqwest::Request) -> Result<reqwest::Response, HttpError> {
         if let Some(guard) = &self.opts.route_guard {
             guard.check().await?;
         }
+        let sent = self.client.execute(req);
         let sent = match &self.opts.proxy_watch {
-            Some(watch) => watch.send(rb).await,
-            None => rb.send().await,
+            Some(watch) => watch.send(sent).await,
+            None => sent.await,
         };
-        sent.map_err(HttpError::from_reqwest)
+        sent.map_err(HttpError::from_send)
     }
 
     /// Signed requests set a zero redirect limit so their headers and body stay at the signed origin.
@@ -697,17 +777,17 @@ impl Http {
         let mut redirects = 0usize;
         loop {
             self.validate_destination(&url)?;
-            let mut rb = self.client.request(method.clone(), url.clone());
+            let mut hop = reqwest::Request::new(method.clone(), url.clone());
             for h in &req.headers {
                 if h.credential && redirects > 0 {
                     continue; // never across a redirect (README §2 Secrets)
                 }
-                rb = rb.header(h.name.clone(), h.value.clone());
+                hop.headers_mut().append(h.name.clone(), h.value.clone());
             }
             if let Some(b) = &body {
-                rb = rb.body(b.clone());
+                *hop.body_mut() = Some(b.clone().into());
             }
-            let exchange = self.exchange(rb);
+            let exchange = self.exchange(hop);
             // Until the response head arrives, the resolver group's lookup included: its budget
             // comes on top, as it does for connecting.
             let head_by = self.opts.response_timeout + resolver::lookup_budget(self.opts.resolver.as_ref());
@@ -1707,7 +1787,7 @@ mod tests {
         let silent_client = client(silent.local_addr().unwrap());
         let given_up = tokio::time::timeout(
             Duration::from_millis(200),
-            watch.send(silent_client.get("http://lists.example/")),
+            watch.send(silent_client.get("http://lists.example/").send()),
         )
         .await;
         assert!(given_up.is_err());
@@ -1717,7 +1797,7 @@ mod tests {
         drop(silent);
         assert!(
             watch
-                .send(client(closed).get("http://lists.example/"))
+                .send(client(closed).get("http://lists.example/").send())
                 .await
                 .is_err()
         );
@@ -1732,7 +1812,7 @@ mod tests {
             let mut buf = [0; 1024];
             let _n = s.read(&mut buf).await.unwrap();
         });
-        let closed_early = watch.send(client(addr).get("http://lists.example/")).await;
+        let closed_early = watch.send(client(addr).get("http://lists.example/").send()).await;
         assert!(closed_early.is_err_and(|e| !e.is_connect()));
         assert_eq!(reached(), relay(false));
         // A proxy that answers (here with its own 502): reached.
@@ -1749,7 +1829,7 @@ mod tests {
         });
         assert!(
             watch
-                .send(client(addr).get("http://lists.example/"))
+                .send(client(addr).get("http://lists.example/").send())
                 .await
                 .is_ok()
         );

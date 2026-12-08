@@ -314,6 +314,8 @@ fn issue(
     )
 }
 
+pub use picket_proxy::testkit::TestRelay;
+
 /// A tar fixture with regular or deliberately unsupported member types.
 pub fn tar(entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();

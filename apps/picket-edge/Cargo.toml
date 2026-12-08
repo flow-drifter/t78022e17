@@ -101,3 +101,5 @@ minisign.workspace = true
 picket-edge-helper = { workspace = true, features = ["testkit"] }
 # the golden timestamp tables of the chrono → jiff compatibility tests (README §2)
 picket-api = { workspace = true, features = ["testkit"] }
+# an mTLS relay on loopback for the proxy route tests (#327)
+picket-proxy = { workspace = true, features = ["testkit"] }

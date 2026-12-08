@@ -6,6 +6,9 @@
 //! identity and certificates, so it checks that one name against them and every destination
 //! against its own roots (decision record 0220). A destination with the proxy's own name is
 //! refused ([`HttpRoute::validate_http_destination`]), so the two never meet.
+//!
+//! reqwest can't speak through an mTLS relay ([`HttpRoute::Relay`]): a client for one dials
+//! [`crate::MtlsTunnel`] itself (`picket_download::client`).
 
 use std::{fmt, net::SocketAddr, sync::Arc};
 
@@ -18,6 +21,8 @@ use crate::Socks5;
 pub enum HttpRoute {
     Socks5(Socks5),
     Connect(ConnectProxy),
+    /// An mTLS relay to its fixed origin (#327): not a reqwest proxy ([`HttpRoute::configure_http`]).
+    Relay(crate::MtlsTunnel),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -47,6 +52,7 @@ impl fmt::Debug for HttpRoute {
                 .debug_struct("ConnectProxy")
                 .field("endpoint", &proxy.endpoint.as_str())
                 .finish_non_exhaustive(),
+            Self::Relay(relay) => relay.fmt(f),
         }
     }
 }
@@ -151,6 +157,7 @@ impl HttpRoute {
         let route = match self {
             Self::Socks5(socks) => return socks.configure_http(builder),
             Self::Connect(route) => route,
+            Self::Relay(_) => anyhow::bail!("reqwest can't reach an mTLS relay; its client dials it"),
         };
         builder = builder.dns_resolver(Arc::new(NoLocalDns));
         // All destinations on this client go through CONNECT. Only the proxy name is dialed.

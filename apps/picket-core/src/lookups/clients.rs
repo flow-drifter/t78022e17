@@ -35,7 +35,7 @@ use picket_lookup::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::modules::download::client::{HttpOptions, ProxyWatch};
+use crate::modules::download::client::{HttpOptions, HttpRoute, ProxyWatch, RelayClient, Transport};
 
 /// Most response headers kept (README §2 Bounded).
 const MAX_HEADERS: usize = 100;
@@ -266,7 +266,7 @@ pub struct CoreHttp {
 /// A provider's HTTP client, the proxy it goes through, and who hears whether it was reached.
 #[derive(Clone)]
 struct Built {
-    client: reqwest::Client,
+    client: Transport,
     proxy: Option<crate::modules::download::client::HttpRoute>,
     proxy_watch: Option<ProxyWatch>,
 }
@@ -345,10 +345,22 @@ fn with_roots(opts: &HttpOptions, trust_store: &Option<String>, mozilla_roots: b
 
 /// Builds the HTTP client of `opts` (module docs). With a proxy (#66), every request tunnels
 /// through it by name, the proxy's own certificate checked against its trust store and the
-/// destination's against the provider's roots; no name is resolved here.
-fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
+/// destination's against the provider's roots; no name is resolved here. Through an mTLS relay
+/// (#327) every request goes to the relay's origin, the destination's name checked inside.
+fn build_http(opts: &HttpOptions) -> anyhow::Result<Transport> {
     let mut tls = crate::modules::download::client::client_tls(opts)?;
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let idle = Duration::from_secs(90);
+    if let Some(HttpRoute::Relay(relay)) = &opts.proxy {
+        return Ok(Transport::Relay(RelayClient::new(
+            relay.clone(),
+            tls,
+            None,
+            opts.connect_timeout,
+            idle,
+            8,
+        )));
+    }
     let mut b = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .https_only(true)
@@ -363,10 +375,10 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
             opts.connect_timeout
                 + crate::modules::download::client::resolver::lookup_budget(opts.resolver.as_ref()),
         )
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(idle)
         .pool_max_idle_per_host(8);
     if let Some(route) = &opts.proxy {
-        return Ok(route.configure_http(b)?.build()?);
+        return Ok(Transport::Reqwest(route.configure_http(b)?.build()?));
     }
     for (host, addr) in &opts.resolve {
         b = b.resolve(host, *addr);
@@ -377,7 +389,7 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
         let r = r.with_answer_port(opts.test_dns_port);
         b = b.dns_resolver(Arc::new(r));
     }
-    Ok(b.build()?)
+    Ok(Transport::Reqwest(b.build()?))
 }
 
 impl CoreHttp {
@@ -391,22 +403,25 @@ impl CoreHttp {
                 .validate_http_destination(&req.url)
                 .map_err(|e| HttpError::Refused(format!("{e:#}")))?;
         }
-        let mut rb = built.client.request(req.method.clone(), req.url.clone());
+        let mut sending = reqwest::Request::new(req.method.clone(), req.url.clone());
         for (k, v) in req.headers.iter() {
-            rb = rb.header(k.clone(), v.clone());
+            sending.headers_mut().append(k.clone(), v.clone());
         }
         if let Some(b) = req.body {
-            rb = rb.body(b);
+            *sending.body_mut() = Some(b.into());
         }
+        let sent = built.client.execute(sending);
         let sent = match &built.proxy_watch {
-            Some(watch) => watch.send(rb).await,
-            None => rb.send().await,
+            Some(watch) => watch.send(sent).await,
+            None => sent.await,
         };
         let resp = sent.map_err(|e| {
-            if e.is_connect() {
-                HttpError::Connect(reqwest_text(e))
+            let connect = e.is_connect();
+            let text = crate::util::sanitize_for_message(&e.text(), 400);
+            if connect {
+                HttpError::Connect(text)
             } else {
-                HttpError::Transport(reqwest_text(e))
+                HttpError::Transport(text)
             }
         })?;
         let status = resp.status().as_u16();

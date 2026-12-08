@@ -1,10 +1,14 @@
 //! Resolved proxy routes, shared by HTTP and DNS stream transports (decision record 0210).
 //! The proxy has a numeric address so reaching it never requires the consumer's resolver.
-//! [`stream`] opens tunnels (SOCKS5 and HTTP(S) CONNECT); [`http`] configures reqwest clients.
+//! [`stream`] opens tunnels (SOCKS5 and HTTP(S) CONNECT), [`relay`] sessions with an mTLS relay;
+//! [`http`] configures reqwest clients.
 
 #[cfg(feature = "http-client")]
 pub mod http;
+pub mod relay;
 pub mod stream;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 
 use std::{
     fmt,
@@ -15,7 +19,35 @@ use anyhow::{Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+pub use relay::MtlsTunnel;
 pub use stream::{Destination, HttpConnect, ProxyError, ProxyTls, StreamRoute, Tunnel};
+
+/// A proxy's resolved credentials: a username and password (SOCKS5, or Basic for HTTP(S)), or an
+/// mTLS relay's client key (PEM). They live only in memory and never appear in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Credentials {
+    Basic(String, String),
+    ClientKey(String),
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Basic(..) => "Credentials::Basic",
+            Self::ClientKey(_) => "Credentials::ClientKey",
+        })
+    }
+}
+
+impl Credentials {
+    /// The username and password; `None` for a client key.
+    pub fn basic(self) -> Option<(String, String)> {
+        match self {
+            Self::Basic(user, password) => Some((user, password)),
+            Self::ClientKey(_) => None,
+        }
+    }
+}
 
 fn socks_len(field: &str) -> Result<u8, ProxyError> {
     u8::try_from(field.len())

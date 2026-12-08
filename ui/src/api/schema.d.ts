@@ -8031,12 +8031,17 @@ export interface components {
             password_secret: string;
             /** @description Literal proxy username, visible in configuration and portable exports. */
             username: string;
+        } | {
+            /** @description PEM certificate chain, visible in configuration and portable exports. */
+            client_certificate: string;
+            /** @description Global secret reference for its PEM private key. */
+            client_key_secret: string;
         };
         /** @description A named outbound proxy. A literal address bootstraps without DNS. */
         ProxyDef: {
             /** @description Numeric IPv4 or bracketed IPv6 address and TCP port. */
             address: string;
-            /** @description Omit for an unauthenticated proxy. */
+            /** @description Omit for an unauthenticated proxy. An mTLS relay takes its client certificate here. */
             authentication?: components["schemas"]["ProxyAuth"] | null;
             id: string;
             name: string;
@@ -8051,10 +8056,13 @@ export interface components {
              *     }
              */
             reachable_from?: components["schemas"]["ReachableFrom"];
-            /** @description DNS identity on the HTTPS proxy certificate. Omit to verify the address IP. */
+            /**
+             * @description DNS identity on the HTTPS proxy's or mTLS relay's certificate (sent as SNI, never looked
+             *     up). Omit to verify the address IP.
+             */
             tls_server_name?: string | null;
             /**
-             * @description HTTPS proxies: the trust store that vouches for the proxy's own certificate (its
+             * @description HTTPS proxies and mTLS relays: the trust store that vouches for the proxy's own certificate (its
              *     certificates, beside Mozilla's roots unless the store turns those off); never for a
              *     destination inside its tunnel. Omit for the public roots (Mozilla's list).
              */
@@ -8066,11 +8074,8 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
-        /**
-         * @description Protocol spoken to the proxy. Existing objects use SOCKS5.
-         * @enum {string}
-         */
-        ProxyProtocol: "socks5" | "http" | "https";
+        /** @description Protocol spoken to the proxy. Existing objects use SOCKS5. */
+        ProxyProtocol: ("socks5" | "http" | "https") | "mtls_tunnel";
         /** @description One rule behind a public-suffix block: its text and source line, as the feed lists it now. */
         PublicSuffixRule: {
             /** Format: int64 */

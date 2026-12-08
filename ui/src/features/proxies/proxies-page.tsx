@@ -10,6 +10,7 @@ import { ErrorState, LoadingState } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { ProxyEditor } from "./proxy-editor";
+import { protocolLabel } from "./proxy-endpoint";
 
 /** One consumer of a proxy: a feed provider, an SQS queue, an upstream group or a lookup provider (#66), by its page. */
 export interface ProxyUser {
@@ -52,7 +53,7 @@ interface ProxyActions {
 function proxyColumns({ consumers, usageUnavailable, edit, remove, deleting }: ProxyActions): Column<ProxyDef>[] {
   return [
     { id: "name", header: "Name", priority: "primary", cell: (p) => <button className="font-medium hover:underline" onClick={() => edit(p)}><SafeText>{p.name}</SafeText></button>, sort: (a, b) => a.name.localeCompare(b.name) },
-    { id: "protocol", header: "Protocol", priority: "detail", cell: (p) => (p.protocol ?? "socks5").toUpperCase() },
+    { id: "protocol", header: "Protocol", priority: "detail", cell: (p) => protocolLabel(p.protocol) },
     { id: "address", header: "Address", priority: "detail", cell: (p) => <><code>{p.address}</code>{p.tls_server_name && <div className="text-small text-muted-foreground">TLS name · <SafeText>{p.tls_server_name}</SafeText></div>}</> },
     { id: "auth", header: "Authentication", priority: "detail", cell: (p) => p.authentication ? "Username and password" : "None" },
     { id: "reach", header: "Reachable from", priority: "detail", cell: (p) => reachWords(p) },

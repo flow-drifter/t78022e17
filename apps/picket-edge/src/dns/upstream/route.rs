@@ -12,7 +12,8 @@
 //!   through it. Nothing falls back to a direct connection.
 //! - A connection that can't reach the proxy itself (TCP or its TLS) holds `proxy_unreachable`
 //!   for the proxy (api.md §3) until a connection through it reaches it, so a proxy the edge
-//!   can't reach shows as the proxy, not as its consumers' failures. The attempt runs to its own
+//!   can't reach shows as the proxy, not as its consumers' failures. An mTLS relay may refuse
+//!   the client certificate after its handshake: the tunnel's first read says (#327). The attempt runs to its own
 //!   deadline even when the query that started it gives up first, so a proxy that stalls is
 //!   found too; a route the config replaced or removed reports nothing.
 
@@ -24,11 +25,13 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use picket_api::edge_config::{Proxy, ProxyProtocol};
 use picket_api::session::condition_kind;
-use picket_proxy::{Destination, HttpConnect, ProxyTls, Socks5, StreamRoute, Tunnel};
+use picket_proxy::{
+    Credentials, Destination, HttpConnect, MtlsTunnel, ProxyTls, Socks5, StreamRoute, Tunnel,
+};
 
 /// A route's connector, built from its definition and resolved credentials.
 pub struct Connector {
-    credentials: Result<Option<(String, String)>, String>,
+    credentials: Result<Option<Credentials>, String>,
     route: Result<StreamRoute, String>,
 }
 
@@ -83,8 +86,18 @@ impl Route {
                 Ok(a) => Destination::Address(*a),
                 Err((host, port)) => Destination::Name { host, port: *port },
             };
-            let outcome = route.connect(destination, deadline).await;
-            me.observe(&outcome);
+            let mut outcome = route.connect(destination, deadline).await;
+            // A relay's refusal of the client certificate comes with the tunnel's first read.
+            let settled = match &mut outcome {
+                Ok(tunnel) => {
+                    let me = Arc::clone(&me);
+                    tunnel.on_first_read(move |r| me.observe(r)).is_ok()
+                }
+                Err(_) => false,
+            };
+            if !settled {
+                me.observe(outcome.as_ref().map(drop));
+            }
             outcome.map_err(Some)
         })
         .await
@@ -98,7 +111,7 @@ impl Route {
 
     /// What an attempt found out about the proxy itself: a refusal (the credentials, the port)
     /// or a failure beyond it shows the proxy reachable.
-    fn observe<T>(&self, outcome: &Result<T, picket_proxy::ProxyError>) {
+    fn observe(&self, outcome: Result<(), &picket_proxy::ProxyError>) {
         if self.retired.load(SeqCst) {
             return;
         }
@@ -224,11 +237,14 @@ fn secret(field: &str, value: &str, secrets: &BTreeMap<String, String>) -> Resul
 }
 
 /// The proxy's credentials: a typed username as it is, a referenced one and the password
-/// resolved.
-fn credentials(
-    proxy: &Proxy,
-    secrets: &BTreeMap<String, String>,
-) -> Result<Option<(String, String)>, String> {
+/// resolved; an mTLS relay's client key resolved.
+fn credentials(proxy: &Proxy, secrets: &BTreeMap<String, String>) -> Result<Option<Credentials>, String> {
+    if let Some(key) = &proxy.client_key {
+        if proxy.username.is_some() || proxy.username_secret.is_some() || proxy.password.is_some() {
+            return Err("a client key goes with no username or password".into());
+        }
+        return Ok(Some(Credentials::ClientKey(secret("client key", key, secrets)?)));
+    }
     let username = match (&proxy.username, &proxy.username_secret) {
         (None, None) => None,
         (Some(u), None) => Some(u.clone()),
@@ -237,33 +253,49 @@ fn credentials(
     };
     match (username, &proxy.password) {
         (None, None) => Ok(None),
-        (Some(u), Some(p)) => Ok(Some((u, secret("password", p, secrets)?))),
+        (Some(u), Some(p)) => Ok(Some(Credentials::Basic(u, secret("password", p, secrets)?))),
         _ => Err("a username needs a password, and a password a username".into()),
     }
 }
 
-fn connector(p: &Proxy, credentials: Result<Option<(String, String)>, String>) -> Connector {
+fn connector(p: &Proxy, credentials: Result<Option<Credentials>, String>) -> Connector {
     Connector {
         route: credentials.clone().and_then(|c| stream_route(p, c)),
         credentials,
     }
 }
 
-fn stream_route(p: &Proxy, credentials: Option<(String, String)>) -> Result<StreamRoute, String> {
+fn stream_route(p: &Proxy, credentials: Option<Credentials>) -> Result<StreamRoute, String> {
     let cap = |e: anyhow::Error| crate::diag::cap_chain(&e);
+    let roots = || super::tls::roots(p.trust_store.as_deref(), p.mozilla_roots).map_err(cap);
+    let basic = credentials.clone().and_then(Credentials::basic);
     match p.protocol {
-        ProxyProtocol::Socks5 => Socks5::new(p.address, credentials)
+        ProxyProtocol::Socks5 => Socks5::new(p.address, basic)
             .map(StreamRoute::Socks5)
             .map_err(cap),
-        ProxyProtocol::Http => HttpConnect::new(p.address, None, credentials)
+        ProxyProtocol::Http => HttpConnect::new(p.address, None, basic)
             .map(StreamRoute::Connect)
             .map_err(cap),
         ProxyProtocol::Https => {
-            let roots = super::tls::roots(p.trust_store.as_deref(), p.mozilla_roots).map_err(cap)?;
-            let tls = ProxyTls::new(p.tls_server_name.as_deref(), roots).map_err(cap)?;
-            HttpConnect::new(p.address, Some(tls), credentials)
+            let tls = ProxyTls::new(p.tls_server_name.as_deref(), roots()?).map_err(cap)?;
+            HttpConnect::new(p.address, Some(tls), basic)
                 .map(StreamRoute::Connect)
                 .map_err(cap)
+        }
+        ProxyProtocol::MtlsTunnel => {
+            let (Some(certificate), Some(Credentials::ClientKey(key))) = (&p.client_certificate, credentials)
+            else {
+                return Err("an mTLS relay needs its client certificate and key".into());
+            };
+            MtlsTunnel::new(
+                p.address,
+                p.tls_server_name.as_deref(),
+                roots()?,
+                certificate,
+                &key,
+            )
+            .map(StreamRoute::Mtls)
+            .map_err(cap)
         }
     }
 }
@@ -345,7 +377,7 @@ mod tests {
         );
         assert_eq!(
             credentials(&typed, &secrets).unwrap(),
-            Some(("${secret:u}".to_owned(), "pw".to_owned()))
+            Some(Credentials::Basic("${secret:u}".to_owned(), "pw".to_owned()))
         );
         let referenced = one(
             serde_json::json!({"protocol": "http", "address": "127.0.0.1:3128",
@@ -353,7 +385,7 @@ mod tests {
         );
         assert_eq!(
             credentials(&referenced, &secrets).unwrap(),
-            Some(("from-envelope".to_owned(), "pw".to_owned()))
+            Some(Credentials::Basic("from-envelope".to_owned(), "pw".to_owned()))
         );
         let both = one(
             serde_json::json!({"protocol": "http", "address": "127.0.0.1:3128",
@@ -465,5 +497,64 @@ mod tests {
         assert!(gave_up.is_err(), "the caller gave up first");
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         assert!(conditions.is_set(condition_kind::PROXY_UNREACHABLE, Some("p")));
+    }
+
+    /// #327: an mTLS relay's route is built from its certificate and the envelope's key; a
+    /// relay that refuses the client certificate holds `proxy_unreachable` once the tunnel's
+    /// first read hears the refusal, and one that takes it clears the condition.
+    #[tokio::test]
+    async fn an_mtls_relay_that_refuses_the_certificate_is_unreachable() {
+        use picket_proxy::testkit::TestRelay;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // The relay's origin echoes one byte.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = origin.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = origin.accept().await {
+                tokio::spawn(async move {
+                    let b = c.read_u8().await.unwrap();
+                    c.write_u8(b).await.unwrap();
+                });
+            }
+        });
+        let relay = TestRelay::start(to).await;
+        let conditions = conditions();
+        let routes = Routes::new(Arc::clone(&conditions));
+        let (stranger, stranger_key) = TestRelay::stranger();
+        routes.configure(&proxies(serde_json::json!({
+            "known": {"protocol": "mtls_tunnel", "address": relay.addr.to_string(),
+                      "tls_server_name": "relay.test", "trust_store": relay.root_pem,
+                      "client_certificate": relay.client_pem, "client_key": "${secret:k}"},
+            "stranger": {"protocol": "mtls_tunnel", "address": relay.addr.to_string(),
+                      "tls_server_name": "relay.test", "trust_store": relay.root_pem,
+                      "client_certificate": stranger, "client_key": "${secret:s}"},
+        })));
+        let known = routes.get("known").unwrap();
+        assert!(!built(&known), "no key yet");
+        routes.set_secrets(Arc::new(BTreeMap::from([
+            ("k".to_owned(), relay.client_key_pem.replace('\n', "")),
+            ("s".to_owned(), stranger_key),
+        ])));
+        assert!(built(&known), "a key without its line breaks");
+        let soon = || Instant::now() + std::time::Duration::from_secs(5);
+        let dest = Destination::Address("192.0.2.53:853".parse().unwrap());
+        let held = |id: &str| conditions.is_set(condition_kind::PROXY_UNREACHABLE, Some(id));
+
+        let (mut tunnel, _) = routes
+            .get("stranger")
+            .unwrap()
+            .connect(dest, soon())
+            .await
+            .unwrap();
+        tunnel.write_u8(7).await.unwrap();
+        tunnel.flush().await.unwrap();
+        assert!(tunnel.read_u8().await.is_err());
+        assert!(held("stranger"));
+
+        let (mut tunnel, _) = known.connect(dest, soon()).await.unwrap();
+        tunnel.write_u8(7).await.unwrap();
+        tunnel.flush().await.unwrap();
+        assert_eq!(tunnel.read_u8().await.unwrap(), 7);
+        assert!(!held("known"));
     }
 }

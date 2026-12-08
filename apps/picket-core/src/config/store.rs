@@ -1378,7 +1378,8 @@ pub fn set_secret(
     // the SQS polls whose proxy authenticates with it.
     let proxy_uses = "SELECT id FROM proxies
          WHERE json_extract(body_json, '$.authentication.username_secret') = ?1
-            OR json_extract(body_json, '$.authentication.password_secret') = ?1";
+            OR json_extract(body_json, '$.authentication.password_secret') = ?1
+            OR json_extract(body_json, '$.authentication.client_key_secret') = ?1";
     tx.execute(
         &format!(
             "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id IN
