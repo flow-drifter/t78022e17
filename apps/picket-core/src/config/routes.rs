@@ -13,6 +13,8 @@
 //!   the proxy unreachable; one that reaches it (an answer, or the proxy refusing the
 //!   credentials or the destination) marks it reachable again. Each change is sent once
 //!   ([`ProxyDialer::reach_changes`]); core raises and resolves `proxy_unreachable` from them.
+//!   A dial runs in its own task to its own deadline, so a proxy that stalls is found even when
+//!   the query that started it gave up first.
 
 use std::collections::HashMap;
 use std::io;
@@ -71,6 +73,16 @@ impl ProxyDialer {
                 rx: Mutex::new(Some(rx)),
             }),
         })
+    }
+
+    /// Forgets what connections found about proxies `keep` refuses (deleted ones): a proxy made
+    /// again under the same id starts afresh.
+    pub fn retain_reach(&self, keep: impl Fn(&str) -> bool) {
+        self.reach
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| keep(id));
     }
 
     /// The changes of each proxy's reach (module docs), for the one consumer that takes them.
@@ -177,7 +189,10 @@ impl Dialer for ProxyDialer {
             reach: Arc::clone(&self.reach),
         };
         let proxy = proxy.to_owned();
-        Box::pin(async move { me.tunnel(&proxy, destination, deadline).await })
+        // Its own task: a caller that gives up first leaves the dial to finish by its deadline
+        // and say what it found about the proxy.
+        let dial = tokio::spawn(async move { me.tunnel(&proxy, destination, deadline).await });
+        Box::pin(async move { dial.await.map_err(io::Error::other)? })
     }
 }
 
@@ -206,8 +221,11 @@ pub fn spawn_reach_alerts(state: crate::state::SharedState) {
                     if changed.is_err() {
                         return;
                     }
-                    // A deleted proxy's alert ends.
+                    // A deleted proxy's alert ends, and what its connections found is forgotten.
                     let refs = state.config.refs();
+                    if refs.loaded {
+                        state.config.retain_proxy_reach(|id| refs.proxies.contains_key(id));
+                    }
                     if refs.loaded
                         && let Err(e) = resolve_open(&state, |id| !refs.proxies.contains_key(id)).await
                     {
@@ -219,6 +237,8 @@ pub fn spawn_reach_alerts(state: crate::state::SharedState) {
                     let key = unreachable_key(&id);
                     let done = match outcome {
                         Ok(()) => state.alerts.resolve(&key, None).await.map(|_| ()),
+                        // A proxy deleted meanwhile raises nothing.
+                        Err(_) if !state.config.refs().proxies.contains_key(&id) => Ok(()),
                         Err(error) => state
                             .alerts
                             .raise(crate::alerts::RaiseSpec::new(

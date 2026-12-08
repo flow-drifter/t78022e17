@@ -303,6 +303,11 @@ impl ConfigStore {
         self.dialer.dialers()
     }
 
+    /// Forgets the reach of proxies `keep` refuses (deleted ones, #66).
+    pub fn retain_proxy_reach(&self, keep: impl Fn(&str) -> bool) {
+        self.dialer.retain_reach(keep);
+    }
+
     /// The changes of each proxy's reach as core's connections find them (#66): taken once,
     /// by the task that raises `proxy_unreachable`.
     pub fn proxy_reach_changes(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<routes::ReachChange>> {

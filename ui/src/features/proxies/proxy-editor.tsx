@@ -123,15 +123,18 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
               onChange={(v) => { if (v === "none" || v === "all" || v === "listed") setReachEdges(v); }} />}</Field>
             {reachEdges === "listed" && (
               <ul aria-label="Edges that reach it" className="divide-y rounded-md border">
-                {(edgeList.data ?? []).map((e) => {
-                  const eid = e.id ?? "";
+                {[
+                  ...(edgeList.data ?? []).map((e) => ({ eid: e.id ?? "", label: e.name || e.id || "" })),
+                  // Listed edges that no longer exist (core warns): shown so they can be cleared.
+                  ...reachListed.filter((x) => edgeList.data && !edgeList.data.some((e) => e.id === x)).map((x) => ({ eid: x, label: `${x} (no longer exists)` })),
+                ].map(({ eid, label }) => {
                   const on = reachListed.includes(eid);
                   return (
                     <li key={eid} className="px-3 py-1.5">
                       <label className="flex items-center gap-2 text-body">
-                        <Checkbox checked={on} aria-label={e.name || eid}
+                        <Checkbox checked={on} aria-label={label}
                           onCheckedChange={(c) => setReachListed(c === true ? [...reachListed, eid] : reachListed.filter((x) => x !== eid))} />
-                        <SafeText>{e.name || eid}</SafeText>
+                        <SafeText>{label}</SafeText>
                       </label>
                     </li>
                   );
