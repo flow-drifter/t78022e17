@@ -8,7 +8,7 @@ use common::feeds::{check_provider, checks, ui, wait_until};
 use common::github::{self, commit};
 use common::{Core, client};
 use jiff::Timestamp;
-use picket_core::modules::download::testkit::{Reply, ReplyBody, Seen, TestServer};
+use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -25,7 +25,9 @@ async fn core_with(srv: Option<&TestServer>, patch: Option<Value>) -> Core {
         Some(p),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-            feed_http: srv.map(|s| s.http_options()).unwrap_or_default(),
+            feed_http: srv
+                .map(picket_download::testkit::http_options)
+                .unwrap_or_default(),
             ..Default::default()
         },
     )
@@ -2682,7 +2684,7 @@ async fn core_can_start_and_repair_a_legacy_provider_credential() {
 
 #[tokio::test]
 async fn a_listing_validator_rolls_back_if_the_selected_feed_cannot_be_created() {
-    use picket_download::testkit::tar;
+    use picket_provider_sdk::testkit::tar;
     let body = tar(&[(b"new.txt", 0, b"||a.example^\n")]);
     let srv = TestServer::start(&["lists.example"], move |req| {
         if req.header("if-none-match").is_some() {
@@ -2834,7 +2836,7 @@ async fn adding_a_file_keeps_the_first_default_glob_that_selected_an_existing_fe
 #[tokio::test]
 async fn discovered_feeds_have_a_first_check_queued_when_an_existing_file_fails() {
     use picket_core::feeds::{Cause, testkit::queued_check};
-    let body = picket_download::testkit::tar(&[
+    let body = picket_provider_sdk::testkit::tar(&[
         (b"response", 0, b"||old.example^\n"),
         (b"new.txt", 0, b"||new.example^\n"),
     ]);

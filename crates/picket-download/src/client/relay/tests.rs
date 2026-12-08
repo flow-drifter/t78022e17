@@ -3,7 +3,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::client::{Http, HttpError, HttpOptions, HttpRoute, Req, RouteGuard};
-use crate::testkit::{Reply, TestRelay, TestServer};
+use crate::testkit::TestRelay;
+use picket_provider_sdk::testkit::{Reply, TestServer};
 
 use super::*;
 

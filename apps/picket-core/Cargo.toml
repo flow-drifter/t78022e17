@@ -18,7 +18,7 @@ path = "src/lib.rs"
 # The download modules' test server (`modules::download::testkit`) for the integration tests:
 # compiled only with this feature (the tests turn it on through the dev-dependency on this
 # crate), so the shipped binary doesn't carry it.
-testkit = ["picket-download/testkit"]
+testkit = ["picket-download/testkit", "picket-provider-sdk/testkit"]
 
 [[bin]]
 name = "picket-core"
@@ -29,8 +29,16 @@ name = "integration"
 path = "tests/main.rs"
 
 [dependencies]
-picket-download-alphamountain.workspace = true
+# the module contract (picket-download and picket-lookup re-export it), and the test server for
+# the integration tests (feature `testkit` above)
+picket-provider-sdk.workspace = true
 picket-download.workspace = true
+# the built-in modules (`modules::download`, `modules::lookup`)
+picket-download-alphamountain.workspace = true
+picket-download-github.workspace = true
+picket-download-http.workspace = true
+picket-lookup-dns.workspace = true
+picket-lookup-http-json.workspace = true
 # named proxy routes for core's own DNS clients (#66)
 picket-proxy.workspace = true
 picket-api = { workspace = true, features = ["envelope", "roots"] }

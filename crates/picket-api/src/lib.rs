@@ -57,16 +57,7 @@ pub fn release_version() -> &'static str {
 /// The edge port's API major version, used in paths (`/v1/...`).
 pub const API_VERSION: &str = "v1";
 
-/// True when `ip` is unspecified (`0.0.0.0`, `::`, or IPv4-mapped `::ffff:0.0.0.0`).
-///
-/// Canonicalises IPv4-mapped IPv6 addresses first so `::ffff:0.0.0.0` is never mistaken for a
-/// specific address (see `clippy.toml` `disallowed-methods`).
-pub fn is_unspecified(ip: std::net::IpAddr) -> bool {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => v4.is_unspecified(),
-        std::net::IpAddr::V6(v6) => v6.is_unspecified(),
-    }
-}
+pub use picket_provider_sdk::upstream::is_unspecified;
 
 #[cfg(test)]
 mod tests {

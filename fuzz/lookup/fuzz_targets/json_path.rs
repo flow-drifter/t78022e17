@@ -5,8 +5,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use picket_lookup::json_match::{JsonPath, MAX_UNION_COMMAS};
 use picket_lookup_fuzz::split;
+use picket_provider_sdk::json_match::{JsonPath, MAX_UNION_COMMAS};
 use serde_json::Value;
 
 /// The values in a document, itself included.

@@ -7,11 +7,12 @@ that checkout. Use its toolchain and dependency policies. Set `overflow-checks =
 and `panic = "unwind"` in the consumer's release profile. Cargo uses the root workspace
 profile for the entire binary.
 
-The reference provider crates depend only on the corresponding library. The core and
-edge binary crates compose the IDs and call the same CLI entry points as the bundled
+The reference module crates depend only on `picket-provider-sdk` and test against its
+`testkit` ([the SDK's README](../../crates/picket-provider-sdk/README.md)). The core and
+edge binary crates register the modules and call the same CLI entry points as the bundled
 binaries. From the checkout root, run `scripts/check-provider-workspace.sh` to verify
-the lockfile, shared interface versions, application-free reference dependency graphs,
-release profile, standalone module tests and both applications.
+the lockfile, shared interface versions, SDK-only reference dependency graphs, release
+profile, standalone module tests and both applications.
 
 The checkout's package script builds UI assets before compiling the consumer and uses
 the pinned helper and updater. From the checkout root on the package build host, run

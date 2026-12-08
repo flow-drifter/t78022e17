@@ -141,7 +141,7 @@ async fn test_now_tests_the_committed_config() {
             })
         },
     );
-    let mut r = picket_lookup::Registry::builtin();
+    let mut r = picket_core::modules::lookup::builtin();
     r.insert(module);
     c.state.lookups.set_registry(&c.state, r).await;
     for i in 0..5 {

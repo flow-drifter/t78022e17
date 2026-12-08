@@ -4,13 +4,10 @@
 //! Lines are read one at a time from a `BufRead` with a bounded buffer: a line longer than
 //! [`ParseConfig::max_line_len`] is a parse error and is skipped without being held in memory.
 
-use std::borrow::Cow;
 use std::io::{self, BufRead};
 use std::net::IpAddr;
 
-use jiff::civil;
-use jiff::tz::Offset;
-use picket_api::time::{ParseError, Timestamp};
+use picket_api::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::classify::{self, ErrorReason, Item, Line, NoticeReason};
@@ -223,87 +220,7 @@ pub fn parse_directive(comment: &str, run_time: Timestamp) -> Option<Directive> 
     })
 }
 
-/// RFC 3339 date or date-time; UTC when no zone is given (feeds.md §4). Read as chrono read
-/// it: a date-time with an offset through [`picket_api::time::parse`], the other forms with
-/// strptime ([`naive_utc`]). A real date past the end of the timestamp range (`9999-12-31`, a
-/// common "never") reads as [`Timestamp::MAX`], which the run's time then clamps, as before.
-pub fn parse_rfc3339(v: &str) -> Option<Timestamp> {
-    if v.len() == 10 {
-        return naive_utc(&format!("{v}T00:00:00"));
-    }
-    let norm: String = v
-        .chars()
-        .map(|c| {
-            if c == 't' || c == ' ' {
-                'T'
-            } else if c == 'z' {
-                'Z'
-            } else {
-                c
-            }
-        })
-        .collect();
-    match picket_api::time::parse(&norm) {
-        Ok(t) => return Some(t),
-        Err(ParseError::OutOfRange) => return Some(Timestamp::MAX),
-        Err(ParseError::Invalid) => {}
-    }
-    naive_utc(&cut_fraction(&norm))
-}
-
-/// strptime's form of a date-time without a zone.
-const NAIVE: &str = "%Y-%m-%dT%H:%M:%S%.f";
-/// The years chrono's dates held; a signed year outside them was refused.
-const CHRONO_YEARS: std::ops::RangeInclusive<i64> = -262_143..=262_142;
-
-/// A date-time without a zone, in UTC, read as chrono's `%Y-%m-%dT%H:%M:%S%.f` read it: an
-/// unsigned year of up to four digits, or a signed one of any length within chrono's years
-/// (`+002026`, `+10000`, `-0001`; jiff's `%Y` takes four digits at most). Past the timestamp
-/// range it saturates.
-fn naive_utc(s: &str) -> Option<Timestamp> {
-    if !s.starts_with(['+', '-']) {
-        return Some(utc(civil::DateTime::strptime(NAIVE, s).ok()?));
-    }
-    let digits = s.get(1..)?.bytes().take_while(u8::is_ascii_digit).count();
-    let (year, rest) = s.split_at_checked(digits.checked_add(1)?)?;
-    let year: i64 = year.parse().ok()?;
-    if !CHRONO_YEARS.contains(&year) {
-        return None;
-    }
-    // The rest under a leap-year stand-in, so 02-29 reads; the real year is checked here.
-    let dt = civil::DateTime::strptime(NAIVE, format!("2000{rest}")).ok()?;
-    let leap = year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
-    if dt.month() == 2 && dt.day() == 29 && !leap {
-        return None;
-    }
-    Some(match i16::try_from(year) {
-        Ok(y) if (-9999..=9999).contains(&y) => utc(dt.with().year(y).build().ok()?),
-        _ if year < 0 => Timestamp::MIN,
-        _ => Timestamp::MAX,
-    })
-}
-
-/// `dt` in UTC, saturating at the ends of the timestamp range.
-fn utc(dt: civil::DateTime) -> Timestamp {
-    Offset::UTC.to_timestamp(dt).unwrap_or(if dt.year() < 0 {
-        Timestamp::MIN
-    } else {
-        Timestamp::MAX
-    })
-}
-
-/// `s` without the fraction digits past the ninth, which chrono's `%.f` dropped (jiff's refuses
-/// them).
-fn cut_fraction(s: &str) -> Cow<'_, str> {
-    let Some((date_time, frac)) = s.split_once('.') else {
-        return Cow::Borrowed(s);
-    };
-    let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
-    match (frac.get(..9), frac.get(digits..)) {
-        (Some(kept), Some(tail)) if digits > 9 => Cow::Owned(format!("{date_time}.{kept}{tail}")),
-        _ => Cow::Borrowed(s),
-    }
-}
+pub use picket_api::time::parse_rfc3339;
 
 /// Parses a feed, calling `sink` for each entry. `open` gives a fresh reader of the whole file:
 /// line formats call it once; `misp-warninglist` may call it twice when `type` follows `list`
@@ -617,6 +534,8 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::civil;
+    use jiff::tz::Offset;
 
     /// The instant at a UTC date and time.
     fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> Timestamp {

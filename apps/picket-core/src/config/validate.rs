@@ -2389,7 +2389,7 @@ fn group_route_rules(m: &Model, o: &mut Out) {
 fn provider_route_rules(m: &Model, o: &mut Out) {
     let e = "lookup_provider";
     for (id, p) in &m.lookup_providers {
-        let dns = p.module == picket_lookup::modules::dns::ID;
+        let dns = p.module == picket_lookup_dns::ID;
         if dns && p.proxy.is_some() {
             o.err(
                 e,
@@ -2945,7 +2945,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             Trigger::Cron { cron, jitter, .. } => {
                 // With the parser's reason (picket_lookup::cron's module docs: a name outside
                 // its field says which).
-                let max = picket_lookup::selftest::MAX_CRON;
+                let max = picket_lookup::cron::MAX_CRON;
                 let refusal = if cron.len() > max {
                     Some(format!("the cron expression is over {max} bytes"))
                 } else {
@@ -3523,7 +3523,7 @@ fn provider_rules(m: &Model, o: &mut Out) {
         provider_credential_rules(o, id, p);
         if let Some(ts) = &p.trust_store {
             trust_store_ref(m, o, e, id, ts);
-            if p.module == picket_lookup::modules::dns::ID {
+            if p.module == picket_lookup_dns::ID {
                 o.err(
                     e,
                     id,
@@ -3540,9 +3540,9 @@ fn provider_rules(m: &Model, o: &mut Out) {
         // A `dns` provider's config as stored, before a group is resolved: every key known at any
         // depth (a misspelt server setting, or anything beside `group` in a group reference, is
         // refused rather than ignored).
-        if p.module == picket_lookup::modules::dns::ID
+        if p.module == picket_lookup_dns::ID
             && p.config.is_object()
-            && let Err(err) = serde_json::from_value::<picket_lookup::modules::dns::RawConfig>(
+            && let Err(err) = serde_json::from_value::<picket_lookup_dns::RawConfig>(
                 picket_lookup::secrets::with_placeholders(&p.config).unwrap_or_else(|_| p.config.clone()),
             )
         {
@@ -3576,7 +3576,7 @@ fn provider_rules(m: &Model, o: &mut Out) {
             },
             // A `dns` provider names a shared group (#11, #12): no servers of its own, and so
             // no plain DNS to public resolvers (groups only take those on private addresses).
-            None if p.module == picket_lookup::modules::dns::ID => {
+            None if p.module == picket_lookup_dns::ID => {
                 o.err(
                     e,
                     id,
@@ -3589,7 +3589,7 @@ fn provider_rules(m: &Model, o: &mut Out) {
             None => Some(p.config.clone()),
         };
         // The transport follows the group's members (`shared::runtime_lookup_config`).
-        if p.module == picket_lookup::modules::dns::ID
+        if p.module == picket_lookup_dns::ID
             && p.stored
                 .as_ref()
                 .and_then(|s| s.get("config"))
@@ -3907,7 +3907,7 @@ mod tests {
             LookupProviderDef {
                 id: "lp".into(),
                 name: "lp".into(),
-                module: picket_lookup::modules::dns::ID.into(),
+                module: picket_lookup_dns::ID.into(),
                 config: serde_json::json!({"servers": {"group": "ok"}}),
                 ..Default::default()
             },

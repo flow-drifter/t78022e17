@@ -9,6 +9,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# HISTORY_DAYS and HISTORY_CHANGES: the download modules' `history()` contract
+picket-provider-sdk = { path = "../picket-provider-sdk", default-features = false }
 serde.workspace = true
 schemars.workspace = true
 

@@ -51,7 +51,7 @@ use crate::state::{AppState, SharedState};
 /// The compiled-in lookup modules (providers.md §1).
 pub fn registry() -> &'static Registry {
     static R: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
-    R.get_or_init(Registry::builtin)
+    R.get_or_init(crate::modules::lookup::builtin)
 }
 
 /// The light-lane key of a provider's lookup jobs (its share of the lane, core.md §3).

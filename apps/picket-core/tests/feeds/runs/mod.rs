@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use common::feeds::{check_now, create_feed, ui, update_feed, url, wait_until};
 use common::{Core, client};
-use picket_core::modules::download::testkit::{Reply, Seen, TestServer};
 use picket_core::scheduler::{HeavyJob, Step};
+use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -34,7 +34,9 @@ async fn core_with(srv: Option<&TestServer>, patch: Option<Value>) -> Core {
         Some(p),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-            feed_http: srv.map(|s| s.http_options()).unwrap_or_default(),
+            feed_http: srv
+                .map(picket_download::testkit::http_options)
+                .unwrap_or_default(),
             ..Default::default()
         },
     )
@@ -314,7 +316,7 @@ async fn retention_pass(c: &Core) {
 /// `delay`) once `slow` is set, with ETag `"v1"` (fast) or `"v2"` (slow); `/new.txt` serves `c`
 /// names at once with ETag `"v3"`. A matching `If-None-Match` gets 304.
 async fn race_server(delay: Duration) -> (TestServer, Arc<std::sync::atomic::AtomicBool>) {
-    use picket_core::modules::download::testkit::ReplyBody;
+    use picket_provider_sdk::testkit::ReplyBody;
     use std::sync::atomic::{AtomicBool, Ordering};
     let slow = Arc::new(AtomicBool::new(false));
     let s = slow.clone();

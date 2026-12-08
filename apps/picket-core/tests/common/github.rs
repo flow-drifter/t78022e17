@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use picket_core::modules::download::testkit::{Reply, ReplyBody, Seen, TestServer};
+use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use serde_json::json;
 use sha1::Digest as _;
 
@@ -113,9 +113,9 @@ fn handle(r: &Repo, s: &Seen) -> Reply {
                         Some(delay) => Reply {
                             status: reply.status,
                             headers: reply.headers.clone(),
-                            body: picket_core::modules::download::testkit::ReplyBody::Slow {
+                            body: picket_provider_sdk::testkit::ReplyBody::Slow {
                                 chunk: match reply.body {
-                                    picket_core::modules::download::testkit::ReplyBody::Bytes(b) => b,
+                                    picket_provider_sdk::testkit::ReplyBody::Bytes(b) => b,
                                     _ => bytes::Bytes::new(),
                                 },
                                 count: 1,

@@ -41,7 +41,7 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 use picket_api::edge_config::EdgeConfig;
 use picket_edge::dns::lookups::Lookups;
 use picket_edge::logs::{DropCounters, LogProducer};
-use picket_lookup::{Registry, SyncRequest};
+use picket_lookup::SyncRequest;
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
@@ -164,7 +164,12 @@ async fn once(name: &'static str, steps: &impl AsyncFn(&Lookups), logs: &LogProd
     // Let the previous scenario's tasks finish and free what they hold.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let base = live();
-    let l = Lookups::with_registry(Weak::new(), logs.clone(), Arc::new(Registry::builtin()), None);
+    let l = Lookups::with_registry(
+        Weak::new(),
+        logs.clone(),
+        Arc::new(picket_edge::modules::builtin_lookups()),
+        None,
+    );
     steps(&l).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let held = live() - base;

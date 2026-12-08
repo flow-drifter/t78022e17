@@ -276,9 +276,9 @@ impl FakeEdge {
     /// (core authorizes no module before an edge has reported it).
     pub async fn report_modules(&self, core: &Core) {
         let info = picket_core::edges::hub::HelloInfo {
-            lookup_modules: picket_lookup::modules::IDS
-                .iter()
-                .map(|m| (*m).to_string())
+            lookup_modules: picket_core::modules::lookup::builtin()
+                .ids()
+                .map(str::to_string)
                 .collect(),
             ..Default::default()
         };
@@ -317,7 +317,7 @@ impl FakeEdge {
 pub fn hello(boot: &str) -> Value {
     json!({"edge_version": picket_api::VERSION, "arch": "x86_64", "os": "debian", "kernel": "6.1",
            "platform": "debian", "boot": boot, "allowed_binds": ["*"], "updates_enabled": true,
-           "lookup_modules": picket_lookup::modules::IDS,
+           "lookup_modules": picket_core::modules::lookup::builtin().ids().collect::<Vec<_>>(),
            "have": {}, "starts": 0, "conditions": [], "applied": {}})
 }
 

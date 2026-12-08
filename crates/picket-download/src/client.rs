@@ -24,11 +24,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, future::BoxFuture};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use url::Url;
 
+use picket_provider_sdk::download::http::{Body, HttpClient, redirect, refuse_user_info};
+pub use picket_provider_sdk::download::http::{Header, HttpError, Req, Resp};
 pub use picket_proxy::{
     Socks5,
     http::{HttpRoute, ProxyTrust, valid_tls_name},
@@ -219,250 +219,35 @@ impl Default for HttpOptions {
     }
 }
 
-/// An HTTP failure, without any URL or secret in its text.
-#[derive(Debug, thiserror::Error)]
-pub enum HttpError {
-    #[error("{0}")]
-    Transport(String),
-    #[error("timed out {0}")]
-    Timeout(&'static str),
-    #[error("{0}")]
-    Refused(String),
-    #[error("provider route changed")]
-    RouteChanged,
-    #[error("the body is larger than {0} bytes")]
-    TooLarge(u64),
-    #[error("cancelled")]
-    Cancelled,
+/// A reqwest failure as an [`HttpError`].
+fn from_reqwest(e: reqwest::Error) -> HttpError {
+    from_send(SendError::Reqwest(e))
 }
 
-impl HttpError {
-    fn from_reqwest(e: reqwest::Error) -> Self {
-        Self::from_send(SendError::Reqwest(e))
-    }
-
-    /// A send's failure: the route guard's refusal as it was, anything else as text without the
-    /// URL (the source chain: connect errors, TLS alerts).
-    fn from_send(e: SendError) -> Self {
+/// A send's failure: the route guard's refusal as it was, anything else as text without the URL
+/// (the source chain: connect errors, TLS alerts).
+fn from_send(e: SendError) -> HttpError {
+    {
         if matches!(&e, SendError::Reqwest(e) if e.is_timeout()) {
-            return Self::Timeout("waiting for the server");
+            return HttpError::Timeout("waiting for the server");
         }
         let mut src: Option<&(dyn std::error::Error + 'static)> = match &e {
             SendError::Reqwest(e) => std::error::Error::source(e),
             SendError::Relay(e) => Some(e.as_ref()),
         };
         while let Some(s) = src {
-            match s.downcast_ref::<Self>() {
-                Some(Self::RouteChanged) => return Self::RouteChanged,
-                Some(Self::Refused(reason)) => return Self::Refused(reason.clone()),
+            match s.downcast_ref::<HttpError>() {
+                Some(HttpError::RouteChanged) => return HttpError::RouteChanged,
+                Some(HttpError::Refused(reason)) => return HttpError::Refused(reason.clone()),
                 _ => {}
             }
             src = s.source();
         }
-        Self::Transport(crate::sanitize_for_message(
-            &picket_lookup::secrets::redact_resolved(&e.text()),
+        HttpError::Transport(picket_provider_sdk::sanitize_for_message(
+            &picket_provider_sdk::secrets::redact_resolved(&e.text()),
             400,
         ))
     }
-}
-
-/// One request header. Its `Debug` leaves the value out (it may hold a secret).
-#[derive(Clone)]
-pub struct Header {
-    pub name: HeaderName,
-    pub value: HeaderValue,
-    /// Sent only with the first request, never after a redirect.
-    pub credential: bool,
-}
-
-impl std::fmt::Debug for Header {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Header")
-            .field("name", &self.name)
-            .field("credential", &self.credential)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A request. Its `Debug` leaves out the URL's query and user info, header values and the body,
-/// and redacts every resolved secret value from the rest (README §2 Secrets).
-#[derive(Clone)]
-pub struct Req {
-    pub method: Method,
-    pub url: Url,
-    pub headers: Vec<Header>,
-    pub body: Option<Bytes>,
-}
-
-impl std::fmt::Debug for Req {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        picket_lookup::secrets::debug_redacted(f, |f| {
-            f.debug_struct("Req")
-                .field("method", &self.method)
-                .field("url", &picket_lookup::url_for_logs(&self.url))
-                .field(
-                    "headers",
-                    &self.headers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
-                )
-                .finish_non_exhaustive()
-        })
-    }
-}
-
-impl Req {
-    pub fn get(url: Url) -> Self {
-        Self {
-            method: Method::GET,
-            url,
-            headers: vec![],
-            body: None,
-        }
-    }
-
-    pub fn post(url: Url, body: Bytes) -> Self {
-        Self {
-            method: Method::POST,
-            url,
-            headers: vec![],
-            body: Some(body),
-        }
-    }
-
-    /// Adds a header; values that aren't valid header text are refused.
-    pub fn header(mut self, name: &str, value: &str) -> Result<Self, HttpError> {
-        self.headers.push(make_header(name, value, false)?);
-        Ok(self)
-    }
-
-    /// Adds a credential header (never sent across a redirect).
-    pub fn credential(mut self, name: &str, value: &str) -> Result<Self, HttpError> {
-        let mut h = make_header(name, value, true)?;
-        h.value.set_sensitive(true);
-        self.headers.push(h);
-        Ok(self)
-    }
-}
-
-fn make_header(name: &str, value: &str, credential: bool) -> Result<Header, HttpError> {
-    let n = HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| HttpError::Refused(format!("{name:?} is not a header name")))?;
-    // The value is never quoted: it may hold a secret.
-    let v = HeaderValue::from_str(value)
-        .map_err(|_| HttpError::Refused(format!("the value of header {n} is not valid header text")))?;
-    Ok(Header {
-        name: n,
-        value: v,
-        credential,
-    })
-}
-
-/// A response whose head has arrived; the body is read with [`Resp::bytes_limited`] or
-/// [`Ctx::stage`](super::Ctx::stage).
-pub struct Resp {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    /// The URL that answered (after redirects).
-    pub url: Url,
-    /// Redirects followed.
-    pub redirects: usize,
-    inner: reqwest::Response,
-    opts: Arc<HttpOptions>,
-}
-
-impl std::fmt::Debug for Resp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Resp")
-            .field("status", &self.status)
-            .field("redirects", &self.redirects)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Resp {
-    /// A header as text.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).and_then(|v| v.to_str().ok())
-    }
-
-    /// The media type, lowercased, without parameters.
-    pub fn media_type(&self) -> Option<String> {
-        self.header("content-type")
-            .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-    }
-
-    /// True for `text/html` (captive portals, error pages): a failed check (providers.md §2).
-    pub fn is_html(&self) -> bool {
-        self.media_type().as_deref() == Some("text/html")
-    }
-
-    /// Reads the whole (decoded) body, at most `max` bytes, within the body deadline.
-    pub async fn bytes_limited(self, max: usize) -> Result<Bytes, HttpError> {
-        let idle = self.opts.idle_timeout;
-        let deadline = tokio::time::Instant::now() + self.opts.body_deadline;
-        let mut stream = self.inner.bytes_stream();
-        let mut out = BytesMut::new();
-        loop {
-            let next =
-                tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + idle), stream.next())
-                    .await
-                    .map_err(|_| HttpError::Timeout("reading the body"))?;
-            match next {
-                None => break,
-                Some(Err(e)) => return Err(HttpError::from_reqwest(e)),
-                Some(Ok(chunk)) => {
-                    if out.len() + chunk.len() > max {
-                        return Err(HttpError::TooLarge(max as u64));
-                    }
-                    out.extend_from_slice(&chunk);
-                }
-            }
-        }
-        Ok(out.freeze())
-    }
-
-    /// Streams the decoded body into `w`, chunk by chunk, within the deadlines; `w` enforces the
-    /// size cap. Returns the bytes written.
-    pub async fn stream_into(
-        self,
-        w: &mut super::StageWriter,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<u64, HttpError> {
-        self.stream_checked(w, cancel, |_, _| Ok(())).await
-    }
-
-    pub(crate) async fn stream_checked(
-        self,
-        w: &mut super::StageWriter,
-        cancel: &tokio_util::sync::CancellationToken,
-        mut check: impl FnMut(&[u8], u64) -> Result<(), HttpError>,
-    ) -> Result<u64, HttpError> {
-        let idle = self.opts.idle_timeout;
-        let deadline = tokio::time::Instant::now() + self.opts.body_deadline;
-        let mut stream = self.inner.bytes_stream();
-        let mut total = 0u64;
-        loop {
-            let wait = deadline.min(tokio::time::Instant::now() + idle);
-            let next = tokio::select! {
-                _ = cancel.cancelled() => return Err(HttpError::Cancelled),
-                n = tokio::time::timeout_at(wait, stream.next()) => {
-                    n.map_err(|_| HttpError::Timeout("reading the body"))?
-                }
-            };
-            match next {
-                None => break,
-                Some(Err(e)) => return Err(HttpError::from_reqwest(e)),
-                Some(Ok(chunk)) => {
-                    total += chunk.len() as u64;
-                    check(&chunk, total)?;
-                    w.write(&chunk).await?;
-                }
-            }
-        }
-        Ok(total)
-    }
-
-    /// Drops the body unread (a probe that didn't want it).
-    pub fn discard(self) {}
 }
 
 /// The client. Cheap to clone.
@@ -759,19 +544,15 @@ impl Http {
             Some(watch) => watch.send(sent).await,
             None => sent.await,
         };
-        sent.map_err(HttpError::from_send)
+        sent.map_err(from_send)
     }
 
     /// Signed requests set a zero redirect limit so their headers and body stay at the signed origin.
     pub async fn send_with_redirect_limit(&self, req: Req, max_redirects: usize) -> Result<Resp, HttpError> {
-        let mut url = req.url.clone();
         // README §2 Secrets: reqwest would send user info as Basic auth on every hop of a
         // same-host redirect. Modules refuse such URLs; the client does too.
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(HttpError::Refused(
-                "a URL with a user name or password; use a header with a secret".into(),
-            ));
-        }
+        refuse_user_info(&req.url)?;
+        let mut url = req.url.clone();
         let mut method = req.method.clone();
         let mut body = req.body.clone();
         let mut redirects = 0usize;
@@ -795,49 +576,17 @@ impl Http {
                 .await
                 .map_err(|_| HttpError::Timeout("waiting for the response"))??;
             let status = resp.status();
-            if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
-                if max_redirects == 0 {
-                    return Err(HttpError::Refused("redirects are not allowed".into()));
-                }
-                let Some(loc) = resp
-                    .headers()
-                    .get(http::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    return Err(HttpError::Refused(format!(
-                        "a {status} redirect without a Location"
-                    )));
-                };
-                let mut next = url
-                    .join(loc)
-                    .map_err(|_| HttpError::Refused("a redirect to an unreadable Location".into()))?;
-                // No credentials across a redirect (README §2 Secrets): a Location's user info is
-                // dropped, so reqwest sends no Basic auth from it.
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "clearing redirect userinfo; non-https URLs are rejected next"
-                )]
-                let _ = next.set_username("");
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "clearing redirect userinfo; non-https URLs are rejected next"
-                )]
-                let _ = next.set_password(None);
-                if next.scheme() != "https" {
-                    return Err(HttpError::Refused("a redirect away from HTTPS".into()));
-                }
+            let location = resp
+                .headers()
+                .get(http::header::LOCATION)
+                .and_then(|v| v.to_str().ok());
+            if let Some(next) = redirect(&url, &method, status, location, redirects, max_redirects)? {
                 redirects += 1;
-                if redirects > max_redirects {
-                    return Err(HttpError::Refused(format!("more than {max_redirects} redirects")));
-                }
-                if status == StatusCode::SEE_OTHER
-                    || ((status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::FOUND)
-                        && method == Method::POST)
-                {
-                    method = Method::GET;
+                url = next.url;
+                method = next.method;
+                if !next.keep_body {
                     body = None;
                 }
-                url = next;
                 continue;
             }
             return Ok(Resp {
@@ -845,11 +594,42 @@ impl Http {
                 headers: resp.headers().clone(),
                 url,
                 redirects,
-                inner: resp,
-                opts: self.opts.clone(),
+                body: body_of(resp, self.opts.idle_timeout, self.opts.body_deadline),
             });
         }
     }
+}
+
+#[async_trait::async_trait]
+impl HttpClient for Http {
+    async fn send(&self, req: Req) -> Result<Resp, HttpError> {
+        Http::send(self, req).await
+    }
+
+    fn user_agent(&self) -> String {
+        user_agent()
+    }
+}
+
+/// A response's decoded body, each chunk within `idle` of the last and all of it within
+/// `deadline` of the first read (README §2 Bounded).
+fn body_of(resp: reqwest::Response, idle: Duration, deadline: Duration) -> Body {
+    let stream = resp.bytes_stream();
+    Box::pin(futures_util::stream::unfold(
+        Some((stream, None)),
+        move |state| async move {
+            let (mut stream, by) = state?;
+            let now = tokio::time::Instant::now();
+            let by = by.unwrap_or(now + deadline);
+            let wait = by.min(now + idle);
+            match tokio::time::timeout_at(wait, stream.next()).await {
+                Err(_) => Some((Err(HttpError::Timeout("reading the body")), None)),
+                Ok(None) => None,
+                Ok(Some(Err(e))) => Some((Err(from_reqwest(e)), None)),
+                Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some((stream, Some(by))))),
+            }
+        },
+    ))
 }
 
 /// Core's resolver for feed and lookup-provider hosts (core.md §11 `resolver`): the members of an
@@ -1434,6 +1214,7 @@ pub mod resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::StatusCode;
 
     /// #73: a trust store's certificates alone, or beside the public roots (and the test hook's
     /// extra roots, which stand in for them); an empty store only beside them; text without a
@@ -1469,7 +1250,7 @@ mod tests {
     #[test]
     fn debug_leaves_secrets_out() {
         let url = Url::parse("https://u:SECRET1@api.example:8443/v1/x?key=SECRET2#SECRET6").unwrap();
-        let r = Req::post(url, Bytes::from_static(b"SECRET5"))
+        let r = Req::post(url, bytes::Bytes::from_static(b"SECRET5"))
             .credential("Authorization", "Bearer SECRET3")
             .unwrap()
             .header("X-Plain", "SECRET4")
@@ -1497,7 +1278,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
         let cfg = serde_json::json!({"url": "https://${secret:h}.feeds.example/list/${secret:p}.txt"});
-        let r = picket_lookup::secrets::resolve(&cfg, &secrets).unwrap();
+        let r = picket_provider_sdk::secrets::resolve(&cfg, &secrets).unwrap();
         let req = Req::get(Url::parse(r.config["url"].as_str().unwrap()).unwrap());
         let text = format!("{req:?}");
         assert!(
@@ -1526,11 +1307,13 @@ mod tests {
     #[tokio::test]
     async fn a_fresh_connection_checks_the_route_after_request_admission() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let server =
-            crate::testkit::TestServer::start(&["feed.example"], |_| crate::testkit::Reply::ok("ok")).await;
+        let server = picket_provider_sdk::testkit::TestServer::start(&["feed.example"], |_| {
+            picket_provider_sdk::testkit::Reply::ok("ok")
+        })
+        .await;
         let admitted = Arc::new(AtomicUsize::new(0));
         let calls = admitted.clone();
-        let mut opts = server.http_options();
+        let mut opts = crate::testkit::http_options(&server);
         opts.route_guard = Some(RouteGuard::new(move || {
             let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
             async move {
@@ -1555,16 +1338,16 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let current = Arc::new(AtomicBool::new(true));
         let cutover = current.clone();
-        let server = crate::testkit::TestServer::start(&["feed.example"], move |r| {
+        let server = picket_provider_sdk::testkit::TestServer::start(&["feed.example"], move |r| {
             if r.path == "/first" {
                 cutover.store(false, Ordering::SeqCst);
-                crate::testkit::Reply::status(302).header("location", "/second")
+                picket_provider_sdk::testkit::Reply::status(302).header("location", "/second")
             } else {
-                crate::testkit::Reply::ok("ok")
+                picket_provider_sdk::testkit::Reply::ok("ok")
             }
         })
         .await;
-        let mut opts = server.http_options();
+        let mut opts = crate::testkit::http_options(&server);
         opts.route_guard = Some(RouteGuard::new(move || {
             let valid = current.load(Ordering::SeqCst);
             async move {
@@ -1585,6 +1368,103 @@ mod tests {
             server.seen().iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
             ["/first"]
         );
+    }
+
+    /// README §2 Secrets: redirects are bounded and HTTPS only, and no credential crosses one:
+    /// not a credential header, not a Location's user info; a URL with user info isn't sent.
+    #[tokio::test]
+    async fn redirects_are_bounded_https_only_and_drop_credentials() {
+        use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
+        let srv = TestServer::start(&["lists.example", "mirror.example"], |s: &Seen| {
+            match s.path.as_str() {
+                "/moved" => Reply::status(302).header("location", "https://mirror.example/list.txt"),
+                "/loop" => Reply::status(302).header("location", "/loop"),
+                "/plain" => Reply::status(301).header("location", "http://mirror.example/list.txt"),
+                "/userinfo" => Reply::status(302).header("location", "https://u:pw@mirror.example/list.txt"),
+                _ => Reply::ok("listed"),
+            }
+        })
+        .await;
+        let http = Http::new(crate::testkit::http_options(&srv)).unwrap();
+        let get = |path: &str| Req::get(format!("https://lists.example{path}").parse().unwrap());
+        let req = get("/moved")
+            .credential("x-api-key", "k-123456789")
+            .unwrap()
+            .header("accept", "text/plain")
+            .unwrap();
+        let resp = http.send(req).await.unwrap();
+        assert_eq!((resp.redirects, resp.url.host_str()), (1, Some("mirror.example")));
+        let seen = srv.seen();
+        assert_eq!(
+            seen[0].header("x-api-key"),
+            Some("k-123456789"),
+            "to the configured host"
+        );
+        assert_eq!(seen[1].host, "mirror.example");
+        assert_eq!(seen[1].header("x-api-key"), None, "never across a redirect");
+        assert_eq!(seen[1].header("accept"), Some("text/plain"), "plain headers stay");
+
+        let e = http.send(get("/loop")).await.unwrap_err();
+        assert!(e.to_string().contains("redirects"), "{e}");
+        let e = http.send(get("/plain")).await.unwrap_err();
+        assert!(e.to_string().contains("HTTPS"), "{e}");
+        let e = http.send_with_redirect_limit(get("/moved"), 0).await.unwrap_err();
+        assert!(e.to_string().contains("not allowed"), "{e}");
+
+        srv.clear();
+        http.send(get("/userinfo")).await.unwrap();
+        let seen = srv.seen();
+        assert!(seen.iter().any(|s| s.host == "mirror.example"), "{seen:?}");
+        assert!(
+            seen.iter().all(|s| s.header("authorization").is_none()),
+            "{seen:?}"
+        );
+        for url in ["https://u:pw@lists.example/x", "https://u@lists.example/x"] {
+            let e = http.send(Req::get(url.parse().unwrap())).await.unwrap_err();
+            assert!(e.to_string().contains("user name or password"), "{url}: {e}");
+        }
+    }
+
+    /// Bodies are decoded as they stream (`Accept-Encoding: gzip, br`), under a generic agent,
+    /// and a body that stalls past the idle timeout fails.
+    #[tokio::test]
+    async fn bodies_are_decoded_and_bounded_in_time() {
+        use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
+        let srv = TestServer::start(&["lists.example"], |s: &Seen| match s.path.as_str() {
+            "/slow" => Reply {
+                status: 200,
+                headers: vec![],
+                body: ReplyBody::Slow {
+                    chunk: bytes::Bytes::from_static(b"a\n"),
+                    count: 10,
+                    delay: Duration::from_secs(3),
+                },
+            },
+            _ => Reply::ok("||gz.example^\n".repeat(100)).gzip(),
+        })
+        .await;
+        let mut opts = crate::testkit::http_options(&srv);
+        opts.idle_timeout = Duration::from_millis(500);
+        let http = Http::new(opts).unwrap();
+        let resp = http
+            .send(Req::get("https://lists.example/gz".parse().unwrap()))
+            .await
+            .unwrap();
+        let body = resp.bytes_limited(1 << 20).await.unwrap();
+        assert_eq!(body, "||gz.example^\n".repeat(100).as_bytes());
+        let seen = srv.seen();
+        assert_eq!(
+            seen[0].header("accept-encoding").unwrap().replace(' ', ""),
+            "gzip,br"
+        );
+        assert_eq!(seen[0].header("user-agent"), Some(user_agent().as_str()));
+
+        let resp = http
+            .send(Req::get("https://lists.example/slow".parse().unwrap()))
+            .await
+            .unwrap();
+        let e = resp.bytes_limited(1 << 20).await.unwrap_err();
+        assert!(matches!(e, HttpError::Timeout(_)), "{e:?}");
     }
 
     #[test]
@@ -1675,7 +1555,7 @@ mod tests {
                 held.push(sock);
             }
         });
-        let doh = crate::testkit::TestServer::start(&["doh.example"], |r| {
+        let doh = picket_provider_sdk::testkit::TestServer::start(&["doh.example"], |r| {
             let query = Message::from_vec(&r.body).unwrap();
             let q = query.queries.first().unwrap().clone();
             let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
@@ -1687,13 +1567,14 @@ mod tests {
                     RData::A(A([127, 0, 0, 1].into())),
                 ));
             }
-            crate::testkit::Reply::ok(reply.to_vec().unwrap())
+            picket_provider_sdk::testkit::Reply::ok(reply.to_vec().unwrap())
                 .header("content-type", "application/dns-message")
         })
         .await;
-        let lists =
-            crate::testkit::TestServer::start(&["lists.example"], |_| crate::testkit::Reply::ok("listed"))
-                .await;
+        let lists = picket_provider_sdk::testkit::TestServer::start(&["lists.example"], |_| {
+            picket_provider_sdk::testkit::Reply::ok("listed")
+        })
+        .await;
         let pem = format!(
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
             base64::engine::general_purpose::STANDARD.encode(&doh.root_der)

@@ -621,6 +621,7 @@ dependencies = [
  "base64",
  "blake3",
  "jiff",
+ "picket-provider-sdk",
  "rand",
  "schemars",
  "serde",
@@ -660,6 +661,15 @@ dependencies = [
  "picket-api",
  "picket-edge-helper",
  "tokio-util",
+]
+
+[[package]]
+name = "picket-provider-sdk"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "schemars",
+ "serde",
 ]
 
 [[package]]

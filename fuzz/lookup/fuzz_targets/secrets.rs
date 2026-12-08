@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
-use picket_lookup::secrets::{MIN_SUBSTRING_SECRET, referenced_names, resolve, with_placeholders};
 use picket_lookup_fuzz::split;
+use picket_provider_sdk::secrets::{MIN_SUBSTRING_SECRET, referenced_names, resolve, with_placeholders};
 
 const VALUES: [(&str, &str); 5] = [
     ("k1", "s3cr3tValue1"),

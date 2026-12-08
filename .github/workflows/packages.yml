@@ -107,6 +107,19 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      # #323: the provider SDK as a module author would depend on it, packaged and built from the
+      # .crate alone (cargo package verifies it), and kept as an artifact. Never published.
+      - name: Package the provider SDK
+        run: cargo package -p picket-provider-sdk --locked
+
+      - name: Upload the provider SDK's .crate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: picket-provider-sdk
+          path: target/package/picket-provider-sdk-*.crate
+          retention-days: 30
+          if-no-files-found: error
+
   core:
     name: C. Core install lifecycle and reboot
     needs: assemble

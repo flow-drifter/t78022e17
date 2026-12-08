@@ -1,10 +1,8 @@
 //! Provider CONNECT requests, proxy authentication and both TLS handshakes on loopback.
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use picket_core::modules::download::{
-    client::{Http, HttpRoute, ProxyTrust, Req},
-    testkit::tls_server,
-};
+use picket_core::modules::download::client::{Http, HttpRoute, ProxyTrust, Req};
+use picket_provider_sdk::testkit::tls_server;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -143,7 +141,7 @@ async fn http_and_https_proxies_tunnel_downloads_and_signed_queue_operations() {
         let (server, queue, _) = servers().await;
         let direct = TestServer::start(&[LISTS, SQS], |_| Reply::status(503)).await;
         let proxy = Proxy::start(server.addr, protocol == "https").await;
-        let mut feed_http = direct.http_options();
+        let mut feed_http = picket_download::testkit::http_options(&direct);
         feed_http.extra_roots.push(server.root_der.clone());
         feed_http.extra_roots.extend(proxy.root.clone());
         let c = common::start_core_with(
@@ -268,7 +266,7 @@ async fn https_connect_requires_valid_certificates_for_proxy_and_destination() {
         (None, true, true, 0),
         (Some(NAME), true, false, 1),
     ] {
-        let mut opts = direct.http_options();
+        let mut opts = picket_download::testkit::http_options(&direct);
         if trust_proxy {
             opts.extra_roots.extend(proxy.root.clone());
         }
@@ -296,7 +294,7 @@ async fn https_proxy_without_a_server_name_verifies_its_ipv4_or_ipv6_address() {
     let server = TestServer::start(&[LISTS], |_| Reply::ok("ok")).await;
     for (bind, identity) in [("127.0.0.1:0", "127.0.0.1"), ("[::1]:0", "::1")] {
         let proxy = Proxy::listen(server.addr, bind, Some(identity), false).await;
-        let mut opts = server.http_options();
+        let mut opts = picket_download::testkit::http_options(&server);
         opts.extra_roots.extend(proxy.root.clone());
         opts.proxy = Some(HttpRoute::connect_proxy(proxy.addr, true, None, None).unwrap());
         let http = Http::new(opts).unwrap();
@@ -337,7 +335,7 @@ async fn a_plain_http_proxy_cannot_downgrade_an_https_proxy_connection() {
             .await
             .unwrap();
     };
-    let mut opts = server.http_options();
+    let mut opts = picket_download::testkit::http_options(&server);
     opts.proxy = Some(
         HttpRoute::connect_proxy(address, true, None, Some(("reader".into(), PASSWORD.into()))).unwrap(),
     );
@@ -359,7 +357,7 @@ async fn cross_host_redirects_use_the_selected_connect_proxy_and_strip_origin_cr
     for tls in [false, true] {
         server.clear();
         let proxy = Proxy::start(server.addr, tls).await;
-        let mut opts = direct.http_options();
+        let mut opts = picket_download::testkit::http_options(&direct);
         opts.extra_roots.push(server.root_der.clone());
         opts.extra_roots.extend(proxy.root.clone());
         opts.proxy = Some(
@@ -407,7 +405,7 @@ async fn changing_one_proxys_protocol_or_tls_identity_preserves_the_other_queue_
     let http = Proxy::listen(red.addr, "127.0.0.1:0", None, false).await;
     let https = Proxy::listen(red.addr, "127.0.0.1:0", Some(NAME), false).await;
     let other = Proxy::listen(blue.addr, "127.0.0.1:0", None, false).await;
-    let mut feed_http = direct.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&direct);
     feed_http
         .extra_roots
         .extend([red.root_der.clone(), blue.root_der.clone()]);
@@ -543,7 +541,7 @@ async fn a_refused_or_dropped_connect_never_reaches_the_direct_destination() {
                     .unwrap();
             }
         };
-        let mut opts = direct.http_options();
+        let mut opts = picket_download::testkit::http_options(&direct);
         opts.proxy = Some(HttpRoute::connect_proxy(address, false, None, None).unwrap());
         expect_refused_handshake(Http::new(opts).unwrap(), exchange, "rejected or dropped CONNECT").await;
         assert!(direct.seen().is_empty());
@@ -578,7 +576,7 @@ async fn proxy_and_destination_trust_stores_each_verify_only_their_own_hop() {
     let send_with = |proxy_store: Option<&str>,
                      destination_store: Option<&str>,
                      (proxy_mozilla, destination_mozilla): (bool, bool)| {
-        let mut opts = direct.http_options();
+        let mut opts = picket_download::testkit::http_options(&direct);
         // Both CAs among the extra roots, which stand in for the public roots here: only a store
         // that replaces them keeps a hop from trusting both.
         opts.extra_roots.push(server.root_der.clone());
@@ -659,7 +657,7 @@ async fn proxy_and_destination_trust_stores_each_verify_only_their_own_hop() {
         "no CONNECT past a refused proxy certificate"
     );
     // The proxy's own name as a destination is refused before anything connects.
-    let mut opts = direct.http_options();
+    let mut opts = picket_download::testkit::http_options(&direct);
     opts.proxy = Some(
         HttpRoute::connect_proxy(proxy.addr, true, Some(NAME), None)
             .unwrap()
@@ -689,7 +687,7 @@ async fn a_proxy_and_its_provider_each_trust_their_own_store() {
     let c = common::start_core_with(
         Some(json!({"web":{"tls":"off"}})),
         picket_core::run::StartOptions {
-            feed_http: direct.http_options(),
+            feed_http: picket_download::testkit::http_options(&direct),
             ..Default::default()
         },
     )

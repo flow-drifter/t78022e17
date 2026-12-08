@@ -411,7 +411,7 @@ async fn ask_dns(addr: std::net::SocketAddr, id: u16, name: &str, qtype: u16) ->
 async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
     use common::bundles::{get, put_entity};
     use picket_lookup::testkit::ScriptedModule;
-    use picket_lookup::{Answer, Registry, Verdict};
+    use picket_lookup::{Answer, Verdict};
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     c.state.clock.pin(true);
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
@@ -423,7 +423,7 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
             })
         })
     });
-    let mut reg = Registry::builtin();
+    let mut reg = picket_core::modules::lookup::builtin();
     reg.insert(module.clone());
     c.state.lookups.set_registry(&c.state, reg).await;
     c.state

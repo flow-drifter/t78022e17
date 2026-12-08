@@ -278,7 +278,7 @@ pub struct Lookups {
 
 impl Lookups {
     pub fn new(resolver: Weak<Resolver>, logs: LogProducer) -> Arc<Self> {
-        Self::with_registry(resolver, logs, Arc::new(Registry::builtin()), None)
+        Self::with_registry(resolver, logs, Arc::new(crate::modules::builtin_lookups()), None)
     }
 
     /// With another module registry (tests use scripted modules) and extra HTTPS roots.
@@ -633,7 +633,7 @@ mod tests {
             "h1": provider("http_json", serde_json::json!({"url": format!("https://127.0.0.1:{port}/v1/{{domain}}"),
                 "verdict": {"path": "$.risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}})),
         });
-        let registry = Arc::new(Registry::builtin());
+        let registry = Arc::new(crate::modules::builtin_lookups());
         let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
         let lk = Lookups::with_registry(Weak::new(), logs, Arc::clone(&registry), None);
 

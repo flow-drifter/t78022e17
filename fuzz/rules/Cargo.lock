@@ -364,11 +364,21 @@ dependencies = [
  "base64",
  "blake3",
  "jiff",
+ "picket-provider-sdk",
  "rand",
  "schemars",
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "picket-provider-sdk"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "schemars",
+ "serde",
 ]
 
 [[package]]

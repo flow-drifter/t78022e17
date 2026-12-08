@@ -31,7 +31,7 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     let ca = base64::engine::general_purpose::STANDARD.encode(&dns.root_der);
     let trust_store = format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----\n");
 
-    let mut feed_http = queue.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&queue);
     feed_http.resolve.retain(|(host, _)| host != SQS);
     feed_http.test_dns_port = queue.addr.port();
     let c = common::start_core_with(
@@ -274,7 +274,7 @@ async fn restart_during_a_failed_delete_recovers_the_nudge_and_deduplicates_rede
         dir,
         init,
         picket_core::run::StartOptions {
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(&srv),
             release_dir: "/nonexistent/picket-core/edge".into(),
             ..Default::default()
         },

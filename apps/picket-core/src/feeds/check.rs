@@ -1346,9 +1346,15 @@ async fn prepare(
         held: std::sync::Arc::new(move || s2.feeds.paused_until(&scope2)),
         pause: std::sync::Arc::new(move |until| s3.feeds.set_pause(&scope3, until)),
     };
-    let ctx = Ctx::new(http, &pdef.id, &staging, max, state.shutdown.child_token())
-        .with_now(state.clock.now(), pstate.last_ok_at)
-        .with_cooldown_gate(gate);
+    let ctx = Ctx::new(
+        std::sync::Arc::new(http),
+        &pdef.id,
+        &staging,
+        max,
+        state.shutdown.child_token(),
+    )
+    .with_now(state.clock.now(), pstate.last_ok_at)
+    .with_cooldown_gate(gate);
     Ok((ctx, r.config, r.redactor))
 }
 

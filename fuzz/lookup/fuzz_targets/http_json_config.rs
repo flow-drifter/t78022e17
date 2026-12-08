@@ -4,9 +4,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use picket_lookup::check_name;
-use picket_lookup::modules::http_json::Config;
 use picket_lookup_fuzz::split;
+use picket_lookup_http_json::Config;
+use picket_provider_sdk::lookup::check_name;
 
 fuzz_target!(|data: &[u8]| {
     let (cfg, name) = split(data);

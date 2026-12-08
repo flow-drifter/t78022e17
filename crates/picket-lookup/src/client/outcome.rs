@@ -10,7 +10,7 @@ use picket_api::time::Timestamp;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::module::Verdict;
+use crate::Verdict;
 
 /// A verdict as caches, verdict sets and outcomes hold it (the reason shared, no detail).
 #[derive(Clone, Debug, PartialEq)]

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use common::feeds::{check_now, create_feed, ui, update_feed, url, wait_until};
 use common::{Core, client};
 use jiff::Timestamp;
-use picket_core::modules::download::testkit::{Reply, ReplyBody, Seen, TestServer};
+use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -31,7 +31,9 @@ async fn core_with(srv: Option<&TestServer>, patch: Option<Value>) -> Core {
         Some(p),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-            feed_http: srv.map(|s| s.http_options()).unwrap_or_default(),
+            feed_http: srv
+                .map(picket_download::testkit::http_options)
+                .unwrap_or_default(),
             ..Default::default()
         },
     )
@@ -2316,7 +2318,7 @@ async fn misp_warninglist_and_adblock_types() {
 /// refusal it was, so the UI can label it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_archive_refusal_is_named_in_the_check_history() {
-    let body = picket_core::modules::download::testkit::tar(&[
+    let body = picket_provider_sdk::testkit::tar(&[
         (b"lists/ads", b'0', b"a.example\n"),
         (b"lists/link", b'2', b""),
     ]);
@@ -3691,7 +3693,7 @@ async fn restarted_with(c: Core, srv: &TestServer) -> Core {
     let stop = tokio_util::sync::CancellationToken::new();
     let opts = picket_core::run::StartOptions {
         release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-        feed_http: srv.http_options(),
+        feed_http: picket_download::testkit::http_options(srv),
         any_port: true,
         clock_synced: Some(true),
         disk_watch: false,

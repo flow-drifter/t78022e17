@@ -641,6 +641,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hickory-proto"
 version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1277,6 +1283,7 @@ dependencies = [
  "base64",
  "blake3",
  "jiff",
+ "picket-provider-sdk",
  "rand",
  "rustls-pki-types",
  "schemars",
@@ -1332,6 +1339,8 @@ dependencies = [
  "picket-api",
  "picket-bundle",
  "picket-lookup",
+ "picket-lookup-dns",
+ "picket-lookup-http-json",
  "picket-proxy",
  "picket-rules",
  "picket-wire",
@@ -1384,20 +1393,77 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
- "croner",
  "futures-util",
- "http",
- "ipnet",
  "jiff",
- "percent-encoding",
  "picket-api",
- "picket-wire",
+ "picket-provider-sdk",
  "quick_cache",
  "rand",
  "schemars",
  "serde",
  "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "picket-lookup-dns"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ipnet",
+ "picket-provider-sdk",
+ "picket-wire",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "picket-lookup-http-json"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "http",
+ "jiff",
+ "percent-encoding",
+ "picket-provider-sdk",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "picket-provider-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bytes",
+ "croner",
+ "flate2",
+ "futures-util",
+ "hex",
+ "http",
+ "jiff",
+ "percent-encoding",
+ "rand",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
  "serde_json_path",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -1608,6 +1674,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

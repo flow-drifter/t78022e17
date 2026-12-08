@@ -17,7 +17,7 @@ use common::feeds::{check_provider, ui, wait_until};
 use common::{Core, client};
 use jiff::Timestamp;
 use picket_core::feeds::sqs::PausePoint;
-use picket_core::modules::download::testkit::{Reply, ReplyBody, Seen, TestServer};
+use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -370,7 +370,7 @@ async fn core_with(srv: &TestServer, patch: Value, time: Option<picket_core::clo
         Some(p),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(srv),
             time,
             ..Default::default()
         },

@@ -56,7 +56,7 @@ use picket_download::client::resolver::MemberOrder;
 /// The most members a group may have to serve as core's resolver or the cross-check: each member
 /// is tried in turn before a lookup fails, so this bounds the time one name can take (README §2
 /// Bounded). The `dns` lookup module has the same bound for its servers.
-pub const MAX_CORE_GROUP_MEMBERS: usize = picket_lookup::modules::dns::config::MAX_SERVERS;
+pub const MAX_CORE_GROUP_MEMBERS: usize = picket_lookup_dns::config::MAX_SERVERS;
 
 /// The DoH path when an upstream sets none.
 const DEFAULT_DOH_PATH: &str = "/dns-query";
@@ -141,7 +141,7 @@ pub fn resolver_group(m: &Model, id: &str) -> ResolverGroup {
 /// A lookup provider's own proxy for its HTTP requests (#66): an HTTP module's only. A `dns`
 /// provider's queries follow its servers' group's route.
 pub fn provider_proxy(p: &LookupProviderDef) -> Option<&str> {
-    (p.module != picket_lookup::modules::dns::ID)
+    (p.module != picket_lookup_dns::ID)
         .then_some(p.proxy.as_deref())
         .flatten()
 }
@@ -150,7 +150,7 @@ pub fn provider_proxy(p: &LookupProviderDef) -> Option<&str> {
 /// its `dns_group` while it connects directly. A provider with its own proxy has the proxy
 /// resolve them, and a `dns` provider asks its servers' group: neither uses a `dns_group`.
 pub fn provider_dns_group(p: &LookupProviderDef) -> Option<&str> {
-    if provider_proxy(p).is_some() || p.module == picket_lookup::modules::dns::ID {
+    if provider_proxy(p).is_some() || p.module == picket_lookup_dns::ID {
         return None;
     }
     p.dns_group.as_deref()
@@ -308,7 +308,7 @@ pub fn forwarding_upstreams(m: &Model) -> BTreeMap<String, BTreeSet<String>> {
 
 /// The upstream group a `dns` lookup provider's config names in `servers`, if any.
 pub fn lookup_group(p: &LookupProviderDef) -> Option<&str> {
-    if p.module != picket_lookup::modules::dns::ID {
+    if p.module != picket_lookup_dns::ID {
         return None;
     }
     p.config.get("servers")?.get("group")?.as_str()
@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(cfg["servers"][0]["path"], "/dns-query");
         assert_eq!(cfg["servers"][1]["transport"], "dot");
         assert_eq!(cfg["servers"][1]["tls_host"], "a.example");
-        let parsed: picket_lookup::modules::dns::Config = serde_json::from_value(cfg).unwrap();
+        let parsed: picket_lookup_dns::Config = serde_json::from_value(cfg).unwrap();
         assert_eq!(parsed.servers.len(), 2);
         // Inline servers and other modules are left as they are.
         let inline = LookupProviderDef {

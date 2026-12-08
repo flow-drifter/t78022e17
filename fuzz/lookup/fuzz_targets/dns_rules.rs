@@ -6,8 +6,8 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use picket_lookup::modules::dns::config::Config;
-use picket_lookup::modules::dns::{self, detail, rules};
+use picket_lookup_dns::config::Config;
+use picket_lookup_dns::{self as dns, detail, rules};
 use picket_lookup_fuzz::sent_of;
 use picket_wire::answer::SentQuery;
 use picket_wire::facts::lookup_answer_facts;
@@ -56,6 +56,10 @@ fuzz_target!(|data: &[u8]| {
         let (_verdict, rule) = rules::decide(cfg, &facts);
         let d = detail::build(&cfg.servers[0], cfg.transport, &facts, rule);
         let text = serde_json::to_string(&d).unwrap();
-        assert!(picket_lookup::detail_fits(text.len()), "{} bytes", text.len());
+        assert!(
+            picket_provider_sdk::lookup::detail_fits(text.len()),
+            "{} bytes",
+            text.len()
+        );
     }
 });

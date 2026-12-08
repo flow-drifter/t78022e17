@@ -51,4 +51,9 @@ picket-api = { opt-level = 0 }
 picket-core = { opt-level = 0 }
 picket-download = { opt-level = 0 }
 picket-download-alphamountain = { opt-level = 0 }
+picket-download-github = { opt-level = 0 }
+picket-download-http = { opt-level = 0 }
 picket-lookup = { opt-level = 0 }
+picket-lookup-dns = { opt-level = 0 }
+picket-lookup-http-json = { opt-level = 0 }
+picket-provider-sdk = { opt-level = 0 }

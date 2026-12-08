@@ -143,7 +143,7 @@ fn next_scheduled(state: &AppState, provider: &str, after: Timestamp) -> Option<
     let module = state.lookups.modules().get(&p.module)?;
     let cfg = picket_lookup::secrets::with_placeholders(&p.config).ok()?;
     let test = module.self_test(&cfg)?;
-    let cron = picket_lookup::selftest::parse_cron(&test.cron).ok()?;
+    let cron = picket_lookup::cron::parse_cron(&test.cron).ok()?;
     picket_lookup::cron::next_after(&cron, after)
 }
 

@@ -5,8 +5,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use picket_lookup::LookupModule;
-use picket_lookup::modules::dns::{self, Config};
+use picket_lookup_dns::{self as dns, Config};
+use picket_provider_sdk::lookup::LookupModule;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
@@ -23,8 +23,8 @@ fuzz_target!(|data: &[u8]| {
             assert!(!r.id.is_empty() && r.id.len() <= 32);
         }
         if let Some(t) = &cfg.self_test {
-            assert!(picket_lookup::selftest::parse_cron(&t.cron).is_ok());
-            assert!(picket_lookup::check_name(&t.name).is_some());
+            assert!(picket_provider_sdk::cron::parse_cron(&t.cron).is_ok());
+            assert!(picket_provider_sdk::lookup::check_name(&t.name).is_some());
         }
     }
     for p in dns::Module.presets() {

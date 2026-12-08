@@ -64,7 +64,7 @@ fn module_defaults(modules: &crate::modules::Catalogues, module: &str) -> Value 
     {
         for (k, p) in props {
             // A `dns` provider's transport follows its group's members (#11): not a default.
-            if module == picket_lookup::modules::dns::ID && k == "transport" {
+            if module == picket_lookup_dns::ID && k == "transport" {
                 continue;
             }
             if let Some(d) = p.get("default") {

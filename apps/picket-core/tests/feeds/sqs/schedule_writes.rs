@@ -84,7 +84,7 @@ async fn a_failed_trigger_edit_schedule_write_retries_and_survives_restart() {
         dir,
         init,
         picket_core::run::StartOptions {
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(&srv),
             release_dir: "/nonexistent/picket-core/edge".into(),
             time: Some(time.clone()),
             ..Default::default()
@@ -172,7 +172,7 @@ async fn a_failed_check_completion_schedule_write_retries_and_survives_restart()
         dir,
         init,
         picket_core::run::StartOptions {
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(&srv),
             release_dir: "/nonexistent/picket-core/edge".into(),
             time: Some(time.clone()),
             ..Default::default()
@@ -266,7 +266,7 @@ async fn a_trigger_edit_invalidates_stale_failed_check_schedule_retry() {
         dir,
         init,
         picket_core::run::StartOptions {
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(&srv),
             release_dir: "/nonexistent/picket-core/edge".into(),
             ..Default::default()
         },
@@ -330,7 +330,7 @@ async fn a_pending_trigger_edit_recovers_after_restart() {
         dir,
         init,
         picket_core::run::StartOptions {
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(&srv),
             release_dir: "/nonexistent/picket-core/edge".into(),
             time: Some(time.clone()),
             ..Default::default()
@@ -485,7 +485,7 @@ async fn an_unchecked_feed_added_before_restart_still_schedules_its_first_check(
         dir,
         init,
         picket_core::run::StartOptions {
-            feed_http: srv.http_options(),
+            feed_http: picket_download::testkit::http_options(&srv),
             release_dir: "/nonexistent/picket-core/edge".into(),
             time: Some(time.clone()),
             ..Default::default()

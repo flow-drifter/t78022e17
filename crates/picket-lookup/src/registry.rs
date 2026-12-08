@@ -1,7 +1,7 @@
-//! The module registry (providers.md §1). `build.rs` scans `src/modules/*/` and generates
-//! [`modules`]: one `pub mod <id>` per directory, `all()` (a boxed `Module::default()` each) and
-//! one constructor per module. [`Registry`] holds the constructors by id and builds a module only
-//! when something asks for it (#44).
+//! The module registry (providers.md §1). [`Registry`] holds each linked module's constructor and
+//! save-time config check by id, and builds a module only when something asks for it (#44). Core
+//! and the edge register their built-in modules from explicit lists
+//! ([`Registry::register_typed`]); a build adds its own with [`Registry::register`].
 //!
 //! **Sharing and release.** Every lookup provider of a module shares one instance: the registry
 //! keeps a [`Weak`] to it and hands out that instance while any holder (a provider's settings, a
@@ -14,29 +14,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::module::{LookupModule, Preset};
 use crate::secrets;
+use crate::{LookupModule, Preset};
 
-/// The generated module declarations and lists.
-pub mod modules {
-    include!(concat!(env!("OUT_DIR"), "/registry.rs"));
-}
-
-/// A module id goes into lane keys, pause scopes and API paths, so a linked module's id is 1 to
-/// 64 characters of `a-z`, `0-9` and `_`, as a bundled module's directory name is.
-pub fn check_module_id(id: &str) -> Result<(), String> {
-    if (1..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
-        Ok(())
-    } else {
-        Err(format!(
-            "module id {id:?} must be 1 to 64 characters of a-z, 0-9 and _"
-        ))
-    }
-}
+use picket_provider_sdk::check_module_id;
 
 /// Why a stored config doesn't fit its module. The message names the field or rule at fault;
 /// secret values are replaced by placeholders before checking, so none can appear in it.
@@ -112,22 +93,7 @@ impl std::fmt::Debug for Registry {
     }
 }
 
-impl Default for Registry {
-    fn default() -> Self {
-        Self::builtin()
-    }
-}
-
 impl Registry {
-    /// Every compiled-in module, none of them built yet.
-    pub fn builtin() -> Self {
-        let mut r = Self::empty();
-        for (id, make) in modules::FACTORIES {
-            r.put(id, Source::Make(Arc::new(*make)), Self::builtin_validator(id));
-        }
-        r
-    }
-
     /// An empty registry (tests add their own modules).
     pub fn empty() -> Self {
         Self {
@@ -140,23 +106,35 @@ impl Registry {
     #[cfg(any(test, feature = "testkit"))]
     pub fn insert(&mut self, module: Arc<dyn LookupModule>) {
         let id = module.id();
-        self.put(id, Source::Fixed(module), Self::builtin_validator(id));
+        self.put(id, Source::Fixed(module), Self::any_config());
     }
 
     /// Adds or replaces a module built by `make` when first asked for and shared while in use
     /// (tests with an instrumented module). `make` must build a module whose `id()` is `id`.
     #[cfg(any(test, feature = "testkit"))]
     pub fn insert_factory(&mut self, id: &'static str, make: ModuleFactory) {
-        self.put(id, Source::Make(make), Self::builtin_validator(id));
+        self.put(id, Source::Make(make), Self::any_config());
     }
 
-    fn builtin_validator(id: &'static str) -> ConfigValidator {
-        Arc::new(move |cfg| {
-            modules::check_config(id, cfg)
-                .transpose()
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        })
+    /// The validator of a module added for a test: only its secret references are checked.
+    #[cfg(any(test, feature = "testkit"))]
+    fn any_config() -> ConfigValidator {
+        Arc::new(|_| Ok(()))
+    }
+
+    /// Registers `M`, built with `M::default()` when first needed, under `id`; a stored config
+    /// is checked by deserialising it as `C` (the module's `Config`, with placeholders for its
+    /// secrets).
+    pub fn register_typed<M, C>(&mut self, id: &'static str) -> Result<(), String>
+    where
+        M: LookupModule + Default + 'static,
+        C: serde::de::DeserializeOwned,
+    {
+        self.register(
+            id,
+            Arc::new(|| Arc::new(M::default())),
+            Arc::new(|cfg| C::deserialize(cfg).map(|_| ()).map_err(|e| e.to_string())),
+        )
     }
 
     /// Register a lazily built provider with its save-time validator. The validator
@@ -212,9 +190,9 @@ impl Registry {
     }
 
     /// Checks a stored config (with `${secret:name}` references) against its module's `Config`,
-    /// for core's save path: references must be well formed, and the config must parse with
-    /// placeholder values in their place. A module added with the test-only `insert` that isn't
-    /// compiled in is only checked for its references.
+    /// for core's save path: references must be well formed, and the config must pass the
+    /// module's validator with placeholder values in their place. A module added with the
+    /// test-only `insert` is only checked for its references.
     pub fn validate_config(&self, id: &str, cfg: &serde_json::Value) -> Result<(), ConfigError> {
         let slot = self
             .modules
@@ -227,61 +205,61 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{CountedModule, ModuleCounters};
 
-    /// providers.md §1: the directory name is the module id, and ids are unique.
-    #[test]
-    fn ids_match_directories() {
-        let all = modules::all();
-        let ids: Vec<&str> = all.iter().map(|m| m.id()).collect();
-        assert_eq!(ids, modules::IDS);
-        assert!(ids.contains(&"http_json"));
-        assert!(ids.contains(&"dns"));
-        let r = Registry::builtin();
-        assert_eq!(r.ids().collect::<Vec<_>>(), modules::IDS);
+    fn counted() -> ModuleFactory {
+        CountedModule::factory(0, Arc::new(ModuleCounters::default()))
     }
 
     #[test]
     fn a_linked_module_id_is_checked() {
         let validate: ConfigValidator = Arc::new(|_| Ok(()));
-        let make: ModuleFactory = Arc::new(|| modules::all().remove(0).into());
         for bad in ["", "Upper", "with-dash", "dot.ted", "sp ace", "ü"] {
             let leaked: &'static str = Box::leak(bad.to_owned().into_boxed_str());
             let mut r = Registry::empty();
             assert!(
-                r.register(leaked, make.clone(), validate.clone()).is_err(),
+                r.register(leaked, counted(), validate.clone()).is_err(),
                 "{bad:?}"
             );
         }
-        assert!(check_module_id(&"a".repeat(65)).is_err());
-        assert!(check_module_id(&"a".repeat(64)).is_ok());
         let mut r = Registry::empty();
-        assert!(r.register("third_party_2", make, validate).is_ok());
+        assert!(r.register("third_party_2", counted(), validate.clone()).is_ok());
+        assert!(
+            r.register("third_party_2", counted(), validate).is_err(),
+            "a duplicate id"
+        );
     }
 
-    #[test]
-    fn config_schemas_are_objects() {
-        for m in modules::all() {
-            let s = m.config_schema();
-            assert!(s.as_object().is_some(), "{}", m.id());
-        }
-    }
-
+    /// A config is checked with placeholders for its secrets, by the module's validator.
     #[test]
     fn validate_with_secret_refs() {
-        let r = Registry::builtin();
-        let cfg = serde_json::json!({
-            "url": "https://api.example.net/v1/domain/{domain}?key=${secret:k}",
-            "headers": {"Authorization": "Bearer ${secret:am_rt}"},
-            "verdict": {"path": "$.risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}
-        });
-        r.validate_config("http_json", &cfg).unwrap();
-        let bad = serde_json::json!({"url": "https://x/{domain}", "verdict": {"path": "x"}});
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Config {
+            #[expect(dead_code, reason = "only deserialised")]
+            key: String,
+        }
+        let mut r = Registry::empty();
+        r.register(
+            "counted",
+            counted(),
+            Arc::new(|cfg| Config::deserialize(cfg).map(|_| ()).map_err(|e| e.to_string())),
+        )
+        .unwrap();
+        r.validate_config("counted", &serde_json::json!({"key": "${secret:k}"}))
+            .unwrap();
         assert!(matches!(
-            r.validate_config("http_json", &bad),
+            r.validate_config("counted", &serde_json::json!({"key": "${secret:}"})),
+            Err(ConfigError::Secret(_))
+        ));
+        assert!(matches!(
+            r.validate_config("counted", &serde_json::json!({"other": 1})),
             Err(ConfigError::Invalid(_))
         ));
         assert!(matches!(
-            r.validate_config("nope", &cfg),
+            r.validate_config("nope", &serde_json::json!({})),
             Err(ConfigError::UnknownModule(_))
         ));
     }
@@ -290,36 +268,28 @@ mod tests {
     /// holder, and built again on the next request.
     #[test]
     fn modules_are_built_on_demand_shared_and_released() {
-        let r = Registry::builtin();
-        for id in modules::IDS {
-            assert!(!r.is_live(id), "{id} built at startup");
-            assert!(r.contains(id));
-        }
-        let a = r.get("dns").unwrap();
-        let b = r.clone().get("dns").unwrap();
-        assert!(
-            Arc::ptr_eq(&a, &b),
-            "one instance per module, also through a clone"
-        );
-        assert!(r.is_live("dns") && !r.is_live("http_json"));
-        drop((a, b));
-        assert!(!r.is_live("dns"), "released after its last holder");
-
-        let counters = Arc::new(crate::testkit::ModuleCounters::default());
+        let counters = Arc::new(ModuleCounters::default());
         let mut r = Registry::empty();
-        r.insert_factory(
+        r.register(
             "counted",
-            crate::testkit::CountedModule::factory(1 << 20, Arc::clone(&counters)),
-        );
+            CountedModule::factory(1 << 20, Arc::clone(&counters)),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
         assert!(r.contains("counted") && !r.is_live("counted"));
         assert_eq!(counters.get(), (0, 0));
         let one = r.get("counted").unwrap();
-        let two = r.get("counted").unwrap();
+        let two = r.clone().get("counted").unwrap();
+        assert!(
+            Arc::ptr_eq(&one, &two),
+            "one instance per module, also through a clone"
+        );
         assert_eq!(counters.get(), (1, 0));
         drop(one);
         assert_eq!(counters.get(), (1, 0), "still held");
         drop(two);
         assert_eq!(counters.get(), (1, 1));
+        assert!(!r.is_live("counted"), "released after its last holder");
         let again = r.get("counted").unwrap();
         assert_eq!(counters.get(), (2, 1), "built again after release");
         drop(again);

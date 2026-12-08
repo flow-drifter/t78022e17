@@ -1,5 +1,6 @@
 //! Provider catalogues selected when starting a core.
 pub mod download;
+pub mod lookup;
 
 use std::sync::{Arc, OnceLock};
 
@@ -21,7 +22,7 @@ impl Default for Catalogues {
         DEFAULT
             .get_or_init(|| Catalogues {
                 downloads: Arc::new(download::builtin().clone()),
-                lookups: Arc::new(picket_lookup::Registry::builtin()),
+                lookups: Arc::new(lookup::builtin()),
             })
             .clone()
     }

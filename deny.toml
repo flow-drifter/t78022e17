@@ -29,8 +29,9 @@ allow = [
     "BSL-1.0",
 ]
 confidence-threshold = 0.93
-# The workspace crates have no licence (publish = false): not checked.
-private = { ignore = true }
+# The workspace crates have no licence (publish = false, or only to the private `picket` registry:
+# picket-provider-sdk, which CI packages): not checked.
+private = { ignore = true, registries = ["picket"] }
 
 [bans]
 multiple-versions = "deny"
@@ -43,6 +44,29 @@ deny = [
     # through optional features of hickory-proto, quinn-proto and rustls-webpki, but is never linked.
     { crate = "ring", reason = "security.md §1: aws-lc-rs is the only crypto provider" },
     { crate = "openssl-sys", reason = "security.md §1: TLS is rustls on aws-lc-rs, compiled in" },
+    # #323: picket-provider-sdk and the module crates under providers/ depend on no host crate, so a
+    # module builds and tests with the SDK alone. Each host crate names the crates that may depend
+    # on it directly; the SDK and the module crates are on no list (`dns` keeps picket-wire).
+    { crate = "picket-download", wrappers = ["picket-core"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-lookup", wrappers = ["picket-core", "picket-edge"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-proxy", wrappers = ["picket-core", "picket-download", "picket-edge"], reason = "#323: host crate; modules never see a proxy" },
+    { crate = "picket-api", wrappers = [
+        "picket-bundle",
+        "picket-core",
+        "picket-download",
+        "picket-edge",
+        "picket-edge-helper",
+        "picket-edge-update",
+        "picket-lookup",
+        "picket-rules",
+        "picket-schedule",
+        "picket-wire",
+    ], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-rules", wrappers = ["picket-bundle", "picket-core", "picket-edge"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-schedule", wrappers = ["picket-core"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-core", wrappers = ["picket-core"], reason = "#323: the core application" },
+    { crate = "picket-edge", wrappers = ["picket-core", "picket-edge"], reason = "#323: the edge application" },
+    { crate = "picket-wire", wrappers = ["picket-bundle", "picket-core", "picket-edge", "picket-lookup-dns"], reason = "#323: host crate; only the dns module's answer checks use it" },
 ]
 # Duplicates we can't remove without changing a dependency; each names the older version.
 skip = [

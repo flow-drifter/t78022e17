@@ -7,9 +7,9 @@ use std::sync::LazyLock;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 use libfuzzer_sys::fuzz_target;
-use picket_lookup::modules::http_json::{Config, interpret};
-use picket_lookup::{HttpResponse, LookupError, Verdict};
 use picket_lookup_fuzz::split;
+use picket_lookup_http_json::{Config, interpret};
+use picket_provider_sdk::lookup::{HttpResponse, LookupError, Verdict};
 use serde_json::json;
 
 static CONFIGS: LazyLock<Vec<Config>> = LazyLock::new(|| {

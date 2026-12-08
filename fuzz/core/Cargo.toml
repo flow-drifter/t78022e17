@@ -18,6 +18,7 @@ serde = "1.0"
 tempfile = "3"
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 picket-api = { path = "../../crates/picket-api" }
+picket-provider-sdk = { path = "../../crates/picket-provider-sdk" }
 http = "1.5"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 tokio = { version = "1", features = ["rt", "io-util", "time"] }

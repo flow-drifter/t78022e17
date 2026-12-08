@@ -25,7 +25,10 @@ See [edge activation](docs/edge-activation.md) for staged updates, recovery and 
 | `crates/picket-wire` | DNS on hickory-proto: query checks, answer scrub and facts, cache-hit serving, reply and query writers |
 | `crates/picket-rules` | Normalisation, format parsers, rule classifier, AdGuard semantics |
 | `crates/picket-bundle` | Bundle format writer (core) and reader/matcher (edge) |
-| `crates/picket-lookup` | Lookup module trait, `LookupClient`, built-in lookup modules (`src/modules/<id>/`) |
+| `crates/picket-provider-sdk` | The module contract: download and lookup module traits, their contexts, helpers and `testkit` |
+| `crates/picket-download` | Download modules' HTTP transport and registry |
+| `crates/picket-lookup` | Lookup module registry, `LookupClient`, self-tests, cron |
+| `providers/download/<id>`, `providers/lookup/<id>` | The built-in modules, one crate each, depending on the SDK (`dns` also on `picket-wire`) |
 | `crates/picket-api` | Serde types for every interface |
 | `crates/picket-schedule` | The `dynamic` feed scheduler's learner and its backtests (core re-exports them) |
 | `apps/picket-edge` | The edge service and CLI |
@@ -36,7 +39,7 @@ See [edge activation](docs/edge-activation.md) for staged updates, recovery and 
 | `browser-extension/` | Browser extension (Brave, Firefox) |
 | `packaging/` | Packaging inputs: systemd units, Debian maintainer scripts, firmware minimums, Docker file |
 | `fixtures/` | Recorded feeds, upstream answers, golden bundles |
-| `build-support/` | Code the build scripts share (module registry scan, release public keys) |
+| `build-support/` | Code the build scripts share (firmware minimums, release public keys) |
 
 ## Reaching core through NAT or a port forward (containers, WSL)
 

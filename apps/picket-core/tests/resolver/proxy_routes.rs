@@ -19,8 +19,8 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
-use picket_core::modules::download::testkit::{Reply, TestServer};
 use picket_lookup::{AsyncOptions, AsyncResult};
+use picket_provider_sdk::testkit::{Reply, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -128,7 +128,7 @@ async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
     let lists = TestServer::start(&["lists.example", "other.example"], |_| Reply::ok("a.example\n")).await;
     let (member, member_ca) = doh("resolver.example").await;
     let socks = Proxy::start(Kind::Socks5).await;
-    let mut feed_http = lists.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&lists);
     // Only the group's member can say where the lists are.
     feed_http.resolve.clear();
     feed_http.test_dns_port = lists.addr.port();
@@ -473,7 +473,7 @@ async fn an_http_provider_tunnels_through_its_own_proxy_by_name() {
     let api = TestServer::start(&["api.example"], |_| Reply::ok(r#"{"risk": 9}"#)).await;
     let http = Proxy::start(Kind::Http).await;
     http.require_basic("api-user", "pw-1");
-    let mut feed_http = api.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&api);
     // Core has no address for the API: only the proxy can reach it, by name.
     feed_http.resolve.clear();
     let c = common::start_core_with(
@@ -589,7 +589,7 @@ async fn an_http_provider_tunnels_through_its_own_proxy_by_name() {
 async fn a_feed_providers_proxy_that_cant_be_reached_raises_proxy_unreachable() {
     let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
     let relay = Proxy::start(Kind::Http).await;
-    let mut feed_http = lists.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&lists);
     // Only the proxy can reach the lists, by name.
     feed_http.resolve.clear();
     let c = common::start_core_with(
@@ -645,7 +645,7 @@ async fn a_feed_providers_proxy_that_cant_be_reached_raises_proxy_unreachable() 
 async fn a_failed_proxy_unreachable_raise_is_retried_by_the_next_connection() {
     let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
     let relay = Proxy::start(Kind::Http).await;
-    let mut feed_http = lists.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&lists);
     feed_http.resolve.clear();
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
@@ -714,7 +714,7 @@ async fn a_direct_http_provider_resolves_through_its_dns_group() {
     let api = TestServer::start(&["api.example"], |_| Reply::ok(r#"{"risk": 9}"#)).await;
     let (member, member_ca) = doh("names.example").await;
     let socks = Proxy::start(Kind::Socks5).await;
-    let mut feed_http = api.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&api);
     feed_http.resolve.clear();
     feed_http.test_dns_port = api.addr.port();
     let c = common::start_core_with(
@@ -817,7 +817,7 @@ async fn cores_resolver_dials_its_group_through_an_mtls_tunnel() {
     let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
     let (member, member_ca) = doh("resolver.example").await;
     let relay = TestRelay::start(member.addr).await;
-    let mut feed_http = lists.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&lists);
     feed_http.resolve.clear();
     feed_http.test_dns_port = lists.addr.port();
     let c = common::start_core_with(
@@ -887,7 +887,7 @@ async fn an_mtls_relay_that_refuses_the_client_certificate_raises_proxy_unreacha
     use picket_core::modules::download::testkit::TestRelay;
     let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
     let relay = TestRelay::start(lists.addr).await;
-    let mut feed_http = lists.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&lists);
     feed_http.resolve.clear();
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),

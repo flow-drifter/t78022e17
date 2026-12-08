@@ -1,7 +1,7 @@
-# cargo-fuzz targets for picket-lookup (README §2 Untrusted input: every decoder of untrusted input
-# is fuzzed): http_json response handling, JSONPath parsing and evaluation (json_match), comparison
-# parsing, Retry-After, dns configs and rules over arbitrary answers, and `${secret:…}` resolution
-# with redaction.
+# cargo-fuzz targets for the lookup modules and the SDK's secrets (README §2 Untrusted input: every
+# decoder of untrusted input is fuzzed): http_json response handling, JSONPath parsing and
+# evaluation (json_match), comparison parsing, Retry-After, dns configs and rules over arbitrary
+# answers, and `${secret:…}` resolution with redaction.
 # Its own workspace; the main workspace doesn't build it.
 #
 #   cargo +nightly fuzz run --fuzz-dir lookup http_json_response   (from fuzz/)
@@ -19,7 +19,9 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
-picket-lookup = { path = "../../crates/picket-lookup" }
+picket-provider-sdk = { path = "../../crates/picket-provider-sdk" }
+picket-lookup-dns = { path = "../../providers/lookup/dns" }
+picket-lookup-http-json = { path = "../../providers/lookup/http_json" }
 picket-wire = { path = "../../crates/picket-wire" }
 serde_json = "1"
 http = "1"

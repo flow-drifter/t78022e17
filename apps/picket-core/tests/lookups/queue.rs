@@ -386,7 +386,7 @@ async fn persisted_work_resumes_after_a_restart() {
         }
     };
     let module = by_name();
-    let mut r = Registry::builtin();
+    let mut r = picket_core::modules::lookup::builtin();
     r.insert(module.clone());
     state.lookups.set_registry(&state, r).await;
     let one = |sql: &'static str| {

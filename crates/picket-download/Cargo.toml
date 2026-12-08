@@ -1,6 +1,6 @@
 [package]
 name = "picket-download"
-description = "Provider contract, HTTP transport and staged downloads"
+description = "The host side of download modules: the HTTP transport and the module registry"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,51 +10,37 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# the module contract: DownloadModule, Ctx, staging, Req/Resp
+picket-provider-sdk.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
-bytes.workspace = true
-blake3.workspace = true
-flate2.workspace = true
 futures-util.workspace = true
-hex.workspace = true
 hickory-resolver.workspace = true
 http.workspace = true
-jiff.workspace = true
-percent-encoding.workspace = true
 picket-api = { workspace = true, features = ["roots"] }
 picket-proxy = { workspace = true, features = ["http-client"] }
-picket-lookup.workspace = true
-picket-rules.workspace = true
-picket-schedule.workspace = true
-rand.workspace = true
-regex.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha1.workspace = true
-sha2.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 tower = { workspace = true, features = ["filter"] }
-tracing.workspace = true
 url.workspace = true
+# the mTLS relay transport (#327): hyper's pooled client over the relay's TLS session
 hyper.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy"] }
-http-body-util = { workspace = true, optional = true }
-rcgen = { workspace = true, optional = true }
 tokio-rustls.workspace = true
 
 [features]
-testkit = ["dep:http-body-util", "dep:rcgen", "picket-proxy/testkit"]
+# `testkit::http_options`: the host client against the SDK's test server; `TestRelay`.
+testkit = ["picket-provider-sdk/testkit", "picket-proxy/testkit"]
 
 [dev-dependencies]
-tempfile.workspace = true
+picket-provider-sdk = { workspace = true, features = ["testkit"] }
 picket-proxy = { workspace = true, features = ["http-client", "testkit"] }
 picket-api = { workspace = true, features = ["testkit"] }
-http-body-util.workspace = true
+base64.workspace = true
+bytes.workspace = true
 rcgen.workspace = true
