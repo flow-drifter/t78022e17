@@ -11,19 +11,20 @@ import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { ProxyEditor } from "./proxy-editor";
 
-/** One consumer of a proxy: a feed provider, an upstream group or a lookup provider (#66), by its page. */
+/** One consumer of a proxy: a feed provider, an SQS queue, an upstream group or a lookup provider (#66), by its page. */
 export interface ProxyUser {
-  kind: "feed_provider" | "upstream_group" | "lookup_provider";
+  kind: "feed_provider" | "sqs_queue" | "upstream_group" | "lookup_provider";
   id: string;
   name: string;
 }
 
-const USER_WORD: Record<ProxyUser["kind"], string> = { feed_provider: "Feed provider", upstream_group: "Upstream group", lookup_provider: "Lookup provider" };
+const USER_WORD: Record<ProxyUser["kind"], string> = { feed_provider: "Feed provider", sqs_queue: "SQS queue", upstream_group: "Upstream group", lookup_provider: "Lookup provider" };
 
 function UserLink({ u }: Readonly<{ u: ProxyUser }>) {
   const text = <SafeText>{u.name || u.id}</SafeText>;
   const cls = "underline underline-offset-2";
   if (u.kind === "feed_provider") return <Link to="/feed-providers/$providerId" params={{ providerId: u.id }} className={cls}>{text}</Link>;
+  if (u.kind === "sqs_queue") return <Link to="/sqs-queues" className={cls}>{text}</Link>;
   if (u.kind === "upstream_group") return <Link to="/upstream-groups/$groupId" params={{ groupId: u.id }} className={cls}>{text}</Link>;
   return <Link to="/lookup-providers/$providerId" params={{ providerId: u.id }} className={cls}>{text}</Link>;
 }
@@ -72,30 +73,33 @@ function proxyColumns({ consumers, usageUnavailable, edit, remove, deleting }: P
 export function ProxiesPage() {
   const proxies = useEntities("proxies");
   const feeds = useEntities("feed-providers");
+  const queues = useEntities("sqs-queues");
   const groups = useEntities("upstream-groups");
   const lookups = useEntities("lookup-providers");
   const remove = useDeleteEntity("proxies");
   const [editor, setEditor] = React.useState<ProxyDef | "new" | null>(null);
   const columns = proxyColumns({
     consumers: (id) => {
-      if (!feeds.data || !groups.data || !lookups.data) return undefined;
+      if (!feeds.data || !queues.data || !groups.data || !lookups.data) return undefined;
       return [
         ...feeds.data.filter((p) => p.proxy === id).map((p): ProxyUser => ({ kind: "feed_provider", id: p.id ?? "", name: p.name ?? "" })),
+        ...queues.data.filter((q) => q.proxy === id).map((q): ProxyUser => ({ kind: "sqs_queue", id: q.id, name: q.name })),
         ...groups.data.filter((g) => g.proxy === id).map((g): ProxyUser => ({ kind: "upstream_group", id: g.id ?? "", name: g.name ?? "" })),
         // A `dns` provider's queries follow its servers' group: only an HTTP module's proxy counts.
         ...lookups.data.filter((l) => l.module !== "dns" && l.proxy === id).map((l): ProxyUser => ({ kind: "lookup_provider", id: l.id ?? "", name: l.name ?? "" })),
       ];
     },
-    usageUnavailable: feeds.isError || groups.isError || lookups.isError,
+    usageUnavailable: feeds.isError || queues.isError || groups.isError || lookups.isError,
     edit: setEditor,
     remove: remove.mutate,
     deleting: remove.isPending,
   });
   return (
     <>
-      <PageHeader title="Proxies" description="Shared proxies for feed downloads and SQS requests, upstream groups and lookup providers." actions={<Button onClick={() => setEditor("new")}><PlusIcon /> New proxy</Button>} />
+      <PageHeader title="Proxies" description="Shared proxies for feed downloads, SQS queues, upstream groups and lookup providers." actions={<Button onClick={() => setEditor("new")}><PlusIcon /> New proxy</Button>} />
       {remove.error && <ErrorState error={remove.error} />}
       {feeds.error && <ErrorState error={feeds.error} onRetry={() => void feeds.refetch()} />}
+      {queues.error && <ErrorState error={queues.error} onRetry={() => void queues.refetch()} />}
       {groups.error && <ErrorState error={groups.error} onRetry={() => void groups.refetch()} />}
       {lookups.error && <ErrorState error={lookups.error} onRetry={() => void lookups.refetch()} />}
       {proxies.error && <ErrorState error={proxies.error} onRetry={() => void proxies.refetch()} />}

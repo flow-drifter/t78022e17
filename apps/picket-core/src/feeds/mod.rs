@@ -113,10 +113,15 @@ struct ProviderGenerations {
     trigger: i64,
 }
 
+/// The feed definitions with their durable generations: the providers' and the SQS queues'.
+type FeedConfig = (
+    crate::config::model::Model,
+    HashMap<String, ProviderGenerations>,
+    HashMap<String, i64>,
+);
+
 /// Pair definitions with their durable generations in a single read transaction.
-async fn feed_config(
-    state: &SharedState,
-) -> anyhow::Result<(crate::config::model::Model, HashMap<String, ProviderGenerations>)> {
+async fn feed_config(state: &SharedState) -> anyhow::Result<FeedConfig> {
     let modules = state.config.modules.clone();
     state
         .db
@@ -124,7 +129,11 @@ async fn feed_config(
             let tx = db.unchecked_transaction()?;
             let kind = crate::config::EntityKind::Feed;
             let model = crate::config::store::load_selected(&tx, Some(kind), &modules)?;
-            Ok((model, provider_generations(&tx)?))
+            let mut queues = tx.prepare("SELECT queue_id, gen FROM sqs_queue_state")?;
+            let queues = queues
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((model, provider_generations(&tx)?, queues))
         })
         .await
 }
@@ -469,6 +478,8 @@ impl ProviderRt {
 struct Inner {
     feeds: HashMap<String, FeedRt>,
     providers: HashMap<String, ProviderRt>,
+    /// The SQS queues with their poll generations (`sqs_queue_state.gen`), as last reloaded.
+    sqs_queues: HashMap<String, (crate::config::model::SqsQueueDef, i64)>,
     /// Pause scope ([`Registry::pause_scope`]) → no check of a provider in it starts until then
     /// (providers.md §2).
     pauses: HashMap<String, Timestamp>,
@@ -487,7 +498,9 @@ pub struct Feeds {
     http_opts: HttpOptions,
     transport: Option<Arc<dyn crate::modules::DownloadTransport>>,
     http: Mutex<Option<(Option<ResolverGroup>, Http)>>,
-    provider_pools: Mutex<HashMap<String, proxy::ProviderPools>>,
+    provider_pools: Mutex<HashMap<String, proxy::ProviderPool>>,
+    /// The SQS queues' HTTP clients, by queue ([`proxy`]).
+    queue_pools: Mutex<HashMap<String, (Arc<proxy::QueueRoute>, Http)>>,
     inner: Mutex<Inner>,
     pub(crate) claims: Arc<crate::queues::Claims<String>>,
     checked: Notify,
@@ -554,6 +567,7 @@ impl Feeds {
             transport,
             http: Mutex::new(None),
             provider_pools: Mutex::default(),
+            queue_pools: Mutex::default(),
             inner: Mutex::new(Inner::default()),
             claims: Default::default(),
             checked: Notify::new(),
@@ -2016,7 +2030,7 @@ impl Feeds {
     }
 
     async fn apply_reload(&self, state: &SharedState) {
-        let (model, gens) = match feed_config(state).await {
+        let (model, gens, queue_gens) = match feed_config(state).await {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(error = %e, "cannot reload feeds");
@@ -2054,9 +2068,13 @@ impl Feeds {
         let mut retargeted: Vec<String> = Vec::new();
         let mut touched: Vec<String> = Vec::new();
         let mut trigger_edits: Vec<String> = Vec::new();
-        // Providers whose `sqs` task stops for good: their trigger state ends (and why).
-        let mut left_sqs: Vec<(String, &'static str)> = Vec::new();
         self.with(|i| {
+            // A queue without a poll generation has no state row yet: it isn't polled.
+            i.sqs_queues = model
+                .sqs_queues
+                .iter()
+                .filter_map(|(id, q)| Some((id.clone(), (q.clone(), *queue_gens.get(id)?))))
+                .collect();
             // Providers.
             let gone: Vec<String> = i
                 .providers
@@ -2148,25 +2166,12 @@ impl Feeds {
                             // `trigger_edited` below (feed-scheduling.md §5), so live and stored
                             // schedules stay in sync if the database write fails.
                             trigger_edits.push(id.clone());
-                            if matches!(old.trigger, Trigger::Sqs { .. })
-                                && !matches!(def.trigger, Trigger::Sqs { .. })
-                            {
-                                left_sqs.push((id.clone(), "trigger changed"));
-                            }
                         }
                         if !old.enabled && def.enabled {
                             edit = true;
                         }
                         if old.enabled && !def.enabled {
                             providers_disabled.push(id.clone());
-                            // Its task stops: the trigger state ends as on a trigger change, so
-                            // enabling it again starts no streak where this one left off
-                            // (feed-scheduling.md §7).
-                            if matches!(old.trigger, Trigger::Sqs { .. })
-                                && !left_sqs.iter().any(|(p, _)| p == id)
-                            {
-                                left_sqs.push((id.clone(), "feed provider disabled"));
-                            }
                         }
                         if edit {
                             p.edited();
@@ -2268,9 +2273,9 @@ impl Feeds {
         for (feed, run) in start_purges {
             queue_purge(state, &feed, run);
         }
-        // The SQS tasks follow the definitions first: a task stopped here is cancelled before the
-        // alerts below resolve and its trigger state ends, so a result of a request it still had
-        // in flight writes nothing after that (`sqs::record`).
+        // The SQS tasks follow the definitions: a queue no longer polled has its task cancelled
+        // before its alert resolves and its state ends, so a result of a request it still had in
+        // flight writes nothing after that (`sqs::record`).
         sqs::sync(state).await;
         let mut resolve: Vec<(String, &'static str)> = Vec::new();
         for id in &removed {
@@ -2290,17 +2295,7 @@ impl Feeds {
             } else {
                 "feed provider disabled"
             };
-            for kind in [
-                "feed_provider_down",
-                "feed_provider_trigger_down",
-                "feed_provider_listing_incomplete",
-            ] {
-                // A provider whose `sqs` task stops has its trigger alert resolved below, in the
-                // transaction that ends its receive streak: resolved here first, a reader could
-                // see the alert resolved and the streak still running.
-                if kind == "feed_provider_trigger_down" && left_sqs.iter().any(|(l, _)| l == p) {
-                    continue;
-                }
+            for kind in ["feed_provider_down", "feed_provider_listing_incomplete"] {
                 resolve.push((format!("{kind}:{p}"), by));
             }
             for f in model
@@ -2333,16 +2328,6 @@ impl Feeds {
         stale::resolve_retargeted(state).await;
         for p in &touched {
             self.recompute_due(p);
-        }
-        if let Ok(mut pools) = self.provider_pools.lock() {
-            for (id, _) in &left_sqs {
-                if let Some(pool) = pools.get_mut(id) {
-                    pool.forget_sqs();
-                }
-            }
-        }
-        for (p, by) in &left_sqs {
-            sqs::trigger_left(state, p, by).await;
         }
         for p in &trigger_edits {
             if let Err(e) = self.trigger_edited(state, p).await {

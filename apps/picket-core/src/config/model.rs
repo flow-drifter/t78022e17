@@ -38,6 +38,7 @@ pub struct Model {
     /// (`config::networks::builtins`) and are never stored.
     pub networks: BTreeMap<String, NetworkDef>,
     pub proxies: BTreeMap<String, ProxyDef>,
+    pub sqs_queues: BTreeMap<String, SqsQueueDef>,
     pub trust_stores: BTreeMap<String, TrustStoreDef>,
     pub upstreams: BTreeMap<String, UpstreamDef>,
     pub upstream_groups: BTreeMap<String, UpstreamGroupDef>,
@@ -868,22 +869,70 @@ pub enum Trigger {
         #[serde(default = "two_minutes")]
         min_interval: DurationStr,
     },
-    /// When a message arrives on an AWS SQS queue, and at least every `backstop`
-    /// (feed-scheduling.md §7). The secret access key takes only a `${secret:name}` reference;
-    /// the access key id, an identifier rather than a credential, is typed or a reference.
+    /// When a message on an SQS queue (an `sqs_queues` object) matches, and at least every
+    /// `backstop` (feed-scheduling.md §7). Several providers may subscribe to one queue; core
+    /// reads it once.
     Sqs {
-        /// `https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>`.
-        queue_url: String,
-        /// An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue
-        /// only: 16 to 128 letters and digits, or `${secret:name}`.
-        access_key_id: String,
-        /// `${secret:name}`.
-        secret_access_key: String,
+        /// The `sqs_queues` object's id.
+        queue: String,
+        /// Conditions on the message body, all of which must hold for a message to nudge this
+        /// provider (each `{path, is}`: a JSONPath query and an optional comparison, as
+        /// `http_json` verdicts take). An SNS notification's `Message` is matched in place of its
+        /// envelope. Empty: every message nudges it, one whose body isn't JSON included.
+        #[serde(rename = "match", default, skip_serializing_if = "Vec::is_empty")]
+        conditions: Vec<SqsMatch>,
         #[serde(default = "one_hour")]
         backstop: DurationStr,
         #[serde(default = "two_minutes")]
         min_interval: DurationStr,
     },
+}
+
+/// One condition of an `sqs` trigger's `match`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SqsMatch {
+    /// A JSONPath query into the message body (`$.list`).
+    pub path: String,
+    /// A comparison a selected value must pass (`== "malware"`, `>= 3`); omit to need only
+    /// that the path selects something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is: Option<String>,
+}
+
+/// An AWS SQS queue that feed providers subscribe to (feed-scheduling.md §7): core long-polls it
+/// once, whatever the number of subscribers. The secret access key takes only a
+/// `${secret:name}` reference; the access key id, an identifier rather than a credential, is
+/// typed or a reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SqsQueueDef {
+    pub id: String,
+    pub name: String,
+    /// `https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>`.
+    pub queue_url: String,
+    /// An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue
+    /// only: 16 to 128 letters and digits, or `${secret:name}`.
+    pub access_key_id: String,
+    /// `${secret:name}`.
+    pub secret_access_key: String,
+    /// The proxy its requests go through (no direct fallback). Omit for direct HTTPS. SQS keeps
+    /// the public roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+}
+
+impl SqsQueueDef {
+    /// Secret names its AWS keys reference.
+    pub fn secret_refs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in [&self.access_key_id, &self.secret_access_key] {
+            collect_secret_refs(&Value::String(v.clone()), &mut out);
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 fn two_minutes() -> DurationStr {
@@ -969,13 +1018,14 @@ impl FileSelect {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FeedProviderDef {
-    /// Shared proxy route for downloads and SQS operations. Omit for direct HTTPS.
+    /// Shared proxy route for downloads. Omit for direct HTTPS. An `sqs` trigger's requests take
+    /// its queue's proxy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     /// The trust store this provider's downloads are checked against (its certificates, beside
     /// Mozilla's roots unless the store turns those off), through its proxy's tunnel when it has
-    /// one (SQS keeps the public roots; an HTTPS proxy's own certificate is checked against the
-    /// proxy's trust store). Omit for the public roots (Mozilla's list).
+    /// one (an HTTPS proxy's own certificate is checked against the proxy's trust store). Omit for
+    /// the public roots (Mozilla's list).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
     pub id: String,
@@ -1027,17 +1077,18 @@ impl Default for FeedProviderDef {
 }
 
 impl FeedProviderDef {
-    /// Secret names referenced as `${secret:name}` in the config and the trigger (`github`'s
-    /// `token`, an `http` header, an `sqs` trigger's AWS keys; providers.md §2).
+    /// Secret names referenced as `${secret:name}` in the config (`github`'s `token`, an `http`
+    /// header; providers.md §2). An `sqs` trigger's AWS keys are its queue's.
     pub fn secret_refs(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        collect_secret_refs(&self.config, &mut out);
-        if let Ok(t) = serde_json::to_value(&self.trigger) {
-            collect_secret_refs(&t, &mut out);
+        secret_refs_in(&self.config)
+    }
+
+    /// The queue an `sqs` trigger subscribes to.
+    pub fn sqs_queue(&self) -> Option<&str> {
+        match &self.trigger {
+            Trigger::Sqs { queue, .. } => Some(queue),
+            Trigger::Dynamic { .. } | Trigger::Cron { .. } => None,
         }
-        out.sort();
-        out.dedup();
-        out
     }
 
     /// The `match` patterns of `files` (the hint `check()` gets).
@@ -1463,6 +1514,7 @@ pub enum EntityKind {
     Upstream,
     UpstreamGroup,
     Proxy,
+    SqsQueue,
     TrustStore,
     Network,
     ForwardZone,
@@ -1484,6 +1536,7 @@ impl EntityKind {
             Self::Profile => "profile",
             Self::Upstream => "upstream",
             Self::Proxy => "proxy",
+            Self::SqsQueue => "sqs_queue",
             Self::TrustStore => "trust_store",
             Self::Network => "network",
             Self::UpstreamGroup => "upstream_group",
@@ -1506,6 +1559,7 @@ impl EntityKind {
             "profile" => Some(Self::Profile),
             "upstream" => Some(Self::Upstream),
             "proxy" => Some(Self::Proxy),
+            "sqs_queue" => Some(Self::SqsQueue),
             "trust_store" => Some(Self::TrustStore),
             "network" => Some(Self::Network),
             "upstream_group" => Some(Self::UpstreamGroup),
@@ -1533,6 +1587,7 @@ impl EntityKind {
             | Self::Profile
             | Self::Upstream
             | Self::Proxy
+            | Self::SqsQueue
             | Self::TrustStore
             | Self::Network
             | Self::UpstreamGroup
@@ -1557,6 +1612,7 @@ impl EntityKind {
             | Self::Profile
             | Self::Upstream
             | Self::Proxy
+            | Self::SqsQueue
             | Self::TrustStore
             | Self::Network
             | Self::UpstreamGroup
@@ -1580,6 +1636,7 @@ impl Model {
             // A group preset's members are the group's, not entities of their own.
             EntityKind::Upstream => self.upstreams.values().filter(|u| u.owner.is_none()).count(),
             EntityKind::Proxy => self.proxies.len(),
+            EntityKind::SqsQueue => self.sqs_queues.len(),
             EntityKind::TrustStore => self.trust_stores.len(),
             // The admin's networks; the built-in ones aren't counted against the cap.
             EntityKind::Network => self.networks.len(),
@@ -1603,6 +1660,7 @@ impl Model {
             EntityKind::Profile => serde_json::to_value(self.profiles.get(id)?),
             EntityKind::Upstream => serde_json::to_value(self.upstreams.get(id)?),
             EntityKind::Proxy => serde_json::to_value(self.proxies.get(id)?),
+            EntityKind::SqsQueue => serde_json::to_value(self.sqs_queues.get(id)?),
             EntityKind::TrustStore => serde_json::to_value(self.trust_stores.get(id)?),
             EntityKind::Network => serde_json::to_value(super::networks::get(self, id)?),
             EntityKind::UpstreamGroup => serde_json::to_value(self.upstream_groups.get(id)?),
@@ -1701,26 +1759,40 @@ mod tests {
             serde_json::from_str(r#"{"kind": "cron", "cron": "17 */6 * * *", "jitter": "5m"}"#).unwrap();
         assert!(matches!(s, Trigger::Cron { .. }));
         let q: Trigger = serde_json::from_str(
-            r#"{"kind": "sqs", "queue_url": "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
-                "access_key_id": "${secret:aws_id}", "secret_access_key": "${secret:aws_key}"}"#,
+            r#"{"kind": "sqs", "queue": "lists", "match": [{"path": "$.list", "is": "== \"a\""}, {"path": "$.v"}]}"#,
         )
         .unwrap();
         match &q {
             Trigger::Sqs {
+                queue,
+                conditions,
                 backstop,
                 min_interval,
-                ..
             } => {
+                assert_eq!(queue, "lists");
+                assert_eq!(conditions.len(), 2);
+                assert_eq!(conditions[1].is, None);
                 assert_eq!((backstop.as_secs(), min_interval.as_secs()), (3600, 120));
             }
             _ => panic!(),
         }
+        assert!(
+            serde_json::from_str::<Trigger>(r#"{"kind": "sqs", "queue": "q", "queue_url": "x"}"#).is_err(),
+            "the queue's own fields aren't the trigger's"
+        );
         let p = FeedProviderDef {
             trigger: q,
             config: serde_json::json!({"token": "${secret:gh}"}),
             ..Default::default()
         };
-        assert_eq!(p.secret_refs(), vec!["aws_id", "aws_key", "gh"]);
+        assert_eq!(p.secret_refs(), vec!["gh"]);
+        assert_eq!(p.sqs_queue(), Some("lists"));
+        let queue: SqsQueueDef = serde_json::from_str(
+            r#"{"id": "lists", "name": "Lists", "queue_url": "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
+                "access_key_id": "${secret:aws_id}", "secret_access_key": "${secret:aws_key}"}"#,
+        )
+        .unwrap();
+        assert_eq!(queue.secret_refs(), vec!["aws_id", "aws_key"]);
     }
 
     #[test]
@@ -1749,6 +1821,7 @@ mod tests {
             EntityKind::Profile,
             EntityKind::Upstream,
             EntityKind::Proxy,
+            EntityKind::SqsQueue,
             EntityKind::TrustStore,
             EntityKind::Network,
             EntityKind::UpstreamGroup,

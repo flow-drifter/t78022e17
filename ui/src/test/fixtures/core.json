@@ -2668,6 +2668,10 @@
   "items": [],
   "next_cursor": null
  },
+ "/sqs-queues": {
+  "items": [],
+  "next_cursor": null
+ },
  "/trust-stores": {
   "items": [],
   "next_cursor": null

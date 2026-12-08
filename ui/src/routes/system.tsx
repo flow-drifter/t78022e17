@@ -1,4 +1,4 @@
-import { RouteIcon, CpuIcon, HistoryIcon, KeyRoundIcon, ListOrderedIcon } from "lucide-react";
+import { RouteIcon, CpuIcon, InboxIcon, HistoryIcon, KeyRoundIcon, ListOrderedIcon } from "lucide-react";
 import { parseInvestigationSearch } from "@/lib/time-range";
 import type { NavEntry } from "@/nav/types";
 import { page } from "./route";
@@ -11,6 +11,7 @@ export const routes = [
     window: s.window === "1h" || s.window === "6h" || s.window === "24h" || s.window === "72h" ? s.window : undefined,
   })),
   page("/proxies", () => import("@/features/proxies/proxies-page"), "ProxiesPage"),
+  page("/sqs-queues", () => import("@/features/sqs-queues/sqs-queues-page"), "SqsQueuesPage"),
   page("/secrets", () => import("@/features/secrets/secrets-page"), "SecretsPage"),
   page("/history", () => import("@/features/history/history-page"), "HistoryPage"),
 ];
@@ -20,5 +21,6 @@ export const nav: NavEntry[] = [
   { group: "system", order: 12, to: "/system/queues", label: "Queues", icon: ListOrderedIcon },
   { group: "system", order: 15, to: "/secrets", label: "Secrets", icon: KeyRoundIcon },
   { group: "system", order: 16, to: "/proxies", label: "Proxies", icon: RouteIcon },
+  { group: "system", order: 17, to: "/sqs-queues", label: "SQS queues", icon: InboxIcon },
   { group: "system", order: 40, to: "/history", label: "History", icon: HistoryIcon },
 ];

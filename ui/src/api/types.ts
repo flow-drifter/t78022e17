@@ -46,6 +46,10 @@ export type PendingEdge = S["PendingEdge"];
 export type PresetView = S["PresetView"];
 export type PresetPending = S["Pending"];
 export type ProxyDef = S["ProxyDef"];
+/** An SQS queue feed providers subscribe to (#322). */
+export type SqsQueueDef = S["SqsQueueDef"];
+/** An SQS queue's subscribers, counts, errors and alert. */
+export type QueueStatus = S["QueueStatus"];
 /** A named set of address ranges and MAC addresses (decision record 0220, "Networks"); `system`: built in, read-only. */
 export type NetworkDef = S["NetworkDef"];
 /** One entry of a list of networks and client entries: `{network}` or `{client}`. */

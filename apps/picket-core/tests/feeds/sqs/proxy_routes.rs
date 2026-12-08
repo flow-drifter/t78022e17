@@ -1,5 +1,5 @@
-//! Downloads and queue operations through a provider's proxy route (#66): cutovers during a check
-//! or a secret read, and routes a replaced provider can't adopt.
+//! Downloads through a provider's proxy route and queue operations through a queue's (#66):
+//! cutovers during a check or a secret read, and routes a replaced queue can't adopt.
 
 use super::*;
 
@@ -69,7 +69,8 @@ async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() 
     c.stop.cancel();
 }
 
-/// Coalesce both provider edits into one reload while the direct poller is in receive backoff.
+/// Coalesce both queue edits into one reload while the direct poller is in receive backoff: the
+/// queue's new generation restarts its task, which receives at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_direct_sqs_poller_wakes_after_a_proxy_edit_is_reverted_between_reloads() {
     let (srv, queue, _) = servers().await;
@@ -95,14 +96,15 @@ async fn a_direct_sqs_poller_wakes_after_a_proxy_edit_is_reverted_between_reload
     )
     .await;
     snapshot.await;
-    edit_provider(&c, |p| p["proxy"] = json!("temporary")).await;
-    edit_provider(&c, |p| p["proxy"] = Value::Null).await;
+    edit_queue(&c, |q| q["proxy"] = json!("temporary")).await;
+    edit_queue(&c, |q| q["proxy"] = Value::Null).await;
     release.send(()).unwrap();
     reloaded(&c).await;
     queue.lock().unwrap().receive_fails = false;
     resume.send(()).unwrap();
 
-    // Manual time stays frozen. Only the route revision can interrupt the failed receive's backoff.
+    // Manual time stays frozen. Only the queue's new generation can interrupt the failed
+    // receive's backoff.
     wait_receives(&queue, 2).await;
     wait_until("the next direct receive clears the failure", || async {
         trigger_state(&c).await["receive_failing_since"].is_null()
@@ -286,11 +288,13 @@ async fn a_download_cannot_adopt_a_replacement_route_with_the_same_proxy_id() {
     }
 }
 
-/// Suspend a delete before its transport call. Commit a direct route that belongs to a
-/// replacement, then let the old poller finish before reload can cancel it.
+/// Suspend a delete before its transport call. Commit a queue that replaces it (another URL,
+/// the same one again, or the queue deleted and created again with identical settings), then let
+/// the old poller finish before reload can cancel it: it neither takes the replacement's route
+/// nor deletes its receipt.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_old_sqs_delete_cannot_adopt_a_replacement_providers_route() {
-    for replacement_queue in [None, Some(OTHER), Some(QUEUE)] {
+async fn an_old_sqs_delete_cannot_adopt_a_replacement_queues_route() {
+    for replacement_queue in [Some(OTHER), Some(QUEUE), None] {
         let (routed, queue, _) = servers().await;
         let direct = TestServer::start(&[SQS, LISTS], |_| Reply::status(503)).await;
         let (proxy, stop) = socks_fixture(routed.addr, None).await;
@@ -312,6 +316,9 @@ async fn an_old_sqs_delete_cannot_adopt_a_replacement_providers_route() {
             &json!({"id":"old","name":"old","address":proxy}),
         )
         .await;
+        let mut q_def = super::queue("q", QUEUE);
+        q_def["proxy"] = json!("old");
+        save_config(&c, Method::POST, "/sqs-queues", &q_def).await;
         let mut def = provider("1m", "1h");
         // Keep this provider free of child feeds so we can delete it through the API.
         def["exclude"] = json!(["response"]);
@@ -323,19 +330,21 @@ async fn an_old_sqs_delete_cannot_adopt_a_replacement_providers_route() {
         pending.await;
         reloaded(&c).await;
         let (read, publish) = pause_once(&c, PausePoint::ReloadRead);
-        def["proxy"] = Value::Null;
-        if let Some(queue) = replacement_queue {
-            def["trigger"]["queue_url"] = json!(OTHER);
-            save_config(&c, Method::PUT, "/feed-providers/q", &def).await;
+        if let Some(url) = replacement_queue {
+            q_def["proxy"] = Value::Null;
+            q_def["queue_url"] = json!(OTHER);
+            save_config(&c, Method::PUT, "/sqs-queues/q", &q_def).await;
             read.await;
-            if queue == QUEUE {
-                // Restore identical trigger settings while reload still holds the intermediate snapshot.
-                def["trigger"]["queue_url"] = json!(QUEUE);
-                save_config(&c, Method::PUT, "/feed-providers/q", &def).await;
+            if url == QUEUE {
+                // Restore the URL while reload still holds the intermediate snapshot.
+                q_def["queue_url"] = json!(QUEUE);
+                save_config(&c, Method::PUT, "/sqs-queues/q", &q_def).await;
             }
         } else {
             save_config(&c, Method::DELETE, "/feed-providers/q", &json!({})).await;
             read.await;
+            save_config(&c, Method::DELETE, "/sqs-queues/q", &json!({})).await;
+            save_config(&c, Method::POST, "/sqs-queues", &q_def).await;
             save_config(&c, Method::POST, "/feed-providers", &def).await;
         }
         let (exited, release) = pause_once(&c, PausePoint::TaskExited);
@@ -357,7 +366,7 @@ async fn an_old_sqs_delete_cannot_adopt_a_replacement_providers_route() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_direct_fallback() {
+async fn proxies_route_downloads_and_signed_queue_operations_without_direct_fallback() {
     const BLUE_QUEUE: &str = "https://sqs.us-east-1.amazonaws.com/123456789012/blue";
     let (red, red_queue, red_gate) = servers().await;
     let (blue, blue_queue, blue_gate) = servers_for(BLUE_QUEUE).await;
@@ -410,11 +419,14 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
     *red_gate.lock().unwrap() = Some(initial_release.clone());
     *blue_gate.lock().unwrap() = Some(initial_release.clone());
     for (id, route, queue) in [("q", "red", QUEUE), ("b", "blue", BLUE_QUEUE)] {
+        let mut q_def = super::queue(id, queue);
+        q_def["proxy"] = json!(route);
+        save_config(&c, Method::POST, "/sqs-queues", &q_def).await;
         let mut def = provider("1m", "1h");
         def["id"] = json!(id);
         def["name"] = json!(id);
         def["proxy"] = json!(route);
-        def["trigger"]["queue_url"] = json!(queue);
+        def["trigger"]["queue"] = json!(id);
         ui(&c, Method::POST, "/feed-providers")
             .json(&def)
             .send()
@@ -610,7 +622,10 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
         direct.seen().is_empty(),
         "traffic reached the direct DNS override"
     );
-    // With redelivery disabled, only the original pending receipt can finish this delete.
+    // The proxy edit restarts the queue's task, and pending deletes live in memory: the message
+    // comes back after its visibility timeout, is known by its id, and is deleted with its fresh
+    // receipt handle without nudging again.
+    let received = messages(&c).await;
     let (recovered, stop_recovered) = socks_fixture(red.addr, Some(("feed-reader", ROTATED))).await;
     ui(&c, Method::PUT, "/proxies/red")
         .json(&json!({"name":"red", "address":recovered, "authentication":{
@@ -620,8 +635,9 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
         .unwrap()
         .error_for_status()
         .unwrap();
+    red_queue.lock().unwrap().push("pending");
     wait_until(
-        "the original pending delete succeeds on the repaired route",
+        "the redelivered message is deleted on the repaired route",
         || async {
             red_queue
                 .lock()
@@ -632,10 +648,11 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
         },
     )
     .await;
-    wait_until("delete alert clears after the receipt is deleted", || async {
+    wait_until("delete streak ends", || async {
         trigger_state(&c).await["delete_failing_since"].is_null()
     })
     .await;
+    assert_eq!(messages(&c).await, received, "the redelivery isn't counted again");
     stop_recovered.await;
     stop_blue.await;
     c.stop.cancel();

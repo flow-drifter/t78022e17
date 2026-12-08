@@ -70,6 +70,7 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     q.lock().unwrap().push("dns");
     secrets(&c).await;
+    create_queue(&c).await;
     let (deleted, resume) = pause_once(&c, PausePoint::DeleteComplete);
     let response = ui(&c, Method::POST, "/feed-providers")
         .json(&provider("1m", "1h"))
@@ -170,22 +171,17 @@ async fn messages_nudge_once_are_deleted_after_the_nudge_and_redeliveries_are_ig
     .await;
     c.state.feeds.clear_last_check("q");
     wait_until("m4's check", || async { sqs_checks(&c).await == 2 }).await;
-    // The body is never stored; the trigger's state keeps counts and times.
-    let all: String = c
-        .state
-        .db
-        .read(|db| {
-            Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT trigger_state_json FROM feed_provider_state WHERE provider_id = 'q'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert!(!all.contains("SECRET-MESSAGE-BODY"), "{all}");
-    let st: Value = serde_json::from_str(&all).unwrap();
-    assert_eq!(st["messages"], 6, "{st}");
+    // The body is never stored; the queue's state keeps counts and times. A body that isn't
+    // JSON nudges a subscriber without `match`, and is counted unreadable.
+    let st = trigger_state(&c).await;
+    assert!(!st.to_string().contains("SECRET-MESSAGE-BODY"), "{st}");
+    assert_eq!(st["received"], 6, "{st}");
+    assert_eq!(
+        (&st["matched"], &st["unmatched"], &st["unreadable"]),
+        (&json!(6), &json!(0), &json!(6)),
+        "{st}"
+    );
+    assert_eq!(st["last_unreadable"], "the body isn't JSON", "{st}");
     assert_eq!(
         q.lock()
             .unwrap()
@@ -207,7 +203,7 @@ async fn messages_nudge_once_are_deleted_after_the_nudge_and_redeliveries_are_ig
         .await
         .unwrap();
     assert_eq!(ps["trigger"], "sqs");
-    assert!(ps["sqs"]["last_receive_at"].is_string(), "{ps}");
+    assert!(ps["sqs"]["queue_status"]["last_receive_at"].is_string(), "{ps}");
     {
         let q = q.lock().unwrap();
         assert!(q.bad_auth.is_empty(), "{:?}", q.bad_auth);
@@ -226,12 +222,7 @@ async fn messages_nudge_once_are_deleted_after_the_nudge_and_redeliveries_are_ig
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_during_a_failed_delete_recovers_the_nudge_and_deduplicates_redelivery() {
     let (srv, q, _) = servers().await;
-    let c = start(
-        &srv,
-        &q,
-        json!({"alerts":{"delays":{"feed_provider_trigger_down":"0s"}}}),
-    )
-    .await;
+    let c = start(&srv, &q, json!({"alerts":{"delays":{"sqs_queue_down":"0s"}}})).await;
     let (complete, resume) = pause_once(&c, PausePoint::DeleteComplete);
     {
         let mut g = q.lock().unwrap();
@@ -257,10 +248,7 @@ async fn restart_during_a_failed_delete_recovers_the_nudge_and_deduplicates_rede
     }
     resume.send(()).unwrap();
     wait_signal("the retried batch delete", retry).await;
-    assert_eq!(
-        alert_state(&c, "feed_provider_trigger_down:q").await.as_deref(),
-        Some("open")
-    );
+    assert_eq!(alert_state(&c, "sqs_queue_down:q").await.as_deref(), Some("open"));
     let state = trigger_state(&c).await;
     assert!(state["last_error"].as_str().unwrap().contains("503"), "{state}");
     assert!(!state.to_string().contains("private queue detail"));
@@ -494,12 +482,12 @@ async fn missing_aws_secrets_surface_picket_error_and_follow_clock_threshold() {
     let (c, start_polling) = start_manual(
         &srv,
         &q,
-        json!({"alerts": {"delays": {"feed_provider_trigger_down": "1h"}}}),
+        json!({"alerts": {"delays": {"sqs_queue_down": "1h"}}}),
         time.clone(),
         false,
     )
     .await;
-    let key = "feed_provider_trigger_down:q";
+    let key = "sqs_queue_down:q";
 
     let (first_backoff, resume_first) = pause_once(&c, PausePoint::ReceiveBackoff);
     start_polling.send(()).unwrap();
@@ -642,26 +630,22 @@ async fn the_backstop_schedules_a_quiet_queue() {
     assert!((3500..=3700).contains(&gap), "the backstop (1 h): {gap} s");
 }
 
-/// Receives failing for the threshold raise `feed_provider_trigger_down` (which says which);
-/// both succeeding again resolve it. A second provider can't use the queue.
+/// Receives failing for the threshold raise `sqs_queue_down` (which says which), shown on the
+/// subscriber's status; both succeeding again resolve it. A second queue object can't read the
+/// same queue URL.
 #[tokio::test(flavor = "multi_thread")]
-async fn failing_receives_raise_trigger_down_and_a_shared_queue_is_refused() {
+async fn failing_receives_raise_queue_down_and_a_second_object_for_the_url_is_refused() {
     let (srv, q, _) = servers().await;
     q.lock().unwrap().receive_fails = true;
-    let c = start(
-        &srv,
-        &q,
-        json!({"alerts": {"delays": {"feed_provider_trigger_down": "0s"}}}),
-    )
-    .await;
+    let c = start(&srv, &q, json!({"alerts": {"delays": {"sqs_queue_down": "0s"}}})).await;
     wait_until("trigger_down", || async {
-        alert_state(&c, "feed_provider_trigger_down:q").await.as_deref() == Some("open")
+        alert_state(&c, "sqs_queue_down:q").await.as_deref() == Some("open")
     })
     .await;
     let a = c
         .state
         .alerts
-        .get_by_key("feed_provider_trigger_down:q")
+        .get_by_key("sqs_queue_down:q")
         .await
         .unwrap()
         .unwrap();
@@ -671,22 +655,35 @@ async fn failing_receives_raise_trigger_down_and_a_shared_queue_is_refused() {
         !a.details.to_string().contains("123456789012"),
         "nothing the reply said beyond its type"
     );
+    assert_eq!(a.feed_provider, None, "one alert for the queue, not per provider");
+    let ps = client()
+        .get(common::feeds::url(&c, "/feed-providers/q/status"))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(ps["sqs"]["queue_status"]["alert"], true, "{ps}");
+    assert!(
+        ps["sqs"]["queue_status"]["receive_failing_since"].is_string(),
+        "{ps}"
+    );
     // Backstop checks go on: the provider keeps its schedule.
     assert!(c.state.feeds.next_due("q").is_some());
     q.lock().unwrap().receive_fails = false;
     wait_until("trigger_down resolved", || async {
-        alert_state(&c, "feed_provider_trigger_down:q").await.as_deref() == Some("resolved")
+        alert_state(&c, "sqs_queue_down:q").await.as_deref() == Some("resolved")
     })
     .await;
-    let mut other = provider("2m", "1h");
-    other["id"] = json!("q2");
-    let r = ui(&c, Method::POST, "/feed-providers")
-        .json(&other)
+    let r = ui(&c, Method::POST, "/sqs-queues")
+        .json(&queue("q2", QUEUE))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(r.text().await.unwrap().contains("queue_shared"));
+    assert!(r.text().await.unwrap().contains("queue_url_taken"));
 }
 
 /// feed-scheduling.md §7: the nudge is recorded before the batch is deleted. A nudge that can't
@@ -734,19 +731,14 @@ async fn a_nudge_that_cant_be_recorded_deletes_nothing() {
 /// isn't retried with that handle: its message comes back and the delete goes through with the
 /// fresh one, which ends the streak. One the server keeps failing is retried on its own backoff
 /// while receives go on (its message coming back meanwhile takes the fresh handle and waits for
-/// that backoff), raises `feed_provider_trigger_down` ("delete") after its threshold, and
+/// that backoff), raises `sqs_queue_down` ("delete") after its threshold, and
 /// resolves once it goes through.
 #[tokio::test(flavor = "multi_thread")]
 async fn failing_deletes_never_stop_receives() {
     let (srv, q, _) = servers().await;
     q.lock().unwrap().redeliver = true;
-    let c = start(
-        &srv,
-        &q,
-        json!({"alerts": {"delays": {"feed_provider_trigger_down": "0s"}}}),
-    )
-    .await;
-    let key = "feed_provider_trigger_down:q";
+    let c = start(&srv, &q, json!({"alerts": {"delays": {"sqs_queue_down": "0s"}}})).await;
+    let key = "sqs_queue_down:q";
     {
         let mut g = q.lock().unwrap();
         g.push("m1");
@@ -821,39 +813,27 @@ async fn failing_deletes_never_stop_receives() {
 }
 
 /// feed-scheduling.md §7, README §2 Alerts: pending deletes live in memory, so a task's start
-/// ends a delete streak a stop left behind (an idle queue raises no `feed_provider_trigger_down`
+/// ends a delete streak a stop left behind (an idle queue raises no `sqs_queue_down`
 /// for it); a trigger changed away from `sqs` resolves an open one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_start_ends_a_delete_streak_and_leaving_sqs_resolves_trigger_down() {
     let (srv, q, _) = servers().await;
-    let c = start(
-        &srv,
-        &q,
-        json!({"alerts": {"delays": {"feed_provider_trigger_down": "0s"}}}),
-    )
-    .await;
-    let key = "feed_provider_trigger_down:q";
+    let c = start(&srv, &q, json!({"alerts": {"delays": {"sqs_queue_down": "0s"}}})).await;
+    let key = "sqs_queue_down:q";
     let old = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(2)));
     c.state
         .db
         .write(move |db| {
-            let j: String = db.query_row(
-                "SELECT trigger_state_json FROM feed_provider_state WHERE provider_id = 'q'",
-                [],
-                |r| r.get(0),
-            )?;
-            let mut v: Value = serde_json::from_str(&j)?;
-            v["delete_failing_since"] = json!(old);
             db.execute(
-                "UPDATE feed_provider_state SET trigger_state_json = ?1 WHERE provider_id = 'q'",
-                [v.to_string()],
+                "UPDATE sqs_queue_state SET delete_failing_since = ?1 WHERE queue_id = 'q'",
+                [old],
             )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
         .unwrap();
-    // The task starts again, as after a restart (a trigger edit restarts it).
-    edit_provider(&c, |p| p["trigger"]["backstop"] = json!("2h")).await;
+    // The task starts again, as after a restart (an edit of the queue restarts it).
+    edit_queue(&c, |q| q["name"] = json!("Renamed")).await;
     let receives = *q.lock().unwrap().receives.borrow();
     wait_receives(&q, receives + 2).await;
     assert_ne!(
@@ -861,7 +841,7 @@ async fn a_task_start_ends_a_delete_streak_and_leaving_sqs_resolves_trigger_down
         Some("open"),
         "no delete is pending, so nothing is failing"
     );
-    // Receives failing: open; the trigger changed to `dynamic`: resolved.
+    // Receives failing: open; the only subscriber changed to `dynamic`: resolved.
     q.lock().unwrap().receive_fails = true;
     wait_until("trigger_down", || async {
         alert_state(&c, key).await.as_deref() == Some("open")
@@ -947,19 +927,14 @@ async fn a_nudge_waits_for_a_busy_feed() {
 
 /// Q1 (feed-scheduling.md §7 Errors, core.md §9): a failed delete entry SQS says can't succeed
 /// with its receipt handle (`SenderFault`) is a failing delete: it starts the delete streak
-/// (`feed_provider_trigger_down` "delete" after its threshold), which only a delete that goes
+/// (`sqs_queue_down` "delete" after its threshold), which only a delete that goes
 /// through ends; the message comes back and is deleted with its fresh receipt handle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_entry_that_cant_succeed_keeps_the_streak_until_a_delete_succeeds() {
     let (srv, q, _) = servers().await;
     q.lock().unwrap().redeliver = true;
-    let c = start(
-        &srv,
-        &q,
-        json!({"alerts": {"delays": {"feed_provider_trigger_down": "0s"}}}),
-    )
-    .await;
-    let key = "feed_provider_trigger_down:q";
+    let c = start(&srv, &q, json!({"alerts": {"delays": {"sqs_queue_down": "0s"}}})).await;
+    let key = "sqs_queue_down:q";
     q.lock()
         .unwrap()
         .fail_always
@@ -1044,17 +1019,12 @@ async fn a_redelivered_message_whose_delete_is_pending_waits_for_its_backoff() {
 /// Q5 (feed-scheduling.md §7, README §2 Alerts): disabling an `sqs` provider ends its trigger
 /// state like a trigger change (the receive streak goes, so enabling it again doesn't alert at
 /// the first failed receive), and a stopped task's delete still in flight writes nothing (its
-/// result can't reopen `feed_provider_trigger_down`).
+/// result can't reopen `sqs_queue_down`).
 #[tokio::test(flavor = "multi_thread")]
 async fn disabling_ends_the_trigger_state_and_a_stopped_task_writes_nothing() {
     let (srv, q, _) = servers().await;
-    let c = start(
-        &srv,
-        &q,
-        json!({"alerts": {"delays": {"feed_provider_trigger_down": "0s"}}}),
-    )
-    .await;
-    let key = "feed_provider_trigger_down:q";
+    let c = start(&srv, &q, json!({"alerts": {"delays": {"sqs_queue_down": "0s"}}})).await;
+    let key = "sqs_queue_down:q";
     q.lock().unwrap().receive_fails = true;
     wait_until("trigger_down", || async {
         alert_state(&c, key).await.as_deref() == Some("open")

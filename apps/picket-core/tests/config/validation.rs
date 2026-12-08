@@ -1968,17 +1968,14 @@ fn feed_provider_rules() {
         "{:?}",
         out.warnings
     );
-    // sqs: the queue URL's form, its secret key as a secret (its key id typed or a secret), one
-    // provider per queue.
-    let sqs = |id: &str, url: &str, key: &str| {
-        let mut p = fp(id, "http", json!({"url": "https://sqs-lists.example/l.txt"}));
-        p["trigger"] = json!({"kind": "sqs", "queue_url": url, "access_key_id": key, "secret_access_key": "${secret:aws_key}"});
-        p
-    };
+    // sqs (#322): a queue object's URL form, its secret key as a secret (its key id typed or a
+    // secret), one object per queue URL; providers subscribe to a queue that exists, several to one.
+    let queue = |id: &str, url: &str, key: &str| json!({"id": id, "name": id, "queue_url": url, "access_key_id": key, "secret_access_key": "${secret:aws_key}"});
+    let lists = "https://sqs.eu-west-1.amazonaws.com/123456789012/lists";
     refused(
         c.create(
-            EntityKind::FeedProvider,
-            sqs(
+            EntityKind::SqsQueue,
+            queue(
                 "q1",
                 "https://sqs.eu-west-1.amazonaws.com/123/x",
                 "${secret:aws_id}",
@@ -1986,63 +1983,56 @@ fn feed_provider_rules() {
         ),
         "bad_queue_url",
     );
-    refused(
-        c.create(
-            EntityKind::FeedProvider,
-            sqs(
-                "q1",
-                "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
-                "AKID LITERAL",
-            ),
-        ),
-        "bad_access_key_id",
-    );
-    refused(
-        c.create(
-            EntityKind::FeedProvider,
-            sqs(
-                "q1",
-                "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
-                "Bearer ${secret:aws_id}",
-            ),
-        ),
-        "bad_access_key_id",
-    );
-    let mut literal_key = sqs(
-        "q1",
-        "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
-        "AKIAIOSFODNN7EXAMPLE",
-    );
-    literal_key["trigger"]["secret_access_key"] = json!("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
-    refused(c.create(EntityKind::FeedProvider, literal_key), "secret_required");
+    for key in ["AKID LITERAL", "Bearer ${secret:aws_id}"] {
+        refused(
+            c.create(EntityKind::SqsQueue, queue("q1", lists, key)),
+            "bad_access_key_id",
+        );
+    }
+    let mut literal_key = queue("q1", lists, "AKIAIOSFODNN7EXAMPLE");
+    literal_key["secret_access_key"] = json!("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+    refused(c.create(EntityKind::SqsQueue, literal_key), "secret_required");
     // A typed access key id is taken.
     c.ok(
-        EntityKind::FeedProvider,
-        sqs(
+        EntityKind::SqsQueue,
+        queue(
             "q0",
             "https://sqs.eu-west-1.amazonaws.com/123456789012/typed",
             "AKIAIOSFODNN7EXAMPLE",
         ),
     );
-    c.ok(
-        EntityKind::FeedProvider,
-        sqs(
-            "q1",
-            "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
-            "${secret:aws_id}",
-        ),
-    );
+    c.ok(EntityKind::SqsQueue, queue("q1", lists, "${secret:aws_id}"));
     refused(
-        c.create(
-            EntityKind::FeedProvider,
-            sqs(
-                "q2",
-                "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
-                "${secret:aws_id}",
-            ),
-        ),
-        "queue_shared",
+        c.create(EntityKind::SqsQueue, queue("q2", lists, "${secret:aws_id}")),
+        "queue_url_taken",
     );
+    let sqs = |id: &str, queue: &str| {
+        let mut p = fp(
+            id,
+            "http",
+            json!({"url": format!("https://sqs-lists.example/{id}.txt")}),
+        );
+        p["trigger"] = json!({"kind": "sqs", "queue": queue});
+        p
+    };
+    refused(
+        c.create(EntityKind::FeedProvider, sqs("s0", "nope")),
+        "unknown_queue",
+    );
+    // Core polls the queue: its proxy must be reachable from core.
+    c.ok(
+        EntityKind::Proxy,
+        json!({"id": "edge-only", "name": "Edge only", "address": "192.0.2.9:1080",
+               "reachable_from": {"core": false, "edges": "all"}}),
+    );
+    let mut routed = queue("q1", lists, "${secret:aws_id}");
+    routed["proxy"] = json!("edge-only");
+    refused(
+        c.update(EntityKind::SqsQueue, "q1", routed),
+        "proxy_unreachable_from",
+    );
+    c.ok(EntityKind::FeedProvider, sqs("s1", "q1"));
+    c.ok(EntityKind::FeedProvider, sqs("s2", "q1"));
     // The cap: at most feeds.max_per_provider feeds; past it, none is created and the save says so.
     c.settings(json!({"feeds": {"max_per_provider": 2}})).unwrap();
     c.ok(
@@ -2224,8 +2214,8 @@ fn credentials_only_as_secret_references() {
 
 #[test]
 fn feed_providers_reference_secrets_like_lookup_providers() {
-    // A feed provider's ${secret:…} (github's token, an sqs trigger's keys) can't be deleted from
-    // under it, and a missing value is a warning, as for lookup providers.
+    // A feed provider's ${secret:…} (github's token) and an SQS queue's keys can't be deleted from
+    // under them, and a missing value is a warning, as for lookup providers.
     let mut c = Cfg::new();
     for n in ["gh", "unused", "aws_id"] {
         store::with_tx(&mut c.conn, |tx| {
@@ -2265,10 +2255,9 @@ fn feed_providers_reference_secrets_like_lookup_providers() {
         "{:?}",
         out.warnings
     );
-    let mut q = fp("q", "http", json!({"url": "https://q.example/l.txt"}));
-    q["trigger"] = json!({"kind": "sqs", "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/q",
+    let q = json!({"id": "q", "name": "Q", "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/q",
         "access_key_id": "${secret:aws_id}", "secret_access_key": "${secret:aws_key}"});
-    let out = c.create(EntityKind::FeedProvider, q).unwrap();
+    let out = c.create(EntityKind::SqsQueue, q).unwrap();
     assert!(
         out.warnings
             .iter()
@@ -2281,7 +2270,7 @@ fn feed_providers_reference_secrets_like_lookup_providers() {
     });
     assert!(
         matches!(r, Err(CoreError::Conflict(_))),
-        "the trigger's keys count too: {r:?}"
+        "an SQS queue's keys count too: {r:?}"
     );
 }
 

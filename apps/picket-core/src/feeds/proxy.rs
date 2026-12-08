@@ -1,8 +1,8 @@
-//! Resolve the provider's current route for each check and signed SQS operation, and the roots
-//! its downloads trust: the provider's trust store when it names one, alone or beside Mozilla's
-//! roots as the store says (decision record 0220, #73). SQS keeps the public roots: the store is for the feed's own servers, not AWS. An HTTPS
-//! proxy's own certificate is checked against the proxy's trust store, apart from the
-//! destination's inside its tunnel.
+//! Resolve the provider's current route for each check, and the roots its downloads trust: the
+//! provider's trust store when it names one, alone or beside Mozilla's roots as the store says
+//! (decision record 0220, #73); and an SQS queue's route for each signed operation, through the
+//! queue's proxy with the public roots. An HTTPS proxy's own certificate is checked against the
+//! proxy's trust store, apart from the destination's inside its tunnel.
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -19,15 +19,13 @@ use crate::modules::download::client::{
 use crate::settings::ResolverGroup;
 use crate::state::SharedState;
 
-/// A check keeps its selected route. A live queue task may adopt route edits while it
-/// still owns the persisted provider and trigger.
+/// A check keeps its selected route.
 #[derive(Clone)]
 pub(super) enum Selection {
     Check {
         proxy: Option<String>,
         revision: RouteRevision,
     },
-    Sqs(Arc<PollOwner>),
 }
 
 #[derive(PartialEq)]
@@ -58,12 +56,6 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
         .read(move |db| {
             // Both ownership and route must refer to the same committed configuration.
             let tx = db.unchecked_transaction()?;
-            if let Selection::Sqs(owner) = &selection {
-                ensure!(
-                    owner.is_current(&tx)?,
-                    "SQS task no longer owns this provider and trigger"
-                );
-            }
             let (selected, body, creation_gen, proxy_gen, store, pem, proxy_pem, mozilla, proxy_mozilla) = tx
                 .query_row(
                     "SELECT f.proxy_id, p.body_json, s.creation_gen, coalesce(s.proxy_gen, 0),
@@ -93,13 +85,11 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
                 creation_gen,
                 proxy_gen,
             };
-            if let Selection::Check {
+            let Selection::Check {
                 proxy,
                 revision: expected,
-            } = selection
-            {
-                ensure!(proxy == selected && expected == revision, route_changed());
-            }
+            } = selection;
+            ensure!(proxy == selected && expected == revision, route_changed());
             let definition: Option<ProxyDef> = match (selected, body) {
                 (None, _) => None,
                 (Some(_), Some(body)) => Some(serde_json::from_str(&body)?),
@@ -130,14 +120,10 @@ async fn snapshot(config: &ConfigStore, provider: &str, selection: Selection) ->
 /// The effective route a concrete client is allowed to use. Keep its provider generation
 /// even when successive proxy definitions happen to have the same address and credentials.
 #[derive(PartialEq)]
-struct ProviderRoute {
+pub(super) struct ProviderRoute {
     snapshot: RouteSnapshot,
     proxy: Option<HttpRoute>,
     resolver: Option<ResolverGroup>,
-    owner: Option<Arc<PollOwner>>,
-    /// The roots its requests trust: the trust store for downloads, the public roots
-    /// (`Roots::default()`) for SQS.
-    trust_store: Roots,
 }
 
 /// Core's resolver as a direct route uses it now: the `resolver` setting's group resolved to
@@ -164,29 +150,22 @@ impl ProviderRoute {
             }
             None => (None, direct_resolver(config)),
         };
-        let (owner, trust_store) = match selection {
-            Selection::Sqs(owner) => (Some(owner), Roots::default()),
-            Selection::Check { .. } => (None, stored.trust_store.clone()),
-        };
         Ok(Self {
             snapshot: stored,
             proxy,
             resolver,
-            owner,
-            trust_store,
         })
     }
 
     fn guard(&self, config: ConfigStore, provider: String) -> RouteGuard {
         let expected = self.snapshot.revision;
         let selected = self.snapshot.definition.as_ref().map(|p| p.id.clone());
-        let owner = self.owner.clone();
         let direct = selected.is_none();
         let resolver = self.resolver.clone().map(Arc::new);
         RouteGuard::new(move || {
             let config = config.clone();
             let expected_resolver = resolver.clone();
-            let (id, selected, owner) = (provider.clone(), selected.clone(), owner.clone());
+            let (id, selected) = (provider.clone(), selected.clone());
             async move {
                 // Local secret rotation advances proxy_gen in the same transaction.
                 // Admission reads only route metadata. External credentials were resolved
@@ -194,13 +173,7 @@ impl ProviderRoute {
                 let current = config
                     .db()
                     .read(move |db| -> Result<bool> {
-                        let tx = db.unchecked_transaction()?;
-                        if let Some(owner) = owner
-                            && !owner.is_current(&tx)?
-                        {
-                            return Ok(false);
-                        }
-                        Ok(tx.query_row(
+                        Ok(db.query_row(
                             "SELECT EXISTS (SELECT 1 FROM feed_providers f
                          LEFT JOIN feed_provider_state s ON s.provider_id = f.id
                          WHERE f.id = ?1 AND f.proxy_id IS ?2 AND s.creation_gen IS ?3
@@ -258,18 +231,8 @@ pub(crate) async fn resolve_proxy(
     }
 }
 
-/// Poll ownership is checked on each SQS connection. A download does not own that trigger.
-#[derive(Default)]
-pub(super) struct ProviderPools {
-    downloads: Option<(Arc<ProviderRoute>, Http)>,
-    sqs: Option<(Arc<ProviderRoute>, Http)>,
-}
-
-impl ProviderPools {
-    pub(super) fn forget_sqs(&mut self) {
-        self.sqs = None;
-    }
-}
+/// A provider's download pool, for the route it was built for.
+pub(super) type ProviderPool = (Arc<ProviderRoute>, Http);
 
 impl Feeds {
     pub(super) async fn provider_http(
@@ -283,13 +246,9 @@ impl Feeds {
             .provider_pools
             .lock()
             .map_err(|_| anyhow::anyhow!("provider HTTP pool unavailable"))?;
-        let pools = pool.entry(provider.to_owned()).or_default();
-        let slot = if route.owner.is_some() {
-            &mut pools.sqs
-        } else {
-            &mut pools.downloads
-        };
-        if let Some((previous, http)) = slot {
+        let slot = pool.entry(provider.to_owned());
+        if let std::collections::hash_map::Entry::Occupied(slot) = &slot {
+            let (previous, http) = slot.get();
             if previous == &route {
                 return Ok(http.clone());
             }
@@ -301,8 +260,8 @@ impl Feeds {
         let opts = HttpOptions {
             proxy: route.proxy.clone(),
             resolver: route.resolver.clone(),
-            trust_store: route.trust_store.pem.clone(),
-            mozilla_roots: route.trust_store.mozilla_roots,
+            trust_store: route.snapshot.trust_store.pem.clone(),
+            mozilla_roots: route.snapshot.trust_store.mozilla_roots,
             route_guard: Some(route.guard(state.config.clone(), provider.to_owned())),
             // Its requests tell core whether they reached the proxy (#303).
             proxy_watch: route.snapshot.definition.as_ref().map(|p| ProxyWatch {
@@ -315,7 +274,131 @@ impl Feeds {
             Some(factory) => factory.build(opts)?,
             None => Http::new(opts)?,
         };
-        *slot = Some((route, http.clone()));
+        slot.insert_entry((route, http.clone()));
         Ok(http)
+    }
+
+    /// The HTTP client of an SQS queue's task: through the queue's proxy (no direct fallback),
+    /// with the public roots. Each connection is admitted only while the task still owns the
+    /// queue ([`PollOwner::is_current`]: a change to the queue or its proxy gives it a new
+    /// generation).
+    pub(super) async fn queue_http(&self, state: &SharedState, owner: Arc<PollOwner>) -> Result<Http> {
+        let route = Arc::new(QueueRoute::load(&state.config, owner).await?);
+        let mut pools = self
+            .queue_pools
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQS HTTP pool unavailable"))?;
+        if let Some((previous, http)) = pools.get(route.owner.id())
+            && previous == &route
+        {
+            return Ok(http.clone());
+        }
+        let direct = route.proxy.is_none();
+        let resolver = route.resolver.clone().map(Arc::new);
+        let (config, guard_owner) = (state.config.clone(), Arc::clone(&route.owner));
+        let guard = RouteGuard::new(move || {
+            let (config, owner, expected) = (config.clone(), Arc::clone(&guard_owner), resolver.clone());
+            async move {
+                let current = config.db().read(move |db| owner.is_current(db)).await;
+                let resolver_matches = !direct || expected.as_deref() == direct_resolver(&config).as_ref();
+                match current {
+                    Ok(true) if resolver_matches => Ok(()),
+                    Ok(_) => Err(HttpError::RouteChanged),
+                    Err(_) => Err(HttpError::Refused("SQS queue route is unavailable".into())),
+                }
+            }
+        });
+        let opts = HttpOptions {
+            proxy: route.proxy.clone(),
+            resolver: route.resolver.clone(),
+            trust_store: Roots::default().pem,
+            mozilla_roots: Roots::default().mozilla_roots,
+            route_guard: Some(guard),
+            // Its requests tell core whether they reached the proxy (#303).
+            proxy_watch: route.definition.as_ref().map(|p| ProxyWatch {
+                proxy: p.id.clone(),
+                dialer: state.config.dialer(),
+            }),
+            ..self.http_opts.clone()
+        };
+        let http = match &self.transport {
+            Some(factory) => factory.build(opts)?,
+            None => Http::new(opts)?,
+        };
+        pools.insert(route.owner.id().to_owned(), (route, http.clone()));
+        Ok(http)
+    }
+
+    /// Drops the pools of queues no task polls.
+    pub(super) fn retain_queue_pools(&self, keep: impl Fn(&str) -> bool) {
+        if let Ok(mut pools) = self.queue_pools.lock() {
+            pools.retain(|q, _| keep(q));
+        }
+    }
+}
+
+/// An SQS queue's route: its proxy (and that proxy's trust store) as stored while the task owns
+/// the queue, or a direct connection with core's resolver.
+#[derive(PartialEq)]
+pub(super) struct QueueRoute {
+    owner: Arc<PollOwner>,
+    definition: Option<ProxyDef>,
+    proxy_trust_store: Option<ProxyTrust>,
+    proxy: Option<HttpRoute>,
+    resolver: Option<ResolverGroup>,
+}
+
+impl QueueRoute {
+    async fn load(config: &ConfigStore, owner: Arc<PollOwner>) -> Result<Self> {
+        let read = |owner: Arc<PollOwner>| async move {
+            config
+                .db()
+                .read(move |db| {
+                    let tx = db.unchecked_transaction()?;
+                    ensure!(owner.is_current(&tx)?, route_changed());
+                    let Some(proxy) = &owner.queue.proxy else {
+                        return Ok((None, None));
+                    };
+                    let (body, pem, mozilla): (String, Option<String>, Option<bool>) = tx
+                        .query_row(
+                            "SELECT p.body_json, t.pem, t.mozilla_roots FROM proxies p
+                             LEFT JOIN trust_stores t ON t.id = json_extract(p.body_json, '$.trust_store')
+                             WHERE p.id = ?1",
+                            [proxy],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?
+                        .ok_or_else(|| anyhow::anyhow!("selected proxy does not exist"))?;
+                    let def: ProxyDef = serde_json::from_str(&body)?;
+                    let trust = def.trust_store.as_ref().map(|_| ProxyTrust {
+                        pem: pem.unwrap_or_default(),
+                        mozilla_roots: mozilla.unwrap_or(false),
+                    });
+                    Ok((Some(def), trust))
+                })
+                .await
+        };
+        let (definition, proxy_trust_store) = read(Arc::clone(&owner)).await?;
+        let (proxy, resolver) = match &definition {
+            Some(def) => {
+                let route = resolve_proxy(config, def, proxy_trust_store.clone()).await?;
+                if def.authentication.is_some() {
+                    // An external source can finish after a route edit has committed.
+                    ensure!(
+                        read(Arc::clone(&owner)).await? == (definition.clone(), proxy_trust_store.clone()),
+                        route_changed()
+                    );
+                }
+                (Some(route), None)
+            }
+            None => (None, direct_resolver(config)),
+        };
+        Ok(Self {
+            owner,
+            definition,
+            proxy_trust_store,
+            proxy,
+            resolver,
+        })
     }
 }

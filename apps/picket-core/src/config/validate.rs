@@ -110,7 +110,7 @@ pub fn max_entities(kind: EntityKind) -> usize {
         // 256, plus one per feed (1,024): an `http` provider is one URL, so each feed of its
         // own URL takes a provider of its own.
         EntityKind::FeedProvider => 1280,
-        EntityKind::LookupProvider => 64,
+        EntityKind::LookupProvider | EntityKind::SqsQueue => 64,
         EntityKind::TrustStore => super::trust::MAX_STORES,
         EntityKind::Settings => 1,
     }
@@ -144,6 +144,7 @@ const ALL_KINDS: &[EntityKind] = &[
     EntityKind::Profile,
     EntityKind::Upstream,
     EntityKind::Proxy,
+    EntityKind::SqsQueue,
     EntityKind::TrustStore,
     EntityKind::Network,
     EntityKind::UpstreamGroup,
@@ -321,6 +322,7 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Client
         | EntityKind::Profile
         | EntityKind::Proxy
+        | EntityKind::SqsQueue
         | EntityKind::TrustStore
         | EntityKind::Network
         | EntityKind::ForwardZone
@@ -364,6 +366,7 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Profile
         | EntityKind::Upstream
         | EntityKind::Proxy
+        | EntityKind::SqsQueue
         | EntityKind::TrustStore
         | EntityKind::Network
         | EntityKind::UpstreamGroup
@@ -453,6 +456,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     proxy_reach_rules(m, &mut o);
     edge_upstream_rules(m, &mut o);
     zone_rules(m, &mut o);
+    sqs_queue_rules(m, &mut o);
     feed_provider_rules(m, &mut o);
     feed_rules(m, &mut o);
     bundle_rules(m, &mut o);
@@ -2479,6 +2483,11 @@ fn core_reach_rules(m: &Model, o: &mut Out) {
             on_core.push(("feed_provider", &p.id, "proxy", pid));
         }
     }
+    for q in m.sqs_queues.values() {
+        if let Some(pid) = q.proxy.as_deref() {
+            on_core.push(("sqs_queue", &q.id, "proxy", pid));
+        }
+    }
     for p in m.lookup_providers.values() {
         if let Some(pid) = provider_proxy(p) {
             on_core.push(("lookup_provider", &p.id, "proxy", pid));
@@ -2714,10 +2723,96 @@ pub fn parse_queue_url(url: &str) -> Option<(String, String, String)> {
         .then(|| (region.to_string(), account.to_string(), queue.to_string()))
 }
 
+/// The most conditions an `sqs` trigger's `match` holds.
+pub const MAX_SQS_MATCH: usize = 16;
+
+/// SQS queues (feed-scheduling.md §7): the queue URL's form, its secret key as a secret (its key
+/// id typed or a secret), its proxy, and one object per queue URL (consumers of one queue take
+/// each other's messages).
+fn sqs_queue_rules(m: &Model, o: &mut Out) {
+    let e = "sqs_queue";
+    let mut urls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (id, q) in &m.sqs_queues {
+        check_id(o, e, id);
+        check_name(o, e, id, &q.name);
+        if parse_queue_url(&q.queue_url).is_none() {
+            o.err(
+                e,
+                id,
+                Some("queue_url"),
+                "bad_queue_url",
+                "queue_url must be https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>".into(),
+            );
+        } else {
+            urls.entry(q.queue_url.as_str()).or_default().push(id.as_str());
+        }
+        // The access key id identifies the key and may be typed; a value holding a reference is
+        // that one reference.
+        let literal_id = !q.access_key_id.contains("${")
+            && (16..=128).contains(&q.access_key_id.len())
+            && q.access_key_id.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !literal_id && !crate::modules::download::is_secret_ref(&q.access_key_id) {
+            o.err(
+                e,
+                id,
+                Some("access_key_id"),
+                "bad_access_key_id",
+                "access_key_id is an access key id (16 to 128 letters and digits) or a ${secret:name} reference".into(),
+            );
+        }
+        if !crate::modules::download::is_secret_ref(&q.secret_access_key) {
+            o.err(
+                e,
+                id,
+                Some("secret_access_key"),
+                "secret_required",
+                "secret_access_key takes a ${secret:name} reference".into(),
+            );
+        }
+        if q.proxy.as_ref().is_some_and(|p| !m.proxies.contains_key(p)) {
+            o.err(
+                e,
+                id,
+                Some("proxy"),
+                "unknown_proxy",
+                "The selected proxy does not exist.".into(),
+            );
+        }
+        for name in q.secret_refs() {
+            match m.secrets.get(&name) {
+                Some(sm) if sm.has_value => {}
+                _ => o.warn(
+                    e,
+                    id,
+                    Some("secret_access_key"),
+                    "secret_missing",
+                    format!("secret {name:?} has no value yet"),
+                ),
+            }
+        }
+    }
+    for (url, ids) in urls {
+        if ids.len() > 1 {
+            for id in &ids {
+                let others: Vec<&str> = ids.iter().copied().filter(|x| x != id).collect();
+                o.err(
+                    e,
+                    id,
+                    Some("queue_url"),
+                    "queue_url_taken",
+                    format!(
+                        "SQS queue {} already reads {url}; subscribe the feed providers to that one",
+                        others.join(", ")
+                    ),
+                );
+            }
+        }
+    }
+}
+
 fn feed_provider_rules(m: &Model, o: &mut Out) {
     let e = "feed_provider";
     let reg = &m.modules.downloads;
-    let mut queues: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     // Every provider's location once, for the overlap warnings below.
     let overlaps = crate::feeds::select::Overlaps::new(m);
     for (id, p) in &m.feed_providers {
@@ -2813,45 +2908,34 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                 }
             }
             Trigger::Sqs {
-                queue_url,
-                access_key_id,
-                secret_access_key,
+                queue,
+                conditions,
                 backstop,
                 ..
             } => {
-                if parse_queue_url(queue_url).is_none() {
+                if !m.sqs_queues.contains_key(queue) {
                     o.err(
                         e,
                         id,
-                        Some("trigger.queue_url"),
-                        "bad_queue_url",
-                        "queue_url must be https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>".into(),
-                    );
-                } else {
-                    queues.entry(queue_url.as_str()).or_default().push(id.as_str());
-                }
-                // The access key id identifies the key and may be typed; a value holding a
-                // reference is that one reference.
-                let literal_id = !access_key_id.contains("${")
-                    && (16..=128).contains(&access_key_id.len())
-                    && access_key_id.bytes().all(|b| b.is_ascii_alphanumeric());
-                if !literal_id && !crate::modules::download::is_secret_ref(access_key_id) {
-                    o.err(
-                        e,
-                        id,
-                        Some("trigger.access_key_id"),
-                        "bad_access_key_id",
-                        "trigger.access_key_id is an access key id (16 to 128 letters and digits) or a ${secret:name} reference".into(),
+                        Some("trigger.queue"),
+                        "unknown_queue",
+                        format!("no SQS queue {queue:?}"),
                     );
                 }
-                if !crate::modules::download::is_secret_ref(secret_access_key) {
+                if conditions.len() > MAX_SQS_MATCH {
                     o.err(
                         e,
                         id,
-                        Some("trigger.secret_access_key"),
-                        "secret_required",
-                        "trigger.secret_access_key takes a ${secret:name} reference".into(),
+                        Some("trigger.match"),
+                        "range",
+                        format!("at most {MAX_SQS_MATCH} conditions"),
                     );
+                }
+                for (i, c) in conditions.iter().enumerate() {
+                    if let Err(why) = crate::feeds::sqs::condition(c) {
+                        let field = format!("trigger.match[{i}]");
+                        o.err(e, id, Some(field.as_str()), "bad_match", why);
+                    }
                 }
                 if backstop.as_secs() < 60 || backstop.as_secs() > 7 * 86_400 {
                     o.err(
@@ -3030,24 +3114,6 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                     other.id, p.module
                 ),
             );
-        }
-    }
-    // feed-scheduling.md §7: one provider per queue (consumers take each other's messages).
-    for (url, ids) in queues {
-        if ids.len() > 1 {
-            for id in &ids {
-                let others: Vec<&str> = ids.iter().copied().filter(|x| x != id).collect();
-                o.err(
-                    e,
-                    id,
-                    Some("trigger.queue_url"),
-                    "queue_shared",
-                    format!(
-                        "feed provider {} already reads {url}; each SQS queue may have one feed provider",
-                        others.join(", ")
-                    ),
-                );
-            }
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Trigger and source edits (feed-scheduling.md §5, §7): taking effect at once or when a check ends,
-//! the asks they derive, and one poll task per provider across reloads.
+//! the asks they derive, and one poll task per queue across reloads.
 
 use super::*;
 
@@ -248,7 +248,7 @@ async fn a_trigger_edit_during_a_check_rederives_the_feeds_asks() {
 }
 
 /// Z3 (feed-scheduling.md §7; README §2 Restarts): a poll task that ends by itself (the stored
-/// trigger names another queue for a while, as when edits A→B→A are coalesced into one reload)
+/// queue names another URL for a while, as when edits A→B→A are coalesced into one reload)
 /// leaves no entry behind, so the next reload starts a new task and the queue is read again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_poll_task_that_ends_by_itself_is_started_again() {
@@ -263,7 +263,7 @@ async fn a_poll_task_that_ends_by_itself_is_started_again() {
     assert!(!c.state.feeds.sqs_running("q").await);
     resume.send(()).unwrap();
 
-    // Restore the original trigger and let an ordinary edit's reload replace the task.
+    // Restore the original queue and let an ordinary edit's reload replace the task.
     set_stored_trigger(&c, orig).await;
     let r0 = *q.lock().unwrap().receives.borrow();
     edit_provider(&c, |p| p["name"] = json!("Q renamed")).await;
@@ -274,13 +274,13 @@ async fn a_poll_task_that_ends_by_itself_is_started_again() {
     wait_until("the message's nudge", || async { nudged(&c).await }).await;
 }
 
-/// The stored trigger, as `trigger_json`.
+/// Queue `q`'s stored URL, written behind the runtime's back (no new generation, no reload).
 async fn stored_trigger(c: &Core) -> String {
     c.state
         .db
         .read(|db| {
             Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT trigger_json FROM feed_providers WHERE id = 'q'",
+                "SELECT queue_url FROM sqs_queues WHERE id = 'q'",
                 [],
                 |r| r.get(0),
             )?)
@@ -289,14 +289,11 @@ async fn stored_trigger(c: &Core) -> String {
         .unwrap()
 }
 
-async fn set_stored_trigger(c: &Core, json: String) {
+async fn set_stored_trigger(c: &Core, url: String) {
     c.state
         .db
         .write(move |db| {
-            db.execute(
-                "UPDATE feed_providers SET trigger_json = ?1 WHERE id = 'q'",
-                [&json],
-            )?;
+            db.execute("UPDATE sqs_queues SET queue_url = ?1 WHERE id = 'q'", [&url])?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -316,9 +313,9 @@ async fn other_queue_keeps_its_poller(c: &Core, q: &Arc<Mutex<Queue>>) {
     assert!(c.state.feeds.sqs_running("q").await);
 }
 
-/// X4, R2 (feed-scheduling.md §7: one long-poll task per enabled `sqs` provider, following its
-/// trigger): syncs of the task map don't overlap. A sync that has read the definitions before a
-/// trigger edit (held here once it has read them) makes the edit's own sync wait until it is
+/// X4, R2 (feed-scheduling.md §7: one long-poll task per queue with an enabled subscriber,
+/// following its definition): syncs of the task map don't overlap. A sync that has read the
+/// definitions before a queue edit (held here once it has read them) makes the edit's own sync wait until it is
 /// done, so that one reads the edited definitions after it, and the older sync never puts back a
 /// task for the old queue in place of the edited queue's (which would end at once, leaving no
 /// poller). A sync reading the definitions outside the task map's lock would let the edit's sync
@@ -333,7 +330,7 @@ async fn an_older_sync_never_replaces_a_newer_syncs_poller() {
     let older = tokio::spawn(async move { picket_core::feeds::sqs::sync(&s).await });
     read.await;
     let (waiting, proceed) = pause_once(&c, PausePoint::SyncWaiting);
-    edit_provider(&c, |p| p["trigger"]["queue_url"] = json!(OTHER)).await;
+    edit_queue(&c, |q| q["queue_url"] = json!(OTHER)).await;
     waiting.await;
     assert_eq!(*q.lock().unwrap().other_receives.borrow(), 0);
     proceed.send(()).unwrap();
@@ -342,8 +339,8 @@ async fn an_older_sync_never_replaces_a_newer_syncs_poller() {
     other_queue_keeps_its_poller(&c, &q).await;
 }
 
-/// X4 (feed-scheduling.md §7; Z3): a task that ended by itself because the stored trigger named
-/// another queue, while the edit back to its own queue was reloaded before it removed its entry
+/// X4 (feed-scheduling.md §7; Z3): a task that ended by itself because the stored queue named
+/// another URL, while the edit back to its own URL was reloaded before it removed its entry
 /// (that reload's sync saw it still registered and kept it), starts its successor at once
 /// (`restart_if_back`), so the queue is read again without another reload.
 #[tokio::test(flavor = "multi_thread")]
@@ -374,9 +371,9 @@ async fn a_task_ending_after_its_trigger_came_back_starts_its_successor() {
     wait_until("the message's nudge", || async { nudged(&c).await }).await;
 }
 
-/// R1 (feed-scheduling.md §7: one long-poll task per enabled `sqs` provider; core.md §2 edits):
-/// reloads don't overlap. A one-off reload (a request for a feed not loaded yet) that has begun
-/// before a trigger edit, held here after its first read, makes the config watcher's reload of
+/// R1 (feed-scheduling.md §7: one long-poll task per queue with an enabled subscriber; core.md
+/// §2 edits): reloads don't overlap. A one-off reload (a request for a feed not loaded yet) that
+/// has begun before a queue edit, held here after its first read, makes the config watcher's reload of
 /// the edit wait until it is done, so it never applies its older definitions after the edit's
 /// (which would put back a task for the old queue that ends at once, leaving no poller, and keep
 /// the old definitions until the next edit).
@@ -390,15 +387,14 @@ async fn an_older_reload_never_applies_its_definitions_after_a_newer_one() {
     let old = tokio::spawn(async move { state.feeds.def_or_reload(&state, "missing-probe-feed").await });
     read.await;
     let (waiting, proceed) = pause_once(&c, PausePoint::ReloadWaiting);
-    edit_provider(&c, |p| p["trigger"]["queue_url"] = json!(OTHER)).await;
+    edit_queue(&c, |q| q["queue_url"] = json!(OTHER)).await;
     waiting.await;
     assert_eq!(*q.lock().unwrap().other_receives.borrow(), 0);
     proceed.send(()).unwrap();
     go.send(()).unwrap();
     assert!(old.await.unwrap().is_none());
+    // The runtime polls the edited queue.
     other_queue_keeps_its_poller(&c, &q).await;
-    let t = serde_json::to_value(c.state.feeds.provider_def("q").unwrap().trigger).unwrap();
-    assert_eq!(t["queue_url"], OTHER, "the runtime holds the edited definitions");
 }
 
 /// A request that publishes a disabled provider must finish stopping its poller and clearing
@@ -407,13 +403,8 @@ async fn an_older_reload_never_applies_its_definitions_after_a_newer_one() {
 async fn a_cancelled_request_finishes_the_sqs_reload_it_started() {
     let (srv, q, _) = servers().await;
     q.lock().unwrap().receive_fails = true;
-    let c = start(
-        &srv,
-        &q,
-        json!({"alerts": {"delays": {"feed_provider_trigger_down": "0s"}}}),
-    )
-    .await;
-    let key = "feed_provider_trigger_down:q";
+    let c = start(&srv, &q, json!({"alerts": {"delays": {"sqs_queue_down": "0s"}}})).await;
+    let key = "sqs_queue_down:q";
     wait_until("the receive failure alert", || async {
         alert_state(&c, key).await.as_deref() == Some("open")
     })

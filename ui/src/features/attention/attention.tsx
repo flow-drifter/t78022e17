@@ -28,7 +28,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   feed_down: { effect: "The feed keeps its last accepted content, which is getting older.", next: "Picket keeps retrying on the feed's schedule." },
   feed_stale: { effect: "The feed keeps its last accepted content, which has not changed for longer than expected." },
   feed_provider_down: { effect: "The provider's feeds keep their last accepted content, which is getting older.", next: "Picket keeps retrying on the provider's schedule." },
-  feed_provider_trigger_down: { effect: "The provider is not being told about new files; its feeds keep their last accepted content." },
+  sqs_queue_down: { effect: "Reading or deleting the queue's messages keeps failing. While reads fail, the feed providers that subscribe to it are not told about new files; they are still checked at their backstop, and their feeds keep their last accepted content." },
   feed_added: { effect: "New feeds were added from this provider. They block nothing until they are in a bundle a profile uses." },
   feed_limit_reached: { effect: "The provider lists more files than the feed limit allows; the extra files were not added." },
   feed_provider_listing_incomplete: { effect: "Not every file of this provider could be listed; some feeds may be missing." },

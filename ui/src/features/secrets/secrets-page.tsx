@@ -72,6 +72,7 @@ function SecretUserLink({ user }: Readonly<{ user: SecretUser }>) {
   const label = <SafeText>{user.label}</SafeText>;
   const className = "underline underline-offset-2";
   if (user.kind === "Proxy") return <Link to="/proxies" className={className}>{label}</Link>;
+  if (user.kind === "SQS queue") return <Link to="/sqs-queues" className={className}>{label}</Link>;
   const to = user.kind === "Feed provider" ? "/feed-providers/$providerId" : "/lookup-providers/$providerId";
   return <Link to={to} params={{ providerId: user.id }} className={className}>{label}</Link>;
 }
@@ -193,7 +194,7 @@ function SecretsList({ secrets, sources, usersKnown, rows, busy, onEdit, onDelet
       {secrets.error && <RefetchError error={secrets.error} onRetry={() => void secrets.refetch()} />}
       {!usersKnown && sources.some((q) => q.error) && (
         <p role="status" className="rounded-md border border-dashed px-3 py-2 text-body text-muted-foreground">
-          The providers or proxies could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.
+          The providers, proxies or SQS queues could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.
         </p>
       )}
       <CollectionTable
@@ -227,14 +228,15 @@ export function SecretsPage() {
   const feedProviders = useEntities("feed-providers");
   const proxies = useEntities("proxies");
   const lookupProviders = useEntities("lookup-providers");
+  const queues = useEntities("sqs-queues");
   const [name, setName] = React.useState("");
   const [value, setValue] = React.useState("");
   const [tried, setTried] = React.useState(false);
   const [deleting, setDeleting] = React.useState<Row | null>(null);
   const valueInput = React.useRef<HTMLInputElement>(null);
   const { outcome, run, clear, busy } = useOutcome();
-  const usersKnown = feedProviders.data !== undefined && lookupProviders.data !== undefined && proxies.data !== undefined;
-  const users = usersKnown ? secretUsers(feedProviders.data, lookupProviders.data, proxies.data) : null;
+  const usersKnown = feedProviders.data !== undefined && lookupProviders.data !== undefined && proxies.data !== undefined && queues.data !== undefined;
+  const users = usersKnown ? secretUsers(feedProviders.data, lookupProviders.data, proxies.data, queues.data) : null;
   const stored = secrets.data ?? [];
   const rows = rowsOf(stored, users);
   const replacing = stored.some((s) => s.name === name && s.has_value && s.writable);
@@ -269,7 +271,7 @@ export function SecretsPage() {
         description="A secret is a named credential, such as an API token, that a provider or proxy needs to sign in to its service. A provider's or proxy's settings choose it by name. A value can be set and replaced but never read back: it is not shown, exported or written to the history. An edge gets only the secrets its own lookup providers need, encrypted to that edge's key."
       />
       <div className="space-y-4">
-        <SecretsList secrets={secrets} sources={[feedProviders, lookupProviders, proxies]} usersKnown={usersKnown} rows={rows} busy={busy} onEdit={edit} onDelete={setDeleting} />
+        <SecretsList secrets={secrets} sources={[feedProviders, lookupProviders, proxies, queues]} usersKnown={usersKnown} rows={rows} busy={busy} onEdit={edit} onDelete={setDeleting} />
         <OutcomeNote outcome={outcome} onDismiss={clear} />
         <Panel
           title={replacing ? "Replace a secret's value" : "Add a secret or set its value"}
@@ -293,7 +295,7 @@ export function SecretsPage() {
         onOpenChange={(o) => !o && setDeleting(null)}
         title={`Delete the secret ${deleting?.name ?? ""}?`}
         effect="Its value is deleted and cannot be recovered from Picket."
-        consumers={deleting?.users === null ? { state: "unknown", why: "the providers or proxies could not be read" } : { state: "known", items: [] }}
+        consumers={deleting?.users === null ? { state: "unknown", why: "the providers, proxies or SQS queues could not be read" } : { state: "known", items: [] }}
         none="No provider or proxy uses it."
         confirmLabel="Delete secret"
         destructive

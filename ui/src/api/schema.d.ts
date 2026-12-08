@@ -2340,6 +2340,60 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/sqs-queues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List sqs queues */
+        get: operations["listSqsQueues"];
+        put?: never;
+        /** Create one of the sqs queues */
+        post: operations["createSqsQueues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/sqs-queues/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one of the sqs queues */
+        get: operations["getSqsQueues"];
+        /** Replace one of the sqs queues */
+        put: operations["putSqsQueues"];
+        post?: never;
+        /** Delete one of the sqs queues */
+        delete: operations["deleteSqsQueues"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/sqs-queues/{id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An SQS queue's subscribers, receives, message counts, errors and alert */
+        get: operations["getSqsQueueStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/temp-allows": {
         parameters: {
             query?: never;
@@ -2986,7 +3040,7 @@ export interface components {
              *     `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
              *     `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and
              *     `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
-             *     `feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;
+             *     `feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
              *     `lookup_provider_down` 15 min; any other kind at once.
              * @default {}
              */
@@ -4716,7 +4770,7 @@ export interface components {
          * @description The kinds of entity the UI API edits generically.
          * @enum {string}
          */
-        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "network" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+        EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "sqs_queue" | "trust_store" | "network" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
         /**
          * @description One entry of the feed's accepted version (storage.md §3 `feed_entries`): as its latest applied
          *     run left it, never an unfinished run's (#185).
@@ -5239,7 +5293,10 @@ export interface components {
              *     none.
              */
             preset?: unknown;
-            /** @description Shared proxy route for downloads and SQS operations. Omit for direct HTTPS. */
+            /**
+             * @description Shared proxy route for downloads. Omit for direct HTTPS. An `sqs` trigger's requests take
+             *     its queue's proxy.
+             */
             proxy?: string | null;
             /**
              * @description System providers can be edited but not deleted (read-only).
@@ -5256,8 +5313,8 @@ export interface components {
             /**
              * @description The trust store this provider's downloads are checked against (its certificates, beside
              *     Mozilla's roots unless the store turns those off), through its proxy's tunnel when it has
-             *     one (SQS keeps the public roots; an HTTPS proxy's own certificate is checked against the
-             *     proxy's trust store). Omit for the public roots (Mozilla's list).
+             *     one (an HTTPS proxy's own certificate is checked against the proxy's trust store). Omit for
+             *     the public roots (Mozilla's list).
              */
             trust_store?: string | null;
         };
@@ -7953,8 +8010,8 @@ export interface components {
              *     from alerts: `GET feed-providers/{id}/skipped` lists them.
              */
             skipped: components["schemas"]["SkippedCounts"];
-            /** @description An `sqs` trigger: the last receive, message and error; a pending nudge. */
-            sqs?: components["schemas"]["TriggerState"] | null;
+            /** @description An `sqs` trigger: its queue, its last nudge, and the queue's state. */
+            sqs?: components["schemas"]["SqsSubscription"] | null;
             /** @description `dynamic`, `cron` or `sqs`. */
             trigger: string;
         };
@@ -8095,7 +8152,7 @@ export interface components {
             run_ms?: number | null;
             /** @description Time of the last successful scan sample, retained when the next sample fails. Live sources omit this field. */
             sampled_at?: string | null;
-            status: components["schemas"]["QueueStatus"];
+            status: components["schemas"]["QueueStatus2"];
             /**
              * Format: uint64
              * @description Most recently observed admission-to-start and run durations.
@@ -8151,7 +8208,7 @@ export interface components {
             ready: number;
             /** @description Time of the last successful scan sample, retained when the next sample fails. Live sources omit this field. */
             sampled_at?: string | null;
-            status: components["schemas"]["QueueStatus"];
+            status: components["schemas"]["QueueStatus2"];
         };
         /**
          * @description What a queue is doing. The first that applies: its counts couldn't be read, a scan awaits its
@@ -8159,7 +8216,47 @@ export interface components {
          * @enum {string}
          */
         QueueState: "unavailable" | "sampling" | "running" | "ready" | "waiting" | "idle";
+        /** @description An SQS queue's status (feed-scheduling.md §6, §7). */
         QueueStatus: {
+            /** @description Its `sqs_queue_down` alert is open. */
+            alert: boolean;
+            delete_failing_since?: string | null;
+            last_error?: string | null;
+            last_error_at?: string | null;
+            last_message_at?: string | null;
+            last_receive_at?: string | null;
+            /** @description Why the last unreadable message couldn't be read. */
+            last_unreadable?: string | null;
+            /**
+             * Format: uint64
+             * @description Messages that nudged at least one subscriber.
+             */
+            matched: number;
+            name: string;
+            /** @description Core polls it: at least one subscriber is enabled. */
+            polled: boolean;
+            queue: string;
+            receive_failing_since?: string | null;
+            /**
+             * Format: uint64
+             * @description Messages received in all (each id once).
+             */
+            received: number;
+            /** @description The feed providers subscribed to it, enabled or not. */
+            subscribers: string[];
+            /**
+             * Format: uint64
+             * @description Messages that nudged no subscriber (deleted all the same).
+             */
+            unmatched: number;
+            /**
+             * Format: uint64
+             * @description Messages whose body (or SNS `Message`) isn't JSON: they nudge only the subscribers
+             *     without `match`, and count as matched or unmatched as well.
+             */
+            unreadable: number;
+        };
+        QueueStatus2: {
             state: components["schemas"]["QueueState"];
             /** @description Why a waiting queue waits. Only a waiting queue has one. */
             waiting_reason?: components["schemas"]["WaitingReason"] | null;
@@ -9256,7 +9353,7 @@ export interface components {
                  *     `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
                  *     `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and
                  *     `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
-                 *     `feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;
+                 *     `feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
                  *     `lookup_provider_down` 15 min; any other kind at once.
                  */
                 delays?: {
@@ -9544,6 +9641,59 @@ export interface components {
             network: string;
         } | {
             client: string;
+        };
+        /** @description One condition of an `sqs` trigger's `match`. */
+        SqsMatch: {
+            /**
+             * @description A comparison a selected value must pass (`== "malware"`, `>= 3`); omit to need only
+             *     that the path selects something.
+             */
+            is?: string | null;
+            /** @description A JSONPath query into the message body (`$.list`). */
+            path: string;
+        };
+        /**
+         * @description An AWS SQS queue that feed providers subscribe to (feed-scheduling.md §7): core long-polls it
+         *     once, whatever the number of subscribers. The secret access key takes only a
+         *     `${secret:name}` reference; the access key id, an identifier rather than a credential, is
+         *     typed or a reference.
+         */
+        SqsQueueDef: {
+            /**
+             * @description An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue
+             *     only: 16 to 128 letters and digits, or `${secret:name}`.
+             */
+            access_key_id: string;
+            id: string;
+            name: string;
+            /**
+             * @description The proxy its requests go through (no direct fallback). Omit for direct HTTPS. SQS keeps
+             *     the public roots.
+             */
+            proxy?: string | null;
+            /** @description `https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>`. */
+            queue_url: string;
+            /** @description `${secret:name}`. */
+            secret_access_key: string;
+        };
+        /** @description A page of SqsQueueDef items (cursor pagination). */
+        SqsQueueDefPage: {
+            items: components["schemas"]["SqsQueueDef"][];
+            /** @description Pass as `cursor` for the next page; null on the last page. */
+            next_cursor: string | null;
+        };
+        /** @description An `sqs` trigger's subscription (feed-scheduling.md §6). */
+        SqsSubscription: {
+            /** @description Its last nudge, and the id of the message that made it. */
+            last_nudge_at?: string | null;
+            last_nudge_message?: string | null;
+            /** @description The SQS queue it subscribes to. */
+            queue: string;
+            /**
+             * @description The queue's status, its `sqs_queue_down` alert included; null when the queue doesn't
+             *     exist.
+             */
+            queue_status?: components["schemas"]["QueueStatus"] | null;
         };
         /** @description A span in which the provider wasn't checking as usual. */
         StateSpan: {
@@ -9871,52 +10021,21 @@ export interface components {
             /** @default 2m */
             min_interval?: components["schemas"]["Duration"];
         } | {
-            /**
-             * @description An access key id allowed `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue
-             *     only: 16 to 128 letters and digits, or `${secret:name}`.
-             */
-            access_key_id: string;
             /** @default 1h */
             backstop?: components["schemas"]["Duration"];
             /** @constant */
             kind: "sqs";
+            /**
+             * @description Conditions on the message body, all of which must hold for a message to nudge this
+             *     provider (each `{path, is}`: a JSONPath query and an optional comparison, as
+             *     `http_json` verdicts take). An SNS notification's `Message` is matched in place of its
+             *     envelope. Empty: every message nudges it, one whose body isn't JSON included.
+             */
+            match?: components["schemas"]["SqsMatch"][];
             /** @default 2m */
             min_interval?: components["schemas"]["Duration"];
-            /** @description `https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>`. */
-            queue_url: string;
-            /** @description `${secret:name}`. */
-            secret_access_key: string;
-        };
-        /** @description The trigger's state kept in `feed_provider_state.trigger_state_json`. */
-        TriggerState: {
-            /** @default null */
-            delete_failing_since?: string | null;
-            /** @default null */
-            last_error?: string | null;
-            /** @default null */
-            last_error_at?: string | null;
-            /** @default null */
-            last_message_at?: string | null;
-            /** @default null */
-            last_receive_at?: string | null;
-            /**
-             * Format: uint64
-             * @description Messages received in all.
-             * @default 0
-             */
-            messages?: number;
-            /**
-             * @description The queue the streaks and ids are for.
-             * @default null
-             */
-            queue?: string | null;
-            /** @default null */
-            receive_failing_since?: string | null;
-            /**
-             * @description The newest message ids (at most 1000).
-             * @default []
-             */
-            recent_ids?: string[];
+            /** @description The `sqs_queues` object's id. */
+            queue: string;
         };
         /**
          * @description A named trust store (#11, decision record 0220; `config::trust`): PEM certificates that are
@@ -10661,7 +10780,7 @@ export interface operations {
                  */
                 from?: string;
                 /** @description An alert kind. */
-                kind?: "dnssec_bogus" | "upstream_disagrees" | "category_answered" | "category_blocked" | "broad_allow" | "upstream_invalid_spike" | "edge_key_mismatch" | "feed_rules_dropped" | "feed_redirect_added" | "ui_auth_failures" | "edge_offline" | "edge_update_failed" | "edge_activation_failed" | "recovery_unavailable" | "edge_listener_rejected" | "edge_listener_failed" | "edge_upstream_down" | "edge_spool_evicting" | "edge_memory_low" | "edge_fw_set_full" | "edge_fw_repairs" | "edge_fw_drift" | "edge_helper_unreachable" | "edge_ssd_unavailable" | "edge_diag_off_ssd" | "edge_cold_unchecked" | "edge_crash_loop" | "edge_panic" | "edge_redirect_missing" | "edge_unifi_conflict" | "edge_fw_layout_unknown" | "edge_fw_catch_all" | "edge_helper_disabled" | "edge_page_file_refetched" | "edge_tls_version_refused" | "edge_firmware_unsupported" | "edge_firmware_check_failed" | "edge_secrets_unavailable" | "edge_oom_killed" | "edge_proxy_unreachable" | "proxy_unreachable" | "release_invalid" | "feed_provider_down" | "feed_down" | "feed_stale" | "feed_added" | "feed_provider_trigger_down" | "feed_provider_listing_incomplete" | "feed_limit_reached" | "feed_held" | "feed_rebuilt" | "bundle_build_failed" | "bundle_over_budget" | "bundle_cold_share" | "broad_block" | "allow_override" | "bundle_guardrail" | "safety_finding" | "lookup_provider_down" | "lookup_self_test_failed" | "dnssec_unavailable" | "lanca_listener_other_root" | "trust_store_certificate_expiring" | "trust_store_certificate_expired" | "attribution_mismatch" | "attribution_unavailable" | "wire_mismatch" | "transition_false_block" | "transition_false_allow" | "core_disk_low" | "alert_evidence_full";
+                kind?: "dnssec_bogus" | "upstream_disagrees" | "category_answered" | "category_blocked" | "broad_allow" | "upstream_invalid_spike" | "edge_key_mismatch" | "feed_rules_dropped" | "feed_redirect_added" | "ui_auth_failures" | "edge_offline" | "edge_update_failed" | "edge_activation_failed" | "recovery_unavailable" | "edge_listener_rejected" | "edge_listener_failed" | "edge_upstream_down" | "edge_spool_evicting" | "edge_memory_low" | "edge_fw_set_full" | "edge_fw_repairs" | "edge_fw_drift" | "edge_helper_unreachable" | "edge_ssd_unavailable" | "edge_diag_off_ssd" | "edge_cold_unchecked" | "edge_crash_loop" | "edge_panic" | "edge_redirect_missing" | "edge_unifi_conflict" | "edge_fw_layout_unknown" | "edge_fw_catch_all" | "edge_helper_disabled" | "edge_page_file_refetched" | "edge_tls_version_refused" | "edge_firmware_unsupported" | "edge_firmware_check_failed" | "edge_secrets_unavailable" | "edge_oom_killed" | "edge_proxy_unreachable" | "proxy_unreachable" | "release_invalid" | "feed_provider_down" | "feed_down" | "feed_stale" | "feed_added" | "sqs_queue_down" | "feed_provider_listing_incomplete" | "feed_limit_reached" | "feed_held" | "feed_rebuilt" | "bundle_build_failed" | "bundle_over_budget" | "bundle_cold_share" | "broad_block" | "allow_override" | "bundle_guardrail" | "safety_finding" | "lookup_provider_down" | "lookup_self_test_failed" | "dnssec_unavailable" | "lanca_listener_other_root" | "trust_store_certificate_expiring" | "trust_store_certificate_expired" | "attribution_mismatch" | "attribution_unavailable" | "wire_mismatch" | "transition_false_block" | "transition_false_allow" | "core_disk_low" | "alert_evidence_full";
                 /** @description Items per page (default 100, 1 to 500; else 400). */
                 limit?: number;
                 /** @description info, warning or critical. */
@@ -16989,7 +17108,7 @@ export interface operations {
                  * @description The entity kind (`bundle`, `profile`, `lookup_provider`, …; `settings` with id
                  *     `settings`).
                  */
-                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "trust_store" | "network" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
+                kind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "sqs_queue" | "trust_store" | "network" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
             };
             header?: never;
             path?: never;
@@ -17455,6 +17574,213 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listSqsQueues: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: string;
+                /** @description Items per page (default 100, 1 to 500; else 400). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SqsQueueDefPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    createSqsQueues: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SqsQueueDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getSqsQueues: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SqsQueueDef"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    putSqsQueues: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SqsQueueDef"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    deleteSqsQueues: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Outcome"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getSqsQueueStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueStatus"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
             /** @description Error */
             default: {
                 headers: {

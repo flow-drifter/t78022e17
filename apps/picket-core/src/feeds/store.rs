@@ -122,7 +122,9 @@ pub struct ProviderState {
     pub due_cause: Option<String>,
     pub nudged_at: Option<Timestamp>,
     pub k: Option<f64>,
-    pub trigger_state: Option<serde_json::Value>,
+    /// The last SQS nudge and the id of the message that made it.
+    pub last_nudge_at: Option<Timestamp>,
+    pub last_nudge_message: Option<String>,
     pub source_gen: Option<i64>,
     pub last_check_at: Option<Timestamp>,
     pub last_ok_at: Option<Timestamp>,
@@ -141,8 +143,8 @@ pub fn parse_listing(json: &str) -> Option<Listing> {
 
 pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<ProviderState> {
     Ok(c.query_row(
-        "SELECT state_json, listing_json, next_check_at, due_cause, nudged_at, k, trigger_state_json, source_gen,
-                last_check_at, last_ok_at, failing_since, check_started_at, schedule_dirty
+        "SELECT state_json, listing_json, next_check_at, due_cause, nudged_at, k, last_nudge_at, source_gen,
+                last_check_at, last_ok_at, failing_since, check_started_at, schedule_dirty, last_nudge_message
          FROM feed_provider_state WHERE provider_id = ?1",
         [provider],
         |r| {
@@ -155,9 +157,8 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
                 due_cause: r.get(3)?,
                 nudged_at: t(r.get(4)?),
                 k: r.get(5)?,
-                trigger_state: r
-                    .get::<_, Option<String>>(6)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
+                last_nudge_at: t(r.get(6)?),
+                last_nudge_message: r.get(13)?,
                 source_gen: r.get(7)?,
                 last_check_at: t(r.get(8)?),
                 last_ok_at: t(r.get(9)?),

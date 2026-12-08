@@ -25,6 +25,8 @@ import { NameIdFields } from "@/features/lists/id-field";
 import { Setting } from "@/features/lists/settings";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { ProxyPicker } from "@/features/proxies/proxy-picker";
+import { SqsQueueEditor } from "@/features/sqs-queues/sqs-queue-editor";
+import { useEntities } from "@/api/queries";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { WithSecretFields } from "@/features/secrets/secret-fields";
 import { EXCLUDE_CAP, moduleFacts } from "./data";
@@ -201,7 +203,7 @@ export function valueWords(v: unknown): string {
 function triggerWords(t: Record<string, unknown>): string {
   const min = typeof t.min_interval === "string" ? `, at most every ${t.min_interval}` : "";
   if (t.kind === "cron") return `cron ${typeof t.cron === "string" ? t.cron : ""}${min}`;
-  if (t.kind === "sqs") return `sqs${min}`;
+  if (t.kind === "sqs") return `sqs ${typeof t.queue === "string" ? t.queue : ""}${min}`;
   return `dynamic${min}`;
 }
 
@@ -237,20 +239,20 @@ export function ProviderBasics({ api }: { api: ProviderForm }) {
       ) : (
         <Setting api={api} spec={{ path: "name", label: "Name", own: true, help: "What people call the provider. Its id never changes.", control: { kind: "text" } }} />
       )}
-      <Field {...api.field("proxy")} label="Proxy" help="The proxy handles feed downloads and SQS requests and resolves their destination names.">
+      <Field {...api.field("proxy")} label="Proxy" help="The proxy handles feed downloads and resolves their destination names. An SQS trigger's requests take its queue's proxy.">
         {(control) => <ProxyPicker {...control} value={api.v.proxy} onChange={(proxy) => api.set("proxy", proxy)} />}
       </Field>
       <Field
         {...api.field("trust_store")}
         label="Trust store"
-        help="The certificate authorities its downloads trust, through the proxy's tunnel when it has one. SQS requests keep the public certificate authorities."
+        help="The certificate authorities its downloads trust, through the proxy's tunnel when it has one."
       >
         {(control) => (
           <TrustStorePicker
             {...control}
             value={api.v.trust_store}
             onChange={(id) => api.set("trust_store", id)}
-            purpose="The certificate authorities this provider's downloads trust: beside the public ones, or in their place, as the trust store says. SQS requests keep the public ones."
+            purpose="The certificate authorities this provider's downloads trust: beside the public ones, or in their place, as the trust store says."
           />
         )}
       </Field>
@@ -334,25 +336,38 @@ export function ProviderSource({ api, modules }: { api: ProviderForm; modules: M
   );
 }
 
+/** The SQS queue an `sqs` trigger subscribes to, or a new one. */
+function QueuePicker({ id, value, onChange, disabled }: Readonly<{ id: string; value: string; onChange: (v: unknown) => void; disabled: boolean }>) {
+  const queues = useEntities("sqs-queues");
+  const [creating, setCreating] = React.useState(false);
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <IdSelect
+        id={id}
+        value={value || null}
+        nullable
+        noneLabel="Choose a queue"
+        optionsReady={!queues.isPending}
+        disabled={disabled}
+        className="w-full sm:w-96"
+        options={(queues.data ?? []).map((q) => ({ value: q.id, label: `${q.name} · ${q.queue_url}` }))}
+        onChange={(v) => onChange(v ?? "")}
+      />
+      <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => setCreating(true)}><PlusIcon /> New queue</Button>
+      <Link to="/sqs-queues" className="text-small underline underline-offset-2">SQS queues</Link>
+      {creating && <SqsQueueEditor onClose={() => setCreating(false)} onSaved={(q) => { setCreating(false); onChange(q.id); }} />}
+    </div>
+  );
+}
+
+/** The trigger's `queue` field as a queue picker. */
+const queueOverride: FieldOverride = ({ id, value, onChange, disabled }) => (
+  <QueuePicker id={id} value={typeof value === "string" ? value : ""} onChange={onChange} disabled={disabled} />
+);
+const TRIGGER_OVERRIDES: Record<string, FieldOverride> = { queue: queueOverride };
+
 /** When the provider is checked: the trigger, from core's schema, with what each kind means. */
 export function ProviderTrigger({ api }: { api: ProviderForm }) {
-  const overrides = React.useMemo<Record<string, FieldOverride>>(
-    () => ({
-      queue_url: ({ renderDefault }) => (
-        <div className="space-y-1">
-          {renderDefault()}
-          <p className="text-small text-muted-foreground">
-            The secret access key below is always a stored secret; the access key id is typed or a stored secret. Stored secrets are listed under{" "}
-            <Link to="/secrets" className="underline underline-offset-2">
-              Secrets
-            </Link>
-            .
-          </p>
-        </div>
-      ),
-    }),
-    [],
-  );
   return (
     <FormSection
       title="When it is checked"
@@ -363,11 +378,11 @@ export function ProviderTrigger({ api }: { api: ProviderForm }) {
     >
       <OriginNote api={api} path="trigger" name="When it is checked">
         <WithSecretFields>
-          <SchemaForm schema={TRIGGER_SCHEMA} root={openapiRoot} value={api.v.trigger ?? { kind: "dynamic" }} onChange={(t) => api.set("trigger", t)} overrides={overrides} idPrefix="trigger" />
+          <SchemaForm schema={TRIGGER_SCHEMA} root={openapiRoot} value={api.v.trigger ?? { kind: "dynamic" }} onChange={(t) => api.set("trigger", t)} overrides={TRIGGER_OVERRIDES} idPrefix="trigger" />
         </WithSecretFields>
       </OriginNote>
       <Explain>
-        dynamic: Picket learns when each feed usually changes and checks shortly after. cron: at fixed times, in UTC. sqs: when a message arrives on an AWS queue, and at least as often as the backstop.
+        dynamic: Picket learns when each feed usually changes and checks shortly after. cron: at fixed times, in UTC. sqs: when a message on an SQS queue matches, and at least as often as the backstop. A match condition is a JSONPath into the message body (an SNS notification&apos;s Message is read in its place), with an optional comparison such as == &quot;malware-domains&quot; or &gt;= 3; every condition must hold. Without conditions, every message counts.
       </Explain>
       {api.field("trigger").error && (
         <p role="alert" className="text-small text-critical-foreground">

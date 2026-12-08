@@ -21,15 +21,16 @@ import { Input } from "@/components/ui/input";
 import { SECRET_NAME, schemedReference, schemedSecretOf, secretNameOf, secretReference, secretUsers } from "@/lib/secret-refs";
 import { cn } from "@/lib/utils";
 
-/** How many places use each secret, read as the Secrets page reads it; null until the providers and proxies are read. */
+/** How many places use each secret, read as the Secrets page reads it; null until the providers, proxies and queues are read. */
 export function useSecretUses(): Map<string, number> | null {
   const feeds = useEntities("feed-providers");
   const lookups = useEntities("lookup-providers");
   const proxies = useEntities("proxies");
+  const queues = useEntities("sqs-queues");
   return React.useMemo(() => {
-    if (!feeds.data || !lookups.data || !proxies.data) return null;
-    return new Map([...secretUsers(feeds.data, lookups.data, proxies.data)].map(([n, users]) => [n, users.length]));
-  }, [feeds.data, lookups.data, proxies.data]);
+    if (!feeds.data || !lookups.data || !proxies.data || !queues.data) return null;
+    return new Map([...secretUsers(feeds.data, lookups.data, proxies.data, queues.data)].map(([n, users]) => [n, users.length]));
+  }, [feeds.data, lookups.data, proxies.data, queues.data]);
 }
 
 function usesWords(n: number): string {

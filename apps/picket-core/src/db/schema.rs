@@ -98,9 +98,12 @@ pub struct Schema {
 /// Version 32: a lookup provider records its effective routes (`lookup_providers.proxy_id`,
 /// `dns_group_id`, #66).
 /// Version 33: a bundle has a description (`bundles.description`, #315).
+/// Version 34: SQS queues are objects of their own (`sqs_queues`, `sqs_queue_state`) that feed
+/// providers subscribe to (#322); a provider keeps its last nudge (`last_nudge_at`,
+/// `last_nudge_message`), and `trigger_state_json` is gone.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 33,
+    version: 34,
     sql: CORE_SQL,
 };
 
@@ -584,6 +587,37 @@ CREATE TABLE upstreams (
 CREATE TABLE proxies (
     id TEXT PRIMARY KEY,
     body_json TEXT NOT NULL
+) STRICT;
+
+-- SQS queues feed providers subscribe to (#322, feed-scheduling.md §7).
+CREATE TABLE sqs_queues (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    queue_url TEXT NOT NULL,
+    access_key_id TEXT NOT NULL,
+    secret_access_key TEXT NOT NULL,
+    proxy_id TEXT
+) STRICT;
+
+-- A queue's poll state: gen, a new opaque id at each save of the queue and each change to its
+-- proxy's connection, so a poll task started for an older one writes nothing; the last receive,
+-- message and error; the message counts; the failing streaks; the newest message ids
+-- (`feeds::sqs::RECENT_IDS`), as a JSON array.
+CREATE TABLE sqs_queue_state (
+    queue_id TEXT PRIMARY KEY,
+    gen INTEGER NOT NULL,
+    last_receive_at TEXT,
+    last_message_at TEXT,
+    received INTEGER NOT NULL DEFAULT 0,
+    matched INTEGER NOT NULL DEFAULT 0,
+    unmatched INTEGER NOT NULL DEFAULT 0,
+    unreadable INTEGER NOT NULL DEFAULT 0,
+    last_unreadable TEXT,
+    last_error TEXT,
+    last_error_at TEXT,
+    receive_failing_since TEXT,
+    delete_failing_since TEXT,
+    recent_ids_json TEXT NOT NULL DEFAULT '[]'
 ) STRICT;
 
 -- Named trust stores (#11, decision record 0220): PEM certificates only, and whether Mozilla's
@@ -1594,8 +1628,9 @@ CREATE INDEX alerts_kind_edge ON alerts(kind, edge_id);
 -- Feed providers, runs and checks (feeds.md, feed-scheduling.md, providers.md §2–§3) ----------
 -- One row per feed provider (providers.md §2, feed-scheduling.md): the module's state for the
 -- provider and its latest listing; next_check_at and due_cause (trigger, sqs, backstop,
--- check_now, first, edit); nudged_at: the newest SQS nudge; k: the aggressiveness; the trigger's
--- own state (sqs: last receive, message and errors, the recent message ids); source_gen as for
+-- check_now, first, edit); nudged_at: the newest SQS nudge not yet served by a check;
+-- last_nudge_at and last_nudge_message: the last SQS nudge and the id of the message that made
+-- it; k: the aggressiveness; source_gen as for
 -- feeds; last_check_at (min_interval), last_ok_at; failing_since: the current streak of checks
 -- that failed as a whole or in every file (feed_provider_down); check_started_at: the running
 -- check's start (a nudge after it makes the provider due again); skipped_json: selected files
@@ -1612,7 +1647,8 @@ CREATE TABLE feed_provider_state (
     due_cause TEXT,
     nudged_at TEXT,
     k REAL,
-    trigger_state_json TEXT,
+    last_nudge_at TEXT,
+    last_nudge_message TEXT,
     creation_gen INTEGER,
     proxy_gen INTEGER NOT NULL DEFAULT 0,
     trigger_gen INTEGER NOT NULL DEFAULT 0,
@@ -2244,6 +2280,8 @@ mod tests {
         "safety_checks",
         "secrets",
         "settings",
+        "sqs_queue_state",
+        "sqs_queues",
         "store_seq",
         "temp_allows",
         "tier_dry_runs",

@@ -325,6 +325,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         only.is_none_or(|o| {
             o == k
                 || (o == EntityKind::Feed && k == EntityKind::FeedProvider)
+                || (o == EntityKind::Feed && k == EntityKind::SqsQueue)
                 || (o == EntityKind::Upstream && k == EntityKind::UpstreamGroup)
         })
     };
@@ -488,6 +489,25 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         for row in st.query_map([], |r| r.get::<_, String>(0))? {
             let p: ProxyDef = serde_json::from_str(&row?)?;
             m.proxies.insert(p.id.clone(), p);
+        }
+    }
+    if want(EntityKind::SqsQueue) {
+        let mut st = conn.prepare(
+            "SELECT id, name, queue_url, access_key_id, secret_access_key, proxy_id FROM sqs_queues",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(SqsQueueDef {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                queue_url: r.get(2)?,
+                access_key_id: r.get(3)?,
+                secret_access_key: r.get(4)?,
+                proxy: r.get(5)?,
+            })
+        })?;
+        for q in rows {
+            let q = q?;
+            m.sqs_queues.insert(q.id.clone(), q);
         }
     }
     if want(EntityKind::TrustStore) {
@@ -879,6 +899,25 @@ pub fn write_proxy(tx: &Transaction<'_>, p: &ProxyDef) -> Result<()> {
         "INSERT INTO proxies(id, body_json) VALUES (?1, ?2)
          ON CONFLICT(id) DO UPDATE SET body_json = excluded.body_json",
         params![p.id, to_json(p)?],
+    )?;
+    Ok(())
+}
+
+pub fn write_sqs_queue(tx: &Transaction<'_>, q: &SqsQueueDef) -> Result<()> {
+    tx.execute(
+        "INSERT INTO sqs_queues(id, name, queue_url, access_key_id, secret_access_key, proxy_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, queue_url = excluded.queue_url,
+             access_key_id = excluded.access_key_id, secret_access_key = excluded.secret_access_key,
+             proxy_id = excluded.proxy_id",
+        params![
+            q.id,
+            q.name,
+            q.queue_url,
+            q.access_key_id,
+            q.secret_access_key,
+            q.proxy
+        ],
     )?;
     Ok(())
 }
@@ -1335,12 +1374,23 @@ pub fn set_secret(
             updated_at = excluded.updated_at",
         params![name, sealed, picket_api::ids::new_id64(), crate::util::now_ts()],
     )?;
-    // Wake affected SQS long polls/backoff and retire their pools without resetting feed validators.
+    // Retire the affected feed providers' pools without resetting feed validators, and restart
+    // the SQS polls whose proxy authenticates with it.
+    let proxy_uses = "SELECT id FROM proxies
+         WHERE json_extract(body_json, '$.authentication.username_secret') = ?1
+            OR json_extract(body_json, '$.authentication.password_secret') = ?1";
     tx.execute(
-        "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id IN
-         (SELECT f.id FROM feed_providers f JOIN proxies p ON p.id = f.proxy_id
-          WHERE json_extract(p.body_json, '$.authentication.username_secret') = ?1
-             OR json_extract(p.body_json, '$.authentication.password_secret') = ?1)",
+        &format!(
+            "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id IN
+             (SELECT id FROM feed_providers WHERE proxy_id IN ({proxy_uses}))"
+        ),
+        [format!("${{secret:{name}}}")],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE sqs_queue_state SET gen = random() WHERE queue_id IN
+             (SELECT id FROM sqs_queues WHERE proxy_id IN ({proxy_uses}))"
+        ),
         [format!("${{secret:{name}}}")],
     )?;
     journal::record(
@@ -1390,6 +1440,16 @@ pub fn delete_secret(tx: &Transaction<'_>, name: &str, actor: &Actor) -> CoreRes
             proxy.id
         )));
     }
+    if let Some(q) = m
+        .sqs_queues
+        .values()
+        .find(|q| q.secret_refs().iter().any(|r| r == name))
+    {
+        return Err(CoreError::Conflict(format!(
+            "SQS queue {:?} references secret {name:?}",
+            q.id
+        )));
+    }
     super::change::delete_rows(tx, EntityKind::Secret, name)?;
     journal::record(
         tx,
@@ -1428,6 +1488,7 @@ fn entity_values(m: &Model, kind: EntityKind) -> Vec<(String, Value)> {
         EntityKind::Profile => vals(&m.profiles),
         EntityKind::Upstream => vals(&m.upstreams),
         EntityKind::Proxy => vals(&m.proxies),
+        EntityKind::SqsQueue => vals(&m.sqs_queues),
         EntityKind::TrustStore => vals(&m.trust_stores),
         EntityKind::Network => super::networks::all(m)
             .filter_map(|n| serde_json::to_value(n).ok().map(|v| (n.id.clone(), v)))

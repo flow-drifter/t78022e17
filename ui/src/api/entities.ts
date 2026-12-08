@@ -13,6 +13,7 @@ import type {
   Page,
   ProfileDef,
   ProxyDef,
+  SqsQueueDef,
   TrustStoreDef,
   UpstreamDef,
   UpstreamGroupDef,
@@ -23,6 +24,7 @@ export interface EntityTypes {
   listeners: ListenerDef;
   profiles: ProfileDef;
   proxies: ProxyDef;
+  "sqs-queues": SqsQueueDef;
   "trust-stores": TrustStoreDef;
   networks: NetworkDef;
   upstreams: UpstreamDef;
@@ -42,6 +44,7 @@ export const ENTITY_SCHEMA: Record<EntityKind, string> = {
   listeners: "ListenerDef",
   profiles: "ProfileDef",
   proxies: "ProxyDef",
+  "sqs-queues": "SqsQueueDef",
   "trust-stores": "TrustStoreDef",
   networks: "NetworkDef",
   upstreams: "UpstreamDef",
@@ -58,6 +61,7 @@ export const ENTITY_LABEL: Record<EntityKind, string> = {
   listeners: "listener",
   profiles: "profile",
   proxies: "proxy",
+  "sqs-queues": "SQS queue",
   "trust-stores": "trust store",
   networks: "network",
   upstreams: "upstream",

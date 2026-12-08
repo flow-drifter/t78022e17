@@ -170,7 +170,7 @@ pub(super) async fn add(
     template: Value,
     actor: Actor,
 ) -> ApiResult<AddedUrl> {
-    let (model, generations) = feed_config(s).await?;
+    let (model, generations, _) = feed_config(s).await?;
     let repo = candidates(&model, &generations, &url);
     // An explicitly pinned feed already identifies its provider without discovery.
     if url.branch.is_some()

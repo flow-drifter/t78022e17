@@ -51,7 +51,8 @@ outside that scope. The service's free-text error message stays out of status.
 A successful receive can return ten 1 MiB message bodies. JSON escaping can expand each
 input byte to six bytes on the wire. The connector accepts up to 61 MiB for that response,
 including 1 MiB for the envelope and message metadata. It buffers the response as it arrives.
-Each poller has at most one receive in flight. With `P` active SQS pollers, the connector
+Each poller (one per SQS queue with an enabled subscriber, #322) has at most one receive in
+flight. With `P` active SQS pollers, the connector
 can therefore admit up to `P × 61 MiB` of encoded receive data at once. This is the accepted
 aggregate bound. Allocator overhead and decoded SDK objects consume additional memory.
 Delete responses and HTTP error responses retain the 1 MiB limit.
@@ -60,7 +61,7 @@ Configure the SDK for one attempt. Picket owns the receive backoff and the indep
 backoff, including credentials, transport, service errors and failed entries in a successful
 batch. This keeps the first failure visible to alerts and lets cancellation, new credentials
 and a new receipt take effect between attempts. The transport's deadlines cover each exchange.
-The shared-queue work in #121 can reuse these schedules.
+The shared queues of #322 (one poller per queue, whatever its subscribers) reuse these schedules.
 
 Keep the bounded in-memory pending deletes. Relying entirely on redelivery would delay recovery
 until the visibility timeout, obscure the end of a delete-failure alert, and risk hot polling a
