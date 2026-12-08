@@ -10,7 +10,7 @@ async fn downloads_and_signed_queue_operations_go_through_an_mtls_tunnel() {
     let (server, queue, _) = servers().await;
     let direct = TestServer::start(&[LISTS, SQS], |_| Reply::status(503)).await;
     let relay = TestRelay::start(server.addr).await;
-    let mut feed_http = direct.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&direct);
     feed_http.extra_roots.push(server.root_der.clone());
     let c = common::start_core_with(
         Some(json!({"web":{"tls":"off"}})),

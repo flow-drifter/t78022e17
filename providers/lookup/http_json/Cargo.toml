@@ -19,8 +19,6 @@ percent-encoding.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# `json_match`: JSONPath queries for verdicts
-serde_json_path.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true

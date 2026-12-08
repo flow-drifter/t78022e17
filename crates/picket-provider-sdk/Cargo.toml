@@ -31,6 +31,7 @@ modules = [
     "dep:rand",
     "dep:regex",
     "dep:serde_json",
+    "dep:serde_json_path",
     "dep:sha2",
     "dep:thiserror",
     "dep:tokio",
@@ -69,6 +70,8 @@ percent-encoding = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+# `json_match`: JSONPath (RFC 9535) queries, without `regex` filters
+serde_json_path = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

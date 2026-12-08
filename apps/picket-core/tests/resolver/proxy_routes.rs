@@ -645,7 +645,7 @@ async fn a_feed_providers_proxy_that_cant_be_reached_raises_proxy_unreachable() 
 async fn a_failed_proxy_unreachable_raise_is_retried_by_the_next_connection() {
     let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
     let relay = Proxy::start(Kind::Http).await;
-    let mut feed_http = lists.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&lists);
     feed_http.resolve.clear();
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
@@ -817,7 +817,7 @@ async fn cores_resolver_dials_its_group_through_an_mtls_tunnel() {
     let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
     let (member, member_ca) = doh("resolver.example").await;
     let relay = TestRelay::start(member.addr).await;
-    let mut feed_http = lists.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&lists);
     feed_http.resolve.clear();
     feed_http.test_dns_port = lists.addr.port();
     let c = common::start_core_with(
@@ -887,7 +887,7 @@ async fn an_mtls_relay_that_refuses_the_client_certificate_raises_proxy_unreacha
     use picket_core::modules::download::testkit::TestRelay;
     let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
     let relay = TestRelay::start(lists.addr).await;
-    let mut feed_http = lists.http_options();
+    let mut feed_http = picket_download::testkit::http_options(&lists);
     feed_http.resolve.clear();
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),

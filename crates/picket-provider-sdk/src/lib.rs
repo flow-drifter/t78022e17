@@ -8,8 +8,8 @@
 //! - [`lookup`]: [`lookup::LookupModule`] and [`lookup::LookupCtx`] (HTTP client, DNS server
 //!   client, per-provider state, clock).
 //! - Shared: [`secrets`] (`${secret:name}` references), [`Clock`], [`Category`], module ids,
-//!   [`cron`] schedules, [`time`] (Picket's timestamp forms) and [`upstream`] (DNS server
-//!   addressing).
+//!   [`cron`] schedules, [`json_match`] (JSONPath conditions), [`time`] (Picket's timestamp
+//!   forms) and [`upstream`] (DNS server addressing).
 //! - [`testkit`] (feature `testkit`): a scripted HTTPS server and its client, a manual clock, a
 //!   temporary staging directory and mock lookup clients.
 //!
@@ -40,6 +40,8 @@ pub const HISTORY_CHANGES: usize = 20;
 pub mod cron;
 #[cfg(feature = "modules")]
 pub mod download;
+#[cfg(feature = "modules")]
+pub mod json_match;
 #[cfg(feature = "modules")]
 pub mod lookup;
 #[cfg(feature = "modules")]

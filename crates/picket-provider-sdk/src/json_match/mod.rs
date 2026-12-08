@@ -1,5 +1,6 @@
 //! A shared JSON matcher: a JSONPath (RFC 9535) query and a [`Comparison`], each parsed once
-//! from a config and evaluated on each document. `http_json` verdicts use it.
+//! from a config and evaluated on each document. `http_json` verdicts and core's SQS message
+//! matches use it.
 //!
 //! A [`Condition`] `{path, is}` holds when **any** value the path selects passes `is`, or, without
 //! `is`, when the path selects anything. A path that selects nothing, or only values of another

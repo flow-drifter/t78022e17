@@ -57,7 +57,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use jiff::Timestamp;
-use picket_lookup::json_match::{Comparison, Condition, JsonPath};
+use picket_provider_sdk::json_match::{Comparison, Condition, JsonPath};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 use serde_json::{Value, json};

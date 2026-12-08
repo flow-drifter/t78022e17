@@ -2,7 +2,7 @@
 //!
 //! Config: `{method, url: "https://api.example.net/v1/domain/{domain}", headers: {"Authorization":
 //! "Bearer ${secret:key}"}, verdict: {path: "$.risk_score", block_if: ">= 7.0", clean_if: "<
-//! 4.0"}}`. `path` is a JSONPath query ([`crate::json_match`]); a comparison holds when any value
+//! 4.0"}}`. `path` is a JSONPath query (`picket_provider_sdk::json_match`); a comparison holds when any value
 //! the path selects passes it. Comparisons are numeric or string equality (booleans by equality
 //! too), and `block_if` is checked first. Redirects aren't followed.
 //!
@@ -27,8 +27,6 @@
     )
 )]
 
-pub mod json_match;
-
 pub mod retry_after;
 
 use std::collections::BTreeMap;
@@ -49,7 +47,7 @@ use picket_provider_sdk::lookup::{
     Answer, HttpError, HttpRequest, HttpResponse, LookupCtx, LookupError, LookupModule, Verdict,
 };
 
-use crate::json_match::{Comparison, Condition, JsonPath};
+use picket_provider_sdk::json_match::{Comparison, Condition, JsonPath};
 
 /// The module id.
 pub const ID: &str = "http_json";

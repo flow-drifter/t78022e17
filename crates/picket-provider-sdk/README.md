@@ -89,7 +89,7 @@ The reference modules in `fixtures/provider-workspace` and the built-in modules 
 ## What the host does for the module
 
 **Proxies.** A provider may be configured to reach its source through a proxy group (SOCKS5,
-HTTP CONNECT or HTTPS, with the group's route checks). The module never sees it:
+HTTP CONNECT, HTTPS or an mTLS tunnel, with the group's route checks). The module never sees it:
 it sends requests through `ctx.http` (and DNS queries through `ctx.dns()`), and the host's
 client applies the provider's proxy, trust store and resolver. A module's code is the same with
 or without a proxy, so the testkit has none; proxy behaviour is tested in the host.
