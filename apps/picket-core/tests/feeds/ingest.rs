@@ -2653,7 +2653,7 @@ async fn in_block_common(c: &Core, feed: &str) -> bool {
 async fn presets_install_and_restore() {
     let c = core_with(None, None).await;
     let list = get_json(&c, "/feed-presets").await;
-    assert_eq!(list.as_array().unwrap().len(), 8);
+    assert_eq!(list.as_array().unwrap().len(), 9);
     let r = ui(&c, Method::POST, "/feed-presets/private-ipv4")
         .json(&json!({}))
         .send()
