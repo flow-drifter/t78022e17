@@ -1,3 +1,4 @@
+import type { components } from "@/api/schema";
 import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
 import { normalizeMac } from "./mac";
 
@@ -6,8 +7,8 @@ import { normalizeMac } from "./mac";
 // configuration now, and why: its client entry by MAC or by range, the default, or none), and a
 // device's own page reads `GET /devices/{key}/protection` for what its records show, with how
 // the edge chose each profile (a listener endpoint included). The client the query log last
-// attributed the device to is evidence beside it, never the answer. `clientEntryFor` stays for
-// what core cannot know: which devices an unsaved client entry would name.
+// attributed the device to is evidence beside it, never the answer. What an unsaved change does
+// to the seen devices is core's answer too (`POST /config/impact`, `devices_changed`).
 
 function parseV4(a: string): number | null {
   const p = a.split(".");
@@ -126,11 +127,41 @@ export function protectionFor(device: DeviceLike & { configured?: Configured }, 
   };
 }
 
-export function devicesOf(entry: Pick<ClientDef, "name" | "macs" | "source_ips">, devices: SeenDevice[], clients: ClientDef[]): SeenDevice[] {
-  return devices.filter((d) => clientEntryFor(d, clients)?.entry.name === entry.name);
+export type DevicesChanged = NonNullable<components["schemas"]["Affected"]["devices_changed"]>;
+
+/** A configured profile in words: "profile p1 (client entry tablet)", "the default profile (p1)", "no profile". */
+export function configuredText(c: Configured): string {
+  if (!c.profile) return "no profile";
+  if (c.reason === "default") return `the default profile (${c.profile})`;
+  return c.client ? `profile ${c.profile} (client entry ${c.client})` : `profile ${c.profile}`;
+}
+
+/**
+ * Core's answer to which seen devices a proposed change moves (`devices_changed`), as a line of an
+ * impact note. `except` leaves out the device the note already speaks of.
+ */
+export function devicesChangedLine(changed: DevicesChanged, label: (key: string) => string, except?: string): string {
+  const items = changed.items.filter((d) => d.key !== except);
+  const days = Math.round(changed.window_s / 86_400);
+  const other = except ? "other " : "";
+  const partial = changed.complete ? "" : " Not every seen device was read, so there may be more.";
+  if (items.length === 0) return changed.complete ? `No ${other}device seen in the last ${days} days changes protection.` : `No ${other}device among those read from the last ${days} days changes protection; not every seen device was read.`;
+  const shown = items.slice(0, 5).map((d) => `${label(d.key)} from ${configuredText(d.before)} to ${configuredText(d.after)}`);
+  const more = items.length > 5 ? `, and ${items.length - 5} more` : "";
+  return `${items.length} ${other}seen ${items.length === 1 ? "device changes" : "devices change"} protection: ${shown.join("; ")}${more}.${partial}`;
 }
 
 /** The seen devices that get a profile through a client entry or as the default, as core says (`configured`). */
 export function devicesUsingProfile<T extends { configured?: SeenDevice["configured"] | null }>(profileId: string, devices: T[]): T[] {
   return devices.filter((d) => d.configured?.profile === profileId);
+}
+
+/** Core's answer to a preview (`POST /config/impact`) as one line: the seen devices it moves, or why that is not known. */
+export function impactLine(q: { data?: components["schemas"]["Impact"]; error: unknown }, label: (key: string) => string, except?: string): string {
+  if (q.error) return "Which seen devices this changes could not be read.";
+  if (!q.data) return "Which seen devices this changes is not known yet.";
+  if (q.data.refusal) return `Core would refuse it: ${q.data.refusal.message}`;
+  // Null: the change touches nothing that selects a device's profile.
+  const changed = q.data.affected.devices_changed;
+  return changed ? devicesChangedLine(changed, label, except) : "It changes no device's protection.";
 }

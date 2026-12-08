@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
-import { clientEntryFor, devicesOf, devicesUsingProfile, inRange, protectionFor } from "./protection";
+import { clientEntryFor, devicesChangedLine, devicesUsingProfile, impactLine, inRange, protectionFor } from "./protection";
 
 // Which protection a device gets, worked out from the configuration as it is now (DESIGN §4).
 
@@ -68,17 +68,34 @@ describe("protection", () => {
     expect(fresh).toMatchObject({ entry: { name: "tablet" }, profileId: "kids", loggedClient: null, agrees: false });
   });
 
-  it("counts the devices an entry names and those a profile reaches by the same rule", () => {
+  it("counts the devices a profile reaches by core's answer", () => {
     const devices = [
       device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01", client: "tablet" }),
       device("02:aa:bb:cc:dd:02", { mac: "02:aa:bb:cc:dd:02", client: "tablet" }),
       device("192.168.1.9", { addresses: ["192.168.1.9"] }),
     ];
-    expect(devicesOf(clients[0]!, devices, clients).map((d) => d.key)).toEqual(["02:aa:bb:cc:dd:01"]);
     // Who gets a profile is core's `configured` (A-4), never worked out again here.
     const got = devices.map((d, i) => ({ ...d, configured: { profile: i === 0 ? "kids" : "default", reason: i === 0 ? "client_mac" : "default" } }));
     expect(devicesUsingProfile("kids", got).map((d) => d.key)).toEqual(["02:aa:bb:cc:dd:01"]);
     expect(devicesUsingProfile("default", got).map((d) => d.key)).toEqual(["02:aa:bb:cc:dd:02", "192.168.1.9"]);
     expect(devicesUsingProfile("default", devices)).toEqual([]);
+  });
+
+  it("says which seen devices a proposed change moves, as core lists them", () => {
+    const items = [
+      { key: "192.168.1.50", before: { profile: "p1", reason: "client_range", client: "lan" }, after: { profile: "p2", reason: "client_range", client: "office" } },
+      { key: "tablet", before: { profile: "p1", reason: "client_mac", client: "tablet" }, after: { profile: "default", reason: "default", client: null } },
+    ];
+    const label = (k: string) => (k === "tablet" ? "Tablet" : k);
+    expect(devicesChangedLine({ items, window_s: 259_200, complete: true }, label)).toBe(
+      "2 seen devices change protection: 192.168.1.50 from profile p1 (client entry lan) to profile p2 (client entry office); Tablet from profile p1 (client entry tablet) to the default profile (default).",
+    );
+    expect(devicesChangedLine({ items: items.slice(1), window_s: 259_200, complete: false }, label, "tablet")).toBe("No other device among those read from the last 3 days changes protection; not every seen device was read.");
+  });
+
+  it("tells a preview not read yet from one that changes nothing that selects a profile", () => {
+    const answer = (devices_changed: unknown) => ({ data: { accepted: true, refusal: null, issues: [], affected: { profiles: [], clients: [], devices_seen: null, devices_changed, edges: [], builds: [] }, feeds_added: [], feeds_deleted: [], notes: [] } as never, error: null });
+    expect(impactLine({ error: null }, (k) => k)).toBe("Which seen devices this changes is not known yet.");
+    expect(impactLine(answer(null), (k) => k)).toBe("It changes no device's protection.");
   });
 });

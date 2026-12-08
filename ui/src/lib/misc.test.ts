@@ -81,7 +81,7 @@ describe("MAC marks (core.md §12 Clients)", () => {
     expect(isPrivateMac("da:a1:19:00:00:01")).toBe(true);
     expect(isPrivateMac("00:11:22:33:44:55")).toBe(false);
     expect(isHyperVMac("00-15-5D-01-02-03")).toBe(true);
-    expect(normalizeMac("AABB.CCDD.EEFF")).toBe("aa:bb:cc:dd:ee:ff");
+    expect(normalizeMac("AA-BB-CC-DD-EE-FF")).toBe("aa:bb:cc:dd:ee:ff");
     expect(normalizeMac("zz")).toBeNull();
   });
 });

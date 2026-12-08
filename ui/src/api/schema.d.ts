@@ -2806,6 +2806,11 @@ export interface components {
             /** @description Client entries that select one of `profiles`, or that the change itself edits. */
             clients: string[];
             /**
+             * @description Seen devices whose configured profile changes; null when the change touches no client
+             *     entry, profile, network or settings (nothing that selects a device's profile).
+             */
+            devices_changed?: components["schemas"]["DevicesChanged"] | null;
+            /**
              * @description Devices whose records named one of `profiles` in the window; null when no profile is
              *     affected.
              */
@@ -3962,6 +3967,13 @@ export interface components {
              */
             queries: number;
         };
+        /** @description A seen device whose configured profile, or the reason for it, the change alters. */
+        DeviceChange: {
+            after: components["schemas"]["Configured"];
+            before: components["schemas"]["Configured"];
+            /** @description The device's key, as `GET devices` lists it. */
+            key: string;
+        };
         /** @description One device in a profile's view. */
         DeviceCount: {
             /** Format: int64 */
@@ -3982,6 +3994,15 @@ export interface components {
              * @description Devices the filters match in all (before paging).
              */
             total: number;
+        };
+        /** @description The devices seen in the window whose `configured` (as `GET devices` gives it) the change alters. */
+        DevicesChanged: {
+            /** @description False when the query log's device cap cut the devices read. */
+            complete: boolean;
+            /** @description Most recently seen first. */
+            items: components["schemas"]["DeviceChange"][];
+            /** Format: uint64 */
+            window_s: number;
         };
         /** @description Devices seen with an affected profile. */
         DevicesSeen: {

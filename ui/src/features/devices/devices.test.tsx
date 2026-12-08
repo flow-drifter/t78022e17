@@ -18,7 +18,19 @@ afterEach(() => clearFollows());
 type Rec = Record<string, unknown>;
 const fx = fixtures as unknown as Record<string, Rec & { items: Rec[] }>;
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
-const mutations = (calls: Call[]) => calls.filter((c) => c.method !== "GET");
+// A preview (`POST /config/impact`) changes nothing.
+const mutations = (calls: Call[]) => calls.filter((c) => c.method !== "GET" && c.path !== "/config/impact");
+const previews = (calls: Call[]) => calls.filter((c) => c.path === "/config/impact");
+/** Core's impact answer, with the seen devices whose configured profile the change alters. */
+const impactWith = (items: { key: string; before: Rec; after: Rec }[]) => ({
+  accepted: true,
+  refusal: null,
+  issues: [],
+  affected: { profiles: [], clients: [], devices_seen: null, devices_changed: { items, window_s: 259_200, complete: true }, edges: [], builds: [] },
+  feeds_added: [],
+  feeds_deleted: [],
+  notes: [],
+});
 
 const DEFAULT = fx["/profiles"]!.items[0];
 const P1 = { ...DEFAULT, id: "p1", name: "Kids", block: ["block-common"], trial_bundles: ["warn-common"], query_log: "blocked_and_problems" };
@@ -56,6 +68,7 @@ function core(extra: Route[] = []) {
       },
     },
     { method: "PUT", path: "/clients/order", body: { id: "", entity: null, warnings: [] } },
+    { method: "POST", path: "/config/impact", body: impactWith([]) },
     { method: "GET", path: "/profiles", body: page([DEFAULT, P1]) },
     { method: "GET", path: "/profiles/p1", body: P1 },
     // The edge is offline: core names a new configuration after a change, the edge has not applied it.
@@ -128,12 +141,13 @@ describe("a new client from a seen device", () => {
     // By its address: never the MAC logged there, which may be another device's (core c58ba80).
     expect(within(form).queryByText("02:aa:bb:cc:dd:02")).toBeNull();
     expect(screen.getByText(/pinned by its source addresses, because the edges did not identify it by a MAC address of its own/)).toBeInTheDocument();
-    // Who the entry reaches, before it is saved: both devices seen at that address.
-    await waitFor(() => expect(form.querySelector("[data-slot=impact]")).not.toBeNull(), T);
-    const impact = form.querySelector("[data-slot=impact]") as HTMLElement;
-    expect(impact).toHaveTextContent("It names 2 seen devices: 02:aa:bb:cc:dd:02, 192.0.2.11.");
-    expect(impact).toHaveTextContent("It assigns no profile, so they get the default profile (default).");
+    // What the entry changes, before it is saved, is core's answer for the named draft.
+    const note = form.querySelector("[data-slot=impact]") as HTMLElement;
+    expect(note).toHaveTextContent("Name the entry to see which seen devices it changes.");
     await user.type(within(form).getByLabelText("Name"), "printer");
+    await waitFor(() => expect(note).toHaveTextContent("No device seen in the last 3 days changes protection."), T);
+    expect(note).toHaveTextContent("It also applies to devices not seen yet that it names.");
+    expect(previews(calls).at(-1)?.body).toMatchObject({ kind: "client", op: "create", body: { name: "printer", macs: [], source_ips: ["192.0.2.11"] } });
     await user.click(within(form).getByRole("button", { name: "Create client" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/clients/printer"), T);
     const post = mutations(calls).find((c) => c.method === "POST")!;
@@ -292,15 +306,18 @@ describe("a device", () => {
 
   it("shows what a profile change does before it is saved, saves it on the entry, and follows it to the edges", async () => {
     const user = userEvent.setup();
-    const { calls } = core();
+    const own = { key: "tablet", before: { profile: "p1", reason: "client_mac", client: "tablet" }, after: { profile: "default", reason: "client_mac", client: "tablet" } };
+    const other = { key: "192.0.2.11", before: { profile: "p1", reason: "client_range", client: "tablet" }, after: { profile: "default", reason: "default", client: null } };
+    const { calls } = core([{ method: "POST", path: "/config/impact", body: impactWith([own, other]) }]);
     renderApp("/devices/tablet");
     const select = await screen.findByLabelText("Profile assigned by the client entry tablet", undefined, T);
     await user.click(select);
     await user.click(await screen.findByRole("option", { name: "Default (default)" }));
     const impact = document.querySelector("[data-slot=impact]") as HTMLElement;
     expect(impact).toHaveTextContent("This device goes from profile p1 to profile default.");
-    // The entry names another seen device (the tablet's second MAC), which changes with it.
-    expect(impact).toHaveTextContent("The entry tablet names no other seen device.");
+    // The other seen devices the change moves are core's answer, the device itself left out.
+    await waitFor(() => expect(impact).toHaveTextContent("1 other seen device changes protection: 192.0.2.11 from profile p1 (client entry tablet) to the default profile (default)."), T);
+    expect(previews(calls).at(-1)?.body).toMatchObject({ kind: "client", op: "put", id: "tablet", body: { name: "tablet", profile: "default" } });
     expect(impact).toHaveTextContent(/an offline edge keeps the old one until it reconnects/);
     expect(mutations(calls)).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Save change" }));
@@ -349,12 +366,18 @@ describe("a device", () => {
 
 describe("clients and the default profile", () => {
   it("opens a client entry on its own page, with who it reaches", async () => {
-    core();
+    const user = userEvent.setup();
+    const gone = { key: "tablet", before: { profile: "p1", reason: "client_mac", client: "tablet" }, after: { profile: "default", reason: "default", client: null } };
+    const { calls } = core([{ method: "POST", path: "/config/impact", body: (c: Call) => impactWith((c.body as Rec).op === "delete" ? [gone] : []) }]);
     renderApp("/clients/tablet");
     const form = await screen.findByRole("form", { name: "Edit client" }, T);
     expect(await screen.findByRole("heading", { level: 1, name: /Client tablet/ }, T)).toBeInTheDocument();
-    await waitFor(() => expect(form.querySelector("[data-slot=impact]")).toHaveTextContent("It names 1 seen device: tablet."), T);
-    expect(form.querySelector("[data-slot=impact]")).toHaveTextContent("Their queries get the profile p1.");
+    await waitFor(() => expect(form.querySelector("[data-slot=impact]")).toHaveTextContent("No device seen in the last 3 days changes protection."), T);
+    // A delete lists the devices core says it moves.
+    await user.click(within(form).getByRole("button", { name: "Delete client" }));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    await waitFor(() => expect(dialog).toHaveTextContent("goes from profile p1 (client entry tablet) to the default profile (default)"), T);
+    expect(previews(calls).at(-1)?.body).toMatchObject({ kind: "client", op: "delete", id: "tablet" });
   });
 
   it("reorders the list, which decides which entry wins", async () => {
@@ -372,13 +395,19 @@ describe("clients and the default profile", () => {
 
   it("changes the default profile only on Save, after saying who it reaches", async () => {
     const user = userEvent.setup();
-    const { calls } = core([{ method: "PUT", path: "/settings", body: {} }]);
+    const refused = { key: "192.0.2.11", before: { profile: "default", reason: "default", client: null }, after: { profile: null, reason: "none", client: null } };
+    const { calls } = core([
+      { method: "PUT", path: "/settings", body: {} },
+      { method: "POST", path: "/config/impact", body: impactWith([refused]) },
+    ]);
     renderApp("/devices?tab=clients");
     await screen.findByRole("table", { name: "Clients" }, T);
     await user.click(screen.getByRole("combobox", { name: "Default profile" }));
     await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
-    // Five seen devices have no entry that gives them a profile: phone, laptop (names only) and three no entry names.
-    expect(await screen.findByText(/This changes the profile of 5 seen devices that no client entry gives one: their queries will be refused/, undefined, T)).toBeInTheDocument();
+    // Who it moves is core's answer.
+    expect(await screen.findByText("1 seen device changes protection: 192.0.2.11 from the default profile (default) to no profile.", undefined, T)).toBeInTheDocument();
+    expect(screen.getByText(/It also changes any device no client entry gives a profile that connects later: its queries will be refused/)).toBeInTheDocument();
+    expect(previews(calls).at(-1)?.body).toEqual({ kind: "settings", op: "put", body: { default_profile: null } });
     expect(mutations(calls)).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Save default profile" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);

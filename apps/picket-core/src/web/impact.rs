@@ -9,7 +9,8 @@
 //!   ([`crate::edges::effects`]), and who it reaches: the profiles that are changed or reach a
 //!   changed object through what they name, the clients that select those profiles, and the
 //!   devices whose query records named one of them in the last three days (the query log's own
-//!   count, `complete: false` when its device cap cut it).
+//!   count, `complete: false` when its device cap cut it), and the devices seen in those days
+//!   whose configured profile it changes (`GET devices`' `configured`, before and after).
 
 use std::collections::BTreeSet;
 
@@ -24,6 +25,7 @@ use crate::config::model::EntityKind;
 use crate::config::refs::{self, References};
 use crate::config::{Issue, Model, Op, Proposed};
 use crate::error::CoreError;
+use crate::logs::protection::Configured;
 use crate::state::SharedState;
 
 /// How far back the devices an impact counts were seen.
@@ -80,6 +82,25 @@ pub struct DevicesSeen {
     pub complete: bool,
 }
 
+/// A seen device whose configured profile, or the reason for it, the change alters.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct DeviceChange {
+    /// The device's key, as `GET devices` lists it.
+    pub key: String,
+    pub before: Configured,
+    pub after: Configured,
+}
+
+/// The devices seen in the window whose `configured` (as `GET devices` gives it) the change alters.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct DevicesChanged {
+    /// Most recently seen first.
+    pub items: Vec<DeviceChange>,
+    pub window_s: u64,
+    /// False when the query log's device cap cut the devices read.
+    pub complete: bool,
+}
+
 /// Who and what a change reaches.
 #[derive(Clone, Debug, Default, Serialize, JsonSchema)]
 pub struct Affected {
@@ -90,6 +111,9 @@ pub struct Affected {
     /// Devices whose records named one of `profiles` in the window; null when no profile is
     /// affected.
     pub devices_seen: Option<DevicesSeen>,
+    /// Seen devices whose configured profile changes; null when the change touches no client
+    /// entry, profile, network or settings (nothing that selects a device's profile).
+    pub devices_changed: Option<DevicesChanged>,
     /// Edges whose configuration object changes.
     pub edges: Vec<String>,
     /// Bundles built again.
@@ -208,6 +232,41 @@ fn profiles(before: &Model, after: &Model, changed: &BTreeSet<(EntityKind, Strin
     out
 }
 
+/// The devices seen between `from` and `to` whose configured profile differs between the models.
+fn devices_changed(
+    store: &crate::logs::partition::LogStore,
+    before: &Model,
+    after: &Model,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> anyhow::Result<DevicesChanged> {
+    let f = crate::logs::query::DeviceFilter {
+        from: Some(from),
+        to: Some(to),
+        ..Default::default()
+    };
+    let (old, complete) = crate::logs::query::devices(store, before, &f)?;
+    let (new, complete_after) = crate::logs::query::devices(store, after, &f)?;
+    let mut new: std::collections::HashMap<String, Configured> =
+        new.into_iter().map(|d| (d.key, d.configured)).collect();
+    let items = old
+        .into_iter()
+        .filter_map(|d| {
+            let after = new.remove(&d.key)?;
+            (after != d.configured).then_some(DeviceChange {
+                key: d.key,
+                before: d.configured,
+                after,
+            })
+        })
+        .collect();
+    Ok(DevicesChanged {
+        items,
+        window_s: DEVICES_WINDOW_S,
+        complete: complete && complete_after,
+    })
+}
+
 impl ImpactBody {
     pub(super) fn proposed(self) -> ApiResult<Proposed> {
         let b = self;
@@ -292,14 +351,14 @@ pub async fn impact(
             ));
         }
     }
+    let now = jiff::Timestamp::now();
+    let from = now - jiff::SignedDuration::from_secs(crate::util::sat_i64(DEVICES_WINDOW_S));
     let devices_seen = if affected_profiles.is_empty() {
         None
     } else {
         let store = s.logs.writer().store().clone();
         let model = after.clone();
         let list: Vec<String> = affected_profiles.iter().cloned().collect();
-        let now = jiff::Timestamp::now();
-        let from = now - jiff::SignedDuration::from_secs(crate::util::sat_i64(DEVICES_WINDOW_S));
         let (count, complete) = tokio::task::spawn_blocking(move || {
             let mut keys = BTreeSet::new();
             let mut complete = true;
@@ -324,6 +383,22 @@ pub async fn impact(
             complete,
         })
     };
+    let selects = changed.iter().any(|(k, _)| {
+        matches!(
+            k,
+            EntityKind::Client | EntityKind::Profile | EntityKind::Network | EntityKind::Settings
+        )
+    });
+    let devices_changed = if selects {
+        let store = s.logs.writer().store().clone();
+        let (b, a) = (before.clone(), after.clone());
+        let d = tokio::task::spawn_blocking(move || devices_changed(&store, &b, &a, from, now))
+            .await
+            .map_err(|e| ApiError::from(anyhow::anyhow!("impact devices task: {e}")))??;
+        Some(d)
+    } else {
+        None
+    };
     let (warnings, feeds_added, feeds_deleted) = match out {
         Some(o) => (o.warnings, o.feeds_added, o.feeds_deleted),
         None => (
@@ -343,6 +418,7 @@ pub async fn impact(
             profiles: affected_profiles.into_iter().collect(),
             clients: clients.into_iter().collect(),
             devices_seen,
+            devices_changed,
             edges: effects.edges,
             builds: effects.builds,
         },

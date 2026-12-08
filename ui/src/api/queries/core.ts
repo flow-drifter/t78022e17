@@ -1,11 +1,12 @@
 // Core itself: identity, settings, the LAN CA rotation, config issues, secrets, jobs. (System area.)
 import * as React from "react";
-import { CancelledError, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { CancelledError, skipToken, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import { ApiError } from "../errors";
 import { noteSessionView, session } from "../session";
 import { DEFAULT_DOWNLOAD_MIB, type DownloadCap } from "@/lib/import-file";
 import { fetchAllPages } from "../entities";
+import type { components } from "../schema";
 import type { Issue, Page, SecretView, SettingsView } from "../types";
 import { qk, READ_ON_OPEN } from "./keys";
 import { serialised } from "./entities";
@@ -269,6 +270,30 @@ export function useConfigIssues(refetchInterval?: number) {
     queryFn: ({ signal }) =>
       // Core answers every issue in one page (no `limit`; next_cursor stays null).
       fetchAllPages<Issue>((cursor) => request<Page<Issue>>("GET", "/config/issues", { query: { cursor }, signal })),
+  });
+}
+
+/**
+ * What a proposed write would do (`POST /config/impact`); it changes nothing, so it is read like a
+ * GET, keyed by the write, once the write has stayed the same for a moment (a draft being typed is
+ * not sent at each key). Null reads nothing. Until a draft's answer arrives there is none.
+ */
+export function useConfigImpact(change: components["schemas"]["ImpactBody"] | null) {
+  const text = change ? JSON.stringify(change) : null;
+  const [settled, setSettled] = React.useState(text);
+  React.useEffect(() => {
+    const t = setTimeout(() => setSettled(text), 300);
+    return () => clearTimeout(t);
+  }, [text]);
+  // Sent once the change has settled.
+  const body = text === settled ? change : null;
+  return useQuery({
+    queryKey: qk.impact(body),
+    queryFn: body ? ({ signal }) => unwrap(client.POST("/api/ui/v1/config/impact", { body, signal })) : skipToken,
+    // Never an earlier draft's or an earlier configuration's answer.
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
   });
 }
 

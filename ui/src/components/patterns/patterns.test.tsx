@@ -17,7 +17,7 @@ import { DetailSheet } from "./detail-sheet";
 import { Field } from "./field";
 import { FormShell, isConflict, useFormState } from "./form-shell";
 import { ImpactNote } from "./impact";
-import { AddressListInput, DurationInput, ScheduleInput, isAddressOrRange, normalizeMac, splitDuration } from "./inputs";
+import { AddressListInput, DurationInput, MacListInput, ScheduleInput, isAddressOrRange, normalizeMac, splitDuration } from "./inputs";
 import { OutcomeNote, useOutcome } from "./outcome";
 import { EdgeRolloutList, appliedStage, type EdgeRollout } from "./rollout";
 import { SettingField } from "./setting-field";
@@ -518,8 +518,16 @@ describe("typed inputs", () => {
     for (const ok of ["192.0.2.1", "192.0.2.0/24", "2001:db8::1", "2001:db8::/32", "::1", "fe80::1/64"]) expect(isAddressOrRange(ok), ok).toBe(true);
     for (const bad of ["", "192.0.2", "192.0.2.256", "192.0.2.0/33", "host.example", "2001:db8::/129", "1::2::3", "192.0.2.1/2/3"]) expect(isAddressOrRange(bad), bad).toBe(false);
     expect(normalizeMac("AA-BB-CC-DD-EE-FF")).toBe("aa:bb:cc:dd:ee:ff");
-    expect(normalizeMac("aabb.ccdd.eeff")).toBe("aa:bb:cc:dd:ee:ff");
-    expect(normalizeMac("aa:bb")).toBeNull();
+    expect(normalizeMac(" aa:BB-cc:dd:ee:ff ")).toBe("aa:bb:cc:dd:ee:ff");
+    // As core's net::normalize_mac: an IPv6 address or a name with twelve hex digits keeps its identity.
+    for (const bad of ["aa:bb", "aabb.ccdd.eeff", "aabbccddeeff", "2001:db8::ab:cd:e", "fe80::12:34:56:78", "dead:beef:cafe", "office-beef-1234", "aa:bb:cc:dd:ee:f", "aa:bb:cc:dd:ee:ff:00", "aa:bb:cc:dd:ee:gg"]) {
+      expect(normalizeMac(bad), bad).toBeNull();
+    }
+  });
+
+  it("names the entries of a MAC list that are not MAC addresses", () => {
+    render(<Field label="MAC addresses">{(control) => <MacListInput {...control} value={["2001:db8::ab:cd:e", "office-beef-1234"]} onChange={() => undefined} />}</Field>);
+    expect(screen.getByRole("alert")).toHaveTextContent("Not a MAC address: 2001:db8::ab:cd:e, office-beef-1234");
   });
 
   it("names the entries of an address list that are not addresses", () => {

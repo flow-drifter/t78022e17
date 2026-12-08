@@ -14,18 +14,18 @@ import { Explain, Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { ModeBadge } from "@/components/patterns/status";
 import { Button } from "@/components/ui/button";
-import { useEntities, useModifyEntity, useSettings } from "@/api/queries";
+import { useConfigImpact, useEntities, useModifyEntity, useSettings } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
-import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
+import type { ProfileDef, SeenDevice } from "@/api/types";
 import { formatNumber, formatRelative, formatSeconds } from "@/lib/format";
 import { LOOKUP_TIMING, PROFILE_REASON, QUERY_LOG, label } from "@/lib/terms";
 import type { components } from "@/api/schema";
 import { endFollow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Activity } from "./activity";
-import { useSeenDevices } from "./devices-page";
+import { useDeviceLabel, useSeenDevices } from "./devices-page";
 import { DeviceMacs, MacBadges, deviceLabel, normalizeMac } from "./mac";
-import { devicesOf, protectionOf, type Protection } from "./protection";
+import { impactLine, protectionOf, type Protection } from "./protection";
 
 /**
  * What a profile does, in the terms an operator chose it for. `device`: the device whose page
@@ -167,7 +167,7 @@ function Observed({ answer, p }: { answer: ProtectionAnswer; p: Protection }) {
 /** The key a device's profile change is followed under: its client entry's (features/devices/client-page.tsx). */
 const followKey = (entry: string) => `client:${entry}`;
 
-function ChangeProfile({ device, p, clients, profiles, devices }: { device: SeenDevice; p: Protection; clients: ClientDef[]; profiles: ProfileDef[]; devices: SeenDevice[] }) {
+function ChangeProfile({ device, p, profiles }: { device: SeenDevice; p: Protection; profiles: ProfileDef[] }) {
   const [choice, setChoice] = React.useState<string | null | undefined>(undefined);
   const save = useModifyEntity("clients");
   const statuses = useEdgeStatuses();
@@ -175,7 +175,15 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
   const settings = useSettings();
   const defaultProfile = settings.data?.settings.default_profile ?? null;
   const options = profiles.map((x) => ({ value: x.id ?? "", label: x.name ? `${x.name} (${x.id})` : x.id }));
-  if (!p.entry) {
+  const entry = p.entry;
+  const current = entry?.profile ?? null;
+  const next = choice === undefined ? current : choice;
+  const changed = choice !== undefined && choice !== current;
+  const proposed = entry && ({ kind: "client", op: "put", id: entry.name ?? "", body: { ...entry, profile: next } } as const);
+  // The other seen devices the change moves, as core works it out.
+  const impact = useConfigImpact(changed && proposed ? proposed : null);
+  const label = useDeviceLabel();
+  if (!entry || !proposed) {
     return (
       <div className="space-y-2">
         <Explain>
@@ -193,11 +201,6 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
       </div>
     );
   }
-  const entry = p.entry;
-  const current = entry.profile ?? null;
-  const next = choice === undefined ? current : choice;
-  const changed = choice !== undefined && choice !== current;
-  const others = devicesOf(entry, devices, clients).filter((d) => d.key !== device.key);
   const result = next ?? defaultProfile;
   const submit = () => {
     const key = followKey(entry.name ?? "");
@@ -232,15 +235,10 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
             title="What this change does"
             lines={[
               `This device goes from ${current ? `profile ${current}` : defaultProfile ? `the default profile (${defaultProfile})` : "no profile"} to ${result ? `profile ${result}` : "no profile: its queries will be refused"}.`,
-              others.length === 0
-                ? `The entry ${entry.name} names no other seen device.`
-                : `The entry ${entry.name} also names ${others.length} other seen ${others.length === 1 ? "device" : "devices"}, which change with it: ${others
-                    .slice(0, 5)
-                    .map(deviceLabel)
-                    .join(", ")}${others.length > 5 ? ` and ${others.length - 5} more` : ""}.`,
+              impactLine(impact, label, device.key),
               "Edges use the new profile once they apply the change; an offline edge keeps the old one until it reconnects. Answers already cached on devices are not recalled.",
             ]}
-            action={<QueryPreviewTrigger key={device.key} device={device.key} edge={device.edge ?? undefined} proposedChange={{ kind: "client", op: "put", id: entry.name ?? "", body: { ...entry, profile: next } }} />}
+            action={<QueryPreviewTrigger key={device.key} device={device.key} edge={device.edge ?? undefined} proposedChange={proposed} />}
           />
           <div className="flex flex-wrap gap-2">
             <Button disabled={action.busy} onClick={submit}>
@@ -316,7 +314,7 @@ export function DevicePage() {
             </div>
             <div className="border-t pt-3">
               <h3 className="mb-2 text-body font-semibold">Change the profile</h3>
-              <ChangeProfile device={device} p={p} clients={clients.data ?? []} profiles={profiles.data ?? []} devices={devices.data?.items ?? []} />
+              <ChangeProfile device={device} p={p} profiles={profiles.data ?? []} />
             </div>
           </div>
         )}
