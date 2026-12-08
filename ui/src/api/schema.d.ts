@@ -3397,6 +3397,8 @@ export interface components {
              */
             open_alerts: number;
             purpose: string;
+            /** @description The Suricata rules file's URL path, when the bundle has `suricata` feeds. */
+            rules_file?: string | null;
             /**
              * @description Whether its safety checks ran (UI need A-42): a block bundle's against each warn and allow
              *     bundle concerned, a warn or allow bundle's of each block bundle it concerns; empty for a
@@ -3500,6 +3502,8 @@ export interface components {
              */
             open_alerts: number;
             purpose: string;
+            /** @description The Suricata rules file's URL path, when the bundle has `suricata` feeds. */
+            rules_file?: string | null;
             /** @description The last build's counts and sizes. */
             stats?: unknown;
             /** @description `ok`, `failed`, or `never` (not built yet). */
@@ -5154,7 +5158,7 @@ export interface components {
             version: string;
         };
         /** @enum {string} */
-        FeedFormat: "adblock" | "hosts" | "plain" | "misp-warninglist";
+        FeedFormat: "adblock" | "hosts" | "plain" | "suricata" | "misp-warninglist";
         /**
          * @description One feed's estimated cost of a budget-driven compromise (`slowed`, `none_fits`): its share of
          *     changes caught within 2 minutes on its standalone schedule (alone, at its own choice) against
@@ -13918,7 +13922,7 @@ export interface operations {
                  * @description A plain list file's format (default adblock). Another than an export's, or than the
                  *     feed's when importing into one: 422 (field format).
                  */
-                format?: "adblock" | "hosts" | "plain" | "misp-warninglist";
+                format?: "adblock" | "hosts" | "plain" | "suricata" | "misp-warninglist";
                 /** @description The new feed's id (default: the export's). */
                 id?: string;
                 /** @description Its name (default: the export's). */
@@ -14419,7 +14423,7 @@ export interface operations {
                  * @description A plain list file's format (default adblock). Another than an export's, or than the
                  *     feed's when importing into one: 422 (field format).
                  */
-                format?: "adblock" | "hosts" | "plain" | "misp-warninglist";
+                format?: "adblock" | "hosts" | "plain" | "suricata" | "misp-warninglist";
                 /** @description replace or merge (default merge; a provider feed: merge only). */
                 mode?: "replace" | "merge";
                 /**

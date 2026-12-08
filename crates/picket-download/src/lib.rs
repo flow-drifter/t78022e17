@@ -33,8 +33,8 @@ pub enum FeedFormat {
     Adblock,
     Hosts,
     Plain,
-    MispWarninglist,
     Suricata,
+    MispWarninglist,
 }
 
 impl FeedFormat {
@@ -42,8 +42,8 @@ impl FeedFormat {
         FeedFormat::Adblock,
         FeedFormat::Hosts,
         FeedFormat::Plain,
-        FeedFormat::MispWarninglist,
         FeedFormat::Suricata,
+        FeedFormat::MispWarninglist,
     ];
 
     /// The format's name in the API (`misp-warninglist`).
