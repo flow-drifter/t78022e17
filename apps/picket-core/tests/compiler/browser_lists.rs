@@ -676,7 +676,11 @@ async fn suricata_rules_file() {
     assert_eq!(r.status(), StatusCode::OK);
     let etag = r.headers()["etag"].to_str().unwrap().to_string();
     let text = r.text().await.unwrap();
-    assert_eq!(text, format!("# picket feed: et\n{rules}\n"), "the feed's rules as written");
+    assert_eq!(
+        text,
+        format!("# picket feed: et\n{rules}\n"),
+        "the feed's rules as written"
+    );
     let r = fetch(&c, "/lists/sb.rules", &[("If-None-Match", &etag)]).await;
     assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
     // A new file is a new version.
@@ -685,9 +689,21 @@ async fn suricata_rules_file() {
     assert_eq!(r.status(), StatusCode::OK);
     assert!(r.text().await.unwrap().contains("v2.example"));
     // No Suricata feed, no file.
-    put_entity(&c, "bundles", "sb", json!({"id": "sb", "name": "sb", "feeds": [{"feed": "ab"}]})).await;
-    assert_eq!(fetch(&c, "/lists/sb.rules", &[]).await.status(), StatusCode::NOT_FOUND);
-    assert_eq!(fetch(&c, "/lists/nope.rules", &[]).await.status(), StatusCode::NOT_FOUND);
+    put_entity(
+        &c,
+        "bundles",
+        "sb",
+        json!({"id": "sb", "name": "sb", "feeds": [{"feed": "ab"}]}),
+    )
+    .await;
+    assert_eq!(
+        fetch(&c, "/lists/sb.rules", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        fetch(&c, "/lists/nope.rules", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
     let (_, st) = get(&c, "/bundles/sb/status").await;
     assert_eq!(st["rules_file"], Value::Null);
 }
