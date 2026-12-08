@@ -45,6 +45,10 @@ async fn downloads_and_signed_queue_operations_go_through_an_mtls_tunnel() {
             "authentication": {"client_certificate": relay.client_pem, "client_key_secret": "${secret:relay-key}"}}),
     )
     .await;
+    // The queue and the provider's downloads each go through the relay.
+    let mut q_def = super::queue("q", QUEUE);
+    q_def["proxy"] = json!("relay");
+    save_config(&c, Method::POST, "/sqs-queues", &q_def).await;
     let mut feed = provider("1m", "1h");
     feed["proxy"] = json!("relay");
     save_config(&c, Method::POST, "/feed-providers", &feed).await;
