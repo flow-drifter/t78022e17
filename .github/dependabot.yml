@@ -47,6 +47,13 @@ updates:
           - '*'
         update-types:
           - major
+    ignore:
+      # quick_cache 0.8 needs parking_lot 0.13, while tokio, moka and hickory still use 0.12:
+      # two versions of each fail cargo deny (multiple-versions). A range, not an update type,
+      # because Dependabot may class 0.7 -> 0.8 as a minor update. Lift once they move to 0.13.
+      - dependency-name: quick_cache
+        versions:
+          - ">= 0.8"
   - package-ecosystem: npm
     directories:
       - /ui
