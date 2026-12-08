@@ -58,7 +58,7 @@ function scopeWords(a: Attachment, provider: LookupProviderDef | undefined): str
 function AttachmentRow({ a, provider, bundles, trials, onChange }: { a: Attachment; provider: LookupProviderDef | undefined; bundles: BundleDef[]; trials: string[]; onChange: (next: Attachment) => void }) {
   const timing = term(LOOKUP_TIMING, a.timing);
   const scopeChoices: ListChoice[] = bundles
-    .filter((b) => b.purpose !== "reference")
+    .filter((b) => b.purpose !== "reference" && b.purpose !== "ids")
     .map((b) => ({
       value: b.id ?? "",
       blocked: coldCapable(b) ? "can have a part on disk, which a lookup scope cannot use" : a.timing === "before_answer" && trials.includes(b.id ?? "") ? "on trial in this profile, so no edge has it" : null,

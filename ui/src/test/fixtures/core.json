@@ -304,6 +304,15 @@
     "max_shard_keys": 1000000,
     "name": "Common warninglist",
     "system": true
+   },
+   {
+    "purpose": "ids",
+    "feeds": [],
+    "hot_max_mib": null,
+    "id": "ids-common",
+    "max_shard_keys": 1000000,
+    "name": "Common IDS rules",
+    "system": true
    }
   ],
   "next_cursor": null

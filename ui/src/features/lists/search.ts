@@ -23,7 +23,7 @@ export function parseBundleSearch(s: Record<string, unknown>): BundleSearch {
   };
 }
 
-export const PURPOSES = ["block", "allow", "lookup_scope", "reference"] as const;
+export const PURPOSES = ["block", "allow", "lookup_scope", "reference", "ids"] as const;
 export interface NewBundleSearch {
   purpose?: (typeof PURPOSES)[number];
 }

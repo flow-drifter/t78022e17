@@ -51,7 +51,7 @@ function Impact({ bundle, added, removed }: { bundle: BundleDef; added: string[]
       ? new Set(uses.flatMap((u) => devicesUsingProfile(u.profile.id ?? "", devices.data.items).map((x) => x.key))).size
       : null;
   const verb = purpose === "allow" ? "allowed" : "blocked";
-  const filters = purpose !== "reference" && purpose !== "lookup_scope";
+  const filters = purpose === "block" || purpose === "allow";
   return (
     <ImpactNote
       title="What this change does"

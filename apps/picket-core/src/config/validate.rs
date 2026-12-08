@@ -1804,8 +1804,8 @@ fn unsupported_format(module: &str, formats: &[FeedFormat]) -> String {
     format!("a {module} feed's format must be {}", names.join(" or "))
 }
 
-/// Lookup scope bundles: exist, and are neither warn bundles nor cold-capable block bundles
-/// (edge.md §10), checked whichever side changes.
+/// Lookup scope bundles: exist, and are neither warn or IDS bundles nor cold-capable block
+/// bundles (edge.md §10), checked whichever side changes.
 fn scope_bundles(m: &Model, o: &mut Out, entity: &str, id: &str, field: &str, list: &[String]) {
     check_len(o, entity, id, field, list);
     for b in list {
@@ -1813,6 +1813,8 @@ fn scope_bundles(m: &Model, o: &mut Out, entity: &str, id: &str, field: &str, li
             None => o.err(entity, id, Some(field), "unknown_bundle", format!("no bundle {b:?}")),
             Some(def) if def.purpose == BundlePurpose::Reference => o.err(entity, id, Some(field), "scope_warn",
                 format!("{b:?} is a warn bundle; lookup scopes can't name warn bundles")),
+            Some(def) if def.purpose == BundlePurpose::Ids => o.err(entity, id, Some(field), "scope_ids",
+                format!("{b:?} is an IDS bundle; lookup scopes can't name IDS bundles")),
             Some(def) if def.cold_capable() => o.err(entity, id, Some(field), "scope_cold",
                 format!("{b:?} can have a cold part (tier cold, or auto with hot_max_mib); lookup scopes can't name it")),
             _ => {}

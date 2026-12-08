@@ -35,6 +35,7 @@ export function UsedBy({ bundle }: { bundle: BundleDef }) {
   const purpose = bundle.purpose ?? "block";
   if (purpose === "reference") return <Explain>A reference bundle is compared against block lists in list safety checks. Profiles do not use it, and it never changes a reply.</Explain>;
   if (purpose === "lookup_scope") return <Explain>A lookup-scope bundle decides which queries a lookup provider is asked about. It never blocks or allows by itself.</Explain>;
+  if (purpose === "ids") return <Explain>An IDS bundle serves its Suricata feeds' rules as a file for a firewall's IDS. Profiles do not use it, and it never changes a reply.</Explain>;
   if (profiles.data === undefined) return <Explain>{profiles.error ? "Which profiles use this bundle could not be read." : "Reading which profiles use this bundle…"}</Explain>;
   const uses = profilesUsing(bundle.id ?? "", profiles.data);
   if (uses.length === 0)

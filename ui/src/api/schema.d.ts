@@ -3464,7 +3464,7 @@ export interface components {
              */
             transition?: string[];
         };
-        BundlePurpose: ("block" | "allow") | "lookup_scope" | "reference";
+        BundlePurpose: ("block" | "allow") | "lookup_scope" | "reference" | "ids";
         BundleSafetyFindings: {
             alerts: components["schemas"]["Alert"][];
             /** @description The open warnings `feed=` selects, by kind (`kind=` does not narrow them). */

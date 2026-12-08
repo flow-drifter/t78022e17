@@ -16,12 +16,13 @@ import { escapeControl } from "@/lib/text";
 import { BUILD_TONE, buildState } from "./data";
 import { profilesUsing } from "./delivery";
 
-const PURPOSE_ORDER = ["block", "allow", "lookup_scope", "reference"];
+const PURPOSE_ORDER = ["block", "allow", "lookup_scope", "reference", "ids"];
 
 function UsedByCell({ bundle, profiles }: { bundle: BundleDef; profiles: ProfileDef[] | null }) {
   const purpose = bundle.purpose ?? "block";
   if (purpose === "reference") return <span className="text-muted-foreground">Safety checks</span>;
   if (purpose === "lookup_scope") return <span className="text-muted-foreground">Lookup providers' scope</span>;
+  if (purpose === "ids") return <span className="text-muted-foreground">A firewall's IDS</span>;
   if (!profiles) return <span className="text-muted-foreground">Not known yet</span>;
   const uses = profilesUsing(bundle.id ?? "", profiles);
   if (uses.length === 0) return <StatusText tone="info">No profile: changes no reply</StatusText>;
