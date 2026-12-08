@@ -50,12 +50,18 @@ interface ProxyActions {
   deleting: boolean;
 }
 
+/** How a proxy authenticates, as the list shows it. */
+function authWords(auth: ProxyDef["authentication"]): string {
+  if (!auth) return "None";
+  return "client_certificate" in auth ? "Client certificate" : "Username and password";
+}
+
 function proxyColumns({ consumers, usageUnavailable, edit, remove, deleting }: ProxyActions): Column<ProxyDef>[] {
   return [
     { id: "name", header: "Name", priority: "primary", cell: (p) => <button className="font-medium hover:underline" onClick={() => edit(p)}><SafeText>{p.name}</SafeText></button>, sort: (a, b) => a.name.localeCompare(b.name) },
     { id: "protocol", header: "Protocol", priority: "detail", cell: (p) => protocolLabel(p.protocol) },
     { id: "address", header: "Address", priority: "detail", cell: (p) => <><code>{p.address}</code>{p.tls_server_name && <div className="text-small text-muted-foreground">TLS name · <SafeText>{p.tls_server_name}</SafeText></div>}</> },
-    { id: "auth", header: "Authentication", priority: "detail", cell: (p) => p.authentication ? "Username and password" : "None" },
+    { id: "auth", header: "Authentication", priority: "detail", cell: (p) => authWords(p.authentication) },
     { id: "reach", header: "Reachable from", priority: "detail", cell: (p) => reachWords(p) },
     { id: "users", header: "Used by", priority: "detail", cell: (p) => {
       const users = consumers(p.id);

@@ -243,4 +243,5 @@ it("creates an mTLS tunnel with a client certificate and a stored key, never a u
     authentication: { client_certificate: "-----BEGIN CERTIFICATE-----\n", client_key_secret: "${secret:relay-key}" },
   });
   expect(await screen.findByText("mTLS tunnel")).toBeVisible();
+  expect(screen.getByText("Client certificate")).toBeVisible();
 });

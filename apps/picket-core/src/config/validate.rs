@@ -2197,16 +2197,20 @@ fn check_proxy_auth(m: &Model, o: &mut Out, id: &str, protocol: ProxyProtocol, a
         client_certificate, ..
     } = auth
     {
-        use rustls_pki_types::pem::PemObject;
-        let chain: Result<Vec<_>, _> =
-            rustls_pki_types::CertificateDer::pem_slice_iter(client_certificate.as_bytes()).collect();
-        if !chain.is_ok_and(|c| !c.is_empty()) {
+        // CERTIFICATE blocks only, as a trust store takes them: a key pasted beside the chain
+        // would be stored in clear, so it is refused.
+        let problem = match super::trust::parse(client_certificate) {
+            Ok(chain) if chain.is_empty() => Some("no certificate".to_owned()),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        if let Some(problem) = problem {
             o.err(
                 "proxy",
                 id,
                 Some("authentication.client_certificate"),
                 "bad_client_certificate",
-                "Enter the client certificate chain as PEM CERTIFICATE blocks.".into(),
+                format!("Enter the client certificate chain as PEM CERTIFICATE blocks only, never its key ({problem})."),
             );
         }
     }
@@ -3973,10 +3977,16 @@ mod tests {
             codes(ProxyProtocol::MtlsTunnel, Some(basic.clone())),
             ["bad_authentication"]
         );
-        assert_eq!(
-            codes(ProxyProtocol::MtlsTunnel, Some(cert("not a certificate"))),
-            ["bad_client_certificate"]
-        );
+        // Not a certificate, or a key pasted beside it (it would be stored in clear).
+        for bad in [
+            "not a certificate".to_owned(),
+            format!("{pem}{}", key.serialize_pem()),
+        ] {
+            assert_eq!(
+                codes(ProxyProtocol::MtlsTunnel, Some(cert(&bad))),
+                ["bad_client_certificate"]
+            );
+        }
         for other in [ProxyProtocol::Https, ProxyProtocol::Http, ProxyProtocol::Socks5] {
             let mut want = vec!["bad_authentication"];
             if other != ProxyProtocol::Https {

@@ -5,8 +5,8 @@
 //! host as its name. The route guard is checked before every connection, as reqwest's connector
 //! layer does for other routes ([`super::Http::with_route`]).
 //!
-//! Bodies are not compressed: the request asks for none (no `Accept-Encoding`), so the bytes
-//! read are the body as sent.
+//! Bodies are not compressed: the request asks for none (`Accept-Encoding: identity`), and a
+//! response with a content coding anyway is refused rather than read as the body.
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -60,7 +60,16 @@ impl RelayClient {
         if let Ok(agent) = http::HeaderValue::from_str(&super::user_agent()) {
             req.headers_mut().entry(http::header::USER_AGENT).or_insert(agent);
         }
+        req.headers_mut().insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("identity"),
+        );
         let resp = self.client.request(req).await?;
+        if let Some(coding) = resp.headers().get(http::header::CONTENT_ENCODING)
+            && !coding.as_bytes().eq_ignore_ascii_case(b"identity")
+        {
+            return Err("the server sent a content-encoded body, though asked for none".into());
+        }
         Ok(reqwest::Response::from(resp.map(reqwest::Body::wrap)))
     }
 }

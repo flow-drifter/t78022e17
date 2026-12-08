@@ -43,7 +43,11 @@ async fn a_download_goes_through_the_relay_with_its_redirects_and_route_guard() 
     assert_eq!(seen.len(), 2);
     for s in &seen {
         assert_eq!(s.host, "feed.example");
-        assert_eq!(s.header("accept-encoding"), None, "bodies come as sent");
+        assert_eq!(
+            s.header("accept-encoding"),
+            Some("identity"),
+            "bodies come as sent"
+        );
         assert!(s.header("user-agent").is_some_and(|a| a.starts_with("picket/")));
     }
     // Each hop and the connection were admitted by the route guard.
@@ -97,4 +101,20 @@ async fn a_route_guard_refusal_opens_no_connection() {
         .unwrap_err();
     assert!(matches!(err, HttpError::RouteChanged), "{err}");
     assert_eq!(relay.forwarded.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_content_encoded_body_is_refused_rather_than_read_as_the_body() {
+    let server = TestServer::start(&["feed.example"], |_| Reply::ok("{\"a\": 1}").gzip()).await;
+    let relay = TestRelay::start(server.addr).await;
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let err = Http::new(options(&server, &relay, &admitted))
+        .unwrap()
+        .send(Req::get("https://feed.example/x".parse().unwrap()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, HttpError::Transport(t) if t.contains("content-encoded")),
+        "{err}"
+    );
 }
