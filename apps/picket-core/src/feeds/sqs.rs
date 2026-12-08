@@ -104,8 +104,9 @@ struct Polls {
     tasks: HashMap<String, Task>,
     /// Queues polled since their streaks last ended: one that is no longer wanted ends them.
     polled: HashSet<String>,
-    /// The first sync has run: until then, every queue is taken as polled, so one a previous
-    /// run left with an open alert and no enabled subscriber ends it.
+    /// The first sync has run: until then, every queue (and every one with an open
+    /// `sqs_queue_down`) is taken as polled, so one a previous run left with an open alert and
+    /// no enabled subscriber ends it.
     started: bool,
 }
 
@@ -315,6 +316,25 @@ pub async fn sync(state: &SharedState) {
     });
     if !std::mem::replace(&mut m.started, true) {
         m.polled.extend(defined.iter().cloned());
+        // A queue deleted before its alert was resolved (core stopped in between).
+        let open = state
+            .db
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT dedupe_key FROM alerts WHERE kind = 'sqs_queue_down' AND state = 'open'",
+                )?;
+                let keys = st
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, anyhow::Error>(keys)
+            })
+            .await
+            .unwrap_or_default();
+        m.polled.extend(
+            open.iter()
+                .filter_map(|k| k.strip_prefix("sqs_queue_down:"))
+                .map(str::to_owned),
+        );
     }
     let left: Vec<String> = m
         .polled
@@ -807,8 +827,8 @@ enum Recorded {
     Gone,
     /// The database refused it (the caller decides what that means: a nudge deletes nothing).
     Failed,
-    /// A subscriber a message matched was edited or disabled since the poll read it: nothing is
-    /// recorded, and the messages come back once the runtime has the edit.
+    /// The queue's subscribers changed (an edit, a new or a disabled one) since the poll read
+    /// them: nothing is recorded, and the messages come back once the runtime has the edit.
     Stale,
 }
 
@@ -890,10 +910,10 @@ async fn record_nudges(
                 Step::Receive(messages, subscribers) => {
                     st.last_receive_at = Some(ts.clone());
                     st.receive_failing_since = None;
-                    match record_messages(&tx, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)? {
-                        Some(n) => nudged = n,
-                        None => return Ok(Err(Recorded::Stale)),
+                    if !messages.is_empty() && !subscribers_current(&tx, q, &subscribers)? {
+                        return Ok(Err(Recorded::Stale));
                     }
+                    nudged = record_messages(&tx, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)?;
                     None
                 }
                 Step::ReceiveFailed(e) => {
@@ -956,8 +976,8 @@ async fn record_nudges(
 }
 
 /// Counts newly received messages in the queue's state and records the nudges of the subscribers
-/// they matched; returns those providers, or none when one of them is no longer current (an edit
-/// the runtime hasn't reloaded yet: the caller records nothing and leaves the messages in SQS).
+/// they matched; returns those providers. The caller checked the subscribers are still current
+/// ([`subscribers_current`]).
 fn record_messages(
     tx: &rusqlite::Transaction<'_>,
     st: &mut QueueState,
@@ -966,16 +986,8 @@ fn record_messages(
     subscribers: &[Subscriber],
     ts: &str,
     nudged_at: &str,
-) -> anyhow::Result<Option<Vec<String>>> {
+) -> anyhow::Result<Vec<String>> {
     let mut last: HashMap<usize, String> = HashMap::new();
-    for (_, nudges, _) in &messages {
-        for i in nudges {
-            if !last.contains_key(i) && !subscribers[*i].is_current(tx)? {
-                return Ok(None);
-            }
-            last.insert(*i, String::new());
-        }
-    }
     for (id, hits, unreadable) in messages {
         st.last_message_at = Some(ts.to_owned());
         st.received = st.received.saturating_add(1);
@@ -1009,7 +1021,33 @@ fn record_messages(
         )?;
         nudged.push(p.clone());
     }
-    Ok(Some(nudged))
+    Ok(nudged)
+}
+
+/// Whether the stored enabled subscribers of `queue` are still exactly `subscribers`, each as it
+/// was read: a match edit, a new or a dropped subscriber all change whom a message nudges.
+fn subscribers_current(
+    tx: &rusqlite::Transaction<'_>,
+    queue: &str,
+    subscribers: &[Subscriber],
+) -> anyhow::Result<bool> {
+    let mut st = tx.prepare(
+        "SELECT id FROM feed_providers WHERE enabled
+             AND json_extract(trigger_json, '$.kind') = 'sqs' AND json_extract(trigger_json, '$.queue') = ?1
+         ORDER BY id",
+    )?;
+    let stored: Vec<String> = st
+        .query_map([queue], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !stored.iter().eq(subscribers.iter().map(|s| &s.provider)) {
+        return Ok(false);
+    }
+    for s in subscribers {
+        if !s.is_current(tx)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Matches the messages not seen before against the subscribers, and records them before any
