@@ -2754,6 +2754,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "picket-provider-run"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "futures-util",
+ "jiff",
+ "picket-api",
+ "picket-core",
+ "picket-download",
+ "picket-lookup",
+ "picket-provider-sdk",
+ "picket-proxy",
+ "picket-rules",
+ "reference-download",
+ "reference-lookup",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "picket-provider-sdk"
 version = "0.1.0"
 dependencies = [
@@ -3169,6 +3196,31 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "reference-download"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "picket-provider-sdk",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "reference-lookup"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "http",
+ "picket-provider-sdk",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

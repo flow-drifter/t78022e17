@@ -19,11 +19,14 @@ members = [
     "apps/picket-edge-helper",
     "apps/picket-edge-update",
     "apps/picket-core",
+    "apps/picket-provider-run",
 ]
 # Standalone measurement helpers used only as dev-dependencies by tools/plan153 harnesses.
 # Excluded explicitly so path dev-dependencies never pull them into default workspace membership
 # or root workspace lint checks.
 exclude = [
+    # A downstream workspace of its own; picket-provider-run's tests run its reference modules.
+    "fixtures/provider-workspace",
     "tools/plan153/peak-alloc",
     "tools/plan153/proc-cpu",
 ]
@@ -86,6 +89,8 @@ picket-lookup-http-json = { path = "providers/lookup/http_json" }
 picket-lookup = { path = "crates/picket-lookup" }
 picket-api = { path = "crates/picket-api" }
 picket-schedule = { path = "crates/picket-schedule" }
+# picket-provider-run runs modules on core's services
+picket-core = { path = "apps/picket-core" }
 
 # runtime / net
 tokio = { version = "1.54", features = ["full"] }

@@ -5,9 +5,12 @@ edition = "2024"
 publish = false
 
 [dependencies]
+anyhow.workspace = true
 async-trait.workspace = true
+http.workspace = true
 picket-provider-sdk.workspace = true
 schemars.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -1,0 +1,77 @@
+# The runner image behind a proxy (#324). The runner sits on `inside`, a network with no route out;
+# its only way to the list server, on `outside`, is one of the two proxies on both networks: an
+# HTTP CONNECT proxy and a SOCKS5 proxy. proxy-test.sh runs `check` through each, and once without
+# a proxy, which must fail.
+#
+# To try the image behind a real proxy instead: put its address in a cfg.json's `proxy`, run
+# `check` with this file's `runner` service (or a plain `docker run` on the proxy's network), and
+# read the route the output reports.
+#
+# IMAGE names the runner image, WORK the directory proxy-test.sh fills (the list, its TLS
+# certificate and key, and the runner's configs in cfg/).
+name: picket-provider-run-proxy-test
+
+x-python: &python
+  image: docker.io/library/python:3.13-slim
+
+services:
+  lists:
+    <<: *python
+    command: ["python3", "/srv/test-server.py"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8443), 1)"]
+      interval: 1s
+      retries: 30
+    volumes:
+      - ./test-server.py:/srv/test-server.py:ro
+      - ${WORK:?}/www:/srv/www:ro
+      - ${WORK:?}/tls:/srv/tls:ro
+    networks:
+      outside:
+        aliases: [lists.test]
+
+  connect-proxy:
+    <<: *python
+    command: ["python3", "/srv/test-proxy.py", "http", "3128"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 3128), 1)"]
+      interval: 1s
+      retries: 30
+    volumes:
+      - ./test-proxy.py:/srv/test-proxy.py:ro
+    networks:
+      inside:
+        ipv4_address: 172.31.250.10
+      outside: {}
+
+  socks-proxy:
+    <<: *python
+    command: ["python3", "/srv/test-proxy.py", "socks5", "1080"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 1080), 1)"]
+      interval: 1s
+      retries: 30
+    volumes:
+      - ./test-proxy.py:/srv/test-proxy.py:ro
+    networks:
+      inside:
+        ipv4_address: 172.31.250.11
+      outside: {}
+
+  runner:
+    image: ${IMAGE:?}
+    volumes:
+      - ${WORK:?}/cfg:/cfg:ro
+      - data:/data
+    networks: [inside]
+
+networks:
+  inside:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+  outside: {}
+
+volumes:
+  data: {}

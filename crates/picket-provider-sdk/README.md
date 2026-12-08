@@ -84,7 +84,8 @@ async fn stages_the_list() {
 ```
 
 The reference modules in `fixtures/provider-workspace` and the built-in modules under
-`providers/` are complete examples.
+`providers/` are complete examples. To run a module on its own against the real provider, and
+keep what a download module collects, see [`picket-provider-run`](../../apps/picket-provider-run/README.md).
 
 ## What the host does for the module
 

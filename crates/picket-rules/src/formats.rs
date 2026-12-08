@@ -370,8 +370,9 @@ pub fn parse_expires_header(comment: &str) -> Option<u64> {
     Some(n.saturating_mul(per).min(MAX_EXPIRES_SECS))
 }
 
-/// The text after a line's comment marker when the line is a comment in this format.
-fn comment_body(format: Format, text: &str) -> Option<&str> {
+/// The text after a line's comment marker when the line is a comment in this format
+/// (`picket-provider-run` keeps the other lines).
+pub fn comment_body(format: Format, text: &str) -> Option<&str> {
     match format {
         Format::Adblock => text.strip_prefix('!'),
         Format::Hosts | Format::Suricata => text.strip_prefix('#'),

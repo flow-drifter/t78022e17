@@ -33,14 +33,63 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
 use picket_download::client::resolver::{Dialer, Dialers};
+use picket_download::client::{HttpRoute, ProxyTrust};
 use picket_proxy::{
     Credentials, Destination, HttpConnect, MtlsTunnel, ProxyTls, Socks5, StreamRoute, Tunnel,
 };
 use tokio::time::Instant;
 
-use super::model::{ProxyAuth, ProxyProtocol};
+use super::model::{ProxyAuth, ProxyDef, ProxyProtocol};
 use super::shared::{ProxyRef, Refs};
 use super::sources::Sources;
+
+/// Proxy `proxy` as the HTTP route of a provider's requests, with its `credentials` read and its
+/// own certificate checked against `proxy_trust` (the public roots without one): core's route,
+/// and `picket-provider-run`'s. Destinations keep the provider's roots inside the tunnel.
+pub fn http_route(
+    proxy: &ProxyDef,
+    credentials: Option<Credentials>,
+    proxy_trust: Option<ProxyTrust>,
+) -> anyhow::Result<HttpRoute> {
+    let basic = credentials.clone().and_then(Credentials::basic);
+    match proxy.protocol {
+        ProxyProtocol::Socks5 => Ok(HttpRoute::Socks5(Socks5::new(proxy.address, basic)?)),
+        ProxyProtocol::Http | ProxyProtocol::Https => HttpRoute::connect_proxy(
+            proxy.address,
+            proxy.protocol == ProxyProtocol::Https,
+            proxy.tls_server_name.as_deref(),
+            basic,
+        )?
+        // Only the proxy's own certificate: destinations keep the provider's roots.
+        .with_proxy_trust_store(proxy_trust),
+        ProxyProtocol::MtlsTunnel => {
+            let (
+                Some(ProxyAuth::ClientCertificate {
+                    client_certificate, ..
+                }),
+                Some(Credentials::ClientKey(key)),
+            ) = (&proxy.authentication, credentials)
+            else {
+                anyhow::bail!("an mTLS relay needs its client certificate and key");
+            };
+            // The relay's own certificate, checked against its trust store (the public roots
+            // without one); destinations keep the provider's roots inside its tunnel.
+            let roots = picket_download::client::store_roots(
+                proxy_trust.as_ref().map(|t| t.pem.as_str()),
+                proxy_trust.as_ref().is_some_and(|t| t.mozilla_roots),
+                &[],
+                "the proxy's trust store",
+            )?;
+            Ok(HttpRoute::Relay(MtlsTunnel::new(
+                proxy.address,
+                proxy.tls_server_name.as_deref(),
+                roots,
+                client_certificate,
+                &key,
+            )?))
+        }
+    }
+}
 
 /// How often at most a proxy is checked after an HTTP client's failed request (module docs).
 const PROBE_EVERY: Duration = Duration::from_secs(30);
@@ -151,8 +200,8 @@ impl ProxyDialer {
         Self::stream_route(&p, credentials)
     }
 
-    /// Proxy `p` as a stream route with `credentials`.
-    fn stream_route(p: &ProxyRef, credentials: Option<Credentials>) -> Result<StreamRoute, String> {
+    /// Proxy `p` as a stream route with `credentials` (also `picket-provider-run`'s DNS route).
+    pub fn stream_route(p: &ProxyRef, credentials: Option<Credentials>) -> Result<StreamRoute, String> {
         let msg = |e: anyhow::Error| format!("{e:#}");
         let roots = || {
             picket_download::client::store_roots(

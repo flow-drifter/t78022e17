@@ -47,9 +47,9 @@ deny = [
     # #323: picket-provider-sdk and the module crates under providers/ depend on no host crate, so a
     # module builds and tests with the SDK alone. Each host crate names the crates that may depend
     # on it directly; the SDK and the module crates are on no list (`dns` keeps picket-wire).
-    { crate = "picket-download", wrappers = ["picket-core"], reason = "#323: host crate; modules use picket-provider-sdk" },
-    { crate = "picket-lookup", wrappers = ["picket-core", "picket-edge"], reason = "#323: host crate; modules use picket-provider-sdk" },
-    { crate = "picket-proxy", wrappers = ["picket-core", "picket-download", "picket-edge"], reason = "#323: host crate; modules never see a proxy" },
+    { crate = "picket-download", wrappers = ["picket-core", "picket-provider-run"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-lookup", wrappers = ["picket-core", "picket-edge", "picket-provider-run"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-proxy", wrappers = ["picket-core", "picket-download", "picket-edge", "picket-provider-run"], reason = "#323: host crate; modules never see a proxy" },
     { crate = "picket-api", wrappers = [
         "picket-bundle",
         "picket-core",
@@ -58,13 +58,14 @@ deny = [
         "picket-edge-helper",
         "picket-edge-update",
         "picket-lookup",
+        "picket-provider-run",
         "picket-rules",
         "picket-schedule",
         "picket-wire",
     ], reason = "#323: host crate; modules use picket-provider-sdk" },
-    { crate = "picket-rules", wrappers = ["picket-bundle", "picket-core", "picket-edge"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-rules", wrappers = ["picket-bundle", "picket-core", "picket-edge", "picket-provider-run"], reason = "#323: host crate; modules use picket-provider-sdk" },
     { crate = "picket-schedule", wrappers = ["picket-core"], reason = "#323: host crate; modules use picket-provider-sdk" },
-    { crate = "picket-core", wrappers = ["picket-core"], reason = "#323: the core application" },
+    { crate = "picket-core", wrappers = ["picket-core", "picket-provider-run"], reason = "#323: the core application; #324: the runner runs modules on its services" },
     { crate = "picket-edge", wrappers = ["picket-core", "picket-edge"], reason = "#323: the edge application" },
     { crate = "picket-wire", wrappers = ["picket-bundle", "picket-core", "picket-edge", "picket-lookup-dns"], reason = "#323: host crate; only the dns module's answer checks use it" },
 ]

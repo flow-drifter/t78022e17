@@ -1,0 +1,569 @@
+//! The runner's commands against the SDK's test server, with the reference modules of
+//! `fixtures/provider-workspace` registered as a module author's runner registers them, and the
+//! built-in `http` module.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
+
+mod proxy;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use clap::Parser;
+use picket_core::modules::Catalogues;
+use picket_provider_run::{Cli, Runner};
+use picket_provider_sdk::testkit::{Reply, TestServer};
+use serde_json::{Value, json};
+
+/// The built-in modules and the reference modules, as `fixtures/provider-workspace/runner`
+/// registers them.
+fn modules() -> Catalogues {
+    let mut modules = Catalogues::default();
+    Arc::make_mut(&mut modules.downloads)
+        .register(Arc::new(reference_download::Example))
+        .unwrap();
+    Arc::make_mut(&mut modules.lookups)
+        .register(
+            "example_lookup",
+            Arc::new(|| Arc::new(reference_lookup::Example)),
+            Arc::new(reference_lookup::validate),
+        )
+        .unwrap();
+    modules
+}
+
+/// A runner reaching `srv` under its host names, reading secrets from `env`.
+fn runner(srv: &TestServer, env: &[(&str, &str)]) -> Runner {
+    let env: BTreeMap<String, OsString> = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).into())).collect();
+    Runner::new(modules())
+        .with_http_options(picket_download::testkit::http_options(srv))
+        .with_env(Arc::new(move |k| env.get(k).cloned()))
+}
+
+/// Runs `args` and returns what it printed, or its error.
+async fn run(r: &Runner, args: &[&str]) -> Result<String, String> {
+    let cli = Cli::try_parse_from(std::iter::once("picket-provider-run").chain(args.iter().copied()))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let result = r.run(cli.command, &mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    match result {
+        Ok(()) => Ok(text),
+        Err(e) => Err(format!("{text}error: {e:#}")),
+    }
+}
+
+fn write_json(dir: &Path, name: &str, v: &Value) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, serde_json::to_vec(v).unwrap()).unwrap();
+    p
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[tokio::test]
+async fn check_runs_a_module_that_depends_on_the_sdk_alone() {
+    let srv = TestServer::start(&["lists.example"], |_| {
+        Reply::ok("! a list\none.example\ntwo.example\n").header("etag", "\"v1\"")
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({
+            "config": {"url": "https://lists.example/domains.txt"},
+            "files": [{"file": "domains.txt", "format": "plain"}]
+        }),
+    );
+    let out = run(
+        &runner(&srv, &[]),
+        &[
+            "check",
+            "--module",
+            "example_list",
+            "--config",
+            s(&cfg),
+            "--stage-dir",
+            s(dir.path()),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(out.starts_with("route: direct\n"), "{out}");
+    assert!(
+        out.contains("file domains.txt: changed\n  version: \"v1\"\n"),
+        "{out}"
+    );
+    assert!(out.contains("(33 bytes, 3 lines)"), "{out}");
+    let staged = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("staged: "))
+        .unwrap();
+    let staged = staged.split(" (").next().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(staged).unwrap(),
+        "! a list\none.example\ntwo.example\n",
+        "a checked file stays where it is printed"
+    );
+    assert_eq!(srv.seen()[0].path, "/domains.txt");
+
+    // A file the provider doesn't have, and a module that doesn't exist.
+    let cfg = write_json(
+        dir.path(),
+        "other.json",
+        &json!({"config": {"url": "https://lists.example/domains.txt"}, "files": [{"file": "other.txt"}]}),
+    );
+    let out = run(
+        &runner(&srv, &[]),
+        &["check", "--module", "example_list", "--config", s(&cfg)],
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("file other.txt: missing"), "{out}");
+    let err = run(
+        &runner(&srv, &[]),
+        &["check", "--module", "nope", "--config", s(&cfg)],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("\"nope\" is not a download module"), "{err}");
+}
+
+/// The body the list server answers, and its ETag.
+type Body = Arc<Mutex<(String, String)>>;
+
+async fn list_server(body: Body) -> TestServer {
+    TestServer::start(&["lists.example"], move |seen| {
+        let (text, etag) = body.lock().unwrap().clone();
+        if seen.header("if-none-match") == Some(etag.as_str()) {
+            return Reply::status(304).header("etag", &etag);
+        }
+        Reply::ok(text).header("etag", &etag)
+    })
+    .await
+}
+
+/// The export of `file`, as (date, line) pairs.
+async fn exported(r: &Runner, db: &Path, file: &str, extra: &[&str]) -> Vec<(String, String)> {
+    let mut args = vec!["export", "--db", s(db), "--file", file];
+    args.extend_from_slice(extra);
+    let text = run(r, &args).await.unwrap();
+    let mut date = String::new();
+    let mut out = Vec::new();
+    for l in text.lines() {
+        if let Some(d) = l.strip_prefix("! picket-first-seen: ") {
+            date = d.to_owned();
+        } else {
+            out.push((date.clone(), l.to_owned()));
+        }
+    }
+    assert!(text.ends_with("! picket-first-seen: none\n"), "{text}");
+    out
+}
+
+#[tokio::test]
+async fn collect_keeps_first_seen_dates_across_restarts_and_absences() {
+    let body: Body = Arc::new(Mutex::new(("a.example\nb.example\n".into(), "\"1\"".into())));
+    let srv = list_server(body.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    // The built-in `http` module, with conditional requests.
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({
+            "config": {"url": "https://lists.example/list.txt"},
+            "files": [{"file": "response", "format": "plain"}]
+        }),
+    );
+    let collect = ["collect", "--module", "http", "--config", s(&cfg), "--db", s(&db)];
+    // Each run is a new process, as after a restart.
+    let out = run(&runner(&srv, &[]), &collect).await.unwrap();
+    assert!(out.contains("response: changed, 2 lines (2 new)"), "{out}");
+    let first = exported(&runner(&srv, &[]), &db, "response", &[]).await;
+    let first_date = first[0].0.clone();
+
+    // Unchanged: after a restart the module's state and the file's version are back, so its
+    // one conditional request gets the server's 304 (a first check would probe again).
+    srv.clear();
+    let out = run(&runner(&srv, &[]), &collect).await.unwrap();
+    assert!(out.contains("response: unchanged"), "{out}");
+    let seen = srv.seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "{:?}",
+        seen.iter().map(|r| &r.headers).collect::<Vec<_>>()
+    );
+    assert_eq!(seen[0].header("if-none-match"), Some("\"1\""));
+
+    // a.example leaves, then comes back: it keeps its first date.
+    *body.lock().unwrap() = ("b.example\nc.example\n".into(), "\"2\"".into());
+    let out = run(&runner(&srv, &[]), &collect).await.unwrap();
+    assert!(out.contains("response: changed, 2 lines (1 new)"), "{out}");
+    *body.lock().unwrap() = ("a.example\nc.example\n".into(), "\"3\"".into());
+    run(&runner(&srv, &[]), &collect).await.unwrap();
+    let all = exported(&runner(&srv, &[]), &db, "response", &[]).await;
+    let date_of = |l: &str| all.iter().find(|(_, x)| x == l).unwrap().0.clone();
+    assert_eq!(date_of("a.example"), first_date);
+    assert_eq!(date_of("b.example"), first_date);
+    assert!(date_of("c.example") > first_date);
+    assert_eq!(all.len(), 3);
+
+    // b.example was last listed by the third run; a and c are on the current list.
+    let current = exported(
+        &runner(&srv, &[]),
+        &db,
+        "response",
+        &["--seen-since", &first_date],
+    )
+    .await;
+    assert_eq!(current.len(), 3, "everything was seen since the first run");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let latest: String = conn
+        .query_row("SELECT seen_at FROM files WHERE name = 'response'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let current = exported(&runner(&srv, &[]), &db, "response", &["--seen-since", &latest]).await;
+    let lines: Vec<&str> = current.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(lines, ["a.example", "c.example"]);
+    let outcomes: Vec<String> = conn
+        .prepare("SELECT outcome FROM runs ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(outcomes, ["changed", "unchanged", "changed", "changed"]);
+
+    // Another module's checks never go into this file.
+    let err = run(
+        &runner(&srv, &[]),
+        &[
+            "collect",
+            "--module",
+            "example_list",
+            "--config",
+            s(&cfg),
+            "--db",
+            s(&db),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("config") || err.contains("module"), "{err}");
+}
+
+#[tokio::test]
+async fn a_check_through_a_proxy_reports_its_route() {
+    let srv = TestServer::start(&["lists.example"], |_| Reply::ok("one.example\n")).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, protocol) in [(proxy::Kind::Socks5, "socks5"), (proxy::Kind::Http, "http")] {
+        let p = proxy::Proxy::start(kind).await;
+        // Through a proxy the destination's name goes to the proxy, which connects it to the
+        // test server's port.
+        let cfg = write_json(
+            dir.path(),
+            "cfg.json",
+            &json!({
+                "config": {"url": format!("https://lists.example:{}/domains.txt", srv.addr.port())},
+                "files": [{"file": "domains.txt"}],
+                "proxy": {"id": "corp", "name": "Corp", "protocol": protocol, "address": p.addr.to_string()}
+            }),
+        );
+        let out = run(
+            &runner(&srv, &[]),
+            &[
+                "check",
+                "--module",
+                "example_list",
+                "--config",
+                s(&cfg),
+                "--stage-dir",
+                s(dir.path()),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.starts_with(&format!("route: {protocol} {} (proxy corp)\n", p.addr)),
+            "{out}"
+        );
+        assert!(out.contains("file domains.txt: changed"), "{out}");
+        assert_eq!(p.tunnels(), [format!("lists.example:{}", srv.addr.port())]);
+    }
+}
+
+#[tokio::test]
+async fn secrets_come_from_the_environment_and_are_never_kept() {
+    const TOKEN: &str = "tok-3f9a1c77e2b4d5";
+    let srv = TestServer::start(&["lists.example"], |seen| {
+        if seen.header("authorization") == Some(&format!("Bearer {TOKEN}")) {
+            Reply::ok("one.example\n")
+        } else {
+            Reply::status(401)
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, format!("Bearer {TOKEN}\n")).unwrap();
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({
+            "config": {
+                "url": "https://lists.example/list.txt",
+                "headers": {"Authorization": "${secret:api_token}"}
+            },
+            "files": [{"file": "response", "format": "plain"}]
+        }),
+    );
+    let collect = ["collect", "--module", "http", "--config", s(&cfg), "--db", s(&db)];
+
+    // A reference without a value stops start-up, naming it.
+    let err = run(&runner(&srv, &[]), &collect).await.unwrap_err();
+    assert!(err.contains("${secret:api_token}"), "{err}");
+    assert!(err.contains("PICKET_SECRET_API_TOKEN"), "{err}");
+
+    let mut printed = String::new();
+    for env in [
+        [("PICKET_SECRET_API_TOKEN", format!("Bearer {TOKEN}"))],
+        [("PICKET_SECRET_API_TOKEN_FILE", s(&token_file).to_owned())],
+    ] {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let out = run(&runner(&srv, &env), &collect).await.unwrap();
+        assert!(out.contains("response: "), "{out}");
+        printed.push_str(&out);
+        printed.push_str(
+            &exported(&runner(&srv, &env), &db, "response", &[])
+                .await
+                .iter()
+                .map(|(d, l)| format!("{d} {l}\n"))
+                .collect::<String>(),
+        );
+    }
+    assert!(
+        srv.seen()
+            .iter()
+            .all(|r| r.header("authorization") == Some(&format!("Bearer {TOKEN}"))),
+        "both sources give the value"
+    );
+    // A failing check's error, too.
+    let bad = runner(
+        &srv,
+        &[("PICKET_SECRET_API_TOKEN", "Bearer wrong-value-0123456789")],
+    );
+    let out = run(&bad, &collect).await.unwrap();
+    assert!(out.contains("response: failed"), "{out}");
+    printed.push_str(&out);
+
+    assert!(!printed.contains(TOKEN), "{printed}");
+    assert!(!printed.contains("wrong-value-0123456789"), "{printed}");
+    drop(
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)"),
+    );
+    for f in std::fs::read_dir(dir.path()).unwrap() {
+        let f = f.unwrap().path();
+        if f == token_file {
+            continue;
+        }
+        let bytes = std::fs::read(&f).unwrap_or_default();
+        assert!(
+            !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+            "{} holds the secret",
+            f.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn import_takes_dates_from_directives_or_the_command_and_the_earliest_wins() {
+    let srv = TestServer::start(&["lists.example"], |_| Reply::status(404)).await;
+    let r = runner(&srv, &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    let plain = dir.path().join("old.txt");
+    std::fs::write(&plain, "# an old list\nold.example\nboth.example\n").unwrap();
+    let import = async |extra: &[&str], path: &Path| {
+        let mut args = vec![
+            "import",
+            "--db",
+            s(&db),
+            "--file",
+            "domains.txt",
+            "--format",
+            "plain",
+        ];
+        args.extend_from_slice(extra);
+        args.push(s(path));
+        run(&r, &args).await
+    };
+
+    // No date at all: refused, and nothing is written.
+    let err = import(&[], &plain).await.unwrap_err();
+    assert!(err.contains("--first-seen"), "{err}");
+    let err = run(&r, &["export", "--db", s(&db), "--file", "domains.txt"])
+        .await
+        .unwrap_err();
+    assert!(err.contains("no file \"domains.txt\""), "{err}");
+
+    let out = import(&["--first-seen", "2022-03-01"], &plain).await.unwrap();
+    assert_eq!(out, "imported 2 lines into domains.txt (2 new)\n");
+
+    // A Picket file export: its directives date its lines; a later date doesn't move an earlier
+    // one, an earlier one does.
+    let export = dir.path().join("export.txt");
+    std::fs::write(
+        &export,
+        "! picket-feed-export: 1\n! feed: example\n! picket-first-seen: 2021-06-01T00:00:00Z\nboth.example\n\
+         ! picket-first-seen: 2023-01-01\nold.example\nnew.example\n! picket-first-seen: none\n",
+    )
+    .unwrap();
+    let err = import(&[], &export).await;
+    assert!(err.is_ok(), "every line has a directive: {err:?}");
+    let got = exported(&r, &db, "domains.txt", &[]).await;
+    assert_eq!(
+        got,
+        [
+            ("2021-06-01T00:00:00.000000Z".into(), "both.example".into()),
+            ("2022-03-01T00:00:00.000000Z".into(), "old.example".into()),
+            ("2023-01-01T00:00:00.000000Z".into(), "new.example".into()),
+        ]
+    );
+    // The same load again changes nothing; a file of another format is refused.
+    let out = import(&[], &export).await.unwrap();
+    assert!(out.ends_with("(0 new)\n"), "{out}");
+    let err = run(
+        &r,
+        &[
+            "import",
+            "--db",
+            s(&db),
+            "--file",
+            "domains.txt",
+            "--format",
+            "hosts",
+            "--first-seen",
+            "2020-01-01",
+            s(&plain),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("kept as plain"), "{err}");
+
+    // `--since` and `--until` split the history.
+    let early = exported(&r, &db, "domains.txt", &["--until", "2022-03-01"]).await;
+    assert_eq!(early.len(), 1);
+    let late = exported(&r, &db, "domains.txt", &["--since", "2022-03-01"]).await;
+    assert_eq!(late.len(), 2);
+
+    // What core's feed import reads (apps/picket-core/tests/feeds/provider_run.rs).
+    let text = run(&r, &["export", "--db", s(&db), "--file", "domains.txt"])
+        .await
+        .unwrap();
+    assert_eq!(
+        text,
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/provider-run/export.txt"
+        ))
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn lookup_and_selftest_run_a_lookup_module() {
+    let srv = TestServer::start(&["api.example"], |seen| {
+        if seen.header("x-api-key") != Some("key-5a7e0c19") {
+            return Reply::status(401);
+        }
+        let verdict = if seen.path.ends_with("/blocked.example") {
+            "block"
+        } else {
+            "clean"
+        };
+        Reply::ok(format!(r#"{{"verdict":"{verdict}"}}"#))
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({"config": {"url": "https://api.example/v1/", "key": "${secret:key}"}}),
+    );
+    let r = runner(&srv, &[("PICKET_SECRET_KEY", "key-5a7e0c19")]);
+    let out = run(
+        &r,
+        &[
+            "lookup",
+            "--module",
+            "example_lookup",
+            "--config",
+            s(&cfg),
+            "fine.example",
+            "blocked.example",
+        ],
+    )
+    .await
+    .unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "route: direct");
+    assert!(lines[1].starts_with("fine.example: clean in "), "{out}");
+    assert!(
+        lines[2].starts_with("blocked.example: block (listed) in "),
+        "{out}"
+    );
+    assert_eq!(srv.seen()[0].path, "/v1/fine.example");
+
+    let out = run(
+        &r,
+        &["selftest", "--module", "example_lookup", "--config", s(&cfg)],
+    )
+    .await
+    .unwrap();
+    assert!(
+        out.contains("self-test blocked.example: expected block, got block (listed) in "),
+        "{out}"
+    );
+    assert!(out.ends_with(": pass\n"), "{out}");
+
+    // A wrong key: each lookup fails, and so does the command.
+    let bad = runner(&srv, &[("PICKET_SECRET_KEY", "wrong-key-77")]);
+    let err = run(
+        &bad,
+        &[
+            "lookup",
+            "--module",
+            "example_lookup",
+            "--config",
+            s(&cfg),
+            "fine.example",
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("fine.example: failed: HTTP 401"), "{err}");
+    let err = run(
+        &bad,
+        &["selftest", "--module", "example_lookup", "--config", s(&cfg)],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("the self-test failed"), "{err}");
+}

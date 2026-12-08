@@ -1,0 +1,392 @@
+//! The SQLite file `collect` keeps (README "The SQLite file"): every line a provider listed, with
+//! when it was first and last seen; each check's outcome; and the module's state, so conditional
+//! requests carry on after a restart. Times are `YYYY-MM-DDTHH:MM:SS.ffffffZ` (UTC, fixed width,
+//! so they compare as text).
+//!
+//! - `provider`: the module the file collects for, its location (`epoch_key`) and its state.
+//! - `files`: each file's format, the module's last run of it (`LastRun`) and when its current
+//!   list was last confirmed (`seen_at`: its lines carry that `last_seen_at`).
+//! - `runs`: one row per file per check.
+//! - `records`: one row per distinct line per file.
+
+use std::io::BufRead;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use jiff::Timestamp;
+use picket_download::{FeedFormat, LastRun};
+use picket_provider_sdk::time::{format_micros, parse};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::Value;
+
+/// `PRAGMA user_version` of the schema below. Picket is pre-release: a file of another version
+/// is refused, not upgraded.
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE provider (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    module TEXT NOT NULL,
+    location TEXT NOT NULL,
+    state TEXT,
+    last_ok_at TEXT
+);
+CREATE TABLE files (
+    name TEXT PRIMARY KEY,
+    format TEXT NOT NULL,
+    seen_at TEXT,
+    updated_at TEXT,
+    version TEXT,
+    state TEXT
+);
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY,
+    file TEXT NOT NULL REFERENCES files(name),
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    route TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('changed', 'unchanged', 'missing', 'rate-limited', 'failed')),
+    version TEXT,
+    bytes INTEGER NOT NULL,
+    lines INTEGER,
+    error TEXT
+);
+CREATE TABLE records (
+    file TEXT NOT NULL REFERENCES files(name),
+    line TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (file, line)
+) WITHOUT ROWID;
+CREATE INDEX records_first_seen ON records(file, first_seen_at);
+";
+
+pub fn ts(t: Timestamp) -> String {
+    format_micros(&t)
+}
+
+fn read_ts(s: Option<String>) -> Result<Option<Timestamp>> {
+    s.map(|s| parse(&s).with_context(|| format!("bad time {s:?} in the database")))
+        .transpose()
+}
+
+/// Opens (creating it when new) the database at `path`.
+pub fn open(path: &Path) -> Result<Connection> {
+    let mut c = Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    c.busy_timeout(std::time::Duration::from_secs(10))?;
+    c.pragma_update(None, "journal_mode", "WAL")?;
+    c.pragma_update(None, "foreign_keys", true)?;
+    let tx = c.transaction()?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match version {
+        0 => {
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        SCHEMA_VERSION => {}
+        v => bail!(
+            "{} has schema version {v}, this runner writes {SCHEMA_VERSION}: use a new file",
+            path.display()
+        ),
+    }
+    tx.commit()?;
+    Ok(c)
+}
+
+/// Binds the database to `module` at `location`; true when the location moved. A database of
+/// another module is refused; a new location (core's new epoch: the provider's config points at
+/// other files) drops the state and every file's last run, keeping the records.
+pub fn bind_provider(c: &mut Connection, module: &str, location: &str) -> Result<bool> {
+    let tx = c.transaction()?;
+    let row: Option<(String, String)> = tx
+        .query_row("SELECT module, location FROM provider WHERE id = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let moved = match row {
+        None => {
+            tx.execute(
+                "INSERT INTO provider(id, module, location) VALUES (1, ?1, ?2)",
+                params![module, location],
+            )?;
+            false
+        }
+        Some((m, _)) if m != module => {
+            bail!("the database collects for module {m:?}, not {module:?}: use another file")
+        }
+        Some((_, l)) if l != location => {
+            tx.execute(
+                "UPDATE provider SET location = ?1, state = NULL, last_ok_at = NULL WHERE id = 1",
+                [location],
+            )?;
+            tx.execute(
+                "UPDATE files SET updated_at = NULL, version = NULL, state = NULL",
+                [],
+            )?;
+            true
+        }
+        Some(_) => false,
+    };
+    tx.commit()?;
+    Ok(moved)
+}
+
+/// The provider's state and its last successful check.
+pub fn provider_state(c: &Connection) -> Result<(Option<Value>, Option<Timestamp>)> {
+    let (state, last_ok): (Option<String>, Option<String>) =
+        c.query_row("SELECT state, last_ok_at FROM provider WHERE id = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    Ok((
+        state.map(|s| serde_json::from_str(&s)).transpose()?,
+        read_ts(last_ok)?,
+    ))
+}
+
+pub fn set_provider(tx: &Transaction<'_>, state: &Value, ok_at: Timestamp) -> Result<()> {
+    tx.execute(
+        "UPDATE provider SET state = ?1, last_ok_at = ?2 WHERE id = 1",
+        params![serde_json::to_string(state)?, ts(ok_at)],
+    )?;
+    Ok(())
+}
+
+/// Adds file `name` read as `format`, or checks that it already is.
+pub fn ensure_file(tx: &Transaction<'_>, name: &str, format: FeedFormat) -> Result<()> {
+    let had: Option<String> = tx
+        .query_row("SELECT format FROM files WHERE name = ?1", [name], |r| r.get(0))
+        .optional()?;
+    match had {
+        None => {
+            tx.execute(
+                "INSERT INTO files(name, format) VALUES (?1, ?2)",
+                params![name, format.as_str()],
+            )?;
+        }
+        Some(f) if f != format.as_str() => {
+            bail!(
+                "file {name:?} is kept as {f} in the database, not {}",
+                format.as_str()
+            )
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+/// File `name`'s format, if the database has it.
+pub fn file_format(c: &Connection, name: &str) -> Result<Option<FeedFormat>> {
+    let f: Option<String> = c
+        .query_row("SELECT format FROM files WHERE name = ?1", [name], |r| r.get(0))
+        .optional()?;
+    f.map(|f| serde_json::from_value(Value::String(f.clone())).with_context(|| format!("bad format {f:?}")))
+        .transpose()
+}
+
+/// The module's last run of `name`.
+pub fn last_run(c: &Connection, name: &str) -> Result<Option<LastRun>> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = c
+        .query_row(
+            "SELECT updated_at, version, state FROM files WHERE name = ?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((Some(updated_at), Some(version), state)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(LastRun {
+        updated_at: parse(&updated_at)?,
+        version,
+        state: state
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or(Value::Null),
+    }))
+}
+
+pub fn set_last_run(tx: &Transaction<'_>, name: &str, last: &LastRun) -> Result<()> {
+    tx.execute(
+        "UPDATE files SET updated_at = ?2, version = ?3, state = ?4 WHERE name = ?1",
+        params![
+            name,
+            ts(last.updated_at),
+            last.version,
+            serde_json::to_string(&last.state)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// One row of `runs`.
+pub struct Run<'a> {
+    pub file: &'a str,
+    pub started_at: Timestamp,
+    pub finished_at: Timestamp,
+    pub route: &'a str,
+    pub outcome: &'static str,
+    pub version: Option<&'a str>,
+    pub bytes: u64,
+    pub lines: Option<u64>,
+    pub error: Option<&'a str>,
+}
+
+pub fn add_run(tx: &Transaction<'_>, r: &Run<'_>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO runs(file, started_at, finished_at, route, outcome, version, bytes, lines, error)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            r.file,
+            ts(r.started_at),
+            ts(r.finished_at),
+            r.route,
+            r.outcome,
+            r.version,
+            i64::try_from(r.bytes).unwrap_or(i64::MAX),
+            r.lines.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+            r.error
+        ],
+    )?;
+    Ok(())
+}
+
+/// Records `line` of `file` as seen from `first` to `last`: the earliest first and the latest last
+/// sighting win. True when the line is new.
+pub fn put_record(tx: &Transaction<'_>, file: &str, line: &str, first: &str, last: &str) -> Result<bool> {
+    let mut add = tx.prepare_cached(
+        "INSERT INTO records(file, line, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(file, line) DO NOTHING",
+    )?;
+    if add.execute(params![file, line, first, last])? == 1 {
+        return Ok(true);
+    }
+    let mut seen = tx.prepare_cached(
+        "UPDATE records SET first_seen_at = min(first_seen_at, ?3), last_seen_at = max(last_seen_at, ?4)
+         WHERE file = ?1 AND line = ?2",
+    )?;
+    seen.execute(params![file, line, first, last])?;
+    Ok(false)
+}
+
+/// Records a new download of `file` (its lines, those of `format` that aren't comments, read
+/// from `path`) as seen at `now`, and makes it the file's current list. Returns how many lines it
+/// holds and how many were new.
+pub fn record_download(
+    tx: &Transaction<'_>,
+    file: &str,
+    format: FeedFormat,
+    path: &Path,
+    now: Timestamp,
+) -> Result<(u64, u64)> {
+    let now = ts(now);
+    let mut lines = 0u64;
+    let mut new = 0u64;
+    let mut count = |line: &str| -> Result<()> {
+        lines += 1;
+        if put_record(tx, file, line, &now, &now)? {
+            new += 1;
+        }
+        Ok(())
+    };
+    let reader = std::io::BufReader::new(
+        std::fs::File::open(path).with_context(|| format!("cannot read the staged file of {file}"))?,
+    );
+    for_each_line(reader, format, |line| match line {
+        Line::Entry(l) => count(l),
+        Line::Comment(_) => Ok(()),
+    })?;
+    tx.execute(
+        "UPDATE files SET seen_at = ?2 WHERE name = ?1",
+        params![file, now],
+    )?;
+    Ok((lines, new))
+}
+
+/// An unchanged check of `file` at `now`: its current list is seen again.
+pub fn record_unchanged(tx: &Transaction<'_>, file: &str, now: Timestamp) -> Result<()> {
+    let now = ts(now);
+    tx.execute(
+        "UPDATE records SET last_seen_at = ?2
+         WHERE file = ?1 AND last_seen_at = (SELECT seen_at FROM files WHERE name = ?1)",
+        params![file, now],
+    )?;
+    tx.execute(
+        "UPDATE files SET seen_at = ?2 WHERE name = ?1 AND seen_at IS NOT NULL",
+        params![file, now],
+    )?;
+    Ok(())
+}
+
+/// A line of a list file.
+pub enum Line<'a> {
+    /// A line kept as a record (trimmed).
+    Entry(&'a str),
+    /// A comment's text after its marker.
+    Comment(&'a str),
+}
+
+/// Calls `f` for each line of `r` that isn't blank: an entry, or a comment as `format` reads one
+/// (picket-rules' reading). Bytes that aren't UTF-8 are replaced.
+pub fn for_each_line<R: BufRead>(
+    mut r: R,
+    format: FeedFormat,
+    mut f: impl FnMut(Line<'_>) -> Result<()>,
+) -> Result<()> {
+    let rules = rules_format(format)?;
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        if r.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let text = text.trim_start_matches('\u{feff}').trim();
+        if text.is_empty() {
+            continue;
+        }
+        match picket_rules::formats::comment_body(rules, text) {
+            Some(body) => f(Line::Comment(body))?,
+            None => f(Line::Entry(text))?,
+        }
+    }
+}
+
+/// picket-rules' name for a line format; a MISP warninglist isn't one.
+pub fn rules_format(f: FeedFormat) -> Result<picket_rules::formats::Format> {
+    use picket_rules::formats::Format;
+    Ok(match f {
+        FeedFormat::Adblock => Format::Adblock,
+        FeedFormat::Hosts => Format::Hosts,
+        FeedFormat::Plain => Format::Plain,
+        FeedFormat::Suricata => Format::Suricata,
+        FeedFormat::MispWarninglist => {
+            bail!("misp-warninglist files aren't line-based: the runner doesn't keep or move them")
+        }
+    })
+}
+
+/// The records of `file` for an export, in order of first sighting.
+pub fn export_records(
+    c: &Connection,
+    file: &str,
+    since: Option<Timestamp>,
+    until: Option<Timestamp>,
+    seen_since: Option<Timestamp>,
+    mut f: impl FnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
+    let mut st = c.prepare(
+        "SELECT line, first_seen_at FROM records
+         WHERE file = ?1
+           AND (?2 IS NULL OR first_seen_at >= ?2)
+           AND (?3 IS NULL OR first_seen_at < ?3)
+           AND (?4 IS NULL OR last_seen_at >= ?4)
+         ORDER BY first_seen_at, line",
+    )?;
+    let mut rows = st.query(params![file, since.map(ts), until.map(ts), seen_since.map(ts)])?;
+    while let Some(r) = rows.next()? {
+        let line: String = r.get(0)?;
+        let first: String = r.get(1)?;
+        f(&line, &first)?;
+    }
+    Ok(())
+}
