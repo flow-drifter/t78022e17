@@ -2299,7 +2299,7 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
     );
     assert_eq!(
         module("http")["formats"],
-        json!(["adblock", "hosts", "plain", "misp-warninglist"])
+        json!(["adblock", "hosts", "plain", "suricata", "misp-warninglist"])
     );
     assert_eq!(module("http")["default_feed"], json!({"format": "adblock"}));
     assert_eq!(module("github")["default_feed"], json!({"format": "adblock"}));

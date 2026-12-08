@@ -87,7 +87,9 @@ pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
     let data_dir = s.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = write(&data_dir, &files, &tx) {
+        if let Err(e) = write(&data_dir, &files, &tx)
+            && !tx.is_closed()
+        {
             tracing::warn!(error = %e, "cannot read a feed download for a Suricata rules file");
             // The response ends with an error, so the client sees a cut file, not a short one.
             #[expect(clippy::let_underscore_must_use, reason = "the client may have gone")]

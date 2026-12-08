@@ -13,10 +13,12 @@
 //!   content is an escaped `/regex/` rule, and a `pcre` its own regex (when Go's syntax takes it).
 //! - **Addresses.** A rule without payload conditions whose header names literal addresses
 //!   (`alert ip $HOME_NET any -> [192.0.2.1,198.51.100.0/24] any`) gives an `ip` indicator per
-//!   address.
+//!   address, whichever side names them. Its protocol and ports aren't kept: a listed address is
+//!   blocked whole.
 //!
 //! Anything else (another buffer, a second content, a negation, `flowbits:isset`, a keyword this
-//! module doesn't know, header addresses together with a payload match, `pass` rules) isn't
+//! module doesn't know, header addresses together with a payload match, `pass` rules, and rules
+//! about a malware kill-switch domain, which must keep resolving) isn't
 //! copied: blocking the whole name or address would block more than the rule does. Such a rule
 //! is a warning ([`WarnReason::Unconverted`]), never a parse error. Commented-out rules are
 //! comments.
@@ -190,6 +192,10 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
     for (name, value) in options {
         let name = name.to_ascii_lowercase();
         let n = name.as_str();
+        // A kill-switch domain (WannaCry's) must resolve: blocking it would start the malware.
+        if n == "msg" && is_kill_switch(value) {
+            return None;
+        }
         if NEUTRAL.contains(&n) {
             continue;
         }
@@ -261,6 +267,16 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
         }
     }
     Some(out)
+}
+
+/// True for a rule about a kill-switch domain (ET writes "Killswitch" in its message).
+fn is_kill_switch(msg: &str) -> bool {
+    let m: String = msg
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    m.contains("killswitch")
 }
 
 /// The rule for a rule's one matcher, when it is on a name buffer (module docs).
@@ -708,6 +724,14 @@ mod tests {
         ] {
             not_converted(&rule(header, opts));
         }
+        // A kill-switch domain keeps resolving.
+        not_converted(
+            "alert http $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET MALWARE W32/WannaCry.Ransomware Killswitch Domain HTTP Request 1\"; flow:established,to_server; http.host; content:\"iuqerfsodp9ifjaposdfjhgosurijfaewrwergwea\"; fast_pattern; sid:2024298; rev:3;)",
+        );
+        not_converted(&rule(
+            DNS,
+            "msg:\"Kill-Switch lookup\"; dns.query; content:\"ks.example\"; bsize:10;",
+        ));
     }
 
     #[test]
