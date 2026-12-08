@@ -15,17 +15,26 @@ import { Mono, SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { qk, useEntities, useSaveSettings, useSettings } from "@/api/queries";
+import { qk, useConfigImpact, useEntities, useSaveSettings, useSettings } from "@/api/queries";
 import { client, request, unwrap } from "@/api/http";
 import type { ClientDef, SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
-import { devicesUsingProfile, protectionFor, type Protection } from "./protection";
+import { devicesChangedLine, devicesUsingProfile, protectionFor, type Protection } from "./protection";
 
 /** The devices the edges saw in the retained query log. */
 export function useSeenDevices() {
   return useQuery({ queryKey: ["devices"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/devices", { signal })) });
+}
+
+/** A device key's name among the seen devices, else the key itself. */
+export function useDeviceLabel(): (key: string) => string {
+  const devices = useSeenDevices();
+  return (key) => {
+    const d = devices.data?.items.find((x) => x.key === key);
+    return d ? deviceLabel(d) : key;
+  };
 }
 
 const TABS = [
@@ -181,8 +190,7 @@ function Clients() {
 function DefaultProfile() {
   const settings = useSettings();
   const profiles = useEntities("profiles");
-  const clients = useEntities("clients");
-  const devices = useSeenDevices();
+  const label = useDeviceLabel();
   const edges = useEdgeStatuses();
   const save = useSaveSettings();
   const action = useOutcome();
@@ -190,8 +198,9 @@ function DefaultProfile() {
   const [choice, setChoice] = React.useState<string | null | undefined>(undefined);
   const next = choice === undefined ? current : choice;
   const changed = choice !== undefined && choice !== current;
-  // Who a change of the default reaches: the seen devices no client entry gives a profile.
-  const affected = devices.data && clients.data ? devices.data.items.filter((d) => protectionFor(d, clients.data, [], "x").source === "default") : null;
+  // Who a change of the default reaches, as core works it out.
+  const impact = useConfigImpact(changed ? { kind: "settings", op: "put", body: { default_profile: next } } : null);
+  const moved = impact.data?.affected.devices_changed;
   const submit = () =>
     void action
       .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, async () => {
@@ -224,10 +233,10 @@ function DefaultProfile() {
         {changed && (
           <>
             <ImpactNote
-              unknown={affected === null ? "This changes the profile of every device no client entry gives one. How many is not known yet." : null}
+              unknown={impact.error ? "Which seen devices this changes could not be read." : impact.data?.refusal ? `Core would refuse it: ${impact.data.refusal.message}` : !moved ? "Which seen devices this changes is not known yet." : null}
               lines={[
-                affected &&
-                  `This changes the profile of ${affected.length} seen ${affected.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}, and of any such device that connects later.`,
+                moved && devicesChangedLine(moved, label),
+                `It also changes any device no client entry gives a profile that connects later${next === null ? ": its queries will be refused" : ""}.`,
                 "Devices a client entry gives a profile keep it.",
                 "Edges use it once they apply the change; an offline edge follows when it reconnects.",
               ]}

@@ -15,15 +15,18 @@ import { TagInput } from "@/components/patterns/tag-input";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings } from "@/api/queries";
-import type { ClientDef, SeenDevice } from "@/api/types";
+import { useConfigImpact, useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings } from "@/api/queries";
+import type { components } from "@/api/schema";
+import type { ClientDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { CLIENTS_FOLLOW, useSeenDevices } from "./devices-page";
+import { CLIENTS_FOLLOW, useDeviceLabel, useSeenDevices } from "./devices-page";
 import { PRIVATE_MAC_TEXT, deviceLabel, isHyperVMac, isPrivateMac, newClientOf, normalizeMac } from "./mac";
-import { clientEntryFor, devicesOf, inRange } from "./protection";
+import { configuredText, devicesChangedLine } from "./protection";
 import type { NewClientSearch } from "./search";
+
+type Change = components["schemas"]["ImpactBody"];
 
 /** The key a client entry's change is followed under (features/rollout/follow.ts). */
 export const clientFollowKey = (name: string) => `client:${name}`;
@@ -56,33 +59,9 @@ function validate(v: ClientValues): Record<string, string> {
   return out;
 }
 
-/** The seen devices a draft entry would name, by its MACs and source ranges alone. */
-export function devicesNamedBy(draft: Pick<ClientDef, "macs" | "source_ips">, devices: SeenDevice[]): SeenDevice[] {
-  const macs = new Set((draft.macs ?? []).map((m) => normalizeMac(m)).filter(Boolean));
-  return devices.filter((d) => {
-    const own = d.mac ? normalizeMac(d.mac) : normalizeMac(d.key);
-    return (own !== null && macs.has(own)) || (draft.source_ips ?? []).some((r) => d.addresses.some((a) => inRange(a, r)));
-  });
-}
-
-/** Who the entry reaches and what changes for them, with the form's current values (DESIGN §6.9). */
+/** Who the entry reaches and what changes for them, with the form's current values (DESIGN §6.9), as core works it out. */
 function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | undefined }) {
-  const devices = useSeenDevices();
-  const clients = useEntities("clients");
-  const settings = useSettings();
-  if (!devices.data || !clients.data) return <ImpactNote title="Who this entry reaches" lines={[]} unknown="Which seen devices this entry names is not known yet." />;
-  const named = devicesNamedBy(draft, devices.data.items);
-  // An entry higher in the list that already names a device keeps it.
-  const others = clients.data.filter((c) => c.name !== (saved?.name ?? draft.name));
-  const taken = named.filter((d) => {
-    const e = clientEntryFor(d, others);
-    return e !== null && (saved === undefined || (e.entry.position ?? 0) < (saved.position ?? 0));
-  });
-  const reached = named.filter((d) => !taken.includes(d));
-  const def = settings.data?.settings.default_profile ?? null;
-  const profile = draft.profile ?? def;
-  const profileChanged = saved !== undefined && (saved.profile ?? null) !== (draft.profile ?? null);
-  const previewDevice = reached[0]?.key ?? draft.macs[0] ?? draft.source_ips.find((ip) => !ip.includes("/"));
+  const label = useDeviceLabel();
   const draftName = draft.name.trim();
   const clientBody: ClientDef = {
     ...(saved ?? {}),
@@ -92,36 +71,22 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     profile: draft.profile,
     tags: draft.tags,
   };
+  const change: Change | null = !draftName ? null : saved ? { kind: "client", op: "put", id: saved.name ?? draftName, body: clientBody } : { kind: "client", op: "create", body: clientBody };
+  const impact = useConfigImpact(change);
+  const changed = impact.data?.affected.devices_changed;
+  const refusal = impact.data?.refusal;
+  const previewDevice = changed?.items[0]?.key ?? draft.macs[0] ?? draft.source_ips.find((ip) => !ip.includes("/"));
   return (
     <ImpactNote
       title="Who this entry reaches"
+      unknown={!change ? "Name the entry to see which seen devices it changes." : impact.error ? "Which seen devices this entry changes could not be read." : !impact.data ? "Which seen devices this entry changes is not known yet." : null}
       lines={[
-        draft.macs.length === 0 && draft.source_ips.length === 0
-          ? "It lists no MAC address and no source range, so it names no device."
-          : reached.length === 0
-            ? "It names no device seen in the retained query log. It still applies to a device that matches later."
-            : `It names ${reached.length} seen ${reached.length === 1 ? "device" : "devices"}: ${reached
-                .slice(0, 6)
-                .map(deviceLabel)
-                .join(", ")}${reached.length > 6 ? ` and ${reached.length - 6} more` : ""}.`,
-        taken.length > 0 && `${taken.length} matching ${taken.length === 1 ? "device is" : "devices are"} already named by an entry higher in the list, which wins: ${taken.slice(0, 4).map(deviceLabel).join(", ")}.`,
-        `${profile ? (draft.profile ? `Their queries get the profile ${draft.profile}.` : `It assigns no profile, so they get the default profile (${def}).`) : "It assigns no profile and no default profile is set, so their queries are refused."}${
-          profileChanged ? ` Before this change: ${saved.profile ?? (def ? `the default (${def})` : "no profile")}.` : ""
-        }`,
+        draft.macs.length === 0 && draft.source_ips.length === 0 && "It lists no MAC address and no source range, so it names no device.",
+        refusal ? `Core would refuse it: ${refusal.message}` : changed && devicesChangedLine(changed, label),
+        "It also applies to devices not seen yet that it names.",
         "Edges use it once they apply the change; an offline edge follows when it reconnects.",
       ]}
-      action={
-        draftName ? (
-          <QueryPreviewTrigger
-            device={previewDevice}
-            proposedChange={
-              saved
-                ? { kind: "client", op: "put", id: saved.name ?? draftName, body: clientBody }
-                : { kind: "client", op: "create", body: clientBody }
-            }
-          />
-        ) : undefined
-      }
+      action={change ? <QueryPreviewTrigger device={previewDevice} proposedChange={change} /> : undefined}
     />
   );
 }
@@ -133,8 +98,6 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
  */
 function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef; initial?: Partial<ClientDef>; onSaved: (name: string) => void; onDeleted?: () => void }) {
   const profiles = useEntities("profiles");
-  const clients = useEntities("clients");
-  const devices = useSeenDevices();
   const settings = useSettings();
   const edges = useEdgeStatuses();
   const save = useSaveEntity("clients");
@@ -166,20 +129,22 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
     },
   });
   const v = form.values;
-  const names = saved && devices.data && clients.data ? devicesOf(saved, devices.data.items, clients.data) : null;
-  const consumers: Consumers =
-    names === null
-      ? devices.error || clients.error
-        ? { state: "unknown", why: "the seen devices could not be read" }
-        : { state: "loading" }
+  // Who a delete moves, as core works it out, read once the dialog opens.
+  const deleting = useConfigImpact(saved && confirming ? { kind: "client", op: "delete", id: saved.name ?? "" } : null);
+  const label = useDeviceLabel();
+  const gone = deleting.data?.affected.devices_changed;
+  const consumers: Consumers = deleting.error
+    ? { state: "unknown", why: "the seen devices could not be read" }
+    : !deleting.data
+      ? { state: "loading" }
       : {
           state: "known",
-          items: names.map((d) => ({
+          items: (gone?.items ?? []).map((d) => ({
             kind: "Device",
-            label: deviceLabel(d),
+            label: label(d.key),
             to: "/devices/$deviceKey" as const,
             params: { deviceKey: d.key },
-            effect: saved?.profile ? (defaultProfile ? `goes from profile ${saved.profile} to the default profile (${defaultProfile})` : `loses profile ${saved.profile}: its queries will be refused`) : "is no longer named",
+            effect: `goes from ${configuredText(d.before)} to ${configuredText(d.after)}`,
           })),
         };
   return (

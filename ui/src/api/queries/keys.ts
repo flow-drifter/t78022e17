@@ -12,6 +12,8 @@ export const qk = {
   session: ["session"] as const,
   settings: ["settings"] as const,
   issues: ["config", "issues"] as const,
+  /** A proposed write's impact (`POST /config/impact`): under "config", so a saved change reads it again. */
+  impact: (change: object | null) => ["config", "impact", change] as const,
   changes: ["config", "changes"] as const,
   secrets: ["config", "secrets"] as const,
   edges: ["edges"] as const,

@@ -379,6 +379,43 @@ async fn protection_says_why_and_reach_counts_by_way() {
     assert_eq!(d["items"][0]["key"], "192.0.2.77", "{d}");
 }
 
+/// #145: a client entry's preview lists the seen devices whose configured profile it changes, by
+/// core's selection (the most specific source range wins wherever the entry is in the list), and
+/// a change that selects no profile lists none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_preview_lists_the_devices_whose_profile_changes() {
+    let s = common::logs::Setup::new(None).await;
+    common::bundles::put_entity(
+        &s.c,
+        "clients",
+        "lan",
+        json!({"name": "lan", "source_ips": ["192.168.0.0/16"], "profile": "p1"}),
+    )
+    .await;
+    let now = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
+    let at = |seq: u64, addr: &str| {
+        let mut r = s.q("b1", seq, now, "news.example", "allow", Value::Null);
+        (r["device"], r["source_addr"]) = (json!(null), json!(addr));
+        r
+    };
+    s.post(vec![at(1, "192.168.1.50"), at(2, "192.168.2.50")]).await;
+    let (st, v) = send(&s.c, Method::POST, "/config/impact", json!({"kind": "client", "op": "create",
+        "body": {"name": "office", "source_ips": ["192.168.1.0/24"], "profile": "p2"}})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let changed = &v["affected"]["devices_changed"];
+    assert_eq!(changed["complete"], true, "{v}");
+    assert_eq!(
+        changed["items"],
+        json!([{"key": "192.168.1.50",
+                "before": {"profile": "p1", "reason": "client_range", "client": "lan"},
+                "after": {"profile": "p2", "reason": "client_range", "client": "office"}}]),
+        "{v}"
+    );
+    let (_, v) = send(&s.c, Method::POST, "/config/impact", json!({"kind": "bundle", "id": "b1", "op": "put",
+        "body": {"id": "b1", "name": "B1", "feeds": [{"feed": "f-sec"}]}})).await;
+    assert!(v["affected"]["devices_changed"].is_null(), "{v}");
+}
+
 /// A-20, A-9: one read says what needs a person, with exact counts; a selection of alerts is
 /// resolved in one request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

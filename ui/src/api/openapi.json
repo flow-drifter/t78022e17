@@ -414,6 +414,17 @@
             },
             "type": "array"
           },
+          "devices_changed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DevicesChanged"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Seen devices whose configured profile changes; null when the change touches no client\nentry, profile, network or settings (nothing that selects a device's profile)."
+          },
           "devices_seen": {
             "anyOf": [
               {
@@ -3247,6 +3258,27 @@
         ],
         "type": "object"
       },
+      "DeviceChange": {
+        "description": "A seen device whose configured profile, or the reason for it, the change alters.",
+        "properties": {
+          "after": {
+            "$ref": "#/components/schemas/Configured"
+          },
+          "before": {
+            "$ref": "#/components/schemas/Configured"
+          },
+          "key": {
+            "description": "The device's key, as `GET devices` lists it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
       "DeviceCount": {
         "description": "One device in a profile's view.",
         "properties": {
@@ -3308,6 +3340,33 @@
         "required": [
           "items",
           "total",
+          "complete"
+        ],
+        "type": "object"
+      },
+      "DevicesChanged": {
+        "description": "The devices seen in the window whose `configured` (as `GET devices` gives it) the change alters.",
+        "properties": {
+          "complete": {
+            "description": "False when the query log's device cap cut the devices read.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Most recently seen first.",
+            "items": {
+              "$ref": "#/components/schemas/DeviceChange"
+            },
+            "type": "array"
+          },
+          "window_s": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "window_s",
           "complete"
         ],
         "type": "object"

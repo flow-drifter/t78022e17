@@ -26,11 +26,14 @@ export function isAddressOrRange(text: string): boolean {
   return halves.length === 2 ? groups.length <= 7 : groups.length === 8;
 }
 
-/** A MAC address in the form core stores (`aa:bb:cc:dd:ee:ff`), or null when the text is not one. */
+/**
+ * A MAC address in the form core stores (`aa:bb:cc:dd:ee:ff`), or null when the text is not one.
+ * As core's `net::normalize_mac`: six pairs of hex digits joined by `:` or `-`, so an IPv6
+ * address or a client name with twelve hex digits in it is not read as a MAC.
+ */
 export function normalizeMac(mac: string): string | null {
-  const hex = mac.toLowerCase().replace(/[^0-9a-f]/g, "");
-  const pairs = hex.length === 12 ? hex.match(/../g) : null;
-  return pairs ? pairs.join(":") : null;
+  const parts = mac.trim().split(/[:-]/);
+  return parts.length === 6 && parts.every((p) => /^[0-9a-f]{2}$/i.test(p)) ? parts.join(":").toLowerCase() : null;
 }
 
 function Problems({ id, what, items }: { id: string; what: string; items: string[] }) {
@@ -44,8 +47,7 @@ function Problems({ id, what, items }: { id: string; what: string; items: string
 
 const describedBy = (control: Partial<ControlProps>, extra: string | false) => [control["aria-describedby"], extra].filter(Boolean).join(" ") || undefined;
 
-/** A MAC address as core reads one: six pairs of hex digits joined by `:` or `-`. */
-const isMac = (text: string) => /^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i.test(text.trim());
+const isMac = (text: string) => normalizeMac(text) !== null;
 
 /**
  * A list of addresses and address ranges (CIDR). Entries that are neither are named under the
@@ -63,7 +65,7 @@ export function AddressListInput({ value, onChange, disabled, macs = false, plac
   );
 }
 
-/** A list of MAC addresses, stored in core's form however they were typed (`AA-BB-…`, `aabb.ccdd.eeff`). */
+/** A list of MAC addresses, stored in core's form (`AA-BB-…` is taken as `aa:bb:…`). */
 export function MacListInput({ value, onChange, disabled, ...control }: { value: string[]; onChange: (v: string[]) => void; disabled?: boolean } & Partial<ControlProps>) {
   const own = React.useId();
   const bad = value.filter((m) => !normalizeMac(m));
