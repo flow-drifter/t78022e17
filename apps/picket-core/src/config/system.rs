@@ -99,11 +99,11 @@ fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef 
         ),
         "block-common" => (
             "Common blocks",
-            "Names blocked for the profiles that block with it. Starts with the Manual block feed and the Canaries feed, which turns off browsers' own encrypted DNS and iCloud Private Relay so devices keep asking Picket.",
+            "Names blocked for the profiles that block with it. Starts with the Manual block feed and the Canaries feed, which asks browsers not to turn on their own encrypted DNS by themselves, and Apple devices not to use iCloud Private Relay.",
         ),
         "warn-common" => (
             "Common warninglist",
-            "Well-known names that block lists must not catch: security feeds are checked against it in list safety checks. Reference data on core only: it never blocks, allows or raises alerts itself, and edges never get it. Starts with the Manual warn feed.",
+            "Well-known names that block lists must not catch: by default, security feeds are checked against it in list safety checks. Reference data on core only: it never blocks, allows or raises alerts itself, and edges never get it. Starts with the Manual warn feed.",
         ),
         "ids-common" => (
             "Common IDS rules",
