@@ -44,14 +44,20 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     .await;
     // #11: core's resolver is a shared upstream group; the DoH server is its only member.
     for (path, body) in [
-        ("/trust-stores", json!({"id": "test-ca", "name": "Test CA", "pem": trust_store})),
+        (
+            "/trust-stores",
+            json!({"id": "test-ca", "name": "Test CA", "pem": trust_store}),
+        ),
         (
             "/upstreams",
             json!({"id": "test-doh", "name": "Test DoH", "protocol": "doh", "ip": dns.addr.ip(),
                    "port": dns.addr.port(), "tls_host": "resolver.example", "path": "/dns-query",
                    "trust_store": "test-ca", "operator": "test"}),
         ),
-        ("/upstream-groups", json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["test-doh"]})),
+        (
+            "/upstream-groups",
+            json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["test-doh"]}),
+        ),
     ] {
         let r = ui(&c, Method::POST, path).json(&body).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
@@ -436,7 +442,10 @@ async fn oversized_or_incomplete_receives_cannot_acknowledge_messages() {
         next_poll.await;
         poll_go = next_go;
     }
-    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test synchronization channel where peer may already have exited"
+    )]
     let _ = poll_go.send(());
     assert_eq!(messages(&c).await, 0);
     assert!(q.lock().unwrap().deleted.is_empty());
@@ -468,7 +477,10 @@ async fn a_redirect_cannot_forward_a_signed_request() {
         next_poll.await;
         poll_go = next_go;
     }
-    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test synchronization channel where peer may already have exited"
+    )]
     let _ = poll_go.send(());
     assert!(srv.seen().iter().all(|s| s.path != "/redirected"));
 }
@@ -1055,7 +1067,10 @@ async fn disabling_ends_the_trigger_state_and_a_stopped_task_writes_nothing() {
     })
     .await;
     first_exited.await;
-    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test synchronization channel where peer may already have exited"
+    )]
     let _ = release_first.send(());
     assert!(!c.state.feeds.sqs_running("q").await);
     assert!(
@@ -1078,7 +1093,10 @@ async fn disabling_ends_the_trigger_state_and_a_stopped_task_writes_nothing() {
     reloaded(&c).await;
     resume.send(()).unwrap();
     exited.await;
-    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test synchronization channel where peer may already have exited"
+    )]
     let _ = release.send(());
     assert_ne!(
         alert_state(&c, key).await.as_deref(),

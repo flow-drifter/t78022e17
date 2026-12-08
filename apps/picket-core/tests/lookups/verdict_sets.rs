@@ -69,15 +69,27 @@ async fn verdict_publication_advances_past_unrepresentable_stored_names() {
         http_json(json!({"cache": {"clean_ttl_s": 86400}})),
         json!({"id":"kids", "name":"Kids","lookup_providers":[{"provider":"q9","timing":"before_answer"}]}),
         by_name(),
-    ).await;
+    )
+    .await;
     wait_for("first base", 20, || async {
         q::<i64>(&s.c, "SELECT count(*) FROM verdict_set_state").await == 1
-    }).await;
+    })
+    .await;
 
     // A root Block belongs in the log even though its name cannot enter the verdict cache.
     s.post(vec![s.late("q9", "", "block", &now_ts())]).await;
-    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks WHERE provider_id = 'q9' AND name = ''").await, 1);
-    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts WHERE name = ''").await, 0);
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_blocks WHERE provider_id = 'q9' AND name = ''"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts WHERE name = ''").await,
+        0
+    );
     let generation = s.generation("q9");
     let newest = s.c.state.db.write(move |db| {
         let tx = db.transaction()?;
@@ -96,25 +108,47 @@ async fn verdict_publication_advances_past_unrepresentable_stored_names() {
         let (set, pages) = load_set(&s.c, id);
         assert!(set.lookup("listed.example", &pages).unwrap().is_some());
         assert!(set.lookup("", &pages).unwrap().is_none());
-        assert!(set.lookup(&"x".repeat(picket_bundle::verdict::MAX_NAME+1), &pages).unwrap().is_none());
+        assert!(
+            set.lookup(&"x".repeat(picket_bundle::verdict::MAX_NAME + 1), &pages)
+                .unwrap()
+                .is_none()
+        );
         set.seq()
     };
-    assert_eq!(verify(&q::<String>(&s.c, "SELECT head_id FROM verdict_set_state").await), 1);
-    assert_eq!(q::<i64>(&s.c, "SELECT published_seq FROM verdict_set_state").await, newest);
-    let set_reason = |reason: &'static str| s.c.state.db.write(move |db| {
-        let tx = db.transaction()?;
-        let seq = store::next_seq(&tx, "q9")?;
-        assert_eq!(tx.execute("UPDATE lookup_verdicts SET reason = ?1, changed_seq = ?2
-                    WHERE provider_id = 'q9' AND name = 'listed.example'", rusqlite::params![reason, seq])?, 1);
-        tx.commit()?;
-        Ok::<_, anyhow::Error>(seq)
-    });
+    assert_eq!(
+        verify(&q::<String>(&s.c, "SELECT head_id FROM verdict_set_state").await),
+        1
+    );
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT published_seq FROM verdict_set_state").await,
+        newest
+    );
+    let set_reason = |reason: &'static str| {
+        s.c.state.db.write(move |db| {
+            let tx = db.transaction()?;
+            let seq = store::next_seq(&tx, "q9")?;
+            assert_eq!(
+                tx.execute(
+                    "UPDATE lookup_verdicts SET reason = ?1, changed_seq = ?2
+                    WHERE provider_id = 'q9' AND name = 'listed.example'",
+                    rusqlite::params![reason, seq]
+                )?,
+                1
+            );
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(seq)
+        })
+    };
     // An overlay-only update must still publish a readable head after the loss of either file.
     for (column, corrupt) in [("base_id", false), ("index_id", false), ("index_id", true)] {
         set_reason("in the overlay").await.unwrap();
         verdict_sets::publish_delta(&s.c.state, "q9").await.unwrap();
         assert!(verify(&q::<String>(&s.c, "SELECT head_id FROM verdict_set_state").await) > 0);
-        let blob: String = q(&s.c, &format!("SELECT {column} FROM verdict_set_state WHERE provider_id = 'q9'")).await;
+        let blob: String = q(
+            &s.c,
+            &format!("SELECT {column} FROM verdict_set_state WHERE provider_id = 'q9'"),
+        )
+        .await;
         let path = picket_core::blobs::path(s.c.dir.path(), &blob).unwrap();
         if corrupt {
             let mut bytes = tokio::fs::read(&path).await.unwrap();
@@ -125,8 +159,14 @@ async fn verdict_publication_advances_past_unrepresentable_stored_names() {
         }
         let updated = set_reason("updated").await.unwrap();
         verdict_sets::publish_delta(&s.c.state, "q9").await.unwrap();
-        assert_eq!(q::<i64>(&s.c, "SELECT published_seq FROM verdict_set_state").await, updated);
-        assert_eq!(verify(&q::<String>(&s.c, "SELECT head_id FROM verdict_set_state").await), 0);
+        assert_eq!(
+            q::<i64>(&s.c, "SELECT published_seq FROM verdict_set_state").await,
+            updated
+        );
+        assert_eq!(
+            verify(&q::<String>(&s.c, "SELECT head_id FROM verdict_set_state").await),
+            0
+        );
     }
 
     // A damaged current-format reference must never silently drop preceding deltas.
@@ -228,7 +268,11 @@ async fn verdict_delta_at_the_wire_reader_limit_replays_and_one_byte_over_rebuil
     let mut previous = String::new();
     for i in 0..ROWS {
         let digits = format!("{i:05}");
-        shared += digits.bytes().zip(previous.bytes()).take_while(|(a,b)| a == b).count() as u64;
+        shared += digits
+            .bytes()
+            .zip(previous.bytes())
+            .take_while(|(a, b)| a == b)
+            .count() as u64;
         previous = digits;
     }
     let limit = picket_bundle::delta::MAX_DELTA_BYTES;
@@ -323,7 +367,12 @@ async fn verdict_sets_round_trip_through_the_edge_reader() {
     let reason = "r".repeat(picket_bundle::verdict::MAX_REASON);
     let _collision = picket_bundle::hash::testkit::force(
         picket_bundle::hash::verdict_hash_seed("q9", &s.generation("q9")),
-        &[b"bad0.example.org", b"bad100.example.org", b"never.example", long_name.as_bytes()],
+        &[
+            b"bad0.example.org",
+            b"bad100.example.org",
+            b"never.example",
+            long_name.as_bytes(),
+        ],
         picket_bundle::KeyHash(7),
     );
     // Ingest caps reasons at 256 bytes. Seed the publisher's input directly to exercise
@@ -356,7 +405,10 @@ async fn verdict_sets_round_trip_through_the_edge_reader() {
     assert_ne!(head, first);
     let (set, pages) = load_set(&s.c, &head);
     assert_same(&set, &pages, &expected(&s.c, "q9").await);
-    assert_eq!(set.lookup(&long_name, &pages).unwrap().unwrap().reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(
+        set.lookup(&long_name, &pages).unwrap().unwrap().reason.as_deref(),
+        Some(reason.as_str())
+    );
     // A later Clean with TTL 0 leaves a tombstone: the delta deletes the name.
     let mut p = s.c.state.config.model().await.unwrap().lookup_providers["q9"].clone();
     p.settings.cache.unknown_ttl_s = 0;
@@ -413,12 +465,21 @@ async fn verdict_sets_round_trip_through_the_edge_reader() {
         );
     }
     // Compact the delta chain into pages and recheck the extreme and colliding names.
-    picket_core::lookups::verdict_sets::rebuild_base(&s.c.state, "q9").await.unwrap();
+    picket_core::lookups::verdict_sets::rebuild_base(&s.c.state, "q9")
+        .await
+        .unwrap();
     let compacted: String = q(&s.c, "SELECT head_id FROM verdict_set_state").await;
     let (base, pages) = load_set(&s.c, &compacted);
     assert_eq!(base.seq(), 0);
     assert_same(&base, &pages, &want);
-    assert_eq!(base.lookup(&long_name, &pages).unwrap().unwrap().reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(
+        base.lookup(&long_name, &pages)
+            .unwrap()
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some(reason.as_str())
+    );
     // A flush: a new generation, a new base, the old head no longer named.
     let r = common::bundles::ui(&s.c, Method::POST, "/lookup-providers/q9/flush")
         .json(&json!({}))
@@ -433,39 +494,62 @@ async fn verdict_sets_round_trip_through_the_edge_reader() {
         0,
         "verdicts and tombstones go"
     );
-    wait_for("the edge to serve the flushed generation's current head", 20, || async {
-        let (_, _, cfg) = s.edge.config(None).await;
-        if cfg["lookup_providers"]["q9"]["cache_generation"] != g {
-            return false;
-        }
-        let current: String = q(&s.c, "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'").await;
-        if cfg["verdict_sets"]["q9"] != current {
-            return false;
-        }
-        let (set, pages) = load_set(&s.c, &current);
-        assert_eq!(*set.generation, *g);
-        assert_eq!(set.seq(), 0);
-        assert_eq!(set.lookup("bad4.example.org", &pages).unwrap(), None);
-        true
-    })
+    wait_for(
+        "the edge to serve the flushed generation's current head",
+        20,
+        || async {
+            let (_, _, cfg) = s.edge.config(None).await;
+            if cfg["lookup_providers"]["q9"]["cache_generation"] != g {
+                return false;
+            }
+            let current: String = q(
+                &s.c,
+                "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+            )
+            .await;
+            if cfg["verdict_sets"]["q9"] != current {
+                return false;
+            }
+            let (set, pages) = load_set(&s.c, &current);
+            assert_eq!(*set.generation, *g);
+            assert_eq!(set.seq(), 0);
+            assert_eq!(set.lookup("bad4.example.org", &pages).unwrap(), None);
+            true
+        },
+    )
     .await;
 
     // The background publisher may produce intermediate heads. Every observed old head
     // must be retained and superseded, and only the provider's current head can be live.
-    let (current, mut versions) = s.c.state.db.read(|db| {
-        let tx = db.unchecked_transaction()?;
-        let current: String = tx.query_row(
-            "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'", [], |row| row.get(0),
-        )?;
-        let mut statement = tx.prepare(
-            "SELECT head_id, superseded_at IS NOT NULL FROM verdict_sets WHERE provider_id = 'q9'",
-        )?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?;
-        Ok::<_, anyhow::Error>((current, rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?))
-    }).await.unwrap();
-    assert_eq!(versions.remove(&current), Some(false), "the current head must be live");
+    let (current, mut versions) =
+        s.c.state
+            .db
+            .read(|db| {
+                let tx = db.unchecked_transaction()?;
+                let current: String = tx.query_row(
+                    "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let mut statement = tx.prepare(
+                    "SELECT head_id, superseded_at IS NOT NULL FROM verdict_sets WHERE provider_id = 'q9'",
+                )?;
+                let rows =
+                    statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?;
+                Ok::<_, anyhow::Error>((current, rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?))
+            })
+            .await
+            .unwrap();
+    assert_eq!(
+        versions.remove(&current),
+        Some(false),
+        "the current head must be live"
+    );
     for old in [first, head, head2, compacted] {
-        assert!(versions.contains_key(&old), "missing previously published head {old}");
+        assert!(
+            versions.contains_key(&old),
+            "missing previously published head {old}"
+        );
     }
     for (old, superseded) in versions {
         assert!(superseded, "previously published head {old} must be superseded");
@@ -498,7 +582,9 @@ async fn verdict_set_publication_uses_the_core_clock() {
     let c = &s.c;
     let stamps = |head: String| async move {
         let bytes = std::fs::read(picket_core::blobs::path(c.dir.path(), &head).unwrap()).unwrap();
-        let issued = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).unwrap().issued_at;
+        let issued = picket_bundle::verdict::VerdictHead::from_bytes(&bytes)
+            .unwrap()
+            .issued_at;
         let (published, created) = c
             .state
             .db
@@ -576,7 +662,12 @@ async fn retention_collects_old_versions_and_tombstones() {
         .unwrap();
     let blobs_before: i64 = q(&s.c, "SELECT count(*) FROM blobs WHERE kind = 'verdict_set'").await;
     let hook = picket_core::lookups::verdict_sets::SetRetention::of(&s.c.state);
-    while hook.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&s.c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     let left: Vec<String> =
         s.c.state
             .db
@@ -600,7 +691,12 @@ async fn retention_collects_old_versions_and_tombstones() {
     );
     // Verdict retention: the tombstone goes, the live Block stays.
     let vr = picket_core::lookups::VerdictRetention::of(&s.c.state);
-    while vr.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while vr
+        .step(&picket_core::retention::RetentionCx::of(&s.c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     assert_eq!(
         q::<i64>(
             &s.c,
@@ -650,7 +746,12 @@ async fn verdict_set_change_numbers_survive_retention() {
         .unwrap();
     let published: i64 = q(&s.c, "SELECT published_seq FROM verdict_set_state").await;
     let vr = picket_core::lookups::VerdictRetention::of(&s.c.state);
-    while vr.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while vr
+        .step(&picket_core::retention::RetentionCx::of(&s.c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     assert_eq!(
         q::<i64>(
             &s.c,
@@ -747,7 +848,11 @@ async fn stale_verdict_head_rebuilds_base_on_next_plan() {
             == 1
     })
     .await;
-    let first: String = q(&s.c, "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'").await;
+    let first: String = q(
+        &s.c,
+        "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+    )
+    .await;
     let first_path = picket_core::blobs::path(&s.c.state.data_dir, &first).unwrap();
     let mut head_json: Value = serde_json::from_slice(&std::fs::read(&first_path).unwrap()).unwrap();
     head_json["format"] = json!(picket_bundle::FORMAT - 1);
@@ -772,11 +877,19 @@ async fn stale_verdict_head_rebuilds_base_on_next_plan() {
         .await
         .unwrap();
     wait_for("stale verdict head rebuilt", 20, || async {
-        q::<String>(&s.c, "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'").await
+        q::<String>(
+            &s.c,
+            "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+        )
+        .await
             != stale_id
     })
     .await;
-    let rebuilt: String = q(&s.c, "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'").await;
+    let rebuilt: String = q(
+        &s.c,
+        "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+    )
+    .await;
     let rebuilt_path = picket_core::blobs::path(&s.c.state.data_dir, &rebuilt).unwrap();
     let head = picket_bundle::verdict::VerdictHead::from_bytes(&std::fs::read(&rebuilt_path).unwrap())
         .expect("rebuilt head matches current FORMAT");

@@ -68,7 +68,11 @@ async fn q_text(c: &Core, sql: &str) -> Option<String> {
         .db
         .read(move |db| {
             use rusqlite::OptionalExtension;
-            Ok::<_, anyhow::Error>(db.query_row(&s, [], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+            Ok::<_, anyhow::Error>(
+                db.query_row(&s, [], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten(),
+            )
         })
         .await
         .unwrap()
@@ -104,19 +108,34 @@ async fn populated(srv: &TestServer) -> (Core, FakeEdge) {
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     wait_until("the provider feed's first run", || async {
-        q_i64(&c, "SELECT count(*) FROM feed_runs WHERE feed_id = 'p' AND status = 'accepted'").await >= 1
+        q_i64(
+            &c,
+            "SELECT count(*) FROM feed_runs WHERE feed_id = 'p' AND status = 'accepted'",
+        )
+        .await
+            >= 1
             && !c.state.feeds.is_busy("p")
             && !c.state.feeds.is_checking("p")
     })
     .await;
     manual_feed(&c, "m1", json!({"category": "security"})).await;
     save(&c, "m1", "||ads.example^\n||tracker.example^\n").await;
-    put_entity(&c, "feeds", "m2", json!({"id": "m2", "name": "m2", "format": "plain"})).await;
+    put_entity(
+        &c,
+        "feeds",
+        "m2",
+        json!({"id": "m2", "name": "m2", "format": "plain"}),
+    )
+    .await;
     save(&c, "m2", "good.example\n").await;
     // Parse errors past max_parse_error_ratio: the run is rejected, the file still saved.
     save(&c, "m2", "good.example\nnew.example\nthis is not a plain line\n").await;
     assert_eq!(
-        q_i64(&c, "SELECT count(*) FROM feed_runs WHERE feed_id = 'm2' AND status = 'rejected'").await,
+        q_i64(
+            &c,
+            "SELECT count(*) FROM feed_runs WHERE feed_id = 'm2' AND status = 'rejected'"
+        )
+        .await,
         1
     );
     put_entity(
@@ -263,8 +282,14 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
     let id = op["id"].as_str().unwrap().to_string();
     let done = validated(&a, &id).await;
     assert_eq!(done["phase"], "accepted", "{done}");
-    assert!(done["backup"]["fingerprint"] == json!(a.info.fingerprint), "{done}");
-    wait_until("the planned restart", || async { a.state.recovery.restart.is_requested() }).await;
+    assert!(
+        done["backup"]["fingerprint"] == json!(a.info.fingerprint),
+        "{done}"
+    );
+    wait_until("the planned restart", || async {
+        a.state.recovery.restart.is_requested()
+    })
+    .await;
     // A second recovery waits for this one.
     let r = upload(&a, b"x".to_vec()).await;
     assert_eq!(r.status(), StatusCode::CONFLICT);
@@ -339,12 +364,23 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
     assert_eq!(s1.get("s1").map(String::as_str), Some("v1-secret"));
     // A manual feed's saved file stays rejected; its applied version stays applied.
     assert_eq!(open_entries(&b.state, "m2", "example.good"), 1);
-    assert_eq!(open_entries(&b.state, "m2", "example.new"), 0, "the rejected save isn't applied");
+    assert_eq!(
+        open_entries(&b.state, "m2", "example.new"),
+        0,
+        "the rejected save isn't applied"
+    );
     let (_, f) = common::bundles::get(&b, "/feeds/m2/file").await;
-    assert!(f.to_string().contains("not a plain line"), "the saved file stays: {f}");
+    assert!(
+        f.to_string().contains("not a plain line"),
+        "the saved file stays: {f}"
+    );
     // What stays local: the admin password, and the edge's newer operations.
     let r = common::sign_in(&b.base("http"), password).await;
-    assert_eq!(r.status(), StatusCode::OK, "the password set after the backup stays");
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "the password set after the backup stays"
+    );
     assert_eq!(
         q_i64(
             &b,
@@ -399,13 +435,23 @@ async fn a_new_instance_recovers_offline_from_a_backup_file() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("Accepted"));
     let b = common::start_core_in(dir, init.clone(), opts(&srv)).await;
-    assert_eq!(b.info.fingerprint, a.info.fingerprint, "core's identity comes with the backup");
+    assert_eq!(
+        b.info.fingerprint, a.info.fingerprint,
+        "core's identity comes with the backup"
+    );
     assert_eq!(b.state.marker.instance_id, a.state.marker.instance_id);
-    assert_eq!(b.state.lanca.load().fingerprint(), a.state.lanca.load().fingerprint());
+    assert_eq!(
+        b.state.lanca.load().fingerprint(),
+        a.state.lanca.load().fingerprint()
+    );
     assert_eq!(q_i64(&b, "SELECT count(*) FROM feeds WHERE id = 'm1'").await, 1);
     assert_eq!(open_entries(&b.state, "m1", "example.tracker"), 1);
     let r = common::sign_in(&b.base("http"), &init.password).await;
-    assert_eq!(r.status(), StatusCode::OK, "the new instance's own password stays");
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "the new instance's own password stays"
+    );
     let v = recovery_view(&b).await;
     assert_eq!(v["recent"][0]["phase"], "completed");
     assert_eq!(v["recent"][0]["source"], "cli");
@@ -443,8 +489,11 @@ async fn the_offline_backup_writes_a_complete_archive() {
             [&b3],
         )
         .unwrap();
-        c.execute("INSERT INTO bundle_build_blobs(bundle_id, blake3) VALUES ('b', ?1)", [&b3])
-            .unwrap();
+        c.execute(
+            "INSERT INTO bundle_build_blobs(bundle_id, blake3) VALUES ('b', ?1)",
+            [&b3],
+        )
+        .unwrap();
     }
     let files = tempfile::tempdir().unwrap();
     let file = files.path().join("o.tar.zst");
@@ -457,7 +506,10 @@ async fn the_offline_backup_writes_a_complete_archive() {
     ]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     use std::os::unix::fs::PermissionsExt;
-    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let m = unpacked(&file, &files.path().join("x")).0;
     assert_eq!(m.instance_id, init.marker.instance_id);
     assert_eq!(m.fingerprint, init.fingerprint);
@@ -486,10 +538,16 @@ async fn the_offline_backup_writes_a_complete_archive() {
 
 fn unpacked(file: &Path, out: &Path) -> (archive::Manifest, Vec<archive::Unpacked>) {
     let mut seen = Vec::new();
-    let m = archive::unpack(file, out, &archive::Limits::default(), &mut |_| Ok(()), &mut |u| {
-        seen.push(u.clone());
-        Ok(())
-    })
+    let m = archive::unpack(
+        file,
+        out,
+        &archive::Limits::default(),
+        &mut |_| Ok(()),
+        &mut |u| {
+            seen.push(u.clone());
+            Ok(())
+        },
+    )
     .unwrap();
     (m, seen)
 }
@@ -544,7 +602,11 @@ async fn invalid_backups_are_refused_and_change_nothing() {
     let feeds = q_i64(&a, "SELECT count(*) FROM feeds").await;
 
     let mut cases: Vec<(&str, Vec<u8>, &str)> = vec![
-        ("cut off", bytes[..bytes.len() * 2 / 3].to_vec(), "damaged or cut off"),
+        (
+            "cut off",
+            bytes[..bytes.len() * 2 / 3].to_vec(),
+            "damaged or cut off",
+        ),
         ("not a backup", b"plain text".to_vec(), "not a backup"),
     ];
     let fresh = |n: &str| {
@@ -558,14 +620,14 @@ async fn invalid_backups_are_refused_and_change_nothing() {
         .unwrap()
         .execute("UPDATE feed_providers SET module = 'not-in-this-build'", [])
         .unwrap();
-    cases.push(("missing module", repack(&d, &m, |_| {}), "can't run the backup's configuration"));
+    cases.push((
+        "missing module",
+        repack(&d, &m, |_| {}),
+        "can't run the backup's configuration",
+    ));
     // Another release's schema.
     let (d, m) = fresh("schema");
-    cases.push((
-        "schema",
-        repack(&d, &m, |m| m.core_schema += 1),
-        "schema version",
-    ));
+    cases.push(("schema", repack(&d, &m, |m| m.core_schema += 1), "schema version"));
     // Key material that doesn't match: another identity key, another secrets.key.
     let (d, m) = fresh("identity");
     let (_, other_key) = picket_core::identity::Identity::generate().unwrap();
@@ -574,7 +636,11 @@ async fn invalid_backups_are_refused_and_change_nothing() {
     let (d, m) = fresh("secrets");
     std::fs::remove_file(d.join("data/secrets.key")).unwrap();
     picket_core::config::SecretsKey::create(&d.join("data")).unwrap();
-    cases.push(("secrets.key", repack(&d, &m, |_| {}), "doesn't open with its secrets.key"));
+    cases.push((
+        "secrets.key",
+        repack(&d, &m, |_| {}),
+        "doesn't open with its secrets.key",
+    ));
     // A feed segment another file replaced (whole: its own trailing hash matches), and one whose
     // bytes changed.
     let (d, m) = fresh("segment");
@@ -591,7 +657,11 @@ async fn invalid_backups_are_refused_and_change_nothing() {
     let mut b = std::fs::read(&seg).unwrap();
     b[0] ^= 0xff;
     std::fs::write(&seg, b).unwrap();
-    cases.push(("segment bytes", repack(&d, &m, |_| {}), "doesn't match its own hash"));
+    cases.push((
+        "segment bytes",
+        repack(&d, &m, |_| {}),
+        "doesn't match its own hash",
+    ));
     // A file the database doesn't name.
     let (d, m) = fresh("extra");
     let mut stray = b"not named".to_vec();
@@ -637,7 +707,13 @@ async fn invalid_backups_are_refused_and_change_nothing() {
 async fn nothing_is_taken_until_the_install_is_confirmed() {
     let srv = server().await;
     let (a, edge) = populated(&srv).await;
-    let line = common::edge::query("b-held", 1, &common::logs::ts(jiff::Timestamp::now()), "held.example", None);
+    let line = common::edge::query(
+        "b-held",
+        1,
+        &common::logs::ts(jiff::Timestamp::now()),
+        "held.example",
+        None,
+    );
     a.state.recovery.set_confirmed_for_tests(false);
     let r = ui(&a, Method::PUT, "/secrets/held")
         .json(&json!({"value": "v"}))
@@ -651,8 +727,14 @@ async fn nothing_is_taken_until_the_install_is_confirmed() {
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(r.headers().contains_key("retry-after"));
     // Refused before anything was taken.
-    assert_eq!(q_i64(&a, "SELECT count(*) FROM secrets WHERE name = 'held'").await, 0);
-    assert_eq!(q_i64(&a, "SELECT count(*) FROM edge_boots WHERE boot = 'b-held'").await, 0);
+    assert_eq!(
+        q_i64(&a, "SELECT count(*) FROM secrets WHERE name = 'held'").await,
+        0
+    );
+    assert_eq!(
+        q_i64(&a, "SELECT count(*) FROM edge_boots WHERE boot = 'b-held'").await,
+        0
+    );
     a.state.recovery.set_confirmed_for_tests(true);
     let r = ui(&a, Method::PUT, "/secrets/held")
         .json(&json!({"value": "v"}))
@@ -662,8 +744,14 @@ async fn nothing_is_taken_until_the_install_is_confirmed() {
     assert!(r.status().is_success(), "{}", r.status());
     let r = edge.post_logs(&[line]).await;
     assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(q_i64(&a, "SELECT count(*) FROM secrets WHERE name = 'held'").await, 1);
-    assert_eq!(q_i64(&a, "SELECT count(*) FROM edge_boots WHERE boot = 'b-held'").await, 1);
+    assert_eq!(
+        q_i64(&a, "SELECT count(*) FROM secrets WHERE name = 'held'").await,
+        1
+    );
+    assert_eq!(
+        q_i64(&a, "SELECT count(*) FROM edge_boots WHERE boot = 'b-held'").await,
+        1
+    );
 }
 
 /// README §2 Bounded: one upload at a time, within the archive's bound, with room on the disk,
@@ -754,7 +842,10 @@ async fn a_validation_a_stop_interrupted_runs_at_the_next_start() {
     let b = common::start_core_in(dir, init, opts(&srv)).await;
     let done = validated(&b, &id).await;
     assert_eq!(done["phase"], "accepted", "{done}");
-    wait_until("the planned restart", || async { b.state.recovery.restart.is_requested() }).await;
+    wait_until("the planned restart", || async {
+        b.state.recovery.restart.is_requested()
+    })
+    .await;
     assert!(!up.exists(), "the upload goes once validated");
 }
 
@@ -793,7 +884,11 @@ async fn a_recovered_instance_that_fails_to_start_is_rolled_back() {
     // Never 78: the supervisor starts core again, and that start rolls back.
     assert_eq!(e.code, 1, "{}", e.message);
     let b = common::start_core_in(dir, a.init.clone(), opts(&srv)).await;
-    assert_eq!(q_i64(&b, "SELECT count(*) FROM feeds WHERE id = 'm1'").await, 0, "the state from before");
+    assert_eq!(
+        q_i64(&b, "SELECT count(*) FROM feeds WHERE id = 'm1'").await,
+        0,
+        "the state from before"
+    );
     let v = recovery_view(&b).await;
     let op = &v["recent"][0];
     assert_eq!(op["phase"], "failed", "{op}");
@@ -838,7 +933,13 @@ async fn the_process_restarts_in_place() {
             .get(format!("{base}/api/ui/v1{path}"))
             .header("cookie", &cookie)
     };
-    let backup = get("/instance/backup").send().await.unwrap().bytes().await.unwrap();
+    let backup = get("/instance/backup")
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
     let mut first = Vec::new();
     ruzstd::decoding::StreamingDecoder::new(&backup[..])
         .unwrap()
@@ -856,9 +957,14 @@ async fn the_process_restarts_in_place() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::ACCEPTED);
-    rx.recv_timeout(Duration::from_secs(120)).expect("core started again");
+    rx.recv_timeout(Duration::from_secs(120))
+        .expect("core started again");
     let r = get("/identity").send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "sessions end with the process");
+    assert_eq!(
+        r.status(),
+        StatusCode::UNAUTHORIZED,
+        "sessions end with the process"
+    );
     let r = common::sign_in(&base, &init.password).await;
     let cookie = common::cookie_for(&session(&r));
     // The start confirms the install right after its listeners: it reads completed within moments.
@@ -901,7 +1007,11 @@ async fn check_intents(c: &Core, edge_id: &str) {
     assert_eq!(st, StatusCode::OK, "{p}");
     let src = |path: &str| p["provenance"][path]["source"].clone();
     assert_eq!(src("query_log"), "override", "{p}");
-    assert_eq!(src("before_answer_budget_ms"), "override", "set here, equal to the default: {p}");
+    assert_eq!(
+        src("before_answer_budget_ms"),
+        "override",
+        "set here, equal to the default: {p}"
+    );
     assert_eq!(p["provenance"]["before_answer_budget_ms"]["inherited"], 150);
     assert_eq!(src("firewall.grace_s"), "override");
     assert_eq!(src("firewall.add_entries"), "default");
@@ -916,7 +1026,11 @@ async fn check_intents(c: &Core, edge_id: &str) {
     let (st, e) = common::bundles::get(c, &format!("/edges/{edge_id}/resolved")).await;
     assert_eq!(st, StatusCode::OK, "{e}");
     let src = |path: &str| e["provenance"][path]["source"].clone();
-    assert_eq!(src("cache.size_mib"), "override", "set here, equal to the default: {e}");
+    assert_eq!(
+        src("cache.size_mib"),
+        "override",
+        "set here, equal to the default: {e}"
+    );
     assert_eq!(src("limits.client_qps"), "override");
     assert_eq!(src("limits.client_inflight"), "default");
     assert_eq!(src("overlay_budget_mib"), "preset");
@@ -936,16 +1050,20 @@ async fn profile_and_edge_intents_survive_a_recovery() {
     let a = core_with(&srv).await;
     // Equal to the defaults: `before_answer_budget_ms` (150) and `cache.size_mib` (8).
     let r = ui(&a, Method::POST, "/profiles")
-        .json(&json!({"id": "kids", "name": "Kids", "query_log": "none", "before_answer_budget_ms": 150,
-                      "firewall": {"grace_s": 60}}))
+        .json(
+            &json!({"id": "kids", "name": "Kids", "query_log": "none", "before_answer_budget_ms": 150,
+                      "firewall": {"grace_s": 60}}),
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     let edge = FakeEdge::new(&a, "e1");
     let r = ui(&a, Method::POST, "/edges")
-        .json(&json!({"name": "e1", "key": edge.fingerprint, "platform": "debian",
-                      "cache": {"size_mib": 8}, "limits": {"client_qps": 50}}))
+        .json(
+            &json!({"name": "e1", "key": edge.fingerprint, "platform": "debian",
+                      "cache": {"size_mib": 8}, "limits": {"client_qps": 50}}),
+        )
         .send()
         .await
         .unwrap();
@@ -967,7 +1085,10 @@ async fn profile_and_edge_intents_survive_a_recovery() {
     let op: Value = r.json().await.unwrap();
     let done = validated(&a, op["id"].as_str().unwrap()).await;
     assert_eq!(done["phase"], "accepted", "{done}");
-    wait_until("the planned restart", || async { a.state.recovery.restart.is_requested() }).await;
+    wait_until("the planned restart", || async {
+        a.state.recovery.restart.is_requested()
+    })
+    .await;
     let b = restart(a, &srv).await;
     check_intents(&b, &edge_id).await;
     let (_, p) = common::bundles::get(&b, "/profiles/kids").await;
@@ -996,6 +1117,11 @@ async fn profile_and_edge_intents_survive_a_recovery() {
     assert_eq!(p["firewall"]["add_entries"], true, "{p}");
     let (_, e) = common::bundles::get(&c, &format!("/edges/{edge_id}")).await;
     assert_eq!(e["limits"]["client_inflight"], 64, "{e}");
-    let rows = q_text(&c, "SELECT settings_json FROM edges").await.unwrap_or_default();
-    assert!(rows.contains("\"client_inflight\":64"), "the row is brought in line at start: {rows}");
+    let rows = q_text(&c, "SELECT settings_json FROM edges")
+        .await
+        .unwrap_or_default();
+    assert!(
+        rows.contains("\"client_inflight\":64"),
+        "the row is brought in line at start: {rows}"
+    );
 }

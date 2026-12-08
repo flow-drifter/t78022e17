@@ -1,12 +1,12 @@
 //! The DNSSEC queue across a restart (core.md §8): it survives, and drops what ages out.
 
 use crate::common;
-use std::sync::Arc;
 use common::edge::FakeEdge;
 use common::zones::{World, ZoneResolver, name};
 use hickory_proto::rr::RecordType;
 use jiff::Timestamp;
 use serde_json::json;
+use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_dnssec_queue_survives_a_restart_and_drops_what_ages_out() {

@@ -37,7 +37,12 @@ fn core_db() -> rusqlite::Connection {
 }
 
 /// An entry store in which run `run` added `lines` to feed `feed`, in that order.
-fn entries_of(db: &rusqlite::Connection, feed: &str, run: u64, lines: &[String]) -> picket_core::entries::Entries {
+fn entries_of(
+    db: &rusqlite::Connection,
+    feed: &str,
+    run: u64,
+    lines: &[String],
+) -> picket_core::entries::Entries {
     use picket_core::feeds::testkit;
     let entries = testkit::memory(db).unwrap();
     let first = picket_core::store::record::RunRef { id: run, at: 0 };

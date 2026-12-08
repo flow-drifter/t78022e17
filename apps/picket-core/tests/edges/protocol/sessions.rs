@@ -278,10 +278,18 @@ async fn hellos_from_a_replaced_key_spend_none_of_the_edges_tokens() {
 /// none for the rate (1013).
 async fn refused_for_the_key(edge: &FakeEdge, waiting: &mut [common::edge::Ws]) {
     for (i, ws) in waiting.iter_mut().enumerate() {
-        send(ws, json!({"type": "hello", "data": hello(&format!("{}-{i}", edge.id))})).await;
+        send(
+            ws,
+            json!({"type": "hello", "data": hello(&format!("{}-{i}", edge.id))}),
+        )
+        .await;
     }
     for ws in waiting.iter_mut() {
-        assert_eq!(common::edge::close_code(ws).await, Some(1008), "closed for the key");
+        assert_eq!(
+            common::edge::close_code(ws).await,
+            Some(1008),
+            "closed for the key"
+        );
     }
 }
 
@@ -393,7 +401,10 @@ async fn the_heartbeat_interval_runs_from_arrival_not_from_a_late_commit() {
     let db = c.state.db.clone();
     let held = tokio::spawn(async move {
         db.write(move |_| {
-            #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test wait bounded by timeout; timeout expiry is expected"
+            )]
             let _ = rx.recv_timeout(Duration::from_secs(30));
             Ok::<_, anyhow::Error>(())
         })

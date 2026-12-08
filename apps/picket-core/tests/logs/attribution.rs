@@ -396,9 +396,19 @@ async fn a_version_an_edge_keeps_running_past_retention_attributes_completely() 
     };
     let sweep = || async {
         let b = picket_core::compiler::retention::BundleRetention::of(&s.c.state);
-        while b.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+        while b
+            .step(&picket_core::retention::RetentionCx::of(&s.c.state))
+            .await
+            .unwrap()
+            == picket_core::scheduler::Step::More
+        {}
         let f = picket_core::feeds::retention::FeedRetention::of(&s.c.state);
-        while f.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+        while f
+            .step(&picket_core::retention::RetentionCx::of(&s.c.state))
+            .await
+            .unwrap()
+            == picket_core::scheduler::Step::More
+        {}
     };
     backdate().await;
     sweep().await;
@@ -533,7 +543,13 @@ async fn the_self_check_compares_what_the_edge_could_evaluate() {
         ("p5", json!(["b-cold"])),
         ("pl", json!(["b1", "b2"])),
     ] {
-        put_entity(&s.c, "profiles", id, json!({"id": id, "name": id, "block": block})).await;
+        put_entity(
+            &s.c,
+            "profiles",
+            id,
+            json!({"id": id, "name": id, "block": block}),
+        )
+        .await;
     }
     publish(&s, "pe").await;
     publish(&s, "pn").await;
@@ -546,9 +562,7 @@ async fn the_self_check_compares_what_the_edge_could_evaluate() {
         r["cold_unchecked"] = json!(bundles);
         r
     };
-    let reason = |step: u8, bundle: &str, key: &str, kind: &str| {
-        json!({"step": step, "bundle": bundle, "key": key, "kind": kind, "stage": "query"})
-    };
+    let reason = |step: u8, bundle: &str, key: &str, kind: &str| json!({"step": step, "bundle": bundle, "key": key, "kind": kind, "stage": "query"});
     let step5 = |key: &str, cold: bool| {
         let mut r = json!({"step": 5, "bundle": "b-cold", "key": key, "kind": "exact",
                            "stage": "cname", "value": key});
@@ -566,48 +580,145 @@ async fn the_self_check_compares_what_the_edge_could_evaluate() {
     let lines = vec![
         // 1: the issue's scenario.
         listed(
-            rec(&s, 1, now, "www.ok.ads.example", "allow", reason(3, "b1", "ok.ads.example", "subs"), pv("pe")),
+            rec(
+                &s,
+                1,
+                now,
+                "www.ok.ads.example",
+                "allow",
+                reason(3, "b1", "ok.ads.example", "subs"),
+                pv("pe"),
+            ),
             &["b-cold"],
         ),
         // 2: b-cold's cold part not loaded: b2 blocked.
         listed(
-            rec(&s, 2, now, "www.ads.example", "block", reason(3, "b2", "ads.example", "subs"), pv("pn")),
+            rec(
+                &s,
+                2,
+                now,
+                "www.ads.example",
+                "block",
+                reason(3, "b2", "ads.example", "subs"),
+                pv("pn"),
+            ),
             &["b-cold"],
         ),
         // 3: b-cold's merged key is hot: the edge had it.
         listed(
-            rec(&s, 3, now, "mixed.example", "block", reason(3, "b2", "mixed.example", "exact"), pv("pn")),
+            rec(
+                &s,
+                3,
+                now,
+                "mixed.example",
+                "block",
+                reason(3, "b2", "mixed.example", "exact"),
+                pv("pn"),
+            ),
             &["b-cold"],
         ),
         // 4: a step-5 cold read in the listed bundle (the query name's cold check failed).
         listed(
-            cname(rec(&s, 4, now, "www.cdn.example", "block", step5("coldhit.example", true), pv("p5")), "coldhit.example"),
+            cname(
+                rec(
+                    &s,
+                    4,
+                    now,
+                    "www.cdn.example",
+                    "block",
+                    step5("coldhit.example", true),
+                    pv("p5"),
+                ),
+                "coldhit.example",
+            ),
             &["b-cold"],
         ),
         // 5: a step-5 block by the hot merged key there.
         listed(
-            cname(rec(&s, 5, now, "www.cdn2.example", "block", step5("mixed.example", false), pv("p5")), "mixed.example"),
+            cname(
+                rec(
+                    &s,
+                    5,
+                    now,
+                    "www.cdn2.example",
+                    "block",
+                    step5("mixed.example", false),
+                    pv("p5"),
+                ),
+                "mixed.example",
+            ),
             &["b-cold"],
         ),
         // 6: the cold read of 4, logged as hot.
         listed(
-            cname(rec(&s, 6, now, "www.cdn3.example", "block", step5("coldhit.example", false), pv("p5")), "coldhit.example"),
+            cname(
+                rec(
+                    &s,
+                    6,
+                    now,
+                    "www.cdn3.example",
+                    "block",
+                    step5("coldhit.example", false),
+                    pv("p5"),
+                ),
+                "coldhit.example",
+            ),
             &["b-cold"],
         ),
         // 7: the compile subsumed `sub.ads.example` under `ads.example`: the edge logs the parent.
-        rec(&s, 7, now, "x.sub.ads.example", "block", reason(3, "b1", "ads.example", "subs"), pv("pe")),
+        rec(
+            &s,
+            7,
+            now,
+            "x.sub.ads.example",
+            "block",
+            reason(3, "b1", "ads.example", "subs"),
+            pv("pe"),
+        ),
         // 8: a key replay doesn't find decisive.
-        rec(&s, 8, now, "www.ads.example", "block", reason(3, "b1", "www.ads.example", "exact"), pv("pe")),
+        rec(
+            &s,
+            8,
+            now,
+            "www.ads.example",
+            "block",
+            reason(3, "b1", "www.ads.example", "exact"),
+            pv("pe"),
+        ),
         // 9: another decision.
-        rec(&s, 9, now, "ads.example", "rewrite", reason(3, "b1", "ads.example", "exact"), pv("pe")),
+        rec(
+            &s,
+            9,
+            now,
+            "ads.example",
+            "rewrite",
+            reason(3, "b1", "ads.example", "exact"),
+            pv("pe"),
+        ),
         // 10: b1 has no cold member, yet is listed.
         listed(
-            rec(&s, 10, now, "www.ads.example", "block", reason(3, "b1", "ads.example", "subs"), pv("pe")),
+            rec(
+                &s,
+                10,
+                now,
+                "www.ads.example",
+                "block",
+                reason(3, "b1", "ads.example", "subs"),
+                pv("pe"),
+            ),
             &["b1"],
         ),
         // 11: the wrong key of 8, with b2 (no cold member) listed after the decisive b1.
         listed(
-            rec(&s, 11, now, "www.ads.example", "block", reason(3, "b1", "www.ads.example", "exact"), pv("pl")),
+            rec(
+                &s,
+                11,
+                now,
+                "www.ads.example",
+                "block",
+                reason(3, "b1", "www.ads.example", "exact"),
+                pv("pl"),
+            ),
             &["b2"],
         ),
     ];
@@ -616,7 +727,12 @@ async fn the_self_check_compares_what_the_edge_could_evaluate() {
     let check = |seq: u64| {
         let (status, m) = attribution(&s, now, seq);
         let why = m["self_check_reason"].as_str().map(str::to_string);
-        (status, m["self_check"].as_str().unwrap_or_default().to_string(), why, m)
+        (
+            status,
+            m["self_check"].as_str().unwrap_or_default().to_string(),
+            why,
+            m,
+        )
     };
     for (seq, want, why) in [
         (1, "ok", None),
@@ -633,7 +749,11 @@ async fn the_self_check_compares_what_the_edge_could_evaluate() {
     ] {
         let (status, got, got_why, m) = check(seq);
         assert_eq!(status, "complete", "record {seq}: {m}");
-        assert_eq!((got.as_str(), got_why.as_deref()), (want, why), "record {seq}: {m}");
+        assert_eq!(
+            (got.as_str(), got_why.as_deref()),
+            (want, why),
+            "record {seq}: {m}"
+        );
     }
     // The issue's scenario: the exception decides, b-cold's cold rule still shows.
     let (_, _, _, m) = check(1);
@@ -684,7 +804,13 @@ async fn a_key_moved_mid_activation_is_judged_at_its_hot_shards_head() {
     let def = |tier: &str| json!({"id": "b-mv", "name": "b-mv", "feeds": [{"feed": "f-mv", "tier": tier}]});
     put_entity(&s.c, "bundles", "b-mv", def("hot")).await;
     let first = build(&s.c, "b-mv").await.expect("first head");
-    put_entity(&s.c, "profiles", "pm", json!({"id": "pm", "name": "pm", "block": ["b-mv"]})).await;
+    put_entity(
+        &s.c,
+        "profiles",
+        "pm",
+        json!({"id": "pm", "name": "pm", "block": ["b-mv"]}),
+    )
+    .await;
     put_entity(&s.c, "bundles", "b-mv", def("cold")).await;
     let second = build(&s.c, "b-mv").await.expect("second head");
     let config = publish(&s, "pm").await;
@@ -692,10 +818,18 @@ async fn a_key_moved_mid_activation_is_judged_at_its_hot_shards_head() {
     let (_, _, h2) = load(&s.c, &second);
     assert!(h1.cold_shard_dir.is_empty() && !h2.cold_shard_dir.is_empty());
     let shards = |h: &picket_bundle::Head, v: Value| -> Value {
-        h.shard_dir.iter().map(|e| (e.shard.to_string(), v.clone())).collect::<serde_json::Map<_, _>>().into()
+        h.shard_dir
+            .iter()
+            .map(|e| (e.shard.to_string(), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
     };
     let cold_shards = |v: Value| -> Value {
-        h2.cold_shard_dir.iter().map(|e| (e.shard.to_string(), v.clone())).collect::<serde_json::Map<_, _>>().into()
+        h2.cold_shard_dir
+            .iter()
+            .map(|e| (e.shard.to_string(), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
     };
     let (s1, s2) = (json!(short(&first)), json!(short(&second)));
     let versions = |hot: Value, cold: Value| {
@@ -708,17 +842,50 @@ async fn a_key_moved_mid_activation_is_judged_at_its_hot_shards_head() {
     let moving = versions(shards(&h2, s2.clone()), cold_shards(json!([s1, s2])));
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
     let reason = |cold: bool| {
-        let mut r = json!({"step": 3, "bundle": "b-mv", "key": "moved.example", "kind": "exact", "stage": "query"});
+        let mut r =
+            json!({"step": 3, "bundle": "b-mv", "key": "moved.example", "kind": "exact", "stage": "query"});
         if cold {
             r["cold"] = json!(true);
         }
         r
     };
     let lines = vec![
-        rec(&s, 1, now, "moved.example", "block", reason(false), ("pm", &demoting)),
-        rec(&s, 2, now, "moved.example", "block", reason(true), ("pm", &demoting)),
-        rec(&s, 3, now, "moved.example", "block", reason(true), ("pm", &moving)),
-        rec(&s, 4, now, "moved.example", "block", reason(false), ("pm", &moving)),
+        rec(
+            &s,
+            1,
+            now,
+            "moved.example",
+            "block",
+            reason(false),
+            ("pm", &demoting),
+        ),
+        rec(
+            &s,
+            2,
+            now,
+            "moved.example",
+            "block",
+            reason(true),
+            ("pm", &demoting),
+        ),
+        rec(
+            &s,
+            3,
+            now,
+            "moved.example",
+            "block",
+            reason(true),
+            ("pm", &moving),
+        ),
+        rec(
+            &s,
+            4,
+            now,
+            "moved.example",
+            "block",
+            reason(false),
+            ("pm", &moving),
+        ),
     ];
     s.post(lines).await;
     s.drain().await;
@@ -744,10 +911,27 @@ async fn a_key_moved_mid_activation_is_judged_at_its_hot_shards_head() {
 async fn a_layer_decided_exception_is_replayed_from_its_transition_heads() {
     let s = Setup::new(None).await;
     manual_feed(&s.c, "f-ly", json!({"category": "security"})).await;
-    save(&s.c, "f-ly", "||ads.example^\n@@||ok.ads.example^\n||other.example^\n").await;
-    put_entity(&s.c, "bundles", "b-ly", json!({"id": "b-ly", "name": "b-ly", "feeds": [{"feed": "f-ly"}]})).await;
+    save(
+        &s.c,
+        "f-ly",
+        "||ads.example^\n@@||ok.ads.example^\n||other.example^\n",
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-ly",
+        json!({"id": "b-ly", "name": "b-ly", "feeds": [{"feed": "f-ly"}]}),
+    )
+    .await;
     let first = build(&s.c, "b-ly").await.expect("first head");
-    put_entity(&s.c, "profiles", "ply", json!({"id": "ply", "name": "ply", "block": ["b-ly"]})).await;
+    put_entity(
+        &s.c,
+        "profiles",
+        "ply",
+        json!({"id": "ply", "name": "ply", "block": ["b-ly"]}),
+    )
+    .await;
     // The exception goes in the second head.
     save(&s.c, "f-ly", "||ads.example^\n||other.example^\n").await;
     let second = build(&s.c, "b-ly").await.expect("second head");
@@ -767,9 +951,18 @@ async fn a_layer_decided_exception_is_replayed_from_its_transition_heads() {
     let layered = parts(json!([short(&first), short(&second)]));
     let bare = parts(json!([]));
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
-    let reason = json!({"step": 3, "bundle": "b-ly", "key": "ok.ads.example", "kind": "subs", "stage": "query"});
+    let reason =
+        json!({"step": 3, "bundle": "b-ly", "key": "ok.ads.example", "kind": "subs", "stage": "query"});
     let lines = vec![
-        rec(&s, 1, now, "www.ok.ads.example", "allow", reason.clone(), ("ply", &layered)),
+        rec(
+            &s,
+            1,
+            now,
+            "www.ok.ads.example",
+            "allow",
+            reason.clone(),
+            ("ply", &layered),
+        ),
         rec(&s, 2, now, "www.ok.ads.example", "allow", reason, ("ply", &bare)),
     ];
     s.post(lines).await;
@@ -810,7 +1003,13 @@ async fn a_union_modes_allow_is_replayed_from_the_retained_version() {
     let second = build(&s.c, "b-un").await.expect("second head");
     manual_feed(&s.c, "f-ub", json!({"category": "security"})).await;
     save(&s.c, "f-ub", "||old.example^\n").await;
-    put_entity(&s.c, "bundles", "b-ub", json!({"id": "b-ub", "name": "b-ub", "feeds": [{"feed": "f-ub"}]})).await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-ub",
+        json!({"id": "b-ub", "name": "b-ub", "feeds": [{"feed": "f-ub"}]}),
+    )
+    .await;
     let block = build(&s.c, "b-ub").await.expect("block head");
     put_entity(
         &s.c,
@@ -828,7 +1027,8 @@ async fn a_union_modes_allow_is_replayed_from_the_retained_version() {
         .collect::<serde_json::Map<_, _>>()
         .into();
     let versions = |previous: Option<Value>| {
-        let mut b = json!({"head": short(&second), "shards": shards.clone(), "ip_shards": {}, "segments": {}});
+        let mut b =
+            json!({"head": short(&second), "shards": shards.clone(), "ip_shards": {}, "segments": {}});
         if let Some(p) = previous {
             b["previous"] = p;
         }
@@ -836,14 +1036,23 @@ async fn a_union_modes_allow_is_replayed_from_the_retained_version() {
     };
     let union = versions(Some(json!(short(&first))));
     let bare = versions(None);
-    let (outcome, mut reason) = edge_decides(&s.c, &first, "old.example", None, 1).expect("the first head decides");
+    let (outcome, mut reason) =
+        edge_decides(&s.c, &first, "old.example", None, 1).expect("the first head decides");
     assert_eq!(outcome, picket_rules::matcher::Outcome::Allow);
     reason["step"] = json!(2);
     reason["bundle"] = json!("b-un");
     reason["stage"] = json!("query");
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
     let lines = vec![
-        rec(&s, 1, now, "old.example", "allow", reason.clone(), ("pun", &union)),
+        rec(
+            &s,
+            1,
+            now,
+            "old.example",
+            "allow",
+            reason.clone(),
+            ("pun", &union),
+        ),
         rec(&s, 2, now, "old.example", "allow", reason, ("pun", &bare)),
     ];
     s.post(lines).await;
@@ -881,12 +1090,25 @@ async fn a_transitional_allow_list_is_replayed_from_the_records_versions() {
     let allow = build(&s.c, "b-ta").await.expect("allow head");
     manual_feed(&s.c, "f-tb", json!({"category": "security"})).await;
     save(&s.c, "f-tb", "||t.example^\n").await;
-    put_entity(&s.c, "bundles", "b-tb", json!({"id": "b-tb", "name": "b-tb", "feeds": [{"feed": "f-tb"}]})).await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-tb",
+        json!({"id": "b-tb", "name": "b-tb", "feeds": [{"feed": "f-tb"}]}),
+    )
+    .await;
     let block = build(&s.c, "b-tb").await.expect("block head");
-    put_entity(&s.c, "profiles", "pta", json!({"id": "pta", "name": "pta", "block": ["b-tb"]})).await;
+    put_entity(
+        &s.c,
+        "profiles",
+        "pta",
+        json!({"id": "pta", "name": "pta", "block": ["b-tb"]}),
+    )
+    .await;
     let config = publish(&s, "pta").await;
     let bundles = json!({"b-ta": short(&allow), "b-tb": short(&block)});
-    let transitional = json!({"config": short(&config), "bundles": bundles, "transitional": {"pta": ["b-ta"]}});
+    let transitional =
+        json!({"config": short(&config), "bundles": bundles, "transitional": {"pta": ["b-ta"]}});
     let bare = json!({"config": short(&config), "bundles": bundles});
     let (outcome, mut reason) = edge_decides(&s.c, &allow, "t.example", None, 1).expect("b-ta decides");
     assert_eq!(outcome, picket_rules::matcher::Outcome::Allow);
@@ -895,7 +1117,15 @@ async fn a_transitional_allow_list_is_replayed_from_the_records_versions() {
     reason["stage"] = json!("query");
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
     let lines = vec![
-        rec(&s, 1, now, "t.example", "allow", reason.clone(), ("pta", &transitional)),
+        rec(
+            &s,
+            1,
+            now,
+            "t.example",
+            "allow",
+            reason.clone(),
+            ("pta", &transitional),
+        ),
         rec(&s, 2, now, "t.example", "allow", reason, ("pta", &bare)),
     ];
     s.post(lines).await;
@@ -970,9 +1200,19 @@ async fn the_self_check_agrees_with_the_edges_matcher() {
         "||ad*.example^\n/^track[0-9]+\\.example$/\n||rw.example^$dnsrewrite=NOERROR;A;192.0.2.9\n||192.0.2.77^\n",
     )
     .await;
-    manual_feed(&s.c, "f-hosts", json!({"category": "security", "format": "hosts"})).await;
+    manual_feed(
+        &s.c,
+        "f-hosts",
+        json!({"category": "security", "format": "hosts"}),
+    )
+    .await;
     save(&s.c, "f-hosts", "192.0.2.44 hm.example\n").await;
-    manual_feed(&s.c, "f-plain", json!({"category": "security", "format": "plain"})).await;
+    manual_feed(
+        &s.c,
+        "f-plain",
+        json!({"category": "security", "format": "plain"}),
+    )
+    .await;
     save(&s.c, "f-plain", "198.51.100.0/24\n").await;
     manual_feed(&s.c, "f-allow", json!({"category": "security"})).await;
     save(&s.c, "f-allow", "||allowed.example^\n").await;
@@ -1001,14 +1241,13 @@ async fn the_self_check_agrees_with_the_edges_matcher() {
     )
     .await;
     let config = publish(&s, "pd").await;
-    let null_ip = s
-        .c
-        .state
-        .edges
-        .publisher
-        .current(&s.edge.id)
-        .and_then(|p| p.config.profiles.get("pd").map(|p| p.block_response.kind))
-        == Some(picket_api::edge_config::BlockResponseType::NullIp);
+    let null_ip =
+        s.c.state
+            .edges
+            .publisher
+            .current(&s.edge.id)
+            .and_then(|p| p.config.profiles.get("pd").map(|p| p.block_response.kind))
+            == Some(picket_api::edge_config::BlockResponseType::NullIp);
     let versions = json!({"config": short(&config), "bundles": {
         "b-diff": short(&diff), "b-allow": short(&allow)}});
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
@@ -1022,7 +1261,14 @@ async fn the_self_check_agrees_with_the_edges_matcher() {
         ("hm.example", 28, None, "b-diff", &diff, "hosts, AAAA"),
         ("allowed.example", 1, None, "b-allow", &allow, "allow bundle"),
         ("cdn.example", 1, Some("192.0.2.77"), "b-diff", &diff, "address"),
-        ("cdn.example", 1, Some("198.51.100.20"), "b-diff", &diff, "address range"),
+        (
+            "cdn.example",
+            1,
+            Some("198.51.100.20"),
+            "b-diff",
+            &diff,
+            "address range",
+        ),
     ];
     let mut lines = Vec::new();
     for (i, (qname, qtype, ip, bundle, head, what)) in cases.iter().enumerate() {
@@ -1233,7 +1479,10 @@ async fn replay_candidate_cache_separates_same_text_name_and_address() {
 
     // Order 1 (trial): would-block recorded for answer_ip `1.2.3.0/24`.
     let wb_count: i64 = s.part(now, "SELECT count(*) FROM would_blocks WHERE seq = 2");
-    assert_eq!(wb_count, 1, "trial check must record would-block for answer IP 1.2.3.4");
+    assert_eq!(
+        wb_count, 1,
+        "trial check must record would-block for answer IP 1.2.3.4"
+    );
     let wb_bundle: String = s.part(now, "SELECT bundle_id FROM would_blocks WHERE seq = 2");
     let wb_stage: String = s.part(now, "SELECT stage FROM would_blocks WHERE seq = 2");
     let wb_key: String = s.part(now, "SELECT key FROM would_blocks WHERE seq = 2");

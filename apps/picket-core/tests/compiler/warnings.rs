@@ -153,12 +153,24 @@ async fn served_view(c: &Core, edge: &str) -> Value {
     let (st, view) = get(c, &format!("/edges/{edge}/config")).await;
     assert_eq!(st, reqwest::StatusCode::OK, "{view}");
     let served = c.state.edges.publisher.current(edge).unwrap();
-    assert_eq!(view["id"], picket_api::ids::object_id(&served.config_bytes).as_str());
+    assert_eq!(
+        view["id"],
+        picket_api::ids::object_id(&served.config_bytes).as_str()
+    );
     assert_eq!(view["id"], served.config_id.as_str());
     assert_eq!(view["published_at"], served.config_published_at.as_str());
-    assert_eq!(view["config"], serde_json::from_slice::<Value>(&served.config_bytes).unwrap());
-    assert_eq!(view["manifest_id"], picket_api::ids::object_id(&served.bytes).as_str());
-    assert_eq!(view["manifest"], serde_json::from_slice::<Value>(&served.bytes).unwrap());
+    assert_eq!(
+        view["config"],
+        serde_json::from_slice::<Value>(&served.config_bytes).unwrap()
+    );
+    assert_eq!(
+        view["manifest_id"],
+        picket_api::ids::object_id(&served.bytes).as_str()
+    );
+    assert_eq!(
+        view["manifest"],
+        serde_json::from_slice::<Value>(&served.bytes).unwrap()
+    );
     let id = served.config_id.clone();
     let stored: String = c
         .state
@@ -172,7 +184,11 @@ async fn served_view(c: &Core, edge: &str) -> Value {
         })
         .await
         .unwrap();
-    assert_eq!(view["config"], serde_json::from_str::<Value>(&stored).unwrap(), "as stored");
+    assert_eq!(
+        view["config"],
+        serde_json::from_str::<Value>(&stored).unwrap(),
+        "as stored"
+    );
     view
 }
 
@@ -230,7 +246,10 @@ async fn a_lowered_budget_keeps_the_current_config() {
     assert!(view["held"]["message"].as_str().unwrap().contains("block-common"));
     assert_eq!(view["kept_bundles"][0]["bundle"], "block-common");
     assert_eq!(view["kept_bundles"][0]["kept"], h.as_str());
-    assert_eq!(view["config"]["memory"]["bundle_budget_mib"], 384, "the served object's budget");
+    assert_eq!(
+        view["config"]["memory"]["bundle_budget_mib"], 384,
+        "the served object's budget"
+    );
     assert_eq!(
         alert_state(&c, &format!("bundle_over_budget:{}:block-common", e.id))
             .await
@@ -317,9 +336,15 @@ async fn a_decision_changes_with_the_object_it_explains() {
     let db = c.state.db.clone();
     let blocker = tokio::spawn(async move {
         db.write(move |_| {
-            #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
             let _ = entered_tx.send(());
-            #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
             let _ = release_rx.recv();
             Ok::<_, anyhow::Error>(())
         })
@@ -332,7 +357,8 @@ async fn a_decision_changes_with_the_object_it_explains() {
     let render = tokio::spawn(async move { st.edges.publisher.render(&st, None).await });
     // Its first write (the alert it resolves) is queued once it has decided for every edge.
     assert!(
-        common::edge::eventually(|| async { c.state.db.pending_writes() > queued || render.is_finished() }).await,
+        common::edge::eventually(|| async { c.state.db.pending_writes() > queued || render.is_finished() })
+            .await,
         "the render reaches the writer"
     );
     let (served, decision) = c.state.edges.publisher.served(&e.id);
@@ -395,7 +421,10 @@ async fn the_configuration_view_says_why_a_new_object_waits() {
     assert_eq!(view["manifest_id"], before.id.as_str());
     assert_eq!(view["held"]["reason"], "missing_module", "{view}");
     assert!(view["held"]["message"].as_str().unwrap().contains("http_json"));
-    assert!(view["config"]["profiles"].get("p1").is_none(), "the served object, not the held one");
+    assert!(
+        view["config"]["profiles"].get("p1").is_none(),
+        "the served object, not the held one"
+    );
 }
 
 /// CR7 (bundles.md §1 rule_types, §3): a warn bundle that takes only a feed's IP rules doesn't
@@ -440,7 +469,12 @@ async fn a_removed_ip_rule_resolves_its_warning() {
     manual_feed(&c, "manual-warn", json!({"format": "plain"})).await;
     save(&c, "manual-warn", "1.2.3.0/24\n").await;
     build(&c, "warn-common").await;
-    manual_feed(&c, "wf", json!({"safety_check_against": ["warn-common"], "format": "plain"})).await;
+    manual_feed(
+        &c,
+        "wf",
+        json!({"safety_check_against": ["warn-common"], "format": "plain"}),
+    )
+    .await;
     put_entity(
         &c,
         "bundles",
@@ -728,7 +762,8 @@ async fn tiny_steps_give_the_same_head() {
         save(c, "nf", &text).await;
     }
     let ha = build(&a, "sb").await.unwrap();
-    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&b.state), "sb");
+    let mut job =
+        picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&b.state), "sb");
     let mut phases: std::collections::BTreeMap<&'static str, usize> = Default::default();
     loop {
         let phase = job.phase_name();
@@ -752,9 +787,12 @@ async fn tiny_steps_give_the_same_head() {
         ..Default::default()
     };
     for c in [&a, &b] {
-        c.state
-            .compiler
-            .request(&picket_core::compiler::BuildCx::of(&c.state), "sb", rerank(), picket_core::scheduler::Priority::P0);
+        c.state.compiler.request(
+            &picket_core::compiler::BuildCx::of(&c.state),
+            "sb",
+            rerank(),
+            picket_core::scheduler::Priority::P0,
+        );
         idle(c).await;
     }
     let ha = settle(&a, "sb").await.unwrap();
@@ -820,7 +858,10 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
     assert_eq!(items(&w).len(), 4);
     let (_, w) = get(&c, "/bundles/wb/safety-findings?feed=wg").await;
     assert_eq!(w["counts"], json!({"warn": 2, "allow": 0, "complete": true}));
-    assert!(items(&w).iter().all(|i| i["feed"] == "wg") && items(&w).len() == 2, "{w}");
+    assert!(
+        items(&w).iter().all(|i| i["feed"] == "wg") && items(&w).len() == 2,
+        "{w}"
+    );
     let (_, w) = get(&c, "/bundles/wb/safety-findings?kind=allow").await;
     assert_eq!(w["counts"], json!({"warn": 3, "allow": 1, "complete": true}));
     assert_eq!(items(&w).len(), 1);
@@ -854,7 +895,10 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
     assert_eq!(k["names"], 2);
     assert_eq!(k["limit"], 2_000_000);
     assert_eq!(k["feeds"], json!(["wf", "wg"]));
-    assert!(k["pending"].is_null() && k["reason"].is_null() && k["checked_at"].is_string(), "{k}");
+    assert!(
+        k["pending"].is_null() && k["reason"].is_null() && k["checked_at"].is_string(),
+        "{k}"
+    );
     // The reference bundle lists the same pair.
     let (_, st) = get(&c, "/bundles/warn-common/status").await;
     assert_eq!(check(&st, "wb", "warn-common")["state"], "checked");
@@ -872,7 +916,10 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
         .unwrap();
     let (_, st) = get(&c, "/bundles/wb/status").await;
     let k = check(&st, "wb", "warn-common");
-    assert_eq!((k["state"].clone(), k["pending"].clone()), (json!("pending"), json!("recheck_waiting")));
+    assert_eq!(
+        (k["state"].clone(), k["pending"].clone()),
+        (json!("pending"), json!("recheck_waiting"))
+    );
     assert_eq!(k["names"], 2);
     // The reference was too large to load: skipped, with what passed which limit.
     c.state
@@ -892,7 +939,10 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
     assert_eq!(k["state"], "skipped", "{k}");
     assert_eq!(k["reason"], "reference_too_large");
     assert_eq!(k["over"], "names");
-    assert_eq!((k["names"].clone(), k["limit"].clone()), (json!(2_000_001), json!(2_000_000)));
+    assert_eq!(
+        (k["names"].clone(), k["limit"].clone()),
+        (json!(2_000_001), json!(2_000_000))
+    );
     // Never checked: pending; a re-check of warn-common records the pair checked again.
     c.state
         .db
@@ -904,14 +954,21 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
         .unwrap();
     let (_, st) = get(&c, "/bundles/wb/status").await;
     let k = check(&st, "wb", "warn-common");
-    assert_eq!((k["state"].clone(), k["pending"].clone()), (json!("pending"), json!("not_checked_yet")));
+    assert_eq!(
+        (k["state"].clone(), k["pending"].clone()),
+        (json!("pending"), json!("not_checked_yet"))
+    );
     assert!(k["checked_at"].is_null() && k["names"].is_null(), "{k}");
     picket_core::compiler::warn::recheck(&picket_core::compiler::BuildCx::of(&c.state), Some("warn-common"))
         .await
         .unwrap();
     let (_, st) = get(&c, "/bundles/wb/status").await;
     let k = check(&st, "wb", "warn-common");
-    assert_eq!((k["state"].clone(), k["names"].clone()), (json!("checked"), json!(2)), "{k}");
+    assert_eq!(
+        (k["state"].clone(), k["names"].clone()),
+        (json!("checked"), json!(2)),
+        "{k}"
+    );
     // A bundle in no pair has none.
     let (_, st) = get(&c, "/bundles/allow-common/status").await;
     assert!(
@@ -976,7 +1033,8 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
 
     let open = open_findings(&c).await;
     assert!(
-        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip")
+        open.iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip")
             && open
                 .iter()
                 .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_plain_ip"),
@@ -990,7 +1048,8 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
     idle(&c).await;
     let open = open_findings(&c).await;
     assert!(
-        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip")
+        open.iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip")
             && open
                 .iter()
                 .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_plain_ip"),
@@ -1005,7 +1064,8 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
     idle(&c).await;
     let open = open_findings(&c).await;
     assert!(
-        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
+        open.iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
         "IpLiteral warning must stay open under keyed match: {open:?}"
     );
     assert!(
@@ -1022,7 +1082,8 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
     idle(&c).await;
     let open = open_findings(&c).await;
     assert!(
-        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
+        open.iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
         "check_ip_rows must preserve IpLiteral warning matched by keyed rule: {open:?}"
     );
     assert!(
@@ -1048,7 +1109,8 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
         .unwrap();
     let open = open_findings(&c).await;
     assert!(
-        open.iter().any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
+        open.iter()
+            .any(|(by, val, f, _)| by == "ref-mix" && val == "1.2.3.4" && f == "f_ip"),
         "targeted recheck from empty state must discover IpLiteral warning: {open:?}"
     );
     assert!(
@@ -1061,12 +1123,7 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
     // 6. Newer `Kind::IpRange` (`|https://[::ffff:1.2.3.4]^`) added in a later segment of the
     // same feed alongside an existing `Kind::IpLiteral` (`||1.2.3.4^`) must NOT cause `listed_modes`
     // to break early and drop the valid keyed warning during build or recheck.
-    save(
-        &c,
-        "f_ip",
-        "||1.2.3.4^\n||5.6.7.8^\n|https://[::ffff:1.2.3.4]^\n",
-    )
-    .await;
+    save(&c, "f_ip", "||1.2.3.4^\n||5.6.7.8^\n|https://[::ffff:1.2.3.4]^\n").await;
     build(&c, "wb").await.unwrap();
     idle(&c).await;
     picket_core::compiler::warn::recheck(&picket_core::compiler::BuildCx::of(&c.state), Some("ref-mix"))

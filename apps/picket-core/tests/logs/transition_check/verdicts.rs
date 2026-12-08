@@ -215,7 +215,10 @@ async fn mac_based_admission_and_mac_reassignment_return_indeterminate_not_false
     assert_eq!(w["status"], "checked", "{w}");
     assert_eq!(w["checked_count"], 3, "{w}");
     assert_eq!(w["determined_count"], 1, "raw-MAC record is determined: {w}");
-    assert_eq!(w["indeterminate_count"], 2, "named-MAC records are indeterminate: {w}");
+    assert_eq!(
+        w["indeterminate_count"], 2,
+        "named-MAC records are indeterminate: {w}"
+    );
     assert_eq!(w["false_blocks"], 0, "{w}");
     assert_eq!(w["false_allows"], 0, "{w}");
     assert!(alerts_of_kind(&s, "transition_false_block").await.is_empty());
@@ -287,26 +290,86 @@ async fn non_ip_and_svcb_rewrite_contents_compared_against_wire_and_indeterminat
     let aid = "f333333333333333";
     let rw_reason = |k: &str| json!({"step": 3, "bundle": "b1", "key": k, "kind": "subs", "stage": "query"});
 
-    let mut txt_bad = q_with(&s, "boot-1", 11, t0, "p1", "txt.example", "rewrite", rw_reason("txt.example"), Some(aid));
+    let mut txt_bad = q_with(
+        &s,
+        "boot-1",
+        11,
+        t0,
+        "p1",
+        "txt.example",
+        "rewrite",
+        rw_reason("txt.example"),
+        Some(aid),
+    );
     txt_bad["qtype"] = json!("TXT");
     txt_bad["response"] = json!(build_txt_wire("txt.example.", "unexpected"));
 
-    let mut txt_ok = q_with(&s, "boot-1", 12, t0, "p1", "txt.example", "rewrite", rw_reason("txt.example"), Some(aid));
+    let mut txt_ok = q_with(
+        &s,
+        "boot-1",
+        12,
+        t0,
+        "p1",
+        "txt.example",
+        "rewrite",
+        rw_reason("txt.example"),
+        Some(aid),
+    );
     txt_ok["qtype"] = json!("TXT");
     txt_ok["response"] = json!(build_txt_wire("txt.example.", "new"));
 
-    let mut txt_nowire = q_with(&s, "boot-1", 13, t0, "p1", "txt.example", "rewrite", rw_reason("txt.example"), Some(aid));
+    let mut txt_nowire = q_with(
+        &s,
+        "boot-1",
+        13,
+        t0,
+        "p1",
+        "txt.example",
+        "rewrite",
+        rw_reason("txt.example"),
+        Some(aid),
+    );
     txt_nowire["qtype"] = json!("TXT");
 
-    let mut svc_bad = q_with(&s, "boot-1", 14, t0, "p1", "svc.example", "rewrite", rw_reason("svc.example"), Some(aid));
+    let mut svc_bad = q_with(
+        &s,
+        "boot-1",
+        14,
+        t0,
+        "p1",
+        "svc.example",
+        "rewrite",
+        rw_reason("svc.example"),
+        Some(aid),
+    );
     svc_bad["qtype"] = json!("HTTPS");
     svc_bad["response"] = json!(build_https_wire("svc.example.", 1, ".", &[("alpn", "h2,h3")]));
 
-    let mut svc_ok = q_with(&s, "boot-1", 15, t0, "p1", "svc.example", "rewrite", rw_reason("svc.example"), Some(aid));
+    let mut svc_ok = q_with(
+        &s,
+        "boot-1",
+        15,
+        t0,
+        "p1",
+        "svc.example",
+        "rewrite",
+        rw_reason("svc.example"),
+        Some(aid),
+    );
     svc_ok["qtype"] = json!("HTTPS");
     svc_ok["response"] = json!(build_https_wire("svc.example.", 1, ".", &[("alpn", "h3")]));
 
-    let mut svc_nowire = q_with(&s, "boot-1", 16, t0, "p1", "svc.example", "rewrite", rw_reason("svc.example"), Some(aid));
+    let mut svc_nowire = q_with(
+        &s,
+        "boot-1",
+        16,
+        t0,
+        "p1",
+        "svc.example",
+        "rewrite",
+        rw_reason("svc.example"),
+        Some(aid),
+    );
     svc_nowire["qtype"] = json!("HTTPS");
 
     s.post(vec![
@@ -326,7 +389,10 @@ async fn non_ip_and_svcb_rewrite_contents_compared_against_wire_and_indeterminat
     assert_eq!(w["status"], "checked", "{w}");
     assert_eq!(w["checked_count"], 6, "{w}");
     assert_eq!(w["determined_count"], 4, "{w}");
-    assert_eq!(w["indeterminate_count"], 2, "wire-less non-IP rewrites are indeterminate: {w}");
+    assert_eq!(
+        w["indeterminate_count"], 2,
+        "wire-less non-IP rewrites are indeterminate: {w}"
+    );
     assert_eq!(w["false_allows"], 2, "bad TXT and bad HTTPS params caught: {w}");
 
     let fa = alerts_of_kind(&s, "transition_false_allow").await;
@@ -371,9 +437,20 @@ async fn truncated_cname_rewrite_ignores_upstream_answer_wire_and_matches_cname_
     let (ans_id, ans_rec) = common::logs::answer_record("boot-1", 9, t0, &up_wire);
 
     let aid = "f888888888888888";
-    let rw_reason = json!({"step": 3, "bundle": "b1", "key": "alias.example", "kind": "subs", "stage": "query"});
+    let rw_reason =
+        json!({"step": 3, "bundle": "b1", "key": "alias.example", "kind": "subs", "stage": "query"});
 
-    let mut q = q_with(&s, "boot-1", 11, t0, "p1", "alias.example", "rewrite", rw_reason, Some(aid));
+    let mut q = q_with(
+        &s,
+        "boot-1",
+        11,
+        t0,
+        "p1",
+        "alias.example",
+        "rewrite",
+        rw_reason,
+        Some(aid),
+    );
     q["tc"] = json!(true);
     q["answer_id"] = json!(ans_id);
     q["cname"] = json!(["target.example"]);
@@ -396,7 +473,10 @@ async fn truncated_cname_rewrite_ignores_upstream_answer_wire_and_matches_cname_
     assert_eq!(w["status"], "checked", "{w}");
     assert_eq!(w["checked_count"], 1, "{w}");
     assert_eq!(w["determined_count"], 1, "{w}");
-    assert_eq!(w["false_allows"], 0, "truncated CNAME rewrite must match via r.cname: {w}");
+    assert_eq!(
+        w["false_allows"], 0,
+        "truncated CNAME rewrite must match via r.cname: {w}"
+    );
     assert!(alerts_of_kind(&s, "transition_false_allow").await.is_empty());
 }
 
@@ -450,7 +530,17 @@ async fn removed_client_does_not_leak_device_name_and_mac_only_client_without_pr
 
     let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
     let aid_a = "f999999999999991";
-    let mut q_removed = q_with(&s, "boot-1", 11, t0, "p1", "scoped.example", "allow", Value::Null, Some(aid_a));
+    let mut q_removed = q_with(
+        &s,
+        "boot-1",
+        11,
+        t0,
+        "p1",
+        "scoped.example",
+        "allow",
+        Value::Null,
+        Some(aid_a),
+    );
     q_removed["source_addr"] = json!("192.0.2.88");
     q_removed["device"] = json!("kids-tablet");
     q_removed["answers"] = json!(["198.51.100.1"]);
@@ -471,7 +561,10 @@ async fn removed_client_does_not_leak_device_name_and_mac_only_client_without_pr
     let wa = window_row(&s, aid_a).await;
     assert_eq!(wa["status"], "checked", "{wa}");
     assert_eq!(wa["determined_count"], 1, "{wa}");
-    assert_eq!(wa["false_allows"], 0, "T must not leak r.device into $client rules: {wa}");
+    assert_eq!(
+        wa["false_allows"], 0,
+        "T must not leak r.device into $client rules: {wa}"
+    );
     assert!(alerts_of_kind(&s, "transition_false_allow").await.is_empty());
 
     // Part B: MAC-configured client with NO `profile` on `listener_endpoint` with a named device
@@ -490,13 +583,29 @@ async fn removed_client_does_not_leak_device_name_and_mac_only_client_without_pr
     save(&s.c, "f-sec", "||mac-scoped.example^$client=mac-tag-only\n").await;
     build(&s.c, "b1").await.unwrap();
     let (obj_m1, _) = publish_next(&s, &obj_t).await;
-    save(&s.c, "f-sec", "||mac-scoped.example^$client=mac-tag-only\n||mac-extra.example^\n").await;
+    save(
+        &s.c,
+        "f-sec",
+        "||mac-scoped.example^$client=mac-tag-only\n||mac-extra.example^\n",
+    )
+    .await;
     build(&s.c, "b1").await.unwrap();
     let (obj_m2, _) = publish_next(&s, &obj_m1).await;
 
     let aid_b = "f999999999999992";
-    let b_reason = json!({"step": 3, "bundle": "b1", "key": "mac-scoped.example", "kind": "subs", "stage": "query"});
-    let mut q_mac_ep = q_with(&s, "boot-1", 21, t0 + jiff::SignedDuration::from_millis(10), "p1", "mac-scoped.example", "block", b_reason, Some(aid_b));
+    let b_reason =
+        json!({"step": 3, "bundle": "b1", "key": "mac-scoped.example", "kind": "subs", "stage": "query"});
+    let mut q_mac_ep = q_with(
+        &s,
+        "boot-1",
+        21,
+        t0 + jiff::SignedDuration::from_millis(10),
+        "p1",
+        "mac-scoped.example",
+        "block",
+        b_reason,
+        Some(aid_b),
+    );
     q_mac_ep["selected"] = json!("listener_endpoint");
     q_mac_ep["device"] = json!("mac-tag-only");
 
@@ -514,7 +623,10 @@ async fn removed_client_does_not_leak_device_name_and_mac_only_client_without_pr
 
     let wb = window_row(&s, aid_b).await;
     assert_eq!(wb["status"], "checked", "{wb}");
-    assert_eq!(wb["indeterminate_count"], 1, "MAC-only client without profile must be indeterminate: {wb}");
+    assert_eq!(
+        wb["indeterminate_count"], 1,
+        "MAC-only client without profile must be indeterminate: {wb}"
+    );
     assert_eq!(wb["false_blocks"], 0, "{wb}");
     assert!(alerts_of_kind(&s, "transition_false_block").await.is_empty());
 }
@@ -619,29 +731,89 @@ async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
     };
 
     // 1. Live Unknown on A (set miss) under fail_mode = closed -> legitimate block (Equal).
-    let mut q_live_unk = q_with(&s, "boot-1", 101, q_at, "p-fc", "live-unknown.example", "block", vs_reason.clone(), Some(aid));
+    let mut q_live_unk = q_with(
+        &s,
+        "boot-1",
+        101,
+        q_at,
+        "p-fc",
+        "live-unknown.example",
+        "block",
+        vs_reason.clone(),
+        Some(aid),
+    );
     q_live_unk["lookups"] = lookup_item("unknown", false, q_at);
 
     // 2. Verdict-set Unknown on A (`calls_live == true`) under fail_mode = closed -> legitimate block (Equal).
-    let mut q_vs_unk_a = q_with(&s, "boot-1", 102, q_at, "p-fc", "vs-unknown.example", "block", vs_reason.clone(), Some(aid));
+    let mut q_vs_unk_a = q_with(
+        &s,
+        "boot-1",
+        102,
+        q_at,
+        "p-fc",
+        "vs-unknown.example",
+        "block",
+        vs_reason.clone(),
+        Some(aid),
+    );
     q_vs_unk_a["lookups"] = lookup_item("unknown", true, set_obtained);
 
     // 3. Verdict-set Unknown on TXT (`calls_live == false`) -> cache_only turns Unknown into Miss
     //    (nonblocking even under closed), so blocking it IS a real transition_false_block.
-    let mut q_vs_unk_txt = q_with(&s, "boot-1", 103, q_at, "p-fc", "vs-unknown.example", "block", vs_reason.clone(), Some(aid));
+    let mut q_vs_unk_txt = q_with(
+        &s,
+        "boot-1",
+        103,
+        q_at,
+        "p-fc",
+        "vs-unknown.example",
+        "block",
+        vs_reason.clone(),
+        Some(aid),
+    );
     q_vs_unk_txt["qtype"] = json!("TXT");
 
     // 4. Newer cached RAM Clean overriding older verdict-set Block -> Indeterminate (no false allow).
-    let mut q_ram_clean = q_with(&s, "boot-1", 104, q_at, "p-fc", "vs-ram-clean.example", "allow", Value::Null, Some(aid));
+    let mut q_ram_clean = q_with(
+        &s,
+        "boot-1",
+        104,
+        q_at,
+        "p-fc",
+        "vs-ram-clean.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     q_ram_clean["lookups"] = lookup_item("clean", true, newer_at);
 
     // 5. Newer cached RAM Block overriding older verdict-set Clean -> Indeterminate (no false block).
-    let mut q_ram_block = q_with(&s, "boot-1", 105, q_at, "p-fc", "vs-ram-block.example", "block", vs_reason, Some(aid));
+    let mut q_ram_block = q_with(
+        &s,
+        "boot-1",
+        105,
+        q_at,
+        "p-fc",
+        "vs-ram-block.example",
+        "block",
+        vs_reason,
+        Some(aid),
+    );
     q_ram_block["lookups"] = lookup_item("block", true, newer_at);
 
     // 6. Older cached Clean does NOT survive `activate_set_base` against newer verdict-set Block,
     //    so allowing it IS caught as a real transition_false_allow.
-    let mut q_stale_clean = q_with(&s, "boot-1", 106, q_at, "p-fc", "vs-set-blocks.example", "allow", Value::Null, Some(aid));
+    let mut q_stale_clean = q_with(
+        &s,
+        "boot-1",
+        106,
+        q_at,
+        "p-fc",
+        "vs-set-blocks.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     q_stale_clean["lookups"] = lookup_item("clean", true, older_at);
 
     // 7. Step-3 query-stage block on a cache-only qtype (TXT) with a verdict-set miss never ran
@@ -786,22 +958,40 @@ async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
     let w = window_row(&s, aid).await;
     assert_eq!(w["status"], "checked", "{w}");
     assert_eq!(w["checked_count"], 6, "{w}");
-    assert_eq!(w["determined_count"], 4, "live/set Unknown A + TXT false block + stale Clean false allow: {w}");
-    assert_eq!(w["indeterminate_count"], 2, "newer RAM Clean and newer RAM Block conflicts: {w}");
-    assert_eq!(w["false_blocks"], 1, "only TXT block on Unknown set entry is a false block: {w}");
-    assert_eq!(w["false_allows"], 1, "only older cached Clean vs newer set Block is a false allow: {w}");
+    assert_eq!(
+        w["determined_count"], 4,
+        "live/set Unknown A + TXT false block + stale Clean false allow: {w}"
+    );
+    assert_eq!(
+        w["indeterminate_count"], 2,
+        "newer RAM Clean and newer RAM Block conflicts: {w}"
+    );
+    assert_eq!(
+        w["false_blocks"], 1,
+        "only TXT block on Unknown set entry is a false block: {w}"
+    );
+    assert_eq!(
+        w["false_allows"], 1,
+        "only older cached Clean vs newer set Block is a false allow: {w}"
+    );
 
     let w_step3 = window_row(&s, aid_step3_txt).await;
     assert_eq!(w_step3["status"], "checked", "{w_step3}");
     assert_eq!(w_step3["checked_count"], 1, "{w_step3}");
-    assert_eq!(w_step3["determined_count"], 0, "unexecuted step-3 TXT miss must be indeterminate: {w_step3}");
+    assert_eq!(
+        w_step3["determined_count"], 0,
+        "unexecuted step-3 TXT miss must be indeterminate: {w_step3}"
+    );
     assert_eq!(w_step3["indeterminate_count"], 1, "{w_step3}");
     assert_eq!(w_step3["false_blocks"], 0, "{w_step3}");
 
     let w_allow = window_row(&s, aid_allow_txt).await;
     assert_eq!(w_allow["status"], "checked", "{w_allow}");
     assert_eq!(w_allow["checked_count"], 1, "{w_allow}");
-    assert_eq!(w_allow["determined_count"], 1, "confirmed step-4 TXT miss must determine cleanly: {w_allow}");
+    assert_eq!(
+        w_allow["determined_count"], 1,
+        "confirmed step-4 TXT miss must determine cleanly: {w_allow}"
+    );
     assert_eq!(w_allow["indeterminate_count"], 0, "{w_allow}");
     assert_eq!(w_allow["false_blocks"], 0, "{w_allow}");
     assert_eq!(w_allow["false_allows"], 0, "{w_allow}");
@@ -810,8 +1000,7 @@ async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
     assert_eq!(w_step3_clean["status"], "checked", "{w_step3_clean}");
     assert_eq!(w_step3_clean["checked_count"], 1, "{w_step3_clean}");
     assert_eq!(
-        w_step3_clean["determined_count"],
-        0,
+        w_step3_clean["determined_count"], 0,
         "unexecuted step-3 lookup on Clean set hit must be indeterminate: {w_step3_clean}"
     );
     assert_eq!(w_step3_clean["indeterminate_count"], 1, "{w_step3_clean}");
@@ -821,8 +1010,7 @@ async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
     assert_eq!(w_txt_ram["status"], "checked", "{w_txt_ram}");
     assert_eq!(w_txt_ram["checked_count"], 1, "{w_txt_ram}");
     assert_eq!(
-        w_txt_ram["determined_count"],
-        0,
+        w_txt_ram["determined_count"], 0,
         "executed TXT allow with loaded Block set may reflect newer RAM Clean/Unknown -> indeterminate: {w_txt_ram}"
     );
     assert_eq!(w_txt_ram["indeterminate_count"], 1, "{w_txt_ram}");
@@ -832,8 +1020,7 @@ async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
     assert_eq!(w_txt_det["status"], "checked", "{w_txt_det}");
     assert_eq!(w_txt_det["checked_count"], 1, "{w_txt_det}");
     assert_eq!(
-        w_txt_det["determined_count"],
-        1,
+        w_txt_det["determined_count"], 1,
         "not_loaded verdict set is skipped so executed TXT allow determines cleanly: {w_txt_det}"
     );
     assert_eq!(w_txt_det["indeterminate_count"], 0, "{w_txt_det}");
@@ -930,7 +1117,14 @@ async fn duplicate_client_prefix_keeps_first_client_matching_edge_profiles() {
 
     // From 10.10.0.5: edge's `Clients::build` maps `10.10.0.0/24` only to `c-first` (no profile),
     // so edge falls back to `default` and allows `blocked-only-in-strict.example`.
-    let mut q_dup = s.q("boot-1", 101, t0, "blocked-only-in-strict.example", "allow", Value::Null);
+    let mut q_dup = s.q(
+        "boot-1",
+        101,
+        t0,
+        "blocked-only-in-strict.example",
+        "allow",
+        Value::Null,
+    );
     q_dup["source_addr"] = json!("10.10.0.5");
     q_dup["profile"] = json!("default");
     q_dup["selected"] = json!("default");
@@ -941,7 +1135,14 @@ async fn duplicate_client_prefix_keeps_first_client_matching_edge_profiles() {
     // From 10.20.1.5: `c-narrow` (/24, profile: null) falls through to distinct broader prefix
     // `c-broad` (/16, profile: p-strict), which blocks `blocked-only-in-strict.example` in both O
     // and T, so allowing it IS caught as `transition_false_allow`.
-    let mut q_broad = s.q("boot-1", 102, t0, "blocked-only-in-strict.example", "allow", Value::Null);
+    let mut q_broad = s.q(
+        "boot-1",
+        102,
+        t0,
+        "blocked-only-in-strict.example",
+        "allow",
+        Value::Null,
+    );
     q_broad["source_addr"] = json!("10.20.1.5");
     q_broad["profile"] = json!("default");
     q_broad["selected"] = json!("default");
@@ -1039,14 +1240,34 @@ async fn response_stage_rewrite_stops_later_block_bundle_for_that_value_only() {
 
     // Query 1: response CNAME is `alias.example` only -> winning rewrite in `b-rew` stops `b1`,
     // so both O and T allow -> Equal (no false allow).
-    let mut q_rew_stops = q_with(&s, "boot-1", 101, t0, "p-resp-rew", "www.example", "allow", Value::Null, Some(aid));
+    let mut q_rew_stops = q_with(
+        &s,
+        "boot-1",
+        101,
+        t0,
+        "p-resp-rew",
+        "www.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     q_rew_stops["cname"] = json!(["alias.example"]);
     q_rew_stops["answers"] = json!(["198.51.100.10"]);
 
     // Query 2: response CNAME chain has `alias.example` AND `still-bad.example` -> after
     // `alias.example` stops on rewrite, `still-bad.example` is still checked and blocked by `b1`
     // in both O and T -> allowing it IS caught as `transition_false_allow`.
-    let mut q_later_val = q_with(&s, "boot-1", 102, t0, "p-resp-rew", "www2.example", "allow", Value::Null, Some(aid));
+    let mut q_later_val = q_with(
+        &s,
+        "boot-1",
+        102,
+        t0,
+        "p-resp-rew",
+        "www2.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     q_later_val["cname"] = json!(["alias.example", "still-bad.example"]);
     q_later_val["answers"] = json!(["198.51.100.11"]);
 
@@ -1108,12 +1329,7 @@ async fn aaaa_ipv4_mapped_response_preserves_aaaa_rrtype_for_dnstype_rules() {
 
     let s = Setup::new(None).await;
     // Rule 1 blocks 192.0.2.1 only for AAAA records; Rule 2 blocks 192.0.2.2 only for A records.
-    save(
-        &s.c,
-        "f-sec",
-        "192.0.2.1$dnstype=AAAA\n192.0.2.2$dnstype=A\n",
-    )
-    .await;
+    save(&s.c, "f-sec", "192.0.2.1$dnstype=AAAA\n192.0.2.2$dnstype=A\n").await;
     build(&s.c, "b1").await.unwrap();
     let (obj_o, _) = publish_now(&s).await;
 
@@ -1363,7 +1579,17 @@ async fn headless_bundle_in_profile_and_scope_skips_as_no_match() {
         .await;
     let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
     let aid_ok = "cc00000000000001";
-    let mut q_allow = q_with(&s, "boot-hl", 2, t0, "p-headless", "ok.example", "allow", Value::Null, Some(aid_ok));
+    let mut q_allow = q_with(
+        &s,
+        "boot-hl",
+        2,
+        t0,
+        "p-headless",
+        "ok.example",
+        "allow",
+        Value::Null,
+        Some(aid_ok),
+    );
     q_allow["client_ip"] = json!("10.90.0.1");
     q_allow["lookups"] = json!([{
         "provider": "q9",
@@ -1391,34 +1617,54 @@ async fn headless_bundle_in_profile_and_scope_skips_as_no_match() {
     q_fb["answers"] = json!(["198.51.100.1"]);
 
     s.post(vec![
-        ev("boot-hl", 1, t0, "activation_started", json!({
-            "attempt_id": aid_ok,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 1
-        })),
+        ev(
+            "boot-hl",
+            1,
+            t0,
+            "activation_started",
+            json!({
+                "attempt_id": aid_ok,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 1
+            }),
+        ),
         q_allow,
         q_fb,
-        ev("boot-hl", 4, t0, "activation_completed", json!({
-            "attempt_id": aid_ok,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 1,
-            "seq_end": 4
-        })),
+        ev(
+            "boot-hl",
+            4,
+            t0,
+            "activation_completed",
+            json!({
+                "attempt_id": aid_ok,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 1,
+                "seq_end": 4
+            }),
+        ),
     ])
     .await;
     s.drain().await;
 
     let w_ok = window_row(&s, aid_ok).await;
-    assert_eq!(w_ok["status"], "checked", "head-less bundles must skip, not mark unavailable: {w_ok}");
+    assert_eq!(
+        w_ok["status"], "checked",
+        "head-less bundles must skip, not mark unavailable: {w_ok}"
+    );
     assert_eq!(w_ok["checked_count"], 2, "{w_ok}");
     assert_eq!(w_ok["determined_count"], 2, "{w_ok}");
     assert_eq!(w_ok["false_blocks"], 1, "{w_ok}");
 
     // A head that IS named in `manifest.bundles` (`b1_t2`, uncached in `ReplayCaches`) whose
     // version row is missing from storage must still mark the window `unavailable`.
-    save(&s.c, "f-sec", "||bad.example^\n||other.example^\n||third.example^\n").await;
+    save(
+        &s.c,
+        "f-sec",
+        "||bad.example^\n||other.example^\n||third.example^\n",
+    )
+    .await;
     let b1_t2 = build(&s.c, "b1").await.unwrap();
     let (obj_t2, _) = publish_next(&s, &obj_t).await;
     let b1_t2_del = b1_t2.clone();
@@ -1431,23 +1677,45 @@ async fn headless_bundle_in_profile_and_scope_skips_as_no_match() {
         .await
         .unwrap();
     let aid_missing = "cc00000000000002";
-    let mut q_m = q_with(&s, "boot-hl", 12, t0, "p-headless", "ok.example", "allow", Value::Null, Some(aid_missing));
+    let mut q_m = q_with(
+        &s,
+        "boot-hl",
+        12,
+        t0,
+        "p-headless",
+        "ok.example",
+        "allow",
+        Value::Null,
+        Some(aid_missing),
+    );
     q_m["client_ip"] = json!("10.90.0.1");
     s.post(vec![
-        ev("boot-hl", 11, t0, "activation_started", json!({
-            "attempt_id": aid_missing,
-            "previous_object": obj_t,
-            "target_object": obj_t2,
-            "seq_start": 11
-        })),
+        ev(
+            "boot-hl",
+            11,
+            t0,
+            "activation_started",
+            json!({
+                "attempt_id": aid_missing,
+                "previous_object": obj_t,
+                "target_object": obj_t2,
+                "seq_start": 11
+            }),
+        ),
         q_m,
-        ev("boot-hl", 13, t0, "activation_completed", json!({
-            "attempt_id": aid_missing,
-            "previous_object": obj_t,
-            "target_object": obj_t2,
-            "seq_start": 11,
-            "seq_end": 13
-        })),
+        ev(
+            "boot-hl",
+            13,
+            t0,
+            "activation_completed",
+            json!({
+                "attempt_id": aid_missing,
+                "previous_object": obj_t,
+                "target_object": obj_t2,
+                "seq_start": 11,
+                "seq_end": 13
+            }),
+        ),
     ])
     .await;
     s.drain().await;
@@ -1547,7 +1815,17 @@ async fn ssd_less_and_not_loaded_verdict_sets_decide_from_live_lookup() {
         }])
     };
     // (a) SSD-less edge WITHOUT `not_loaded`: set holds Block, live uncached lookup says Clean -> Equal.
-    let mut q_live_clean = q_with(&s, "boot-nl", 2, q_at, "p-nl", "set-blocks.example", "allow", Value::Null, Some(aid));
+    let mut q_live_clean = q_with(
+        &s,
+        "boot-nl",
+        2,
+        q_at,
+        "p-nl",
+        "set-blocks.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     q_live_clean["lookups"] = lookup_item("clean", false, q_at);
     // (b) SSD-less edge WITHOUT `not_loaded`: set holds Clean, live uncached lookup says Block -> Equal.
     let mut q_live_block = q_with(
@@ -1564,7 +1842,17 @@ async fn ssd_less_and_not_loaded_verdict_sets_decide_from_live_lookup() {
     q_live_block["lookups"] = lookup_item("block", false, q_at);
     // (c) `versions.not_loaded.verdict_sets = ["q9"]` with older cached RAM Clean vs newer unloaded
     //     Block set -> set skipped, decided from logged RAM Clean -> Equal (no false allow).
-    let mut q_not_loaded_ram = q_with(&s, "boot-nl", 4, q_at, "p-nl", "set-blocks.example", "allow", Value::Null, Some(aid));
+    let mut q_not_loaded_ram = q_with(
+        &s,
+        "boot-nl",
+        4,
+        q_at,
+        "p-nl",
+        "set-blocks.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     q_not_loaded_ram["versions"]["not_loaded"] = json!({"verdict_sets": ["q9"]});
     q_not_loaded_ram["lookups"] = lookup_item("clean", true, older_at);
     // (d) `versions.not_loaded.verdict_sets = ["q9"]` with live uncached Block vs Clean set -> Equal.
@@ -1583,23 +1871,35 @@ async fn ssd_less_and_not_loaded_verdict_sets_decide_from_live_lookup() {
     q_not_loaded_live["lookups"] = lookup_item("block", false, q_at);
 
     s.post(vec![
-        ev("boot-nl", 1, q_at, "activation_started", json!({
-            "attempt_id": aid,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 1
-        })),
+        ev(
+            "boot-nl",
+            1,
+            q_at,
+            "activation_started",
+            json!({
+                "attempt_id": aid,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 1
+            }),
+        ),
         q_live_clean,
         q_live_block,
         q_not_loaded_ram,
         q_not_loaded_live,
-        ev("boot-nl", 6, q_at, "activation_completed", json!({
-            "attempt_id": aid,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 1,
-            "seq_end": 6
-        })),
+        ev(
+            "boot-nl",
+            6,
+            q_at,
+            "activation_completed",
+            json!({
+                "attempt_id": aid,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 1,
+                "seq_end": 6
+            }),
+        ),
     ])
     .await;
     s.drain().await;
@@ -1609,8 +1909,14 @@ async fn ssd_less_and_not_loaded_verdict_sets_decide_from_live_lookup() {
     assert_eq!(w["checked_count"], 4, "{w}");
     assert_eq!(w["determined_count"], 4, "{w}");
     assert_eq!(w["indeterminate_count"], 0, "{w}");
-    assert_eq!(w["false_blocks"], 0, "set-less live blocks must not raise false blocks: {w}");
-    assert_eq!(w["false_allows"], 0, "set-less live/RAM allows must not raise false allows: {w}");
+    assert_eq!(
+        w["false_blocks"], 0,
+        "set-less live blocks must not raise false blocks: {w}"
+    );
+    assert_eq!(
+        w["false_allows"], 0,
+        "set-less live/RAM allows must not raise false allows: {w}"
+    );
     assert!(alerts_of_kind(&s, "transition_false_block").await.is_empty());
     assert!(alerts_of_kind(&s, "transition_false_allow").await.is_empty());
 }

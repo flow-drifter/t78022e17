@@ -33,13 +33,12 @@ use serde_json::{Value, json};
 /// Published edge manifest snapshot: `(manifest_object_id, config_id)`.
 async fn publish_now(s: &Setup) -> (String, String) {
     s.c.state.edges.publisher.render(&s.c.state, None).await.unwrap();
-    let cur = s
-        .c
-        .state
-        .edges
-        .publisher
-        .current(&s.edge.id)
-        .expect("published manifest");
+    let cur =
+        s.c.state
+            .edges
+            .publisher
+            .current(&s.edge.id)
+            .expect("published manifest");
     (cur.id.clone(), cur.config_id.clone())
 }
 
@@ -159,7 +158,12 @@ async fn evidence_of(s: &Setup, alert_id: i64) -> Value {
 }
 
 async fn run_hook<H: RetentionHook>(s: &Setup, hook: &H) {
-    while hook.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&s.c.state))
+        .await
+        .unwrap()
+        == Step::More
+    {}
 }
 
 /// Inserts a live lookup verdict for `provider` and publishes a new verdict-set head, returning
@@ -258,8 +262,8 @@ async fn publish_verdict_set(s: &Setup, provider: &str, entries: &[(&str, Option
     .await
 }
 
-mod windows;
-mod unlogged_records;
-mod ordering;
-mod verdicts;
 mod bounds;
+mod ordering;
+mod unlogged_records;
+mod verdicts;
+mod windows;

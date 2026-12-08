@@ -51,7 +51,10 @@ async fn validate(c: &Core, draft: Value) -> Value {
 /// Check names from the firewall and redirect settings without saving a configuration.
 async fn post_names(c: &Core, edge: &str, names: &[&str]) -> reqwest::Response {
     client()
-        .post(format!("{}/api/ui/v1/edges/{edge}/interface-checks", c.base("http")))
+        .post(format!(
+            "{}/api/ui/v1/edges/{edge}/interface-checks",
+            c.base("http")
+        ))
         .header("cookie", c.cookie())
         .header("X-Picket-UI", "1")
         .json(&json!({"names": names}))
@@ -143,7 +146,10 @@ async fn an_edges_interfaces_show_in_its_status_with_their_freshness() {
     .await;
     assert!(eventually(|| async { status(&c, &a.id).await["heartbeat"].is_object() }).await);
     let v = status(&c, &a.id).await;
-    assert_eq!((v["interfaces"]["state"].as_str(), names(&v).len()), (Some("ok"), 2));
+    assert_eq!(
+        (v["interfaces"]["state"].as_str(), names(&v).len()),
+        (Some("ok"), 2)
+    );
 
     // A heartbeat that arrives before the next one is due to be stored still brings its report
     // (the edge sends a change once); the report never becomes part of the heartbeat core shows
@@ -160,7 +166,10 @@ async fn an_edges_interfaces_show_in_its_status_with_their_freshness() {
         "not stored yet: that heartbeat wasn't"
     );
     // The next stored heartbeat saves it, though it carries none itself.
-    c.state.edges.hub.set_heartbeat_interval(std::time::Duration::ZERO);
+    c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
     send(
         &mut ws,
         json!({"type": "heartbeat", "data": heartbeat("b1", Timestamp::now(), 3000, 3)}),
@@ -188,9 +197,7 @@ async fn an_edges_interfaces_show_in_its_status_with_their_freshness() {
     hb["interfaces"] = json!({"since": picket_api::time::format_micros(&Timestamp::now()), "available": false,
         "items": [iface("eth1", 4, &["10.0.0.2/30"])]});
     send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
-    assert!(
-        eventually(|| async { status(&c, &a.id).await["interfaces"]["state"] == "unavailable" }).await
-    );
+    assert!(eventually(|| async { status(&c, &a.id).await["interfaces"]["state"] == "unavailable" }).await);
     assert_eq!(names(&status(&c, &a.id).await), ["eth1"]);
 
     assert_eq!(
@@ -223,7 +230,9 @@ async fn a_report_is_bounded_and_never_ends_the_session() {
     let mut h = hello("b1");
     let addrs: Vec<String> = (0..40).map(|i| format!("10.1.{i}.1/24")).collect();
     let addrs: Vec<&str> = addrs.iter().map(String::as_str).collect();
-    let mut items: Vec<Value> = (0..300u32).map(|i| iface(&format!("v{i:03}"), i, &addrs)).collect();
+    let mut items: Vec<Value> = (0..300u32)
+        .map(|i| iface(&format!("v{i:03}"), i, &addrs))
+        .collect();
     items.push(json!({"name": "bad name\n", "index": 1, "kind": "x", "addresses": ["not an address"]}));
     h["interfaces"] = report(items);
     let (_ws, _) = a.session(h).await;
@@ -318,7 +327,11 @@ async fn a_listener_draft_is_checked_against_each_edge() {
         json!([{"code": "bind_not_permitted", "detail": "192.168.1.1:853"}])
     );
     // A draft assigned to no edge yet is checked against every edge (a picker's preview).
-    let v = validate(&c, json!({"id": "lan", "proto": "dns", "bind": "[::]:53", "interfaces": ["br0"]})).await;
+    let v = validate(
+        &c,
+        json!({"id": "lan", "proto": "dns", "bind": "[::]:53", "interfaces": ["br0"]}),
+    )
+    .await;
     assert_eq!(v["edges"].as_array().unwrap().len(), 2);
     // The check saved nothing, and a saved listener carries the same check in the edge's status.
     assert!(c.state.config.model().await.unwrap().listeners.is_empty());

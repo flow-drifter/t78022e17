@@ -291,7 +291,9 @@ async fn servers() -> (
     servers_for(QUEUE).await
 }
 
-async fn servers_for(queue_url: &'static str) -> (
+async fn servers_for(
+    queue_url: &'static str,
+) -> (
     TestServer,
     Arc<Mutex<Queue>>,
     Arc<Mutex<Option<CancellationToken>>>,
@@ -306,7 +308,10 @@ async fn servers_for(queue_url: &'static str) -> (
                 && let Some((reached, release)) = q2.lock().unwrap().hold_delete.take()
                 && let ReplyBody::Bytes(chunk) = reply.body
             {
-                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
                 let _ = reached.send(());
                 reply.body = ReplyBody::Gated { chunk, release };
             }
@@ -648,9 +653,14 @@ async fn socks_fixture(
             });
         }
         drop(listener);
-        while let Some(done) = tunnels.join_next().await { done.unwrap(); }
+        while let Some(done) = tunnels.join_next().await {
+            done.unwrap();
+        }
     });
-    (address, async move { stop.cancel(); server.await.unwrap(); })
+    (address, async move {
+        stop.cancel();
+        server.await.unwrap();
+    })
 }
 
 async fn save_config(c: &Core, method: Method, path: &str, body: &Value) {
@@ -664,7 +674,7 @@ async fn save_config(c: &Core, method: Method, path: &str, body: &Value) {
 }
 
 mod connect_proxy;
-mod receives;
-mod trigger_edits;
-mod schedule_writes;
 mod proxy_routes;
+mod receives;
+mod schedule_writes;
+mod trigger_edits;

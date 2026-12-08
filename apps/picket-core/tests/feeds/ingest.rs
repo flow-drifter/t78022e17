@@ -140,8 +140,7 @@ async fn strict_hostname_edit_preserves_import_only_rules_until_the_first_source
     let before = newest_run(&c, "seeded").await;
     merge(&c, imported_file).await;
     wait_until("the strict import", || async {
-        newest_run(&c, "seeded").await["id"] != before["id"]
-            && !c.state.feeds.is_busy("seeded")
+        newest_run(&c, "seeded").await["id"] != before["id"] && !c.state.feeds.is_busy("seeded")
     })
     .await;
     let c = restarted_with(c, &srv).await;
@@ -198,16 +197,31 @@ async fn strict_hostname_edit_preserves_import_only_rules_until_the_first_source
     .await;
     *response.lock().unwrap() = Reply::ok("fresh.com\nnext.com\n");
     check_now(&c, "seeded").await;
-    assert_eq!(open_keys(&c, "seeded"), ["dns:com.fresh", "dns:com.keep", "dns:com.next"]);
+    assert_eq!(
+        open_keys(&c, "seeded"),
+        ["dns:com.fresh", "dns:com.keep", "dns:com.next"]
+    );
     // Even when ordinary run and download history expires, recovery still needs the
     // last full replacement to verify entries from older segments.
-    c.state.db.write(move |db| {
-        db.execute("UPDATE feed_runs SET downloaded_at = '2000-01-01T00:00:00Z' WHERE id = ?1", [replacement_id])?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE feed_runs SET downloaded_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                [replacement_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     use picket_core::retention::RetentionHook;
     let retention = picket_core::feeds::retention::FeedRetention::of(&c.state);
-    while retention.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while retention
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     let retained = get_json(&c, &format!("/feeds/seeded/runs/{replacement_id}")).await;
     assert_eq!(retained["run"]["blob"], replacement_blob);
     let c = restarted_with(c, &srv).await;
@@ -219,7 +233,10 @@ async fn strict_hostname_edit_preserves_import_only_rules_until_the_first_source
         std::fs::remove_file(segment.path()).unwrap();
     }
     rebuild(&c).await;
-    assert_eq!(open_keys(&c, "seeded"), ["dns:com.fresh", "dns:com.keep", "dns:com.next"]);
+    assert_eq!(
+        open_keys(&c, "seeded"),
+        ["dns:com.fresh", "dns:com.keep", "dns:com.next"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -288,11 +305,15 @@ async fn replace_mode_diffs_and_change_ratio_hold() {
     assert_eq!(old["run"]["resolution"]["how"], "superseded");
     assert_eq!(old["run"]["resolution"]["run"], r["id"]);
     // #126: a superseded update is not accepted.
-    let resp = ui(&c, Method::POST, &format!("/feeds/list/runs/{}/accept", held["id"]))
-        .json(&json!({"blob": held["blob"]}))
-        .send()
-        .await
-        .unwrap();
+    let resp = ui(
+        &c,
+        Method::POST,
+        &format!("/feeds/list/runs/{}/accept", held["id"]),
+    )
+    .json(&json!({"blob": held["blob"]}))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let e: Value = resp.json().await.unwrap();
     assert_eq!(e["error"]["code"], "superseded", "{e}");
@@ -343,9 +364,7 @@ async fn held_run_confirmed_after_confirm_after() {
     let r = get_json(&c, &format!("/feeds/conf/runs/{}", held["id"])).await;
     assert_eq!(r["run"]["status"], "accepted", "{r}");
     assert!(
-        open_keys(&c, "conf")
-            .iter()
-            .all(|k| k.contains(":example.b")),
+        open_keys(&c, "conf").iter().all(|k| k.contains(":example.b")),
         "the held entries are applied"
     );
     assert_eq!(
@@ -383,7 +402,11 @@ async fn an_admin_accepts_the_held_update_reviewed() {
     let held = newest_run(&c, "acc").await;
     assert_eq!(held["status"], "held", "{held}");
     let p = get_json(&c, "/feeds/acc/status").await["pending_update"].clone();
-    assert_eq!((p["run"].clone(), p["status"].as_str()), (held["id"].clone(), Some("held")), "{p}");
+    assert_eq!(
+        (p["run"].clone(), p["status"].as_str()),
+        (held["id"].clone(), Some("held")),
+        "{p}"
+    );
     assert_eq!(p["gate"], "change_ratio");
     assert_eq!(p["blob"], held["blob"]);
     assert_eq!(p["next"]["kind"], "judged_again");
@@ -391,29 +414,66 @@ async fn an_admin_accepts_the_held_update_reviewed() {
     let earliest = picket_core::util::parse_ts(p["next"]["earliest"].as_str().unwrap()).unwrap();
     assert_eq!((earliest - since).as_secs(), 3600, "since + confirm_after");
     assert_eq!(p["actions"], json!(["accept", "discard", "check_now"]));
-    let dns = p["changes"].as_array().unwrap().iter().find(|t| t["rule_type"] == "dns").unwrap().clone();
-    assert_eq!((dns["added"].as_u64(), dns["removed"].as_u64(), dns["previous"].as_u64(), dns["limit"].as_u64()), (Some(50), Some(50), Some(50), Some(5)), "{p}");
+    let dns = p["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["rule_type"] == "dns")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (
+            dns["added"].as_u64(),
+            dns["removed"].as_u64(),
+            dns["previous"].as_u64(),
+            dns["limit"].as_u64()
+        ),
+        (Some(50), Some(50), Some(50), Some(5)),
+        "{p}"
+    );
     let alert = c.state.alerts.get_by_key("feed_held:acc").await.unwrap().unwrap();
-    assert_eq!(alert.details["pending_update"]["run"], held["id"], "the alert carries the same object");
+    assert_eq!(
+        alert.details["pending_update"]["run"], held["id"],
+        "the alert carries the same object"
+    );
 
     let path = format!("/feeds/acc/runs/{}/accept", held["id"]);
     let (st, e) = post(&c, &path, json!({"blob": "0000"})).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("superseded")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("superseded")),
+        "{e}"
+    );
     let (st, out) = post(&c, &path, json!({"blob": held["blob"]})).await;
     assert_eq!(st, StatusCode::OK, "{out}");
-    assert!(matches!(out["state"].as_str(), Some("queued" | "running")), "{out}");
+    assert!(
+        matches!(out["state"].as_str(), Some("queued" | "running")),
+        "{out}"
+    );
     wait_until("the accept", || async { !c.state.feeds.is_busy("acc") }).await;
     let r = get_json(&c, &format!("/feeds/acc/runs/{}", held["id"])).await["run"].clone();
     assert_eq!(r["status"], "accepted", "{r}");
     assert_eq!(r["source_run"], held["id"]);
-    assert_eq!((r["resolution"]["how"].as_str(), r["resolution"]["by"].as_str()), (Some("accepted"), Some("admin")));
-    assert!(open_keys(&c, "acc").iter().all(|k| k.contains(":example.b")), "the reviewed entries are applied");
-    assert_eq!(alert_state(&c, "feed_held:acc").await.as_deref(), Some("resolved"));
+    assert_eq!(
+        (r["resolution"]["how"].as_str(), r["resolution"]["by"].as_str()),
+        (Some("accepted"), Some("admin"))
+    );
+    assert!(
+        open_keys(&c, "acc").iter().all(|k| k.contains(":example.b")),
+        "the reviewed entries are applied"
+    );
+    assert_eq!(
+        alert_state(&c, "feed_held:acc").await.as_deref(),
+        Some("resolved")
+    );
     assert!(get_json(&c, "/feeds/acc/status").await["pending_update"].is_null());
     // A retried request: the outcome, not a conflict.
     let (st, again) = post(&c, &path, json!({"blob": held["blob"]})).await;
     assert_eq!(st, StatusCode::OK, "{again}");
-    assert_eq!((again["state"].as_str(), again["accepted_as"].clone()), (Some("accepted"), r["id"].clone()));
+    assert_eq!(
+        (again["state"].as_str(), again["accepted_as"].clone()),
+        (Some("accepted"), r["id"].clone())
+    );
 }
 
 /// #126: an accept that another gate rejects says so in the run's history and the pending
@@ -441,10 +501,15 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     c.state
         .db
         .write(move |db| {
-            let p: String = db.query_row("SELECT params_json FROM feed_runs WHERE id = ?1", [id], |r| r.get(0))?;
+            let p: String = db.query_row("SELECT params_json FROM feed_runs WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
             let mut p: Value = serde_json::from_str(&p)?;
             p["update_gates"]["reject_drop_ratio"] = json!(0.5);
-            db.execute("UPDATE feed_runs SET params_json = ?2 WHERE id = ?1", rusqlite::params![id, p.to_string()])?;
+            db.execute(
+                "UPDATE feed_runs SET params_json = ?2 WHERE id = ?1",
+                rusqlite::params![id, p.to_string()],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -458,16 +523,35 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!(st, StatusCode::OK, "{out}");
     wait_until("the accept", || async { !c.state.feeds.is_busy("rj") }).await;
     let r = get_json(&c, &format!("/feeds/rj/runs/{id}")).await["run"].clone();
-    assert_eq!((r["status"].as_str(), r["gate"].as_str()), (Some("rejected"), Some("drop")), "{r}");
-    assert_eq!((r["resolution"]["how"].as_str(), r["resolution"]["by"].as_str(), r["resolution"]["gate"].as_str()), (Some("rejected"), Some("admin"), Some("drop")));
+    assert_eq!(
+        (r["status"].as_str(), r["gate"].as_str()),
+        (Some("rejected"), Some("drop")),
+        "{r}"
+    );
+    assert_eq!(
+        (
+            r["resolution"]["how"].as_str(),
+            r["resolution"]["by"].as_str(),
+            r["resolution"]["gate"].as_str()
+        ),
+        (Some("rejected"), Some("admin"), Some("drop"))
+    );
     assert_eq!(open_keys(&c, "rj").len(), 200, "the feed keeps what it had");
     let p = get_json(&c, "/feeds/rj/status").await["pending_update"].clone();
-    assert_eq!((p["status"].as_str(), p["gate"].as_str()), (Some("rejected"), Some("drop")), "{p}");
+    assert_eq!(
+        (p["status"].as_str(), p["gate"].as_str()),
+        (Some("rejected"), Some("drop")),
+        "{p}"
+    );
     assert_eq!(p["last_judged"]["by"], "admin");
     assert_eq!(p["actions"], json!(["discard", "check_now"]));
     // Retried: the outcome. Never forced through.
     let (st, again) = post(&c, &path, json!({"blob": held["blob"]})).await;
-    assert_eq!((st, again["state"].as_str(), again["gate"].as_str()), (StatusCode::OK, Some("rejected"), Some("drop")), "{again}");
+    assert_eq!(
+        (st, again["state"].as_str(), again["gate"].as_str()),
+        (StatusCode::OK, Some("rejected"), Some("drop")),
+        "{again}"
+    );
     // Discard: the wait ends, the alert resolves; retried, the same row.
     let (st, row) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
     assert_eq!(st, StatusCode::OK, "{row}");
@@ -476,14 +560,22 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!(alert_state(&c, "feed_held:rj").await.as_deref(), Some("resolved"));
     let (st, again) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
     assert_eq!(
-        (st, again["error"]["code"].as_str(), again["resolution"]["how"].as_str()),
+        (
+            st,
+            again["error"]["code"].as_str(),
+            again["resolution"]["how"].as_str()
+        ),
         (StatusCode::OK, None, Some("discarded")),
         "a retried discard: {again}"
     );
     // A discarded update waits for nothing: accepting it is `409 not_waiting`, never "a gate
     // judged the content".
     let (st, e) = post(&c, &path, json!({"blob": held["blob"]})).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("not_waiting")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("not_waiting")),
+        "{e}"
+    );
     // So is a held update once discarded (gate `discarded`).
     *body.lock().unwrap() = format!("{}{}", names("a", 200), names("b", 50));
     check_now(&c, "rj").await;
@@ -491,9 +583,22 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!(held["status"], "held", "{held}");
     let id = held["id"].as_i64().unwrap();
     let (st, row) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
-    assert_eq!((st, row["gate"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
-    let (st, e) = post(&c, &format!("/feeds/rj/runs/{id}/accept"), json!({"blob": held["blob"]})).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("not_waiting")), "{e}");
+    assert_eq!(
+        (st, row["gate"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{row}"
+    );
+    let (st, e) = post(
+        &c,
+        &format!("/feeds/rj/runs/{id}/accept"),
+        json!({"blob": held["blob"]}),
+    )
+    .await;
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("not_waiting")),
+        "{e}"
+    );
 }
 
 /// A list server for the #115 discard tests: answers its body at once or, while `hold` names a
@@ -644,26 +749,50 @@ async fn a_retried_discard_answers_while_a_run_holds_the_feed() {
     let release = hold_check(&c, &h, "rd").await;
     let before = discard_effects(&c, "rd").await;
     let (st, e) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
-    assert_eq!(discard_effects(&c, "rd").await, before, "a busy discard writes nothing");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
+    assert_eq!(
+        discard_effects(&c, "rd").await,
+        before,
+        "a busy discard writes nothing"
+    );
     release_check(&c, &h, release, "rd").await;
     let run = get_json(&c, &format!("/feeds/rd/runs/{id}")).await["run"].clone();
-    assert_eq!((run["status"].as_str(), &run["resolution"]), (Some("held"), &Value::Null), "{run}");
+    assert_eq!(
+        (run["status"].as_str(), &run["resolution"]),
+        (Some("held"), &Value::Null),
+        "{run}"
+    );
 
     let (st, first) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, first["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{first}");
+    assert_eq!(
+        (st, first["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{first}"
+    );
     assert_eq!(alert_state(&c, "feed_held:rd").await.as_deref(), Some("resolved"));
 
     let release = hold_check(&c, &h, "rd").await;
     let committed = discard_effects(&c, "rd").await;
     let (st, again) = post(&c, &path, Value::Null).await;
     assert_eq!(
-        (st, again["error"]["code"].as_str(), again["resolution"]["how"].as_str()),
+        (
+            st,
+            again["error"]["code"].as_str(),
+            again["resolution"]["how"].as_str()
+        ),
         (StatusCode::OK, None, Some("discarded")),
         "a retried discard while the feed is busy: {again}"
     );
     assert_eq!(again, first, "the row the discard saved");
-    assert_eq!(discard_effects(&c, "rd").await, committed, "a retried discard writes nothing");
+    assert_eq!(
+        discard_effects(&c, "rd").await,
+        committed,
+        "a retried discard writes nothing"
+    );
     assert!(c.state.feeds.is_busy("rd"), "the held check still holds the feed");
     release_check(&c, &h, release, "rd").await;
 }
@@ -682,17 +811,74 @@ async fn a_busy_discard_answers_only_a_discarded_run_of_its_feed() {
     let release = hold_check(&c, &h, "rd").await;
     let first = held + 1000;
     let resolution = |how: &str, run: i64| {
-        json!({"how": how, "by": "admin", "run": run, "gate": null, "at": "2026-12-06T00:00:00.000000Z"}).to_string()
+        json!({"how": how, "by": "admin", "run": run, "gate": null, "at": "2026-12-06T00:00:00.000000Z"})
+            .to_string()
     };
     // (id, feed, status, gate, error, parse_json, resolution_json) as SQL; the ids above any run.
     let rows: Vec<(i64, &str, &str, &str, &str, &str, String)> = vec![
-        (first, "zz", "rejected", "'discarded'", "NULL", "CAST(x'ff' AS TEXT)", format!("'{}'", resolution("discarded", first))),
-        (first + 1, "rd", "held", "'change'", "NULL", "CAST(x'ff' AS TEXT)", "NULL".into()),
-        (first + 2, "rd", "rejected", "'change'", "NULL", "NULL", "'{'".into()),
-        (first + 3, "rd", "rejected", "'change'", "NULL", "NULL", "CAST(x'ff' AS TEXT)".into()),
-        (first + 4, "rd", "rejected", "'drop'", "NULL", "NULL", format!("'{}'", resolution("rejected", first + 4))),
-        (first + 5, "rd", "failed", "NULL", "'the download failed'", "NULL", "NULL".into()),
-        (first + 6, "rd", "rejected", "'discarded'", "NULL", "NULL", format!("'{}'", resolution("discarded", first + 6))),
+        (
+            first,
+            "zz",
+            "rejected",
+            "'discarded'",
+            "NULL",
+            "CAST(x'ff' AS TEXT)",
+            format!("'{}'", resolution("discarded", first)),
+        ),
+        (
+            first + 1,
+            "rd",
+            "held",
+            "'change'",
+            "NULL",
+            "CAST(x'ff' AS TEXT)",
+            "NULL".into(),
+        ),
+        (
+            first + 2,
+            "rd",
+            "rejected",
+            "'change'",
+            "NULL",
+            "NULL",
+            "'{'".into(),
+        ),
+        (
+            first + 3,
+            "rd",
+            "rejected",
+            "'change'",
+            "NULL",
+            "NULL",
+            "CAST(x'ff' AS TEXT)".into(),
+        ),
+        (
+            first + 4,
+            "rd",
+            "rejected",
+            "'drop'",
+            "NULL",
+            "NULL",
+            format!("'{}'", resolution("rejected", first + 4)),
+        ),
+        (
+            first + 5,
+            "rd",
+            "failed",
+            "NULL",
+            "'the download failed'",
+            "NULL",
+            "NULL".into(),
+        ),
+        (
+            first + 6,
+            "rd",
+            "rejected",
+            "'discarded'",
+            "NULL",
+            "NULL",
+            format!("'{}'", resolution("discarded", first + 6)),
+        ),
     ];
     let sql: Vec<String> = rows
         .iter()
@@ -725,7 +911,11 @@ async fn a_busy_discard_answers_only_a_discarded_run_of_its_feed() {
     ];
     for (run, what) in cases {
         let (st, e) = post(&c, &format!("/feeds/rd/runs/{run}/discard"), Value::Null).await;
-        assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{what}: {e}");
+        assert_eq!(
+            (st, e["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("busy")),
+            "{what}: {e}"
+        );
     }
     // A run of this feed a discard resolved: its row.
     let (st, row) = post(&c, &format!("/feeds/rd/runs/{}/discard", first + 6), Value::Null).await;
@@ -782,24 +972,40 @@ async fn an_overlapping_discard_before_the_commit_is_busy() {
         })
         .await;
         let (st, e) = post(&c, &path, Value::Null).await;
-        assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+        assert_eq!(
+            (st, e["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("busy")),
+            "{e}"
+        );
         assert_eq!(discard_effects(&c, "rd").await, before, "nothing committed yet");
         release.send(()).unwrap();
     };
     let ((st, row), ()) = tokio::join!(first, overlap);
     writer.await.unwrap().unwrap();
-    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+    assert_eq!(
+        (st, row["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{row}"
+    );
     feed_free(&c, "rd").await;
     let committed = discard_effects(&c, "rd").await;
     let (st, again) = post(&c, &path, Value::Null).await;
     assert_eq!((st, &again), (StatusCode::OK, &row), "a retry after the commit");
-    assert_eq!(discard_effects(&c, "rd").await, committed, "a retry writes nothing");
+    assert_eq!(
+        discard_effects(&c, "rd").await,
+        committed,
+        "a retry writes nothing"
+    );
     let changes: Vec<String> = serde_json::from_str::<Vec<Value>>(committed["alert"][3].as_str().unwrap())
         .unwrap()
         .iter()
         .map(|c| c[0].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(changes.iter().filter(|c| *c == "resolved").count(), 1, "{changes:?}");
+    assert_eq!(
+        changes.iter().filter(|c| *c == "resolved").count(),
+        1,
+        "{changes:?}"
+    );
 }
 
 /// #115: a busy discard answers only a discard of the feed's current life. A feed deleted after
@@ -813,17 +1019,23 @@ async fn a_busy_discard_never_answers_a_deleted_feeds_run() {
     let id = held_update(&c, &h, "rd").await;
     let path = format!("/feeds/rd/runs/{id}/discard");
     let (st, first) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, first["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{first}");
+    assert_eq!(
+        (st, first["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{first}"
+    );
     feed_free(&c, "rd").await;
     let gate = Arc::new(tokio::sync::Notify::new());
     let g = gate.clone();
-    c.state
-        .scheduler
-        .heavy
-        .submit_fn("test", "block", picket_core::scheduler::Priority::P0, move || async move {
+    c.state.scheduler.heavy.submit_fn(
+        "test",
+        "block",
+        picket_core::scheduler::Priority::P0,
+        move || async move {
             g.notified().await;
             Ok(())
-        });
+        },
+    );
     wait_until("the heavy lane held", || async {
         c.state.scheduler.heavy.stats().running.as_deref() == Some("test:block")
     })
@@ -832,22 +1044,43 @@ async fn a_busy_discard_never_answers_a_deleted_feeds_run() {
         let r = ui(&c, Method::DELETE, p).json(&json!({})).send().await.unwrap();
         assert!(r.status().is_success(), "{p}: {}", r.text().await.unwrap());
     }
-    create_feed(&c, json!({"id": "rd", "name": "Again", "provider": "manual", "format": "plain"})).await;
-    wait_until("the purge to keep the id busy", || async { c.state.feeds.is_busy("rd") }).await;
+    create_feed(
+        &c,
+        json!({"id": "rd", "name": "Again", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    wait_until("the purge to keep the id busy", || async {
+        c.state.feeds.is_busy("rd")
+    })
+    .await;
     let (old, purges): (i64, i64) = c
         .state
         .db
         .read(move |db| {
             Ok::<_, anyhow::Error>((
-                db.query_row("SELECT count(*) FROM feed_runs WHERE id = ?1 AND feed_id = 'rd'", [id], |r| r.get(0))?,
-                db.query_row("SELECT count(*) FROM feed_purges WHERE feed_id = 'rd'", [], |r| r.get(0))?,
+                db.query_row(
+                    "SELECT count(*) FROM feed_runs WHERE id = ?1 AND feed_id = 'rd'",
+                    [id],
+                    |r| r.get(0),
+                )?,
+                db.query_row("SELECT count(*) FROM feed_purges WHERE feed_id = 'rd'", [], |r| {
+                    r.get(0)
+                })?,
             ))
         })
         .await
         .unwrap();
-    assert_eq!((old, purges), (1, 1), "the deleted feed's run is still under its id, its purge waiting");
+    assert_eq!(
+        (old, purges),
+        (1, 1),
+        "the deleted feed's run is still under its id, its purge waiting"
+    );
     let (st, e) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
     gate.notify_one();
 }
 
@@ -882,12 +1115,26 @@ async fn a_busy_retry_answers_a_discard_only_while_it_stands() {
     .await;
     let release = hold_check(&c, &h, "rd").await;
     let (st, e) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
     release_check(&c, &h, release, "rd").await;
     let (st, again) = post(&c, &path, Value::Null).await;
     assert_eq!(
-        (st, again["status"].as_str(), again["gate"].as_str(), again["resolution"]["how"].as_str()),
-        (StatusCode::OK, Some("rejected"), Some("discarded"), Some("discarded")),
+        (
+            st,
+            again["status"].as_str(),
+            again["gate"].as_str(),
+            again["resolution"]["how"].as_str()
+        ),
+        (
+            StatusCode::OK,
+            Some("rejected"),
+            Some("discarded"),
+            Some("discarded")
+        ),
         "discarded again: {again}"
     );
 }
@@ -916,10 +1163,18 @@ async fn a_busy_discard_whose_lookup_fails_is_busy() {
     rename("feed_runs", "feed_runs_away").await;
     let (st, e) = post(&c, &path, Value::Null).await;
     rename("feed_runs_away", "feed_runs").await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
     release_check(&c, &h, release, "rd").await;
     let (st, row) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+    assert_eq!(
+        (st, row["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{row}"
+    );
 }
 
 /// #115: a busy discard never waits for a reader of the core database: with every reader taken
@@ -961,14 +1216,22 @@ async fn a_busy_discard_never_waits_for_a_reader() {
     let (st, e) = tokio::time::timeout(std::time::Duration::from_secs(10), post(&c, &path, Value::Null))
         .await
         .expect("the busy answer doesn't wait for a reader");
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
     drop(held);
     for r in readers {
         r.await.unwrap().unwrap();
     }
     release_check(&c, &h, release, "rd").await;
     let (st, row) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+    assert_eq!(
+        (st, row["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{row}"
+    );
 }
 
 /// #126: a rejected update is not accepted by hand.
@@ -990,8 +1253,17 @@ async fn a_rejected_update_is_not_overridable() {
     check_now(&c, "no").await;
     let r = newest_run(&c, "no").await;
     assert_eq!(r["gate"], "drop", "{r}");
-    let (st, e) = post(&c, &format!("/feeds/no/runs/{}/accept", r["id"]), json!({"blob": r["blob"]})).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_overridable")), "{e}");
+    let (st, e) = post(
+        &c,
+        &format!("/feeds/no/runs/{}/accept", r["id"]),
+        json!({"blob": r["blob"]}),
+    )
+    .await;
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("not_overridable")),
+        "{e}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1019,7 +1291,10 @@ async fn an_extreme_drop_is_rejected_not_held() {
     );
     assert_eq!(open_keys(&c, "drop").len(), 200);
     assert_eq!(alert_state(&c, "feed_held:drop").await.as_deref(), Some("open"));
-    assert_eq!(get_json(&c, "/feeds/drop/status").await["pending_update"]["status"], "rejected");
+    assert_eq!(
+        get_json(&c, "/feeds/drop/status").await["pending_update"]["status"],
+        "rejected"
+    );
 
     // Turning the gate off judges the rejected run again: the change-ratio gate holds it.
     let mut off = def.clone();
@@ -1069,10 +1344,7 @@ async fn reject_gates_parse_errors_and_entry_counts() {
         (Some("rejected"), Some("parse_errors")),
         "{r}"
     );
-    assert!(
-        open_keys(&c, "bad").is_empty(),
-        "a rejected run is never applied"
-    );
+    assert!(open_keys(&c, "bad").is_empty(), "a rejected run is never applied");
     assert!(!r["parse"]["error_samples"].as_array().unwrap().is_empty());
     assert_eq!(alert_state(&c, "feed_held:bad").await.as_deref(), Some("open"));
     // The provider's last moved on: the same file isn't run again.
@@ -1319,8 +1591,7 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     wait_until("manual-block's run", || async {
-        open_keys(&c, "manual-block")
-            .contains(&"dns:example.clicked".to_string())
+        open_keys(&c, "manual-block").contains(&"dns:example.clicked".to_string())
     })
     .await;
     let r = ui(&c, Method::POST, "/feeds/manual-allow/file/lines")
@@ -1330,8 +1601,7 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     wait_until("manual-allow's run", || async {
-        open_keys(&c, "manual-allow")
-            .contains(&"dns:example.allowed".to_string())
+        open_keys(&c, "manual-allow").contains(&"dns:example.allowed".to_string())
     })
     .await;
     // A script appending to a hosts feed (no file yet, no trailing newline issues).
@@ -1357,15 +1627,14 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
         "a newline first when the file lacks one"
     );
     // System feeds stay: lookup-exclude and canaries were pre-loaded and ingested at start.
-    wait_until("canaries' run", || async {
-        open_keys(&c, "canaries").len() == 3
-    })
-    .await;
+    wait_until("canaries' run", || async { open_keys(&c, "canaries").len() == 3 }).await;
 }
 
 async fn put_file(c: &Core, feed: &str, content: &str, base: Option<&str>) -> reqwest::Response {
     ui(c, Method::PUT, &format!("/feeds/{feed}/file"))
-        .base_version(base).header("content-type", "text/plain").body(content.to_string())
+        .base_version(base)
+        .header("content-type", "text/plain")
+        .body(content.to_string())
         .send()
         .await
         .unwrap()
@@ -1422,7 +1691,13 @@ async fn a_file_save_is_the_file_as_it_is() {
     };
     let cap = 1024 * 1024;
     for (ct, enc, body, status, says) in [
-        (Some("text/plain"), None, b"a.example\nb\xe9.example\n".to_vec(), 422, "line 2 isn't UTF-8"),
+        (
+            Some("text/plain"),
+            None,
+            b"a.example\nb\xe9.example\n".to_vec(),
+            422,
+            "line 2 isn't UTF-8",
+        ),
         (
             Some("text/plain; charset=utf-8"),
             None,
@@ -1430,13 +1705,37 @@ async fn a_file_save_is_the_file_as_it_is() {
             422,
             "feed export",
         ),
-        (Some("application/json"), None, b"x.example\n".to_vec(), 415, "the file itself"),
-        (Some("application/x-www-form-urlencoded"), None, b"x.example".to_vec(), 415, "the file itself"),
-        (Some("text/plain; charset=iso-8859-1"), None, b"x.example\n".to_vec(), 415, "UTF-8"),
+        (
+            Some("application/json"),
+            None,
+            b"x.example\n".to_vec(),
+            415,
+            "the file itself",
+        ),
+        (
+            Some("application/x-www-form-urlencoded"),
+            None,
+            b"x.example".to_vec(),
+            415,
+            "the file itself",
+        ),
+        (
+            Some("text/plain; charset=iso-8859-1"),
+            None,
+            b"x.example\n".to_vec(),
+            415,
+            "UTF-8",
+        ),
         (None, None, b"x.example\n".to_vec(), 415, "text/plain"),
         (Some("text/plain"), None, vec![b'x'; cap + 1], 413, "cap"),
         // Small on the wire, past the cap decompressed.
-        (Some("text/plain"), Some("gzip"), gzip(&vec![b'a'; 2 * cap]), 413, "cap"),
+        (
+            Some("text/plain"),
+            Some("gzip"),
+            gzip(&vec![b'a'; 2 * cap]),
+            413,
+            "cap",
+        ),
         (Some("text/plain"), Some("br"), b"x".to_vec(), 415, "br"),
     ] {
         let r = put(ct, enc, body, Some(v1.clone())).await.unwrap();
@@ -1451,19 +1750,25 @@ async fn a_file_save_is_the_file_as_it_is() {
     for i in 0..cap / 64 {
         full.extend_from_slice(format!("h{i:054}.example\n").as_bytes());
     }
-    let r = put(Some("text/plain"), None, full.clone(), Some(v1.clone())).await.unwrap();
+    let r = put(Some("text/plain"), None, full.clone(), Some(v1.clone()))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     let v2 = r.json::<Value>().await.unwrap()["version"]
         .as_str()
         .unwrap()
         .to_string();
     assert_eq!(get_json(&c, "/feeds/raw/file").await["size"], cap);
-    let r = put(Some("text/plain"), Some("gzip"), gzip(&full), Some(v2)).await.unwrap();
+    let r = put(Some("text/plain"), Some("gzip"), gzip(&full), Some(v2))
+        .await
+        .unwrap();
     assert_eq!(r.json::<Value>().await.unwrap()["changed"], false);
     // A stale version is refused before the body is read: a body that never ends still gets its
     // 409 at once (not the body deadline's 408).
     let never_ends = reqwest::Body::wrap_stream(futures_util::StreamExt::chain(
-        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"a.example\n"))]),
+        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+            b"a.example\n",
+        ))]),
         futures_util::stream::pending(),
     ));
     let r = tokio::time::timeout(
@@ -1515,7 +1820,11 @@ async fn a_write_across_a_deletion_or_re_creation_publishes_nothing() {
                 Arc::strong_count(l) == 3
             })
             .await;
-            let r = ui(&c, Method::DELETE, "/feeds/g").json(&json!({})).send().await.unwrap();
+            let r = ui(&c, Method::DELETE, "/feeds/g")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
             assert!(r.status().is_success(), "{case}: {}", r.text().await.unwrap());
             if again {
                 create_feed(&c, feed.clone()).await;
@@ -1525,7 +1834,11 @@ async fn a_write_across_a_deletion_or_re_creation_publishes_nothing() {
         let (r, ()) = tokio::join!(write, race);
         let st = r.status();
         let body = r.text().await.unwrap();
-        let want = if again { StatusCode::CONFLICT } else { StatusCode::NOT_FOUND };
+        let want = if again {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::NOT_FOUND
+        };
         assert_eq!(st, want, "{case}: {body}");
         assert_eq!(
             count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", "g").await,
@@ -1540,8 +1853,16 @@ async fn a_write_across_a_deletion_or_re_creation_publishes_nothing() {
         wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
         if again {
             let r = ui(&c, Method::GET, "/feeds/g/file").send().await.unwrap();
-            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{case}: the new feed has no file");
-            let r = ui(&c, Method::DELETE, "/feeds/g").json(&json!({})).send().await.unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::NOT_FOUND,
+                "{case}: the new feed has no file"
+            );
+            let r = ui(&c, Method::DELETE, "/feeds/g")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
             assert!(r.status().is_success(), "{case}: {}", r.text().await.unwrap());
         }
     }
@@ -1609,7 +1930,10 @@ async fn write_while(
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
             let parts = futures_util::stream::unfold(rx, |mut rx| async move {
                 let part = rx.recv().await?;
-                Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())), rx))
+                Some((
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())),
+                    rx,
+                ))
             });
             tx.send(a).unwrap();
             let send = req.body(reqwest::Body::wrap_stream(parts)).send();
@@ -1648,7 +1972,11 @@ async fn a_write_that_changes_nothing_is_still_bound_to_its_feed() {
         delete_feed(&c, "stale").await;
     })
     .await;
-    assert_eq!((st, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("not_found")), "{v}");
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found")),
+        "{v}"
+    );
 
     create_feed(&c, feed("none")).await;
     save_ok(&c, "none", text, None).await;
@@ -1657,7 +1985,11 @@ async fn a_write_that_changes_nothing_is_still_bound_to_its_feed() {
         delete_feed(&c, "none").await;
     })
     .await;
-    assert_eq!((st, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("not_found")), "{v}");
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found")),
+        "{v}"
+    );
     for id in ["stale", "none"] {
         assert_eq!(
             count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", id).await,
@@ -1680,7 +2012,11 @@ async fn a_write_that_changes_nothing_is_still_bound_to_its_feed() {
         *saved.lock().unwrap() = Some(at);
     })
     .await;
-    assert_eq!((st, &v["error"]["code"]), (StatusCode::CONFLICT, &json!("conflict")), "{v}");
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("conflict")),
+        "{v}"
+    );
     let file = get_json(&c, "/feeds/again/file").await;
     assert_eq!(file["version"], v1.as_str());
     assert_eq!(
@@ -1699,7 +2035,12 @@ async fn a_write_that_changes_nothing_is_still_bound_to_its_feed() {
 async fn a_write_is_published_only_while_its_feed_takes_it() {
     let c = core_with(None, None).await;
     for during in [During::Body, During::Lock] {
-        for (append, edit) in [(true, "misp-warninglist"), (true, "plain"), (false, "hosts"), (false, "plain")] {
+        for (append, edit) in [
+            (true, "misp-warninglist"),
+            (true, "plain"),
+            (false, "hosts"),
+            (false, "plain"),
+        ] {
             let ok = edit == "plain";
             let id = format!("{}-{edit}-{during:?}", if append { "lines" } else { "import" }).to_lowercase();
             create_feed(
@@ -1731,17 +2072,30 @@ async fn a_write_is_published_only_while_its_feed_takes_it() {
             if ok {
                 assert_eq!(st, StatusCode::OK, "{id}: {v}");
                 assert_ne!(file["version"], v1.as_str(), "{id}");
-                assert!(file["content"].as_str().unwrap().contains("b.example"), "{id}: {file}");
+                assert!(
+                    file["content"].as_str().unwrap().contains("b.example"),
+                    "{id}: {file}"
+                );
             } else {
-                assert_eq!((st, &v["error"]["code"]), (StatusCode::CONFLICT, &json!("conflict")), "{id}: {v}");
-                assert!(v["error"]["message"].as_str().unwrap().contains("edited"), "{id}: {v}");
-                assert_eq!((&file["version"], &file["content"]), (&json!(v1), &json!("a.example\n")), "{id}");
+                assert_eq!(
+                    (st, &v["error"]["code"]),
+                    (StatusCode::CONFLICT, &json!("conflict")),
+                    "{id}: {v}"
+                );
+                assert!(
+                    v["error"]["message"].as_str().unwrap().contains("edited"),
+                    "{id}: {v}"
+                );
+                assert_eq!(
+                    (&file["version"], &file["content"]),
+                    (&json!(v1), &json!("a.example\n")),
+                    "{id}"
+                );
             }
             wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
         }
     }
 }
-
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_feed_saves_appends_and_limits() {
@@ -1761,10 +2115,7 @@ async fn manual_feed_saves_appends_and_limits() {
         runs(&c, "mine").await == 1 && !c.state.feeds.is_busy("mine")
     })
     .await;
-    assert_eq!(
-        open_keys(&c, "mine"),
-        vec!["dns:example.one", "ip:10.1.0.0/16"]
-    );
+    assert_eq!(open_keys(&c, "mine"), vec!["dns:example.one", "ip:10.1.0.0/16"]);
     // A stale base_version: 409, nothing changes.
     let r = put_file(&c, "mine", "x.example\n", None).await;
     assert_eq!(r.status(), StatusCode::CONFLICT);
@@ -1792,10 +2143,7 @@ async fn manual_feed_saves_appends_and_limits() {
         runs(&c, "mine").await == 2 && !c.state.feeds.is_busy("mine")
     })
     .await;
-    assert!(
-        open_keys(&c, "mine")
-            .contains(&"dns:example.two".to_string())
-    );
+    assert!(open_keys(&c, "mine").contains(&"dns:example.two".to_string()));
     let file = get_json(&c, "/feeds/mine/file").await;
     assert_eq!(
         file["content"],
@@ -1881,7 +2229,10 @@ async fn manual_misp_file_writes_do_not_need_the_applied_import_type() {
         .await
         .unwrap();
 
-    for path in ["/feeds/provider-wl/import?mode=replace", "/feeds/wl/import?format=hosts"] {
+    for path in [
+        "/feeds/provider-wl/import?mode=replace",
+        "/feeds/wl/import?format=hosts",
+    ] {
         let refused = ui(&c, Method::POST, path)
             .header("content-type", "text/plain")
             .body("entry.example")
@@ -1902,7 +2253,10 @@ async fn manual_misp_file_writes_do_not_need_the_applied_import_type() {
     c.state
         .db
         .write(|db| {
-            db.execute("UPDATE manual_files SET version = CAST(x'80' AS TEXT) WHERE feed_id = 'wl'", [])?;
+            db.execute(
+                "UPDATE manual_files SET version = CAST(x'80' AS TEXT) WHERE feed_id = 'wl'",
+                [],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -1928,10 +2282,7 @@ async fn misp_warninglist_and_adblock_types() {
         put_file(&c, "wl", &list.to_string(), None).await.status(),
         StatusCode::OK
     );
-    wait_until("the warninglist run", || async {
-        open_keys(&c, "wl").len() == 2
-    })
-    .await;
+    wait_until("the warninglist run", || async { open_keys(&c, "wl").len() == 2 }).await;
     create_feed(
         &c,
         json!({"id": "ab", "name": "AB", "provider": "manual", "format": "adblock", "modes": {"browser": {"mode": "replace"}}}),
@@ -1948,10 +2299,7 @@ async fn misp_warninglist_and_adblock_types() {
         .status(),
         StatusCode::OK
     );
-    wait_until("the adblock run", || async {
-        open_keys(&c, "ab").len() == 3
-    })
-    .await;
+    wait_until("the adblock run", || async { open_keys(&c, "ab").len() == 3 }).await;
     let keys = open_keys(&c, "ab");
     assert!(
         keys.iter().any(|k| k.starts_with("browser:")) && keys.iter().any(|k| k.starts_with("ip:")),
@@ -2414,7 +2762,10 @@ async fn presets_install_and_restore() {
         .await
         .unwrap();
     assert_eq!(r["feeds"], json!(["firehol"]), "{r}");
-    assert_eq!(r["bundle_added"], true, "the restored feed joins the bundle again: {r}");
+    assert_eq!(
+        r["bundle_added"], true,
+        "the restored feed joins the bundle again: {r}"
+    );
     assert!(in_block_common(&c, "firehol").await);
     assert_eq!(
         get_json(&c, "/feed-providers/firehol").await["exclude"],
@@ -2626,18 +2977,26 @@ async fn preset_install_refuses_a_provider_of_another_source() {
     // The admin's own GitHub provider named `hagezi`, of an unrelated repository, excluding a
     // file the preset selects.
     let r = ui(&c, Method::POST, "/feed-providers")
-        .json(&json!({"id": "hagezi", "name": "Mine", "module": "github", "enabled": false,
+        .json(
+            &json!({"id": "hagezi", "name": "Mine", "module": "github", "enabled": false,
                       "config": {"owner": "someone", "repo": "lists"},
                       "files": [{"match": "mine.txt", "feed": {"format": "plain", "category": "mixed"}}],
-                      "exclude": ["adblock/tif.txt"]}))
+                      "exclude": ["adblock/tif.txt"]}),
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     for (config, why) in [
-        (json!({"owner": "someone", "repo": "lists"}), "another owner and repository"),
+        (
+            json!({"owner": "someone", "repo": "lists"}),
+            "another owner and repository",
+        ),
         (json!({"owner": "hagezi", "repo": "lists"}), "another repository"),
-        (json!({"owner": "someone", "repo": "dns-blocklists"}), "another owner"),
+        (
+            json!({"owner": "someone", "repo": "dns-blocklists"}),
+            "another owner",
+        ),
         (
             json!({"owner": "hagezi", "repo": "dns-blocklists", "branch": "release"}),
             "an explicit branch, not the default the preset follows",
@@ -2651,7 +3010,11 @@ async fn preset_install_refuses_a_provider_of_another_source() {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK, "{why}: {}", r.text().await.unwrap());
-        assert_eq!(installed(get_json(&c, "/feed-presets").await, "hagezi"), false, "{why}");
+        assert_eq!(
+            installed(get_json(&c, "/feed-presets").await, "hagezi"),
+            false,
+            "{why}"
+        );
         let before = snapshot().await;
         let (status, body) = try_install("hagezi").await;
         assert_eq!(status, StatusCode::CONFLICT, "{why}: {body}");
@@ -2660,7 +3023,11 @@ async fn preset_install_refuses_a_provider_of_another_source() {
             msg.contains("another source") && msg.contains("delete it first") && msg.contains("keep it"),
             "{why}: {msg}"
         );
-        assert_eq!(snapshot().await, before, "{why}: a refused install changes nothing");
+        assert_eq!(
+            snapshot().await,
+            before,
+            "{why}: a refused install changes nothing"
+        );
     }
     // The preset's source in another spelling (GitHub names are case-insensitive) is the
     // preset, installed; a reinstall brings back its files and keeps the admin's name, files
@@ -2692,15 +3059,20 @@ async fn preset_install_refuses_a_provider_of_another_source() {
     // http: another URL under the preset's provider id is refused; the same canonical URL (host
     // case, the scheme's default port spelled out) is the preset.
     let r = ui(&c, Method::POST, "/feed-providers")
-        .json(&json!({"id": "firehol", "name": "Mine", "module": "http", "enabled": false,
-                      "config": {"url": "https://lists.example/firehol_level2.netset"}}))
+        .json(
+            &json!({"id": "firehol", "name": "Mine", "module": "http", "enabled": false,
+                      "config": {"url": "https://lists.example/firehol_level2.netset"}}),
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     let feeds_before = get_json(&c, "/feeds").await;
     let bundle_before = get_json(&c, "/bundles/block-common").await;
-    assert_eq!(installed(get_json(&c, "/feed-presets").await, "firehol-level1"), false);
+    assert_eq!(
+        installed(get_json(&c, "/feed-presets").await, "firehol-level1"),
+        false
+    );
     let (status, body) = try_install("firehol-level1").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(get_json(&c, "/feeds").await, feeds_before);
@@ -2713,7 +3085,10 @@ async fn preset_install_refuses_a_provider_of_another_source() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
-    assert_eq!(installed(get_json(&c, "/feed-presets").await, "firehol-level1"), true);
+    assert_eq!(
+        installed(get_json(&c, "/feed-presets").await, "firehol-level1"),
+        true
+    );
     let (status, body) = try_install("firehol-level1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(get_json(&c, "/feed-providers/firehol").await["name"], "Mine");
@@ -2803,7 +3178,11 @@ async fn a_failed_or_interrupted_run_leaves_no_partial_applied_set() {
     while !job.applied() {
         assert_eq!(job.step().await.unwrap(), picket_core::scheduler::Step::More);
     }
-    assert_eq!(snapshot(), before, "a run publishes nothing before its final transaction");
+    assert_eq!(
+        snapshot(),
+        before,
+        "a run publishes nothing before its final transaction"
+    );
     // A crash: nothing runs the job's guard; the next start forgets the open run.
     std::mem::forget(job);
     let n = picket_core::feeds::store::forget_open_runs(&c.state.db)
@@ -2982,7 +3361,12 @@ async fn retention_keeps_what_bundle_versions_need() {
         .await
         .unwrap();
     let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
-    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     let closed = common::feeds::closed_entries(&c, "r");
     assert_eq!(closed, 1, "a.example is needed to replay run 1");
     assert_eq!(runs(&c, "r").await, 2, "run 1 is recorded by a bundle version");
@@ -2995,7 +3379,12 @@ async fn retention_keeps_what_bundle_versions_need() {
         })
         .await
         .unwrap();
-    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     assert_eq!(common::feeds::closed_entries(&c, "r"), 0);
     assert_eq!(
         runs(&c, "r").await,
@@ -3067,7 +3456,12 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
     };
     let pass = || async {
         let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
-        while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+        while hook
+            .step(&picket_core::retention::RetentionCx::of(&c.state))
+            .await
+            .unwrap()
+            == picket_core::scheduler::Step::More
+        {}
     };
     assert_eq!(kept().await, [true; 5]);
     // A feed file is stored gzip, under its text's hash.
@@ -3075,10 +3469,18 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
     assert!(!picket_core::blobs::path(&dir, &blobs[4]).unwrap().exists());
 
     pass().await;
-    assert_eq!(kept().await, [false, false, true, true, true], "the head's and two before it");
+    assert_eq!(
+        kept().await,
+        [false, false, true, true, true],
+        "the head's and two before it"
+    );
     assert_eq!(runs(&c, "k").await, 5);
     assert_eq!(
-        sql_i64(&c, "SELECT count(*) FROM feed_runs WHERE feed_id = 'k' AND blob IS NULL").await,
+        sql_i64(
+            &c,
+            "SELECT count(*) FROM feed_runs WHERE feed_id = 'k' AND blob IS NULL"
+        )
+        .await,
         2
     );
 
@@ -3116,8 +3518,16 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
         .await
         .unwrap();
     pass().await;
-    assert_eq!(kept().await, [false, false, false, false, true], "the head's stays whatever its age");
-    assert_eq!(runs(&c, "k").await, 5, "the runs are kept for retention.feed_runs");
+    assert_eq!(
+        kept().await,
+        [false, false, false, false, true],
+        "the head's stays whatever its age"
+    );
+    assert_eq!(
+        runs(&c, "k").await,
+        5,
+        "the runs are kept for retention.feed_runs"
+    );
     // The file reads back, and the feed re-ingests from it.
     assert_eq!(get_json(&c, "/feeds/k/file").await["content"], "a5.example\n");
     update_feed(
@@ -3131,7 +3541,10 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
     })
     .await;
     let last = newest_run(&c, "k").await;
-    assert_eq!((&last["status"], &last["kind"]), (&json!("accepted"), &json!("reingest")));
+    assert_eq!(
+        (&last["status"], &last["kind"]),
+        (&json!("accepted"), &json!("reingest"))
+    );
     assert_eq!(open_keys(&c, "k").len(), 1);
 }
 
@@ -3179,11 +3592,7 @@ async fn a_newer_run_within_the_held_runs_limit_confirms_it() {
     let r = newest_run(&c, "nh").await;
     assert_eq!(r["status"], "accepted", "{r}");
     assert_eq!(open_keys(&c, "nh").len(), 50);
-    assert!(
-        open_keys(&c, "nh")
-            .iter()
-            .all(|k| !k.contains(":example.a"))
-    );
+    assert!(open_keys(&c, "nh").iter().all(|k| !k.contains(":example.a")));
     assert_eq!(alert_state(&c, "feed_held:nh").await.as_deref(), Some("resolved"));
 }
 
@@ -3389,7 +3798,11 @@ async fn a_github_preset_joins_its_bundle_once_listed() {
         provider_feed_ids(&c, "hagezi").len() == 3 && !c.state.feeds.is_checking("hagezi")
     })
     .await;
-    assert_eq!(bundled(&c, "hagezi").await, feeds, "the new file's feed isn't bundled");
+    assert_eq!(
+        bundled(&c, "hagezi").await,
+        feeds,
+        "the new file's feed isn't bundled"
+    );
     // The admin takes one preset feed out of the bundle: it stays out through later listings.
     let mut b = get_json(&c, "/bundles/block-common").await;
     b["feeds"]
@@ -3468,7 +3881,11 @@ async fn github_presets_complete_or_say_why_not() {
     assert_eq!(sql_i64(&c, "SELECT count(*) FROM preset_pending").await, 0);
     repo.lock().unwrap().down = true;
     let (st, v) = install_preset(&c, "adguard-dns-filter").await;
-    assert_eq!((st, v["pending"]["state"].clone()), (StatusCode::OK, json!("waiting")), "{v}");
+    assert_eq!(
+        (st, v["pending"]["state"].clone()),
+        (StatusCode::OK, json!("waiting")),
+        "{v}"
+    );
     let mut p = get_json(&c, "/feed-providers/adguard").await;
     p["config"] = json!({"owner": "someone", "repo": "else"});
     let r = ui(&c, Method::PUT, "/feed-providers/adguard")
@@ -3494,7 +3911,11 @@ async fn github_presets_complete_or_say_why_not() {
     // The bundle gone before the listing (a stand-in bundle, deleted): nothing attached.
     repo.lock().unwrap().down = true;
     let (st, v) = install_preset(&c, "oisd-big").await;
-    assert_eq!((st, v["pending"]["state"].clone()), (StatusCode::OK, json!("waiting")), "{v}");
+    assert_eq!(
+        (st, v["pending"]["state"].clone()),
+        (StatusCode::OK, json!("waiting")),
+        "{v}"
+    );
     c.state
         .db
         .write(|db| {
@@ -3526,11 +3947,19 @@ async fn github_presets_complete_or_say_why_not() {
     // The bundle deleted, and one made again with its id, before the listing: the intent ends
     // with the deletion, so nothing joins the new bundle.
     let bundle = |id: &str| json!({"id": id, "name": "Stand-in", "purpose": "block", "feeds": []});
-    let r = ui(&c, Method::POST, "/bundles").json(&bundle("standin")).send().await.unwrap();
+    let r = ui(&c, Method::POST, "/bundles")
+        .json(&bundle("standin"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     repo.lock().unwrap().down = true;
     let (st, v) = install_preset(&c, "oisd-big").await;
-    assert_eq!((st, v["pending"]["state"].clone()), (StatusCode::OK, json!("waiting")), "{v}");
+    assert_eq!(
+        (st, v["pending"]["state"].clone()),
+        (StatusCode::OK, json!("waiting")),
+        "{v}"
+    );
     c.state
         .db
         .write(|db| {
@@ -3542,10 +3971,18 @@ async fn github_presets_complete_or_say_why_not() {
         })
         .await
         .unwrap();
-    let r = ui(&c, Method::DELETE, "/bundles/standin").json(&json!({})).send().await.unwrap();
+    let r = ui(&c, Method::DELETE, "/bundles/standin")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     assert_eq!(preset_pending(&c, "oisd-big").await["state"], "bundle_missing");
-    let r = ui(&c, Method::POST, "/bundles").json(&bundle("standin")).send().await.unwrap();
+    let r = ui(&c, Method::POST, "/bundles")
+        .json(&bundle("standin"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     repo.lock().unwrap().down = false;
     // The install started a check while the repository was down: a check asked for now would
@@ -3690,8 +4127,7 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
     )
     .await;
     wait_until("re-gate settled", || async {
-        newest_run(&c, "sg").await["resolution"]["by"] == "gates_changed"
-            && !c.state.feeds.is_busy("sg")
+        newest_run(&c, "sg").await["resolution"]["by"] == "gates_changed" && !c.state.feeds.is_busy("sg")
     })
     .await;
     *body.lock().unwrap() = "dup.example\n".repeat(25);

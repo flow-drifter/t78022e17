@@ -269,7 +269,12 @@ async fn broad_browser_rules_reach_the_lists() {
         json!({"id": "bl", "name": "bl", "feeds": [{"feed": "bf"}]}),
     )
     .await;
-    let broad = ["$removeparam=utm_source", "$image,third-party", "*$third-party", "@@*$script"];
+    let broad = [
+        "$removeparam=utm_source",
+        "$image,third-party",
+        "*$third-party",
+        "@@*$script",
+    ];
     save(
         &c,
         "bf",
@@ -297,7 +302,11 @@ async fn broad_browser_rules_reach_the_lists() {
     let p = parse("bf").await;
     assert_eq!(p["entries"]["browser"], 5, "{p}");
     assert_eq!(p["warnings"], json!({"TooWide": 1}), "only the DNS `*`: {p}");
-    assert_eq!(p["notices"], json!({"BroadBrowser": 4, "UndelegatedTld": 1}), "{p}");
+    assert_eq!(
+        p["notices"],
+        json!({"BroadBrowser": 4, "UndelegatedTld": 1}),
+        "{p}"
+    );
     assert_eq!(p["notice_samples"][0]["text"], broad[0], "{p}");
     assert_eq!(p["notice_samples"][0]["line_no"], 1, "{p}");
     build(&c, "bl").await;
@@ -465,8 +474,14 @@ async fn a_damaged_key_set_prunes_nothing_from_a_profile_list() {
         served(&c, "/lists/profiles/default.txt").await
     };
     let whole = |text: &str| {
-        assert!(text.contains("||allowed.example/x.js\n"), "DNS allows the name: {text}");
-        assert!(!text.contains("||blocked.example/y.js"), "DNS blocks the name: {text}");
+        assert!(
+            text.contains("||allowed.example/x.js\n"),
+            "DNS allows the name: {text}"
+        );
+        assert!(
+            !text.contains("||blocked.example/y.js"),
+            "DNS blocks the name: {text}"
+        );
     };
     whole(&pruned().await);
     let reg = c.state.keys.registry().clone();
@@ -475,10 +490,16 @@ async fn a_damaged_key_set_prunes_nothing_from_a_profile_list() {
     // A start found the set damaged: no files, and its full build fails for now.
     c.state.compiler.fail_next_build("al", "held by the test");
     let mut events = c.state.compiler.events();
-    reg.install(reg.assemble("al", None, Vec::new(), None, None, Default::default()).unwrap());
+    reg.install(
+        reg.assemble("al", None, Vec::new(), None, None, Default::default())
+            .unwrap(),
+    );
     reg.mark_damaged("al", "a test found a file missing");
     let e = common::wait::next_build(&c, &mut events, "al").await;
-    assert!(matches!(e, picket_core::compiler::BuildEvent::Failed { .. }), "{e:?}");
+    assert!(
+        matches!(e, picket_core::compiler::BuildEvent::Failed { .. }),
+        "{e:?}"
+    );
     let text = pruned().await;
     assert!(text.contains("||allowed.example/x.js\n"), "no files: {text}");
     assert!(text.contains("||blocked.example/y.js\n"), "no files: {text}");
@@ -495,7 +516,10 @@ async fn a_damaged_key_set_prunes_nothing_from_a_profile_list() {
         picket_core::scheduler::Priority::P0,
     );
     let e = common::wait::next_build(&c, &mut events, "al").await;
-    assert!(matches!(e, picket_core::compiler::BuildEvent::Built { .. }), "{e:?}");
+    assert!(
+        matches!(e, picket_core::compiler::BuildEvent::Built { .. }),
+        "{e:?}"
+    );
     assert!(!reg.is_damaged("al"));
     whole(&pruned().await);
 
@@ -515,7 +539,10 @@ async fn a_damaged_key_set_prunes_nothing_from_a_profile_list() {
     assert!(text.contains("||allowed.example/x.js\n"), "unreadable: {text}");
     assert!(text.contains("||blocked.example/y.js\n"), "unreadable: {text}");
     let e = common::wait::next_build(&c, &mut events, "al").await;
-    assert!(matches!(e, picket_core::compiler::BuildEvent::Failed { .. }), "{e:?}");
+    assert!(
+        matches!(e, picket_core::compiler::BuildEvent::Failed { .. }),
+        "{e:?}"
+    );
 }
 
 /// Lists follow their triggers (review round 1, CP2, CP15; bundles.md §8 Builds) with no direct

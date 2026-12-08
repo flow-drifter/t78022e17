@@ -146,7 +146,13 @@ async fn the_tier_hold_follows_core_clock() {
     common::settled(&c).await;
     manual_feed(&c, "f", json!({})).await;
     save(&c, "f", "||a.example^\n").await;
-    put_entity(&c, "bundles", "b1", json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f"}]})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "b1",
+        json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
     build(&c, "b1").await.expect("b1 built");
     common::settled(&c).await;
 
@@ -183,7 +189,10 @@ async fn the_tier_hold_follows_core_clock() {
         .await
         .unwrap()
         .expect("the proposal is registered");
-    assert_eq!((row.status.as_str(), row.started_at), ("running", c.state.clock.now_ts()));
+    assert_eq!(
+        (row.status.as_str(), row.started_at),
+        ("running", c.state.clock.now_ts())
+    );
 
     let model = c.state.config.model().await.unwrap();
     let spec = Spec::of(model.bundles.get("b1").unwrap(), &model);

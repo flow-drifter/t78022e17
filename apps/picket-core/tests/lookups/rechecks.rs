@@ -235,7 +235,10 @@ async fn max_per_day_holds_for_concurrent_rechecks() {
         let hold = hold.clone();
         Box::pin(async move {
             hold.notified().await;
-            Ok(Answer { verdict: Verdict::Clean, detail: None })
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
         })
     });
     let s = Setup::new(
@@ -251,10 +254,10 @@ async fn max_per_day_holds_for_concurrent_rechecks() {
     b["ts"] = json!(old);
     let first = s.observe(a).await.pop().unwrap();
     let second = s.observe(b).await.pop().unwrap();
-    let (discarded, pending) = match futures_util::future::select(
-        Box::pin(first.wait()), Box::pin(second.wait())).await {
-        futures_util::future::Either::Left(pair) | futures_util::future::Either::Right(pair) => pair,
-    };
+    let (discarded, pending) =
+        match futures_util::future::select(Box::pin(first.wait()), Box::pin(second.wait())).await {
+            futures_util::future::Either::Left(pair) | futures_util::future::Either::Right(pair) => pair,
+        };
     assert_eq!(
         discarded.unwrap(),
         picket_core::queues::Completion::Dropped(picket_core::queues::DropReason::DailyLimit)
@@ -269,11 +272,19 @@ async fn max_per_day_holds_for_concurrent_rechecks() {
     );
     picket_core::metrics::outbox::flush(&s.c.state).await.unwrap();
     assert_eq!(
-        counter(&s.c, "queue_dropped", &[("queue", "lookup"), ("reason", "daily_limit")]),
+        counter(
+            &s.c,
+            "queue_dropped",
+            &[("queue", "lookup"), ("reason", "daily_limit")]
+        ),
         1.0
     );
     assert_eq!(
-        counter(&s.c, "queue_dropped", &[("queue", "lookup"), ("reason", "no_longer_applies")]),
+        counter(
+            &s.c,
+            "queue_dropped",
+            &[("queue", "lookup"), ("reason", "no_longer_applies")]
+        ),
         0.0
     );
     assert_eq!(
@@ -302,39 +313,78 @@ async fn retry_answer_after_rollback(lose_sync: bool) {
         json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
         by_name(),
     ).await;
-    let retry = s.c.state.analysis.pause_at(picket_core::logs::analysis::FailPoint::LookupCommitRetry);
-    s.c.state.db.write(|c| {
-        c.execute_batch("CREATE TEMP TRIGGER refuse_reconciliation BEFORE DELETE ON lookup_queue
-            BEGIN SELECT RAISE(ABORT, 'transient write failure'); END")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    let retry =
+        s.c.state
+            .analysis
+            .pause_at(picket_core::logs::analysis::FailPoint::LookupCommitRetry);
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER refuse_reconciliation BEFORE DELETE ON lookup_queue
+            BEGIN SELECT RAISE(ABORT, 'transient write failure'); END",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     let mut query = s.query("once.example.org");
     query["ts"] = json!(ts_at(Timestamp::now() - jiff::SignedDuration::from_secs(3)));
     let mut receipt = Box::pin(s.observe(query).await.pop().unwrap().wait());
-    tokio::time::timeout(Duration::from_secs(10), retry.reached.notified()).await.expect("the writer reached the rollback retry checkpoint");
+    tokio::time::timeout(Duration::from_secs(10), retry.reached.notified())
+        .await
+        .expect("the writer reached the rollback retry checkpoint");
     assert!(futures_util::poll!(&mut receipt).is_pending());
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 0);
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 1);
-    s.c.state.db.write(|c| {
-        c.execute_batch("DROP TRIGGER refuse_reconciliation")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch("DROP TRIGGER refuse_reconciliation")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     let discarded = lose_sync.then(|| {
         s.c.state.clock.pin(false);
-        s.c.state.analysis.pause_at(picket_core::logs::analysis::FailPoint::LookupDiscarded)
+        s.c.state
+            .analysis
+            .pause_at(picket_core::logs::analysis::FailPoint::LookupDiscarded)
     });
     retry.resume.notify_one();
     if let Some(discarded) = discarded {
-        tokio::time::timeout(Duration::from_secs(10), discarded.reached.notified()).await.expect("the retry discarded its answer");
+        tokio::time::timeout(Duration::from_secs(10), discarded.reached.notified())
+            .await
+            .expect("the retry discarded its answer");
         assert!(futures_util::poll!(&mut receipt).is_pending());
         assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 0);
-        assert_eq!(q::<i64>(&s.c, "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'").await, 0);
+        assert_eq!(
+            q::<i64>(
+                &s.c,
+                "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+            )
+            .await,
+            0
+        );
         s.c.state.clock.pin(true);
         discarded.resume.notify_one();
     }
-    assert_eq!(tokio::time::timeout(Duration::from_secs(10), receipt).await.expect("the committed retry published its receipt").unwrap(), picket_core::queues::Completion::Done);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), receipt)
+            .await
+            .expect("the committed retry published its receipt")
+            .unwrap(),
+        picket_core::queues::Completion::Done
+    );
     assert_eq!(s.module.calls(), 1 + u64::from(lose_sync));
-    assert_eq!(q::<i64>(&s.c, "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'").await, 1);
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+        )
+        .await,
+        1
+    );
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 1);
 }
@@ -353,26 +403,60 @@ async fn a_rolled_back_refund_releases_quota_before_the_next_call() {
     query["ts"] = json!(ts_at(Timestamp::now() - jiff::SignedDuration::from_secs(3)));
     let receipt = s.observe(query).await.pop().unwrap();
     let timeout = Duration::from_secs(10);
-    tokio::time::timeout(timeout, reserved.reached.notified()).await.expect("quota was reserved");
+    tokio::time::timeout(timeout, reserved.reached.notified())
+        .await
+        .expect("quota was reserved");
     s.c.state.clock.pin(false);
-    s.c.state.db.write(|c| {
-        c.execute_batch("CREATE TEMP TRIGGER refuse_refund BEFORE UPDATE ON lookup_recheck_days
-            WHEN NEW.count < OLD.count BEGIN SELECT RAISE(ABORT, 'transient refund failure'); END")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER refuse_refund BEFORE UPDATE ON lookup_recheck_days
+            WHEN NEW.count < OLD.count BEGIN SELECT RAISE(ABORT, 'transient refund failure'); END",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     reserved.resume.notify_one();
-    tokio::time::timeout(timeout, retry.reached.notified()).await.expect("the refund rolled back");
+    tokio::time::timeout(timeout, retry.reached.notified())
+        .await
+        .expect("the refund rolled back");
     assert_eq!(s.module.calls(), 0);
-    assert_eq!(q::<i64>(&s.c, "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'").await, 1);
-    s.c.state.db.write(|c| {
-        c.execute_batch("DROP TRIGGER refuse_refund")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+        )
+        .await,
+        1
+    );
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch("DROP TRIGGER refuse_refund")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     s.c.state.clock.pin(true);
     retry.resume.notify_one();
-    assert_eq!(tokio::time::timeout(timeout, receipt.wait()).await.expect("refunded capacity admitted the recheck").unwrap(), picket_core::queues::Completion::Done);
+    assert_eq!(
+        tokio::time::timeout(timeout, receipt.wait())
+            .await
+            .expect("refunded capacity admitted the recheck")
+            .unwrap(),
+        picket_core::queues::Completion::Done
+    );
     assert_eq!(s.module.calls(), 1);
-    assert_eq!(q::<i64>(&s.c, "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'").await, 1);
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+        )
+        .await,
+        1
+    );
 }
 
 /// U5 — core.md §7 Re-checks ("re-checks over max_per_day are dropped and counted"): the day's
@@ -407,7 +491,10 @@ async fn max_per_day_gives_back_a_rejected_call() {
     })
     .await;
     // The queue row is committed before the worker records its counters and releases the claim.
-    s.c.state.lookups.wait_released("q9", "rejected.example.org").await;
+    s.c.state
+        .lookups
+        .wait_released("q9", "rejected.example.org")
+        .await;
     assert_eq!(module.calls(), 2, "the re-check ran after the rejection");
     assert_eq!(
         counter(&s.c, "rechecks", &[("provider", "q9"), ("result", "run")]),

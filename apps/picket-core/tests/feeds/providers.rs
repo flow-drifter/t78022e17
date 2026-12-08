@@ -460,11 +460,20 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
     let feed_a = get_json(&c, &format!("/feeds/{a}")).await;
     for (url, feed) in [
         ("https://raw.githubusercontent.com/o/r/main/a.txt", None),
-        ("https://raw.githubusercontent.com/o/r/main/a.txt", Some(json!({"format": "adblock"}))),
-        ("https://github.com/o/r/blob/main/a.txt", Some(json!({"format": "hosts"}))),
+        (
+            "https://raw.githubusercontent.com/o/r/main/a.txt",
+            Some(json!({"format": "adblock"})),
+        ),
+        (
+            "https://github.com/o/r/blob/main/a.txt",
+            Some(json!({"format": "hosts"})),
+        ),
         ("https://cdn.jsdelivr.net/gh/o/r@latest/a.txt", None),
         ("https://raw.githubusercontent.com/o/r/main/lists/b.txt", None),
-        ("https://raw.githubusercontent.com/O/R/main/lists/b.txt", Some(json!({"format": "plain"}))),
+        (
+            "https://raw.githubusercontent.com/O/R/main/lists/b.txt",
+            Some(json!({"format": "plain"})),
+        ),
     ] {
         let mut body = json!({ "url": url });
         if let Some(f) = &feed {
@@ -483,7 +492,10 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
             (Some("or"), Some(false), Some(true), Some(want.as_str())),
             "{url} {feed:?}: {v}"
         );
-        assert!(v["outcome"]["feeds_added"].as_array().is_none_or(Vec::is_empty), "{v}");
+        assert!(
+            v["outcome"]["feeds_added"].as_array().is_none_or(Vec::is_empty),
+            "{v}"
+        );
         let now = get_json(&c, "/feed-providers/or").await;
         for k in ["files", "exclude", "config"] {
             assert_eq!(now[k], provider[k], "{url} {feed:?}: {k}");
@@ -500,8 +512,15 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
         json!({"url": "https://cdn.jsdelivr.net/gh/o/r@latest/a.txt"}),
     )
     .await;
-    assert_eq!((v["existing"].as_bool(), v["feed"].as_str()), (Some(true), Some(a.as_str())), "{v}");
-    assert!(v["notice"].as_str().is_some_and(|n| n.contains("12 hours")), "{v}");
+    assert_eq!(
+        (v["existing"].as_bool(), v["feed"].as_str()),
+        (Some(true), Some(a.as_str())),
+        "{v}"
+    );
+    assert!(
+        v["notice"].as_str().is_some_and(|n| n.contains("12 hours")),
+        "{v}"
+    );
     // A file the provider doesn't select yet: added, with the settings given.
     let (st, v) = post(
         &c,
@@ -509,7 +528,11 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
         json!({"url": "https://raw.githubusercontent.com/o/r/main/x.txt", "feed": {"format": "plain"}}),
     )
     .await;
-    assert_eq!((st, v["existing"].as_bool()), (StatusCode::OK, Some(false)), "{v}");
+    assert_eq!(
+        (st, v["existing"].as_bool()),
+        (StatusCode::OK, Some(false)),
+        "{v}"
+    );
     let p = get_json(&c, "/feed-providers/or").await;
     assert!(
         p["files"]
@@ -526,14 +549,21 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(get_json(&c, "/feed-providers/or").await["exclude"], json!(["a.txt"]));
+    assert_eq!(
+        get_json(&c, "/feed-providers/or").await["exclude"],
+        json!(["a.txt"])
+    );
     let (st, v) = post(
         &c,
         "/feed-providers-add-url",
         json!({"url": "https://raw.githubusercontent.com/o/r/main/a.txt", "feed": {"format": "plain"}}),
     )
     .await;
-    assert_eq!((st, v["existing"].as_bool()), (StatusCode::OK, Some(false)), "{v}");
+    assert_eq!(
+        (st, v["existing"].as_bool()),
+        (StatusCode::OK, Some(false)),
+        "{v}"
+    );
     assert_eq!(get_json(&c, "/feed-providers/or").await["exclude"], json!([]));
     // A second provider of the repository and branch (an overlap, warned about) with the file:
     // its feed is returned, and neither provider's selection changes.
@@ -563,12 +593,22 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(
-        (v["provider"].as_str(), v["existing"].as_bool(), v["feed"].as_str()),
+        (
+            v["provider"].as_str(),
+            v["existing"].as_bool(),
+            v["feed"].as_str()
+        ),
         (Some("or2"), Some(true), Some(y.as_str())),
         "{v}"
     );
-    assert_eq!(get_json(&c, "/feed-providers/or").await["files"], or_before["files"]);
-    assert_eq!(get_json(&c, "/feed-providers/or2").await["files"], or2_before["files"]);
+    assert_eq!(
+        get_json(&c, "/feed-providers/or").await["files"],
+        or_before["files"]
+    );
+    assert_eq!(
+        get_json(&c, "/feed-providers/or2").await["files"],
+        or2_before["files"]
+    );
     // Another branch is another provider.
     let (st, v) = post(
         &c,
@@ -583,14 +623,32 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
     );
     // An exact feed on an explicit branch needs no default-branch discovery, even when
     // another provider of this repository uses a different proxy.
-    let (st, _) = post(&c, "/proxies", json!({"id":"offline","name":"Offline","address":"127.0.0.1:1"})).await;
+    let (st, _) = post(
+        &c,
+        "/proxies",
+        json!({"id":"offline","name":"Offline","address":"127.0.0.1:1"}),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED);
     let mut pinned = or2_before;
     pinned["config"]["branch"] = json!("main");
     pinned["proxy"] = json!("offline");
     pinned["enabled"] = json!(false);
-    assert!(ui(&c, Method::PUT, "/feed-providers/or2").json(&pinned).send().await.unwrap().status().is_success());
-    let (st, result) = post(&c, "/feed-providers-add-url", json!({"url":"https://raw.githubusercontent.com/o/r/main/y.txt"})).await;
+    assert!(
+        ui(&c, Method::PUT, "/feed-providers/or2")
+            .json(&pinned)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let (st, result) = post(
+        &c,
+        "/feed-providers-add-url",
+        json!({"url":"https://raw.githubusercontent.com/o/r/main/y.txt"}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{result}");
     assert_eq!(result["feed"], y);
     assert_eq!(result["existing"], true);
@@ -768,10 +826,20 @@ async fn github_add_by_url_binds_discovery_and_save_to_the_same_direct_resolver(
         )
     };
     // Core's resolver names a shared upstream group (#11).
-    let (status, result) = post(&c, "/upstreams", json!({"id": "tmp-dot", "name": "tmp", "protocol": "dot",
-        "ip": "127.0.0.1", "port": 853, "tls_host": "resolver.example", "operator": "test"})).await;
+    let (status, result) = post(
+        &c,
+        "/upstreams",
+        json!({"id": "tmp-dot", "name": "tmp", "protocol": "dot",
+        "ip": "127.0.0.1", "port": 853, "tls_host": "resolver.example", "operator": "test"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{result}");
-    let (status, result) = post(&c, "/upstream-groups", json!({"id": "tmp", "name": "tmp", "upstreams": ["tmp-dot"]})).await;
+    let (status, result) = post(
+        &c,
+        "/upstream-groups",
+        json!({"id": "tmp", "name": "tmp", "upstreams": ["tmp-dot"]}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{result}");
     let temporary = json!({"group": "tmp"});
 
@@ -1928,7 +1996,8 @@ async fn fill_feeds(c: &Core, n: i64) {
                     enabled: false,
                     ..Default::default()
                 };
-                picket_core::config::store::write_feed(tx, &f).map_err(picket_core::error::CoreError::Other)?;
+                picket_core::config::store::write_feed(tx, &f)
+                    .map_err(picket_core::error::CoreError::Other)?;
                 picket_core::feeds::store::new_source_gen(tx, &f.id)
                     .map_err(|e| picket_core::error::CoreError::Other(e.into()))?;
             }
@@ -1984,7 +2053,13 @@ async fn auto_created_feeds_stay_within_the_feed_limit() {
         alert_state(&c, "feed_limit_reached:c").await.as_deref() == Some("open")
     })
     .await;
-    let a = c.state.alerts.get_by_key("feed_limit_reached:c").await.unwrap().unwrap();
+    let a = c
+        .state
+        .alerts
+        .get_by_key("feed_limit_reached:c")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (
             serde_json::to_value(a.alert_type).unwrap(),
@@ -1992,7 +2067,12 @@ async fn auto_created_feeds_stay_within_the_feed_limit() {
             a.kind.as_str(),
             a.feed_provider.as_deref()
         ),
-        (json!("operational"), json!("warning"), "feed_limit_reached", Some("c"))
+        (
+            json!("operational"),
+            json!("warning"),
+            "feed_limit_reached",
+            Some("c")
+        )
     );
     assert_eq!(
         (
@@ -2005,7 +2085,12 @@ async fn auto_created_feeds_stay_within_the_feed_limit() {
         "{}",
         a.details
     );
-    assert!(a.details["guidance"].as_str().unwrap().contains("Delete feeds you don't use"));
+    assert!(
+        a.details["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("Delete feeds you don't use")
+    );
     // It isn't the per-provider cap's alert.
     assert_eq!(alert_state(&c, "feed_added:provider:c").await, None);
     // A provider that lists files: a listing of three files with one slot freed creates one
@@ -2031,7 +2116,11 @@ async fn auto_created_feeds_stay_within_the_feed_limit() {
         .await
         .unwrap();
     // Freeing a slot (a filler deleted) gives it to the provider skipped first, in id order: c.
-    let r = ui(&c, Method::DELETE, "/feeds/filler-0").json(&json!({})).send().await.unwrap();
+    let r = ui(&c, Method::DELETE, "/feeds/filler-0")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     assert_eq!(feed_count(&c).await, LIMIT);
     assert_eq!(
@@ -2054,17 +2143,30 @@ async fn auto_created_feeds_stay_within_the_feed_limit() {
         alert_state(&c, "feed_limit_reached:hz").await.as_deref() == Some("open")
     })
     .await;
-    let a = c.state.alerts.get_by_key("feed_limit_reached:hz").await.unwrap().unwrap();
+    let a = c
+        .state
+        .alerts
+        .get_by_key("feed_limit_reached:hz")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(a.count, 1, "repeated checks don't raise it again");
     assert_eq!(a.details["skipped"], json!(3), "{}", a.details);
     assert_eq!(a.details["files"], json!(["1.txt", "2.txt", "3.txt"]));
     // Two slots freed: two of the three files get feeds, the warning's details follow.
     for f in ["filler-1", "filler-2"] {
-        let r = ui(&c, Method::DELETE, &format!("/feeds/{f}")).json(&json!({})).send().await.unwrap();
+        let r = ui(&c, Method::DELETE, &format!("/feeds/{f}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     }
     assert_eq!(feed_count(&c).await, LIMIT);
-    assert_eq!(q_i64(&c, "SELECT count(*) FROM feeds WHERE provider_id = ?1", "hz").await, 2);
+    assert_eq!(
+        q_i64(&c, "SELECT count(*) FROM feeds WHERE provider_id = ?1", "hz").await,
+        2
+    );
     wait_until("hz's warning updated", || async {
         c.state
             .alerts
@@ -2074,9 +2176,22 @@ async fn auto_created_feeds_stay_within_the_feed_limit() {
             .is_some_and(|a| a.details["skipped"] == json!(1) && a.count == 1)
     })
     .await;
-    assert_eq!(alert_state(&c, "feed_limit_reached:hz").await.as_deref(), Some("open"));
-    let a = c.state.alerts.get_by_key("feed_limit_reached:hz").await.unwrap().unwrap();
-    assert!(a.title.contains(": 1 selected files"), "the title follows: {}", a.title);
+    assert_eq!(
+        alert_state(&c, "feed_limit_reached:hz").await.as_deref(),
+        Some("open")
+    );
+    let a = c
+        .state
+        .alerts
+        .get_by_key("feed_limit_reached:hz")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        a.title.contains(": 1 selected files"),
+        "the title follows: {}",
+        a.title
+    );
     // A manual feed at the limit is refused as before.
     let (st, v) = post(
         &c,
@@ -2092,9 +2207,16 @@ async fn auto_created_feeds_stay_within_the_feed_limit() {
         alert_state(&c, "feed_limit_reached:d").await.as_deref() == Some("open")
     })
     .await;
-    assert_eq!(q_i64(&c, "SELECT count(*) FROM feeds WHERE ?1 = ?1", "").await, LIMIT);
+    assert_eq!(
+        q_i64(&c, "SELECT count(*) FROM feeds WHERE ?1 = ?1", "").await,
+        LIMIT
+    );
     // Room freed later still goes to d.
-    let r = ui(&c, Method::DELETE, "/feeds/filler-3").json(&json!({})).send().await.unwrap();
+    let r = ui(&c, Method::DELETE, "/feeds/filler-3")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     assert_eq!(
         q_i64(&c, "SELECT count(*) FROM feeds WHERE provider_id = ?1", "d").await,
@@ -2132,11 +2254,19 @@ async fn the_per_provider_cap_is_not_the_feed_limit() {
     let (st, v) = put(&c, "/feed-providers/hz", hz).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(
-        v["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "feed_cap"),
+        v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "feed_cap"),
         "{v}"
     );
     assert!(
-        !v["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "feed_limit"),
+        !v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "feed_limit"),
         "{v}"
     );
     wait_until("the cap alert", || async {
@@ -2163,8 +2293,14 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
             .unwrap()
     };
     assert_eq!(module("alphamountain_threat_1000")["formats"], json!(["plain"]));
-    assert_eq!(module("alphamountain_threat_1000")["default_feed"], json!({"format": "plain"}));
-    assert_eq!(module("http")["formats"], json!(["adblock", "hosts", "plain", "misp-warninglist"]));
+    assert_eq!(
+        module("alphamountain_threat_1000")["default_feed"],
+        json!({"format": "plain"})
+    );
+    assert_eq!(
+        module("http")["formats"],
+        json!(["adblock", "hosts", "plain", "misp-warninglist"])
+    );
     assert_eq!(module("http")["default_feed"], json!({"format": "adblock"}));
     assert_eq!(module("github")["default_feed"], json!({"format": "adblock"}));
 
@@ -2180,8 +2316,20 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
         }
     };
     for (id, module, config, file, format) in [
-        ("am", "alphamountain_threat_1000", json!({}), "community-threat-1000", "plain"),
-        ("hp", "http", json!({"url": "https://lists.example/hp.txt"}), "response", "adblock"),
+        (
+            "am",
+            "alphamountain_threat_1000",
+            json!({}),
+            "community-threat-1000",
+            "plain",
+        ),
+        (
+            "hp",
+            "http",
+            json!({"url": "https://lists.example/hp.txt"}),
+            "response",
+            "adblock",
+        ),
     ] {
         let (st, v) = post(
             &c,
@@ -2197,7 +2345,11 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
         let (st, v) = post(&c, &format!("/feed-providers/{id}/files"), json!({"file": file})).await;
         assert_eq!(st, StatusCode::OK, "{id}: {v}");
         assert_eq!(v["feeds_added"], json!([id]), "{v}");
-        assert_eq!(get_json(&c, &format!("/feeds/{id}")).await["format"], format, "{id}");
+        assert_eq!(
+            get_json(&c, &format!("/feeds/{id}")).await["format"],
+            format,
+            "{id}"
+        );
         // Settings without a format keep the module's.
         delete(id).await;
         let (st, v) = post(
@@ -2208,7 +2360,11 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
         .await;
         assert_eq!(st, StatusCode::OK, "{id}: {v}");
         let f = get_json(&c, &format!("/feeds/{id}")).await;
-        assert_eq!((f["format"].as_str(), f["category"].as_str()), (Some(format), Some("security")), "{f}");
+        assert_eq!(
+            (f["format"].as_str(), f["category"].as_str()),
+            (Some(format), Some("security")),
+            "{f}"
+        );
     }
     // An explicit format the module doesn't write is refused, and nothing changes.
     delete("am").await;
@@ -2273,13 +2429,29 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     assert_eq!(d["skipped"]["cap"], 4);
     assert_eq!(d["reviewed"], 0);
     let sk = get_json(&c, "/feed-providers/hz/skipped").await;
-    assert_eq!(sk["items"], json!([{"file": "e.txt", "reason": "provider_cap"}]), "{sk}");
+    assert_eq!(
+        sk["items"],
+        json!([{"file": "e.txt", "reason": "provider_cap"}]),
+        "{sk}"
+    );
     let status = get_json(&c, "/feed-providers/hz/status").await;
     assert_eq!(status["skipped"]["provider_cap"], 1, "{status}");
     let listing = get_json(&c, "/feed-providers/hz/listing").await;
-    let e = listing["items"].as_array().unwrap().iter().find(|f| f["file"] == "e.txt").unwrap().clone();
+    let e = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["file"] == "e.txt")
+        .unwrap()
+        .clone();
     assert_eq!(e["no_feed"], "provider_cap", "{listing}");
-    let a = listing["items"].as_array().unwrap().iter().find(|f| f["file"] == "a.txt").unwrap().clone();
+    let a = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["file"] == "a.txt")
+        .unwrap()
+        .clone();
     assert_eq!(a["no_feed"], Value::Null);
 
     // One review, a result per feed; an unknown feed fails alone.
@@ -2290,8 +2462,14 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["results"][0], json!({"feed": "hz-a", "ok": true, "code": null, "message": null}));
-    assert_eq!((v["results"][1]["ok"].as_bool(), v["results"][1]["code"].as_str()), (Some(false), Some("not_found")));
+    assert_eq!(
+        v["results"][0],
+        json!({"feed": "hz-a", "ok": true, "code": null, "message": null})
+    );
+    assert_eq!(
+        (v["results"][1]["ok"].as_bool(), v["results"][1]["code"].as_str()),
+        (Some(false), Some("not_found"))
+    );
     let (st, v) = post(
         &c,
         "/feed-providers/hz/discoveries/review",
@@ -2301,11 +2479,24 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["results"][0]["ok"], true, "{v}");
     let b = get_json(&c, "/bundles/block-common").await;
-    assert!(b["feeds"].as_array().unwrap().iter().any(|f| f["feed"] == "hz-b"), "{b}");
-    let (_, v) = post(&c, "/feed-providers/hz/discoveries/review", json!({"feeds": ["hz-c"], "action": "disable"})).await;
+    assert!(
+        b["feeds"].as_array().unwrap().iter().any(|f| f["feed"] == "hz-b"),
+        "{b}"
+    );
+    let (_, v) = post(
+        &c,
+        "/feed-providers/hz/discoveries/review",
+        json!({"feeds": ["hz-c"], "action": "disable"}),
+    )
+    .await;
     assert_eq!(v["results"][0]["ok"], true, "{v}");
     assert_eq!(get_json(&c, "/feeds/hz-c").await["enabled"], false);
-    let (_, v) = post(&c, "/feed-providers/hz/discoveries/review", json!({"feeds": ["hz-d"], "action": "delete"})).await;
+    let (_, v) = post(
+        &c,
+        "/feed-providers/hz/discoveries/review",
+        json!({"feeds": ["hz-d"], "action": "delete"}),
+    )
+    .await;
     assert_eq!(v["results"][0]["ok"], true, "{v}");
     let d = get_json(&c, "/feed-providers/hz/discoveries").await;
     assert_eq!(d["pending"], json!([]), "{d}");
@@ -2321,7 +2512,12 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     let d = get_json(&c, "/feed-providers/hz/discoveries").await;
     assert_eq!(d["pending"][0]["feed"], "hz-c", "{d}");
     assert_eq!(d["pending"][0]["reopened"], true);
-    let (st, _) = post(&c, "/feed-providers/hz/discoveries/review", json!({"feeds": [], "action": "keep"})).await;
+    let (st, _) = post(
+        &c,
+        "/feed-providers/hz/discoveries/review",
+        json!({"feeds": [], "action": "keep"}),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
@@ -2357,13 +2553,28 @@ async fn provider_activity_buckets_checks_updates_and_states() {
     let from = picket_api::time::format_micros(&(now - jiff::SignedDuration::from_hours(1)));
     let to = picket_api::time::format_micros(&(Timestamp::now() + jiff::SignedDuration::from_secs(5)));
     let enc = |s: &str| s.replace(':', "%3A").replace('+', "%2B");
-    let a = get_json(&c, &format!("/feed-providers/hz/activity?from={}&to={}", enc(&from), enc(&to))).await;
+    let a = get_json(
+        &c,
+        &format!("/feed-providers/hz/activity?from={}&to={}", enc(&from), enc(&to)),
+    )
+    .await;
     assert_eq!(a["range"]["step_s"], 60, "{a}");
-    let sum = |k: &str, f: &str| a[k].as_array().unwrap().iter().map(|b| b[f].as_u64().unwrap()).sum::<u64>();
+    let sum = |k: &str, f: &str| {
+        a[k].as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b[f].as_u64().unwrap())
+            .sum::<u64>()
+    };
     assert!(sum("checks", "ok") >= 1, "{a}");
     assert_eq!(sum("updates", "accepted"), 2, "one update per feed: {a}");
     assert_eq!(sum("updates", "added"), 2, "{a}");
-    let states: Vec<&str> = a["states"].as_array().unwrap().iter().filter_map(|s| s["state"].as_str()).collect();
+    let states: Vec<&str> = a["states"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["state"].as_str())
+        .collect();
     assert_eq!(states, vec!["not_created", "disabled"], "{a}");
     assert_eq!(a["feeds_at"], json!({"count": 2, "membership_complete": true}));
     let d = get_json(&c, "/feed-providers/hz/activity").await;

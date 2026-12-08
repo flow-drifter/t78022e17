@@ -28,7 +28,9 @@ async fn a_settings_write_from_a_stale_read_is_refused() {
         ui(&c, Method::PUT, &path).json(&body).send()
     };
     // From the current version: applied, with a new version.
-    let r = put(Some(&v1), json!({"alerts": {"feed_stale_days": 40}})).await.unwrap();
+    let r = put(Some(&v1), json!({"alerts": {"feed_stale_days": 40}}))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let v2 = r.json::<Value>().await.unwrap()["version"]
         .as_str()
@@ -36,7 +38,9 @@ async fn a_settings_write_from_a_stale_read_is_refused() {
         .to_string();
     assert_ne!(v1, v2);
     // A second tab still holding v1: refused, nothing changes.
-    let r = put(Some(&v1), json!({"alerts": {"feed_stale_days": 10}})).await.unwrap();
+    let r = put(Some(&v1), json!({"alerts": {"feed_stale_days": 10}}))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::CONFLICT);
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["error"]["code"], "settings_changed", "{body}");
@@ -52,10 +56,14 @@ async fn a_settings_write_from_a_stale_read_is_refused() {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.json::<Value>().await.unwrap()["version"], v2.as_str());
     // A write that changes nothing keeps the version; one without a base is unconditional.
-    let r = put(Some(&v2), json!({"alerts": {"feed_stale_days": 40}})).await.unwrap();
+    let r = put(Some(&v2), json!({"alerts": {"feed_stale_days": 40}}))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.json::<Value>().await.unwrap()["version"], v2.as_str());
-    let r = put(None, json!({"alerts": {"feed_stale_days": 12}})).await.unwrap();
+    let r = put(None, json!({"alerts": {"feed_stale_days": 12}}))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(c.state.settings().alerts.feed_stale_days, 12);
 }

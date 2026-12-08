@@ -59,7 +59,9 @@ impl Proxy {
             }
             connections.abort_all();
             while let Some(result) = connections.join_next().await {
-                if let Err(error) = result && error.is_panic() {
+                if let Err(error) = result
+                    && error.is_panic()
+                {
                     std::panic::resume_unwind(error.into_panic());
                 }
             }
@@ -447,7 +449,12 @@ async fn changing_one_providers_protocol_or_tls_identity_preserves_the_other_que
         .await;
         quiet(&c, id, "the first check and its ingest").await;
     }
-    let red_checks = || q_i64(&c, "SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'q'");
+    let red_checks = || {
+        q_i64(
+            &c,
+            "SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'q'",
+        )
+    };
     for (protocol, proxy) in [("http", &http), ("https", &https)] {
         let checked = red_checks().await;
         route["protocol"] = json!(protocol);
@@ -463,7 +470,10 @@ async fn changing_one_providers_protocol_or_tls_identity_preserves_the_other_que
         // The route change starts a check of its own over the new route. It has to be over
         // before the gate is cleared for the nudge below: ending after that, it would set the
         // provider's last check again and hold the nudge's check for `min_interval`.
-        wait_until("the route change's check", || async { red_checks().await > checked }).await;
+        wait_until("the route change's check", || async {
+            red_checks().await > checked
+        })
+        .await;
         quiet(&c, "q", "the route change's check and its ingest").await;
         c.state.feeds.clear_last_check("q");
         let receipt = {
@@ -536,7 +546,10 @@ async fn a_refused_or_dropped_connect_never_reaches_the_direct_destination() {
 
 /// A CA's DER as PEM, a trust store's text.
 fn pem_of(der: &[u8]) -> String {
-    format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", STANDARD.encode(der))
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        STANDARD.encode(der)
+    )
 }
 
 /// Decision record 0220: an HTTPS proxy's own certificate is checked against the proxy's trust
@@ -556,7 +569,9 @@ async fn proxy_and_destination_trust_stores_each_verify_only_their_own_hop() {
         mozilla_roots,
     };
     // (proxy hop, destination): whether each store adds the public roots (#73).
-    let send_with = |proxy_store: Option<&str>, destination_store: Option<&str>, (proxy_mozilla, destination_mozilla): (bool, bool)| {
+    let send_with = |proxy_store: Option<&str>,
+                     destination_store: Option<&str>,
+                     (proxy_mozilla, destination_mozilla): (bool, bool)| {
         let mut opts = direct.http_options();
         // Both CAs among the extra roots, which stand in for the public roots here: only a store
         // that replaces them keeps a hop from trusting both.
@@ -571,7 +586,10 @@ async fn proxy_and_destination_trust_stores_each_verify_only_their_own_hop() {
                 .unwrap(),
         );
         let http = Http::new(opts).unwrap();
-        async move { http.send(Req::get(format!("https://{LISTS}/list").parse().unwrap())).await }
+        async move {
+            http.send(Req::get(format!("https://{LISTS}/list").parse().unwrap()))
+                .await
+        }
     };
     let send = |proxy_store, destination_store| send_with(proxy_store, destination_store, (false, false));
     // Each store on its own hop.
@@ -580,28 +598,60 @@ async fn proxy_and_destination_trust_stores_each_verify_only_their_own_hop() {
     assert_eq!(proxy.tunnels.lock().unwrap().len(), 1);
     // Swapped: the proxy hop fails, so no tunnel is even asked for.
     assert!(send(Some(&destination_ca), Some(&proxy_ca)).await.is_err());
-    assert_eq!(proxy.tunnels.lock().unwrap().len(), 1, "no CONNECT past a refused proxy certificate");
+    assert_eq!(
+        proxy.tunnels.lock().unwrap().len(),
+        1,
+        "no CONNECT past a refused proxy certificate"
+    );
     // The proxy's CA never vouches for the destination...
     assert!(send(Some(&proxy_ca), Some(&proxy_ca)).await.is_err());
-    assert_eq!(proxy.tunnels.lock().unwrap().len(), 2, "the tunnel opened, the destination refused");
+    assert_eq!(
+        proxy.tunnels.lock().unwrap().len(),
+        2,
+        "the tunnel opened, the destination refused"
+    );
     // ... nor the destination's for the proxy.
     assert!(send(Some(&destination_ca), Some(&destination_ca)).await.is_err());
     assert_eq!(proxy.tunnels.lock().unwrap().len(), 2);
     // A destination store alone leaves the proxy hop on the public roots (and the extra roots).
-    assert!(send(None, Some(&destination_ca)).await.unwrap().status.is_success());
+    assert!(
+        send(None, Some(&destination_ca))
+            .await
+            .unwrap()
+            .status
+            .is_success()
+    );
     assert!(send(None, Some(&proxy_ca)).await.is_err());
     // #73: a store that adds to the public roots trusts them on its own hop only. Each store holds
     // the other hop's CA, so a hop succeeds only through the public (here: extra) roots.
     let tunnels = proxy.tunnels.lock().unwrap().len();
-    assert!(send_with(Some(&destination_ca), Some(&proxy_ca), (true, true)).await.unwrap().status.is_success());
+    assert!(
+        send_with(Some(&destination_ca), Some(&proxy_ca), (true, true))
+            .await
+            .unwrap()
+            .status
+            .is_success()
+    );
     assert_eq!(proxy.tunnels.lock().unwrap().len(), tunnels + 1);
     // The proxy's store adds them, the destination's doesn't: the tunnel opens, the destination
     // is refused.
-    assert!(send_with(Some(&destination_ca), Some(&proxy_ca), (true, false)).await.is_err());
+    assert!(
+        send_with(Some(&destination_ca), Some(&proxy_ca), (true, false))
+            .await
+            .is_err()
+    );
     assert_eq!(proxy.tunnels.lock().unwrap().len(), tunnels + 2);
     // The destination's adds them, the proxy's doesn't: refused at the proxy, no tunnel.
-    assert!(send_with(Some(&destination_ca), Some(&proxy_ca), (false, true)).await.is_err());
-    assert_eq!(proxy.tunnels.lock().unwrap().len(), tunnels + 2, "no CONNECT past a refused proxy certificate");
+    assert!(
+        send_with(Some(&destination_ca), Some(&proxy_ca), (false, true))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        proxy.tunnels.lock().unwrap().len(),
+        tunnels + 2,
+        "no CONNECT past a refused proxy certificate"
+    );
     // The proxy's own name as a destination is refused before anything connects.
     let mut opts = direct.http_options();
     opts.proxy = Some(
@@ -638,13 +688,24 @@ async fn a_proxy_and_its_provider_each_trust_their_own_store() {
         },
     )
     .await;
-    for (id, der) in [("proxy-ca", proxy.root.clone().unwrap()), ("lists-ca", server.root_der.clone())] {
-        save_config(&c, Method::POST, "/trust-stores", &json!({"id": id, "name": id, "pem": pem_of(&der)})).await;
+    for (id, der) in [
+        ("proxy-ca", proxy.root.clone().unwrap()),
+        ("lists-ca", server.root_der.clone()),
+    ] {
+        save_config(
+            &c,
+            Method::POST,
+            "/trust-stores",
+            &json!({"id": id, "name": id, "pem": pem_of(&der)}),
+        )
+        .await;
     }
     let relay = |store: &str| json!({"id":"relay","name":"Relay","protocol":"https","address":proxy.addr,"tls_server_name":NAME,"trust_store":store});
     save_config(&c, Method::POST, "/proxies", &relay("proxy-ca")).await;
-    let lists = |store: &str| json!({"id":"lists","name":"Lists","module":"http","proxy":"relay","trust_store":store,
-        "config":{"url":format!("https://{LISTS}/a.txt")},"files":[{"match":"response","feed":{"format":"plain"}}]});
+    let lists = |store: &str| {
+        json!({"id":"lists","name":"Lists","module":"http","proxy":"relay","trust_store":store,
+        "config":{"url":format!("https://{LISTS}/a.txt")},"files":[{"match":"response","feed":{"format":"plain"}}]})
+    };
     save_config(&c, Method::POST, "/feed-providers", &lists("lists-ca")).await;
     let count = |sql: &'static str| {
         let state = c.state.clone();
@@ -663,19 +724,35 @@ async fn a_proxy_and_its_provider_each_trust_their_own_store() {
     assert!(proxy.tunnels.lock().unwrap().contains(&format!("{LISTS}:443")));
     // "Used by" names the proxy as one of the store's users.
     let (_, refs) = common::bundles::get(&c, "/references?kind=trust_store&id=proxy-ca").await;
-    assert!(refs["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == "proxy" && u["id"] == "relay"), "{refs}");
+    assert!(
+        refs["used_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["kind"] == "proxy" && u["id"] == "relay"),
+        "{refs}"
+    );
     // Swapped: every check fails.
-    wait_until("the first checks settle", || async { !c.state.feeds.is_checking("lists") }).await;
-    let accepted = count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await;
-    save_config(&c, Method::PUT, "/proxies/relay", &relay("lists-ca")).await;
-    save_config(&c, Method::PUT, "/feed-providers/lists", &lists("proxy-ca")).await;
-    let failed = count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await;
-    check_provider(&c, "lists").await;
-    wait_until("the swapped stores' check fails", || async {
-        count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await > failed
+    wait_until("the first checks settle", || async {
+        !c.state.feeds.is_checking("lists")
     })
     .await;
-    wait_until("the swapped stores' checks settle", || async { !c.state.feeds.is_checking("lists") }).await;
+    let accepted =
+        count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await;
+    save_config(&c, Method::PUT, "/proxies/relay", &relay("lists-ca")).await;
+    save_config(&c, Method::PUT, "/feed-providers/lists", &lists("proxy-ca")).await;
+    let failed =
+        count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await;
+    check_provider(&c, "lists").await;
+    wait_until("the swapped stores' check fails", || async {
+        count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await
+            > failed
+    })
+    .await;
+    wait_until("the swapped stores' checks settle", || async {
+        !c.state.feeds.is_checking("lists")
+    })
+    .await;
     assert_eq!(
         count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await,
         accepted,

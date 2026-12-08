@@ -2,14 +2,14 @@
 //! allow's edge, the `revoked` state and the coalesced `temp_allow` events.
 
 use crate::common;
-use common::logs::ts;
-use common::views::{core, next_event, post, q_rec};
-use std::time::Duration;
 use common::bundles::get;
 use common::edge::{FakeEdge, heartbeat, hello, send};
+use common::logs::ts;
+use common::views::{core, next_event, post, q_rec};
 use jiff::Timestamp;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 /// Polls `f` until it holds, generously (CI is slow and the host can stall for seconds).
 async fn until<F, Fut>(what: &str, mut f: F)

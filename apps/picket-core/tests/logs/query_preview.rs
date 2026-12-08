@@ -258,7 +258,15 @@ async fn sample_checks_cname_chain_mappings_allow_and_profile_bypass() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn serving_proposed_historical_and_source_selection_are_explicit() {
     let (c, edge) = setup().await;
-    let old = c.state.edges.publisher.current(&edge.id).unwrap().manifest.bundles["preview-block"].clone();
+    let old = c
+        .state
+        .edges
+        .publisher
+        .current(&edge.id)
+        .unwrap()
+        .manifest
+        .bundles["preview-block"]
+        .clone();
     let mut b = body(&edge, "exact.preview.demo");
     b["after"] = json!("proposed");
     let mut changed = profile();
@@ -528,7 +536,9 @@ async fn managed_children_and_any_follow_the_edges_early_paths() {
         ("a.LoCaLhOsT", "AAAA", "NOERROR", Some("::1")),
         ("LOCALHOST", "A", "NOERROR", Some("127.0.0.1")),
         ("localhost", "TXT", "NOERROR", None),
-        ("test", "A", "NXDOMAIN", None), ("unit.onion", "A", "NXDOMAIN", None), ("invalid", "A", "NXDOMAIN", None),
+        ("test", "A", "NXDOMAIN", None),
+        ("unit.onion", "A", "NXDOMAIN", None),
+        ("invalid", "A", "NXDOMAIN", None),
     ] {
         let mut b = body(&edge, name);
         b["qtype"] = json!(qt);
@@ -655,11 +665,10 @@ async fn source_overrides_and_unknown_admission_do_not_claim_a_refusal() {
     assert!(r["source"]["mac"].is_null(), "{r}");
     assert_eq!(r["source"]["mac_from"], "unknown");
     assert!(
-        r["before"]["unknowns"]
-            .as_array()
+        r["before"]["unknowns"].as_array().unwrap().iter().any(|u| u
+            .as_str()
             .unwrap()
-            .iter()
-            .any(|u| u.as_str().unwrap().starts_with("Edge neighbour MAC identity is unknown")),
+            .starts_with("Edge neighbour MAC identity is unknown")),
         "{r}"
     );
     let mut p = profile();
@@ -863,10 +872,26 @@ async fn rewrite_hints_grant_only_valid_encoded_records_of_the_query_type() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn private_test_zone_and_rewrite_targets_use_the_same_preview_route() {
     let (c, edge) = setup().await;
-    let group = c.state.config.model().await.unwrap().upstream_groups.keys().next().unwrap().clone();
-    put_entity(&c, "forward-zones", "lab", json!({
-        "id":"lab", "zone":"lab.test", "group":group, "fallback":"default"
-    })).await;
+    let group = c
+        .state
+        .config
+        .model()
+        .await
+        .unwrap()
+        .upstream_groups
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    put_entity(
+        &c,
+        "forward-zones",
+        "lab",
+        json!({
+            "id":"lab", "zone":"lab.test", "group":group, "fallback":"default"
+        }),
+    )
+    .await;
     let mut p = profile();
     p["forward_zones"] = json!(["lab"]);
     put_entity(&c, "profiles", "preview-profile", p.clone()).await;
@@ -886,14 +911,24 @@ async fn private_test_zone_and_rewrite_targets_use_the_same_preview_route() {
     p["forward_zones"] = json!(["root", "lab"]);
     let profile = serde_json::from_value(p).unwrap();
     store_around_validation(&c, move |tx| {
-        picket_core::config::store::write_zone(tx, &picket_core::config::model::ForwardZoneDef {
-            id:"root".into(), zone:".".into(), group, ..Default::default()
-        })?;
+        picket_core::config::store::write_zone(
+            tx,
+            &picket_core::config::model::ForwardZoneDef {
+                id: "root".into(),
+                zone: ".".into(),
+                group,
+                ..Default::default()
+            },
+        )?;
         picket_core::config::store::write_profile(tx, &profile)?;
         Ok(())
-    }).await;
+    })
+    .await;
     let other = preview(&c, body(&edge, "outside.test")).await;
-    assert_eq!(other["before"]["response"], json!({"source":"local","rcode":"NXDOMAIN","addresses":[]}));
+    assert_eq!(
+        other["before"]["response"],
+        json!({"source":"local","rcode":"NXDOMAIN","addresses":[]})
+    );
     let public = preview(&c, body(&edge, "ordinary.example.com")).await;
     assert_eq!(public["before"]["response"]["zone"], "root");
     c.stop.cancel();
@@ -1068,7 +1103,8 @@ async fn missing_address_leaves_client_range_rules_undecided() {
     let mut p = profile();
     p["admitted_sources"] = network(&c, "by-mac", &[mac]).await;
     put_entity(&c, "profiles", "preview-profile", p).await;
-    let client_rules = "||client.preview.demo^$client=192.0.2.0/24\n||notclient.preview.demo^$client=~192.0.2.0/24\n";
+    let client_rules =
+        "||client.preview.demo^$client=192.0.2.0/24\n||notclient.preview.demo^$client=~192.0.2.0/24\n";
     save(&c, &format!("{RULES}{client_rules}")).await;
     common::settled(&c).await;
     // A changed definition (dns rules only) takes the proposed matcher path over the same feed.
@@ -1520,7 +1556,10 @@ async fn client_rule_tags_use_only_the_edges_first_64_entries() {
             json!({"name":"tag-limit","source_ips":["192.0.2.0/24"],"tags":tags,"profile":"preview-profile"}),
         )
         .unwrap();
-        store_around_validation(&c, move |tx| picket_core::config::store::write_client(tx, &client)).await;
+        store_around_validation(&c, move |tx| {
+            picket_core::config::store::write_client(tx, &client)
+        })
+        .await;
         let serving = c.state.edges.publisher.current(&edge.id).unwrap();
         let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
         let device = runtime.device("192.0.2.20".parse().unwrap(), None);
@@ -1691,8 +1730,7 @@ async fn preview_separates_same_text_query_name_and_answer_address() {
     assert_eq!(r["before"]["winning_rule"]["stage"], "answer_ip", "{r}");
     assert_eq!(r["before"]["winning_rule"]["bundle"], "preview-block", "{r}");
     assert_eq!(
-        r["before"]["winning_rule"]["matches"][0]["rule"],
-        "1.2.3.0/24",
+        r["before"]["winning_rule"]["matches"][0]["rule"], "1.2.3.0/24",
         "{r}"
     );
     c.stop.cancel();

@@ -16,10 +16,10 @@ use common::edge::FakeEdge;
 use hickory_net::proto::rr::RecordType;
 use jiff::Timestamp;
 use picket_core::config::Actor;
-use picket_lookup::{DnsClientError, DnsServer, DnsServerClient};
 use picket_core::lanca::rotation::{STEPS, Step};
 use picket_core::state::SharedState;
 use picket_edge::service::{self, Options, Tuning};
+use picket_lookup::{DnsClientError, DnsServer, DnsServerClient};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -387,7 +387,11 @@ async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
     );
     let (_, before) = get(&c, "/settings").await;
     assert_eq!(before["lanca"]["fingerprint"], json!(old));
-    assert_eq!(before["lanca"]["listeners"][0]["state"], json!("current"), "{before}");
+    assert_eq!(
+        before["lanca"]["listeners"][0]["state"],
+        json!("current"),
+        "{before}"
+    );
     assert_eq!(before["lanca"]["listeners"][0]["listener"], json!("lan-doh"));
     assert_eq!(before["read_only"], json!([]));
     let mut events = c.state.events.subscribe();
@@ -514,10 +518,7 @@ async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
 /// the latest root reaches it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root() {
-    let c = common::start_core(Some(
-        json!({"web": {"tls": "off"}}),
-    ))
-    .await;
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     let d = edge_dirs();
     let (edge, id) = edge_with_doh(&c, &d, "ucg").await;
@@ -531,7 +532,12 @@ async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root()
             .unwrap()
             .iter()
             .find(|l| l["edge_id"] == json!(id) && l["listener"] == "lan-doh")
-            .map(|l| (l["state"].as_str().unwrap_or_default().to_string(), l["root"].clone()))
+            .map(|l| {
+                (
+                    l["state"].as_str().unwrap_or_default().to_string(),
+                    l["root"].clone(),
+                )
+            })
             .unwrap()
     };
     assert!(eventually(|| async { state_of().await.0 == "current" }).await);
@@ -787,7 +793,10 @@ async fn a_refused_rotation_changes_nothing() {
 
 /// The settings' `version` (`GET settings`).
 async fn s_version(c: &common::Core) -> String {
-    get(c, "/settings").await.1["version"].as_str().unwrap().to_string()
+    get(c, "/settings").await.1["version"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 /// A stop at each step of a rotation (module docs of `lanca::rotation`) is recovered at start: the
@@ -820,11 +829,7 @@ async fn a_stop_at_each_step_of_a_rotation_is_recovered_at_start() {
         assert_eq!(file_fingerprint(dir.path()), fp, "{step:?}");
         assert!(staging_dirs(dir.path()).is_empty(), "{step:?}");
         assert_eq!(
-            db_text(
-                &state,
-                "SELECT fingerprint FROM lanca_roots"
-            )
-            .await,
+            db_text(&state, "SELECT fingerprint FROM lanca_roots").await,
             Some(fp.clone()),
             "{step:?}"
         );
@@ -892,9 +897,15 @@ async fn a_rotation_outlives_its_caller_and_installs_only_its_own_root() {
     let db = c.state.db.clone();
     let barrier = tokio::spawn(async move {
         db.write(move |_| {
-            #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
             let _ = entered_tx.send(());
-            #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test wait bounded by timeout; timeout expiry is expected"
+            )]
             let _ = release_rx.recv_timeout(Duration::from_secs(60));
             Ok::<_, anyhow::Error>(())
         })
@@ -932,7 +943,10 @@ async fn a_rotation_outlives_its_caller_and_installs_only_its_own_root() {
         .await
     });
     // Give the second rotation every chance to stage and queue its transaction meanwhile.
-    #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test wait bounded by timeout; timeout expiry is expected"
+    )]
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         while c.state.db.pending_writes() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -964,11 +978,7 @@ async fn a_rotation_outlives_its_caller_and_installs_only_its_own_root() {
         "lanca/ca.key is its key"
     );
     assert_eq!(
-        db_text(
-            &c.state,
-            "SELECT fingerprint FROM lanca_roots"
-        )
-        .await,
+        db_text(&c.state, "SELECT fingerprint FROM lanca_roots").await,
         Some(first_fp.clone())
     );
     assert_eq!(c.state.settings().lanca.zones, ["home.arpa", "a.example"]);
@@ -993,10 +1003,7 @@ async fn a_rotation_outlives_its_caller_and_installs_only_its_own_root() {
 /// client reaches it, and the alert resolves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking_rotations() {
-    let c = common::start_core(Some(
-        json!({"web": {"tls": "off"}}),
-    ))
-    .await;
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let d = edge_dirs();
     let (edge, id) = edge_with_doh(&c, &d, "ucg").await;
     let old = c.state.lanca.load().fingerprint();
@@ -1008,7 +1015,11 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
     };
     assert!(eventually(|| async { listener().await["state"] == json!("current") }).await);
     // No delay for the alert, so the watcher's next round decides.
-    let (status, body) = put_settings(&c, json!({"alerts": {"delays": {"lanca_listener_other_root": 0}}})).await;
+    let (status, body) = put_settings(
+        &c,
+        json!({"alerts": {"delays": {"lanca_listener_other_root": 0}}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // The edge's certificate store fails (without relying on uid permission checks).
     let slot = edge.edge.dns.certs.slot("lan-doh").unwrap();
@@ -1030,7 +1041,11 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
     );
     assert_eq!(edge_root(&edge).as_deref(), Some(old.as_str()));
     let l = listener().await;
-    assert_eq!((l["state"].clone(), l["root"].clone()), (json!("other_root"), json!(old)), "{l}");
+    assert_eq!(
+        (l["state"].clone(), l["root"].clone()),
+        (json!("other_root"), json!(old)),
+        "{l}"
+    );
     assert_eq!(l["edge_id"], json!(id));
     // A client trusting the current root alone can't reach the listener (a certificate error is
     // a connect failure).
@@ -1041,7 +1056,12 @@ async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking
     let key = format!("lanca_listener_other_root:{id}");
     let a = c.state.alerts.get_by_key(&key).await.unwrap().expect("raised");
     assert_eq!(a.state, picket_core::alerts::AlertState::Open);
-    assert_eq!(a.details["listeners"][0]["state"], json!("other_root"), "{}", a.details);
+    assert_eq!(
+        a.details["listeners"][0]["state"],
+        json!("other_root"),
+        "{}",
+        a.details
+    );
     assert!(a.details["hint"].as_str().unwrap().contains("clock"));
     // Another rotation doesn't wait for the listener.
     let (status, body) = rotate(&c, json!({"lanca": {"zones": ["home.arpa", "another.example"]}})).await;
@@ -1126,7 +1146,11 @@ async fn listener_states_follow_the_live_reports() {
         c.state.events.flush_coalesced();
         let mut n = 0;
         while let Ok(e) = rx.try_recv() {
-            if e.kind == "lanca_served" && e.data["edges"].as_array().is_some_and(|a| a.contains(&json!(edge.id))) {
+            if e.kind == "lanca_served"
+                && e.data["edges"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!(edge.id)))
+            {
                 n += e.data["reports"].as_u64().unwrap();
             }
         }
@@ -1137,7 +1161,10 @@ async fn listener_states_follow_the_live_reports() {
     let (status, body) = rotate(&c, json!({"lanca": {"zones": ["home.arpa", "lan.example"]}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let new = body["lanca"]["fingerprint"].as_str().unwrap().to_string();
-    assert_eq!(states().await, pair("lan-doh", "other_root", "lan-dot", "other_root"));
+    assert_eq!(
+        states().await,
+        pair("lan-doh", "other_root", "lan-dot", "other_root")
+    );
     let rotated = |s: &[(String, Value)]| {
         s.iter()
             .any(|(_, e)| e["event"] == "rotated" && e["root"] == json!(new) && e["previous"] == json!(old))
@@ -1197,7 +1224,11 @@ async fn the_listener_alert_follows_the_listeners_that_wait() {
         .await;
     }
     // No delay, so each watcher round decides.
-    let (status, body) = put_settings(&c, json!({"alerts": {"delays": {"lanca_listener_other_root": 0}}})).await;
+    let (status, body) = put_settings(
+        &c,
+        json!({"alerts": {"delays": {"lanca_listener_other_root": 0}}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let old = c.state.lanca.load().fingerprint();
     let mut hello = common::edge::hello("b1");
@@ -1231,7 +1262,13 @@ async fn the_listener_alert_follows_the_listeners_that_wait() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|l| format!("{}={}", l["listener"].as_str().unwrap(), l["state"].as_str().unwrap()))
+            .map(|l| {
+                format!(
+                    "{}={}",
+                    l["listener"].as_str().unwrap(),
+                    l["state"].as_str().unwrap()
+                )
+            })
             .collect::<Vec<_>>()
     };
     let a = report(json!({"lan-dot": old, "lan-doh": new}), ["current", "other_root"])
@@ -1240,16 +1277,33 @@ async fn the_listener_alert_follows_the_listeners_that_wait() {
     assert_eq!(a.state, picket_core::alerts::AlertState::Open);
     assert_eq!(named(&a), ["lan-dot=other_root"]);
     assert!(a.title.contains("from another LAN CA root"), "{}", a.title);
-    let a = report(json!({"lan-dot": old, "lan-doh": old}), ["other_root", "other_root"])
-        .await
-        .unwrap();
-    assert_eq!(named(&a), ["lan-doh=other_root", "lan-dot=other_root"], "lan-doh joins");
+    let a = report(
+        json!({"lan-dot": old, "lan-doh": old}),
+        ["other_root", "other_root"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        named(&a),
+        ["lan-doh=other_root", "lan-dot=other_root"],
+        "lan-doh joins"
+    );
     let a = report(json!({}), ["none", "none"]).await.unwrap();
     assert_eq!(named(&a), ["lan-doh=none", "lan-dot=none"]);
-    assert!(a.title.contains("without a certificate from the LAN CA"), "{}", a.title);
-    let a = report(json!({"lan-dot": new}), ["none", "current"]).await.unwrap();
+    assert!(
+        a.title.contains("without a certificate from the LAN CA"),
+        "{}",
+        a.title
+    );
+    let a = report(json!({"lan-dot": new}), ["none", "current"])
+        .await
+        .unwrap();
     assert_eq!(named(&a), ["lan-doh=none"], "lan-dot recovered");
-    assert_eq!((a.state, a.count), (picket_core::alerts::AlertState::Open, 1), "followed in place");
+    assert_eq!(
+        (a.state, a.count),
+        (picket_core::alerts::AlertState::Open, 1),
+        "followed in place"
+    );
     let a = report(json!({"lan-dot": new, "lan-doh": new}), ["current", "current"])
         .await
         .unwrap();
@@ -1406,9 +1460,15 @@ async fn a_clock_lost_while_the_rotation_waits_for_its_checks_makes_no_root() {
         let db = c.state.db.clone();
         readers.push(tokio::spawn(async move {
             db.read(move |_| {
-                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
                 let _ = entered_tx.send(());
-                #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test wait bounded by timeout; timeout expiry is expected"
+                )]
                 let _ = wait.recv_timeout(Duration::from_secs(60));
                 Ok::<_, anyhow::Error>(())
             })
@@ -1434,7 +1494,10 @@ async fn a_clock_lost_while_the_rotation_waits_for_its_checks_makes_no_root() {
     assert!(!rotation.is_finished(), "the rotation waits for a reader");
     c.state.clock.pin(false);
     for r in releases {
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = r.send(());
     }
     for r in readers {
@@ -1599,31 +1662,58 @@ async fn a_badly_dated_bootstrap_web_certificate_is_reissued_once_the_clock_is_s
     let now = jiff::Timestamp::now().as_second();
     let year = 365 * 86_400;
     // Ahead: starts in a year. Behind: ended a year ago (issued with a clock two years back).
-    for (what, nb, na) in [("ahead", now + year, now + 2 * year), ("behind", now - 2 * year, now - year)] {
+    for (what, nb, na) in [
+        ("ahead", now + year, now + 2 * year),
+        ("behind", now - 2 * year, now - year),
+    ] {
         let c = common::start_core(None).await; // managed web TLS
         let served = |st: &SharedState| st.web_cert.get().expect("managed web certificate").0.load_full();
         // The root's dates are the bootstrap policy's, whatever the clock.
         let root = c.state.lanca.load_full();
         let (_, rc) = x509_parser::parse_x509_certificate(&root.cert_der).unwrap();
         assert_eq!(rc.validity().not_before.timestamp(), 1_767_225_600, "2026-01-01");
-        assert_eq!(rc.validity().not_after.timestamp(), 253_402_300_799, "9999-12-31T23:59:59Z");
+        assert_eq!(
+            rc.validity().not_after.timestamp(),
+            253_402_300_799,
+            "9999-12-31T23:59:59Z"
+        );
         let fp = root.fingerprint();
         write_badly_dated_web_pair(&c, nb, na);
         let bad = std::fs::read_to_string(c.dir.path().join("lanca/web.crt")).unwrap();
         let bad_der = picket_core::identity::pem_to_der(&bad, "CERTIFICATE").unwrap();
         // Not synchronised: only the names decide, so the pair stays (at start too).
         let (_dir, state, stop) = restart_with(c, false).await;
-        assert_eq!(served(&state).cert[0].as_ref(), bad_der.as_slice(), "{what}: kept unsynchronised");
+        assert_eq!(
+            served(&state).cert[0].as_ref(),
+            bad_der.as_slice(),
+            "{what}: kept unsynchronised"
+        );
         assert!(!picket_core::web::refresh_web_cert(&state).unwrap(), "{what}");
         // Synchronised: re-issued, dated by the clock, from the same root.
         state.clock.pin(true);
-        assert!(picket_core::web::refresh_web_cert(&state).unwrap(), "{what}: re-issued");
+        assert!(
+            picket_core::web::refresh_web_cert(&state).unwrap(),
+            "{what}: re-issued"
+        );
         let fresh = served(&state);
         let (_, cert) = x509_parser::parse_x509_certificate(fresh.cert[0].as_ref()).unwrap();
-        assert!(cert.validity().not_before.timestamp() <= jiff::Timestamp::now().as_second(), "{what}");
-        assert!(cert.validity().not_after.timestamp() > now + 390 * 86_400, "{what}");
-        assert_eq!(state.lanca.load().fingerprint(), fp, "{what}: synchronising keeps the root");
-        assert!(!picket_core::web::refresh_web_cert(&state).unwrap(), "{what}: once");
+        assert!(
+            cert.validity().not_before.timestamp() <= jiff::Timestamp::now().as_second(),
+            "{what}"
+        );
+        assert!(
+            cert.validity().not_after.timestamp() > now + 390 * 86_400,
+            "{what}"
+        );
+        assert_eq!(
+            state.lanca.load().fingerprint(),
+            fp,
+            "{what}: synchronising keeps the root"
+        );
+        assert!(
+            !picket_core::web::refresh_web_cert(&state).unwrap(),
+            "{what}: once"
+        );
         stop.cancel();
     }
 }

@@ -12,28 +12,59 @@ async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() 
     let server = TestServer::start(&[LISTS], move |req| {
         if req.path == "/a.txt" {
             started.cancel();
-            blocked.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap();
+            blocked
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap();
             Reply::status(302).header("location", "/next")
         } else {
             Reply::ok("unexpected")
         }
-    }).await;
-    let c = common::start_core_with(Some(json!({"web":{"tls":"off"}})),
-        picket_core::run::StartOptions { feed_http: server.http_options(), ..Default::default() }).await;
+    })
+    .await;
+    let c = common::start_core_with(
+        Some(json!({"web":{"tls":"off"}})),
+        picket_core::run::StartOptions {
+            feed_http: server.http_options(),
+            ..Default::default()
+        },
+    )
+    .await;
     let mut def = provider("1m", "1h");
     def["trigger"] = json!({"kind":"dynamic"});
     save_config(&c, Method::POST, "/feed-providers", &def).await;
-    tokio::time::timeout(Duration::from_secs(15), entered.cancelled()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), entered.cancelled())
+        .await
+        .unwrap();
     // Core's resolver names a shared upstream group (#11).
-    save_config(&c, Method::POST, "/upstreams", &json!({"id":"tmp-dot","name":"tmp","protocol":"dot",
-        "ip":"127.0.0.1","port":853,"tls_host":"resolver.example","operator":"test"})).await;
-    save_config(&c, Method::POST, "/upstream-groups", &json!({"id":"tmp","name":"tmp","upstreams":["tmp-dot"]})).await;
+    save_config(
+        &c,
+        Method::POST,
+        "/upstreams",
+        &json!({"id":"tmp-dot","name":"tmp","protocol":"dot",
+        "ip":"127.0.0.1","port":853,"tls_host":"resolver.example","operator":"test"}),
+    )
+    .await;
+    save_config(
+        &c,
+        Method::POST,
+        "/upstream-groups",
+        &json!({"id":"tmp","name":"tmp","upstreams":["tmp-dot"]}),
+    )
+    .await;
     save_config(&c, Method::PUT, "/settings", &json!({"resolver":{"group":"tmp"}})).await;
     release.send(()).unwrap();
     wait_until("redirect refused after the resolver edit", || async {
-        q_i64(&c, "SELECT count(*) FROM feed_provider_checks WHERE provider_id='q' AND ok=0
-            AND error LIKE '%provider route changed%'").await > 0
-    }).await;
+        q_i64(
+            &c,
+            "SELECT count(*) FROM feed_provider_checks WHERE provider_id='q' AND ok=0
+            AND error LIKE '%provider route changed%'",
+        )
+        .await
+            > 0
+    })
+    .await;
     assert_eq!(server.seen().len(), 1);
     c.stop.cancel();
 }
@@ -159,7 +190,12 @@ async fn cut_over_during_secret_read(paused_name: &'static str) {
             .unwrap()
             .insert("proxy-password".into(), (value.into(), rev.into()));
     };
-    source.source.values.lock().unwrap().insert("module-token".into(), ("test-token".into(), "1".into()));
+    source
+        .source
+        .values
+        .lock()
+        .unwrap()
+        .insert("module-token".into(), ("test-token".into(), "1".into()));
     rotate("old-password", "1");
     c.state.config.secret_sources().add(source.clone());
     let mut proxy = json!({"id":"cutover", "name":"cutover", "address":retired.local_addr().unwrap(),
@@ -201,8 +237,12 @@ async fn a_download_cannot_adopt_a_replacement_route_with_the_same_proxy_id() {
         feed_http.extra_roots.push(routed.root_der.clone());
         let c = common::start_core_with(
             Some(json!({"web":{"tls":"off"}})),
-            picket_core::run::StartOptions { feed_http, ..Default::default() },
-        ).await;
+            picket_core::run::StartOptions {
+                feed_http,
+                ..Default::default()
+            },
+        )
+        .await;
         let mut proxy = json!({"id":"relay","name":"Relay","address":old_address});
         save_config(&c, Method::POST, "/proxies", &proxy).await;
         let mut def = provider("1m", "1h");
@@ -225,13 +265,20 @@ async fn a_download_cannot_adopt_a_replacement_route_with_the_same_proxy_id() {
             read.await;
         }
         resume.send(()).unwrap();
-        wait_until("retired check finished", || async { !c.state.feeds.is_checking("q") }).await;
-        assert!(routed.seen().is_empty(), "retired check used the replacement route");
+        wait_until("retired check finished", || async {
+            !c.state.feeds.is_checking("q")
+        })
+        .await;
+        assert!(
+            routed.seen().is_empty(),
+            "retired check used the replacement route"
+        );
         assert!(direct.seen().is_empty());
         publish.send(()).unwrap();
         wait_until("replacement check uses its proxy", || async {
             routed.seen().iter().any(|request| request.host == LISTS)
-        }).await;
+        })
+        .await;
         assert!(direct.seen().is_empty());
         c.stop.cancel();
         stop_old.await;
@@ -407,12 +454,9 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
         c.state.feeds.clear_last_check(id);
         q.lock().unwrap().push(msg);
     }
-    for ((server, queue, name), (id, before)) in [
-        (&red, &red_queue, "red"),
-        (&blue, &blue_queue, "blue"),
-    ]
-    .into_iter()
-    .zip(sqs_before)
+    for ((server, queue, name), (id, before)) in [(&red, &red_queue, "red"), (&blue, &blue_queue, "blue")]
+        .into_iter()
+        .zip(sqs_before)
     {
         wait_until("routed download and SQS delete", || async {
             queue.lock().unwrap().deleted.contains(&format!("rh-{name}-1"))
@@ -497,7 +541,10 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
     let trigger_error = trigger_state(&c).await["last_error"].as_str().unwrap().to_owned();
     let check_error = failed_download(&c).await;
     for error in [&trigger_error, &check_error] {
-        assert!(error.to_lowercase().contains("credentials not accepted"), "{error}");
+        assert!(
+            error.to_lowercase().contains("credentials not accepted"),
+            "{error}"
+        );
         assert!(
             !error.contains(ROTATED) && !error.contains("test%2F/@secret") && !error.contains("red:user")
         );
@@ -505,8 +552,14 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
     assert_eq!(generations(&c).await, original);
     let checked_before_edit = provider_checks(&c, "q").await;
     let (replacement, stop_replacement) = socks_fixture(red.addr, Some(("feed-reader", ROTATED))).await;
-    ui(&c, Method::PUT, "/proxies/red").json(&json!({"name":"red", "address":replacement,
-        "authentication":{"username":"feed-reader","password_secret":"${secret:route-pass}"}})).send().await.unwrap().error_for_status().unwrap();
+    ui(&c, Method::PUT, "/proxies/red")
+        .json(&json!({"name":"red", "address":replacement,
+        "authentication":{"username":"feed-reader","password_secret":"${secret:route-pass}"}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     stop_red.await;
     wait_until("SQS reconnects through the edited proxy", || async {
         trigger_state(&c).await["receive_failing_since"].is_null()
@@ -562,13 +615,27 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
     ui(&c, Method::PUT, "/proxies/red")
         .json(&json!({"name":"red", "address":recovered, "authentication":{
             "username":"feed-reader", "password_secret":"${secret:route-pass}"}}))
-        .send().await.unwrap().error_for_status().unwrap();
-    wait_until("the original pending delete succeeds on the repaired route", || async {
-        red_queue.lock().unwrap().deleted.iter().any(|r| r.starts_with("rh-pending-"))
-    }).await;
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_until(
+        "the original pending delete succeeds on the repaired route",
+        || async {
+            red_queue
+                .lock()
+                .unwrap()
+                .deleted
+                .iter()
+                .any(|r| r.starts_with("rh-pending-"))
+        },
+    )
+    .await;
     wait_until("delete alert clears after the receipt is deleted", || async {
         trigger_state(&c).await["delete_failing_since"].is_null()
-    }).await;
+    })
+    .await;
     stop_recovered.await;
     stop_blue.await;
     c.stop.cancel();

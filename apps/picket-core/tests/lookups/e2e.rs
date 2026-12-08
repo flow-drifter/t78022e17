@@ -370,7 +370,10 @@ async fn fake_upstream() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) 
                 r.extend_from_slice(&q[i + 1..i + 3]);
                 r.extend_from_slice(&[0, 1, 0, 0, 0, 60, 0, 2, 1, b'x']);
             }
-            #[expect(clippy::let_underscore_must_use, reason = "test mock server/client I/O where peer may disconnect")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test mock server/client I/O where peer may disconnect"
+            )]
             let _ = s.send_to(&r, from).await;
         }
     });
@@ -436,10 +439,21 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
         .await
         .unwrap();
     let (up, _upstream) = fake_upstream().await;
-    put_entity(&c, "upstreams", "fake", json!({"id": "fake", "name": "fake", "protocol": "udp",
-        "ip": "127.0.0.1", "port": up.port(), "operator": "lan"}))
+    put_entity(
+        &c,
+        "upstreams",
+        "fake",
+        json!({"id": "fake", "name": "fake", "protocol": "udp",
+        "ip": "127.0.0.1", "port": up.port(), "operator": "lan"}),
+    )
     .await;
-    put_entity(&c, "upstream-groups", "local", json!({"id": "local", "name": "local", "upstreams": ["fake"]})).await;
+    put_entity(
+        &c,
+        "upstream-groups",
+        "local",
+        json!({"id": "local", "name": "local", "upstreams": ["fake"]}),
+    )
+    .await;
     let (st, mut p) = get(&c, "/profiles/default").await;
     assert_eq!(st, 200, "{p}");
     p["upstream_group"] = json!("local");
@@ -516,8 +530,14 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
         "the edge runs the default profile's checks with its listener up"
     );
     let addr = edge.dns.listeners.local_addrs("lan-dns")[0];
-    assert!(ask_dns(addr, 0x4242, "late.example.org", 16).await, "the TXT query is answered");
-    assert!(ask_dns(addr, 0x4243, "late.example.org", 1).await, "the A query is answered");
+    assert!(
+        ask_dns(addr, 0x4242, "late.example.org", 16).await,
+        "the TXT query is answered"
+    );
+    assert!(
+        ask_dns(addr, 0x4243, "late.example.org", 1).await,
+        "the A query is answered"
+    );
     assert!(
         eventually(|| async { module.calls() >= 1 }).await,
         "core looked the name up (queued from the A's check record)"

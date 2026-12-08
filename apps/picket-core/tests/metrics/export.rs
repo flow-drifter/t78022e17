@@ -344,7 +344,10 @@ fn heartbeat_paths(v: &Value, path: &mut Vec<String>, out: &mut BTreeSet<String>
                 .skip_while(|s| *s == "metrics")
                 .collect();
             let p = p.join(".");
-            let renamed = RENAMED.iter().find(|(from, _)| *from == p).map(|(_, to)| to.to_string());
+            let renamed = RENAMED
+                .iter()
+                .find(|(from, _)| *from == p)
+                .map(|(_, to)| to.to_string());
             out.insert(renamed.unwrap_or(p));
         }
     }
@@ -425,7 +428,10 @@ fn every_heartbeat_field_is_a_registered_series() {
         .iter()
         .map(|(n, l, _)| (n.clone(), l.keys().cloned().collect()))
         .collect();
-    for s in HEARTBEAT_SERIES.iter().filter(|s| !ACROSS_HEARTBEATS.contains(&s.name)) {
+    for s in HEARTBEAT_SERIES
+        .iter()
+        .filter(|s| !ACROSS_HEARTBEATS.contains(&s.name))
+    {
         let want: BTreeSet<String> = s.labels.iter().map(|l| l.to_string()).collect();
         assert_eq!(got.get(s.name), Some(&want), "{}", s.name);
     }

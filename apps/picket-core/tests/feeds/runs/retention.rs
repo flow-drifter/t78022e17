@@ -15,7 +15,8 @@ async fn retention_around_an_unfinished_run_and_what_it_leaves() {
     )
     .await;
     let r = ui(&c, Method::PUT, "/feeds/u/file")
-        .header("content-type", "text/plain").body("a.example\nb.example\n".to_string())
+        .header("content-type", "text/plain")
+        .body("a.example\nb.example\n".to_string())
         .send()
         .await
         .unwrap();
@@ -72,7 +73,9 @@ async fn retention_around_an_unfinished_run_and_what_it_leaves() {
     }
     // A finished run is never forgotten, whoever asks (F2): the check is made inside the writer.
     let r = ui(&c, Method::PUT, "/feeds/u/file")
-        .base_version(&get_json(&c, "/feeds/u/file").await["version"]).header("content-type", "text/plain").body("b.example\nd.example\n".to_string())
+        .base_version(&get_json(&c, "/feeds/u/file").await["version"])
+        .header("content-type", "text/plain")
+        .body("b.example\nd.example\n".to_string())
         .send()
         .await
         .unwrap();
@@ -102,7 +105,8 @@ async fn retention_keeps_recorded_runs_of_feed_ids_with_underscores() {
     )
     .await;
     let v1: Value = ui(&c, Method::PUT, "/feeds/my_feed/file")
-        .header("content-type", "text/plain").body("a.example\n".to_string())
+        .header("content-type", "text/plain")
+        .body("a.example\n".to_string())
         .send()
         .await
         .unwrap()
@@ -114,7 +118,9 @@ async fn retention_keeps_recorded_runs_of_feed_ids_with_underscores() {
     })
     .await;
     let r = ui(&c, Method::PUT, "/feeds/my_feed/file")
-        .base_version(&v1["version"]).header("content-type", "text/plain").body("b.example\n".to_string())
+        .base_version(&v1["version"])
+        .header("content-type", "text/plain")
+        .body("b.example\n".to_string())
         .send()
         .await
         .unwrap();
@@ -346,7 +352,10 @@ async fn a_recorded_sweep_keeps_the_applied_run_before_it() {
             .db
             .read(|db| {
                 let mut st = db.prepare("SELECT id FROM feed_runs WHERE feed_id = 'h' ORDER BY id")?;
-                Ok::<_, anyhow::Error>(st.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+                Ok::<_, anyhow::Error>(
+                    st.query_map([], |r| r.get::<_, i64>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                )
             })
             .await
             .unwrap()
@@ -378,7 +387,9 @@ async fn policy_drops_are_bounded() {
     for (n, p) in ["a", "b", "c"].iter().enumerate() {
         let text: String = (0..per).map(|i| format!("192.0.2.1 {p}{i}.example\n")).collect();
         let r = ui(&c, Method::PUT, "/feeds/pd/file")
-            .base_version(&version).header("content-type", "text/plain").body(text.to_string())
+            .base_version(&version)
+            .header("content-type", "text/plain")
+            .body(text.to_string())
             .send()
             .await
             .unwrap();

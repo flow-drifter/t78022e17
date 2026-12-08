@@ -9,7 +9,8 @@ async fn a_hostname_policy_replay_and_a_new_download_use_their_own_gates() {
     *body.lock().unwrap() = "fresh.com\nxn--n3h.com\n".into();
     let c = core_with(Some(&srv), None).await;
     let mut def = feed_def("policy-gates", "exact");
-    def["update_gates"] = json!({"max_parse_error_ratio":1.0,"max_change_ratio":0.0,"min_change_allowance":0});
+    def["update_gates"] =
+        json!({"max_parse_error_ratio":1.0,"max_change_ratio":0.0,"min_change_allowance":0});
     create_feed(&c, def.clone()).await;
     first_run(&c, "policy-gates").await;
     def["format_options"]["strict_hostnames"] = json!(true);
@@ -49,21 +50,32 @@ async fn a_rejected_hostname_edit_stays_gated_through_rebuilds_and_downloads() {
     update_feed(&c, id, def).await;
     wait_until("the rejected strict replay", || async {
         newest_run(&c, id).await["gate"] == "parse_errors" && !c.state.feeds.is_busy(id)
-    }).await;
+    })
+    .await;
 
     let view = picket_core::feeds::testkit::view(&c.state, id).unwrap();
     for seg in &view.segs {
         std::fs::remove_file(seg.path()).unwrap();
     }
-    assert!(c.state.entries.registry().mark_damaged(view.dir, "test rejected policy during recovery"));
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(view.dir, "test rejected policy during recovery")
+    );
     wait_until("the rebuild", || async {
-        run_list(&c, id).await.iter().any(|(_, status, kind, _)| status == "accepted" && kind == "rebuild")
-    }).await;
+        run_list(&c, id)
+            .await
+            .iter()
+            .any(|(_, status, kind, _)| status == "accepted" && kind == "rebuild")
+    })
+    .await;
     assert_eq!(open_keys(&c, id), accepted);
     wait_until("the gated retry after recovery", || async {
         let run = newest_run(&c, id).await;
         run["kind"] == "reingest" && run["gate"] == "parse_errors" && !c.state.feeds.is_busy(id)
-    }).await;
+    })
+    .await;
 
     *body.lock().unwrap() = "a.com\nb.com\nc.com\n".into();
     check_now(&c, id).await;
@@ -71,7 +83,11 @@ async fn a_rejected_hostname_edit_stays_gated_through_rebuilds_and_downloads() {
     age_hold(&c, id).await;
     *body.lock().unwrap() = "a.com\nb.com\n".into();
     check_now(&c, id).await;
-    assert_eq!(newest_run(&c, id).await["status"], "held", "the new file also removed a held entry");
+    assert_eq!(
+        newest_run(&c, id).await["status"],
+        "held",
+        "the new file also removed a held entry"
+    );
     *body.lock().unwrap() = "a.com\n".into();
     check_now(&c, id).await;
     let rejected = newest_run(&c, id).await;
@@ -97,7 +113,8 @@ async fn changing_hostname_policy_reparses_the_applied_feed() {
     update_feed(&c, "host-policy", def).await;
     wait_until("strict hostname re-ingest", || async {
         runs(&c, "host-policy").await == 2 && !c.state.feeds.is_busy("host-policy")
-    }).await;
+    })
+    .await;
     let after = newest_run(&c, "host-policy").await;
     assert_eq!(after["parse"]["errors"], 1);
     assert_eq!(after["parse"]["error_samples"][0]["reason"], "BadName");

@@ -18,7 +18,10 @@ async fn core() -> Core {
 async fn runtime_loaded(c: &Core, loaded: impl Fn(&picket_core::config::Model) -> bool) {
     let until = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while !loaded(&c.state.lookups.model()) {
-        assert!(tokio::time::Instant::now() < until, "the lookups runtime never loaded the commit");
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the lookups runtime never loaded the commit"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
@@ -73,8 +76,16 @@ async fn lookup_provider_status_follows_core_db_at_once() {
         "right after the flush"
     );
     // Written to core.db without a publish: the runtime never sees it, the status does.
-    let want = flushed["cache_generation"].as_str().unwrap_or_default().to_string();
-    runtime_loaded(&c, |m| m.lookup_providers.get("p1").is_some_and(|p| p.cache_generation == want)).await;
+    let want = flushed["cache_generation"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    runtime_loaded(&c, |m| {
+        m.lookup_providers
+            .get("p1")
+            .is_some_and(|p| p.cache_generation == want)
+    })
+    .await;
     // No reload runs until the checks below are done: one still pending would read the write.
     let held = c.state.lookups.hold_reloads().await;
     c.state
@@ -221,7 +232,11 @@ async fn a_provider_save_clears_cached_verdicts_only_when_asked() {
     let g0 = generation().await;
     assert!(g0.is_string(), "{g0}");
     save("").await;
-    assert_eq!(generation().await, g0, "left out: the config change keeps the verdicts");
+    assert_eq!(
+        generation().await,
+        g0,
+        "left out: the config change keeps the verdicts"
+    );
     save("?clear_cached_verdicts=false").await;
     assert_eq!(generation().await, g0, "false keeps them");
     save("?clear_cached_verdicts=true").await;

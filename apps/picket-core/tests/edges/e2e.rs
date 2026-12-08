@@ -12,11 +12,11 @@ use std::time::Duration;
 
 use common::edge::eventually;
 use jiff::Timestamp;
-use rusqlite::OptionalExtension;
 use picket_api::logs::Decision;
 use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
 use picket_edge::service::{self, Options, Tuning};
+use rusqlite::OptionalExtension;
 use serde_json::json;
 
 struct Dirs {

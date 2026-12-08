@@ -620,14 +620,17 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
     wait_for("the edge's config to name kids' checks", 10, || async {
         s.c.state.edges.publisher.current(&id).is_some_and(|p| {
             let c = &p.config.checks;
-            c.get("kids").is_some_and(|k| {
-                k.allowed_late == ["A", "AAAA", "CNAME", "HTTPS"] && k.answers && !k.retries
-            }) && !c.contains_key("default")
+            c.get("kids")
+                .is_some_and(|k| k.allowed_late == ["A", "AAAA", "CNAME", "HTTPS"] && k.answers && !k.retries)
+                && !c.contains_key("default")
         })
     })
     .await;
     wait_for("the lookups runtime to see the quiet default", 10, || async {
-        s.c.state.lookups.model().profiles["default"].traffic_alerts.lookup_providers == Some(vec![])
+        s.c.state.lookups.model().profiles["default"]
+            .traffic_alerts
+            .lookup_providers
+            == Some(vec![])
     })
     .await;
 
@@ -635,12 +638,20 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
     s.post(first.clone()).await;
     let key = "category_answered:provider:q9:example.org";
     // The alert commits with the Block; the lookup's row goes once its result is stored.
-    wait_for("the alert from core's own Block, and its row settled", 20, || async {
-        s.alert_count(key).await == 1 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
-    })
+    wait_for(
+        "the alert from core's own Block, and its row settled",
+        20,
+        || async {
+            s.alert_count(key).await == 1 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+        },
+    )
     .await;
     assert_eq!(
-        q::<String>(&s.c, "SELECT source FROM lookup_verdicts WHERE name = 'bad.example.org'").await,
+        q::<String>(
+            &s.c,
+            "SELECT source FROM lookup_verdicts WHERE name = 'bad.example.org'"
+        )
+        .await,
         "core"
     );
     let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
@@ -692,16 +703,12 @@ async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
     quiet_default_profile(&s.c).await;
     let id = s.edge.id.clone();
     wait_for("the edge's config to name kids' checks", 10, || async {
-        s.c.state
-            .edges
-            .publisher
-            .current(&id)
-            .is_some_and(|p| {
-                p.config
-                    .checks
-                    .get("kids")
-                    .is_some_and(|k| k.retries && k.answers && k.allowed_late.is_empty())
-            })
+        s.c.state.edges.publisher.current(&id).is_some_and(|p| {
+            p.config
+                .checks
+                .get("kids")
+                .is_some_and(|k| k.retries && k.answers && k.allowed_late.is_empty())
+        })
     })
     .await;
     // The late Block and the answer in one batch: the Block is unclaimed when the answer is
@@ -719,27 +726,35 @@ async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
     // noted, and the late Block (another batch) raises for it.
     s.post(vec![s.check("evil.two.org", false, true, &["q9"])]).await;
     assert_eq!(
-        q::<String>(&s.c, "SELECT reason FROM lookup_queue WHERE name = 'evil.two.org'").await,
+        q::<String>(
+            &s.c,
+            "SELECT reason FROM lookup_queue WHERE name = 'evil.two.org'"
+        )
+        .await,
         "retry"
     );
     assert_eq!(
-        q::<i64>(&s.c, "SELECT count FROM lookup_unrecorded WHERE name = 'evil.two.org'").await,
+        q::<i64>(
+            &s.c,
+            "SELECT count FROM lookup_unrecorded WHERE name = 'evil.two.org'"
+        )
+        .await,
         1,
         "the answer is noted"
     );
-    s.post(vec![s.late("q9", "evil.two.org", "block", &now_ts())]).await;
+    s.post(vec![s.late("q9", "evil.two.org", "block", &now_ts())])
+        .await;
     wait_for("the alert from the row", 10, || async {
         s.alert_count("category_answered:provider:q9:two.org").await == 1
     })
     .await;
-    let a = s
-        .c
-        .state
-        .alerts
-        .get_by_key("category_answered:provider:q9:two.org")
-        .await
-        .unwrap()
-        .unwrap();
+    let a =
+        s.c.state
+            .alerts
+            .get_by_key("category_answered:provider:q9:two.org")
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(a.details["unrecorded_answers"], 1);
     assert_eq!(a.details["block_source"], json!(id));
     wait_for("the settled retry", 20, || async {
@@ -764,27 +779,38 @@ async fn an_answer_without_a_record_meets_a_sync_attachments_later_block() {
     let id = s.edge.id.clone();
     wait_for("the edge's config to name kids' checks", 10, || async {
         s.c.state.edges.publisher.current(&id).is_some_and(|p| {
-            p.config.checks.get("kids").is_some_and(|k| {
-                k.answers && !k.retries && k.allowed_late.is_empty()
-            })
+            p.config
+                .checks
+                .get("kids")
+                .is_some_and(|k| k.answers && !k.retries && k.allowed_late.is_empty())
         })
     })
     .await;
     s.post(vec![s.check("evil.three.org", false, true, &[])]).await;
-    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0, "nothing to queue");
     assert_eq!(
-        q::<i64>(&s.c, "SELECT count FROM lookup_unrecorded WHERE name = 'evil.three.org'").await,
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await,
+        0,
+        "nothing to queue"
+    );
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count FROM lookup_unrecorded WHERE name = 'evil.three.org'"
+        )
+        .await,
         1
     );
     let key = "category_answered:provider:q9:three.org";
     assert_eq!(s.alert_count(key).await, 0, "no Block yet");
-    s.post(vec![s.late("q9", "evil.three.org", "block", &now_ts())]).await;
+    s.post(vec![s.late("q9", "evil.three.org", "block", &now_ts())])
+        .await;
     assert_eq!(s.alert_count(key).await, 1, "raised in the Block's transaction");
     let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
     assert_eq!(a.details["unrecorded_answers"], 1);
     assert_eq!(a.edge.as_deref(), Some(id.as_str()));
     // Another Block row of the name counts the same answer no more.
-    s.post(vec![s.late("q9", "evil.three.org", "block", &now_ts())]).await;
+    s.post(vec![s.late("q9", "evil.three.org", "block", &now_ts())])
+        .await;
     assert_eq!(s.alert_count(key).await, 1);
     assert_eq!(s.module.calls(), 0);
 }
@@ -861,9 +887,10 @@ async fn an_answer_without_a_record_alerts_on_a_provider_the_profile_only_names(
     let id = s.edge.id.clone();
     wait_for("the edge's config to name kids' checks", 10, || async {
         s.c.state.edges.publisher.current(&id).is_some_and(|p| {
-            p.config.checks.get("kids").is_some_and(|k| {
-                k.answers && !k.retries && k.allowed_late.is_empty()
-            })
+            p.config
+                .checks
+                .get("kids")
+                .is_some_and(|k| k.answers && !k.retries && k.allowed_late.is_empty())
         })
     })
     .await;

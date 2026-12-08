@@ -34,11 +34,21 @@ async fn open_window_past_log_retention_stays_pinned_and_accepts_fresh_queries()
 
     save(&s.c, "f-allow", "||always-ok.example^\n").await;
     let allow_t1 = build(&s.c, "allow-b").await.unwrap();
-    save(&s.c, "f-sec", "||only-t1.example^\n||always-ok.example^\n||t1-tag.example^\n").await;
+    save(
+        &s.c,
+        "f-sec",
+        "||only-t1.example^\n||always-ok.example^\n||t1-tag.example^\n",
+    )
+    .await;
     let b1_t1 = build(&s.c, "b1").await.unwrap();
     let (obj_t1, cfg_t1) = publish_next(&s, &obj_o).await;
 
-    save(&s.c, "f-allow", "||only-t1.example^\n||always-ok.example^\n||t2-tag.example^\n").await;
+    save(
+        &s.c,
+        "f-allow",
+        "||only-t1.example^\n||always-ok.example^\n||t2-tag.example^\n",
+    )
+    .await;
     build(&s.c, "allow-b").await.unwrap();
     let (obj_t2, _) = publish_next(&s, &obj_t1).await;
 
@@ -46,22 +56,34 @@ async fn open_window_past_log_retention_stays_pinned_and_accepts_fresh_queries()
     let ancient_s = picket_core::util::ts(&ancient);
     let aid_open = "d111111111111111";
     s.post(vec![
-        ev("boot-1", 10, Timestamp::now() - jiff::SignedDuration::from_secs(30), "activation_started", json!({
-            "attempt_id": aid_open,
-            "previous_object": obj_o,
-            "target_object": obj_t1,
-            "seq_start": 10,
-        })),
-        ev("boot-1", 11, Timestamp::now() - jiff::SignedDuration::from_secs(30), "activation_failed", json!({
-            "attempt_id": aid_open,
-            "previous_object": obj_o,
-            "target_object": obj_t1,
-            "seq_start": 10,
-            "seq_end": 11,
-            "published": true,
-            "stage": "fetch",
-            "reason": "stuck revert",
-        })),
+        ev(
+            "boot-1",
+            10,
+            Timestamp::now() - jiff::SignedDuration::from_secs(30),
+            "activation_started",
+            json!({
+                "attempt_id": aid_open,
+                "previous_object": obj_o,
+                "target_object": obj_t1,
+                "seq_start": 10,
+            }),
+        ),
+        ev(
+            "boot-1",
+            11,
+            Timestamp::now() - jiff::SignedDuration::from_secs(30),
+            "activation_failed",
+            json!({
+                "attempt_id": aid_open,
+                "previous_object": obj_o,
+                "target_object": obj_t1,
+                "seq_start": 10,
+                "seq_end": 11,
+                "published": true,
+                "stage": "fetch",
+                "reason": "stuck revert",
+            }),
+        ),
     ])
     .await;
     s.drain().await;
@@ -95,8 +117,14 @@ async fn open_window_past_log_retention_stays_pinned_and_accepts_fresh_queries()
                 params![a2, aid_copy],
             )?;
             c.execute("UPDATE edge_manifests SET published_at = ?1", [&a2])?;
-            c.execute("UPDATE edge_configs SET published_at = ?1, last_used_at = ?1", [&a2])?;
-            c.execute("UPDATE bundle_versions SET published_at = ?1, superseded_at = ?1, last_used_at = NULL", [&a2])?;
+            c.execute(
+                "UPDATE edge_configs SET published_at = ?1, last_used_at = ?1",
+                [&a2],
+            )?;
+            c.execute(
+                "UPDATE bundle_versions SET published_at = ?1, superseded_at = ?1, last_used_at = NULL",
+                [&a2],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -114,16 +142,36 @@ async fn open_window_past_log_retention_stays_pinned_and_accepts_fresh_queries()
             .db
             .read(move |c| {
                 Ok::<_, anyhow::Error>((
-                    c.query_row("SELECT count(*) FROM edge_manifests WHERE manifest_id = ?1", [mo], |r| r.get(0))?,
-                    c.query_row("SELECT count(*) FROM edge_configs WHERE config_id = ?1", [co], |r| r.get(0))?,
-                    c.query_row("SELECT count(*) FROM bundle_versions WHERE head_id = ?1", [bh], |r| r.get(0))?,
-                    c.query_row("SELECT count(*) FROM bundle_versions WHERE head_id = ?1", [ah], |r| r.get(0))?,
+                    c.query_row(
+                        "SELECT count(*) FROM edge_manifests WHERE manifest_id = ?1",
+                        [mo],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT count(*) FROM edge_configs WHERE config_id = ?1",
+                        [co],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT count(*) FROM bundle_versions WHERE head_id = ?1",
+                        [bh],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT count(*) FROM bundle_versions WHERE head_id = ?1",
+                        [ah],
+                        |r| r.get(0),
+                    )?,
                 ))
             })
             .await
             .unwrap()
     };
-    assert_eq!(t1_present, (1, 1, 1, 1), "open window keeps T1 pinned past log retention");
+    assert_eq!(
+        t1_present,
+        (1, 1, 1, 1),
+        "open window keeps T1 pinned past log retention"
+    );
 
     // Fresh query carrying the old open window's attempt_id still triggers replay and raises alert.
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(5);
@@ -146,21 +194,43 @@ async fn open_window_past_log_retention_stays_pinned_and_accepts_fresh_queries()
     // Subsequent after_degraded attempt still inherits T1 as leftover and classifies mixed_state.
     let aid_next = "d222222222222222";
     s.post(vec![
-        ev("boot-1", 60, now, "activation_started", json!({
-            "attempt_id": aid_next,
-            "previous_object": obj_o,
-            "target_object": obj_t2,
-            "seq_start": 60,
-            "mode": "after_degraded",
-        })),
-        q_with(&s, "boot-1", 61, now, "p-old", "only-t1.example", "block", json!({"step": 3, "bundle": "b1", "key": "only-t1.example", "kind": "subs", "stage": "query"}), Some(aid_next)),
-        ev("boot-1", 62, now, "activation_completed", json!({
-            "attempt_id": aid_next,
-            "previous_object": obj_o,
-            "target_object": obj_t2,
-            "seq_start": 60,
-            "seq_end": 62,
-        })),
+        ev(
+            "boot-1",
+            60,
+            now,
+            "activation_started",
+            json!({
+                "attempt_id": aid_next,
+                "previous_object": obj_o,
+                "target_object": obj_t2,
+                "seq_start": 60,
+                "mode": "after_degraded",
+            }),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            61,
+            now,
+            "p-old",
+            "only-t1.example",
+            "block",
+            json!({"step": 3, "bundle": "b1", "key": "only-t1.example", "kind": "subs", "stage": "query"}),
+            Some(aid_next),
+        ),
+        ev(
+            "boot-1",
+            62,
+            now,
+            "activation_completed",
+            json!({
+                "attempt_id": aid_next,
+                "previous_object": obj_o,
+                "target_object": obj_t2,
+                "seq_start": 60,
+                "seq_end": 62,
+            }),
+        ),
     ])
     .await;
     s.drain().await;
@@ -217,7 +287,17 @@ async fn paginated_window_catches_sole_violation_past_first_page() {
     let mut seq = 2u64;
     let mut batch = Vec::with_capacity(500);
     for _ in 0..(total - 1) {
-        batch.push(q_with(&s, "boot-1", seq, t0, "p-page", "ok.ads.example", "allow", Value::Null, Some(aid)));
+        batch.push(q_with(
+            &s,
+            "boot-1",
+            seq,
+            t0,
+            "p-page",
+            "ok.ads.example",
+            "allow",
+            Value::Null,
+            Some(aid),
+        ));
         seq += 1;
         if batch.len() == 500 {
             s.post(std::mem::take(&mut batch)).await;
@@ -249,8 +329,15 @@ async fn paginated_window_catches_sole_violation_past_first_page() {
         .await
         .unwrap();
     let w_mid = window_row(&s, aid).await;
-    assert_eq!(w_mid["status"], "pending", "must stay pending after page 1: {w_mid}");
-    assert_eq!(w_mid["checked_count"], i64::try_from(page_limit).unwrap(), "{w_mid}");
+    assert_eq!(
+        w_mid["status"], "pending",
+        "must stay pending after page 1: {w_mid}"
+    );
+    assert_eq!(
+        w_mid["checked_count"],
+        i64::try_from(page_limit).unwrap(),
+        "{w_mid}"
+    );
     assert_eq!(w_mid["false_blocks"], 0, "{w_mid}");
 
     // Drain finishes the remaining 5 records and catches the sole violation on page 2!
@@ -258,7 +345,11 @@ async fn paginated_window_catches_sole_violation_past_first_page() {
     let w_end = window_row(&s, aid).await;
     assert_eq!(w_end["status"], "checked", "{w_end}");
     assert_eq!(w_end["checked_count"], i64::try_from(total).unwrap(), "{w_end}");
-    assert_eq!(w_end["determined_count"], i64::try_from(total).unwrap(), "{w_end}");
+    assert_eq!(
+        w_end["determined_count"],
+        i64::try_from(total).unwrap(),
+        "{w_end}"
+    );
     assert_eq!(w_end["false_blocks"], 1, "{w_end}");
     let fb = alerts_of_kind(&s, "transition_false_block").await;
     assert_eq!(fb.len(), 1, "{fb:?}");
@@ -361,21 +452,26 @@ async fn repeated_rechecks_do_not_recount_evicted_evidence_or_reopen_resolved_al
     .await;
     s.drain().await;
 
-    let (state_after_clean, count_after_clean, details_s): (String, i64, String) = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT state, count, details_json FROM alerts WHERE id = ?1",
-                [alert_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert_eq!(state_after_clean, "resolved", "late clean query must not reopen resolved alert");
-    assert_eq!(count_after_clean, 12, "late clean query must not increment alert occurrences");
+    let (state_after_clean, count_after_clean, details_s): (String, i64, String) =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT state, count, details_json FROM alerts WHERE id = ?1",
+                    [alert_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+    assert_eq!(
+        state_after_clean, "resolved",
+        "late clean query must not reopen resolved alert"
+    );
+    assert_eq!(
+        count_after_clean, 12,
+        "late clean query must not increment alert occurrences"
+    );
     let details_after_clean: Value = serde_json::from_str(&details_s).unwrap();
     assert_eq!(details_after_clean["checked"], 13, "{details_after_clean}");
     let ev2 = evidence_of(&s, alert_id).await;
@@ -399,19 +495,18 @@ async fn repeated_rechecks_do_not_recount_evicted_evidence_or_reopen_resolved_al
     .await;
     s.drain().await;
 
-    let (state_after_fb, count_after_fb): (String, i64) = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT state, count FROM alerts WHERE id = ?1",
-                [alert_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .await
-        .unwrap();
+    let (state_after_fb, count_after_fb): (String, i64) =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT state, count FROM alerts WHERE id = ?1",
+                    [alert_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
     assert_eq!(state_after_fb, "open");
     assert_eq!(count_after_fb, 13);
     let ev3 = evidence_of(&s, alert_id).await;
@@ -466,33 +561,57 @@ async fn window_error_isolation_partition_bounds_and_backoff() {
     q_good["answers"] = json!(["198.51.100.1"]);
 
     s.post(vec![
-        ev("boot-iso", 1, t_old, "activation_started", json!({
-            "attempt_id": aid_bad,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 1
-        })),
-        ev("boot-iso", 2, t_old, "activation_completed", json!({
-            "attempt_id": aid_bad,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 1,
-            "seq_end": 2
-        })),
-        ev("boot-iso", 20, t_now, "activation_started", json!({
-            "attempt_id": aid_good,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 20
-        })),
+        ev(
+            "boot-iso",
+            1,
+            t_old,
+            "activation_started",
+            json!({
+                "attempt_id": aid_bad,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 1
+            }),
+        ),
+        ev(
+            "boot-iso",
+            2,
+            t_old,
+            "activation_completed",
+            json!({
+                "attempt_id": aid_bad,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 1,
+                "seq_end": 2
+            }),
+        ),
+        ev(
+            "boot-iso",
+            20,
+            t_now,
+            "activation_started",
+            json!({
+                "attempt_id": aid_good,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 20
+            }),
+        ),
         q_good,
-        ev("boot-iso", 22, t_now, "activation_completed", json!({
-            "attempt_id": aid_good,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 20,
-            "seq_end": 22
-        })),
+        ev(
+            "boot-iso",
+            22,
+            t_now,
+            "activation_completed",
+            json!({
+                "attempt_id": aid_good,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 20,
+                "seq_end": 22
+            }),
+        ),
     ])
     .await;
 
@@ -507,25 +626,29 @@ async fn window_error_isolation_partition_bounds_and_backoff() {
     assert_eq!(w_good["false_blocks"], 1, "{w_good}");
     assert_eq!(alerts_of_kind(&s, "transition_false_block").await.len(), 1);
 
-    let (bad_status, err_count, retry_after): (String, i64, Option<String>) = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT status, error_count, retry_after FROM activation_windows WHERE attempt_id = ?1",
-                [aid_bad],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?)
-        })
-        .await
-        .unwrap();
+    let (bad_status, err_count, retry_after): (String, i64, Option<String>) =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT status, error_count, retry_after FROM activation_windows WHERE attempt_id = ?1",
+                    [aid_bad],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .await
+            .unwrap();
     assert_eq!(bad_status, "pending");
     assert_eq!(err_count, 1);
     assert!(retry_after.is_some(), "failing window must be backed off");
 
     // `drain()` must return immediately (0) while `aid_bad` is backed off.
-    assert_eq!(picket_core::logs::transition_check::drain(&s.c.state).await.unwrap(), 0);
+    assert_eq!(
+        picket_core::logs::transition_check::drain(&s.c.state)
+            .await
+            .unwrap(),
+        0
+    );
 
     // Repair the corrupt partition and expire `retry_after` to simulate time passing past the 30s
     // backoff: `aid_bad` checks cleanly and resets `error_count` / `retry_after`.
@@ -543,19 +666,18 @@ async fn window_error_isolation_partition_bounds_and_backoff() {
         .await
         .unwrap();
     s.drain().await;
-    let (bad_status2, err_count2, retry_after2): (String, i64, Option<String>) = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT status, error_count, retry_after FROM activation_windows WHERE attempt_id = ?1",
-                [aid_bad],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?)
-        })
-        .await
-        .unwrap();
+    let (bad_status2, err_count2, retry_after2): (String, i64, Option<String>) =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT status, error_count, retry_after FROM activation_windows WHERE attempt_id = ?1",
+                    [aid_bad],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .await
+            .unwrap();
     assert_eq!(bad_status2, "checked");
     assert_eq!(err_count2, 0);
     assert!(retry_after2.is_none());
@@ -616,13 +738,19 @@ async fn reclassify_unavailable_leftover_head_exact_count_and_stale_open_timeout
         q
     };
     s.post(vec![
-        ev("boot-u", 20, t0, "activation_started", json!({
-            "attempt_id": aid_b,
-            "previous_object": obj_o,
-            "target_object": obj_t2,
-            "mode": "after_degraded",
-            "seq_start": 20
-        })),
+        ev(
+            "boot-u",
+            20,
+            t0,
+            "activation_started",
+            json!({
+                "attempt_id": aid_b,
+                "previous_object": obj_o,
+                "target_object": obj_t2,
+                "mode": "after_degraded",
+                "seq_start": 20
+            }),
+        ),
         make_fb(21, "fb.example"),
     ])
     .await;
@@ -632,13 +760,19 @@ async fn reclassify_unavailable_leftover_head_exact_count_and_stale_open_timeout
     // and announced UI event (never 1 + 1 drifted or stale).
     s.post(vec![
         make_fb(22, "fb.example"),
-        ev("boot-u", 23, t0, "activation_completed", json!({
-            "attempt_id": aid_b,
-            "previous_object": obj_o,
-            "target_object": obj_t2,
-            "seq_start": 20,
-            "seq_end": 23
-        })),
+        ev(
+            "boot-u",
+            23,
+            t0,
+            "activation_completed",
+            json!({
+                "attempt_id": aid_b,
+                "previous_object": obj_o,
+                "target_object": obj_t2,
+                "seq_start": 20,
+                "seq_end": 23
+            }),
+        ),
     ])
     .await;
     s.drain().await;
@@ -681,12 +815,18 @@ async fn reclassify_unavailable_leftover_head_exact_count_and_stale_open_timeout
         })
         .await
         .unwrap();
-    s.post(vec![ev("boot-u", 10, t0, "activation_started", json!({
-        "attempt_id": aid_a,
-        "previous_object": obj_o,
-        "target_object": obj_t1,
-        "seq_start": 10
-    }))])
+    s.post(vec![ev(
+        "boot-u",
+        10,
+        t0,
+        "activation_started",
+        json!({
+            "attempt_id": aid_a,
+            "previous_object": obj_o,
+            "target_object": obj_t1,
+            "seq_start": 10
+        }),
+    )])
     .await;
     s.drain().await;
 
@@ -721,17 +861,14 @@ async fn reclassify_unavailable_leftover_head_exact_count_and_stale_open_timeout
         .await
         .unwrap();
 
-    let pinned = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(picket_core::logs::transition_check::pinned_revisions(
-                c, &cutoff,
-            )?)
-        })
-        .await
-        .unwrap();
+    let pinned =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(picket_core::logs::transition_check::pinned_revisions(c, &cutoff)?)
+            })
+            .await
+            .unwrap();
     assert!(
         !pinned.boots.contains(&(s.edge.id.clone(), "boot-old-1".into())),
         "stale open window past retention must not pin its boot/revisions: {pinned:?}"
@@ -743,21 +880,20 @@ async fn reclassify_unavailable_leftover_head_exact_count_and_stale_open_timeout
     assert!(pinned.manifests.contains(&obj_t2));
 
     run_hook(&s, &EdgesRetention::of(&s.c.state)).await;
-    let remaining: Vec<String> = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            let mut st = c.prepare(
+    let remaining: Vec<String> =
+        s.c.state
+            .db
+            .read(move |c| {
+                let mut st = c.prepare(
                 "SELECT attempt_id FROM activation_windows WHERE attempt_id IN (?1, ?2) ORDER BY attempt_id",
             )?;
-            let rows = st
-                .query_map([aid_stale, aid_active], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            Ok::<_, anyhow::Error>(rows)
-        })
-        .await
-        .unwrap();
+                let rows = st
+                    .query_map([aid_stale, aid_active], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok::<_, anyhow::Error>(rows)
+            })
+            .await
+            .unwrap();
     assert_eq!(remaining, vec![aid_active.to_string()]);
 }
 
@@ -811,43 +947,47 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
     let q_early = make_false_allow("boot-pre", 10, t_q_early, aid_pre);
     s.post(vec![q_early]).await;
 
-    let staged_count: i64 = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT count(*) FROM activation_query_bounds WHERE attempt_id = ?1",
-                [aid_pre],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
+    let staged_count: i64 =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT count(*) FROM activation_query_bounds WHERE attempt_id = ?1",
+                    [aid_pre],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
     assert_eq!(staged_count, 1, "unmatched query must record pending bounds");
 
-    s.post(vec![ev("boot-pre", 20, t_close, "activation_completed", json!({
-        "attempt_id": aid_pre,
-        "previous_object": obj_o,
-        "target_object": obj_t,
-        "seq_start": 1,
-        "seq_end": 20
-    }))])
+    s.post(vec![ev(
+        "boot-pre",
+        20,
+        t_close,
+        "activation_completed",
+        json!({
+            "attempt_id": aid_pre,
+            "previous_object": obj_o,
+            "target_object": obj_t,
+            "seq_start": 1,
+            "seq_end": 20
+        }),
+    )])
     .await;
 
-    let remaining_staged: i64 = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT count(*) FROM activation_query_bounds WHERE attempt_id = ?1",
-                [aid_pre],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
+    let remaining_staged: i64 =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT count(*) FROM activation_query_bounds WHERE attempt_id = ?1",
+                    [aid_pre],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
     assert_eq!(
         remaining_staged, 0,
         "creating the window must consume pending bounds"
@@ -879,13 +1019,19 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
         })
         .await
         .unwrap();
-    s.post(vec![ev("boot-pre2", 20, t_close, "activation_completed", json!({
-        "attempt_id": aid_no_bounds,
-        "previous_object": obj_o,
-        "target_object": obj_t,
-        "seq_start": 1,
-        "seq_end": 20
-    }))])
+    s.post(vec![ev(
+        "boot-pre2",
+        20,
+        t_close,
+        "activation_completed",
+        json!({
+            "attempt_id": aid_no_bounds,
+            "previous_object": obj_o,
+            "target_object": obj_t,
+            "seq_start": 1,
+            "seq_end": 20
+        }),
+    )])
     .await;
     s.drain().await;
     let w_nb = window_row(&s, aid_no_bounds).await;
@@ -902,9 +1048,7 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
     let store = s.c.state.logs.writer().store().clone();
     tokio::task::spawn_blocking(move || {
         for h in 0..=span_hours {
-            let hour = t_start
-                .checked_add(jiff::SignedDuration::from_hours(h))
-                .unwrap();
+            let hour = t_start.checked_add(jiff::SignedDuration::from_hours(h)).unwrap();
             let _ = store.open(&hour, true).unwrap().unwrap();
         }
     })
@@ -913,20 +1057,32 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
 
     let q_last = make_false_allow("boot-sparse", 100, now, aid_sparse);
     s.post(vec![
-        ev("boot-sparse", 1, t_start, "activation_started", json!({
-            "attempt_id": aid_sparse,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 1
-        })),
+        ev(
+            "boot-sparse",
+            1,
+            t_start,
+            "activation_started",
+            json!({
+                "attempt_id": aid_sparse,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 1
+            }),
+        ),
         q_last,
-        ev("boot-sparse", 200, now, "activation_completed", json!({
-            "attempt_id": aid_sparse,
-            "previous_object": obj_o,
-            "target_object": obj_t,
-            "seq_start": 1,
-            "seq_end": 200
-        })),
+        ev(
+            "boot-sparse",
+            200,
+            now,
+            "activation_completed",
+            json!({
+                "attempt_id": aid_sparse,
+                "previous_object": obj_o,
+                "target_object": obj_t,
+                "seq_start": 1,
+                "seq_end": 200
+            }),
+        ),
     ])
     .await;
 
@@ -935,24 +1091,23 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
         .await
         .unwrap();
     assert_eq!(stepped1, 1);
-    let (st1, sh1): (String, Option<String>) = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT status, scan_hour FROM activation_windows WHERE attempt_id = ?1",
-                [aid_sparse],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert_eq!(st1, "pending", "sparse window should paginate across partition batches");
-    assert!(
-        sh1.is_some(),
-        "first sparse page must persist scan_hour progress"
+    let (st1, sh1): (String, Option<String>) =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT status, scan_hour FROM activation_windows WHERE attempt_id = ?1",
+                    [aid_sparse],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+    assert_eq!(
+        st1, "pending",
+        "sparse window should paginate across partition batches"
     );
+    assert!(sh1.is_some(), "first sparse page must persist scan_hour progress");
 
     // Second step resumes from scan_hour, visits remaining partitions, finds the violation in the
     // final hour, clears scan_hour, and marks the window checked.
@@ -960,19 +1115,18 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
         .await
         .unwrap();
     assert_eq!(stepped2, 1);
-    let (st2, sh2): (String, Option<String>) = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT status, scan_hour FROM activation_windows WHERE attempt_id = ?1",
-                [aid_sparse],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .await
-        .unwrap();
+    let (st2, sh2): (String, Option<String>) =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT status, scan_hour FROM activation_windows WHERE attempt_id = ?1",
+                    [aid_sparse],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
     assert_eq!(st2, "checked");
     assert!(sh2.is_none(), "completed scan must clear scan_hour");
     let w_sp = window_row(&s, aid_sparse).await;
@@ -1006,18 +1160,17 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
         .await
         .unwrap();
     run_hook(&s, &EdgesRetention::of(&s.c.state)).await;
-    let stale_left: i64 = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT count(*) FROM activation_query_bounds WHERE attempt_id = ?1",
-                [aid_stale_bound],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
+    let stale_left: i64 =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT count(*) FROM activation_query_bounds WHERE attempt_id = ?1",
+                    [aid_stale_bound],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
     assert_eq!(stale_left, 0, "stale unmatched bounds must expire on retention");
 }

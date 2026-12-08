@@ -141,7 +141,8 @@ async fn a_job_from_before_a_deletion_changes_nothing_in_the_feed_created_again(
     let def = json!({"id": "x", "name": "X", "provider": "manual", "format": "plain", "modes": {"dns": {"mode": "aggregate"}}});
     create_feed(&c, def.clone()).await;
     let r = ui(&c, Method::PUT, "/feeds/x/file")
-        .header("content-type", "text/plain").body("a.example\n".to_string())
+        .header("content-type", "text/plain")
+        .body("a.example\n".to_string())
         .send()
         .await
         .unwrap();
@@ -207,9 +208,7 @@ async fn a_source_edit_during_a_check_keeps_last_cleared() {
     );
     // The old source's slow download never became a run.
     assert!(
-        !open_keys(&c, "edit")
-            .iter()
-            .any(|k| k.contains("example.b0")),
+        !open_keys(&c, "edit").iter().any(|k| k.contains("example.b0")),
         "{:?}",
         run_list(&c, "edit").await
     );
@@ -260,7 +259,10 @@ async fn a_source_edit_or_a_deletion_during_a_run() {
             .scheduler
             .heavy
             .submit_fn("block", "test", Priority::P0, move || async move {
-                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
                 let _ = release_rx.await;
                 Ok(())
             }),
@@ -301,6 +303,9 @@ async fn a_source_edit_or_a_deletion_during_a_run() {
     )
     .await;
     assert_eq!((rows, stored, open), (0, 0, 0), "the run left nothing");
-    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test synchronization channel where peer may already have exited"
+    )]
     let _ = release_tx.send(());
 }

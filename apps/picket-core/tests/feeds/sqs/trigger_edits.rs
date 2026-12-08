@@ -18,7 +18,11 @@ async fn a_source_edited_while_a_check_finishes_is_checked_at_once() {
     def["config"]["url"] = json!(format!("https://{LISTS}/b.txt"));
     save_config(&c, Method::PUT, "/feed-providers/q", &def).await;
     reloaded(&c).await;
-    assert_eq!(c.state.feeds.last_check("q"), None, "the edit reset the last check");
+    assert_eq!(
+        c.state.feeds.last_check("q"),
+        None,
+        "the edit reset the last check"
+    );
     resume.send(()).unwrap();
     wait_until("the edited source's check", || async {
         srv.seen().iter().any(|r| r.host == LISTS && r.path == "/b.txt")

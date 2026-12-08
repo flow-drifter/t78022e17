@@ -2,10 +2,10 @@
 //! currently knows, and the logs' device filter taking the device key.
 
 use crate::common;
-use common::logs::ts;
-use common::views::{core, post, q_rec};
 use common::bundles::get;
 use common::edge::FakeEdge;
+use common::logs::ts;
+use common::views::{core, post, q_rec};
 use jiff::Timestamp;
 use picket_core::config::{Actor, EntityKind, Op};
 use reqwest::StatusCode;
@@ -222,9 +222,17 @@ async fn the_logs_device_filter_takes_the_device_key() {
     let (_, v) = get(&c, "/logs?device=tv").await;
     assert_eq!(names(&v), ["c.example"], "{v}");
     let (_, v) = get(&c, "/logs?device=192.168.1.20").await;
-    assert_eq!(names(&v), Vec::<String>::new(), "a named device isn't keyed by its address: {v}");
+    assert_eq!(
+        names(&v),
+        Vec::<String>::new(),
+        "a named device isn't keyed by its address: {v}"
+    );
     let (_, v) = get(&c, "/logs?source_addr=192.168.1.141").await;
-    assert_eq!(names(&v).len(), 3, "client finds every record of the address: {v}");
+    assert_eq!(
+        names(&v).len(),
+        3,
+        "client finds every record of the address: {v}"
+    );
     let (_, d) = get(&c, "/devices").await;
     let keys: Vec<String> = d["items"]
         .as_array()

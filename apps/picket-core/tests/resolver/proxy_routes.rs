@@ -32,7 +32,11 @@ async fn doh(tls_name: &str) -> (TestServer, String) {
         reply.metadata.recursion_available = true;
         reply.add_query(question.clone());
         if question.query_type() == RecordType::A {
-            reply.add_answer(Record::from_rdata(question.name().clone(), 30, RData::A(A([127, 0, 0, 1].into()))));
+            reply.add_answer(Record::from_rdata(
+                question.name().clone(),
+                30,
+                RData::A(A([127, 0, 0, 1].into())),
+            ));
         }
         Reply::ok(reply.to_vec().unwrap()).header("content-type", "application/dns-message")
     })
@@ -52,16 +56,20 @@ fn asked(srv: &TestServer, name: &str) -> usize {
         .iter()
         .filter(|s| {
             Message::from_vec(&s.body).is_ok_and(|m| {
-                m.queries
-                    .iter()
-                    .any(|q| q.name().to_string().trim_end_matches('.') == name && q.query_type() == RecordType::A)
+                m.queries.iter().any(|q| {
+                    q.name().to_string().trim_end_matches('.') == name && q.query_type() == RecordType::A
+                })
             })
         })
         .count()
 }
 
 async fn send(c: &common::Core, method: Method, path: &str, body: Value) {
-    let r = common::feeds::ui(c, method, path).json(&body).send().await.unwrap();
+    let r = common::feeds::ui(c, method, path)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
 }
 
@@ -75,11 +83,21 @@ async fn count(c: &common::Core, sql: &'static str, id: &str) -> i64 {
 }
 
 async fn accepted_runs(c: &common::Core, feed: &str) -> i64 {
-    count(c, "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'", feed).await
+    count(
+        c,
+        "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'",
+        feed,
+    )
+    .await
 }
 
 async fn checks(c: &common::Core, provider: &str) -> i64 {
-    count(c, "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1", provider).await
+    count(
+        c,
+        "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1",
+        provider,
+    )
+    .await
 }
 
 async fn provider(c: &common::Core, id: &str, host: &str) {
@@ -114,62 +132,116 @@ async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
     feed_http.test_dns_port = lists.addr.port();
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
-        picket_core::run::StartOptions { feed_http, ..options() },
+        picket_core::run::StartOptions {
+            feed_http,
+            ..options()
+        },
     )
     .await;
     send(&c, Method::PUT, "/secrets/relay_pw", json!({"value": "pw-1"})).await;
-    send(&c, Method::POST, "/trust-stores", json!({"id": "member-ca", "name": "Member CA", "pem": member_ca})).await;
-    send(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "socks5",
+    send(
+        &c,
+        Method::POST,
+        "/trust-stores",
+        json!({"id": "member-ca", "name": "Member CA", "pem": member_ca}),
+    )
+    .await;
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({"id": "relay", "name": "Relay", "protocol": "socks5",
         "address": socks.addr.to_string(),
-        "authentication": {"username": "core", "password_secret": "${secret:relay_pw}"}}))
+        "authentication": {"username": "core", "password_secret": "${secret:relay_pw}"}}),
+    )
     .await;
     send(&c, Method::POST, "/upstreams", json!({"id": "doh-1", "name": "doh-1", "protocol": "doh",
         "ip": member.addr.ip(), "port": member.addr.port(), "tls_host": "resolver.example", "path": "/dns-query",
         "trust_store": "member-ca", "operator": "member"}))
     .await;
-    send(&c, Method::POST, "/upstream-groups", json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["doh-1"],
-        "strategy": "failover", "proxy": "relay"}))
+    send(
+        &c,
+        Method::POST,
+        "/upstream-groups",
+        json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["doh-1"],
+        "strategy": "failover", "proxy": "relay"}),
+    )
     .await;
-    send(&c, Method::PUT, "/settings", json!({"resolver": {"group": "core-dns"}})).await;
+    send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"resolver": {"group": "core-dns"}}),
+    )
+    .await;
     let (_, view) = get(&c, "/upstream-groups/core-dns/resolved").await;
     assert_eq!(view["effective"]["proxy"], "relay", "{view}");
-    let route = c.state.config.core_resolver().and_then(|g| g.route).expect("its route");
+    let route = c
+        .state
+        .config
+        .core_resolver()
+        .and_then(|g| g.route)
+        .expect("its route");
     assert_eq!(route.proxy, "relay");
     assert!(route.dialer.is_some(), "core's clients dial through it");
 
     provider(&c, "p1", "lists.example").await;
-    assert!(eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await, "the download");
-    assert!(asked(&member, "lists.example") >= 1, "the member resolved the host");
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await,
+        "the download"
+    );
+    assert!(
+        asked(&member, "lists.example") >= 1,
+        "the member resolved the host"
+    );
     assert!(
         socks.tunnels().contains(&member.addr.to_string()),
         "through the proxy, to the member's address: {:?}",
         socks.tunnels()
     );
-    assert!(socks.auths().iter().all(|a| *a == basic("core", "pw-1")), "{:?}", socks.auths());
+    assert!(
+        socks.auths().iter().all(|a| *a == basic("core", "pw-1")),
+        "{:?}",
+        socks.auths()
+    );
 
     // A rotated password is a new route: the clients built for the old one are built again.
     send(&c, Method::PUT, "/secrets/relay_pw", json!({"value": "pw-2"})).await;
-    let rotated = c.state.config.core_resolver().and_then(|g| g.route).expect("its route");
+    let rotated = c
+        .state
+        .config
+        .core_resolver()
+        .and_then(|g| g.route)
+        .expect("its route");
     assert_ne!(rotated, route, "a new route for the rotated credential");
 
     // Core runs its resolver: the proxy can't leave core out of where it can be reached.
     let r = common::feeds::ui(&c, Method::PUT, "/proxies/relay")
-        .json(&json!({"id": "relay", "name": "Relay", "protocol": "socks5", "address": socks.addr.to_string(),
+        .json(
+            &json!({"id": "relay", "name": "Relay", "protocol": "socks5", "address": socks.addr.to_string(),
             "authentication": {"username": "core", "password_secret": "${secret:relay_pw}"},
-            "reachable_from": {"core": false, "edges": "all"}}))
+            "reachable_from": {"core": false, "edges": "all"}}),
+        )
         .send()
         .await
         .unwrap();
     assert!(r.status().is_client_error(), "{}", r.status());
     let text = r.text().await.unwrap();
-    assert!(text.contains("proxy_unreachable_from") && text.contains("relay"), "{text}");
+    assert!(
+        text.contains("proxy_unreachable_from") && text.contains("relay"),
+        "{text}"
+    );
 
     // The proxy goes offline; the member stays reachable directly.
     socks.offline().await;
     let before = member.seen().len();
     provider(&c, "p2", "other.example").await;
     assert!(eventually(|| async { checks(&c, "p2").await >= 1 && !c.state.feeds.is_checking("p2") }).await);
-    assert_eq!(accepted_runs(&c, "p2").await, 0, "no download without the route's answer");
+    assert_eq!(
+        accepted_runs(&c, "p2").await,
+        0,
+        "no download without the route's answer"
+    );
     assert_eq!(member.seen().len(), before, "nothing asked the member directly");
     // Core couldn't reach the proxy: its alert names it.
     assert!(
@@ -178,10 +250,18 @@ async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
     );
     // Deleting the proxy resolves it (its consumers move to a direct group first).
     send(&c, Method::PUT, "/settings", json!({"resolver": "system"})).await;
-    send(&c, Method::PUT, "/upstream-groups/core-dns", json!({"id": "core-dns", "name": "Core DNS",
-        "upstreams": ["doh-1"], "strategy": "failover"}))
+    send(
+        &c,
+        Method::PUT,
+        "/upstream-groups/core-dns",
+        json!({"id": "core-dns", "name": "Core DNS",
+        "upstreams": ["doh-1"], "strategy": "failover"}),
+    )
     .await;
-    let r = common::feeds::ui(&c, Method::DELETE, "/proxies/relay").send().await.unwrap();
+    let r = common::feeds::ui(&c, Method::DELETE, "/proxies/relay")
+        .send()
+        .await
+        .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     assert!(
         eventually(|| async { !alert_open(&c, "proxy_unreachable:relay").await }).await,
@@ -190,7 +270,13 @@ async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
 }
 
 async fn alert_open(c: &common::Core, key: &str) -> bool {
-    count(c, "SELECT count(*) FROM alerts WHERE dedupe_key = ?1 AND state = 'open'", key).await > 0
+    count(
+        c,
+        "SELECT count(*) FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
+        key,
+    )
+    .await
+        > 0
 }
 
 /// A `dns` lookup provider asks its group's member through the group's HTTPS proxy (the proxy's
@@ -203,17 +289,33 @@ async fn a_dns_provider_asks_its_group_through_the_groups_proxy() {
     let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), options()).await;
     c.state.clock.pin(true);
     for (id, pem) in [("member-ca", &member_ca), ("proxy-ca", &https.pem)] {
-        send(&c, Method::POST, "/trust-stores", json!({"id": id, "name": id, "pem": pem, "mozilla_roots": false})).await;
+        send(
+            &c,
+            Method::POST,
+            "/trust-stores",
+            json!({"id": id, "name": id, "pem": pem, "mozilla_roots": false}),
+        )
+        .await;
     }
-    send(&c, Method::POST, "/proxies", json!({"id": "tls-relay", "name": "TLS relay", "protocol": "https",
-        "address": https.addr.to_string(), "tls_server_name": PROXY_NAME, "trust_store": "proxy-ca"}))
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({"id": "tls-relay", "name": "TLS relay", "protocol": "https",
+        "address": https.addr.to_string(), "tls_server_name": PROXY_NAME, "trust_store": "proxy-ca"}),
+    )
     .await;
     put_entity(&c, "upstreams", "v1", json!({"id": "v1", "name": "v1", "protocol": "doh", "ip": member.addr.ip(),
         "port": member.addr.port(), "tls_host": "verdicts.example", "path": "/dns-query", "trust_store": "member-ca",
         "operator": "verdicts"}))
     .await;
-    put_entity(&c, "upstream-groups", "verdicts", json!({"id": "verdicts", "name": "Verdicts", "upstreams": ["v1"],
-        "proxy": "tls-relay"}))
+    put_entity(
+        &c,
+        "upstream-groups",
+        "verdicts",
+        json!({"id": "verdicts", "name": "Verdicts", "upstreams": ["v1"],
+        "proxy": "tls-relay"}),
+    )
     .await;
     c.state
         .config
@@ -226,17 +328,30 @@ async fn a_dns_provider_asks_its_group_through_the_groups_proxy() {
         )
         .await
         .unwrap();
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
 
     let filter = c.state.lookups.client("filter").expect("core runs the provider");
-    let a = filter.lookup_async("routed.example", AsyncOptions::default()).await;
+    let a = filter
+        .lookup_async("routed.example", AsyncOptions::default())
+        .await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
     assert!(asked(&member, "routed.example") >= 1);
-    assert!(https.tunnels().contains(&member.addr.to_string()), "{:?}", https.tunnels());
+    assert!(
+        https.tunnels().contains(&member.addr.to_string()),
+        "{:?}",
+        https.tunnels()
+    );
 
     https.offline().await;
     let before = member.seen().len();
-    let a = filter.lookup_async("offline.example", AsyncOptions::default()).await;
+    let a = filter
+        .lookup_async("offline.example", AsyncOptions::default())
+        .await;
     assert!(!matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
     assert_eq!(member.seen().len(), before, "nothing asked the member directly");
 }
@@ -250,21 +365,42 @@ async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation()
     relay.require_basic("audit-user", "pw-1");
     let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), options()).await;
     send(&c, Method::PUT, "/secrets/audit_pw", json!({"value": "pw-1"})).await;
-    send(&c, Method::POST, "/trust-stores", json!({"id": "member-ca", "name": "Member CA", "pem": member_ca,
-        "mozilla_roots": false}))
+    send(
+        &c,
+        Method::POST,
+        "/trust-stores",
+        json!({"id": "member-ca", "name": "Member CA", "pem": member_ca,
+        "mozilla_roots": false}),
+    )
     .await;
-    send(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "http",
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({"id": "relay", "name": "Relay", "protocol": "http",
         "address": relay.addr.to_string(),
-        "authentication": {"username": "audit-user", "password_secret": "${secret:audit_pw}"}}))
+        "authentication": {"username": "audit-user", "password_secret": "${secret:audit_pw}"}}),
+    )
     .await;
     put_entity(&c, "upstreams", "a1", json!({"id": "a1", "name": "a1", "protocol": "doh", "ip": member.addr.ip(),
         "port": member.addr.port(), "tls_host": "audit.example", "path": "/dns-query", "trust_store": "member-ca",
         "operator": "audit"}))
     .await;
-    put_entity(&c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["a1"],
-        "proxy": "relay"}))
+    put_entity(
+        &c,
+        "upstream-groups",
+        "audit",
+        json!({"id": "audit", "name": "Audit", "upstreams": ["a1"],
+        "proxy": "relay"}),
+    )
     .await;
-    send(&c, Method::PUT, "/settings", json!({"dnssec": {"group": "audit"}})).await;
+    send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"dnssec": {"group": "audit"}}),
+    )
+    .await;
     let group = c.state.config.refs().dnssec.clone().expect("the audit's group");
     assert_eq!(group.members.first().expect("its member").route(), "relay");
     use picket_core::dnssec::validator::ChainResolver as _;
@@ -272,12 +408,19 @@ async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation()
     let audit = |name: &'static str| {
         let r = &resolver;
         async move {
-            let a = r.query(&Name::from_ascii(name).unwrap(), RecordType::A).await.expect("an answer");
+            let a = r
+                .query(&Name::from_ascii(name).unwrap(), RecordType::A)
+                .await
+                .expect("an answer");
             assert!(!Message::from_vec(&a).unwrap().answers.is_empty());
         }
     };
     audit("one.example.").await;
-    assert_eq!(relay.tunnels(), [member.addr.to_string()], "to the member's address");
+    assert_eq!(
+        relay.tunnels(),
+        [member.addr.to_string()],
+        "to the member's address"
+    );
     assert_eq!(relay.auths(), [basic("audit-user", "pw-1")]);
 
     // A rotation: the proxy takes the new password only, and the next query sends it.
@@ -293,7 +436,10 @@ async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation()
     };
     let client = c.state.dnssec.group.client().expect("core's client");
     let mut q = Message::new(7, MessageType::Query, OpCode::Query);
-    q.add_query(Query::query(Name::from_ascii("three.example.").unwrap(), RecordType::A));
+    q.add_query(Query::query(
+        Name::from_ascii("three.example.").unwrap(),
+        RecordType::A,
+    ));
     let tunnels = relay.tunnels().len();
     client
         .query(&direct, &q.to_vec().unwrap(), std::time::Duration::from_secs(5))
@@ -317,14 +463,22 @@ async fn an_http_provider_tunnels_through_its_own_proxy_by_name() {
     feed_http.resolve.clear();
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
-        picket_core::run::StartOptions { feed_http, ..options() },
+        picket_core::run::StartOptions {
+            feed_http,
+            ..options()
+        },
     )
     .await;
     c.state.clock.pin(true);
     send(&c, Method::PUT, "/secrets/api_pw", json!({"value": "pw-1"})).await;
-    send(&c, Method::POST, "/proxies", json!({"id": "api-relay", "name": "API relay", "protocol": "http",
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({"id": "api-relay", "name": "API relay", "protocol": "http",
         "address": http.addr.to_string(),
-        "authentication": {"username": "api-user", "password_secret": "${secret:api_pw}"}}))
+        "authentication": {"username": "api-user", "password_secret": "${secret:api_pw}"}}),
+    )
     .await;
     let body = |proxy: Option<Value>| {
         let mut b = json!({"id": "api", "name": "API", "module": "http_json",
@@ -342,31 +496,58 @@ async fn an_http_provider_tunnels_through_its_own_proxy_by_name() {
     assert_eq!(v["provenance"]["proxy"]["source"], "default", "inherited: {v}");
     send(&c, Method::PUT, "/lookup-providers/api", body(Some(Value::Null))).await;
     let (_, v) = get(&c, "/lookup-providers/api/resolved").await;
-    assert_eq!(v["provenance"]["proxy"]["source"], "override", "explicit direct: {v}");
-    send(&c, Method::PUT, "/lookup-providers/api", body(Some(json!("api-relay")))).await;
+    assert_eq!(
+        v["provenance"]["proxy"]["source"], "override",
+        "explicit direct: {v}"
+    );
+    send(
+        &c,
+        Method::PUT,
+        "/lookup-providers/api",
+        body(Some(json!("api-relay"))),
+    )
+    .await;
     let (_, v) = get(&c, "/lookup-providers/api/resolved").await;
     assert_eq!(v["effective"]["proxy"], "api-relay", "{v}");
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
 
     let client = c.state.lookups.client("api").expect("core runs the provider");
     let a = client.lookup_async("bad.example", AsyncOptions::default()).await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
     assert_eq!(api.seen().len(), 1, "the API answered through the proxy");
-    assert_eq!(http.tunnels(), [format!("api.example:{}", api.addr.port())], "by name, never an address");
+    assert_eq!(
+        http.tunnels(),
+        [format!("api.example:{}", api.addr.port())],
+        "by name, never an address"
+    );
     assert_eq!(http.auths(), [basic("api-user", "pw-1")]);
 
     // A rotation: the proxy takes the new password only, and the provider's next request sends it.
     http.require_basic("api-user", "pw-2");
     send(&c, Method::PUT, "/secrets/api_pw", json!({"value": "pw-2"})).await;
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
-    let a = client.lookup_async("rotated.example", AsyncOptions::default()).await;
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
+    let a = client
+        .lookup_async("rotated.example", AsyncOptions::default())
+        .await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
     assert_eq!(http.auths().last(), Some(&basic("api-user", "pw-2")));
 
     // Its proxy goes offline: the lookup fails, and nothing reaches the API directly.
     http.offline().await;
     let before = api.seen().len();
-    let a = client.lookup_async("other.example", AsyncOptions::default()).await;
+    let a = client
+        .lookup_async("other.example", AsyncOptions::default())
+        .await;
     assert!(!matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
     assert_eq!(api.seen().len(), before, "nothing reached the API directly");
 }
@@ -383,32 +564,65 @@ async fn a_direct_http_provider_resolves_through_its_dns_group() {
     feed_http.test_dns_port = api.addr.port();
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
-        picket_core::run::StartOptions { feed_http, ..options() },
+        picket_core::run::StartOptions {
+            feed_http,
+            ..options()
+        },
     )
     .await;
     c.state.clock.pin(true);
-    send(&c, Method::POST, "/trust-stores", json!({"id": "member-ca", "name": "Member CA", "pem": member_ca})).await;
-    send(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "socks5",
-        "address": socks.addr.to_string()}))
+    send(
+        &c,
+        Method::POST,
+        "/trust-stores",
+        json!({"id": "member-ca", "name": "Member CA", "pem": member_ca}),
+    )
+    .await;
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({"id": "relay", "name": "Relay", "protocol": "socks5",
+        "address": socks.addr.to_string()}),
+    )
     .await;
     put_entity(&c, "upstreams", "n1", json!({"id": "n1", "name": "n1", "protocol": "doh", "ip": member.addr.ip(),
         "port": member.addr.port(), "tls_host": "names.example", "path": "/dns-query", "trust_store": "member-ca",
         "operator": "names"}))
     .await;
-    put_entity(&c, "upstream-groups", "names", json!({"id": "names", "name": "Names", "upstreams": ["n1"],
-        "proxy": "relay"}))
+    put_entity(
+        &c,
+        "upstream-groups",
+        "names",
+        json!({"id": "names", "name": "Names", "upstreams": ["n1"],
+        "proxy": "relay"}),
+    )
     .await;
-    send(&c, Method::POST, "/lookup-providers", json!({"id": "api", "name": "API", "module": "http_json",
+    send(
+        &c,
+        Method::POST,
+        "/lookup-providers",
+        json!({"id": "api", "name": "API", "module": "http_json",
         "dns_group": "names",
         "config": {"url": format!("https://api.example:{}/{{domain}}", api.addr.port()),
                    "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
-        "recheck": {"enabled": false}}))
+        "recheck": {"enabled": false}}),
+    )
     .await;
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
     let client = c.state.lookups.client("api").expect("core runs the provider");
     let a = client.lookup_async("bad.example", AsyncOptions::default()).await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
     assert!(asked(&member, "api.example") >= 1, "its group resolved the host");
-    assert!(socks.tunnels().contains(&member.addr.to_string()), "{:?}", socks.tunnels());
+    assert!(
+        socks.tunnels().contains(&member.addr.to_string()),
+        "{:?}",
+        socks.tunnels()
+    );
     assert_eq!(api.seen().len(), 1);
 }

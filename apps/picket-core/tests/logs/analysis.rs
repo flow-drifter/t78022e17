@@ -444,7 +444,10 @@ async fn trial_bundles_would_block() {
     // #128: every count is whole here, and the coverage is the profile's query log.
     assert_eq!(v["complete"], true, "{v}");
     assert_eq!(v["partial"], json!([]));
-    assert_eq!((v["names_total"].as_i64(), v["devices_total"].as_i64()), (Some(3), Some(1)));
+    assert_eq!(
+        (v["names_total"].as_i64(), v["devices_total"].as_i64()),
+        (Some(3), Some(1))
+    );
     assert_eq!(v["unattributed"], 0);
     assert_eq!(v["coverage"]["query_log"], "all");
 
@@ -642,16 +645,27 @@ async fn query_log_api_and_restart() {
     assert_eq!(serde_json::from_str::<Value>(&timings).unwrap(), row["us"]);
     // Older or damaged partition data bypasses ingestion; a malformed tree still leaves the
     // retained query and its aggregate timings available.
-    let file = s.c.dir.path().join("logs").join(picket_core::logs::partition::partition_file_name(&now));
-    rusqlite::Connection::open(file).unwrap().execute(
-        "UPDATE events SET trace_json = json_set(trace_json, '$.spans[0].parent', 0) WHERE seq = 20",
-        [],
-    ).unwrap();
+    let file =
+        s.c.dir
+            .path()
+            .join("logs")
+            .join(picket_core::logs::partition::partition_file_name(&now));
+    rusqlite::Connection::open(file)
+        .unwrap()
+        .execute(
+            "UPDATE events SET trace_json = json_set(trace_json, '$.spans[0].parent', 0) WHERE seq = 20",
+            [],
+        )
+        .unwrap();
     let (_, damaged) = get(&s.c, &format!("/logs/{}", row["id"].as_str().unwrap())).await;
     assert!(damaged.get("trace").is_none());
     assert_eq!(damaged["us"], row["us"]);
     for page in [&p2, &p3] {
-        let (_, detail) = get(&s.c, &format!("/logs/{}", page["items"][0]["id"].as_str().unwrap())).await;
+        let (_, detail) = get(
+            &s.c,
+            &format!("/logs/{}", page["items"][0]["id"].as_str().unwrap()),
+        )
+        .await;
         assert!(detail.get("trace").is_none());
     }
     let (_, v) = get(&s.c, "/logs?qname=example&match=suffix").await;
@@ -1041,9 +1055,13 @@ async fn tiering_dry_run_counts_blocks_from_cold() {
         .await
         .unwrap();
     assert_eq!(due.len(), 1);
-    let r = picket_core::compiler::tier::dry_run(&picket_core::compiler::BuildCx::of(&s.c.state), &due[0], Timestamp::now())
-        .await
-        .unwrap();
+    let r = picket_core::compiler::tier::dry_run(
+        &picket_core::compiler::BuildCx::of(&s.c.state),
+        &due[0],
+        Timestamp::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status, "done", "{r:?}");
     assert_eq!(r.blocks, Some(5));
     // ads.example is also listed by f-priv (hot): only sec-only.example's two blocks go cold.
@@ -1468,7 +1486,14 @@ async fn waterfall_batch_cost() {
         let mut body = Vec::new();
         let start = std::time::Instant::now();
         for i in 0..1000 {
-            let mut q = s.q("cost", i + 1, at + jiff::SignedDuration::from_micros(i as i64), "www.example", "allow", Value::Null);
+            let mut q = s.q(
+                "cost",
+                i + 1,
+                at + jiff::SignedDuration::from_micros(i as i64),
+                "www.example",
+                "allow",
+                Value::Null,
+            );
             let d = (i * 71) % 911;
             q["us"] = json!({"total": d + 20, "filter": 2});
             if capture {
@@ -1496,8 +1521,14 @@ async fn waterfall_batch_cost() {
         assert_eq!(s.edge.post_raw_logs(gz).await.status(), 200);
         let post = start.elapsed();
         assert_eq!(s.part::<u64>(at, "SELECT count(*) FROM events"), 1000);
-        let size: u64 = s.part(at, "SELECT page_count*page_size FROM pragma_page_count, pragma_page_size");
-        println!("capture={capture} raw={} gzip={compressed} partition={size} prepare={preparation:?} compress={compress:?} post={post:?}", body.len());
+        let size: u64 = s.part(
+            at,
+            "SELECT page_count*page_size FROM pragma_page_count, pragma_page_size",
+        );
+        println!(
+            "capture={capture} raw={} gzip={compressed} partition={size} prepare={preparation:?} compress={compress:?} post={post:?}",
+            body.len()
+        );
         if capture {
             let mut lines = Vec::new();
             for i in 0..1000u64 {
@@ -1516,9 +1547,21 @@ async fn waterfall_batch_cost() {
             let elapsed = start.elapsed();
             s.c.state.logs.drain_deliveries().await.unwrap();
             let stored = start.elapsed();
-            assert_eq!(s.part::<u64>(at, "SELECT count(*) FROM events WHERE json_extract(trace_json,'$.delivery.outcome')='sent'"), 1000);
-            let size: u64 = s.part(at, "SELECT page_count*page_size FROM pragma_page_count, pragma_page_size");
-            println!("delivery raw={} gzip={zipped} partition={size} ack={elapsed:?} stored={stored:?}", lines.len());
+            assert_eq!(
+                s.part::<u64>(
+                    at,
+                    "SELECT count(*) FROM events WHERE json_extract(trace_json,'$.delivery.outcome')='sent'"
+                ),
+                1000
+            );
+            let size: u64 = s.part(
+                at,
+                "SELECT page_count*page_size FROM pragma_page_count, pragma_page_size",
+            );
+            println!(
+                "delivery raw={} gzip={zipped} partition={size} ack={elapsed:?} stored={stored:?}",
+                lines.len()
+            );
         }
     }
 }

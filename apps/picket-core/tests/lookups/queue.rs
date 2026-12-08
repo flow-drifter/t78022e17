@@ -69,71 +69,102 @@ async fn async_attachments_queue_and_live_entries_settle() {
 /// each admission's origin and shares the terminal work; a replay writes neither again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retained_async_waterfall_follows_the_admitted_work() {
-    let s = Setup::new(http_json(json!({})),
+    let s = Setup::new(
+        http_json(json!({})),
         json!({"id":"kids","name":"Kids","lookup_providers":[{"provider":"q9","timing":"after_answer"}]}),
-        by_name()).await;
+        by_name(),
+    )
+    .await;
     let traced = || {
         let mut v = s.query("good.example.org");
         v["us"]["trace"] = json!({"spans":[], "truncated":false});
         v
     };
     let detail = |v: &Value| {
-        let id = picket_core::logs::record::record_id(v["ts"].as_str().unwrap(), &s.edge.id, "b1", v["seq"].as_i64().unwrap());
+        let id = picket_core::logs::record::record_id(
+            v["ts"].as_str().unwrap(),
+            &s.edge.id,
+            "b1",
+            v["seq"].as_i64().unwrap(),
+        );
         let c = &s.c;
         async move {
             let (status, body) = common::bundles::get(c, &format!("/logs/{id}")).await;
-            assert_eq!(status,200,"{body}");
+            assert_eq!(status, 200, "{body}");
             body
         }
     };
     let first = traced();
     let second = traced();
     let batch = vec![first.clone(), second.clone(), s.query("bad.untimed.example.org")];
-    let timings = s.c.state.analysis
-        .pause_at(picket_core::logs::analysis::FailPoint::LookupAdmissionTiming);
+    let timings =
+        s.c.state
+            .analysis
+            .pause_at(picket_core::logs::analysis::FailPoint::LookupAdmissionTiming);
     tokio::time::timeout(Duration::from_secs(10), s.post(batch.clone()))
         .await
         .expect("the mixed batch was acknowledged");
     tokio::time::timeout(Duration::from_secs(10), timings.reached.notified())
         .await
         .unwrap();
-    wait_for("both lookup outcomes while timing storage is paused", 10, || async {
-        q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await == 2
-            && q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await == 1
+    wait_for(
+        "both lookup outcomes while timing storage is paused",
+        10,
+        || async {
+            q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await == 2
+                && q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await == 1
+        },
+    )
+    .await;
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_queries").await,
+        0
+    );
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_results").await,
+        0
+    );
+    timings.resume.notify_one();
+    wait_for("shared terminal observation", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_results").await == 1
     })
     .await;
-    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_queries").await, 0);
-    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_results").await, 0);
-    timings.resume.notify_one();
-    wait_for("shared terminal observation",20,|| async {
-        q::<i64>(&s.c,"SELECT count(*) FROM lookup_trace_results").await == 1
-    }).await;
     let record = detail(&first).await;
-    assert!(record["trace"]["delivery"].is_null(), "after-answer work finished before delivery was reported");
+    assert!(
+        record["trace"]["delivery"].is_null(),
+        "after-answer work finished before delivery was reported"
+    );
     let span = &record["async_waterfall"]["spans"][0];
-    assert_eq!(span["outcome"],"clean");
-    assert_eq!(span["queued_us"],0);
+    assert_eq!(span["outcome"], "clean");
+    assert_eq!(span["queued_us"], 0);
     assert!(span["end_us"].as_i64().unwrap() >= span["start_us"].as_i64().unwrap());
-    assert_eq!(detail(&second).await["async_waterfall"]["spans"][0]["shared"],true);
+    assert_eq!(
+        detail(&second).await["async_waterfall"]["spans"][0]["shared"],
+        true
+    );
     let observation = json!({"t":"delivery","ts":first["ts"],"boot":"b1","seq":9000,
         "query_seq":first["seq"],"delivery":{"outcome":"sent","start_us":42,"end_us":45}});
     s.post(vec![observation.clone()]).await;
     s.c.state.logs.drain_deliveries().await.unwrap();
-    assert_eq!(detail(&first).await["trace"]["delivery"]["end_us"],45);
+    assert_eq!(detail(&first).await["trace"]["delivery"]["end_us"], 45);
     s.post(vec![observation]).await;
     assert!(detail(&second).await["trace"]["delivery"].is_null());
     s.post(batch).await;
     let cached = traced();
-    s.post(vec![cached.clone(),s.query("untraced.example.org")]).await;
+    s.post(vec![cached.clone(), s.query("untraced.example.org")])
+        .await;
     wait_for("cached admission timing", 10, || async {
         q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_queries").await == 3
     })
     .await;
     let record = detail(&cached).await;
     let span = &record["async_waterfall"]["spans"][0];
-    assert_eq!(span["outcome"],"cached_clean");
+    assert_eq!(span["outcome"], "cached_clean");
     assert!(span["start_us"].is_null());
-    assert_eq!(q::<i64>(&s.c,"SELECT count(*) FROM lookup_trace_queries").await,3);
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_queries").await,
+        3
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -142,24 +173,47 @@ async fn failed_waterfall_writes_preserve_shared_lookup_verdicts_and_blocks() {
         http_json(json!({"recheck": {"enabled": true, "after": ["1d"], "jitter": "0s"}})),
         json!({"id":"kids","name":"Kids","lookup_providers":[{"provider":"q9","timing":"after_answer"}]}),
         by_name(),
-    ).await;
-    for (i, table) in ["lookup_trace_queries", "lookup_trace_results"].into_iter().enumerate() {
-        s.c.state.db.write(move |db| {
-            db.execute_batch(&format!(
-                "DROP TRIGGER IF EXISTS fail_timing;
+    )
+    .await;
+    for (i, table) in ["lookup_trace_queries", "lookup_trace_results"]
+        .into_iter()
+        .enumerate()
+    {
+        s.c.state
+            .db
+            .write(move |db| {
+                db.execute_batch(&format!(
+                    "DROP TRIGGER IF EXISTS fail_timing;
                  CREATE TRIGGER fail_timing BEFORE INSERT ON {table}
                  BEGIN SELECT RAISE(ROLLBACK, 'timing storage unavailable'); END;"
-            ))?;
-            Ok::<_, anyhow::Error>(())
-        }).await.unwrap();
-        let timing = s.c.state.analysis.pause_at(picket_core::logs::analysis::FailPoint::LookupTerminalTiming);
+                ))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let timing =
+            s.c.state
+                .analysis
+                .pause_at(picket_core::logs::analysis::FailPoint::LookupTerminalTiming);
         let name = format!("bad{i}.example.org");
         let mut traced = s.query(&name);
         traced["us"]["trace"] = json!({"spans": [], "truncated": false});
-        let id = picket_core::logs::record::record_id(traced["ts"].as_str().unwrap(), &s.edge.id, "b1", traced["seq"].as_i64().unwrap());
+        let id = picket_core::logs::record::record_id(
+            traced["ts"].as_str().unwrap(),
+            &s.edge.id,
+            "b1",
+            traced["seq"].as_i64().unwrap(),
+        );
         s.post(vec![traced, s.query(&name)]).await;
-        tokio::time::timeout(Duration::from_secs(10), timing.reached.notified()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), s.c.state.lookups.wait_released("q9", &name)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), timing.reached.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            s.c.state.lookups.wait_released("q9", &name),
+        )
+        .await
+        .unwrap();
         wait_for("provider verdict and Block", 10, || async {
             q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await == (i + 1) as i64
                 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue WHERE reason='recheck' AND json_type(context_json, '$.need')='null'").await == (i + 1) as i64
@@ -209,10 +263,18 @@ async fn retries_wait_for_late_answers() {
     // The late answer for the first.
     s.post(vec![s.late("q9", "bad.late.example", "block", &now_ts())])
         .await;
-    s.c.state.lookups.simulate_clock_offset(jiff::SignedDuration::from_secs(2));
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_secs(2));
     picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
-    assert_eq!(s.module.calls(), 0, "no attempt before after_answer_timeout_ms + 5 s");
-    s.c.state.lookups.simulate_clock_offset(jiff::SignedDuration::from_secs(30));
+    assert_eq!(
+        s.module.calls(),
+        0,
+        "no attempt before after_answer_timeout_ms + 5 s"
+    );
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_secs(30));
     wait_for("the retries to be done", 20, || async {
         q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
     })
@@ -581,9 +643,7 @@ async fn scope_follows_a_bundle_edit_that_leaves_the_runs_alone() {
     .await;
     common::bundles::manual_feed(&s.c, "px", json!({})).await;
     common::bundles::save(&s.c, "px", "||pat*.example.org^\n").await;
-    let bundle = |types: Value| {
-        json!({"id": "pxb", "name": "pxb", "purpose": "block", "feeds": [{"feed": "px", "rule_types": types}]})
-    };
+    let bundle = |types: Value| json!({"id": "pxb", "name": "pxb", "purpose": "block", "feeds": [{"feed": "px", "rule_types": types}]});
     common::bundles::put_entity(&s.c, "bundles", "pxb", bundle(json!(["ip"]))).await;
     common::bundles::put_entity(
         &s.c,
@@ -607,9 +667,7 @@ async fn scope_follows_a_bundle_edit_that_leaves_the_runs_alone() {
             async move { log.lock().unwrap().iter().any(|(_, name)| name == n) }
         }
     };
-    let settled = || async {
-        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
-    };
+    let settled = || async { q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0 };
     s.post(vec![s.query("pat1.example.org"), s.query("ctrl1.example.org")])
         .await;
     wait_for("the calls", 20, called("ctrl1.example.org")).await;
@@ -726,7 +784,10 @@ async fn a_provider_slot_wait_excludes_the_running_row_from_delayed_depth() {
     assert_eq!((counts.ready, counts.delayed, counts.in_flight), (0, 1, 1));
     assert_eq!(counts.waiting, Some(WaitingReason::ProviderBusy));
     let wait = picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
-    assert_eq!(wait, CAPACITY_RECHECK, "a full provider waits for a released claim");
+    assert_eq!(
+        wait, CAPACITY_RECHECK,
+        "a full provider waits for a released claim"
+    );
     assert_eq!(s.module.calls(), 1);
     release.notify_one();
     assert_eq!(first.wait().await.unwrap(), Completion::Done);
@@ -762,7 +823,9 @@ async fn a_recheck_added_during_a_call_keeps_its_own_receipt_and_deadline() {
     let mut waiting = Box::pin(later.wait());
     assert!(futures_util::poll!(&mut waiting).is_pending());
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 1);
-    s.c.state.lookups.simulate_clock_offset(jiff::SignedDuration::from_hours(2));
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_hours(2));
     assert_eq!(waiting.await.unwrap(), picket_core::queues::Completion::Done);
     assert_eq!(s.module.calls(), 2);
 }
@@ -867,15 +930,22 @@ async fn a_failed_outbox_flush_preserves_the_admission_receipts() {
         by_name(),
     ).await;
     seed_lookup_share(&s).await;
-    s.c.state.db.write(|c| {
-        c.execute_batch("CREATE TEMP TRIGGER keep_outbox BEFORE DELETE ON metric_outbox
-            BEGIN SELECT RAISE(ABORT, 'delay outbox delivery'); END")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
-    let queries = ["first.example", "second.example"].map(|name| {
-        QueryInfo::of(&serde_json::from_value(s.query(name)).unwrap(), false)
-    });
-    let (applied, receipts) = apply_observed(&s.c.state, "e1", queries.into(), vec![]).await.unwrap();
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER keep_outbox BEFORE DELETE ON metric_outbox
+            BEGIN SELECT RAISE(ABORT, 'delay outbox delivery'); END",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let queries = ["first.example", "second.example"]
+        .map(|name| QueryInfo::of(&serde_json::from_value(s.query(name)).unwrap(), false));
+    let (applied, receipts) = apply_observed(&s.c.state, "e1", queries.into(), vec![])
+        .await
+        .unwrap();
     assert_eq!((applied.queued, applied.dropped), (1, 1));
     let mut done = 0;
     let mut dropped = 0;
@@ -888,12 +958,19 @@ async fn a_failed_outbox_flush_preserves_the_admission_receipts() {
     }
     assert_eq!((done, dropped, s.module.calls()), (1, 1, 1));
     assert!(q::<i64>(&s.c, "SELECT count(*) FROM metric_outbox").await > 0);
-    s.c.state.db.write(|c| {
-        c.execute_batch("DROP TRIGGER keep_outbox")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch("DROP TRIGGER keep_outbox")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     picket_core::metrics::outbox::flush(&s.c.state).await.unwrap();
-    assert_eq!(counter(&s.c, "queue_dropped", &[("queue", "lookup"), ("reason", "full")]), 1.0);
+    assert_eq!(
+        counter(&s.c, "queue_dropped", &[("queue", "lookup"), ("reason", "full")]),
+        1.0
+    );
 }
 
 /// #178: a batch counts the rows it adds against the provider's share of the queue as it writes
@@ -916,7 +993,12 @@ async fn a_batch_never_fills_the_queue_past_its_cap() {
     ])
     .await;
     wait_for("the one admitted name looked up", 20, || async {
-        q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'q9'").await == 1
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'q9'",
+        )
+        .await
+            == 1
     })
     .await;
     assert_eq!(
@@ -924,10 +1006,14 @@ async fn a_batch_never_fills_the_queue_past_its_cap() {
         2.0
     );
     picket_core::metrics::outbox::flush(&s.c.state).await.unwrap();
-    assert_eq!(counter(&s.c, "queue_dropped", &[("queue", "lookup"), ("reason", "full")]), 2.0);
+    assert_eq!(
+        counter(&s.c, "queue_dropped", &[("queue", "lookup"), ("reason", "full")]),
+        2.0
+    );
     assert_eq!(s.module.calls(), 1);
     assert!(
-        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue WHERE provider_id = 'q9'").await <= MAX_PER_PROVIDER,
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue WHERE provider_id = 'q9'").await
+            <= MAX_PER_PROVIDER,
         "the share never went past its cap"
     );
 }
@@ -962,12 +1048,26 @@ async fn a_deleted_providers_rows_leave_the_queue_depths() {
         .await
         .unwrap();
     config
-        .apply(EntityKind::LookupProvider, Op::Delete("q9".into()), Actor::cli(), None)
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Delete("q9".into()),
+            Actor::cli(),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
-    assert!(s.c.state.lookups.reloaded(&s.c.state, Duration::from_secs(10)).await);
-    assert_eq!(s.c.state.lookups.queue_depth("q9"), 0, "counted again after the reload");
+    assert!(
+        s.c.state
+            .lookups
+            .reloaded(&s.c.state, Duration::from_secs(10))
+            .await
+    );
+    assert_eq!(
+        s.c.state.lookups.queue_depth("q9"),
+        0,
+        "counted again after the reload"
+    );
 }
 
 /// A-27: a profile's attachment says the scope core and the edge combine (exclusions of both,
@@ -976,8 +1076,10 @@ async fn a_deleted_providers_rows_leave_the_queue_depths() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scopes_are_combined_and_instances_listed() {
     let s = Setup::new(
-        http_json(json!({"scope": {"exclude_bundles": ["lookup-exclude", "allow-common"],
-                                   "include_bundles": ["lookup-exclude"], "qtypes": ["A"]}})),
+        http_json(
+            json!({"scope": {"exclude_bundles": ["lookup-exclude", "allow-common"],
+                                   "include_bundles": ["lookup-exclude"], "qtypes": ["A"]}}),
+        ),
         json!({"id": "kids", "name": "Kids", "lookup_providers": [
             {"provider": "q9", "timing": "before_answer", "exclude_bundles": ["allow-common"]}]}),
         by_name(),
@@ -987,7 +1089,11 @@ async fn scopes_are_combined_and_instances_listed() {
     assert_eq!(st, 200, "{v}");
     let scope = &v["items"][0]["effective_scope"];
     assert_eq!(v["items"][0]["timing"], "before_answer");
-    assert_eq!(scope["exclude_bundles"], json!(["lookup-exclude", "allow-common"]), "each once: {v}");
+    assert_eq!(
+        scope["exclude_bundles"],
+        json!(["lookup-exclude", "allow-common"]),
+        "each once: {v}"
+    );
     assert_eq!(
         scope["include_all_of"],
         json!([{"from": "provider", "bundles": ["lookup-exclude"]}]),
@@ -1004,12 +1110,23 @@ async fn scopes_are_combined_and_instances_listed() {
     let at = s.edge.id.clone();
     wait_for("the heartbeat", 10, || async {
         let v = common::bundles::get(&s.c, "/lookup-providers/q9/status").await.1;
-        v["instances"].as_array().is_some_and(|i| i.iter().any(|x| x["where"] == at.as_str()))
+        v["instances"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|x| x["where"] == at.as_str()))
     })
     .await;
     let v = common::bundles::get(&s.c, "/lookup-providers/q9/status").await.1;
-    let edge = v["instances"].as_array().unwrap().iter().find(|x| x["where"] == at.as_str()).unwrap();
-    assert_eq!((edge["calls"].as_u64(), edge["in_flight"].as_u64()), (Some(7), Some(2)), "{v}");
+    let edge = v["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["where"] == at.as_str())
+        .unwrap();
+    assert_eq!(
+        (edge["calls"].as_u64(), edge["in_flight"].as_u64()),
+        (Some(7), Some(2)),
+        "{v}"
+    );
     assert_eq!(edge["online"], true);
     assert_eq!(v["limits"]["max_inflight"], 64, "{v}");
 }

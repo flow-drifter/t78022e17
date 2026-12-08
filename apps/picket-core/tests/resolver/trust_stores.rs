@@ -59,11 +59,20 @@ async fn trust_store_crud_and_refusals() {
     let pem = other_ca();
 
     // Create: what comes back names each certificate.
-    let (st, out) = send(&c, Method::POST, "/trust-stores", json!({"id": "lan-ca", "name": "LAN CA", "pem": pem})).await;
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/trust-stores",
+        json!({"id": "lan-ca", "name": "LAN CA", "pem": pem}),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
     let certs = out["entity"]["certificates"].as_array().unwrap();
     assert_eq!(certs.len(), 1, "{out}");
-    assert!(certs[0]["not_after"].as_str().is_some_and(|s| !s.is_empty()), "{out}");
+    assert!(
+        certs[0]["not_after"].as_str().is_some_and(|s| !s.is_empty()),
+        "{out}"
+    );
     assert!(certs[0]["subject"].is_string(), "{out}");
     let (st, list) = get(&c, "/trust-stores").await;
     assert_eq!(st, StatusCode::OK);
@@ -74,48 +83,100 @@ async fn trust_store_crud_and_refusals() {
 
     // A private key pasted with the certificate is refused, and its body never comes back.
     let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/lan-ca", json!({"id": "lan-ca", "name": "LAN CA", "pem": format!("{pem}{key}")})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/trust-stores/lan-ca",
+        json!({"id": "lan-ca", "name": "LAN CA", "pem": format!("{pem}{key}")}),
+    )
+    .await;
     refused_with(st, &v, "bad_trust_store");
     assert!(v.to_string().contains("PRIVATE KEY"), "{v}");
     let body_line = key.lines().nth(1).unwrap();
-    assert!(!v.to_string().contains(body_line), "the key never comes back: {v}");
+    assert!(
+        !v.to_string().contains(body_line),
+        "the key never comes back: {v}"
+    );
     let (_, one) = get(&c, "/trust-stores/lan-ca").await;
     assert_eq!(one["pem"], pem.as_str(), "nothing was stored");
-    let (st, v) = send(&c, Method::POST, "/trust-stores", json!({"id": "junk", "name": "Junk", "pem": format!("{pem}trailing junk")})).await;
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/trust-stores",
+        json!({"id": "junk", "name": "Junk", "pem": format!("{pem}trailing junk")}),
+    )
+    .await;
     refused_with(st, &v, "bad_trust_store");
 
     // An upstream names it; then it can't be deleted, and "Used by" says who names it.
     let (st, v) = send(&c, Method::POST, "/upstreams", json!({"id": "lan-dot", "name": "LAN DoT", "protocol": "dot",
         "ip": "192.168.1.53", "port": 853, "tls_host": "dns.home.arpa", "operator": "lan", "trust_store": "lan-ca"})).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    let (st, v) = send(&c, Method::POST, "/upstreams", json!({"id": "lan-udp", "name": "LAN", "protocol": "udp",
-        "ip": "192.168.1.53", "port": 53, "operator": "lan", "trust_store": "lan-ca"})).await;
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/upstreams",
+        json!({"id": "lan-udp", "name": "LAN", "protocol": "udp",
+        "ip": "192.168.1.53", "port": 53, "operator": "lan", "trust_store": "lan-ca"}),
+    )
+    .await;
     refused_with(st, &v, "trust_store_plain");
     let (st, v) = send(&c, Method::POST, "/upstreams", json!({"id": "x", "name": "x", "protocol": "dot",
         "ip": "192.168.1.54", "port": 853, "tls_host": "x.home.arpa", "operator": "lan", "trust_store": "nope"})).await;
     refused_with(st, &v, "unknown_trust_store");
     let (_, refs) = get(&c, "/references?kind=trust_store&id=lan-ca").await;
     assert!(
-        refs["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == "upstream"
-            && u["id"] == "lan-dot" && u["role"] == "trust" && u["field"] == "trust_store"),
+        refs["used_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["kind"] == "upstream"
+                && u["id"] == "lan-dot"
+                && u["role"] == "trust"
+                && u["field"] == "trust_store"),
         "{refs}"
     );
-    let r = ui(&c, Method::DELETE, "/trust-stores/lan-ca").send().await.unwrap();
+    let r = ui(&c, Method::DELETE, "/trust-stores/lan-ca")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::CONFLICT);
     assert!(r.text().await.unwrap().contains("lan-dot"));
-    assert_eq!(get(&c, "/trust-stores/lan-ca").await.0, StatusCode::OK, "still there");
+    assert_eq!(
+        get(&c, "/trust-stores/lan-ca").await.0,
+        StatusCode::OK,
+        "still there"
+    );
 
     // A feed provider names one through any proxy: it checks the destination inside the tunnel.
     // An HTTPS proxy names its own for its own certificate; a SOCKS5 or plain one takes none.
     for (id, protocol) in [("tls-proxy", "https"), ("socks", "socks5")] {
-        let (st, v) = send(&c, Method::POST, "/proxies", json!({"id": id, "name": id, "protocol": protocol, "address": "192.0.2.10:3128"})).await;
+        let (st, v) = send(
+            &c,
+            Method::POST,
+            "/proxies",
+            json!({"id": id, "name": id, "protocol": protocol, "address": "192.0.2.10:3128"}),
+        )
+        .await;
         assert_eq!(st, StatusCode::CREATED, "{v}");
     }
-    let (st, v) = send(&c, Method::PUT, "/proxies/tls-proxy", json!({"id": "tls-proxy", "name": "tls-proxy", "protocol": "https",
-        "address": "192.0.2.10:3128", "trust_store": "lan-ca"})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/proxies/tls-proxy",
+        json!({"id": "tls-proxy", "name": "tls-proxy", "protocol": "https",
+        "address": "192.0.2.10:3128", "trust_store": "lan-ca"}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let (st, v) = send(&c, Method::PUT, "/proxies/socks", json!({"id": "socks", "name": "socks", "protocol": "socks5",
-        "address": "192.0.2.10:3128", "trust_store": "lan-ca"})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/proxies/socks",
+        json!({"id": "socks", "name": "socks", "protocol": "socks5",
+        "address": "192.0.2.10:3128", "trust_store": "lan-ca"}),
+    )
+    .await;
     refused_with(st, &v, "trust_store_not_https");
     let feed_provider = |proxy: &str| {
         json!({"id": "lists", "name": "Lists", "module": "http", "enabled": false, "proxy": proxy, "trust_store": "lan-ca",
@@ -126,13 +187,28 @@ async fn trust_store_crud_and_refusals() {
     let (st, v) = send(&c, Method::PUT, "/feed-providers/lists", feed_provider("socks")).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     // The HTTPS proxy can't turn plain while it names a store.
-    let (st, v) = send(&c, Method::PUT, "/proxies/tls-proxy", json!({"id": "tls-proxy", "name": "tls-proxy", "protocol": "http",
-        "address": "192.0.2.10:3128", "trust_store": "lan-ca"})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/proxies/tls-proxy",
+        json!({"id": "tls-proxy", "name": "tls-proxy", "protocol": "http",
+        "address": "192.0.2.10:3128", "trust_store": "lan-ca"}),
+    )
+    .await;
     refused_with(st, &v, "trust_store_not_https");
 
     // A lookup provider: an HTTP module can name one; a dns provider's servers carry their own.
     let lookup = |module: &str, config: Value| json!({"id": "lp", "name": "LP", "module": module, "trust_store": "lan-ca", "config": config});
-    let (st, v) = send(&c, Method::POST, "/lookup-providers", lookup("dns", json!({"servers": [{"ip": "192.168.1.53"}], "transport": "udp"}))).await;
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/lookup-providers",
+        lookup(
+            "dns",
+            json!({"servers": [{"ip": "192.168.1.53"}], "transport": "udp"}),
+        ),
+    )
+    .await;
     refused_with(st, &v, "trust_store_dns");
     let (st, v) = send(&c, Method::POST, "/lookup-providers", lookup("http_json",
         json!({"url": "https://risk.example/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}}))).await;
@@ -140,15 +216,28 @@ async fn trust_store_crud_and_refusals() {
     let (_, lp) = get(&c, "/lookup-providers/lp").await;
     assert_eq!(lp["trust_store"], "lan-ca", "{lp}");
     let (_, resolved) = get(&c, "/lookup-providers/lp/resolved").await;
-    assert!(resolved["provenance"].get("trust_store").is_none(), "managed, never inherited: {resolved}");
+    assert!(
+        resolved["provenance"].get("trust_store").is_none(),
+        "managed, never inherited: {resolved}"
+    );
     let (_, refs) = get(&c, "/references?kind=trust_store&id=lan-ca").await;
     let users: Vec<(String, String)> = refs["used_by"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|u| (u["kind"].as_str().unwrap().to_string(), u["id"].as_str().unwrap().to_string()))
+        .map(|u| {
+            (
+                u["kind"].as_str().unwrap().to_string(),
+                u["id"].as_str().unwrap().to_string(),
+            )
+        })
         .collect();
-    for want in [("upstream", "lan-dot"), ("feed_provider", "lists"), ("lookup_provider", "lp"), ("proxy", "tls-proxy")] {
+    for want in [
+        ("upstream", "lan-dot"),
+        ("feed_provider", "lists"),
+        ("lookup_provider", "lp"),
+        ("proxy", "tls-proxy"),
+    ] {
         assert!(users.contains(&(want.0.into(), want.1.into())), "{users:?}");
     }
 
@@ -157,20 +246,44 @@ async fn trust_store_crud_and_refusals() {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut p = rcgen::CertificateParams::new(vec!["soon.example".to_string()]).unwrap();
         let now = rcgen::date_time_ymd(1970, 1, 1)
-            + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+            + std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
         p.not_after = now + std::time::Duration::from_secs(5 * 86_400);
         p.self_signed(&key).unwrap().pem()
     };
-    let (st, v) = send(&c, Method::POST, "/trust-stores", json!({"id": "soon", "name": "Soon", "pem": soon})).await;
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/trust-stores",
+        json!({"id": "soon", "name": "Soon", "pem": soon}),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    assert!(v["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "certificate_expiring"), "{v}");
+    assert!(
+        v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "certificate_expiring"),
+        "{v}"
+    );
 
     // Unnamed everywhere, it can go.
-    for path in ["/lookup-providers/lp", "/feeds/lists", "/feed-providers/lists", "/upstreams/lan-dot", "/proxies/tls-proxy"] {
+    for path in [
+        "/lookup-providers/lp",
+        "/feeds/lists",
+        "/feed-providers/lists",
+        "/upstreams/lan-dot",
+        "/proxies/tls-proxy",
+    ] {
         let r = ui(&c, Method::DELETE, path).send().await.unwrap();
         assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
     }
-    let r = ui(&c, Method::DELETE, "/trust-stores/lan-ca").send().await.unwrap();
+    let r = ui(&c, Method::DELETE, "/trust-stores/lan-ca")
+        .send()
+        .await
+        .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     assert_eq!(get(&c, "/trust-stores/lan-ca").await.0, StatusCode::NOT_FOUND);
 }
@@ -182,10 +295,22 @@ async fn rotating_a_store_rerenders_the_edges_that_carry_it() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let edge = common::edge::FakeEdge::registered(&c, "e1").await;
     let (old, new) = (other_ca(), other_ca());
-    put_entity(&c, "trust-stores", "lan-ca", json!({"id": "lan-ca", "name": "LAN CA", "pem": old})).await;
+    put_entity(
+        &c,
+        "trust-stores",
+        "lan-ca",
+        json!({"id": "lan-ca", "name": "LAN CA", "pem": old}),
+    )
+    .await;
     put_entity(&c, "upstreams", "lan-dot", json!({"id": "lan-dot", "name": "LAN DoT", "protocol": "dot",
         "ip": "192.168.1.53", "port": 853, "tls_host": "dns.home.arpa", "operator": "lan", "trust_store": "lan-ca"})).await;
-    put_entity(&c, "upstream-groups", "lan", json!({"id": "lan", "name": "LAN", "upstreams": ["lan-dot"]})).await;
+    put_entity(
+        &c,
+        "upstream-groups",
+        "lan",
+        json!({"id": "lan", "name": "LAN", "upstreams": ["lan-dot"]}),
+    )
+    .await;
     let (_, mut p) = get(&c, "/profiles/default").await;
     p["upstream_group"] = json!("lan");
     put_entity(&c, "profiles", "default", p).await;
@@ -196,9 +321,19 @@ async fn rotating_a_store_rerenders_the_edges_that_carry_it() {
     };
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     let (first_id, cfg) = served(&c);
-    assert_eq!(cfg["upstreams"]["lan-dot"]["trust_store"], old.as_str(), "the certificates, inline");
+    assert_eq!(
+        cfg["upstreams"]["lan-dot"]["trust_store"],
+        old.as_str(),
+        "the certificates, inline"
+    );
 
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/lan-ca", json!({"id": "lan-ca", "name": "LAN CA", "pem": new})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/trust-stores/lan-ca",
+        json!({"id": "lan-ca", "name": "LAN CA", "pem": new}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     // The save alone republishes it (the configuration watcher renders; no explicit render).
     assert!(
@@ -238,8 +373,20 @@ async fn providers_trust_only_their_store() {
     )
     .await;
     c.state.clock.pin(true);
-    put_entity(&c, "trust-stores", "elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": other_ca(), "mozilla_roots": false})).await;
-    put_entity(&c, "trust-stores", "lists-ca", json!({"id": "lists-ca", "name": "Lists CA", "pem": ca_of(&srv), "mozilla_roots": false})).await;
+    put_entity(
+        &c,
+        "trust-stores",
+        "elsewhere",
+        json!({"id": "elsewhere", "name": "Elsewhere", "pem": other_ca(), "mozilla_roots": false}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "trust-stores",
+        "lists-ca",
+        json!({"id": "lists-ca", "name": "Lists CA", "pem": ca_of(&srv), "mozilla_roots": false}),
+    )
+    .await;
 
     // Feed downloads.
     let count = |sql: &'static str| {
@@ -259,10 +406,17 @@ async fn providers_trust_only_their_store() {
     let (st, v) = send(&c, Method::POST, "/feed-providers", provider("elsewhere")).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     assert!(
-        eventually(|| async { count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await >= 1 }).await,
+        eventually(|| async {
+            count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await
+                >= 1
+        })
+        .await,
         "the check with another CA's store fails"
     );
-    assert_eq!(count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await, 0);
+    assert_eq!(
+        count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await,
+        0
+    );
     let downloads = srv.seen().iter().filter(|s| s.path == "/a.txt").count();
     assert_eq!(downloads, 0, "no request reached the server");
     // The store's certificates become the server's CA: the next check downloads. The rotation
@@ -270,26 +424,48 @@ async fn providers_trust_only_their_store() {
     // with the old roots stop and pooled clients are rebuilt.
     let route_gen = || count("SELECT proxy_gen FROM feed_provider_state WHERE provider_id = 'lists'");
     let before = route_gen().await;
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": ca_of(&srv), "mozilla_roots": false})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/trust-stores/elsewhere",
+        json!({"id": "elsewhere", "name": "Elsewhere", "pem": ca_of(&srv), "mozilla_roots": false}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert!(route_gen().await > before, "a rotation renews the provider's route");
+    assert!(
+        route_gen().await > before,
+        "a rotation renews the provider's route"
+    );
     // Check now (past the provider's min_interval since the failed check).
     common::feeds::check_provider(&c, "lists").await;
     assert!(
-        eventually(|| async { count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await >= 1 }).await,
+        eventually(|| async {
+            count("SELECT count(*) FROM feed_runs WHERE feed_id = 'lists' AND status = 'accepted'").await >= 1
+        })
+        .await,
         "the download trusts the rotated store"
     );
     // #73: turning the store's `mozilla_roots` on is a route change for the provider too (its
     // pooled clients are rebuilt with the public roots beside the store).
     let before = route_gen().await;
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/elsewhere", json!({"id": "elsewhere", "name": "Elsewhere", "pem": other_ca(), "mozilla_roots": true})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/trust-stores/elsewhere",
+        json!({"id": "elsewhere", "name": "Elsewhere", "pem": other_ca(), "mozilla_roots": true}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(route_gen().await > before, "the flag renews the provider's route");
-    let failed = count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await;
+    let failed =
+        count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists' AND ok = 0").await;
     let checks = count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists'").await;
     common::feeds::check_provider(&c, "lists").await;
     assert!(
-        eventually(|| async { count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists'").await > checks }).await,
+        eventually(|| async {
+            count("SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'lists'").await > checks
+        })
+        .await,
         "another check ran"
     );
     assert_eq!(
@@ -305,42 +481,108 @@ async fn providers_trust_only_their_store() {
     };
     let (st, v) = send(&c, Method::POST, "/lookup-providers", lookup("lists-ca")).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
     let client = c.state.lookups.client("risk").expect("core runs the provider");
     let a = client.lookup_async("one.example", AsyncOptions::default()).await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "trusted: {a:?}");
     // Another CA's store: refused, whatever extra roots the client has.
-    put_entity(&c, "trust-stores", "other", json!({"id": "other", "name": "Other", "pem": other_ca(), "mozilla_roots": false})).await;
+    put_entity(
+        &c,
+        "trust-stores",
+        "other",
+        json!({"id": "other", "name": "Other", "pem": other_ca(), "mozilla_roots": false}),
+    )
+    .await;
     let (st, v) = send(&c, Method::PUT, "/lookup-providers/risk", lookup("other")).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
     let client = c.state.lookups.client("risk").unwrap();
     let a = client.lookup_async("two.example", AsyncOptions::default()).await;
-    assert!(!matches!(a.result, AsyncResult::Answer { .. }), "not trusted: {a:?}");
-    assert!(!srv.seen().iter().any(|s| s.path == "/risk/two.example"), "no request reached the server");
+    assert!(
+        !matches!(a.result, AsyncResult::Answer { .. }),
+        "not trusted: {a:?}"
+    );
+    assert!(
+        !srv.seen().iter().any(|s| s.path == "/risk/two.example"),
+        "no request reached the server"
+    );
     // Rotating that store to the server's CA reaches the running client.
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": ca_of(&srv), "mozilla_roots": false})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/trust-stores/other",
+        json!({"id": "other", "name": "Other", "pem": ca_of(&srv), "mozilla_roots": false}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
     let client = c.state.lookups.client("risk").unwrap();
-    let a = client.lookup_async("three.example", AsyncOptions::default()).await;
-    assert!(matches!(a.result, AsyncResult::Answer { .. }), "the rotated store: {a:?}");
+    let a = client
+        .lookup_async("three.example", AsyncOptions::default())
+        .await;
+    assert!(
+        matches!(a.result, AsyncResult::Answer { .. }),
+        "the rotated store: {a:?}"
+    );
     // #73: another CA's store that adds Mozilla's roots (the extra roots stand in for them here)
     // trusts the server again; turning the flag off alone reaches the running client too.
     // One CA for both updates, so the second changes the flag alone.
     let other = other_ca();
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": other, "mozilla_roots": true})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/trust-stores/other",
+        json!({"id": "other", "name": "Other", "pem": other, "mozilla_roots": true}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
     let client = c.state.lookups.client("risk").unwrap();
     let a = client.lookup_async("four.example", AsyncOptions::default()).await;
-    assert!(matches!(a.result, AsyncResult::Answer { .. }), "beside Mozilla's roots: {a:?}");
-    let (st, v) = send(&c, Method::PUT, "/trust-stores/other", json!({"id": "other", "name": "Other", "pem": other, "mozilla_roots": false})).await;
+    assert!(
+        matches!(a.result, AsyncResult::Answer { .. }),
+        "beside Mozilla's roots: {a:?}"
+    );
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/trust-stores/other",
+        json!({"id": "other", "name": "Other", "pem": other, "mozilla_roots": false}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
     let client = c.state.lookups.client("risk").unwrap();
     let a = client.lookup_async("five.example", AsyncOptions::default()).await;
-    assert!(!matches!(a.result, AsyncResult::Answer { .. }), "its certificates alone again: {a:?}");
+    assert!(
+        !matches!(a.result, AsyncResult::Answer { .. }),
+        "its certificates alone again: {a:?}"
+    );
 }
 
 /// Open trust store certificate alerts: (kind, severity, dedupe key, details).
@@ -374,7 +616,9 @@ fn cert_valid_for(name: &str, secs: u64) -> String {
     let mut p = rcgen::CertificateParams::new(vec![format!("{name}.example")]).unwrap();
     p.distinguished_name.push(rcgen::DnType::CommonName, name);
     let now = rcgen::date_time_ymd(1970, 1, 1)
-        + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        + std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
     p.not_before = now - std::time::Duration::from_secs(3600);
     p.not_after = now + std::time::Duration::from_secs(secs);
     p.self_signed(&key).unwrap().pem()
@@ -390,9 +634,18 @@ async fn certificate_expiry_raises_and_resolves_alerts() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     // A short-lived certificate: it expires a few seconds in.
     let short = cert_valid_for("short-lived", 3);
-    put_entity(&c, "trust-stores", "lan-ca", json!({"id": "lan-ca", "name": "LAN CA", "pem": short})).await;
+    put_entity(
+        &c,
+        "trust-stores",
+        "lan-ca",
+        json!({"id": "lan-ca", "name": "LAN CA", "pem": short}),
+    )
+    .await;
     picket_core::config::trust::check_expiry(&c.state).await.unwrap();
-    assert!(open_cert_alerts(&c).await.is_empty(), "an unused store raises nothing");
+    assert!(
+        open_cert_alerts(&c).await.is_empty(),
+        "an unused store raises nothing"
+    );
 
     put_entity(&c, "upstreams", "lan-dot", json!({"id": "lan-dot", "name": "LAN DoT", "protocol": "dot",
         "ip": "192.168.1.53", "port": 853, "tls_host": "dns.home.arpa", "operator": "lan", "trust_store": "lan-ca"})).await;
@@ -403,10 +656,19 @@ async fn certificate_expiry_raises_and_resolves_alerts() {
     );
     let alerts = open_cert_alerts(&c).await;
     let (kind, severity, key, details) = &alerts[0];
-    assert_eq!((kind.as_str(), severity.as_str()), ("trust_store_certificate_expiring", "warning"));
-    assert!(key.starts_with("trust_store_certificate_expiring:lan-ca:SHA256:"), "{key}");
+    assert_eq!(
+        (kind.as_str(), severity.as_str()),
+        ("trust_store_certificate_expiring", "warning")
+    );
+    assert!(
+        key.starts_with("trust_store_certificate_expiring:lan-ca:SHA256:"),
+        "{key}"
+    );
     assert_eq!(details["trust_store"], "lan-ca");
-    assert!(details["subject"].as_str().unwrap().contains("short-lived"), "{details}");
+    assert!(
+        details["subject"].as_str().unwrap().contains("short-lived"),
+        "{details}"
+    );
     assert_eq!(details["used_by"][0]["kind"], "upstream");
     assert_eq!(details["used_by"][0]["id"], "lan-dot");
     // Checked again: still one alert, raised once.
@@ -418,22 +680,65 @@ async fn certificate_expiry_raises_and_resolves_alerts() {
     picket_core::config::trust::check_expiry(&c.state).await.unwrap();
     let alerts = open_cert_alerts(&c).await;
     assert_eq!(alerts.len(), 1, "{alerts:?}");
-    assert_eq!((alerts[0].0.as_str(), alerts[0].1.as_str()), ("trust_store_certificate_expired", "critical"));
-    assert_eq!(alerts[0].2, key.replace("expiring", "expired"), "the same store and certificate");
+    assert_eq!(
+        (alerts[0].0.as_str(), alerts[0].1.as_str()),
+        ("trust_store_certificate_expired", "critical")
+    );
+    assert_eq!(
+        alerts[0].2,
+        key.replace("expiring", "expired"),
+        "the same store and certificate"
+    );
 
     // Replaced: resolved at once by the save.
     let fresh = cert_valid_for("fresh", 400 * 86_400);
-    put_entity(&c, "trust-stores", "lan-ca", json!({"id": "lan-ca", "name": "LAN CA", "pem": fresh})).await;
-    assert!(eventually(|| async { open_cert_alerts(&c).await.is_empty() }).await, "{:?}", open_cert_alerts(&c).await);
+    put_entity(
+        &c,
+        "trust-stores",
+        "lan-ca",
+        json!({"id": "lan-ca", "name": "LAN CA", "pem": fresh}),
+    )
+    .await;
+    assert!(
+        eventually(|| async { open_cert_alerts(&c).await.is_empty() }).await,
+        "{:?}",
+        open_cert_alerts(&c).await
+    );
 
     // An expiring one again, then the store left unused: resolved.
-    put_entity(&c, "trust-stores", "lan-ca", json!({"id": "lan-ca", "name": "LAN CA", "pem": cert_valid_for("soon", 5 * 86_400)})).await;
+    put_entity(
+        &c,
+        "trust-stores",
+        "lan-ca",
+        json!({"id": "lan-ca", "name": "LAN CA", "pem": cert_valid_for("soon", 5 * 86_400)}),
+    )
+    .await;
     assert!(eventually(|| async { open_cert_alerts(&c).await.len() == 1 }).await);
-    put_entity(&c, "upstreams", "lan-dot", json!({"id": "lan-dot", "name": "LAN DoT", "protocol": "dot",
-        "ip": "192.168.1.53", "port": 853, "tls_host": "dns.home.arpa", "operator": "lan"})).await;
-    assert!(eventually(|| async { open_cert_alerts(&c).await.is_empty() }).await, "{:?}", open_cert_alerts(&c).await);
+    put_entity(
+        &c,
+        "upstreams",
+        "lan-dot",
+        json!({"id": "lan-dot", "name": "LAN DoT", "protocol": "dot",
+        "ip": "192.168.1.53", "port": 853, "tls_host": "dns.home.arpa", "operator": "lan"}),
+    )
+    .await;
+    assert!(
+        eventually(|| async { open_cert_alerts(&c).await.is_empty() }).await,
+        "{:?}",
+        open_cert_alerts(&c).await
+    );
     let (_, kinds) = get(&c, "/alert-kinds").await;
-    for kind in ["trust_store_certificate_expiring", "trust_store_certificate_expired"] {
-        assert!(kinds.as_array().unwrap().iter().any(|k| k["kind"] == kind && k["area"] == "health"), "{kind}");
+    for kind in [
+        "trust_store_certificate_expiring",
+        "trust_store_certificate_expired",
+    ] {
+        assert!(
+            kinds
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k["kind"] == kind && k["area"] == "health"),
+            "{kind}"
+        );
     }
 }

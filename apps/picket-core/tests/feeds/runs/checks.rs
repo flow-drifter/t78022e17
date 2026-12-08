@@ -197,7 +197,10 @@ async fn an_http_cooldown_holds_its_origin_and_spares_other_hosts() {
         if s.host.starts_with(HOST) && *l2.lock().unwrap() {
             return Reply::status(429).header("retry-after", "7200");
         }
-        Reply::ok(format!("||{}.example^\n", s.path.trim_start_matches('/').replace('.', "-")))
+        Reply::ok(format!(
+            "||{}.example^\n",
+            s.path.trim_start_matches('/').replace('.', "-")
+        ))
     })
     .await;
     let c = core_with(Some(&srv), None).await;
@@ -214,9 +217,14 @@ async fn an_http_cooldown_holds_its_origin_and_spares_other_hosts() {
     check_now(&c, "lim").await;
     let t0 = Timestamp::now();
     let def = c.state.feeds.provider_def("lim").unwrap();
-    let until = c.state.feeds.provider_paused_until(&def).expect("the origin is paused");
+    let until = c
+        .state
+        .feeds
+        .provider_paused_until(&def)
+        .expect("the origin is paused");
     assert!(
-        until > t0 + jiff::SignedDuration::from_mins(115) && until <= t0 + jiff::SignedDuration::from_mins(121),
+        until > t0 + jiff::SignedDuration::from_mins(115)
+            && until <= t0 + jiff::SignedDuration::from_mins(121),
         "the 2 h Retry-After is kept whole: {until}"
     );
     // Stored for a restart, under the origin.
@@ -253,7 +261,11 @@ async fn an_http_cooldown_holds_its_origin_and_spares_other_hosts() {
     for id in ["lim", "sib"] {
         let v = common::feeds::check_provider(&c, id).await;
         assert_eq!(v["result"], "scheduled", "{id}: {v}");
-        assert_eq!(v["at"], json!(picket_api::time::format_micros(&until)), "{id}: {v}");
+        assert_eq!(
+            v["at"],
+            json!(picket_api::time::format_micros(&until)),
+            "{id}: {v}"
+        );
         assert_eq!(c.state.feeds.next_due(id), Some(until), "{id}");
     }
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -292,7 +304,10 @@ async fn an_http_cooldown_holds_its_origin_and_spares_other_hosts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_k_choice_shows_only_while_it_still_applies() {
     let srv = TestServer::start(&[HOST], |s: &Seen| {
-        Reply::ok(format!("||{}.example^\n", s.path.trim_start_matches('/').replace('.', "-")))
+        Reply::ok(format!(
+            "||{}.example^\n",
+            s.path.trim_start_matches('/').replace('.', "-")
+        ))
     })
     .await;
     let c = core_with(Some(&srv), None).await;
@@ -315,7 +330,10 @@ async fn a_k_choice_shows_only_while_it_still_applies() {
         let db = c.state.db.clone();
         async move {
             db.write(move |db| {
-                db.execute("UPDATE feed_provider_state SET k_choice_json = ?1 WHERE provider_id = 'p'", [j])?;
+                db.execute(
+                    "UPDATE feed_provider_state SET k_choice_json = ?1 WHERE provider_id = 'p'",
+                    [j],
+                )?;
                 Ok::<_, anyhow::Error>(())
             })
             .await
@@ -391,7 +409,8 @@ async fn a_stalled_upload_holds_no_lock() {
     let r = tokio::time::timeout(
         Duration::from_secs(10),
         ui(&c, Method::PUT, "/feeds/m/file")
-            .header("content-type", "text/plain").body("b.example\n".to_string())
+            .header("content-type", "text/plain")
+            .body("b.example\n".to_string())
             .send(),
     )
     .await
@@ -535,9 +554,15 @@ async fn a_manual_save_whose_run_cant_be_queued_is_retried() {
             .scheduler
             .heavy
             .submit_fn("block", "test", Priority::P0, move || async move {
-                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
                 let _ = entered_tx.send(());
-                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
                 let _ = release_rx.await;
                 Ok(())
             }),
@@ -555,7 +580,8 @@ async fn a_manual_save_whose_run_cant_be_queued_is_retried() {
         }
     }
     let r = ui(&c, Method::PUT, "/feeds/m/file")
-        .header("content-type", "text/plain").body("a.example\n".to_string())
+        .header("content-type", "text/plain")
+        .body("a.example\n".to_string())
         .send()
         .await
         .unwrap();
@@ -566,7 +592,10 @@ async fn a_manual_save_whose_run_cant_be_queued_is_retried() {
     .await;
     assert_eq!(runs(&c, "m").await, 0);
     // The lane frees up; the retry (moved to now here, a minute in core) runs the saved file.
-    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test synchronization channel where peer may already have exited"
+    )]
     let _ = release_tx.send(());
     wait_until("the queue to drain", || async {
         c.state.scheduler.heavy.depth() == 0

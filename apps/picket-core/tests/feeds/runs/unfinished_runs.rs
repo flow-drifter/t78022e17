@@ -31,7 +31,8 @@ async fn browsing_and_export_show_the_accepted_version_during_a_run() {
     assert_eq!(raws(&accepted.0), ["a.example", "b.example", "c.example"]);
     assert_eq!(accepted.3["entries"], 3);
     // a.example goes, b.example is dated earlier, d.example is new.
-    let text = b"! picket-first-seen: 2019-01-01\nb.example\n! picket-first-seen: none\nc.example\nd.example\n";
+    let text =
+        b"! picket-first-seen: 2019-01-01\nb.example\n! picket-first-seen: none\nc.example\nd.example\n";
     for round in 0..3 {
         let blob = store_blob(&c, "v", text).await;
         let mut job = download_job(&c, "v", blob).await;
@@ -87,7 +88,12 @@ async fn browsing_and_export_show_the_accepted_version_during_a_run() {
     }
     let (items, export, file, size) = visible(&c, "v").await;
     assert_eq!(raws(&items), ["b.example", "c.example", "d.example"]);
-    assert!(items[0]["first_seen_at"].as_str().unwrap().starts_with("2019-01-01"));
+    assert!(
+        items[0]["first_seen_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2019-01-01")
+    );
     assert_eq!(raws(&export["entries"])[0], "b.example", "the earliest first");
     assert!(file.contains("picket-first-seen: 2019-01-01"), "{file}");
     assert!(!file.contains("a.example"), "{file}");
@@ -166,7 +172,12 @@ async fn an_aggregate_feeds_unfinished_run_shows_no_new_dates() {
     let (items, export, _, size) = visible(&c, "g").await;
     assert_eq!(raws(&items), ["a.example", "b.example", "c.example"]);
     assert!(!items[0]["dropped_at"].is_null(), "a.example is dropped");
-    assert!(items[1]["first_seen_at"].as_str().unwrap().starts_with("2019-01-01"));
+    assert!(
+        items[1]["first_seen_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2019-01-01")
+    );
     assert!(items[1]["last_seen_at"].as_str().unwrap() > "2020-01-02");
     let b = export["entries"]
         .as_array()
@@ -208,7 +219,10 @@ async fn a_feed_created_again_shows_nothing_of_a_failed_run_or_a_waiting_purge()
             .scheduler
             .heavy
             .submit_fn("block", "test", Priority::P0, move || async move {
-                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
                 let _ = release_rx.await;
                 Ok(())
             }),
@@ -221,7 +235,10 @@ async fn a_feed_created_again_shows_nothing_of_a_failed_run_or_a_waiting_purge()
         1
     );
     let empty = |v: &(Value, Value, String, Value)| {
-        raws(&v.0).is_empty() && raws(&v.1["entries"]).is_empty() && !v.2.contains(".example") && v.3["entries"] == 0
+        raws(&v.0).is_empty()
+            && raws(&v.1["entries"]).is_empty()
+            && !v.2.contains(".example")
+            && v.3["entries"] == 0
     };
     let during = visible(&c, "w").await;
     assert!(empty(&during), "while the purge waits: {during:?}");
@@ -240,7 +257,10 @@ async fn a_feed_created_again_shows_nothing_of_a_failed_run_or_a_waiting_purge()
     assert!(failed, "the run of a deleted feed fails");
     let after = visible(&c, "w").await;
     assert!(empty(&after), "after the failed run: {after:?}");
-    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test synchronization channel where peer may already have exited"
+    )]
     let _ = release_tx.send(());
     wait_until("the purge", || async {
         q_i64(&c, "SELECT count(*) FROM feed_purges WHERE feed_id = ?1", "w").await == 0
@@ -289,7 +309,10 @@ async fn an_export_before_a_format_edits_run_declares_the_format_read() {
             .scheduler
             .heavy
             .submit_fn("block", "test", Priority::P0, move || async move {
-                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
                 let _ = release_rx.await;
                 Ok(())
             }),
@@ -302,7 +325,10 @@ async fn an_export_before_a_format_edits_run_declares_the_format_read() {
     assert_eq!(export["feed"]["format"], "plain", "{export}");
     assert!(file.contains("format: plain"), "{file}");
     assert_eq!(raws(&export["entries"]), ["a.example"]);
-    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test synchronization channel where peer may already have exited"
+    )]
     let _ = release_tx.send(());
     wait_until("the re-ingest", || async {
         runs(&c, "fx").await == 2 && !c.state.feeds.is_busy("fx")

@@ -306,9 +306,15 @@ async fn a_lookup_waiting_for_a_token_makes_no_call_once_sync_is_lost() {
     s.c.state.clock.pin(false);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(2)).await;
-    s.c.state.lookups.simulate_clock_offset(jiff::SignedDuration::from_secs(2));
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_secs(2));
     process().await.unwrap();
-    assert_eq!(s.module.calls(), 1, "a refilled token still requires a synchronised clock");
+    assert_eq!(
+        s.module.calls(),
+        1,
+        "a refilled token still requires a synchronised clock"
+    );
     assert_eq!(q::<i64>(&s.c, pending).await, 1);
     s.c.state.clock.pin(true);
     process().await.unwrap();

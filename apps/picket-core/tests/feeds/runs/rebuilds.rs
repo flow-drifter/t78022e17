@@ -18,7 +18,12 @@ async fn a_feeds_deltas_are_merged_without_waiting_for_retention() {
     for n in 0..10 {
         save_and_run(&c, "mg", n + 1, format!("{}x{n}.example\n", names("k", 200))).await;
     }
-    let segments = || picket_core::feeds::testkit::view(&c.state, "mg").unwrap().segs.len();
+    let segments = || {
+        picket_core::feeds::testkit::view(&c.state, "mg")
+            .unwrap()
+            .segs
+            .len()
+    };
     wait_until("the merge", || async { segments() <= 2 }).await;
     let open = open_keys(&c, "mg");
     assert_eq!(open.len(), 201);
@@ -57,12 +62,19 @@ async fn a_run_publishes_during_a_fold() {
     let before = testkit::view(&c.state, "fd").unwrap();
     assert_eq!(before.segs.len(), 2);
     // One step of the fold: it has read part of the store and published nothing.
-    assert!(maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 50).await.unwrap());
+    assert!(
+        maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 50)
+            .await
+            .unwrap()
+    );
     assert_eq!(testkit::view(&c.state, "fd").unwrap().segs.len(), 2);
     save_and_run(&c, "fd", 3, format!("{second}late.example\n")).await;
     let during = testkit::view(&c.state, "fd").unwrap();
     assert_eq!(during.segs.len(), 3);
-    while maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 50).await.unwrap() {}
+    while maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 50)
+        .await
+        .unwrap()
+    {}
     let after = testkit::view(&c.state, "fd").unwrap();
     assert_eq!(after.segs.len(), 2, "the fold's base, then the run's delta");
     assert!(
@@ -153,12 +165,23 @@ async fn a_damaged_feed_is_found_by_the_scrub_and_rebuilt() {
         .iter()
         .filter_map(|r| before.iter().find(|b| b.id == r.id).map(|b| (b, r)))
         .collect();
-    assert!(kept.len() > 2000 && kept.len() < 4000, "{} entries read back", kept.len());
+    assert!(
+        kept.len() > 2000 && kept.len() < 4000,
+        "{} entries read back",
+        kept.len()
+    );
     for (b, r) in &kept {
-        assert_eq!((&b.key, &b.first_seen_at, b.first_run), (&r.key, &r.first_seen_at, r.first_run));
+        assert_eq!(
+            (&b.key, &b.first_seen_at, b.first_run),
+            (&r.key, &r.first_seen_at, r.first_run)
+        );
     }
     let run = newest_run(&c, "rb").await;
-    assert_eq!((run["kind"].as_str(), run["status"].as_str()), (Some("rebuild"), Some("accepted")), "{run}");
+    assert_eq!(
+        (run["kind"].as_str(), run["status"].as_str()),
+        (Some("rebuild"), Some("accepted")),
+        "{run}"
+    );
     let lost = 4000 - kept.len() as u64;
     assert_eq!(run["added"]["dns"], lost, "{run}");
     assert_eq!(run["total"]["dns"], 4000, "{run}");
@@ -166,7 +189,10 @@ async fn a_damaged_feed_is_found_by_the_scrub_and_rebuilt() {
     assert_eq!(found["entries_before"], 4000, "{run}");
     assert_eq!(found["entries_read"], kept.len() as u64, "{run}");
     assert_eq!(found["downloads"], 1, "the feed's newest file: {run}");
-    assert!(found["records_read"].as_u64().unwrap() < found["records_expected"].as_u64().unwrap(), "{run}");
+    assert!(
+        found["records_read"].as_u64().unwrap() < found["records_expected"].as_u64().unwrap(),
+        "{run}"
+    );
     let rebuilt = run["id"].as_u64().unwrap();
     for r in after.iter().filter(|r| !before.iter().any(|b| b.id == r.id)) {
         assert_eq!(r.first_run, rebuilt, "{}", r.key);
@@ -241,7 +267,11 @@ async fn a_run_that_meets_a_damaged_file_starts_the_rebuild() {
     let got: Vec<(&str, &str)> = got.iter().map(|r| (r.1, r.2)).collect();
     assert_eq!(
         got,
-        [("save", "accepted"), ("rebuild", "accepted"), ("save", "accepted")],
+        [
+            ("save", "accepted"),
+            ("rebuild", "accepted"),
+            ("save", "accepted")
+        ],
         "{v}"
     );
     assert!(c.state.entries.registry().damaged().is_empty());
@@ -267,12 +297,21 @@ async fn a_rebuild_keeps_when_an_aggregated_entry_was_last_seen() {
     // Ten names leave the file (they stay, last seen at the first run) and ten come.
     save_and_run(&c, "ag", 2, format!("{}{}", names("a", 3990), names("b", 10))).await;
     let before = common::feeds::stored(&c, "ag");
-    let listed = before.iter().find(|r| r.key == "example.b0").unwrap().last_seen_run;
+    let listed = before
+        .iter()
+        .find(|r| r.key == "example.b0")
+        .unwrap()
+        .last_seen_run;
     let view = testkit::view(&c.state, "ag").unwrap();
     common::feeds::damage_file(view.segs[0].path());
     let dir = view.dir;
     drop(view);
-    assert!(c.state.entries.registry().mark_damaged(dir, "a test damaged its base"));
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir, "a test damaged its base")
+    );
     wait_until("the rebuild", || async {
         newest_run(&c, "ag").await["kind"] == "rebuild" && !c.state.feeds.is_busy("ag")
     })
@@ -288,7 +327,12 @@ async fn a_rebuild_keeps_when_an_aggregated_entry_was_last_seen() {
         match before.iter().find(|b| b.id == r.id) {
             Some(b) => {
                 read_back += 1;
-                assert_eq!((r.last_seen_run, &r.last_seen_at), (b.last_seen_run, &b.last_seen_at), "{}", r.key);
+                assert_eq!(
+                    (r.last_seen_run, &r.last_seen_at),
+                    (b.last_seen_run, &b.last_seen_at),
+                    "{}",
+                    r.key
+                );
             }
             // Lost with its block and read from the file again: new at the rebuild, and seen
             // when the file was last read from its source.
@@ -299,7 +343,10 @@ async fn a_rebuild_keeps_when_an_aggregated_entry_was_last_seen() {
             None => assert_eq!(r.first_run, rebuilt, "{}", r.key),
         }
     }
-    assert!(read_back > 2000 && read_back < 4010, "{read_back} entries read back");
+    assert!(
+        read_back > 2000 && read_back < 4010,
+        "{read_back} entries read back"
+    );
 }
 
 /// Replaying an older source listing during a rebuild must not mark aggregate entries added or
@@ -401,7 +448,10 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
     drop(view);
     rebuild(4).await;
     assert!(dropped("keep.example").is_none(), "listed entry stays undropped");
-    assert!(dropped("gone.example").is_some(), "un-refreshed entry stays dropped");
+    assert!(
+        dropped("gone.example").is_some(),
+        "un-refreshed entry stays dropped"
+    );
     assert!(
         dropped("later.example").is_none(),
         "salvaged post-listing import must not be marked dropped"
@@ -411,12 +461,18 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
         "salvaged refreshed entry must not be marked dropped"
     );
     assert_eq!(
-        (entry("keep.example").last_seen_run, entry("keep.example").last_seen_at.as_str()),
+        (
+            entry("keep.example").last_seen_run,
+            entry("keep.example").last_seen_at.as_str()
+        ),
         (before_keep.last_seen_run, before_keep.last_seen_at.as_str()),
         "intact post-listing import must keep its last-seen metadata"
     );
     assert_eq!(
-        (entry("later.example").last_seen_run, entry("later.example").last_seen_at.as_str()),
+        (
+            entry("later.example").last_seen_run,
+            entry("later.example").last_seen_at.as_str()
+        ),
         (before_later.last_seen_run, before_later.last_seen_at.as_str())
     );
     assert_eq!(
@@ -424,7 +480,10 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
             entry("refreshed.example").last_seen_run,
             entry("refreshed.example").last_seen_at.as_str()
         ),
-        (before_refreshed.last_seen_run, before_refreshed.last_seen_at.as_str())
+        (
+            before_refreshed.last_seen_run,
+            before_refreshed.last_seen_at.as_str()
+        )
     );
 
     // Case B: full segment loss (salvage empty; recovery relies on replayed blobs), followed by a
@@ -464,7 +523,10 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
     assert!(dropped("later.example").is_none());
     assert!(dropped("refreshed.example").is_none());
     assert_eq!(
-        (entry("later.example").last_seen_run, entry("later.example").last_seen_at),
+        (
+            entry("later.example").last_seen_run,
+            entry("later.example").last_seen_at
+        ),
         (after_full_later.last_seen_run, after_full_later.last_seen_at)
     );
 
@@ -509,7 +571,10 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
     drop(view);
     rebuild(14).await;
     assert_eq!(
-        (entry("same.example").last_seen_run, entry("same.example").last_seen_at.as_str()),
+        (
+            entry("same.example").last_seen_run,
+            entry("same.example").last_seen_at.as_str()
+        ),
         (before_same.last_seen_run, before_same.last_seen_at.as_str()),
         "identical-blob post-listing import must keep its last-seen metadata on partial rebuild"
     );
@@ -520,7 +585,10 @@ async fn a_rebuild_keeps_post_listing_imports_undropped() {
     drop(view);
     rebuild(15).await;
     assert_eq!(
-        (entry("same.example").last_seen_run, entry("same.example").last_seen_at.as_str()),
+        (
+            entry("same.example").last_seen_run,
+            entry("same.example").last_seen_at.as_str()
+        ),
         (before_same.last_seen_run, before_same.last_seen_at.as_str()),
         "identical-blob post-listing import must restore its exact last-seen metadata on full rebuild"
     );
@@ -834,7 +902,12 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
     std::fs::remove_file(view.segs.last().unwrap().path()).unwrap();
     let dir = view.dir;
     drop(view);
-    assert!(c.state.entries.registry().mark_damaged(dir, "test replacement delta loss"));
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir, "test replacement delta loss")
+    );
     wait_until("the partial post-reconcile rebuild", || async {
         runs(&c, "ag-mix-dl").await == 6
             && newest_run(&c, "ag-mix-dl").await["kind"] == "rebuild"
@@ -849,7 +922,12 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
     }
     let dir = view.dir;
     drop(view);
-    assert!(c.state.entries.registry().mark_damaged(dir, "test full post-reconcile rebuild"));
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir, "test full post-reconcile rebuild")
+    );
     wait_until("the full post-reconcile rebuild", || async {
         runs(&c, "ag-mix-dl").await == 7
             && newest_run(&c, "ag-mix-dl").await["kind"] == "rebuild"
@@ -942,7 +1020,12 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
     })
     .await;
     let dir = testkit::view(&c.state, "ag-mix-re").unwrap().dir;
-    assert!(c.state.entries.registry().mark_damaged(dir, "trigger after_rebuild reingest"));
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir, "trigger after_rebuild reingest")
+    );
     wait_until("the reconciling reingest after rebuild", || async {
         runs(&c, "ag-mix-re").await == 7
             && newest_run(&c, "ag-mix-re").await["kind"] == "reingest"
@@ -1192,7 +1275,10 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     import("life-exp", "x.example\n", 4).await;
     let before_exp = open_snapshot("life-exp");
     let x_exp = before_exp.iter().find(|r| r.0 == "example.x").unwrap();
-    assert_eq!(x_exp.2, x_exp.4, "re-import after expiry starts a new first_seen_at");
+    assert_eq!(
+        x_exp.2, x_exp.4,
+        "re-import after expiry starts a new first_seen_at"
+    );
     set_body("/life2.txt", None);
     let view = testkit::view(&c.state, "life-exp").unwrap();
     for seg in &view.segs {
@@ -1516,7 +1602,10 @@ async fn a_rebuild_leaves_out_a_kept_download_that_fails_its_hash_check() {
     )
     .await;
     save_and_run(&c, "hashed", 1, "good1.example\ngood2.example\n".to_string()).await;
-    let blob = newest_run(&c, "hashed").await["blob"].as_str().unwrap().to_string();
+    let blob = newest_run(&c, "hashed").await["blob"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let gz = picket_core::blobs::gz_path(&c.state.data_dir, &blob).unwrap();
     let plain = picket_core::blobs::path(&c.state.data_dir, &blob).unwrap();
     let genuine = std::fs::read(&gz).unwrap();
@@ -1534,7 +1623,12 @@ async fn a_rebuild_leaves_out_a_kept_download_that_fails_its_hash_check() {
             for seg in &view.segs {
                 std::fs::remove_file(seg.path()).unwrap();
             }
-            assert!(c.state.entries.registry().mark_damaged(view.dir, "test: files lost"));
+            assert!(
+                c.state
+                    .entries
+                    .registry()
+                    .mark_damaged(view.dir, "test: files lost")
+            );
             wait_until("the rebuild", || async {
                 runs(c, "hashed").await == n && !c.state.feeds.is_busy("hashed")
             })

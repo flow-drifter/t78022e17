@@ -102,7 +102,10 @@ async fn named(c: &Core, edge: &str) -> (String, Vec<(String, String)>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn rollout_shows_what_core_names_against_what_each_edge_runs() {
     let c = common::start_core(plain()).await;
-    c.state.edges.hub.set_heartbeat_interval(std::time::Duration::ZERO);
+    c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
     let a = FakeEdge::registered(&c, "edge-a").await;
     let b = FakeEdge::registered(&c, "edge-b").await;
     assert!(a.config(None).await.1.is_some() && b.config(None).await.1.is_some());
@@ -141,8 +144,10 @@ async fn rollout_shows_what_core_names_against_what_each_edge_runs() {
         json!({"target": cfg, "state": "activating", "since": since, "steps": {"done": 0, "total": 2}});
     send(&mut ws, report(1, &cfg, json!({}), json!({}), activating)).await;
     assert!(
-        eventually(|| async { item(&status(&c, &a.id).await["rollout"], "config", "")["state"] == "applied" })
-            .await
+        eventually(|| async {
+            item(&status(&c, &a.id).await["rollout"], "config", "")["state"] == "applied"
+        })
+        .await
     );
     let v = status(&c, &a.id).await;
     let i = item(&v["rollout"], "config", "");
@@ -161,7 +166,10 @@ async fn rollout_shows_what_core_names_against_what_each_edge_runs() {
     assert_eq!(v["activation"]["steps"], json!({"done": 0, "total": 2}));
     // The fleet view says the same for a; b is still unconfirmed.
     let e = fleet(&c, "edge-a").await;
-    assert_eq!((e["online"].as_bool(), e["state"].as_str()), (Some(true), Some("pending")));
+    assert_eq!(
+        (e["online"].as_bool(), e["state"].as_str()),
+        (Some(true), Some("pending"))
+    );
     assert_eq!(e["config"], v["rollout"]["config"]);
     assert_eq!(e["bundles"], v["rollout"]["bundles"]);
     assert_eq!(fleet(&c, "edge-b").await["state"], "unconfirmed");
@@ -185,7 +193,10 @@ async fn rollout_shows_what_core_names_against_what_each_edge_runs() {
         (Some("pending"), Some("no route to core")),
         "{i}"
     );
-    assert_eq!((i["published"].as_str(), i["applied"].as_str()), (Some(h1.as_str()), None));
+    assert_eq!(
+        (i["published"].as_str(), i["applied"].as_str()),
+        (Some(h1.as_str()), None)
+    );
     assert_eq!(i["pending_since"], i["published_at"]);
     let i = item(&v["rollout"], "bundle", &b2);
     assert_eq!(
@@ -215,7 +226,11 @@ async fn rollout_shows_what_core_names_against_what_each_edge_runs() {
     let running = json!({b1.as_str(): short(&h1), b2.as_str(): short(&h2)});
     let partly = json!({"target": cfg, "state": "applied", "since": since,
         "not_loaded": [{"component": "bundle", "id": b1, "reason": "storage_unavailable"}]});
-    send(&mut ws, report(4, &cfg, running.clone(), json!({"cold": [b1]}), partly)).await;
+    send(
+        &mut ws,
+        report(4, &cfg, running.clone(), json!({"cold": [b1]}), partly),
+    )
+    .await;
     assert!(
         eventually(|| async {
             item(&status(&c, &a.id).await["rollout"], "bundle", &b1)["reason"] == "storage_unavailable"
@@ -245,7 +260,10 @@ async fn rollout_shows_what_core_names_against_what_each_edge_runs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_activation_status_is_bounded_and_never_ends_the_session() {
     let c = common::start_core(plain()).await;
-    c.state.edges.hub.set_heartbeat_interval(std::time::Duration::ZERO);
+    c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
     let a = FakeEdge::registered(&c, "edge-a").await;
     let (_, Some(cfg), _) = a.config(None).await else {
         panic!()
@@ -268,7 +286,10 @@ async fn an_activation_status_is_bounded_and_never_ends_the_session() {
         (Some("config"), Some("unknown")),
         "{f}"
     );
-    assert_eq!((&f["id"], &f["head"], &f["part"]), (&Value::Null, &Value::Null, &Value::Null));
+    assert_eq!(
+        (&f["id"], &f["head"], &f["part"]),
+        (&Value::Null, &Value::Null, &Value::Null)
+    );
     assert_eq!(f["reason"].as_str().unwrap().len(), 512);
     assert_eq!(act["not_loaded"].as_array().unwrap().len(), 64);
     // Times from an edge's clock in the future are shown as now, so an age is never negative.

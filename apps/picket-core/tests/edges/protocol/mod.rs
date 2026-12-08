@@ -162,14 +162,17 @@ async fn response_within(
             }
         }
     };
-    #[expect(clippy::let_underscore_must_use, reason = "a timeout leaves what arrived to assert on")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a timeout leaves what arrived to assert on"
+    )]
     let _ = tokio::time::timeout(wait, read).await;
     String::from_utf8_lossy(&got).into_owned()
 }
 
-mod config;
-mod sessions;
-mod log_ingest;
 mod conditions;
+mod config;
 mod csr;
+mod log_ingest;
+mod sessions;
 mod tls_refusals;

@@ -79,7 +79,11 @@ async fn a_record_keeps_why_the_firewall_failed_the_query() {
     let id = picket_core::logs::record::record_id(&ts(now), &s.edge.id, "b-fw", 1);
     let (st, d) = get(&s.c, &format!("/logs/{id}")).await;
     assert_eq!(st, 200, "{d}");
-    assert_eq!((&d["decision"], &d["rcode"]), (&json!("servfail"), &json!("SERVFAIL")), "{d}");
+    assert_eq!(
+        (&d["decision"], &d["rcode"]),
+        (&json!("servfail"), &json!("SERVFAIL")),
+        "{d}"
+    );
     assert_eq!(
         d["fw"],
         json!({"added": 1, "servfail": "helper_error", "helper": "no_set"}),
@@ -118,7 +122,10 @@ async fn the_summary_holds_no_core_db_reader_while_it_reads_partitions() {
         c.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE lock_probe(x);")
             .unwrap();
         locked_tx.send(()).unwrap();
-        #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test wait bounded by timeout; timeout expiry is expected"
+        )]
         let _ = unlock_rx.recv_timeout(Duration::from_secs(60));
         c.execute_batch("ROLLBACK").unwrap();
     });
@@ -141,7 +148,10 @@ async fn the_summary_holds_no_core_db_reader_while_it_reads_partitions() {
         reads.push(tokio::spawn(async move {
             db.read(move |_| {
                 tx.send(()).unwrap();
-                #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test wait bounded by timeout; timeout expiry is expected"
+                )]
                 let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(20));
                 Ok::<_, anyhow::Error>(())
             })
@@ -159,16 +169,25 @@ async fn the_summary_holds_no_core_db_reader_while_it_reads_partitions() {
         started += 1;
     }
     for _ in 0..4 {
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = go_tx.send(());
     }
     for r in reads {
         r.await.unwrap();
     }
-    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test synchronization channel where peer may already have exited"
+    )]
     let _ = unlock_tx.send(());
     locker.join().unwrap();
-    #[expect(clippy::let_underscore_must_use, reason = "best-effort test process/task teardown")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test process/task teardown"
+    )]
     let _ = summary.await;
     assert_eq!(
         started, 4,
@@ -270,14 +289,13 @@ async fn a_first_split_waits_for_its_dry_run() {
     let held = build_state(&s, "b1").await;
     assert_eq!(held.0, before.0, "built with the split last applied");
     assert_ne!(held.0, spec.def_hash);
-    assert_eq!(
-        cold_keys(&s, "b1"),
-        0,
-        "no key cold before the dry run reports"
-    );
-    let eff = picket_core::compiler::tier::effective_spec(&picket_core::compiler::BuildCx::of(&s.c.state), spec.clone())
-        .await
-        .unwrap();
+    assert_eq!(cold_keys(&s, "b1"), 0, "no key cold before the dry run reports");
+    let eff = picket_core::compiler::tier::effective_spec(
+        &picket_core::compiler::BuildCx::of(&s.c.state),
+        spec.clone(),
+    )
+    .await
+    .unwrap();
     assert!(!eff.cold_capable(), "{eff:?}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(build_state(&s, "b1").await.0, before.0, "still held");
@@ -337,9 +355,12 @@ async fn a_split_waits_at_most_the_hold() {
         })
         .await
         .unwrap();
-    let eff = picket_core::compiler::tier::effective_spec(&picket_core::compiler::BuildCx::of(&s.c.state), spec.clone())
-        .await
-        .unwrap();
+    let eff = picket_core::compiler::tier::effective_spec(
+        &picket_core::compiler::BuildCx::of(&s.c.state),
+        spec.clone(),
+    )
+    .await
+    .unwrap();
     assert_eq!(eff.def_hash, spec.def_hash, "the hold is over");
     let released: Option<String> = s
         .scalar_core("SELECT released_json FROM tier_dry_runs WHERE bundle_id = 'b1'")
@@ -358,9 +379,12 @@ async fn a_split_waits_at_most_the_hold() {
         })
         .await
         .unwrap();
-    let eff = picket_core::compiler::tier::effective_spec(&picket_core::compiler::BuildCx::of(&s.c.state), spec.clone())
-        .await
-        .unwrap();
+    let eff = picket_core::compiler::tier::effective_spec(
+        &picket_core::compiler::BuildCx::of(&s.c.state),
+        spec.clone(),
+    )
+    .await
+    .unwrap();
     assert_ne!(eff.def_hash, spec.def_hash, "held");
 }
 
@@ -389,7 +413,10 @@ async fn a_dry_run_steps_and_resumes() {
     )
     .await;
     let spec = spec_of(&s, "b1").await;
-    let mut job = picket_core::compiler::tier::DryRunJob::new(picket_core::compiler::BuildCx::of(&s.c.state), spec.clone());
+    let mut job = picket_core::compiler::tier::DryRunJob::new(
+        picket_core::compiler::BuildCx::of(&s.c.state),
+        spec.clone(),
+    );
     assert!(matches!(
         job.step().await.unwrap(),
         picket_core::scheduler::Step::More
@@ -408,7 +435,10 @@ async fn a_dry_run_steps_and_resumes() {
     assert!(progress.is_some());
     // A stop: the job is gone; a new one resumes from the stored position.
     drop(job);
-    let mut job = picket_core::compiler::tier::DryRunJob::new(picket_core::compiler::BuildCx::of(&s.c.state), spec.clone());
+    let mut job = picket_core::compiler::tier::DryRunJob::new(
+        picket_core::compiler::BuildCx::of(&s.c.state),
+        spec.clone(),
+    );
     let mut steps = 0;
     while matches!(job.step().await.unwrap(), picket_core::scheduler::Step::More) {
         steps += 1;
@@ -433,7 +463,10 @@ async fn a_dry_run_steps_and_resumes() {
         json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f-sec", "tier": "cold"}, {"feed": "f-priv", "tier": "cold"}]}),
     )
     .await;
-    let mut stale = picket_core::compiler::tier::DryRunJob::new(picket_core::compiler::BuildCx::of(&s.c.state), spec.clone());
+    let mut stale = picket_core::compiler::tier::DryRunJob::new(
+        picket_core::compiler::BuildCx::of(&s.c.state),
+        spec.clone(),
+    );
     assert!(matches!(
         stale.step().await.unwrap(),
         picket_core::scheduler::Step::Done
@@ -459,7 +492,8 @@ async fn a_replaced_dry_run_writes_nothing() {
     s.c.state.compiler.set_dry_runs_paused(true);
     s.c.state.compiler.set_step_rows(Some(1));
     // A bundle no profile names, so it can be deleted.
-    let def = json!({"id": "bx", "name": "bx", "feeds": [{"feed": "f-sec", "tier": "cold"}, {"feed": "f-priv"}]});
+    let def =
+        json!({"id": "bx", "name": "bx", "feeds": [{"feed": "f-sec", "tier": "cold"}, {"feed": "f-priv"}]});
     put_entity(&s.c, "bundles", "bx", def.clone()).await;
     let spec = spec_of(&s, "bx").await;
     let cx = picket_core::compiler::BuildCx::of(&s.c.state);
@@ -477,7 +511,10 @@ async fn a_replaced_dry_run_writes_nothing() {
         })
         .await
         .unwrap();
-    assert!(matches!(job.step().await.unwrap(), Step::Done), "replaced: it stops");
+    assert!(
+        matches!(job.step().await.unwrap(), Step::Done),
+        "replaced: it stops"
+    );
     let progress: Option<String> = s
         .scalar_core("SELECT progress_json FROM tier_dry_runs WHERE bundle_id = 'bx'")
         .await;
@@ -687,10 +724,7 @@ async fn bundle_cold_share_follows_the_last_24_hours_of_blocks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bundle_cold_share_waits_for_its_threshold_both_ways() {
     use common::bundles::manual_feed;
-    let s = Setup::new(Some(
-        json!({"alerts": {"delays": {"bundle_cold_share": "12h"}}}),
-    ))
-    .await;
+    let s = Setup::new(Some(json!({"alerts": {"delays": {"bundle_cold_share": "12h"}}}))).await;
     let c = &s.c;
     c.state.clock.pin(true);
     manual_feed(c, "f-cold", json!({})).await;

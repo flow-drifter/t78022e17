@@ -60,7 +60,10 @@ async fn a_confirmed_held_run_takes_a_new_id_after_a_reingest() {
         since_after, since_before,
         "the confirm_after window doesn't restart"
     );
-    assert_eq!(get_json(&c, "/feeds/f/status").await["pending_update"]["run"], held_id);
+    assert_eq!(
+        get_json(&c, "/feeds/f/status").await["pending_update"]["run"],
+        held_id
+    );
     let reingest_id = run_list(&c, "f").await.last().unwrap().0;
     // confirm_after passed; the source still serves B: confirmed, under a new id.
     age_hold(&c, "f").await;
@@ -446,7 +449,11 @@ async fn held_blob_failure_starts_a_fresh_hold(damage: &str) {
     match damage {
         "plain_digest" => {
             std::fs::remove_file(&gz).unwrap();
-            std::fs::write(picket_core::blobs::path(&c.state.data_dir, blob).unwrap(), &candidate).unwrap();
+            std::fs::write(
+                picket_core::blobs::path(&c.state.data_dir, blob).unwrap(),
+                &candidate,
+            )
+            .unwrap();
         }
         "gzip_digest" => {
             let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -469,7 +476,10 @@ async fn held_blob_failure_starts_a_fresh_hold(damage: &str) {
     assert_eq!(open_keys(&c, "fallback"), applied_keys);
     let old = get_json(&c, &format!("/feeds/fallback/runs/{}", held["id"])).await;
     assert_eq!(old["run"]["status"], "rejected");
-    assert_eq!(alert_state(&c, "feed_held:fallback").await.as_deref(), Some("open"));
+    assert_eq!(
+        alert_state(&c, "feed_held:fallback").await.as_deref(),
+        Some("open")
+    );
 
     // Its own window: not confirmed at once, confirmed once it has waited.
     check_now(&c, "fallback").await;
@@ -479,7 +489,10 @@ async fn held_blob_failure_starts_a_fresh_hold(damage: &str) {
     let confirmed = newest_run(&c, "fallback").await;
     assert_eq!(confirmed["status"], "accepted", "{confirmed}");
     assert_eq!(open_keys(&c, "fallback").len(), 51);
-    assert_eq!(alert_state(&c, "feed_held:fallback").await.as_deref(), Some("resolved"));
+    assert_eq!(
+        alert_state(&c, "feed_held:fallback").await.as_deref(),
+        Some("resolved")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

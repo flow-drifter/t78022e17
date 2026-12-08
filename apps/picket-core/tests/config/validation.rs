@@ -259,7 +259,8 @@ fn mixed_group_refused() {
 fn link_local_upstreams_are_refused() {
     let mut c = Cfg::new();
     let up = |id: &str, protocol: &str, ip: &str, port: u16| {
-        let mut v = json!({"id": id, "name": id, "protocol": protocol, "ip": ip, "port": port, "operator": "lan"});
+        let mut v =
+            json!({"id": id, "name": id, "protocol": protocol, "ip": ip, "port": port, "operator": "lan"});
         if protocol == "dot" || protocol == "doh" {
             v["tls_host"] = json!("dns.lan.example");
         }
@@ -554,20 +555,27 @@ fn unifi_redirect_rules() {
 #[test]
 fn crosscheck_group_independence_in_either_order() {
     let mut c = Cfg::new();
-    let up = |id: &str, op: &str, ip: &str, host: &str| {
-        json!({"id": id, "name": id, "protocol": "dot", "ip": ip, "port": 853, "tls_host": host, "operator": op})
-    };
+    let up = |id: &str, op: &str, ip: &str, host: &str| json!({"id": id, "name": id, "protocol": "dot", "ip": ip, "port": 853, "tls_host": host, "operator": op});
     let group = |id: &str, members: &[&str]| json!({"id": id, "name": id, "upstreams": members, "strategy": "failover"});
     let check = |g: &str| json!({"crosscheck": {"enabled": true, "group": g}});
     refused(c.settings(check("nope")), "unknown_upstream_group");
     // The default profile forwards through the system `cloudflare` group (1.1.1.1 over DoT).
-    c.ok(EntityKind::Upstream, up("cc-op", "Cloudflare", "9.9.9.10", "dns10.quad9.net"));
+    c.ok(
+        EntityKind::Upstream,
+        up("cc-op", "Cloudflare", "9.9.9.10", "dns10.quad9.net"),
+    );
     c.ok(EntityKind::UpstreamGroup, group("g-op", &["cc-op"]));
     refused(c.settings(check("g-op")), "crosscheck_operator");
-    c.ok(EntityKind::Upstream, up("cc-ip", "quad9", "1.1.1.1", "dns10.quad9.net"));
+    c.ok(
+        EntityKind::Upstream,
+        up("cc-ip", "quad9", "1.1.1.1", "dns10.quad9.net"),
+    );
     c.ok(EntityKind::UpstreamGroup, group("g-ip", &["cc-ip"]));
     refused(c.settings(check("g-ip")), "crosscheck_ip");
-    c.ok(EntityKind::Upstream, up("cc-dom", "quad9", "9.9.9.10", "x.cloudflare-dns.com"));
+    c.ok(
+        EntityKind::Upstream,
+        up("cc-dom", "quad9", "9.9.9.10", "x.cloudflare-dns.com"),
+    );
     c.ok(EntityKind::UpstreamGroup, group("g-dom", &["cc-dom"]));
     refused(c.settings(check("g-dom")), "crosscheck_domain");
     refused(c.settings(check("cloudflare")), "crosscheck_forwards");
@@ -576,11 +584,17 @@ fn crosscheck_group_independence_in_either_order() {
     c.ok(EntityKind::UpstreamGroup, group("g-lan", &["lan"]));
     refused(c.settings(check("g-lan")), "group_not_encrypted");
 
-    c.ok(EntityKind::Upstream, up("q9-10", "quad9", "9.9.9.10", "dns10.quad9.net"));
+    c.ok(
+        EntityKind::Upstream,
+        up("q9-10", "quad9", "9.9.9.10", "dns10.quad9.net"),
+    );
     c.ok(EntityKind::UpstreamGroup, group("checker", &["q9-10"]));
     c.settings(check("checker")).unwrap();
     // Another Quad9 upstream in the registry is fine while nothing forwards through it…
-    c.ok(EntityKind::Upstream, up("q9", "other", "9.9.9.9", "dns.quad9.net"));
+    c.ok(
+        EntityKind::Upstream,
+        up("q9", "other", "9.9.9.9", "dns.quad9.net"),
+    );
     c.ok(EntityKind::UpstreamGroup, group("fwd", &["q9"]));
     // …and refused once a profile forwards through it, whichever is saved last.
     let mut p = json!({"id": "kids", "name": "Kids", "upstream_group": "fwd"});
@@ -590,19 +604,33 @@ fn crosscheck_group_independence_in_either_order() {
     // A member added to the checker's group is checked too (1.1.1.1 forwards for the default
     // profile, as a member of the `cloudflare` group's preset).
     refused(
-        c.update(EntityKind::UpstreamGroup, "checker", group("checker", &["q9-10", "cc-ip"])),
+        c.update(
+            EntityKind::UpstreamGroup,
+            "checker",
+            group("checker", &["q9-10", "cc-ip"]),
+        ),
         "crosscheck_ip",
     );
     // A preset's member is its group's: no other group names it.
     refused(
-        c.update(EntityKind::UpstreamGroup, "checker", group("checker", &["q9-10", "cloudflare--dot-v4a"])),
+        c.update(
+            EntityKind::UpstreamGroup,
+            "checker",
+            group("checker", &["q9-10", "cloudflare--dot-v4a"]),
+        ),
         "owned_member",
     );
     // A group the cross-check uses can't be deleted.
-    refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("checker".into())), "unknown_upstream_group");
+    refused(
+        c.apply(EntityKind::UpstreamGroup, Op::Delete("checker".into())),
+        "unknown_upstream_group",
+    );
     // Enabling without a group is refused too.
     let mut c = Cfg::new();
-    refused(c.settings(json!({"crosscheck": {"enabled": true}})), "bad_setting");
+    refused(
+        c.settings(json!({"crosscheck": {"enabled": true}})),
+        "bad_setting",
+    );
 }
 
 #[test]
@@ -663,7 +691,10 @@ fn references_clients_and_settings() {
         "duplicate",
     );
     // Deleting a referenced client or profile is refused.
-    refused(c.apply(EntityKind::Client, Op::Delete("pc".into())), "unknown_client");
+    refused(
+        c.apply(EntityKind::Client, Op::Delete("pc".into())),
+        "unknown_client",
+    );
     refused(
         c.apply(EntityKind::Profile, Op::Delete("default".into())),
         "unknown_profile",
@@ -950,7 +981,9 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 serde_json::from_value(json!({"id": id, "name": id, "upstreams": members})).unwrap(),
             );
         }
-        let zones: Vec<String> = (0..lim::PROFILE_FORWARD_ZONES).map(|i| format!("z{i:03}")).collect();
+        let zones: Vec<String> = (0..lim::PROFILE_FORWARD_ZONES)
+            .map(|i| format!("z{i:03}"))
+            .collect();
         for (i, z) in zones.iter().enumerate() {
             m.forward_zones.insert(
                 z.clone(),
@@ -1009,7 +1042,11 @@ fn core_accepts_exactly_what_an_edge_runs() {
             .config
     };
     let none: Vec<String> = Vec::new();
-    assert_eq!(limit_warnings(&render(&base)), none, "the edge runs it all as written");
+    assert_eq!(
+        limit_warnings(&render(&base)),
+        none,
+        "the edge runs it all as written"
+    );
     assert_eq!(logging_problem(&render(&base).logging), None);
     // What the edge would do past a bound: cut or lower it, or refuse the object.
     let edge_changes = |m: &Model| {
@@ -1026,7 +1063,11 @@ fn core_accepts_exactly_what_an_edge_runs() {
             m.listeners.insert("l99".into(), l);
         }),
         ("listener", Some("ips"), "too_many", |m| {
-            m.listeners.get_mut("l00").unwrap().ips.push("192.0.2.250".parse().unwrap());
+            m.listeners
+                .get_mut("l00")
+                .unwrap()
+                .ips
+                .push("192.0.2.250".parse().unwrap());
         }),
         ("listener", Some("interfaces"), "too_many", |m| {
             m.listeners.get_mut("l00").unwrap().interfaces.push("wg0".into());
@@ -1040,33 +1081,47 @@ fn core_accepts_exactly_what_an_edge_runs() {
         ("listener", Some("limits.udp_payload"), "range", |m| {
             m.listeners.get_mut("l00").unwrap().limits.udp_payload += 1;
         }),
-        ("client", Some("tags"), "too_many", |m| m.clients[0].tags.push("one-more".into())),
-        ("client", Some("macs"), "too_many", |m| m.clients[0].macs.push("02:00:00:ff:ff:ff".into())),
+        ("client", Some("tags"), "too_many", |m| {
+            m.clients[0].tags.push("one-more".into())
+        }),
+        ("client", Some("macs"), "too_many", |m| {
+            m.clients[0].macs.push("02:00:00:ff:ff:ff".into())
+        }),
         ("client", Some("source_ips"), "too_many", |m| {
             m.clients[0].source_ips.push("10.3.0.1/32".into());
         }),
         ("profile", Some("admitted_sources"), "too_many", |m| {
             let n = one_more(m);
             let p = m.profiles.get_mut("p").unwrap();
-            p.admitted_sources.push(picket_core::config::model::SourceRef::Network(n));
+            p.admitted_sources
+                .push(picket_core::config::model::SourceRef::Network(n));
         }),
         ("edge", Some("firewall.always_reachable"), "too_many", |m| {
             let n = one_more(m);
             let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
-            fw.always_reachable.push(picket_core::config::model::NetworkRef::new(n));
+            fw.always_reachable
+                .push(picket_core::config::model::NetworkRef::new(n));
         }),
         ("edge", Some("firewall.exempt_sources"), "too_many", |m| {
             let n = one_more(m);
             let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
-            fw.exempt_sources.push(picket_core::config::model::NetworkRef::new(n));
+            fw.exempt_sources
+                .push(picket_core::config::model::NetworkRef::new(n));
         }),
-        ("profile", Some("ttl"), "range", |m| m.profiles.get_mut("p").unwrap().edge.ttl.max += 1),
+        ("profile", Some("ttl"), "range", |m| {
+            m.profiles.get_mut("p").unwrap().edge.ttl.max += 1
+        }),
         ("profile", Some("forward_zones"), "too_many", |m| {
             let mut z = m.forward_zones["z000"].clone();
             z.id = "z999".into();
             z.zone = "z999.example".into();
             m.forward_zones.insert("z999".into(), z);
-            m.profiles.get_mut("p").unwrap().edge.forward_zones.push("z999".into());
+            m.profiles
+                .get_mut("p")
+                .unwrap()
+                .edge
+                .forward_zones
+                .push("z999".into());
         }),
         ("profile", Some("lookup_providers"), "too_many", |m| {
             let mut lp = m.lookup_providers["lp00"].clone();
@@ -1082,7 +1137,11 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 picket_api::DurationStr::secs(picket_api::edge_limits::BYPASS_MAX_DURATION_S + 60);
         }),
         ("upstream_group", Some("upstreams"), "too_many", |m| {
-            m.upstream_groups.get_mut("g0").unwrap().upstreams.push("u20".into());
+            m.upstream_groups
+                .get_mut("g0")
+                .unwrap()
+                .upstreams
+                .push("u20".into());
         }),
         ("upstream_group", Some("upstreams"), "too_many_upstreams", |m| {
             // One more upstream in use, through a second profile's group.
@@ -1144,7 +1203,10 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 .any(|i| i.entity == entity && i.field.as_deref() == field && i.code == code),
             "{entity} {field:?} {code}: {brought:?}"
         );
-        assert!(edge_changes(&m), "{entity} {field:?}: the edge would cut or refuse it too");
+        assert!(
+            edge_changes(&m),
+            "{entity} {field:?}: the edge would cut or refuse it too"
+        );
     }
 
     // Bounds that need more than a step from `at_limits`: each is checked at the bound, then one
@@ -1191,7 +1253,10 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 .any(|i| i.entity == entity && i.field.as_deref() == field && i.code == "too_many"),
             "{entity} {field:?} past {max}: {brought:?}"
         );
-        assert!(edge_changes(&m), "{entity} {field:?} past {max}: the edge would cut it too");
+        assert!(
+            edge_changes(&m),
+            "{entity} {field:?} past {max}: the edge would cut it too"
+        );
     }
 }
 
@@ -1214,17 +1279,22 @@ fn an_edge_config_object_past_the_edge_bounds_is_refused() {
         let ranges: Vec<String> = (0..lim::CLIENT_SOURCES as u32)
             .map(|i| format!("10.{c}.{}.{}/32", i / 256, i % 256))
             .collect();
-        m.clients.push(
-            serde_json::from_value(json!({"name": format!("c{c}"), "source_ips": ranges})).unwrap(),
-        );
+        m.clients
+            .push(serde_json::from_value(json!({"name": format!("c{c}"), "source_ips": ranges})).unwrap());
     }
     let issues = validate(&m);
     assert!(
-        issues.iter().any(|i| i.code == "config_too_large" && i.id == "e1"),
+        issues
+            .iter()
+            .any(|i| i.code == "config_too_large" && i.id == "e1"),
         "{:?}",
         issues.iter().map(|i| &i.code).collect::<Vec<_>>()
     );
-    assert!(!issues.iter().any(|i| i.entity == "client" && i.code == "too_many"));
+    assert!(
+        !issues
+            .iter()
+            .any(|i| i.entity == "client" && i.code == "too_many")
+    );
     m.clients.truncate(8);
     assert!(!validate(&m).iter().any(|i| i.code == "config_too_large"));
 }
@@ -1243,13 +1313,22 @@ fn trust_stores_must_hold_certificates() {
     let mut c = Cfg::new();
     let garbage = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
     let store = |pem: &str| json!({"id": "ca", "name": "CA", "pem": pem});
-    refused(c.create(EntityKind::TrustStore, store(garbage)), "bad_trust_store");
-    // #73: a store may hold no certificate only while it adds Mozilla's roots (the default).
     refused(
-        c.create(EntityKind::TrustStore, json!({"id": "ca", "name": "CA", "pem": "", "mozilla_roots": false})),
+        c.create(EntityKind::TrustStore, store(garbage)),
         "bad_trust_store",
     );
-    c.ok(EntityKind::TrustStore, json!({"id": "public", "name": "Public", "pem": ""}));
+    // #73: a store may hold no certificate only while it adds Mozilla's roots (the default).
+    refused(
+        c.create(
+            EntityKind::TrustStore,
+            json!({"id": "ca", "name": "CA", "pem": "", "mozilla_roots": false}),
+        ),
+        "bad_trust_store",
+    );
+    c.ok(
+        EntityKind::TrustStore,
+        json!({"id": "public", "name": "Public", "pem": ""}),
+    );
     assert!(c.model().trust_stores["public"].mozilla_roots, "on by default");
     let up = |ts: &str| {
         json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.9", "port": 853,
@@ -1268,27 +1347,52 @@ fn trust_stores_must_hold_certificates() {
         "trust_store_plain",
     );
     // A store's certificates can't become garbage while it is named, and it can't be deleted.
-    refused(c.update(EntityKind::TrustStore, "ca", store(garbage)), "bad_trust_store");
+    refused(
+        c.update(EntityKind::TrustStore, "ca", store(garbage)),
+        "bad_trust_store",
+    );
     match c.apply(EntityKind::TrustStore, Op::Delete("ca".into())) {
         Err(CoreError::Conflict(m)) => assert!(m.contains("upstream \"q9\""), "{m}"),
         other => panic!("{other:?}"),
     }
     // Core's resolver names a shared group (#11): it exists and its members are DoT or DoH;
     // their trust stores are the upstreams' own.
-    refused(c.settings(json!({"resolver": {"group": "nope"}})), "unknown_upstream_group");
-    c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
-    c.ok(EntityKind::UpstreamGroup, json!({"id": "plain", "name": "plain", "upstreams": ["lan"]}));
-    refused(c.settings(json!({"resolver": {"group": "plain"}})), "group_not_encrypted");
-    c.ok(EntityKind::UpstreamGroup, json!({"id": "q9", "name": "q9", "upstreams": ["q9"]}));
-    c.settings(json!({"resolver": {"group": "q9"}})).unwrap();
-    // The inline endpoint form is gone.
-    assert!(c.settings(json!({"resolver": {"protocol": "dot", "ip": "9.9.9.9", "tls_host": "dns.quad9.net"}})).is_err());
-    // A plain member can't join it afterwards, and it can't be deleted while named.
     refused(
-        c.update(EntityKind::UpstreamGroup, "q9", json!({"id": "q9", "name": "q9", "upstreams": ["lan"]})),
+        c.settings(json!({"resolver": {"group": "nope"}})),
+        "unknown_upstream_group",
+    );
+    c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
+    c.ok(
+        EntityKind::UpstreamGroup,
+        json!({"id": "plain", "name": "plain", "upstreams": ["lan"]}),
+    );
+    refused(
+        c.settings(json!({"resolver": {"group": "plain"}})),
         "group_not_encrypted",
     );
-    refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("q9".into())), "unknown_upstream_group");
+    c.ok(
+        EntityKind::UpstreamGroup,
+        json!({"id": "q9", "name": "q9", "upstreams": ["q9"]}),
+    );
+    c.settings(json!({"resolver": {"group": "q9"}})).unwrap();
+    // The inline endpoint form is gone.
+    assert!(
+        c.settings(json!({"resolver": {"protocol": "dot", "ip": "9.9.9.9", "tls_host": "dns.quad9.net"}}))
+            .is_err()
+    );
+    // A plain member can't join it afterwards, and it can't be deleted while named.
+    refused(
+        c.update(
+            EntityKind::UpstreamGroup,
+            "q9",
+            json!({"id": "q9", "name": "q9", "upstreams": ["lan"]}),
+        ),
+        "group_not_encrypted",
+    );
+    refused(
+        c.apply(EntityKind::UpstreamGroup, Op::Delete("q9".into())),
+        "unknown_upstream_group",
+    );
 }
 
 /// #72: the DNSSEC audit names a shared group whose members are all DoT or DoH, the system
@@ -1298,32 +1402,59 @@ fn trust_stores_must_hold_certificates() {
 fn the_dnssec_audit_names_an_encrypted_group() {
     let mut c = Cfg::new();
     assert_eq!(c.model().settings.dnssec.group, "cloudflare");
-    refused(c.settings(json!({"dnssec": {"group": "nope"}})), "unknown_upstream_group");
+    refused(
+        c.settings(json!({"dnssec": {"group": "nope"}})),
+        "unknown_upstream_group",
+    );
     c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
-    c.ok(EntityKind::UpstreamGroup, json!({"id": "plain", "name": "plain", "upstreams": ["lan"]}));
-    refused(c.settings(json!({"dnssec": {"group": "plain"}})), "group_not_encrypted");
+    c.ok(
+        EntityKind::UpstreamGroup,
+        json!({"id": "plain", "name": "plain", "upstreams": ["lan"]}),
+    );
+    refused(
+        c.settings(json!({"dnssec": {"group": "plain"}})),
+        "group_not_encrypted",
+    );
     c.ok(
         EntityKind::Upstream,
         json!({"id": "q9", "name": "q", "protocol": "dot", "ip": "9.9.9.9", "port": 853,
                "tls_host": "dns.quad9.net", "operator": "quad9"}),
     );
-    c.ok(EntityKind::UpstreamGroup, json!({"id": "q9", "name": "q9", "upstreams": ["q9"]}));
+    c.ok(
+        EntityKind::UpstreamGroup,
+        json!({"id": "q9", "name": "q9", "upstreams": ["q9"]}),
+    );
     // No independence rule: the group may forward devices' queries too.
-    c.ok(EntityKind::Profile, json!({"id": "p", "name": "p", "upstream_group": "q9"}));
+    c.ok(
+        EntityKind::Profile,
+        json!({"id": "p", "name": "p", "upstream_group": "q9"}),
+    );
     c.settings(json!({"dnssec": {"group": "q9"}})).unwrap();
     refused(
-        c.update(EntityKind::UpstreamGroup, "q9", json!({"id": "q9", "name": "q9", "upstreams": ["lan"]})),
+        c.update(
+            EntityKind::UpstreamGroup,
+            "q9",
+            json!({"id": "q9", "name": "q9", "upstreams": ["lan"]}),
+        ),
         "group_not_encrypted",
     );
     c.apply(EntityKind::Profile, Op::Delete("p".into())).unwrap();
-    refused(c.apply(EntityKind::UpstreamGroup, Op::Delete("q9".into())), "unknown_upstream_group");
+    refused(
+        c.apply(EntityKind::UpstreamGroup, Op::Delete("q9".into())),
+        "unknown_upstream_group",
+    );
     let refs = picket_core::config::refs::of(&c.model(), EntityKind::UpstreamGroup, "q9");
     assert!(
-        refs.used_by.iter().any(|r| r.role == "dnssec" && r.field == "dnssec.group"),
+        refs.used_by
+            .iter()
+            .any(|r| r.role == "dnssec" && r.field == "dnssec.group"),
         "{:?}",
         refs.used_by
     );
-    for retired in [json!({"dnssec": {"listener": "doh"}}), json!({"dnssec": {"source_ips": ["10.0.0.1/32"]}})] {
+    for retired in [
+        json!({"dnssec": {"listener": "doh"}}),
+        json!({"dnssec": {"source_ips": ["10.0.0.1/32"]}}),
+    ] {
         assert!(c.settings(retired.clone()).is_err(), "{retired}");
     }
 }
@@ -1838,10 +1969,7 @@ fn feed_provider_rules() {
         "AKIAIOSFODNN7EXAMPLE",
     );
     literal_key["trigger"]["secret_access_key"] = json!("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
-    refused(
-        c.create(EntityKind::FeedProvider, literal_key),
-        "secret_required",
-    );
+    refused(c.create(EntityKind::FeedProvider, literal_key), "secret_required");
     // A typed access key id is taken.
     c.ok(
         EntityKind::FeedProvider,
@@ -1941,9 +2069,16 @@ fn misplaced_cron_names_are_refused() {
     // #198: a name outside its own field or a bare `L` in day-of-week is refused at save time,
     // never read as another schedule; names in their own fields are accepted.
     let mut c = Cfg::new();
-    for (i, cron) in ["0 0 * * jan", "0 0 * mon *", "mon * * * *", "0 0 * * 1,L", "0 0 1 * L", "0 0 * * L"]
-        .iter()
-        .enumerate()
+    for (i, cron) in [
+        "0 0 * * jan",
+        "0 0 * mon *",
+        "mon * * * *",
+        "0 0 * * 1,L",
+        "0 0 1 * L",
+        "0 0 * * L",
+    ]
+    .iter()
+    .enumerate()
     {
         let mut p = fp(
             &format!("c{i}"),
@@ -2389,21 +2524,45 @@ fn saves_render_only_the_new_models_affected_edges() {
     let mut c = Cfg::new();
     for id in ["e1", "e2"] {
         take_render_count();
-        c.ok(EntityKind::Edge, json!({"id": id, "name": id, "platform": "debian",
-            "key": picket_api::ids::fingerprint_spki(id.as_bytes())}));
+        c.ok(
+            EntityKind::Edge,
+            json!({"id": id, "name": id, "platform": "debian",
+            "key": picket_api::ids::fingerprint_spki(id.as_bytes())}),
+        );
         assert_eq!(take_render_count(), 1, "only the new edge, once");
     }
     c.ok(EntityKind::Feed, feed("test-feed"));
     assert_eq!(take_render_count(), 0, "a feed cannot change an edge object");
-    c.update(EntityKind::Edge, "e1", json!({"name": "renamed", "platform": "debian",
-        "key": picket_api::ids::fingerprint_spki(b"e1")})).unwrap();
+    c.update(
+        EntityKind::Edge,
+        "e1",
+        json!({"name": "renamed", "platform": "debian",
+        "key": picket_api::ids::fingerprint_spki(b"e1")}),
+    )
+    .unwrap();
     assert_eq!(take_render_count(), 1, "no before-model or warning renders");
-    c.ok(EntityKind::Listener, json!({"id": "lan", "name": "LAN", "bind": "127.0.0.1:5353", "edges": ["e1"]}));
+    c.ok(
+        EntityKind::Listener,
+        json!({"id": "lan", "name": "LAN", "bind": "127.0.0.1:5353", "edges": ["e1"]}),
+    );
     assert_eq!(take_render_count(), 1);
-    c.update(EntityKind::Listener, "lan", json!({"name": "LAN", "bind": "127.0.0.1:5353", "edges": ["e2"]})).unwrap();
-    assert_eq!(take_render_count(), 2, "both the old and new listener owner change");
+    c.update(
+        EntityKind::Listener,
+        "lan",
+        json!({"name": "LAN", "bind": "127.0.0.1:5353", "edges": ["e2"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        take_render_count(),
+        2,
+        "both the old and new listener owner change"
+    );
     c.settings(json!({"retention": {"query_logs": "48h"}})).unwrap();
-    assert_eq!(take_render_count(), 2, "shared edge settings check each new object once");
+    assert_eq!(
+        take_render_count(),
+        2,
+        "shared edge settings check each new object once"
+    );
     c.settings(json!({"retention": {"temp_allows": "48h"}})).unwrap();
     assert_eq!(take_render_count(), 0, "core-only settings do not render");
 }
@@ -2413,25 +2572,38 @@ fn saves_render_only_the_new_models_affected_edges() {
 fn an_existing_edge_object_error_allows_incremental_changes() {
     use picket_core::edges::render::testkit::take_render_count;
     let mut c = Cfg::new();
-    c.ok(EntityKind::Edge, json!({"id": "e1", "name": "e1", "platform": "debian",
-        "key": picket_api::ids::fingerprint_spki(b"e1")}));
+    c.ok(
+        EntityKind::Edge,
+        json!({"id": "e1", "name": "e1", "platform": "debian",
+        "key": picket_api::ids::fingerprint_spki(b"e1")}),
+    );
     let profile = store::load_model(&c.conn).unwrap().settings.default_profile;
     store::with_tx(&mut c.conn, |tx| {
         for n in 0..18 {
             let sources: Vec<String> = (0..picket_api::edge_limits::CLIENT_SOURCES)
-                .map(|i| format!("10.{n}.{}.{}/32", i / 256, i % 256)).collect();
+                .map(|i| format!("10.{n}.{}.{}/32", i / 256, i % 256))
+                .collect();
             let client = serde_json::from_value(json!({"name": format!("c{n}"),
-                "source_ips": sources, "profile": profile})).unwrap();
+                "source_ips": sources, "profile": profile}))
+            .unwrap();
             store::write_client(tx, &client)?;
         }
         Ok(())
-    }).unwrap();
-    let too_large = |c: &Cfg| picket_core::config::validate::validate(&store::load_model(&c.conn).unwrap())
-        .iter().any(|i| i.code == "config_too_large");
+    })
+    .unwrap();
+    let too_large = |c: &Cfg| {
+        picket_core::config::validate::validate(&store::load_model(&c.conn).unwrap())
+            .iter()
+            .any(|i| i.code == "config_too_large")
+    };
     assert!(too_large(&c));
     take_render_count();
     c.apply(EntityKind::Client, Op::Delete("c0".into())).unwrap();
-    assert_eq!(take_render_count(), 2, "a failing new object checks only its old counterpart for comparison with existing errors");
+    assert_eq!(
+        take_render_count(),
+        2,
+        "a failing new object checks only its old counterpart for comparison with existing errors"
+    );
     assert!(too_large(&c), "one change need not remove an existing error");
     for n in 1..10 {
         c.apply(EntityKind::Client, Op::Delete(format!("c{n}"))).unwrap();
@@ -2442,11 +2614,15 @@ fn an_existing_edge_object_error_allows_incremental_changes() {
     let mut refused_new_error = false;
     for n in 0..8 {
         let sources: Vec<String> = (0..picket_api::edge_limits::CLIENT_SOURCES)
-            .map(|i| format!("192.{n}.{}.{}/32", i / 256, i % 256)).collect();
-        let out = c.create(EntityKind::Client, json!({"name": format!("new{n}"),
-            "source_ips": sources, "profile": profile}));
+            .map(|i| format!("192.{n}.{}.{}/32", i / 256, i % 256))
+            .collect();
+        let out = c.create(
+            EntityKind::Client,
+            json!({"name": format!("new{n}"),
+            "source_ips": sources, "profile": profile}),
+        );
         match out {
-            Ok(_) => {},
+            Ok(_) => {}
             Err(CoreError::Validation(issues)) => {
                 assert!(issues.iter().any(|i| i.code == "config_too_large"));
                 refused_new_error = true;

@@ -288,7 +288,10 @@ fn another_schema_version_exits_78() {
         let err = stderr(&o);
         assert!(err.contains(&format!("schema version {v};")), "{err}");
         assert!(
-            err.contains(&format!("reads version {} only", picket_core::db::schema::CORE.version)),
+            err.contains(&format!(
+                "reads version {} only",
+                picket_core::db::schema::CORE.version
+            )),
             "{err}"
         );
         assert!(err.contains("never migrates"), "{err}");
@@ -646,7 +649,9 @@ async fn a_cancelled_core_releases_its_directory() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let again = tokio_util::sync::CancellationToken::new();
-    let state = start_on(d.path(), &again).await.expect("a restart on the same directory");
+    let state = start_on(d.path(), &again)
+        .await
+        .expect("a restart on the same directory");
     assert!(!state.scheduler.heavy.is_closed());
     again.cancel();
 }
@@ -670,25 +675,25 @@ async fn a_dropped_headless_state_releases_its_directory() {
         .await
         .unwrap();
     let held = headless.state().clone();
-    let queued = headless
-        .scheduler
-        .heavy
-        .submit_fn("test_holds_state", "a", Priority::P3, move || async move {
-            drop(held);
-            Ok(())
-        });
-    assert!(matches!(queued, picket_core::scheduler::Submitted::Queued), "{queued:?}");
+    let queued =
+        headless
+            .scheduler
+            .heavy
+            .submit_fn("test_holds_state", "a", Priority::P3, move || async move {
+                drop(held);
+                Ok(())
+            });
+    assert!(
+        matches!(queued, picket_core::scheduler::Submitted::Queued),
+        "{queued:?}"
+    );
     let weak = std::sync::Arc::downgrade(headless.state());
     stop.cancel();
     drop(headless);
     assert_eq!(weak.strong_count(), 0, "the queued job no longer holds the state");
-    let again = picket_core::run::open_headless(
-        d.path(),
-        tokio_util::sync::CancellationToken::new(),
-        opts(),
-    )
-    .await
-    .expect("the directory is free again");
+    let again = picket_core::run::open_headless(d.path(), tokio_util::sync::CancellationToken::new(), opts())
+        .await
+        .expect("the directory is free again");
     assert!(!again.scheduler.heavy.is_closed());
 }
 
@@ -704,9 +709,10 @@ async fn a_build_context_keeps_the_directory_locked() {
         disk_watch: false,
         ..Default::default()
     };
-    let headless = picket_core::run::open_headless(d.path(), tokio_util::sync::CancellationToken::new(), opts())
-        .await
-        .unwrap();
+    let headless =
+        picket_core::run::open_headless(d.path(), tokio_util::sync::CancellationToken::new(), opts())
+            .await
+            .unwrap();
     let cx = picket_core::compiler::BuildCx::of(headless.state());
     drop(headless);
     assert!(
@@ -729,9 +735,10 @@ async fn a_queued_failure_write_keeps_the_directory_locked() {
         disk_watch: false,
         ..Default::default()
     };
-    let headless = picket_core::run::open_headless(d.path(), tokio_util::sync::CancellationToken::new(), opts)
-        .await
-        .unwrap();
+    let headless =
+        picket_core::run::open_headless(d.path(), tokio_util::sync::CancellationToken::new(), opts)
+            .await
+            .unwrap();
     let cx = picket_core::compiler::BuildCx::of(headless.state());
     // The writer is held until the test lets it go.
     let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
@@ -763,7 +770,10 @@ async fn a_queued_failure_write_keeps_the_directory_locked() {
     blocker.await.unwrap().unwrap();
     let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while picket_core::instance::lock_data_dir(d.path()).is_err() {
-        assert!(tokio::time::Instant::now() < end, "the lock is still held after the write");
+        assert!(
+            tokio::time::Instant::now() < end,
+            "the lock is still held after the write"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }

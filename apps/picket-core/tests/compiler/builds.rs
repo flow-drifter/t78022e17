@@ -377,7 +377,10 @@ async fn a_bases_age_counts_on_the_builds_own_clock() {
     save(&c, "fa", "||ba.example^\n||ba2.example^\n").await;
     let h = build(&c, "ba").await.unwrap();
     let (_, _, head) = load(&c, &h);
-    assert!(!head.shards[0].deltas.is_empty(), "the change is a delta, not a rebuilt base");
+    assert!(
+        !head.shards[0].deltas.is_empty(),
+        "the change is a delta, not a rebuilt base"
+    );
 }
 
 async fn ip_shard_meta(c: &Core, bundle: &str, shard: &str) -> (String, i64, i64) {
@@ -639,7 +642,11 @@ async fn the_largest_overlay_on_the_edge_is_rebuilt_first() {
     save(&c, "fa", &text).await;
     let ha = build(&c, "ba").await.unwrap();
     let (loaded, _, head_a) = load(&c, &ha);
-    let charged: i64 = q(&c, "SELECT sum(overlay_bytes) FROM bundle_shards WHERE bundle_id = 'ba'").await;
+    let charged: i64 = q(
+        &c,
+        "SELECT sum(overlay_bytes) FROM bundle_shards WHERE bundle_id = 'ba'",
+    )
+    .await;
     assert_eq!(usize::try_from(charged).unwrap(), loaded.overlay_bytes());
     assert!(!head_a.shards[0].deltas.is_empty(), "ba's change is a delta");
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
@@ -720,7 +727,8 @@ async fn a_fresh_build_stages_its_keys() {
         })
         .await
         .unwrap();
-    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "sb");
+    let mut job =
+        picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "sb");
     let mut saw_keys = false;
     while job.phase_name() != "commit" {
         assert_ne!(job.phase_name(), "done");
@@ -735,7 +743,11 @@ async fn a_fresh_build_stages_its_keys() {
     job.step().await.unwrap();
     let after = c.state.keys.head_rows("sb").unwrap();
     assert_eq!(after.len(), before.len());
-    assert_eq!(c.state.keys.work_files(), 0, "the staging rows go with the commit");
+    assert_eq!(
+        c.state.keys.work_files(),
+        0,
+        "the staging rows go with the commit"
+    );
 }
 
 /// Blobs of a build in progress (review round 1, CP13; storage.md §4): retention never collects
@@ -777,12 +789,20 @@ async fn blobs_of_a_build_in_progress_are_kept_and_its_leftovers_collected() {
         let st = c.state.clone();
         async move {
             let hook = picket_core::compiler::retention::BundleRetention::of(&st);
-            while hook.step(&picket_core::retention::RetentionCx::of(&st)).await.unwrap() == picket_core::scheduler::Step::More {}
+            while hook
+                .step(&picket_core::retention::RetentionCx::of(&st))
+                .await
+                .unwrap()
+                == picket_core::scheduler::Step::More
+            {}
         }
     };
     // A build stopped right before its commit while retention runs.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "gb", None).await.unwrap();
-    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "gb");
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "gb", None)
+        .await
+        .unwrap();
+    let mut job =
+        picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "gb");
     while job.phase_name() != "commit" {
         assert_ne!(job.phase_name(), "done");
         job.step().await.unwrap();
@@ -800,8 +820,11 @@ async fn blobs_of_a_build_in_progress_are_kept_and_its_leftovers_collected() {
     );
     // A build that never commits (stopped before its commit, then a start empties its work
     // tables): its files have rows, which retention collects.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "gb", None).await.unwrap();
-    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "gb");
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "gb", None)
+        .await
+        .unwrap();
+    let mut job =
+        picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "gb");
     while job.phase_name() != "commit" {
         assert_ne!(job.phase_name(), "done");
         job.step().await.unwrap();
@@ -866,7 +889,8 @@ async fn descendant_expansion_is_bounded_per_step() {
     build(&c, "eb").await.unwrap();
     text.push_str("||big.example^\n");
     save(&c, "ef", &text).await;
-    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "eb");
+    let mut job =
+        picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "eb");
     assert_eq!(job.phase_name(), "setup");
     let mut steps = 0;
     let count = || async { c.state.keys.work_rows("eb", "bundle_build_keys").unwrap() };
@@ -954,7 +978,9 @@ async fn exact_rewrite_order_incremental_equals_fresh() {
     let (_, st) = get(&c, "/bundles/rb/status").await;
     assert_eq!(st["stats"]["exact_rewrite_order"], true, "{st}");
     // From scratch.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb", None).await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb", None)
+        .await
+        .unwrap();
     let fresh = build(&c, "rb").await.unwrap();
     assert_eq!(decisions_of(&c, &fresh, &names), want, "fresh");
 }
@@ -991,7 +1017,12 @@ async fn the_last_builds_runs_pin_closed_entries() {
         .unwrap();
     common::feeds::age_entries(&c, "wf", "2000-01-01T00:00:00.000000Z").await;
     let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
-    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     let closed = common::feeds::stored(&c, "wf")
         .iter()
         .filter(|r| r.key == "example.b" && !r.is_open())
@@ -1064,7 +1095,13 @@ async fn a_bundle_builds_in_full_after_a_members_rebuild() {
     build(&c, "db").await.unwrap();
     save(&c, "df", &format!("{}||late.example^\n", list(2990))).await;
     let before = build(&c, "db").await.unwrap();
-    let names = ["n5.example", "n1500.example", "n2995.example", "late.example", "other.example"];
+    let names = [
+        "n5.example",
+        "n1500.example",
+        "n2995.example",
+        "late.example",
+        "other.example",
+    ];
     let want = decisions_of(&c, &before, &names);
     assert_eq!(want["n5.example"], "block");
     assert_eq!(want["n2995.example"], want["other.example"]);
@@ -1096,16 +1133,46 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
 
 /// The format-6 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
 const ORACLE_HEADS: &[(&str, &str)] = &[
-    ("block 1", "39b9aac93ef7edfc6a9bce9bc693b9bb35d7d1caa470c4875b5c46d81a63370f"),
-    ("allow 1", "2e7df9e26e206ed15f1352c40b961199ccfd4d0cff98f083073b230daa60c23d"),
-    ("block 2", "204a2b51a2bab8a1a062dde5b23f3273e86241afc70e53bf1e8de8e31a399deb"),
-    ("block 3", "c843794c5e06cb03575a31eb3cb873705531a108a463da1dfd4eb38d896f944b"),
-    ("block 4", "f442a7a5b4f2c7e7731f9594e336d1c37d5338e4778f76b5431d4f364623cb04"),
-    ("block 5", "34f9207b45ba7f6134c58f24db175eb79c3604e14ef3572b20314d8d19a57868"),
-    ("block 6", "297b8ad7c7e661080bf5a3c8d4fcfcbbabf0476e6dbb83137f8bc7c8f0673394"),
-    ("block 7", "dc6f72ebbd2f9cdff52f265442bf8f9d7f5d4123ff2d1c52381d1b1bbd394f23"),
-    ("block 8", "29d5fc4010e3bd27303c6185033202421944a6829455857fa43cbaad58ab9a9e"),
-    ("allow 8", "4cc8f1c2024dee6f67f7206c1e3cab748253730ee88f5f69c4699dd45d4490a0"),
+    (
+        "block 1",
+        "39b9aac93ef7edfc6a9bce9bc693b9bb35d7d1caa470c4875b5c46d81a63370f",
+    ),
+    (
+        "allow 1",
+        "2e7df9e26e206ed15f1352c40b961199ccfd4d0cff98f083073b230daa60c23d",
+    ),
+    (
+        "block 2",
+        "204a2b51a2bab8a1a062dde5b23f3273e86241afc70e53bf1e8de8e31a399deb",
+    ),
+    (
+        "block 3",
+        "c843794c5e06cb03575a31eb3cb873705531a108a463da1dfd4eb38d896f944b",
+    ),
+    (
+        "block 4",
+        "f442a7a5b4f2c7e7731f9594e336d1c37d5338e4778f76b5431d4f364623cb04",
+    ),
+    (
+        "block 5",
+        "34f9207b45ba7f6134c58f24db175eb79c3604e14ef3572b20314d8d19a57868",
+    ),
+    (
+        "block 6",
+        "297b8ad7c7e661080bf5a3c8d4fcfcbbabf0476e6dbb83137f8bc7c8f0673394",
+    ),
+    (
+        "block 7",
+        "dc6f72ebbd2f9cdff52f265442bf8f9d7f5d4123ff2d1c52381d1b1bbd394f23",
+    ),
+    (
+        "block 8",
+        "29d5fc4010e3bd27303c6185033202421944a6829455857fa43cbaad58ab9a9e",
+    ),
+    (
+        "allow 8",
+        "4cc8f1c2024dee6f67f7206c1e3cab748253730ee88f5f69c4699dd45d4490a0",
+    ),
 ];
 
 /// The oracle of the feeds' move onto the segment store (docs/decisions/0003-feed-storage.md,
@@ -1250,10 +1317,7 @@ async fn heads_are_those_the_table_store_gave() {
         println!("ORACLE ENTRIES {entries:?}");
         return;
     }
-    let want: Vec<(&str, String)> = ORACLE_HEADS
-        .iter()
-        .map(|(s, h)| (*s, (*h).to_string()))
-        .collect();
+    let want: Vec<(&str, String)> = ORACLE_HEADS.iter().map(|(s, h)| (*s, (*h).to_string())).collect();
     assert_eq!(got, want);
     assert_eq!(
         (entries.0, entries.1.as_str(), entries.2.as_str()),
@@ -1407,7 +1471,8 @@ async fn a_fold_between_the_steps_of_a_build_changes_nothing() {
         .await;
         let before = testkit::view(&c.state, "ff").unwrap();
         assert_eq!(before.segs.len(), 2);
-        let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "fb");
+        let mut job =
+            picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "fb");
         // Past its setup the build has its snapshot; one step more and it is reading changes.
         while job.phase_name() == "setup" {
             job.step().await.unwrap();
@@ -1419,7 +1484,10 @@ async fn a_fold_between_the_steps_of_a_build_changes_nothing() {
             job.phase_name()
         );
         if fold {
-            while maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 500).await.unwrap() {}
+            while maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 500)
+                .await
+                .unwrap()
+            {}
             let after = testkit::view(&c.state, "ff").unwrap();
             assert_eq!(after.segs.len(), 1, "the fold's base");
             assert!(!std::sync::Arc::ptr_eq(&after.segs[0], &before.segs[0]));
@@ -1485,7 +1553,8 @@ async fn a_delta_build_between_the_steps_of_a_full_build() {
             })
             .await
             .unwrap();
-        let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "pr");
+        let mut job =
+            picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "pr");
         while job.phase_name() == "setup" {
             job.step().await.unwrap();
         }
@@ -1519,7 +1588,10 @@ async fn a_delta_build_between_the_steps_of_a_full_build() {
         assert_eq!(last_build(&c, "pd").await.1, "incremental");
         let next = build(&c, "pr").await.unwrap();
         assert_ne!(full, next, "the full build read the run it started at");
-        assert_eq!(build_row(&c, "pr").await.unwrap().2, build_row(&c, "pd").await.unwrap().2);
+        assert_eq!(
+            build_row(&c, "pr").await.unwrap().2,
+            build_row(&c, "pd").await.unwrap().2
+        );
         heads.push((full, delta, next));
     }
     assert_eq!(heads[0], heads[1], "one after the other, then interleaved");
@@ -1586,7 +1658,8 @@ fn staging_scratch_flags(staging: &std::path::Path) -> (bool, bool) {
 }
 
 async fn step_manual_build_until_spill(c: &Core, bundle: &str, force_spills: bool) {
-    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), bundle);
+    let mut job =
+        picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), bundle);
     let mut saw_work = false;
     let mut saw_spill = false;
     let mut saw_ip_spill = false;
@@ -1736,14 +1809,20 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
             folded_ip_runs > 4,
             "expected > 4 folded IP runs to exercise IP-run spilling, got {folded_ip_runs}"
         );
-        assert!(build(&c, "m-warn").await.is_none(), "reference bundle publishes no edge head");
+        assert!(
+            build(&c, "m-warn").await.is_none(),
+            "reference bundle publishes no edge head"
+        );
         assert_eq!(c.state.keys.work_files(), 0);
         let staging_left: Vec<_> = std::fs::read_dir(c.dir.path().join("staging"))
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("keyset-scratch"))
             .collect();
-        assert!(staging_left.is_empty(), "leftover scratch after fresh build: {staging_left:?}");
+        assert!(
+            staging_left.is_empty(),
+            "leftover scratch after fresh build: {staging_left:?}"
+        );
 
         // 2. Incremental build: remove ancestor `a.example` (revealing `sub.a.example` while
         // keeping `a-b.example`), change rewrite, drop all cold entries.
@@ -1802,7 +1881,9 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         )
         .await;
         step_manual_build_until_spill(&c, "m-edge", force_spills).await;
-        let recovered = picket_core::compiler::recover(&picket_core::compiler::BuildCx::of(&c.state)).await.unwrap();
+        let recovered = picket_core::compiler::recover(&picket_core::compiler::BuildCx::of(&c.state))
+            .await
+            .unwrap();
         assert!(recovered >= 1, "expected recover to schedule interrupted bundle");
         let h4 = settle_tiered(&c, "m-edge").await.unwrap();
         assert_eq!(c.state.keys.work_files(), 0);
@@ -1811,7 +1892,10 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("keyset-scratch"))
             .collect();
-        assert!(staging_after.is_empty(), "leftover scratch after recover: {staging_after:?}");
+        assert!(
+            staging_after.is_empty(),
+            "leftover scratch after recover: {staging_after:?}"
+        );
 
         let decs = decisions_of(
             &c,
@@ -1842,7 +1926,13 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
 /// every `(ip shard, first, last, flags, resolved rich rules)`, and the published head's
 /// `answers_digest`. Resolving `rich_idx` makes incremental and fresh builds directly comparable
 /// even when append-only `rich.json` slot indices differ.
-type CanonicalKey = (String, picket_rules::compile::Part, u16, Option<String>, Option<String>);
+type CanonicalKey = (
+    String,
+    picket_rules::compile::Part,
+    u16,
+    Option<String>,
+    Option<String>,
+);
 type CanonicalRun = (picket_bundle::ips::IpShardId, u128, u128, u16, Option<String>);
 
 fn canonical_bundle_state(
@@ -1941,10 +2031,15 @@ async fn many_feed_incremental_build_scales_and_matches_fresh() {
         // Shared names, hyphenated siblings, rewrite rules, exceptions, and IP rules across feeds.
         s.push_str(&format!("||shared{}.example^\n", i % 5));
         if i.is_multiple_of(4) {
-            s.push_str("||ads.example^\n||ads-click.example^\n||sub.ads.example^\n||sub.ads-click.example^\n");
+            s.push_str(
+                "||ads.example^\n||ads-click.example^\n||sub.ads.example^\n||sub.ads-click.example^\n",
+            );
         }
         if i.is_multiple_of(5) {
-            s.push_str(&format!("||rw{i}.example^$dnsrewrite=192.0.2.{}\n", (i % 200) + 1));
+            s.push_str(&format!(
+                "||rw{i}.example^$dnsrewrite=192.0.2.{}\n",
+                (i % 200) + 1
+            ));
         }
         if i == 1 {
             s.push_str("@@||shared0.example^\n");
@@ -2027,7 +2122,10 @@ async fn many_feed_incremental_build_scales_and_matches_fresh() {
     let (fresh_rows, fresh_runs, fresh_digest) = canonical_bundle_state(&c, "fresh20", &h_fresh);
     assert!(!incr_rows.is_empty());
     assert!(!incr_runs.is_empty());
-    assert_eq!(incr_rows, fresh_rows, "every canonical key/part/value/tier must match fresh");
+    assert_eq!(
+        incr_rows, fresh_rows,
+        "every canonical key/part/value/tier must match fresh"
+    );
     assert_eq!(incr_runs, fresh_runs, "every IP run must match fresh");
     assert_eq!(incr_digest, fresh_digest, "answers_digest must match fresh");
 }
@@ -2132,12 +2230,7 @@ async fn below_ordered_skips_ip_only_members_and_preserves_member_priority_at_ca
     // Earlier member has a single later-sorting (`z-target`) descendant under `sub.example`.
     save(&c, "early-dns", "||z-target.sub.example^\n").await;
     // IP-only member contains DNS rules under `sub.example` that must NOT be compiled or scanned.
-    save(
-        &c,
-        "ip-only",
-        "||00-ignored.sub.example^\n||192.0.2.9^\n",
-    )
-    .await;
+    save(&c, "ip-only", "||00-ignored.sub.example^\n||192.0.2.9^\n").await;
     // Later member has the subdomain canceller `@@||sub.example^` plus > BELOW_PER_CANCELLER
     // earlier-sorting descendants of its own (`a0000`..`a1049`).
     let mut late = String::from("@@||sub.example^\n");
@@ -2165,16 +2258,25 @@ async fn below_ordered_skips_ip_only_members_and_preserves_member_priority_at_ca
         })
         .await
         .unwrap();
-    assert_eq!(cancel_details.len(), 1, "expected 1 cancellation alert: {cancel_details:?}");
+    assert_eq!(
+        cancel_details.len(),
+        1,
+        "expected 1 cancellation alert: {cancel_details:?}"
+    );
     let d: Value = serde_json::from_str(&cancel_details[0]).unwrap();
-    assert_eq!(d["proven"], true, "member-priority fallback must prove cross-feed hit: {d}");
+    assert_eq!(
+        d["proven"], true,
+        "member-priority fallback must prove cross-feed hit: {d}"
+    );
     assert!(
         d["cancelled"].as_u64().unwrap_or(0) >= 1,
         "expected cancelled >= 1: {d}"
     );
     let sample = d["sample"].as_array().cloned().unwrap_or_default();
     assert!(
-        sample.iter().any(|v| v.as_str().is_some_and(|s| s.contains("z-target.sub.example") && s.contains("early-dns"))),
+        sample.iter().any(|v| v
+            .as_str()
+            .is_some_and(|s| s.contains("z-target.sub.example") && s.contains("early-dns"))),
         "expected early-dns z-target in sample: {d}"
     );
 
@@ -2383,7 +2485,9 @@ async fn fold_while_ordered_entries_held_preserves_snapshot() {
         true,
     )
     .unwrap();
-    let before = reader.keys_between("example.fold.", "example.fold/", 200).unwrap();
+    let before = reader
+        .keys_between("example.fold.", "example.fold/", 200)
+        .unwrap();
     assert_eq!(before.len(), 100);
     let capture_ids = |rdr: &mut picket_core::entries::seg::OrderedEntries, keys: &[String]| {
         let mut out = Vec::with_capacity(keys.len());
@@ -2410,7 +2514,10 @@ async fn fold_while_ordered_entries_held_preserves_snapshot() {
         }
         save(&c, "fold-feed", &text).await;
     }
-    while picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&c.state)).await.unwrap() {}
+    while picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&c.state))
+        .await
+        .unwrap()
+    {}
 
     // The held reader still sees the exact pinned snapshot per key cleanly.
     let actual = capture_ids(&mut reader, &before);

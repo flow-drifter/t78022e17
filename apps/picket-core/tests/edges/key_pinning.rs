@@ -97,12 +97,18 @@ async fn request_from(
     else {
         return String::new();
     };
-    #[expect(clippy::let_underscore_must_use, reason = "test mock server/client I/O where peer may disconnect")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test mock server/client I/O where peer may disconnect"
+    )]
     let _ = tls
         .write_all(b"GET /v1/no-such-path HTTP/1.1\r\nHost: core\r\nConnection: close\r\n\r\n")
         .await;
     let mut buf = Vec::new();
-    #[expect(clippy::let_underscore_must_use, reason = "test mock server/client I/O where peer may disconnect")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test mock server/client I/O where peer may disconnect"
+    )]
     let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut buf)).await;
     String::from_utf8_lossy(&buf)
         .lines()

@@ -3,9 +3,9 @@
 //! deleted edge resolved.
 
 use crate::common;
-use common::views::{core, next_event};
 use common::bundles::{get, ui};
 use common::edge::FakeEdge;
+use common::views::{core, next_event};
 use picket_core::config::{Actor, EntityKind, Op};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -316,8 +316,14 @@ async fn alert_kinds_say_how_they_resolve_and_alerts_filter_by_area() {
         ]
     );
     for k in &kinds {
-        assert!(["traffic", "lists", "health"].contains(&k["area"].as_str().unwrap()), "{k}");
-        assert!(["condition", "event", "by_hand"].contains(&k["resolves"]["how"].as_str().unwrap()), "{k}");
+        assert!(
+            ["traffic", "lists", "health"].contains(&k["area"].as_str().unwrap()),
+            "{k}"
+        );
+        assert!(
+            ["condition", "event", "by_hand"].contains(&k["resolves"]["how"].as_str().unwrap()),
+            "{k}"
+        );
     }
 
     for (kind, key) in [
@@ -359,7 +365,11 @@ async fn alert_kinds_say_how_they_resolve_and_alerts_filter_by_area() {
     health.sort();
     assert_eq!(health, ["edge_offline", "retired_kind"], "{v}");
     assert!(
-        v["items"].as_array().unwrap().iter().all(|a| a["area"] == "health"),
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["area"] == "health"),
         "{v}"
     );
     let (st, _) = get(&c, "/alerts?area=system").await;
@@ -385,10 +395,18 @@ async fn a_deleted_edges_alerts_that_core_resolves_are_resolved() {
         .kind;
     let resolved = [
         ("edge_offline", format!("edge_offline:{g}"), &g),
-        ("lanca_listener_other_root", format!("lanca_listener_other_root:{g}"), &g),
+        (
+            "lanca_listener_other_root",
+            format!("lanca_listener_other_root:{g}"),
+            &g,
+        ),
     ];
     let open = [
-        ("category_blocked", "category_blocked:tv:ads.example".to_string(), &g),
+        (
+            "category_blocked",
+            "category_blocked:tv:ads.example".to_string(),
+            &g,
+        ),
         (by_hand, format!("{by_hand}:{g}"), &g),
         // Not one the watcher evaluates for an edge reporting no conditions.
         ("edge_upstream_down", format!("edge_upstream_down:{k}"), &k),

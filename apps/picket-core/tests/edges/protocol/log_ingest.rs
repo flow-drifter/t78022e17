@@ -605,7 +605,10 @@ async fn allows_are_history_never_alerts() {
         r["decision"] = json!(decision);
         r
     };
-    assert_eq!(a.post_logs(&[q(1, "cdn.example.org", "block")]).await.status(), 200);
+    assert_eq!(
+        a.post_logs(&[q(1, "cdn.example.org", "block")]).await.status(),
+        200
+    );
     assert_eq!(
         a.post_logs(&[
             allow(2, "created", "a-1", Some("emma-tablet"), "dns", "cdn.example.org"),
@@ -638,7 +641,10 @@ async fn allows_are_history_never_alerts() {
     ])
     .await;
     let ended: Value = serde_json::from_str(&row("a-1").await.unwrap()).unwrap();
-    assert_eq!((&ended[0], &ended[1], &ended[2]), (&json!(t(2)), &json!(t(6)), &json!(t(6))));
+    assert_eq!(
+        (&ended[0], &ended[1], &ended[2]),
+        (&json!(t(2)), &json!(t(6)), &json!(t(6)))
+    );
     let ip: Value = serde_json::from_str(&row("a-2").await.unwrap()).unwrap();
     assert_eq!(ip[2], json!(t(7)));
     for sql in [
@@ -668,13 +674,18 @@ pub(crate) fn batch_of(lines: &[Value]) -> picket_core::logs::decode::Batch {
         oldest: now - jiff::SignedDuration::from_hours(72),
     };
     let text = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-    picket_core::logs::decode::decode_lines(text.as_bytes(), &ctx, &picket_core::logs::decode::LIMITS).unwrap()
+    picket_core::logs::decode::decode_lines(text.as_bytes(), &ctx, &picket_core::logs::decode::LIMITS)
+        .unwrap()
 }
 
 async fn events_of(c: &common::Core, edge: &str) -> i64 {
-    q1::<i64>(c, "SELECT count(*) FROM edge_events WHERE edge_id = ?1", vec![edge.to_string()])
-        .await
-        .unwrap()
+    q1::<i64>(
+        c,
+        "SELECT count(*) FROM edge_events WHERE edge_id = ?1",
+        vec![edge.to_string()],
+    )
+    .await
+    .unwrap()
 }
 
 /// `q` records in every partition.
@@ -686,7 +697,9 @@ async fn stored_queries(c: &common::Core) -> i64 {
             if let Some(p) = store.open(&hour, false).unwrap() {
                 n += p
                     .conn
-                    .query_row("SELECT count(*) FROM events WHERE edge_id <> ''", [], |r| r.get::<_, i64>(0))
+                    .query_row("SELECT count(*) FROM events WHERE edge_id <> ''", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
                     .unwrap();
             }
         }
@@ -714,11 +727,18 @@ async fn delivery_batches_bound_historical_partition_work() {
     let now = Timestamp::now() - jiff::SignedDuration::from_mins(2);
     let mut lines = Vec::new();
     for hour in 0..7 {
-        let mut record = delivery_batch(now - jiff::SignedDuration::from_hours(hour)).pop().unwrap();
+        let mut record = delivery_batch(now - jiff::SignedDuration::from_hours(hour))
+            .pop()
+            .unwrap();
         record["seq"] = json!(hour + 2);
         lines.push(record);
     }
-    let report = c.state.logs.store_batch(&c.state, &edge.id, &edge.fingerprint, batch_of(&lines)).await.unwrap();
+    let report = c
+        .state
+        .logs
+        .store_batch(&c.state, &edge.id, &edge.fingerprint, batch_of(&lines))
+        .await
+        .unwrap();
     assert_eq!(report.ack.seq, 8);
     assert_eq!(report.dropped.get("store_failed"), Some(&3));
     c.state.logs.drain_deliveries().await.unwrap();
@@ -749,9 +769,18 @@ async fn delivery_update_failure_acks_the_mixed_batch_and_admits_the_next_event(
     assert_eq!(report.ack.seq, 2);
     assert_eq!(report.stored, 1);
     c.state.logs.drain_deliveries().await.unwrap();
-    assert!(c.state.metrics.counters.totals().iter().any(|((name, labels), count)| {
-        name == "log_dropped" && labels.get("reason").is_some_and(|s| s == "store_failed") && *count == 1.0
-    }));
+    assert!(
+        c.state
+            .metrics
+            .counters
+            .totals()
+            .iter()
+            .any(|((name, labels), count)| {
+                name == "log_dropped"
+                    && labels.get("reason").is_some_and(|s| s == "store_failed")
+                    && *count == 1.0
+            })
+    );
     let late = json!({
         "t": "event", "ts": ts(at), "boot": "delivery-boot", "seq": 3, "kind": "panic", "task": "test"
     });
@@ -779,14 +808,19 @@ async fn key_replacement_before_delivery_commit_leaves_the_trace_untouched() {
     let writer = c.state.logs.writer().clone();
     let hour = picket_core::logs::partition::hour_start(&at);
     let hold = tokio::spawn(async move {
-        writer.with_partition(hour, move |_| {
-            reached.send(()).unwrap();
-            gate.recv()?;
-            Ok(())
-        }).await.unwrap()
+        writer
+            .with_partition(hour, move |_| {
+                reached.send(()).unwrap();
+                gate.recv()?;
+                Ok(())
+            })
+            .await
+            .unwrap()
     });
     waiting.await.unwrap();
-    let ack = tokio::time::timeout(std::time::Duration::from_secs(10), edge.post_logs(&lines[1..])).await.unwrap();
+    let ack = tokio::time::timeout(std::time::Duration::from_secs(10), edge.post_logs(&lines[1..]))
+        .await
+        .unwrap();
     assert_eq!(ack.status(), 200);
     let id = edge.id.clone();
     c.state

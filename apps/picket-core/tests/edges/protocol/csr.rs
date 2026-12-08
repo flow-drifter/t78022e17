@@ -94,8 +94,10 @@ async fn managed_listener(c: &common::Core, id: &str, edge: &str, bind: &str, na
         .config
         .apply(
             EntityKind::Listener,
-            Op::Create(json!({"id": id, "name": id, "proto": "dot", "bind": bind, "edges": [edge],
-                              "tls": {"managed": name}})),
+            Op::Create(
+                json!({"id": id, "name": id, "proto": "dot", "bind": bind, "edges": [edge],
+                              "tls": {"managed": name}}),
+            ),
             Actor::cli(),
             None,
         )
@@ -190,10 +192,7 @@ async fn re_create(c: &common::Core, id: &str, name: &str, key: &str) {
 
 /// `e`'s CSR for `lan-dot`.
 fn post_csr(e: &FakeEdge) -> impl std::future::Future<Output = reqwest::Result<reqwest::Response>> + '_ {
-    e.http
-        .post(e.url("/v1/csr"))
-        .json(&csr_body("lan-dot"))
-        .send()
+    e.http.post(e.url("/v1/csr")).json(&csr_body("lan-dot")).send()
 }
 
 /// The response refuses the CSR because its registration is over.
@@ -297,7 +296,10 @@ async fn a_csr_whose_key_was_replaced_or_edge_deleted_while_its_body_arrived_is_
     let newer = FakeEdge::new(&c, "edge-a");
     replace_key(&c, &a.id, &newer.fingerprint).await;
     let r = finish_post(post, rest).await;
-    assert!(r.starts_with("HTTP/1.1 403"), "refused before the body is parsed: {r:?}");
+    assert!(
+        r.starts_with("HTTP/1.1 403"),
+        "refused before the body is parsed: {r:?}"
+    );
     assert!(r.contains("this key is no longer registered"), "{r:?}");
 }
 
@@ -314,7 +316,10 @@ async fn a_csr_signed_as_its_key_was_replaced_or_edge_deleted_is_not_released() 
     let new = FakeEdge::new(&c, "edge-a");
     ended(csr_across(&c, &a, AfterSigning, replace_key(&c, &a.id, &new.fingerprint)).await).await;
     assert_eq!(csr.held().0, 0);
-    assert_eq!(csr.remaining(&a.id, incarnation(&c, &a.id, &new.fingerprint)), per);
+    assert_eq!(
+        csr.remaining(&a.id, incarnation(&c, &a.id, &new.fingerprint)),
+        per
+    );
 
     // The new key, its edge deleted while the leaf is signed: refused too.
     let delete = async {
@@ -354,7 +359,14 @@ async fn a_certificate_is_released_only_on_the_registration_core_db_has_committe
             c.state.edges.hub.pins(&a.id, &a.fingerprint),
             "the registry hasn't caught up with core.db"
         );
-        assert!(c.state.edges.hub.incarnations().of(&a.id, &a.fingerprint).is_some());
+        assert!(
+            c.state
+                .edges
+                .hub
+                .incarnations()
+                .of(&a.id, &a.fingerprint)
+                .is_some()
+        );
     };
     ended(csr_across(&c, &a, AfterSigning, change).await).await;
 }
@@ -381,16 +393,37 @@ async fn a_csr_pending_across_a_re_creation_or_a_key_changed_away_and_back_is_no
     };
     let mut seen = vec![incarnation(&c, &a.id, &a.fingerprint)];
 
-    ended(csr_across(&c, &a, AfterSigning, re_create(&c, &a.id, "edge-a", &a.fingerprint)).await).await;
+    ended(
+        csr_across(
+            &c,
+            &a,
+            AfterSigning,
+            re_create(&c, &a.id, "edge-a", &a.fingerprint),
+        )
+        .await,
+    )
+    .await;
     seen.push(incarnation(&c, &a.id, &a.fingerprint));
     ended(csr_across(&c, &a, AfterSigning, away_and_back()).await).await;
     seen.push(incarnation(&c, &a.id, &a.fingerprint));
-    ended(csr_across(&c, &a, BeforeAdmission, re_create(&c, &a.id, "edge-a", &a.fingerprint)).await).await;
+    ended(
+        csr_across(
+            &c,
+            &a,
+            BeforeAdmission,
+            re_create(&c, &a.id, "edge-a", &a.fingerprint),
+        )
+        .await,
+    )
+    .await;
     seen.push(incarnation(&c, &a.id, &a.fingerprint));
     ended(csr_across(&c, &a, BeforeAdmission, away_and_back()).await).await;
     let now = incarnation(&c, &a.id, &a.fingerprint);
     seen.push(now);
-    assert!(seen.windows(2).all(|w| w[0] < w[1]), "a new registration each time: {seen:?}");
+    assert!(
+        seen.windows(2).all(|w| w[0] < w[1]),
+        "a new registration each time: {seen:?}"
+    );
     assert_eq!(csr.held().0, 0, "no count of an ended registration is kept");
     assert_eq!(csr.remaining(&a.id, now), per);
     // The registration as it is now gets its certificate.
@@ -414,8 +447,15 @@ async fn a_re_created_registration_starts_with_a_whole_allowance() {
     assert_eq!(post_csr(&a).await.unwrap().status(), 429);
     re_create(&c, &a.id, "edge-a", &a.fingerprint).await;
     assert_eq!(csr.held().0, 0);
-    assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the first CSR of the new registration");
-    assert_eq!(csr.remaining(&a.id, incarnation(&c, &a.id, &a.fingerprint)), per - 1);
+    assert_eq!(
+        post_csr(&a).await.unwrap().status(),
+        200,
+        "the first CSR of the new registration"
+    );
+    assert_eq!(
+        csr.remaining(&a.id, incarnation(&c, &a.id, &a.fingerprint)),
+        per - 1
+    );
     for _ in 1..per {
         assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     }
@@ -423,8 +463,15 @@ async fn a_re_created_registration_starts_with_a_whole_allowance() {
     let other = FakeEdge::new(&c, "edge-a");
     replace_key(&c, &a.id, &other.fingerprint).await;
     replace_key(&c, &a.id, &a.fingerprint).await;
-    assert_eq!(post_csr(&a).await.unwrap().status(), 200, "away and back: new again");
-    assert_eq!(csr.remaining(&a.id, incarnation(&c, &a.id, &a.fingerprint)), per - 1);
+    assert_eq!(
+        post_csr(&a).await.unwrap().status(),
+        200,
+        "away and back: new again"
+    );
+    assert_eq!(
+        csr.remaining(&a.id, incarnation(&c, &a.id, &a.fingerprint)),
+        per - 1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -485,7 +532,11 @@ async fn csr_windows_stay_bounded_through_registration_churn() {
             replace_key(&c, &a.id, &other.fingerprint).await;
             replace_key(&c, &a.id, &a.fingerprint).await;
         }
-        assert_eq!(csr.held().0, 0, "round {round}: the ended registration's count is gone");
+        assert_eq!(
+            csr.held().0,
+            0,
+            "round {round}: the ended registration's count is gone"
+        );
         // An edge of its own, added, asking, deleted.
         let e = FakeEdge::registered(&c, &format!("churn-{round}")).await;
         assign_listener(&c, "lan-dot", &e.id, "192.168.1.1:853", "dns.home.arpa").await;
@@ -582,7 +633,12 @@ async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_re_creations_
     };
     let (first, second) = (keys(0), keys(1));
     let mut f = Fleet::new();
-    f.commit(ADD, ids.iter().map(String::as_str).zip(first.iter().map(String::as_str)));
+    f.commit(
+        ADD,
+        ids.iter()
+            .map(String::as_str)
+            .zip(first.iter().map(String::as_str)),
+    );
     let spend_all = |f: &Fleet, edge: &str, key: &str| {
         let i = f.incarnation(edge, key);
         for _ in 0..per {
@@ -622,7 +678,11 @@ async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_re_creations_
     for (e, was) in (half..fleet).zip(old) {
         let new = f.incarnation(&ids[e], &second[e]);
         assert!(new > was);
-        assert_eq!(f.take(&ids[e], &first[e], was), Ended, "pinned before the change, no window");
+        assert_eq!(
+            f.take(&ids[e], &first[e], was),
+            Ended,
+            "pinned before the change, no window"
+        );
         assert_eq!(f.csr.window_of(&ids[e]), None);
         assert_eq!(f.take(&ids[e], &second[e], new), Admitted);
         assert_eq!(f.take(&ids[e], &first[e], was), Ended);
@@ -642,7 +702,12 @@ async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_re_creations_
 
     // The first half deleted and added again with the same ids and keys, in two commits: each a
     // new registration with a whole allowance; the deletion retired the old counts.
-    let pairs = || ids.iter().map(String::as_str).zip(first.iter().map(String::as_str)).take(half);
+    let pairs = || {
+        ids.iter()
+            .map(String::as_str)
+            .zip(first.iter().map(String::as_str))
+            .take(half)
+    };
     let old: Vec<u64> = pairs().map(|(e, k)| f.incarnation(e, k)).collect();
     f.commit(DELETE, pairs());
     assert_eq!(f.csr.held(), (fleet - half, 2));
@@ -705,7 +770,11 @@ async fn a_replaced_registrations_late_admission_leaves_the_new_allowance_exactl
         .into_iter()
         .map(|h| h.join().unwrap())
         .fold((0, 0), |(n, o), (a, b)| (n + a, o + b));
-    assert_eq!(new_won, per - 10, "the new registration never gets more than its allowance");
+    assert_eq!(
+        new_won,
+        per - 10,
+        "the new registration never gets more than its allowance"
+    );
     assert_eq!(old_won, 0);
     assert_eq!(f.remaining("edge-a", i_new), 0);
     assert_eq!(f.admit("edge-a", &new, i_new), Spent);
@@ -722,7 +791,11 @@ async fn a_replaced_registrations_late_admission_leaves_the_new_allowance_exactl
     picket_core::edges::follow_registry(&g.hub, &g.csr, &g.db).unwrap();
     let renewed = g.incarnation("edge-a", &new);
     assert!(renewed > was);
-    assert_eq!(g.take("edge-a", &new, was), Unsettled, "pinned before: unconfirmed, retried");
+    assert_eq!(
+        g.take("edge-a", &new, was),
+        Unsettled,
+        "pinned before: unconfirmed, retried"
+    );
     assert_eq!(g.take("edge-a", &new, renewed), Admitted);
 }
 
@@ -807,7 +880,11 @@ fn a_csr_pinned_before_a_retirement_opens_no_window_after_it() {
     f.commit(SET_KEY, [("edge-a", k2.as_str())]);
     assert_eq!(f.csr.window_of("edge-a"), None);
     assert_eq!(f.take("edge-a", &k1, i1), Ended);
-    assert_eq!(f.csr.window_of("edge-a"), None, "no window re-opened for the ended registration");
+    assert_eq!(
+        f.csr.window_of("edge-a"),
+        None,
+        "no window re-opened for the ended registration"
+    );
     // A deletion and a re-creation with the same id and key: the same.
     let i2 = f.incarnation("edge-a", &k2);
     assert_eq!(f.take("edge-a", &k2, i2), Admitted);
@@ -999,7 +1076,14 @@ async fn a_csr_whose_registration_cant_be_checked_after_its_body_or_signing_is_a
     let body = csr_body("lan-dot").to_string().into_bytes();
     let (head, rest) = body.split_at(body.len() / 2);
     let read = csr.notify_body_read();
-    let post = partial_post(&a, "/v1/csr", "Content-Type: application/json\r\n", &body, head.len()).await;
+    let post = partial_post(
+        &a,
+        "/v1/csr",
+        "Content-Type: application/json\r\n",
+        &body,
+        head.len(),
+    )
+    .await;
     body_read(&read).await;
     registration_unreadable(&c, true).await;
     asked_to_retry(&finish_post(post, rest).await);
@@ -1029,12 +1113,7 @@ async fn a_certificates_release_is_decided_on_the_writer_in_commit_order() {
     for re_create in [true, false] {
         let held = c.state.edges.csr.pause_at(AfterSigning);
         let queued = c.state.edges.csr.pause_at(ReleaseQueued);
-        let csr = tokio::spawn(
-            a.http
-                .post(a.url("/v1/csr"))
-                .json(&csr_body("lan-dot"))
-                .send(),
-        );
+        let csr = tokio::spawn(a.http.post(a.url("/v1/csr")).json(&csr_body("lan-dot")).send());
         tokio::time::timeout(Duration::from_secs(10), held.reached.notified())
             .await
             .expect("the CSR is signed");
@@ -1180,20 +1259,41 @@ fn registrations_readable_on_their_own_are_followed_while_another_row_cant_be_re
     assert!(!now.doubted());
     assert_eq!(now.status("edge-a", &key(1)), Current(ia), "unaffected");
     assert_eq!(now.status("edge-b", &key(2)), Current(ib));
-    assert!(matches!(now.status("edge-name", &key(3)), Current(_)), "its id and key can be read");
+    assert!(
+        matches!(now.status("edge-name", &key(3)), Current(_)),
+        "its id and key can be read"
+    );
     assert_eq!(now.status("edge-key", &key(5)), Unknown);
-    assert_eq!(now.status("edge-x", &key(6)), Unknown, "it may be the row whose id can't be read");
+    assert_eq!(
+        now.status("edge-x", &key(6)),
+        Unknown,
+        "it may be the row whose id can't be read"
+    );
     assert_eq!(f.take("edge-a", &key(1), ia), Admitted);
-    assert_eq!(f.csr.remaining("edge-a", ia), CSR_PER_WINDOW - 4, "its count kept");
+    assert_eq!(
+        f.csr.remaining("edge-a", ia),
+        CSR_PER_WINDOW - 4,
+        "its count kept"
+    );
 
     // Changes go on being followed: edge-b's key away and back, edge-a deleted and added again.
-    assert!(!f.change(&format!("UPDATE edges SET key_sha256 = '{}' WHERE id = 'edge-b'", key(7))));
-    assert!(!f.change(&format!("UPDATE edges SET key_sha256 = '{}' WHERE id = 'edge-b'", key(2))));
+    assert!(!f.change(&format!(
+        "UPDATE edges SET key_sha256 = '{}' WHERE id = 'edge-b'",
+        key(7)
+    )));
+    assert!(!f.change(&format!(
+        "UPDATE edges SET key_sha256 = '{}' WHERE id = 'edge-b'",
+        key(2)
+    )));
     let ib2 = f.incarnation("edge-b", &key(2));
     assert!(ib2 > ib);
     assert_eq!(f.take("edge-b", &key(2), ib), Ended);
     assert!(!f.change("CREATE TEMP TABLE kept AS SELECT * FROM edges WHERE id = 'edge-a'; DELETE FROM edges WHERE id = 'edge-a';"));
-    assert_eq!(f.hub.incarnations().status("edge-a", &key(1)), Unknown, "gone, or the row without an id");
+    assert_eq!(
+        f.hub.incarnations().status("edge-a", &key(1)),
+        Unknown,
+        "gone, or the row without an id"
+    );
     assert!(!f.change("INSERT INTO edges SELECT * FROM temp.kept; DROP TABLE temp.kept;"));
     // Its deletion couldn't be told from the row without an id: back with the same key, it is
     // the same lineage, its count kept, and requests pinned before are unconfirmed.
@@ -1201,7 +1301,11 @@ fn registrations_readable_on_their_own_are_followed_while_another_row_cant_be_re
     assert!(ia2 > ia);
     assert_eq!(f.take("edge-a", &key(1), ia), Unsettled);
     assert_eq!(f.take("edge-a", &key(1), ia2), Admitted);
-    assert_eq!(f.csr.remaining("edge-a", ia2), CSR_PER_WINDOW - 5, "its count carried over");
+    assert_eq!(
+        f.csr.remaining("edge-a", ia2),
+        CSR_PER_WINDOW - 5,
+        "its count carried over"
+    );
     // Every id readable again: an edge missing from the rows is gone.
     assert!(!f.change("DELETE FROM edges WHERE id IS NULL;"));
     assert_eq!(f.hub.incarnations().status("edge-x", &key(6)), Gone);
@@ -1214,7 +1318,11 @@ fn registrations_readable_on_their_own_are_followed_while_another_row_cant_be_re
     assert!(!f.change("ALTER TABLE edges_away RENAME TO edges;"));
     let ia3 = f.incarnation("edge-a", &key(1));
     assert!(ia3 > ia2, "renewed: what changed meanwhile isn't known");
-    assert_eq!(f.csr.remaining("edge-a", ia3), CSR_PER_WINDOW - 5, "the same lineage: its count kept");
+    assert_eq!(
+        f.csr.remaining("edge-a", ia3),
+        CSR_PER_WINDOW - 5,
+        "the same lineage: its count kept"
+    );
     assert!(f.change("DELETE FROM edges WHERE id IN ('edge-name', 'edge-key');"));
 }
 
@@ -1233,9 +1341,19 @@ async fn a_registry_read_failure_keeps_unchanged_registrations_counts_and_window
     let per = CSR_PER_WINDOW;
     let key = |n: u32| test_key(0, u64::from(n));
     let mut f = Fleet::new();
-    let edges = [("part", 1), ("spent", 2), ("rekeyed", 3), ("recreated", 4), ("deleted", 5), ("row", 6)];
+    let edges = [
+        ("part", 1),
+        ("spent", 2),
+        ("rekeyed", 3),
+        ("recreated", 4),
+        ("deleted", 5),
+        ("row", 6),
+    ];
     let keys: Vec<String> = edges.iter().map(|(_, n)| key(*n)).collect();
-    f.commit(ADD, edges.iter().map(|(e, _)| *e).zip(keys.iter().map(String::as_str)));
+    f.commit(
+        ADD,
+        edges.iter().map(|(e, _)| *e).zip(keys.iter().map(String::as_str)),
+    );
     let i = |f: &Fleet, e: &str, k: &str| f.incarnation(e, k);
     let (ip, is, ir, ic, id, iw) = (
         i(&f, "part", &key(1)),
@@ -1275,13 +1393,25 @@ async fn a_registry_read_failure_keeps_unchanged_registrations_counts_and_window
     );
     assert!(!f.change(&meanwhile));
     assert!(f.change("ALTER TABLE edges_away RENAME TO edges;"));
-    assert_eq!(f.csr.held().0, 4, "the replaced key's and the deleted edge's counts dropped");
+    assert_eq!(
+        f.csr.held().0,
+        4,
+        "the replaced key's and the deleted edge's counts dropped"
+    );
 
     // Unchanged: a new number, the same lineage; pins from before unconfirmed.
     let ip2 = i(&f, "part", &key(1));
     assert!(ip2 > ip);
-    assert_eq!(f.take("part", &key(1), ip), Unsettled, "pinned before the failure");
-    assert_eq!(f.csr.remaining("part", ip2), per - 10, "partly used: its count kept");
+    assert_eq!(
+        f.take("part", &key(1), ip),
+        Unsettled,
+        "pinned before the failure"
+    );
+    assert_eq!(
+        f.csr.remaining("part", ip2),
+        per - 10,
+        "partly used: its count kept"
+    );
     assert_eq!(f.take("part", &key(1), ip2), Admitted);
     let is2 = i(&f, "spent", &key(2));
     assert_eq!(f.take("spent", &key(2), is2), Spent, "spent: still spent");
@@ -1302,7 +1432,10 @@ async fn a_registry_read_failure_keeps_unchanged_registrations_counts_and_window
     assert_eq!(f.hub.incarnations().status("row", &key(6)), Unknown);
     assert_eq!(f.take("row", &key(6), iw), Unsettled);
     assert_eq!(f.take("part", &key(1), ip2), Admitted, "the others unaffected");
-    assert!(f.change(&format!("UPDATE edges SET key_sha256 = '{}' WHERE id = 'row';", key(6))));
+    assert!(f.change(&format!(
+        "UPDATE edges SET key_sha256 = '{}' WHERE id = 'row';",
+        key(6)
+    )));
     let iw2 = i(&f, "row", &key(6));
     assert!(iw2 > iw);
     assert_eq!(f.take("row", &key(6), iw), Unsettled);
@@ -1310,7 +1443,11 @@ async fn a_registry_read_failure_keeps_unchanged_registrations_counts_and_window
 
     // The windows end when they would have: half a window after the failure.
     tokio::time::advance(CSR_WINDOW / 2).await;
-    assert_eq!(f.take("spent", &key(2), is2), Admitted, "its original window ended");
+    assert_eq!(
+        f.take("spent", &key(2), is2),
+        Admitted,
+        "its original window ended"
+    );
     assert_eq!(f.take("recreated", &key(4), ic2), Admitted);
     assert_eq!(f.take("part", &key(1), ip2), Admitted);
     assert_eq!(f.csr.remaining("part", ip2), per - 1, "a new window");
@@ -1407,7 +1544,10 @@ async fn an_edge_renews_its_certificates_while_another_edges_row_cant_be_read() 
            ('edge-key', 'edge-key', CAST(X'FE' AS TEXT), 'debian', '{{}}', '2026-01-01T00:00:00Z');",
         key(3)
     );
-    assert!(!as_a_commit(&c, bad).await, "the refresh fails, as a commit's would");
+    assert!(
+        !as_a_commit(&c, bad).await,
+        "the refresh fails, as a commit's would"
+    );
     assert!(hub.registry_stale(), "requests ask core.db, as before");
     assert_eq!(hub.incarnations().status(&a.id, &a.fingerprint), Current(ia));
     assert_eq!(hub.incarnations().status("edge-key", &key(5)), Unknown);
@@ -1421,7 +1561,11 @@ async fn an_edge_renews_its_certificates_while_another_edges_row_cant_be_read() 
             format!("CREATE TEMP TABLE kept AS SELECT * FROM edges WHERE id = '{id}'; DELETE FROM edges WHERE id = '{id}';"),
         )
         .await;
-        as_a_commit(&c, "INSERT INTO edges SELECT * FROM temp.kept; DROP TABLE temp.kept;".into()).await;
+        as_a_commit(
+            &c,
+            "INSERT INTO edges SELECT * FROM temp.kept; DROP TABLE temp.kept;".into(),
+        )
+        .await;
     };
     ended(csr_across(&c, &a, AfterSigning, re_created).await).await;
     let now = incarnation(&c, &a.id, &a.fingerprint);
@@ -1429,8 +1573,19 @@ async fn an_edge_renews_its_certificates_while_another_edges_row_cant_be_read() 
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     assert_eq!(csr.remaining(&a.id, now), per - 1);
     let away_and_back = async {
-        as_a_commit(&c, format!("UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';", key(6))).await;
-        as_a_commit(&c, format!("UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';", a.fingerprint)).await;
+        as_a_commit(
+            &c,
+            format!("UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';", key(6)),
+        )
+        .await;
+        as_a_commit(
+            &c,
+            format!(
+                "UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';",
+                a.fingerprint
+            ),
+        )
+        .await;
     };
     ended(csr_across(&c, &a, AfterSigning, away_and_back).await).await;
     assert!(incarnation(&c, &a.id, &a.fingerprint) > now);
@@ -1459,7 +1614,8 @@ async fn edges_away(c: &common::Core, away: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_certificate_held_back_by_core_at_the_allowance_limit_leaves_the_allowance_and_failures_stay_bounded() {
+async fn a_certificate_held_back_by_core_at_the_allowance_limit_leaves_the_allowance_and_failures_stay_bounded()
+ {
     // #132: a CSR signed but held back because its release couldn't be checked (core.db's edges
     // unreadable for a moment) is answered 503 and given back: at its allowance's last CSR the
     // edge still gets its certificate once core recovers. Releases that keep failing are given
@@ -1488,7 +1644,11 @@ async fn a_certificate_held_back_by_core_at_the_allowance_limit_leaves_the_allow
     held_back(1).await;
     assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
     assert_eq!(incarnation(&c, &a.id, &a.fingerprint), ia);
-    assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last CSR, once core recovers");
+    assert_eq!(
+        post_csr(&a).await.unwrap().status(),
+        200,
+        "the last CSR, once core recovers"
+    );
     assert_eq!(post_csr(&a).await.unwrap().status(), 429);
 
     // Another edge whose releases keep failing at its limit.
@@ -1539,10 +1699,16 @@ async fn a_csr_failed_at_the_last_allowance_is_given_back_across_a_renewal_and_t
     let last = f.csr.admit_ticket("edge-a", &k1, i1).unwrap();
     assert_eq!(f.csr.remaining("edge-a", i1), 0);
     assert!(!f.change("UPDATE edges SET key_sha256 = NULL WHERE id = 'edge-a';"));
-    assert!(f.change(&format!("UPDATE edges SET key_sha256 = '{k1}' WHERE id = 'edge-a';")));
+    assert!(f.change(&format!(
+        "UPDATE edges SET key_sha256 = '{k1}' WHERE id = 'edge-a';"
+    )));
     let i2 = f.incarnation("edge-a", &k1);
     assert!(i2 > i1);
-    assert_eq!(f.csr.window_of("edge-a"), Some(i2), "the same window under the new number");
+    assert_eq!(
+        f.csr.window_of("edge-a"),
+        Some(i2),
+        "the same window under the new number"
+    );
     assert!(f.csr.give_back(last), "given back across the renewal");
     assert_eq!(f.csr.remaining("edge-a", i2), 1);
     for _ in 1..CSR_GIVEN_BACK_PER_WINDOW {
@@ -1550,7 +1716,10 @@ async fn a_csr_failed_at_the_last_allowance_is_given_back_across_a_renewal_and_t
         assert!(f.csr.give_back(t));
     }
     let t = f.csr.admit_ticket("edge-a", &k1, i2).unwrap();
-    assert!(!f.csr.give_back(t), "the limit counts what was given back before the renewal");
+    assert!(
+        !f.csr.give_back(t),
+        "the limit counts what was given back before the renewal"
+    );
     assert_eq!(f.take("edge-a", &k1, i2), Spent);
 
     // A window begun again in place: one that ended after the last pass over the windows.
@@ -1559,7 +1728,11 @@ async fn a_csr_failed_at_the_last_allowance_is_given_back_across_a_renewal_and_t
     tokio::time::advance(Duration::from_secs(1)).await;
     let early = f.csr.admit_ticket("edge-b", &k2, ib).unwrap();
     tokio::time::advance(CSR_WINDOW - Duration::from_millis(500)).await;
-    assert_eq!(f.take("edge-a", &k1, i2), Admitted, "a pass over the windows; edge-a's ended");
+    assert_eq!(
+        f.take("edge-a", &k1, i2),
+        Admitted,
+        "a pass over the windows; edge-a's ended"
+    );
     assert_eq!(f.csr.window_of("edge-b"), Some(ib), "edge-b's hasn't");
     tokio::time::advance(Duration::from_millis(500)).await;
     assert_eq!(f.take("edge-b", &k2, ib), Admitted);
@@ -1571,7 +1744,10 @@ async fn a_csr_failed_at_the_last_allowance_is_given_back_across_a_renewal_and_t
     let ib2 = f.incarnation("edge-b", &k2);
     assert!(ib2 > ib);
     assert_eq!(f.take("edge-b", &k2, ib2), Admitted);
-    assert!(!f.csr.give_back(before), "the same id and key after its deletion was seen");
+    assert!(
+        !f.csr.give_back(before),
+        "the same id and key after its deletion was seen"
+    );
     assert_eq!(f.csr.remaining("edge-b", ib2), per - 1);
     let before = f.csr.admit_ticket("edge-b", &k2, ib2).unwrap();
     f.commit(SET_KEY, [("edge-b", k3.as_str())]);
@@ -1616,7 +1792,10 @@ async fn an_edge_whose_own_key_cant_be_decoded_is_asked_to_retry_while_others_re
         .await
         .unwrap();
     assert_eq!(r.status(), 200, "a healthy edge renews");
-    let decodable = format!("UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';", a.fingerprint);
+    let decodable = format!(
+        "UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';",
+        a.fingerprint
+    );
     assert!(as_a_commit(&c, decodable).await);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
 }
@@ -1642,7 +1821,10 @@ async fn a_csr_held_back_at_the_last_allowance_while_its_key_cant_be_decoded_kee
     assert_eq!(csr.remaining(&a.id, ia), 1);
     let id = a.id.clone();
     let undecodable = format!("UPDATE edges SET key_sha256 = CAST(X'FE' AS TEXT) WHERE id = '{id}';");
-    let decodable = format!("UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';", a.fingerprint);
+    let decodable = format!(
+        "UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';",
+        a.fingerprint
+    );
     let retry = |r: reqwest::Response| {
         assert_eq!(r.status(), 503);
         assert_eq!(r.headers()["retry-after"], "5");
@@ -1665,7 +1847,11 @@ async fn a_csr_held_back_at_the_last_allowance_while_its_key_cant_be_decoded_kee
     retry(csr_across(&c, &a, AfterSigning, away_and_back).await);
     let i3 = incarnation(&c, &a.id, &a.fingerprint);
     assert!(i3 > i2);
-    assert_eq!(csr.remaining(&a.id, i3), 1, "given back to the same window under its new number");
+    assert_eq!(
+        csr.remaining(&a.id, i3),
+        1,
+        "given back to the same window under its new number"
+    );
     assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance");
     assert_eq!(post_csr(&a).await.unwrap().status(), 429);
 }
@@ -1682,7 +1868,10 @@ async fn an_unreadable_name_refuses_ordinary_requests_as_before_and_admits_csr_s
     let body = csr_body("lan-dot").to_string().into_bytes();
     let mut for_get = connect_tls(&a).await;
     let r = exchange(&mut for_get, "GET", &a.config_path(), b"").await;
-    assert!(r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"), "{r:?}");
+    assert!(
+        r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"),
+        "{r:?}"
+    );
     let healthy_status = r.lines().next().unwrap().to_owned();
     let mut for_get_csr = connect_tls(&a).await;
     let r = exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await;
@@ -1691,7 +1880,13 @@ async fn an_unreadable_name_refuses_ordinary_requests_as_before_and_admits_csr_s
     let r = exchange(&mut for_post, "POST", "/v1/csr", &body).await;
     assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
     let id = a.id.clone();
-    assert!(!as_a_commit(&c, format!("UPDATE edges SET name = CAST(X'FF' AS TEXT) WHERE id = '{id}';")).await);
+    assert!(
+        !as_a_commit(
+            &c,
+            format!("UPDATE edges SET name = CAST(X'FF' AS TEXT) WHERE id = '{id}';")
+        )
+        .await
+    );
     assert!(c.state.edges.hub.registry_stale());
     let r = exchange(&mut for_get, "GET", &a.config_path(), b"").await;
     assert!(r.starts_with("HTTP/1.1 403"), "ordinary request: {r:?}");
@@ -1740,14 +1935,24 @@ async fn a_csr_whose_row_is_missing_while_its_id_cant_be_read_is_asked_to_retry_
     assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
     assert!(!as_a_commit(&c, id_unreadable.clone()).await);
     let held = csr.pause_at(RowRead);
-    let (r, ()) = tokio::join!(exchange(&mut s, "POST", "/v1/csr", &body), recovered_while_judged(held));
+    let (r, ()) = tokio::join!(
+        exchange(&mut s, "POST", "/v1/csr", &body),
+        recovered_while_judged(held)
+    );
     asked_to_retry(&r);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200, "recovered");
 
     // Once the body is in.
     let (head, rest) = body.split_at(body.len() / 2);
     let read = csr.notify_body_read();
-    let post = partial_post(&a, "/v1/csr", "Content-Type: application/json\r\n", &body, head.len()).await;
+    let post = partial_post(
+        &a,
+        "/v1/csr",
+        "Content-Type: application/json\r\n",
+        &body,
+        head.len(),
+    )
+    .await;
     body_read(&read).await;
     assert!(!as_a_commit(&c, id_unreadable.clone()).await);
     let held = csr.pause_at(RowRead);
@@ -1771,7 +1976,14 @@ async fn a_csr_whose_row_is_missing_while_its_id_cant_be_read_is_asked_to_retry_
         })
         .await
         .unwrap();
-    assert!(c.state.edges.hub.incarnations().of(&a.id, &a.fingerprint).is_some());
+    assert!(
+        c.state
+            .edges
+            .hub
+            .incarnations()
+            .of(&a.id, &a.fingerprint)
+            .is_some()
+    );
     asked_to_retry(&exchange(&mut s, "POST", "/v1/csr", &body).await);
     assert!(as_a_commit(&c, id_readable.clone()).await);
     c.state.edges.hub.hold_registry_retry(false);
@@ -1855,10 +2067,16 @@ async fn a_deletion_published_while_the_intake_judges_a_missing_row_asks_to_retr
     assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
     let mut retry = connect_tls(&a).await;
     let r = exchange(&mut retry, "GET", &a.config_path(), b"").await;
-    assert!(r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"), "{r:?}");
+    assert!(
+        r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"),
+        "{r:?}"
+    );
     deleted_not_followed(&c, &a.id).await;
     let held = c.state.edges.csr.pause_at(RowRead);
-    let (r, ()) = tokio::join!(exchange(&mut first, "POST", "/v1/csr", &body), published_while_judged(&c, held));
+    let (r, ()) = tokio::join!(
+        exchange(&mut first, "POST", "/v1/csr", &body),
+        published_while_judged(&c, held)
+    );
     asked_to_retry(&r);
     let r = exchange(&mut retry, "POST", "/v1/csr", &body).await;
     assert!(r.starts_with("HTTP/1.1 403"), "a stable retry: {r:?}");
@@ -1875,9 +2093,19 @@ async fn a_deletion_published_while_a_missing_row_is_judged_after_the_body_asks_
     let (head, rest) = body.split_at(body.len() / 2);
     let mut retry = connect_tls(&b).await;
     let r = exchange(&mut retry, "GET", &b.config_path(), b"").await;
-    assert!(r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"), "{r:?}");
+    assert!(
+        r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"),
+        "{r:?}"
+    );
     let read = csr.notify_body_read();
-    let post = partial_post(&b, "/v1/csr", "Content-Type: application/json\r\n", &body, head.len()).await;
+    let post = partial_post(
+        &b,
+        "/v1/csr",
+        "Content-Type: application/json\r\n",
+        &body,
+        head.len(),
+    )
+    .await;
     body_read(&read).await;
     deleted_not_followed(&c, &b.id).await;
     let held = csr.pause_at(RowRead);
@@ -1910,10 +2138,22 @@ async fn a_stored_key_that_isnt_a_key_is_uncertain_and_keeps_the_edges_count_unt
         assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
     }
     let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
-    assert!(r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"), "{r:?}");
+    assert!(
+        r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"),
+        "{r:?}"
+    );
     let id = a.id.clone();
-    assert!(as_a_commit(&c, format!("UPDATE edges SET key_sha256 = 'SHA256:abc' WHERE id = '{id}';")).await);
-    assert_eq!(c.state.edges.hub.incarnations().status(&a.id, &a.fingerprint), Unknown);
+    assert!(
+        as_a_commit(
+            &c,
+            format!("UPDATE edges SET key_sha256 = 'SHA256:abc' WHERE id = '{id}';")
+        )
+        .await
+    );
+    assert_eq!(
+        c.state.edges.hub.incarnations().status(&a.id, &a.fingerprint),
+        Unknown
+    );
     asked_to_retry(&exchange(&mut for_csr, "POST", "/v1/csr", &body).await);
     let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
     assert!(r.starts_with("HTTP/1.1 403"), "{r:?}");
@@ -1925,10 +2165,23 @@ async fn a_stored_key_that_isnt_a_key_is_uncertain_and_keeps_the_edges_count_unt
         .await
         .unwrap();
     assert_eq!(r.status(), 200, "a healthy edge renews");
-    assert!(as_a_commit(&c, format!("UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';", a.fingerprint)).await);
+    assert!(
+        as_a_commit(
+            &c,
+            format!(
+                "UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';",
+                a.fingerprint
+            )
+        )
+        .await
+    );
     let now = incarnation(&c, &a.id, &a.fingerprint);
     assert!(now > ia);
-    assert_eq!(csr.remaining(&a.id, now), per - 3, "the same lineage: its count kept");
+    assert_eq!(
+        csr.remaining(&a.id, now),
+        per - 3,
+        "the same lineage: its count kept"
+    );
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
 }
 
@@ -1966,7 +2219,10 @@ async fn the_give_back_limit_spans_a_renewal_of_the_window() {
     let renewed = async {
         let undecodable = format!("UPDATE edges SET key_sha256 = CAST(X'FE' AS TEXT) WHERE id = '{id}';");
         assert!(!as_a_commit(&c, undecodable).await);
-        let decodable = format!("UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';", a.fingerprint);
+        let decodable = format!(
+            "UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';",
+            a.fingerprint
+        );
         assert!(as_a_commit(&c, decodable).await);
     };
     assert_eq!(csr_across(&c, &a, AfterSigning, renewed).await.status(), 503);
@@ -1994,7 +2250,12 @@ fn suspended_registrations_and_their_windows_stay_bounded_while_an_id_cant_be_re
     f.commit(ADD, [("oldest", test_key(1, 0).as_str())]);
     let ids: Vec<String> = (0..SUSPENDED_MAX).map(|e| format!("edge-{e}")).collect();
     let keys: Vec<String> = (0..SUSPENDED_MAX).map(|e| test_key(2, e as u64)).collect();
-    f.commit(ADD, ids.iter().map(String::as_str).zip(keys.iter().map(String::as_str)));
+    f.commit(
+        ADD,
+        ids.iter()
+            .map(String::as_str)
+            .zip(keys.iter().map(String::as_str)),
+    );
     let i_oldest = f.incarnation("oldest", &test_key(1, 0));
     let t_oldest = f.csr.admit_ticket("oldest", &test_key(1, 0), i_oldest).unwrap();
     // The newest of the first edges: kept through all the churn below.
@@ -2014,7 +2275,11 @@ fn suspended_registrations_and_their_windows_stay_bounded_while_an_id_cant_be_re
     assert!(!f.change("DELETE FROM edges WHERE id IS NOT NULL;"));
     let bounds = |f: &Fleet| {
         assert_eq!(f.hub.incarnations().suspended(), SUSPENDED_MAX);
-        assert_eq!(f.csr.held().0, SUSPENDED_MAX, "a window per lineage kept, no more");
+        assert_eq!(
+            f.csr.held().0,
+            SUSPENDED_MAX,
+            "a window per lineage kept, no more"
+        );
     };
     bounds(&f);
     assert_eq!(f.csr.window_of("oldest"), None, "let go: its window with it");
@@ -2043,9 +2308,17 @@ fn suspended_registrations_and_their_windows_stay_bounded_while_an_id_cant_be_re
         "INSERT INTO edges VALUES ('oldest', 'oldest', '{}'), ('{kept}', '{kept}', '{kept_key}');",
         test_key(1, 0)
     )));
-    assert_eq!(f.take("oldest", &test_key(1, 0), i_oldest), Ended, "let go: a lineage of its own");
+    assert_eq!(
+        f.take("oldest", &test_key(1, 0), i_oldest),
+        Ended,
+        "let go: a lineage of its own"
+    );
     assert!(!f.csr.give_back(t_oldest), "its window is gone");
-    assert_eq!(f.take(&kept, &kept_key, i_kept), Unsettled, "kept: renewed, the pin unconfirmed");
+    assert_eq!(
+        f.take(&kept, &kept_key, i_kept),
+        Unsettled,
+        "kept: renewed, the pin unconfirmed"
+    );
     let renewed = f.incarnation(&kept, &kept_key);
     assert_eq!(f.csr.window_of(&kept), Some(renewed));
     assert!(f.csr.give_back(t_kept), "kept: its ticket is still given back");
@@ -2083,11 +2356,7 @@ async fn hold_writer(c: &common::Core) -> (std::sync::mpsc::Sender<()>, tokio::t
 async fn let_writer_go(c: &common::Core, go: std::sync::mpsc::Sender<()>, held: tokio::task::JoinHandle<()>) {
     go.send(()).unwrap();
     held.await.unwrap();
-    c.state
-        .db
-        .write(|_| Ok::<_, anyhow::Error>(()))
-        .await
-        .unwrap();
+    c.state.db.write(|_| Ok::<_, anyhow::Error>(())).await.unwrap();
 }
 
 /// Spends all but the last CSR of `a`'s allowance (`lan-dot`); its incarnation.
@@ -2105,7 +2374,10 @@ async fn at_the_last_allowance(c: &common::Core, a: &FakeEdge) -> u64 {
 fn retried_in_time(r: &reqwest::Response, asked: tokio::time::Instant) {
     assert_eq!(r.status(), 503);
     assert_eq!(r.headers()["retry-after"], "5");
-    assert!(asked.elapsed() < Duration::from_secs(10), "answered well within the edge's wait");
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "answered well within the edge's wait"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2142,7 +2414,11 @@ async fn a_release_kept_waiting_by_a_busy_writer_is_asked_to_retry_in_time_and_k
     assert_eq!(csr.remaining(&a.id, ia), 1, "the late completion changed nothing");
     assert_eq!(csr.release_reads(), reads, "the abandoned check read nothing");
     csr.set_release_within(CSR_RELEASE_WITHIN);
-    assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance, once drained");
+    assert_eq!(
+        post_csr(&a).await.unwrap().status(),
+        200,
+        "the last allowance, once drained"
+    );
     assert_eq!(post_csr(&a).await.unwrap().status(), 429);
 }
 
@@ -2200,7 +2476,11 @@ async fn a_release_waiting_for_a_place_in_a_full_writer_queue_is_asked_to_retry_
     }
     assert_eq!(csr.remaining(&a.id, ia), 1);
     csr.set_release_within(CSR_RELEASE_WITHIN);
-    assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance, once drained");
+    assert_eq!(
+        post_csr(&a).await.unwrap().status(),
+        200,
+        "the last allowance, once drained"
+    );
     assert_eq!(post_csr(&a).await.unwrap().status(), 429);
 }
 
@@ -2220,7 +2500,14 @@ async fn a_csr_dropped_while_its_release_waits_gives_the_last_allowance_back() {
     let queued = csr.pause_at(ReleaseQueued);
     let reads = csr.release_reads();
     let body = csr_body("lan-dot").to_string().into_bytes();
-    let post = partial_post(&a, "/v1/csr", "Content-Type: application/json\r\n", &body, body.len()).await;
+    let post = partial_post(
+        &a,
+        "/v1/csr",
+        "Content-Type: application/json\r\n",
+        &body,
+        body.len(),
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
         .await
         .expect("the release check is queued on the writer");
@@ -2235,7 +2522,11 @@ async fn a_csr_dropped_while_its_release_waits_gives_the_last_allowance_back() {
     assert!(back.is_ok(), "the dropped request gave its unit back");
     queued.resume.notify_one();
     let_writer_go(&c, go, held).await;
-    assert_eq!(csr.release_reads(), reads, "the dropped request's check read nothing");
+    assert_eq!(
+        csr.release_reads(),
+        reads,
+        "the dropped request's check read nothing"
+    );
     assert_eq!(csr.remaining(&a.id, ia), 1);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
     assert_eq!(post_csr(&a).await.unwrap().status(), 429);
@@ -2285,11 +2576,7 @@ async fn a_release_the_writer_decides_after_its_deadline_is_held_back_though_see
             .await
             .expect("the release check is queued on the writer");
         // Everything queued so far has run: the check has decided.
-        c.state
-            .db
-            .write(|_| Ok::<_, anyhow::Error>(()))
-            .await
-            .unwrap();
+        c.state.db.write(|_| Ok::<_, anyhow::Error>(())).await.unwrap();
         queued.resume.notify_one();
     };
     let (r, ()) = tokio::join!(post_csr(&a), decided);
@@ -2372,7 +2659,10 @@ async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_f
             .expect("the pin check's read is held");
         csr.set_release_within(Duration::from_millis(300));
     };
-    let (r, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(10), post_csr(&a)), stalls);
+    let (r, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(10), post_csr(&a)),
+        stalls
+    );
     let r = r.expect("answered while the read is held").unwrap();
     retried_in_time(&r, asked);
     stalled.resume.notify_one();
@@ -2384,7 +2674,14 @@ async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_f
     let body = csr_body("lan-dot").to_string().into_bytes();
     let (head, rest) = body.split_at(body.len() / 2);
     let read = csr.notify_body_read();
-    let post = partial_post(&a, "/v1/csr", "Content-Type: application/json\r\n", &body, head.len()).await;
+    let post = partial_post(
+        &a,
+        "/v1/csr",
+        "Content-Type: application/json\r\n",
+        &body,
+        head.len(),
+    )
+    .await;
     body_read(&read).await;
     hub.mark_registry_stale();
     let stalled = csr.pause_at(RowRead);
@@ -2447,11 +2744,7 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
             .await
             .expect("the release check is queued on the writer");
         // Everything queued so far has run: the check has decided.
-        c.state
-            .db
-            .write(|_| Ok::<_, anyhow::Error>(()))
-            .await
-            .unwrap();
+        c.state.db.write(|_| Ok::<_, anyhow::Error>(())).await.unwrap();
         queued.resume.notify_one();
     };
     let (r, ()) = tokio::join!(post_csr(&a), waits);
@@ -2485,7 +2778,14 @@ async fn a_csr_whose_budget_ends_before_its_admission_is_asked_to_retry_and_take
     // A body cut off halfway: answered once the budget ends.
     let body = csr_body("lan-dot").to_string().into_bytes();
     let read = csr.notify_body_read();
-    let post = partial_post(&a, "/v1/csr", "Content-Type: application/json\r\n", &body, body.len() / 2).await;
+    let post = partial_post(
+        &a,
+        "/v1/csr",
+        "Content-Type: application/json\r\n",
+        &body,
+        body.len() / 2,
+    )
+    .await;
     body_read(&read).await;
     csr.set_release_within(Duration::from_millis(300));
     let r = tokio::time::timeout(Duration::from_secs(10), finish_post(post, b""))

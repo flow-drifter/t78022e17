@@ -296,7 +296,10 @@ async fn first_password_file_and_change() {
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body: Value = r.json().await.unwrap();
     assert!(body["error"]["message"].as_str().is_some());
-    assert_eq!(get(&c, "/api/ui/v1/identity", Some(&c.cookie())).await.status(), StatusCode::OK);
+    assert_eq!(
+        get(&c, "/api/ui/v1/identity", Some(&c.cookie())).await.status(),
+        StatusCode::OK
+    );
     // Changed: the file goes, every session ends, this browser gets a new one.
     let r = change(&first, "a new long password").await.unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
@@ -307,12 +310,18 @@ async fn first_password_file_and_change() {
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(code(r).await, "session_expired");
     }
-    assert_eq!(get(&c, "/api/ui/v1/identity", Some(&renewed)).await.status(), StatusCode::OK);
+    assert_eq!(
+        get(&c, "/api/ui/v1/identity", Some(&renewed)).await.status(),
+        StatusCode::OK
+    );
     // The old password no longer signs in; the new one does.
     let r = sign_in(&base, &first).await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(code(r).await, "invalid_credentials");
-    assert_eq!(sign_in(&base, "a new long password").await.status(), StatusCode::OK);
+    assert_eq!(
+        sign_in(&base, "a new long password").await.status(),
+        StatusCode::OK
+    );
     // The journal records the change without the password.
     let changes: Value = get(&c, "/api/ui/v1/config-changes", Some(&renewed))
         .await
@@ -336,7 +345,10 @@ async fn failed_login_limit_and_alert() {
         assert_eq!(code(r).await, "invalid_credentials");
     }
     // The fifth failure blocks: 429, even with the right password, for a minute.
-    assert_eq!(sign_in(&base, "nope").await.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        sign_in(&base, "nope").await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
     let r = sign_in(&base, &c.init.password).await;
     assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(r.headers().get("retry-after").is_some());
@@ -349,7 +361,10 @@ async fn failed_login_limit_and_alert() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
     // A session already held keeps working: the block is on password checks.
-    assert_eq!(get(&c, "/api/ui/v1/identity", Some(&c.cookie())).await.status(), StatusCode::OK);
+    assert_eq!(
+        get(&c, "/api/ui/v1/identity", Some(&c.cookie())).await.status(),
+        StatusCode::OK
+    );
     // Open paths stay open.
     assert_eq!(get(&c, "/healthz", None).await.status(), StatusCode::OK);
 
@@ -364,7 +379,10 @@ async fn failed_login_limit_and_alert() {
             .record_failure_at(ip, now - Duration::from_secs(540 - i * 55));
         assert!(!o.blocked);
     }
-    assert_eq!(sign_in(&c.base("http"), "nope").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        sign_in(&c.base("http"), "nope").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
     let mut found = None;
     for _ in 0..50 {
         found = c
@@ -443,11 +461,7 @@ async fn every_operation_documented_with_the_ui_header_is_refused_without_it() {
     for (path, item) in doc["paths"].as_object().unwrap() {
         for (method, op) in item.as_object().unwrap() {
             let security = op.get("security").unwrap_or(&doc["security"]);
-            let needs_header = security
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|a| a.get("ui").is_some());
+            let needs_header = security.as_array().unwrap().iter().any(|a| a.get("ui").is_some());
             assert_eq!(needs_header, method != "get", "{method} {path}");
             if !needs_header {
                 continue;
@@ -480,7 +494,10 @@ async fn every_operation_documented_with_the_ui_header_is_refused_without_it() {
     }
     assert!(refused > 0);
     // Signing in needs the header and no session.
-    assert_eq!(doc["paths"]["/api/ui/v1/session"]["post"]["security"], json!([{"ui": []}]));
+    assert_eq!(
+        doc["paths"]["/api/ui/v1/session"]["post"]["security"],
+        json!([{"ui": []}])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -534,7 +551,11 @@ async fn mandatory_protections() {
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     // With both, from another page (an Origin that isn't this one, `null` included): 403. Signing
     // in counts as a mutation.
-    for origin in ["https://evil.example", "null", &format!("http://localhost:{}", c.web().port())] {
+    for origin in [
+        "https://evil.example",
+        "null",
+        &format!("http://localhost:{}", c.web().port()),
+    ] {
         let r = ui(&c, reqwest::Method::POST, "/api/ui/v1/upstream-groups")
             .header("Origin", origin)
             .json(&body)
@@ -998,10 +1019,7 @@ async fn an_alert_emitted_during_the_upgrade_reaches_the_websocket() {
         other => panic!("expected lagged text frame, got {other:?}"),
     };
     assert_eq!(lagged["type"], "lagged", "{lagged}");
-    assert!(
-        lagged["data"]["missed"].as_u64().unwrap_or(0) >= 5,
-        "{lagged}"
-    );
+    assert!(lagged["data"]["missed"].as_u64().unwrap_or(0) >= 5, "{lagged}");
     match tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
         .expect("lagged socket should close after reporting lag")
@@ -1024,11 +1042,7 @@ async fn an_alert_emitted_during_the_upgrade_reaches_the_websocket() {
 async fn revoked_or_expired_websocket_stops_before_buffered_events() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let time = picket_core::clock::ManualTime::new();
-    let c = start_core_at(
-        Some(json!({"web": {"tls": "off", "session_idle": "5m"}})),
-        &time,
-    )
-    .await;
+    let c = start_core_at(Some(json!({"web": {"tls": "off", "session_idle": "5m"}})), &time).await;
     settled(&c).await;
     c.state.events.flush_coalesced();
 
@@ -1069,7 +1083,10 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
     if in_flight["type"] == "alert" {
         for item in in_flight["data"]["alerts"].as_array().into_iter().flatten() {
             let id = item["id"].as_i64().unwrap();
-            assert!(!forbidden.contains(&id), "post-revocation alert leaked: {in_flight}");
+            assert!(
+                !forbidden.contains(&id),
+                "post-revocation alert leaked: {in_flight}"
+            );
         }
     }
     match tokio::time::timeout(Duration::from_secs(5), ws.next())
@@ -1124,7 +1141,9 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
     let client_end = reader.unsplit(writer);
     // Queue two event kinds before revocation. Whichever event reaches the blocked writer first
     // must be discarded, along with the still-queued events.
-    c.state.events.send("edge_status", json!({"edge": "e", "event": "heartbeat"}));
+    c.state
+        .events
+        .send("edge_status", json!({"edge": "e", "event": "heartbeat"}));
     raise_and_flush_alert(&c, "feed_held:while-backpressured").await;
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -1589,7 +1608,10 @@ fn the_openapi_command_prints_the_document_without_an_instance() {
     assert_eq!(text, picket_core::web::openapi::document_pretty());
     let doc: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(doc, picket_core::web::openapi::document());
-    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "it wrote nothing");
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "it wrote nothing"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1815,7 +1837,11 @@ async fn job_events_report_heavy_jobs_paced_and_coalesced() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     while let Ok(e) = rx.try_recv() {
         // Other core jobs can start at any time. The burst's final event must stay final.
-        assert!(e.kind != "job" || e.data["kind"] != "burst", "a stale burst report: {}", e.data);
+        assert!(
+            e.kind != "job" || e.data["kind"] != "burst",
+            "a stale burst report: {}",
+            e.data
+        );
     }
 }
 
@@ -2177,7 +2203,10 @@ async fn forwarded_addresses_allow_hosts_and_refresh_verified_tls() {
         .await
         .unwrap();
         let mut response = Vec::new();
-        #[expect(clippy::let_underscore_must_use, reason = "test mock server/client I/O where peer may disconnect")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test mock server/client I/O where peer may disconnect"
+        )]
         let _ = tls.read_to_end(&mut response).await;
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
     }

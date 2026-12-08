@@ -178,12 +178,20 @@ async fn self_test_errors_show_their_reason_and_alert_when_confirmed() {
 
     // Test now confirms it: the alert, with the reason.
     let v = test().await;
-    assert_eq!((v["result"].as_str(), v["state"].as_str()), (Some("error"), Some("failing")));
+    assert_eq!(
+        (v["result"].as_str(), v["state"].as_str()),
+        (Some("error"), Some("failing"))
+    );
     let a = alert().await.expect("raised");
     assert_eq!(a.state, picket_core::alerts::AlertState::Open);
     assert!(a.title.contains("Network is unreachable"), "{}", a.title);
     assert_eq!(a.details["result"], "error");
-    assert!(a.details["why"].as_str().unwrap().contains("Network is unreachable"));
+    assert!(
+        a.details["why"]
+            .as_str()
+            .unwrap()
+            .contains("Network is unreachable")
+    );
     assert!(a.details.get("flush").is_none(), "{}", a.details);
 
     // A wrong verdict later in the same incident adds the action without raising the alert again.
@@ -199,7 +207,10 @@ async fn self_test_errors_show_their_reason_and_alert_when_confirmed() {
     // The next pass resolves it.
     fail.store(0, Ordering::SeqCst);
     let v = test().await;
-    assert_eq!((v["result"].as_str(), v["state"].as_str()), (Some("pass"), Some("ok")));
+    assert_eq!(
+        (v["result"].as_str(), v["state"].as_str()),
+        (Some("pass"), Some("ok"))
+    );
     let recovered = alert().await.unwrap();
     assert_eq!(recovered.state, picket_core::alerts::AlertState::Resolved);
     assert_eq!(recovered.details["flush"], updated.details["flush"]);
@@ -224,14 +235,28 @@ async fn self_test_errors_show_their_reason_and_alert_when_confirmed() {
     // cached) and a title that says both.
     fail.store(2, Ordering::SeqCst);
     let v = test().await;
-    assert_eq!((v["result"].as_str(), v["state"].as_str()), (Some("wrong"), Some("suspect")));
+    assert_eq!(
+        (v["result"].as_str(), v["state"].as_str()),
+        (Some("wrong"), Some("suspect"))
+    );
     fail.store(1, Ordering::SeqCst);
     let v = test().await;
-    assert_eq!((v["result"].as_str(), v["state"].as_str()), (Some("error"), Some("failing")));
+    assert_eq!(
+        (v["result"].as_str(), v["state"].as_str()),
+        (Some("error"), Some("failing"))
+    );
     let a = alert().await.unwrap();
     assert_eq!(a.state, picket_core::alerts::AlertState::Open);
-    assert_eq!(a.details["flush"]["action"], "lookup-providers/q9/flush", "{}", a.details);
-    assert!(a.title.contains("a wrong verdict, then a failed call"), "{}", a.title);
+    assert_eq!(
+        a.details["flush"]["action"], "lookup-providers/q9/flush",
+        "{}",
+        a.details
+    );
+    assert!(
+        a.title.contains("a wrong verdict, then a failed call"),
+        "{}",
+        a.title
+    );
     fail.store(0, Ordering::SeqCst);
     let v = test().await;
     assert_eq!(v["result"], "pass");
@@ -352,24 +377,37 @@ async fn a_new_resolver_reaches_existing_lookup_clients() {
     };
     let up = |ip: &str| json!({"id": "r1", "name": "r1", "protocol": "dot", "ip": ip, "port": 853, "tls_host": "dns.example", "operator": "example"});
     send(Method::POST, "/upstreams", up("192.0.2.53")).await;
-    send(Method::POST, "/upstream-groups", json!({"id": "core", "name": "Core", "upstreams": ["r1"]})).await;
+    send(
+        Method::POST,
+        "/upstream-groups",
+        json!({"id": "core", "name": "Core", "upstreams": ["r1"]}),
+    )
+    .await;
     send(Method::PUT, "/settings", json!({"resolver": {"group": "core"}})).await;
     let member_ip = |ip: &'static str| {
         let st = s.c.state.clone();
         move || {
             let st = st.clone();
             async move {
-                st.lookups
-                    .http_options()
-                    .resolver
-                    .as_ref()
-                    .is_some_and(|g| g.id == "core" && g.members.len() == 1 && g.members[0].ip.to_string() == ip)
+                st.lookups.http_options().resolver.as_ref().is_some_and(|g| {
+                    g.id == "core" && g.members.len() == 1 && g.members[0].ip.to_string() == ip
+                })
             }
         }
     };
-    wait_for("the new resolver in the lookup clients' options", 10, member_ip("192.0.2.53")).await;
+    wait_for(
+        "the new resolver in the lookup clients' options",
+        10,
+        member_ip("192.0.2.53"),
+    )
+    .await;
     send(Method::PUT, "/upstreams/r1", up("192.0.2.54")).await;
-    wait_for("the edited upstream in the lookup clients' options", 10, member_ip("192.0.2.54")).await;
+    wait_for(
+        "the edited upstream in the lookup clients' options",
+        10,
+        member_ip("192.0.2.54"),
+    )
+    .await;
 }
 
 /// L11 — api.md §7 paging: a state filter fills each page and keeps a cursor while matching rows

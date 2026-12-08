@@ -161,7 +161,12 @@ async fn fresh(time: Option<ManualTime>) -> Sut {
 async fn baseline_at(time: Option<ManualTime>) -> Sut {
     let s = fresh(time).await;
     save(&s.c, FEED, &names("a", 0..300)).await;
-    save(&s.c, FEED, &format!("{}{}", names("a", 0..150), names("b", 0..150))).await;
+    save(
+        &s.c,
+        FEED,
+        &format!("{}{}", names("a", 0..150), names("b", 0..150)),
+    )
+    .await;
     assert_eq!(testkit::view(&s.c.state, FEED).unwrap().segs.len(), 2);
     s
 }
@@ -228,24 +233,23 @@ async fn seen(s: &Sut) -> Seen {
         .map(|r| (r.key, r.first_run, r.removed_run))
         .collect();
     entries.sort();
-    let (heads, files) = s
-        .c
-        .state
-        .db
-        .read(|c| {
-            let mut heads = Vec::new();
-            let mut files = Vec::new();
-            for row in control::stores(c)? {
-                for seg in control::segments(c, row.dir)? {
-                    files.push(format!("{}/{}", row.dir, seg.file));
+    let (heads, files) =
+        s.c.state
+            .db
+            .read(|c| {
+                let mut heads = Vec::new();
+                let mut files = Vec::new();
+                for row in control::stores(c)? {
+                    for seg in control::segments(c, row.dir)? {
+                        files.push(format!("{}/{}", row.dir, seg.file));
+                    }
+                    heads.push((row.feed_id, row.head_run));
                 }
-                heads.push((row.feed_id, row.head_run));
-            }
-            files.sort();
-            Ok::<_, anyhow::Error>((heads, files))
-        })
-        .await
-        .unwrap();
+                files.sort();
+                Ok::<_, anyhow::Error>((heads, files))
+            })
+            .await
+            .unwrap();
     Seen {
         entries,
         heads,
@@ -290,7 +294,11 @@ async fn newest_run(c: &Core) -> (i64, String, String) {
 async fn retention_pass(c: &Core) -> anyhow::Result<()> {
     let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
     let mut steps = 0;
-    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await? == Step::More {
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await?
+        == Step::More
+    {
         steps += 1;
         assert!(steps < 10_000, "the feeds' retention does not come to an end");
     }
@@ -302,7 +310,12 @@ async fn retention_pass(c: &Core) -> anyhow::Result<()> {
 async fn maintained(c: &Core) -> bool {
     let mut steps = 0;
     loop {
-        match picket_core::feeds::maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 100).await {
+        match picket_core::feeds::maintain::step_with(
+            &picket_core::feeds::maintain::MaintainCx::of(&c.state),
+            100,
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => return true,
             Err(_) => return false,
@@ -387,7 +400,11 @@ async fn perform(s: &Sut, job: Job, again: bool) -> bool {
                 // or for a successful rebuild to clear it, before checking for an idle lane.
                 wait("the rebuild to start", || async {
                     !reg.is_damaged(dir)
-                        || c.state.db.read(move |db| control::store(db, dir)).await.unwrap()
+                        || c.state
+                            .db
+                            .read(move |db| control::store(db, dir))
+                            .await
+                            .unwrap()
                             .is_some_and(|row| row.damaged.is_some())
                 })
                 .await;
@@ -403,7 +420,10 @@ async fn perform(s: &Sut, job: Job, again: bool) -> bool {
             !reg.is_damaged(dir) && id > before && kind == "rebuild" && status == "accepted"
         }
         Job::Delete => {
-            let r = ui(c, Method::DELETE, &format!("/feeds/{FEED}")).send().await.unwrap();
+            let r = ui(c, Method::DELETE, &format!("/feeds/{FEED}"))
+                .send()
+                .await
+                .unwrap();
             assert!(r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND);
             wait("the purge", || async {
                 !c.state.feeds.is_busy(FEED) && common::wait::is_idle(&c.state)
@@ -602,7 +622,12 @@ async fn bundle_baseline() -> Sut {
     // Large enough that a delta of a few dozen keys is no quarter of the base: it is not merged.
     save(&s.c, FEED, &listing(0..3000, 0..0, &["10.0.0.0/8"])).await;
     assert!(build_now(&s.c, false).await);
-    save(&s.c, FEED, &listing(0..2990, 0..20, &["10.0.0.0/8", "192.0.2.0/24"])).await;
+    save(
+        &s.c,
+        FEED,
+        &listing(0..2990, 0..20, &["10.0.0.0/8", "192.0.2.0/24"]),
+    )
+    .await;
     assert!(build_now(&s.c, false).await);
     let kinds = file_kinds(&key_seen(&s).await.files);
     assert_eq!(kinds, "bdi", "a base, a delta, the runs");
@@ -631,13 +656,7 @@ fn file_kinds(files: &[String]) -> String {
 
 async fn key_seen(s: &Sut) -> KeySeen {
     let keys = s.c.state.keys.head_rows(BUNDLE).unwrap();
-    let rows = s
-        .c
-        .state
-        .db
-        .read(picket_core::store::keys::rows)
-        .await
-        .unwrap();
+    let rows = s.c.state.db.read(picket_core::store::keys::rows).await.unwrap();
     let mut named = Vec::new();
     let mut files = Vec::new();
     for r in rows {
@@ -724,7 +743,11 @@ async fn build_matrix(job: Build) {
     let same = |a: &KeySeen, b: &KeySeen| a.keys == b.keys && file_kinds(&a.files) == file_kinds(&b.files);
     let s = restarted(s).await;
     assert!(same(&key_seen(&s).await, &after), "{job:?}, started again");
-    assert_eq!(key_files_on_disk(&s.mem), key_seen(&s).await.named, "{job:?}, started again");
+    assert_eq!(
+        key_files_on_disk(&s.mem),
+        key_seen(&s).await.named,
+        "{job:?}, started again"
+    );
     drop(s);
     assert!(calls > 4, "{job:?}: {calls} calls");
 
@@ -815,19 +838,18 @@ async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
         "expected StorageFull quota failure on keyset-scratch writes, got {:?}",
         &s.mem.quota_failures()[qf_before..]
     );
-    let build_err: Option<String> = s
-        .c
-        .state
-        .db
-        .read(|db| {
-            Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT error FROM bundle_builds WHERE bundle_id = ?1",
-                [BUNDLE],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
+    let build_err: Option<String> =
+        s.c.state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT error FROM bundle_builds WHERE bundle_id = ?1",
+                    [BUNDLE],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
     assert!(
         build_err
             .as_deref()
@@ -838,7 +860,11 @@ async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
         !s.c.state.keys.registry().is_damaged(BUNDLE),
         "ENOSPC on spilled build must not mark healthy key set damaged"
     );
-    assert_eq!(staged(&s.mem), Vec::<PathBuf>::new(), "staging clean after ENOSPC");
+    assert_eq!(
+        staged(&s.mem),
+        Vec::<PathBuf>::new(),
+        "staging clean after ENOSPC"
+    );
     assert_eq!(s.c.state.keys.work_files(), 0);
     assert_eq!(key_seen(&s).await.keys, before.keys);
 
@@ -900,7 +926,11 @@ async fn a_damaged_key_set_builds_in_full_and_holds_up_no_other_bundle() {
     common::bundles::build(&base.c, "other").await.unwrap();
     let before = key_seen(&base).await;
     let other = base.c.state.keys.head_rows("other").unwrap();
-    let head = common::bundles::build_row(&base.c, BUNDLE).await.unwrap().1.unwrap();
+    let head = common::bundles::build_row(&base.c, BUNDLE)
+        .await
+        .unwrap()
+        .1
+        .unwrap();
     let dir = base
         .c
         .state
@@ -933,20 +963,26 @@ async fn a_damaged_key_set_builds_in_full_and_holds_up_no_other_bundle() {
             }
         }
         let s = restarted(s).await;
-        assert!(s.c.state.keys.registry().damaged().is_empty(), "{what}: the full build ended the mark");
+        assert!(
+            s.c.state.keys.registry().damaged().is_empty(),
+            "{what}: the full build ended the mark"
+        );
         let now = key_seen(&s).await;
         assert_eq!(now.keys, before.keys, "{what}: the keys as they were");
         assert_eq!(file_kinds(&now.files), "bi", "{what}: a new base and the runs");
-        assert_eq!(other_files(&now), other_files(&before), "{what}: the other bundle's files");
+        assert_eq!(
+            other_files(&now),
+            other_files(&before),
+            "{what}: the other bundle's files"
+        );
         assert_eq!(s.c.state.keys.head_rows("other").unwrap(), other, "{what}");
         assert_eq!(key_files_on_disk(&s.mem), now.named, "{what}");
-        let damaged: Option<String> = s
-            .c
-            .state
-            .db
-            .read(|c| Ok::<_, anyhow::Error>(picket_core::store::keys::row(c, BUNDLE)?.unwrap().damaged))
-            .await
-            .unwrap();
+        let damaged: Option<String> =
+            s.c.state
+                .db
+                .read(|c| Ok::<_, anyhow::Error>(picket_core::store::keys::row(c, BUNDLE)?.unwrap().damaged))
+                .await
+                .unwrap();
         assert_eq!(damaged, None, "{what}: the row's mark went with the full build");
         // The edges get a new version whose shards are all bases.
         let new_head = common::bundles::build_row(&s.c, BUNDLE).await.unwrap().1.unwrap();
@@ -977,7 +1013,10 @@ async fn cold_baseline() -> Sut {
     save(&s.c, FEED, &listing(0..3000, 0..0, &["10.0.0.0/8"])).await;
     common::bundles::build(&s.c, COLD).await.unwrap();
     let keys = s.c.state.keys.head_rows(COLD).unwrap();
-    assert!(keys.iter().all(|k| k.1 == Part::Cold), "every name in the cold part");
+    assert!(
+        keys.iter().all(|k| k.1 == Part::Cold),
+        "every name in the cold part"
+    );
     assert_eq!(file_kinds(&files_of(&s.c, COLD).await), "bi");
     s
 }
@@ -1026,7 +1065,10 @@ fn damage_part(mem: &MemFs, path: &Path, part: &str, key: &str) {
 /// Records a hit of `key` in `bundle` now, as an edge's report of a block does.
 async fn hit(c: &Core, bundle: &'static str, key: &str) {
     let seed = picket_bundle::hash::bundle_hash_seed(bundle);
-    let hash = picket_bundle::hash::KeyHash::of(seed, key.as_bytes()).0.to_be_bytes().to_vec();
+    let hash = picket_bundle::hash::KeyHash::of(seed, key.as_bytes())
+        .0
+        .to_be_bytes()
+        .to_vec();
     let (key, now) = (key.to_string(), c.state.clock.now_ts());
     c.state
         .db
@@ -1050,7 +1092,10 @@ async fn cold_damaged(base: &Sut, part: &str, key: &str) -> Sut {
     let path = base_of(&s.c, COLD).await;
     damage_part(&s.mem, &path, part, key);
     let s = restarted(s).await;
-    assert!(s.c.state.keys.registry().damaged().is_empty(), "{part}: whole at the start");
+    assert!(
+        s.c.state.keys.registry().damaged().is_empty(),
+        "{part}: whole at the start"
+    );
     hit(&s.c, COLD, key).await;
     s
 }
@@ -1058,19 +1103,34 @@ async fn cold_damaged(base: &Sut, part: &str, key: &str) -> Sut {
 /// After the damage of [`cold_damaged`] was found: the full build commits (no restart, though
 /// the damaged files were the bundle's view until then: it reads nothing of them, not the cold
 /// keys hit since the last build), ends the mark, and gives the keys as they were in a new base.
-async fn rebuilt_in_full(s: &Sut, events: &mut tokio::sync::broadcast::Receiver<BuildEvent>, before: &[HeadRow], note: &str) {
+async fn rebuilt_in_full(
+    s: &Sut,
+    events: &mut tokio::sync::broadcast::Receiver<BuildEvent>,
+    before: &[HeadRow],
+    note: &str,
+) {
     let e = common::wait::next_build(&s.c, events, COLD).await;
     assert!(matches!(e, BuildEvent::Built { .. }), "{note}: {e:?}");
-    assert!(s.c.state.keys.registry().damaged().is_empty(), "{note}: the full build ended the mark");
-    assert_eq!(s.c.state.keys.head_rows(COLD).unwrap(), before, "{note}: the keys as they were");
-    assert_eq!(file_kinds(&files_of(&s.c, COLD).await), "bi", "{note}: a new base and the runs");
-    let damaged = s
-        .c
-        .state
-        .db
-        .read(|c| Ok::<_, anyhow::Error>(picket_core::store::keys::row(c, COLD)?.unwrap().damaged))
-        .await
-        .unwrap();
+    assert!(
+        s.c.state.keys.registry().damaged().is_empty(),
+        "{note}: the full build ended the mark"
+    );
+    assert_eq!(
+        s.c.state.keys.head_rows(COLD).unwrap(),
+        before,
+        "{note}: the keys as they were"
+    );
+    assert_eq!(
+        file_kinds(&files_of(&s.c, COLD).await),
+        "bi",
+        "{note}: a new base and the runs"
+    );
+    let damaged =
+        s.c.state
+            .db
+            .read(|c| Ok::<_, anyhow::Error>(picket_core::store::keys::row(c, COLD)?.unwrap().damaged))
+            .await
+            .unwrap();
     assert_eq!(damaged, None, "{note}: the row's mark went with the full build");
 }
 
@@ -1132,19 +1192,22 @@ async fn the_key_scrub_retries_a_failed_read_and_marks_a_damaged_block() {
         .await
         .unwrap();
     let due = now() - WEEK;
-    let (bundle, _, first) = s
-        .c
-        .state
-        .db
-        .read(move |c| picket_core::store::keys::scrub_next(c, due, &[]))
-        .await
-        .unwrap()
-        .unwrap();
+    let (bundle, _, first) =
+        s.c.state
+            .db
+            .read(move |c| picket_core::store::keys::scrub_next(c, due, &[]))
+            .await
+            .unwrap()
+            .unwrap();
     assert_ne!(first.file, base_file);
     s.mem.count_only(&[Op::Read]);
     s.mem.fail_at(0, Fault::Error);
     let at = now();
-    assert!(picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&s.c.state)).await.unwrap());
+    assert!(
+        picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&s.c.state))
+            .await
+            .unwrap()
+    );
     s.mem.heal();
     assert!(reg.damaged().is_empty(), "a failed read is no damage");
     let again = checked(bundle.clone(), first.file.clone()).await.unwrap();
@@ -1158,13 +1221,19 @@ async fn the_key_scrub_retries_a_failed_read_and_marks_a_damaged_block() {
     let mut steps = 0;
     while !reg.is_damaged(COLD) {
         assert!(
-            picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&s.c.state)).await.unwrap(),
+            picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&s.c.state))
+                .await
+                .unwrap(),
             "the scrub ended before it found the damage"
         );
         steps += 1;
         assert!(steps < 10_000, "the scrub does not come to the damaged file");
     }
-    assert_eq!(checked(bundle, first.file).await, Some(again), "not read again before its hour");
+    assert_eq!(
+        checked(bundle, first.file).await,
+        Some(again),
+        "not read again before its hour"
+    );
     rebuilt_in_full(&s, &mut events, &before, "scrub").await;
 }
 
@@ -1256,7 +1325,11 @@ async fn the_scrub_reads_a_file_again_after_a_failed_read_and_marks_one_the_devi
     s.mem.fail_at(0, Fault::Error);
     pass().await;
     assert!(reg.damaged().is_empty());
-    assert_eq!(checked_at(&s.c).await, now() - WEEK + 3600, "due again in an hour");
+    assert_eq!(
+        checked_at(&s.c).await,
+        now() - WEEK + 3600,
+        "due again in an hour"
+    );
     pass().await;
     assert_eq!(checked_at(&s.c).await, now() - WEEK + 3600, "not before");
     time.step_wall(jiff::SignedDuration::from_mins(61));
@@ -1304,11 +1377,18 @@ async fn the_store_of_a_feed_deleted_before_it_published_goes() {
     save_and_wait(&s.c, &names("a", 0..50)).await;
     s.mem.set_quota(None);
     assert_eq!(stores().await, 1, "the run's setup made the store's row");
-    assert!(s.c.state.entries.registry().stores_of(FEED).is_empty(), "nothing was published");
+    assert!(
+        s.c.state.entries.registry().stores_of(FEED).is_empty(),
+        "nothing was published"
+    );
 
     assert!(perform(&s, Job::Delete, false).await);
     assert_eq!(stores().await, 0);
-    assert_eq!(on_disk(&s.mem), files, "the other feeds' files, and none of this one");
+    assert_eq!(
+        on_disk(&s.mem),
+        files,
+        "the other feeds' files, and none of this one"
+    );
 }
 
 /// #149: a read that fails for a reason of the moment while a rebuild reads the store's files
@@ -1331,7 +1411,11 @@ async fn a_rebuild_that_could_not_read_for_the_moment_loses_nothing() {
     let start = s.mem.calls();
     assert!(perform(&s, Job::Rebuild, false).await);
     let reads = s.mem.calls() - start;
-    assert_eq!(open(&seen(&s).await), open(&before), "a rebuild of whole files keeps every entry");
+    assert_eq!(
+        open(&seen(&s).await),
+        open(&before),
+        "a rebuild of whole files keeps every entry"
+    );
     drop(s);
     assert!(reads > 4, "{reads} reads");
 
@@ -1345,7 +1429,10 @@ async fn a_rebuild_that_could_not_read_for_the_moment_loses_nothing() {
         let now = seen(&s).await;
         assert_eq!(now.files, before.files, "read {n}");
         assert_eq!(on_disk(&s.mem), before.files, "read {n}");
-        assert!(perform(&s, Job::Rebuild, true).await, "read {n}: the rebuild again");
+        assert!(
+            perform(&s, Job::Rebuild, true).await,
+            "read {n}: the rebuild again"
+        );
         assert_eq!(open(&seen(&s).await), open(&before), "read {n}");
     }
 }
@@ -1404,7 +1491,10 @@ async fn the_scrub_keeps_moving_past_a_damaged_closed_store() {
         json!({"id": KEEP_BUNDLE, "name": "keep", "feeds": [{"feed": HEALTHY}]}),
     )
     .await;
-    let r = ui(&s.c, Method::DELETE, &format!("/feeds/{FEED}")).send().await.unwrap();
+    let r = ui(&s.c, Method::DELETE, &format!("/feeds/{FEED}"))
+        .send()
+        .await
+        .unwrap();
     assert!(r.status().is_success(), "delete feed: {}", r.status());
     wait("the purge", || async {
         !s.c.state.feeds.is_busy(FEED) && common::wait::is_idle(&s.c.state)
@@ -1428,6 +1518,10 @@ async fn the_scrub_keeps_moving_past_a_damaged_closed_store() {
         let now = s.c.state.clock.now().as_second();
         retention_pass(&s.c).await.unwrap();
         assert!(s.c.state.entries.registry().is_damaged(closed_dir), "pass {pass}");
-        assert_eq!(checked(healthy_dir).await, now, "pass {pass}: the healthy store is scrubbed");
+        assert_eq!(
+            checked(healthy_dir).await,
+            now,
+            "pass {pass}: the healthy store is scrubbed"
+        );
     }
 }

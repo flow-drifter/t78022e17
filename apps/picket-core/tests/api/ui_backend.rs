@@ -52,14 +52,32 @@ async fn ranges_are_explicit_and_say_what_they_read() {
     let now = jiff::Timestamp::now();
     let from = ts(now - jiff::SignedDuration::from_hours(2));
     let to = ts(now);
-    let (st, chart) = get(&c, &format!("/metrics?series=queries,core_rss&from={}&to={}", enc(&from), enc(&to))).await;
+    let (st, chart) = get(
+        &c,
+        &format!(
+            "/metrics?series=queries,core_rss&from={}&to={}",
+            enc(&from),
+            enc(&to)
+        ),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{chart}");
     assert_eq!(chart["range"]["from"], from.as_str());
-    assert_eq!(chart["range"]["step_s"], 30, "two hours in ~300 steps, never under 30 s");
+    assert_eq!(
+        chart["range"]["step_s"], 30,
+        "two hours in ~300 steps, never under 30 s"
+    );
     assert_eq!(chart["range"]["clipped"], false);
     assert_eq!(chart["range"]["complete"], true);
-    assert_eq!(chart["scopes"]["core_rss"], "process", "A-15: the accounting boundary is said");
-    let (st, e) = get(&c, &format!("/metrics?series=queries&window=1h&from={}", enc(&from))).await;
+    assert_eq!(
+        chart["scopes"]["core_rss"], "process",
+        "A-15: the accounting boundary is said"
+    );
+    let (st, e) = get(
+        &c,
+        &format!("/metrics?series=queries&window=1h&from={}", enc(&from)),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
     let (st, e) = get(&c, "/top?kind=blocked&from=yesterday").await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
@@ -100,7 +118,13 @@ async fn alerts_in_a_range_overlap_it() {
     let a = c
         .state
         .alerts
-        .raise(RaiseSpec::new("feed_held", Severity::Warning, "feed_held:x", "t", Value::Null))
+        .raise(RaiseSpec::new(
+            "feed_held",
+            Severity::Warning,
+            "feed_held:x",
+            "t",
+            Value::Null,
+        ))
         .await
         .unwrap();
     let seen = picket_core::util::parse_ts(&a.first_seen).unwrap();
@@ -140,7 +164,12 @@ async fn the_journal_lists_one_objects_changes() {
     assert_eq!(st, StatusCode::OK, "{page}");
     let items = page["items"].as_array().unwrap();
     assert!(!items.is_empty());
-    assert!(items.iter().all(|i| i["entity"] == "profile" && i["entity_id"] == "kids"), "{page}");
+    assert!(
+        items
+            .iter()
+            .all(|i| i["entity"] == "profile" && i["entity_id"] == "kids"),
+        "{page}"
+    );
     let (st, _) = get(&c, "/config-changes?entity_id=kids").await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "an object needs its kind");
     let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
@@ -159,7 +188,11 @@ async fn the_journal_lists_one_objects_changes() {
     let now = jiff::Timestamp::now();
     let (st, page) = get(
         &c,
-        &format!("/config-changes?from={}&to={}", enc(&ts(now - jiff::SignedDuration::from_hours(100))), enc(&ts(now))),
+        &format!(
+            "/config-changes?from={}&to={}",
+            enc(&ts(now - jiff::SignedDuration::from_hours(100))),
+            enc(&ts(now))
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{page}");
@@ -220,19 +253,30 @@ async fn one_result_and_one_copy_by_id() {
         .unwrap();
     let (st, r) = get(&c, &format!("/dnssec/results/{id}")).await;
     assert_eq!(st, StatusCode::OK, "{r}");
-    assert_eq!((r["name"].as_str(), r["kind"].as_str()), (Some("a.example"), Some("no_signature")));
+    assert_eq!(
+        (r["name"].as_str(), r["kind"].as_str()),
+        (Some("a.example"), Some("no_signature"))
+    );
     let (st, _) = get(&c, &format!("/dnssec/results/{}", id + 1)).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let a = c
         .state
         .alerts
-        .raise(RaiseSpec::new("dnssec_bogus", Severity::Warning, "dnssec_bogus:a", "t", Value::Null))
+        .raise(RaiseSpec::new(
+            "dnssec_bogus",
+            Severity::Warning,
+            "dnssec_bogus:a",
+            "t",
+            Value::Null,
+        ))
         .await
         .unwrap();
     let record = picket_core::logs::record::record_id(&picket_core::util::now_ts(), "e-1", "b1", 7);
     let aid = a.id;
     let mut w: Vec<u8> = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
-    w.extend_from_slice(&[1, b'a', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1]);
+    w.extend_from_slice(&[
+        1, b'a', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+    ]);
     w.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 1]);
     let response = {
         use base64::Engine;
@@ -259,7 +303,10 @@ async fn one_result_and_one_copy_by_id() {
     assert_eq!(d["answer"][0]["data"], "192.0.2.1");
     assert_eq!(d["flags"], json!(["qr", "rd", "ra"]));
     let (_, page) = get(&c, &format!("/alerts/{aid}/evidence")).await;
-    assert_eq!(page["items"][0]["response_decoded"]["answer"][0]["data"], "192.0.2.1", "{page}");
+    assert_eq!(
+        page["items"][0]["response_decoded"]["answer"][0]["data"], "192.0.2.1",
+        "{page}"
+    );
     let other = picket_core::logs::record::record_id(&picket_core::util::now_ts(), "e-1", "b1", 8);
     let (st, _) = get(&c, &format!("/alerts/{aid}/evidence/{other}")).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
@@ -290,7 +337,13 @@ async fn a_change_says_what_it_sets_in_motion() {
     assert_eq!(st, StatusCode::CREATED, "{out}");
     assert_eq!(out["effects"]["builds"], json!(["b"]), "{out}");
     assert_eq!(out["effects"]["none"], false);
-    let (st, out) = send(&c, Method::POST, "/profiles", json!({"id": "kids", "name": "Kids", "block": ["b"]})).await;
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "kids", "name": "Kids", "block": ["b"]}),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
     assert_eq!(out["effects"]["edges"], json!([edge.id]), "{out}");
     // #148: the configuration the save gives the edge, and the revision it was saved at; the
@@ -336,20 +389,40 @@ async fn protection_says_why_and_reach_counts_by_way() {
     let mut b = s.q("b1", 2, now, "news.example", "allow", Value::Null);
     b["selected"] = json!("client_mac");
     let mut guest = s.q("b1", 3, now, "news.example", "allow", Value::Null);
-    (guest["profile"], guest["selected"], guest["listener"]) = (json!("p2"), json!("listener_endpoint"), json!("doh-guest"));
+    (guest["profile"], guest["selected"], guest["listener"]) =
+        (json!("p2"), json!("listener_endpoint"), json!("doh-guest"));
     let old = s.q("b1", 4, now, "old.example", "allow", Value::Null);
     let mut phone = s.q("b1", 5, now, "news.example", "allow", Value::Null);
-    (phone["device"], phone["source_addr"], phone["selected"]) = (json!(null), json!("192.0.2.77"), json!("default"));
+    (phone["device"], phone["source_addr"], phone["selected"]) =
+        (json!(null), json!("192.0.2.77"), json!("default"));
     s.post(vec![a, b, guest, old, phone]).await;
     let (st, p) = get(&s.c, "/devices/tablet/protection?window=1h").await;
     assert_eq!(st, StatusCode::OK, "{p}");
     assert_eq!(p["client"], "tablet");
-    assert_eq!((p["configured"]["profile"].as_str(), p["configured"]["reason"].as_str()), (Some("p1"), Some("client_mac")), "{p}");
+    assert_eq!(
+        (
+            p["configured"]["profile"].as_str(),
+            p["configured"]["reason"].as_str()
+        ),
+        (Some("p1"), Some("client_mac")),
+        "{p}"
+    );
     let rows = p["observed"].as_array().unwrap();
-    let find = |profile: &str, sel: Value| rows.iter().find(|r| r["profile"] == profile && r["selected"] == sel).cloned();
+    let find = |profile: &str, sel: Value| {
+        rows.iter()
+            .find(|r| r["profile"] == profile && r["selected"] == sel)
+            .cloned()
+    };
     assert_eq!(find("p1", json!("client_mac")).unwrap()["queries"], 2, "{p}");
-    assert_eq!(find("p2", json!("listener_endpoint")).unwrap()["listener"], "doh-guest");
-    assert_eq!(find("p1", Value::Null).unwrap()["queries"], 1, "an older record says nothing");
+    assert_eq!(
+        find("p2", json!("listener_endpoint")).unwrap()["listener"],
+        "doh-guest"
+    );
+    assert_eq!(
+        find("p1", Value::Null).unwrap()["queries"],
+        1,
+        "an older record says nothing"
+    );
     assert_eq!(p["range"]["complete"], true);
     let (st, r) = get(&s.c, "/profiles/p1/reach?window=1h").await;
     assert_eq!(st, StatusCode::OK, "{r}");
@@ -365,12 +438,21 @@ async fn protection_says_why_and_reach_counts_by_way() {
     assert_eq!(logs["items"][0]["selected"], "listener_endpoint", "{logs}");
     // The device list: filters, a blocked count, the configured profile, pages.
     let (_, d) = get(&s.c, "/devices?profile=p2").await;
-    let keys: Vec<&str> = d["items"].as_array().unwrap().iter().map(|x| x["key"].as_str().unwrap()).collect();
+    let keys: Vec<&str> = d["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["key"].as_str().unwrap())
+        .collect();
     assert_eq!(keys, vec!["tablet"], "{d}");
     assert_eq!(d["items"][0]["blocked"], 1);
     assert_eq!(d["items"][0]["configured"]["reason"], "client_mac");
     let (_, d) = get(&s.c, "/devices?limit=1").await;
-    assert_eq!((d["items"].as_array().unwrap().len(), d["total"].as_u64()), (1, Some(2)), "{d}");
+    assert_eq!(
+        (d["items"].as_array().unwrap().len(), d["total"].as_u64()),
+        (1, Some(2)),
+        "{d}"
+    );
     let next = d["next_cursor"].as_str().unwrap().to_string();
     let (_, d2) = get(&s.c, &format!("/devices?limit=1&cursor={next}")).await;
     assert_ne!(d2["items"][0]["key"], d["items"][0]["key"]);
@@ -399,8 +481,14 @@ async fn a_client_preview_lists_the_devices_whose_profile_changes() {
         r
     };
     s.post(vec![at(1, "192.168.1.50"), at(2, "192.168.2.50")]).await;
-    let (st, v) = send(&s.c, Method::POST, "/config/impact", json!({"kind": "client", "op": "create",
-        "body": {"name": "office", "source_ips": ["192.168.1.0/24"], "profile": "p2"}})).await;
+    let (st, v) = send(
+        &s.c,
+        Method::POST,
+        "/config/impact",
+        json!({"kind": "client", "op": "create",
+        "body": {"name": "office", "source_ips": ["192.168.1.0/24"], "profile": "p2"}}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let changed = &v["affected"]["devices_changed"];
     assert_eq!(changed["complete"], true, "{v}");
@@ -411,8 +499,14 @@ async fn a_client_preview_lists_the_devices_whose_profile_changes() {
                 "after": {"profile": "p2", "reason": "client_range", "client": "office"}}]),
         "{v}"
     );
-    let (_, v) = send(&s.c, Method::POST, "/config/impact", json!({"kind": "bundle", "id": "b1", "op": "put",
-        "body": {"id": "b1", "name": "B1", "feeds": [{"feed": "f-sec"}]}})).await;
+    let (_, v) = send(
+        &s.c,
+        Method::POST,
+        "/config/impact",
+        json!({"kind": "bundle", "id": "b1", "op": "put",
+        "body": {"id": "b1", "name": "B1", "feeds": [{"feed": "f-sec"}]}}),
+    )
+    .await;
     assert!(v["affected"]["devices_changed"].is_null(), "{v}");
 }
 
@@ -424,30 +518,61 @@ async fn attention_groups_waits_watches_and_counts() {
     let edge = FakeEdge::registered(&c, "garage").await;
     let mut ids = vec![];
     for key in ["feed_held:x", "feed_held:y"] {
-        let spec = RaiseSpec::new("feed_held", Severity::Warning, key, "t", Value::Null).feed(key.trim_start_matches("feed_held:").to_string());
+        let spec = RaiseSpec::new("feed_held", Severity::Warning, key, "t", Value::Null)
+            .feed(key.trim_start_matches("feed_held:").to_string());
         ids.push(c.state.alerts.raise(spec).await.unwrap().id);
     }
     c.state
         .alerts
-        .raise(RaiseSpec::new("feed_rebuilt", Severity::Info, "feed_rebuilt:x", "t", Value::Null))
+        .raise(RaiseSpec::new(
+            "feed_rebuilt",
+            Severity::Info,
+            "feed_rebuilt:x",
+            "t",
+            Value::Null,
+        ))
         .await
         .unwrap();
     let (st, a) = get(&c, "/attention").await;
     assert_eq!(st, StatusCode::OK, "{a}");
     assert_eq!(a["state"], "ok");
-    let kinds: Vec<&str> = a["alerts"].as_array().unwrap().iter().map(|g| g["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, vec!["feed_held", "feed_held"], "one group per feed; an info alert is a record: {a}");
+    let kinds: Vec<&str> = a["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["feed_held", "feed_held"],
+        "one group per feed; an info alert is a record: {a}"
+    );
     assert_eq!(a["counts"]["total"], 3);
-    let areas: u64 = a["counts"]["by_area"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum();
+    let areas: u64 = a["counts"]["by_area"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_u64().unwrap())
+        .sum();
     assert_eq!(areas, 3, "every alert in one area");
     assert_eq!(a["counts"]["by_severity"]["info"], 1);
     assert_eq!(a["waiting"]["edges_pending"], 0);
     let w = &a["watched"][0];
-    assert_eq!((w["alert_kind"].as_str(), w["edge"].as_str()), (Some("edge_offline"), Some(edge.id.as_str())), "{a}");
+    assert_eq!(
+        (w["alert_kind"].as_str(), w["edge"].as_str()),
+        (Some("edge_offline"), Some(edge.id.as_str())),
+        "{a}"
+    );
     assert_eq!(w["alert_after_s"], 300);
     let (_, counts) = get(&c, "/alerts/counts?state=open").await;
     assert_eq!(counts["by_kind"]["feed_held"], 2, "{counts}");
-    let (st, r) = send(&c, Method::POST, "/alerts/resolve", json!({"ids": [ids[0], ids[1], 999_999]})).await;
+    let (st, r) = send(
+        &c,
+        Method::POST,
+        "/alerts/resolve",
+        json!({"ids": [ids[0], ids[1], 999_999]}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{r}");
     assert_eq!(r["resolved"], json!(ids));
     assert_eq!(r["missing"], json!([999_999]));
@@ -462,22 +587,42 @@ async fn attention_groups_waits_watches_and_counts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stored_settings_restart_marks_and_staleness() {
     let c = core().await;
-    let (st, v) = send(&c, Method::PUT, "/settings", json!({"feeds": {"max_per_provider": 50}})).await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"feeds": {"max_per_provider": 50}}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let (_, v) = get(&c, "/settings").await;
-    let stored: Vec<&str> = v["stored"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let stored: Vec<&str> = v["stored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     assert!(stored.contains(&"feeds.max_per_provider"), "{stored:?}");
     assert!(stored.contains(&"web.tls"), "set at start: {stored:?}");
-    assert!(!stored.contains(&"web.allow_networks"), "a default is not stored: {stored:?}");
+    assert!(
+        !stored.contains(&"web.allow_networks"),
+        "a default is not stored: {stored:?}"
+    );
     let (st, doc) = get(&c, "/openapi.json").await;
     assert_eq!(st, StatusCode::OK);
     let web = &doc["components"]["schemas"]["WebSettings"]["properties"];
     assert_eq!(web["port"]["x-picket"]["applies"], "restart", "{web}");
-    assert!(web["allow_networks"].get("x-picket").is_none(), "applies at once: {web}");
+    assert!(
+        web["allow_networks"].get("x-picket").is_none(),
+        "applies at once: {web}"
+    );
     let (st, chart) = get(&c, "/metrics?series=queries,core_rss&window=1h").await;
     assert_eq!(st, StatusCode::OK, "{chart}");
     assert_eq!(chart["stale_after_s"]["queries"], 90, "{chart}");
-    assert!(chart["stale_after_s"].get("core_rss").is_none(), "core samples itself: {chart}");
+    assert!(
+        chart["stale_after_s"].get("core_rss").is_none(),
+        "core samples itself: {chart}"
+    );
 }
 
 /// A-6: references say what names an object and what it names, with the field and the role;
@@ -497,7 +642,13 @@ async fn references_and_impact_preview() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
-    let (st, out) = send(&c, Method::POST, "/networks", json!({"id": "home", "name": "Home", "entries": ["192.168.1.0/24"]})).await;
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/networks",
+        json!({"id": "home", "name": "Home", "entries": ["192.168.1.0/24"]}),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
     let (st, out) = send(
         &c,
@@ -507,24 +658,63 @@ async fn references_and_impact_preview() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
-    let (st, out) = send(&c, Method::POST, "/clients", json!({"name": "tablet", "macs": ["02:00:00:00:00:01"], "profile": "kids"})).await;
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/clients",
+        json!({"name": "tablet", "macs": ["02:00:00:00:00:01"], "profile": "kids"}),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
-    let (st, out) = send(&c, Method::PUT, "/settings", json!({"metrics": {"allow_networks": [{"network": "home"}]}})).await;
+    let (st, out) = send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"metrics": {"allow_networks": [{"network": "home"}]}}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{out}");
     let (_, r) = get(&c, "/references?kind=network&id=home").await;
-    for (kind, field, role) in [("profile", "admitted_sources", "admits"), ("settings", "metrics.allow_networks", "allow_list")] {
-        assert!(r["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == kind && u["field"] == field && u["role"] == role), "{r}");
+    for (kind, field, role) in [
+        ("profile", "admitted_sources", "admits"),
+        ("settings", "metrics.allow_networks", "allow_list"),
+    ] {
+        assert!(
+            r["used_by"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["kind"] == kind && u["field"] == field && u["role"] == role),
+            "{r}"
+        );
     }
 
     let (st, r) = get(&c, "/references?kind=bundle&id=b").await;
     assert_eq!(st, StatusCode::OK, "{r}");
     assert_eq!(r["complete"], true);
-    assert!(r["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == "profile"
-        && u["id"] == "kids" && u["field"] == "block" && u["role"] == "block" && u["name"] == "Kids"), "{r}");
+    assert!(
+        r["used_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["kind"] == "profile"
+                && u["id"] == "kids"
+                && u["field"] == "block"
+                && u["role"] == "block"
+                && u["name"] == "Kids"),
+        "{r}"
+    );
     assert_eq!(r["uses"][0]["id"], "mine");
     assert_eq!(r["uses"][0]["role"], "member");
     let (_, r) = get(&c, "/references?kind=profile&id=kids").await;
-    assert!(r["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == "client" && u["id"] == "tablet"), "{r}");
+    assert!(
+        r["used_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["kind"] == "client" && u["id"] == "tablet"),
+        "{r}"
+    );
     let (st, _) = get(&c, "/references?kind=bundle&id=nope").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
@@ -577,13 +767,16 @@ async fn references_and_impact_preview() {
             continue;
         }
         let refs = picket_core::config::refs::of(&m, kind, &id);
-        for i in picket_core::config::validate::new_errors(&before, &picket_core::config::validate::validate(&cut)) {
+        for i in
+            picket_core::config::validate::new_errors(&before, &picket_core::config::validate::validate(&cut))
+        {
             if !i.code.starts_with("unknown_") {
                 continue;
             }
             assert!(
-                refs.used_by.iter().any(|u| u.kind.as_str() == i.entity
-                    && (u.id == i.id || u.kind == K::Settings)),
+                refs.used_by
+                    .iter()
+                    .any(|u| u.kind.as_str() == i.entity && (u.id == i.id || u.kind == K::Settings)),
                 "{} {id}: {i:?} is not in used_by {:?}",
                 kind.as_str(),
                 refs.used_by
@@ -592,12 +785,22 @@ async fn references_and_impact_preview() {
     }
 
     // A refused write: what it would add, and nothing changed.
-    let (st, v) = send(&c, Method::POST, "/config/impact", json!({"kind": "bundle", "id": "b", "op": "delete"})).await;
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/config/impact",
+        json!({"kind": "bundle", "id": "b", "op": "delete"}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["accepted"], false, "{v}");
     assert_eq!(v["refusal"]["status"], 422);
     assert_eq!(v["issues"][0]["code"], "unknown_bundle", "{v}");
-    assert_eq!(get(&c, "/bundles/b").await.0, StatusCode::OK, "nothing was deleted");
+    assert_eq!(
+        get(&c, "/bundles/b").await.0,
+        StatusCode::OK,
+        "nothing was deleted"
+    );
     // An accepted one: who and what it reaches.
     let (st, v) = send(
         &c,
@@ -615,10 +818,23 @@ async fn references_and_impact_preview() {
     assert_eq!(v["affected"]["devices_seen"]["window_s"], 259200, "{v}");
     let (_, b) = get(&c, "/bundles/b").await;
     assert_eq!(b["feeds"][0]["feed"], "mine", "a preview changes nothing: {b}");
-    let (st, v) = send(&c, Method::POST, "/config/impact", json!({"kind": "settings", "op": "put",
-        "body": {"default_profile": "kids"}})).await;
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/config/impact",
+        json!({"kind": "settings", "op": "put",
+        "body": {"default_profile": "kids"}}),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert!(v["affected"]["profiles"].as_array().unwrap().iter().any(|p| p == "kids"), "{v}");
+    assert!(
+        v["affected"]["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "kids"),
+        "{v}"
+    );
     assert!(v["notes"][0].as_str().unwrap().contains("default"), "{v}");
 }
 
@@ -637,19 +853,34 @@ async fn an_edges_disk_limit_is_its_file_systems_size() {
     let limits = || async {
         let (_, chart) = get(
             &c,
-            &format!("/metrics?series=disk.data_dir.used,disk.ssd_dir.used&window=1h&edge={}", edge.id),
+            &format!(
+                "/metrics?series=disk.data_dir.used,disk.ssd_dir.used&window=1h&edge={}",
+                edge.id
+            ),
         )
         .await;
         chart["boundaries"]
             .as_array()
-            .map(|b| b.iter().filter(|x| x["kind"] == "limit").cloned().collect::<Vec<_>>())
+            .map(|b| {
+                b.iter()
+                    .filter(|x| x["kind"] == "limit")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default()
     };
     until("the heartbeat's limit", || async { !limits().await.is_empty() }).await;
     let b = limits().await;
     assert_eq!(b.len(), 1, "{b:?}");
-    assert_eq!((b[0]["series"].as_str(), b[0]["label"].as_str()), (Some("disk.data_dir.used"), Some("Disk size")));
-    assert_eq!(b[0]["value"].as_f64(), Some(10_000.0), "the size, not used plus free");
+    assert_eq!(
+        (b[0]["series"].as_str(), b[0]["label"].as_str()),
+        (Some("disk.data_dir.used"), Some("Disk size"))
+    );
+    assert_eq!(
+        b[0]["value"].as_f64(),
+        Some(10_000.0),
+        "the size, not used plus free"
+    );
 }
 
 /// A-10: what each format holds, which of a feed's settings act given its format and modes, and
@@ -659,8 +890,18 @@ async fn applicability_is_served() {
     let c = core().await;
     let (st, f) = get(&c, "/feed-formats").await;
     assert_eq!(st, StatusCode::OK, "{f}");
-    let hosts = f.as_array().unwrap().iter().find(|x| x["format"] == "hosts").unwrap();
-    assert!(f.as_array().unwrap().iter().all(|format| format["options"].as_array().unwrap().contains(&json!("strict_hostnames"))));
+    let hosts = f
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["format"] == "hosts")
+        .unwrap();
+    assert!(f.as_array().unwrap().iter().all(|format| {
+        format["options"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("strict_hostnames"))
+    }));
     assert_eq!(hosts["produces"], json!(["dns"]));
     assert_eq!(hosts["policy_options"], json!(["redirects"]));
     manual_feed(&c, "plainlist", json!({"format": "plain"})).await;
@@ -669,12 +910,21 @@ async fn applicability_is_served() {
     assert_eq!(a["format_options.domains_as"]["applies"], true, "{a}");
     assert_eq!(a["format_options.strict_hostnames"]["applies"], true);
     assert_eq!(a["rule_policy.browser_changes"]["applies"], false);
-    assert!(a["rule_policy.browser_changes"]["reason"].as_str().unwrap().contains("plain"), "{a}");
+    assert!(
+        a["rule_policy.browser_changes"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("plain"),
+        "{a}"
+    );
     assert_eq!(a["modes.browser"]["applies"], false);
     assert_eq!(a["modes.ip"]["applies"], true);
     manual_feed(&c, "ab", json!({"format": "adblock"})).await;
     let (_, s) = get(&c, "/feeds/ab/status").await;
-    assert_eq!(s["applicable"]["rule_policy.browser_changes"]["applies"], false, "browser rules are dropped by default: {s}");
+    assert_eq!(
+        s["applicable"]["rule_policy.browser_changes"]["applies"], false,
+        "browser rules are dropped by default: {s}"
+    );
     assert_eq!(s["applicable"]["rule_policy.redirects"]["applies"], true);
     let (_, doc) = get(&c, "/openapi.json").await;
     let b = &doc["components"]["schemas"]["BundleDef"]["properties"]["hot_max_mib"];
@@ -702,15 +952,29 @@ async fn a_record_says_its_context_and_explain_reads_its_head() {
     let (st, d) = get(&s.c, &format!("/logs/{id}")).await;
     assert_eq!(st, StatusCode::OK, "{d}");
     let cx = &d["context"];
-    assert_eq!(cx["profile_selection"], json!({"reason": "client_mac", "listener": "lan-dns", "client": "tablet"}));
+    assert_eq!(
+        cx["profile_selection"],
+        json!({"reason": "client_mac", "listener": "lan-dns", "client": "tablet"})
+    );
     assert_eq!(cx["policy"]["edge_config"], s.config.as_str(), "{cx}");
     assert_eq!(cx["policy"]["bundles"]["b1"]["head"], s.b1.as_str());
     assert!(cx["policy"]["bundles"]["b1"]["built_at"].is_string());
-    assert!(!cx["since"]["bundle_changed"].as_array().unwrap().iter().any(|b| b == "b1"), "{cx}");
+    assert!(
+        !cx["since"]["bundle_changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b == "b1"),
+        "{cx}"
+    );
     assert_eq!(cx["since"]["profile_changed"], false, "{cx}");
     assert_eq!(cx["since"]["complete"], true);
     let short = &s.b1[..16];
-    let (st, e) = get(&s.c, &format!("/bundles/b1/explain?name=ads.example&head={short}")).await;
+    let (st, e) = get(
+        &s.c,
+        &format!("/bundles/b1/explain?name=ads.example&head={short}"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{e}");
     assert_eq!(e["represents"]["kind"], "head");
     assert_eq!(e["represents"]["head"], s.b1.as_str());
@@ -720,7 +984,11 @@ async fn a_record_says_its_context_and_explain_reads_its_head() {
     assert_eq!(st, StatusCode::GONE, "{e}");
     assert_eq!(e["error"]["code"], "version_not_retained");
     // A shorter prefix could name any of several versions: refused, never a guess.
-    let (st, e) = get(&s.c, &format!("/bundles/b1/explain?name=ads.example&head={}", &s.b1[..15])).await;
+    let (st, e) = get(
+        &s.c,
+        &format!("/bundles/b1/explain?name=ads.example&head={}", &s.b1[..15]),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
 }
 
@@ -739,11 +1007,20 @@ async fn the_log_lists_what_a_trial_counted_and_totals_its_filters() {
     s.drain().await;
     let (st, v) = get(&s.c, "/logs?would_block=trial-b&profile=p1").await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let names: Vec<&str> = v["items"].as_array().unwrap().iter().filter_map(|r| r["qname"].as_str()).collect();
+    let names: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["qname"].as_str())
+        .collect();
     assert_eq!(names, vec!["trial.example"], "{v}");
     let (st, t) = get(&s.c, "/logs/totals?would_block=trial-b&profile=p1").await;
     assert_eq!(st, StatusCode::OK, "{t}");
-    assert_eq!((t["total"].as_u64(), t["by_decision"]["allow"].as_u64()), (Some(1), Some(1)), "{t}");
+    assert_eq!(
+        (t["total"].as_u64(), t["by_decision"]["allow"].as_u64()),
+        (Some(1), Some(1)),
+        "{t}"
+    );
     let (_, t) = get(&s.c, "/logs/totals").await;
     assert_eq!(t["total"], 3, "{t}");
     assert_eq!(t["by_decision"]["block"], 1);
@@ -764,7 +1041,12 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
     let s = common::logs::Setup::new(None).await;
     let now = jiff::Timestamp::now();
     let mut lines = Vec::new();
-    for (seq, name) in [(1, "ads.example"), (2, "tracker.example"), (3, "x.ads.example"), (4, "y.ads.example")] {
+    for (seq, name) in [
+        (1, "ads.example"),
+        (2, "tracker.example"),
+        (3, "x.ads.example"),
+        (4, "y.ads.example"),
+    ] {
         let mut b = s.block("b1", seq, now, name, "ads.example");
         b["reason"]["block_id"] = json!(format!("blk{seq}"));
         lines.push(b);
@@ -808,9 +1090,17 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
     )
     .await;
     let (st, v) = grant(id_of("ok.example"), 600).await;
-    assert_eq!((st, v["error"]["code"].clone()), (StatusCode::CONFLICT, json!("not_a_block")), "{v}");
+    assert_eq!(
+        (st, v["error"]["code"].clone()),
+        (StatusCode::CONFLICT, json!("not_a_block")),
+        "{v}"
+    );
     let (st, v) = grant(id_of("ads.example"), 7200).await;
-    assert_eq!((st, v["error"]["code"].clone()), (StatusCode::CONFLICT, json!("too_long")), "{v}");
+    assert_eq!(
+        (st, v["error"]["code"].clone()),
+        (StatusCode::CONFLICT, json!("too_long")),
+        "{v}"
+    );
     let (st, _) = grant(id_of("ads.example"), 30).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     let (st, v) = grant(id_of("ads.example"), 600).await;
@@ -826,7 +1116,10 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
     assert!(g1.starts_with("g-") && g1.len() == 14, "{g1}");
     // Asked again: the same grant.
     let (_, v) = grant(id_of("ads.example"), 600).await;
-    assert_eq!((v["created"].clone(), v["grant"]["id"].clone()), (json!(false), json!(g1)));
+    assert_eq!(
+        (v["created"].clone(), v["grant"]["id"].clone()),
+        (json!(false), json!(g1))
+    );
     // The edge's object lists it.
     let c = &s.c;
     let edge = s.edge.id.clone();
@@ -852,7 +1145,10 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
             .map(|a| a.iter().map(|g| g["id"].as_str().unwrap().to_string()).collect())
             .unwrap_or_default()
     };
-    until("the grant listed", || async { listed(&object().await) == vec![g1.clone()] }).await;
+    until("the grant listed", || async {
+        listed(&object().await) == vec![g1.clone()]
+    })
+    .await;
     let o = object().await;
     assert_eq!(o["requests"]["granted_allows"][0]["target"], "ads.example");
     assert_eq!(o["requests"]["granted_allows"][0]["profile"], "p1");
@@ -881,26 +1177,46 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
     assert_eq!(state(g1.clone()).await["state"], "made");
     assert_eq!(state(g2.clone()).await["refusal"], "max_active");
     assert!(state(g1.clone()).await["reported_at"].is_string());
-    until("the object lists none", || async { listed(&object().await).is_empty() }).await;
+    until("the object lists none", || async {
+        listed(&object().await).is_empty()
+    })
+    .await;
     // A grant the edge reports by its allow record alone.
     let (_, v) = grant(id_of("x.ads.example"), 600).await;
     let g3 = v["grant"]["id"].as_str().unwrap().to_string();
-    let exp = picket_api::time::format_micros(&(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10)));
-    s.post(vec![json!({"t": "allow", "ts": common::logs::ts(jiff::Timestamp::now()), "boot": "b1", "seq": 6,
+    let exp =
+        picket_api::time::format_micros(&(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10)));
+    s.post(vec![
+        json!({"t": "allow", "ts": common::logs::ts(jiff::Timestamp::now()), "boot": "b1", "seq": 6,
         "action": "created", "allow_id": g3, "source_addr": "192.0.2.10", "device": "tablet", "kind": "dns",
-        "target": "x.ads.example", "expires_at": exp, "via": "core"})])
-        .await;
-    until("made by its record", || async { state(g3.clone()).await["state"] == "made" }).await;
+        "target": "x.ads.example", "expires_at": exp, "via": "core"}),
+    ])
+    .await;
+    until("made by its record", || async {
+        state(g3.clone()).await["state"] == "made"
+    })
+    .await;
     let (_, ta) = get(c, "/temp-allows?state=active").await;
-    assert!(ta["items"].as_array().unwrap().iter().any(|a| a["allow_id"] == g3.as_str()), "{ta}");
+    assert!(
+        ta["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["allow_id"] == g3.as_str()),
+        "{ta}"
+    );
     // A grant revoked before the edge reports it: off the list, onto the revoke list.
     let (_, v) = grant(id_of("y.ads.example"), 600).await;
     let g4 = v["grant"]["id"].as_str().unwrap().to_string();
-    let r = ui(c, Method::POST, &format!("/edges/{}/allows/{g4}/revoke", s.edge.id))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
+    let r = ui(
+        c,
+        Method::POST,
+        &format!("/edges/{}/allows/{g4}/revoke", s.edge.id),
+    )
+    .json(&json!({}))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(state(g4.clone()).await["state"], "revoked");
     until("revoked, not granted", || async {
@@ -929,7 +1245,10 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
     b["reason"]["block_id"] = json!("blk1");
     s.post(vec![b]).await;
     let (_, logs) = get(c, "/logs?profile=p1&limit=10").await;
-    let record = logs["items"][0]["id"].as_str().expect("the block's record").to_string();
+    let record = logs["items"][0]["id"]
+        .as_str()
+        .expect("the block's record")
+        .to_string();
     let bypass = |max: &str| {
         json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["trial-b"],
                "ttl": {"min": 30, "max": 120}, "temporary_allows": {"self_service": true, "max_duration": max}})
@@ -941,11 +1260,16 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let g = r.json::<Value>().await.unwrap()["grant"]["id"].as_str().unwrap().to_string();
+    let g = r.json::<Value>().await.unwrap()["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let object = || async {
         let cur = c.state.edges.publisher.current(&edge).unwrap().id.clone();
         let body: String = s
-            .scalar_core(&format!("SELECT body_json FROM edge_manifests WHERE manifest_id = '{cur}'"))
+            .scalar_core(&format!(
+                "SELECT body_json FROM edge_manifests WHERE manifest_id = '{cur}'"
+            ))
             .await;
         (cur, serde_json::from_str::<Value>(&body).unwrap())
     };
@@ -958,7 +1282,10 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let request_id = r.json::<Value>().await.unwrap()["request_id"].as_str().unwrap().to_string();
+    let request_id = r.json::<Value>().await.unwrap()["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     until("revoked, not granted", || async {
         let (_, o) = object().await;
         listed(&o) == 0 && o["requests"]["revoked_allows"]["allows"] == json!([g.clone()])
@@ -979,14 +1306,27 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
     // wall clock steps: UI sessions and timers run on the monotonic one.
     time.step_wall(jiff::SignedDuration::from_hours(73));
     common::logs::run_retention(c).await;
-    assert_eq!(s.scalar_core::<i64>("SELECT count(*) FROM temp_allows").await, 0, "the revoke's row went");
-    assert_eq!(s.scalar_core::<i64>("SELECT count(*) FROM edge_grants").await, 1, "the grant is kept");
+    assert_eq!(
+        s.scalar_core::<i64>("SELECT count(*) FROM temp_allows").await,
+        0,
+        "the revoke's row went"
+    );
+    assert_eq!(
+        s.scalar_core::<i64>("SELECT count(*) FROM edge_grants").await,
+        1,
+        "the grant is kept"
+    );
     // A change re-renders the edge's object: the grant stays off it.
     let (before, _) = object().await;
     common::bundles::put_entity(c, "profiles", "p1", bypass("6d")).await;
     until("the object re-rendered", || async { object().await.0 != before }).await;
     let (_, o) = object().await;
-    assert_eq!(listed(&o), 0, "a revoked grant never comes back: {}", o["requests"]["granted_allows"]);
+    assert_eq!(
+        listed(&o),
+        0,
+        "a revoked grant never comes back: {}",
+        o["requests"]["granted_allows"]
+    );
     let (_, v) = get(c, &format!("/allow-grants?edge={edge}")).await;
     assert_eq!(v["items"][0]["id"], g.as_str(), "{v}");
     assert_eq!(v["items"][0]["state"], "revoked", "{v}");
@@ -1095,7 +1435,11 @@ async fn host_swap_series_have_host_scope_and_split_backings() {
     hb2["host"] = json!({"mem_total": 1_000_000_000u64});
     common::edge::send(&mut ws2, json!({"type": "heartbeat", "data": hb2})).await;
     until("legacy heartbeat stored", || async {
-        let (_, ch) = get(&c, &format!("/metrics?series=host_mem_size&window=1h&edge={}", older.id)).await;
+        let (_, ch) = get(
+            &c,
+            &format!("/metrics?series=host_mem_size&window=1h&edge={}", older.id),
+        )
+        .await;
         ch["series"].as_array().is_some_and(|s| !s.is_empty())
     })
     .await;

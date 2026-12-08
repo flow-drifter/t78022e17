@@ -289,7 +289,11 @@ async fn a_routine_build_of_a_large_address_feed_writes_a_bounded_amount() {
     save(&c, "ips", &(0..n).map(addr).collect::<String>()).await;
     build(&c, "addr").await.unwrap();
     let first = key_files(&c, "addr").await;
-    let runs = first.iter().find(|f| f.kind == "runs").expect("a run file").clone();
+    let runs = first
+        .iter()
+        .find(|f| f.kind == "runs")
+        .expect("a run file")
+        .clone();
     assert_eq!(runs.records, n as u64, "one run per address");
 
     // A routine run: fifty addresses go, fifty come.
@@ -449,7 +453,11 @@ async fn heads_hint_what_the_edge_builds_at_boundary_sizes() {
     save(&c, "ipf", "10.0.0.0/8\n2001:db8::/32\n").await;
     let mut heads = vec![build(&c, "hint").await.unwrap()];
     let steps: [(String, &str, &str); 4] = [
-        (names(0..21), "||c0.example^\n||c1.example^\n||c2.example^\n", "10.0.0.0/8\n2001:db8::/32\n"),
+        (
+            names(0..21),
+            "||c0.example^\n||c1.example^\n||c2.example^\n",
+            "10.0.0.0/8\n2001:db8::/32\n",
+        ),
         (names(2..28), "||c1.example^\n", "10.0.0.0/9\n2001:db8::/33\n"),
         (
             format!("{}||h0.example^$important\n", names(4..28)),
@@ -477,7 +485,11 @@ fn answer_orders(c: &Core, head: &picket_bundle::Head) -> Vec<String> {
         match v {
             Value::Object(m) => {
                 if m.get("dnsrewrite").is_some_and(|d| !d.is_null()) {
-                    out.push(format!("{} {}", m["dnsrewrite"], m.get("order").unwrap_or(&Value::Null)));
+                    out.push(format!(
+                        "{} {}",
+                        m["dnsrewrite"],
+                        m.get("order").unwrap_or(&Value::Null)
+                    ));
                 }
                 m.values().for_each(|x| walk(x, out));
             }
@@ -534,14 +546,30 @@ async fn overrides_and_answers_follow_the_reference_across_builds() {
     // 1. A fresh build.
     save(&c, "ovf", &rules("", "", "1.2.3.4")).await;
     let h1 = check(&build(&c, "ov").await.unwrap());
-    assert_eq!(layer_fields(&h1), layer_fields(&reference_head(&c, "ov").await), "fresh");
+    assert_eq!(
+        layer_fields(&h1),
+        layer_fields(&reference_head(&c, "ov").await),
+        "fresh"
+    );
     assert!(h1.has_answers);
     assert!(h1.overrides.is_some());
     let (_, st) = get(&c, "/bundles/ov/status").await;
     assert_eq!(st["stats"]["exact_rewrite_order"], true, "{st}");
-    assert_eq!(st["stats"]["overrides_bytes"], h1.overrides.as_ref().unwrap().ram, "{st}");
+    assert_eq!(
+        st["stats"]["overrides_bytes"],
+        h1.overrides.as_ref().unwrap().ram,
+        "{st}"
+    );
     // 2. Block-only edits, between the rewrites too.
-    save(&c, "ovf", &format!("||first.example^\n{}", rules("||b1.example^\n||b2.example^\n", "", "1.2.3.4"))).await;
+    save(
+        &c,
+        "ovf",
+        &format!(
+            "||first.example^\n{}",
+            rules("||b1.example^\n||b2.example^\n", "", "1.2.3.4")
+        ),
+    )
+    .await;
     let h2 = check(&build(&c, "ov").await.unwrap());
     assert_eq!(layer_fields(&h2), layer_fields(&h1), "a block-only edit");
     assert_eq!(answer_orders(&c, &h2), answer_orders(&c, &h1));
@@ -549,17 +577,35 @@ async fn overrides_and_answers_follow_the_reference_across_builds() {
     let (_, st) = get(&c, "/bundles/ov/status").await;
     assert_eq!(st["stats"]["mode"], "incremental", "{st}");
     // 3. An allow edit: only the overrides move.
-    save(&c, "ovf", &rules("||b1.example^\n", "@@||ok2.example^\n", "1.2.3.4")).await;
+    save(
+        &c,
+        "ovf",
+        &rules("||b1.example^\n", "@@||ok2.example^\n", "1.2.3.4"),
+    )
+    .await;
     let h3 = check(&build(&c, "ov").await.unwrap());
     assert_ne!(h3.overrides, h1.overrides);
     assert_eq!(h3.answers_digest, h1.answers_digest);
-    assert_eq!(layer_fields(&h3), layer_fields(&reference_head(&c, "ov").await), "an allow edit");
+    assert_eq!(
+        layer_fields(&h3),
+        layer_fields(&reference_head(&c, "ov").await),
+        "an allow edit"
+    );
     // 4. An answer edit: only the digest moves.
-    save(&c, "ovf", &rules("||b1.example^\n", "@@||ok2.example^\n", "1.2.3.5")).await;
+    save(
+        &c,
+        "ovf",
+        &rules("||b1.example^\n", "@@||ok2.example^\n", "1.2.3.5"),
+    )
+    .await;
     let h4 = check(&build(&c, "ov").await.unwrap());
     assert_eq!(h4.overrides, h3.overrides);
     assert_ne!(h4.answers_digest, h3.answers_digest);
-    assert_eq!(layer_fields(&h4), layer_fields(&reference_head(&c, "ov").await), "an answer edit");
+    assert_eq!(
+        layer_fields(&h4),
+        layer_fields(&reference_head(&c, "ov").await),
+        "an answer edit"
+    );
     // 5. Without its side index the next build is a fresh one, with the same result.
     c.state
         .db
@@ -572,7 +618,12 @@ async fn overrides_and_answers_follow_the_reference_across_builds() {
         })
         .await
         .unwrap();
-    save(&c, "ovf", &rules("||b3.example^\n", "@@||ok2.example^\n", "1.2.3.5")).await;
+    save(
+        &c,
+        "ovf",
+        &rules("||b3.example^\n", "@@||ok2.example^\n", "1.2.3.5"),
+    )
+    .await;
     let h5 = check(&build(&c, "ov").await.unwrap());
     let (_, st) = get(&c, "/bundles/ov/status").await;
     assert_eq!(st["stats"]["mode"], "fresh", "{st}");
@@ -587,7 +638,11 @@ async fn overrides_and_answers_follow_the_reference_across_builds() {
     let h6 = check(&build(&c, "ov").await.unwrap());
     assert!(!h6.has_answers);
     assert!(h6.overrides.is_some());
-    assert_eq!(layer_fields(&h6), layer_fields(&reference_head(&c, "ov").await), "no answer");
+    assert_eq!(
+        layer_fields(&h6),
+        layer_fields(&reference_head(&c, "ov").await),
+        "no answer"
+    );
 }
 
 /// #153 step 5 review, 2: a block bundle with more allow keys than an overlay holds (1 Mi, the cap
@@ -629,7 +684,9 @@ async fn allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warnin
     // An edge's layer loads it, its ram as the head says.
     let part = {
         use picket_bundle::compile::BlobSource;
-        let bytes = DirBlobs(c.dir.path().to_path_buf()).blob(&o.blob).expect("overrides.bin");
+        let bytes = DirBlobs(c.dir.path().to_path_buf())
+            .blob(&o.blob)
+            .expect("overrides.bin");
         picket_bundle::overrides::OverridesPart::load_within(
             std::sync::Arc::from(h.as_str()),
             o,
@@ -686,9 +743,13 @@ async fn the_same_inputs_give_byte_identical_outputs() {
     save(&c, "df", &text).await;
     build(&c, "det").await.unwrap();
     // Two builds from scratch over the same entries.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det", None).await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det", None)
+        .await
+        .unwrap();
     let h1 = build(&c, "det").await.unwrap();
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det", None).await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det", None)
+        .await
+        .unwrap();
     let h2 = build(&c, "det").await.unwrap();
     assert_eq!(h1, h2, "byte-identical heads");
     let (_, _, head) = load(&c, &h1);
@@ -753,7 +814,9 @@ impl SplitMix {
 /// names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fresh_builds_continue_the_shard_numbering() {
-    use NumberingStep::{ColdEmptied, ColdRefilled, DamagedChanged, DamagedColdRefilled, DamagedSame, Retired, Routine};
+    use NumberingStep::{
+        ColdEmptied, ColdRefilled, DamagedChanged, DamagedColdRefilled, DamagedSame, Retired, Routine,
+    };
     use picket_bundle::shard_dir::ShardEntry;
     let c = core().await;
     manual_feed(&c, "nh", json!({})).await;
@@ -836,12 +899,18 @@ async fn fresh_builds_continue_the_shard_numbering() {
                 id = build(&c, "num").await.unwrap();
             }
             ColdEmptied | ColdRefilled => {
-                text[1] = if step == ColdEmptied { String::new() } else { rng.feed("c") };
+                text[1] = if step == ColdEmptied {
+                    String::new()
+                } else {
+                    rng.feed("c")
+                };
                 save(&c, "nc", &text[1]).await;
                 id = build(&c, "num").await.unwrap();
             }
             Retired => {
-                picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "num", None).await.unwrap();
+                picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "num", None)
+                    .await
+                    .unwrap();
                 id = build(&c, "num").await.unwrap();
             }
             DamagedSame | DamagedChanged | DamagedColdRefilled => {
@@ -872,7 +941,10 @@ async fn fresh_builds_continue_the_shard_numbering() {
                     matches!(e, picket_core::compiler::BuildEvent::Built { .. }),
                     "{what}: {e:?}"
                 );
-                assert!(!reg.is_damaged("num"), "{what}: the fresh build made the set whole");
+                assert!(
+                    !reg.is_damaged("num"),
+                    "{what}: the fresh build made the set whole"
+                );
                 id = settle(&c, "num").await.unwrap();
             }
         }
@@ -880,13 +952,22 @@ async fn fresh_builds_continue_the_shard_numbering() {
         match step {
             ColdEmptied => assert!(head.cold_shard_dir.is_empty(), "{what}: no cold part"),
             ColdRefilled | DamagedColdRefilled => {
-                assert!(prev.cold_shard_dir.is_empty() && !head.cold_shard_dir.is_empty(), "{what}")
+                assert!(
+                    prev.cold_shard_dir.is_empty() && !head.cold_shard_dir.is_empty(),
+                    "{what}"
+                )
             }
             _ => {}
         }
         if matches!(step, DamagedSame | Retired) {
-            assert_eq!(head.shard_dir, prev.shard_dir, "{what}: the same revision keeps its hot directory");
-            assert_eq!(head.cold_shard_dir, prev.cold_shard_dir, "{what}: and its cold one");
+            assert_eq!(
+                head.shard_dir, prev.shard_dir,
+                "{what}: the same revision keeps its hot directory"
+            );
+            assert_eq!(
+                head.cold_shard_dir, prev.cold_shard_dir,
+                "{what}: and its cold one"
+            );
             assert_eq!(
                 (head.next_shard, head.next_cold_shard),
                 (prev.next_shard, prev.next_cold_shard),
@@ -894,7 +975,10 @@ async fn fresh_builds_continue_the_shard_numbering() {
             );
             // Every shard a new base: the same number and keys, no deltas, a seq past the
             // previous head's (seqs start again without one).
-            for (new, old) in [(&head.shards, &prev.shards), (&head.cold_shards, &prev.cold_shards)] {
+            for (new, old) in [
+                (&head.shards, &prev.shards),
+                (&head.cold_shards, &prev.cold_shards),
+            ] {
                 assert_eq!(new.len(), old.len(), "{what}");
                 for (n, o) in new.iter().zip(old.iter()) {
                     assert_eq!((n.shard, &n.checksum), (o.shard, &o.checksum), "{what}");
@@ -909,11 +993,25 @@ async fn fresh_builds_continue_the_shard_numbering() {
         assert!(head.next_shard >= prev.next_shard, "{what}");
         assert!(head.next_cold_shard >= prev.next_cold_shard, "{what}");
         let before = hot.len() + cold.len();
-        check(&mut hot, &head.shard_dir, prev.next_shard, &format!("{what}, hot"));
-        check(&mut cold, &head.cold_shard_dir, prev.next_cold_shard, &format!("{what}, cold"));
+        check(
+            &mut hot,
+            &head.shard_dir,
+            prev.next_shard,
+            &format!("{what}, hot"),
+        );
+        check(
+            &mut cold,
+            &head.cold_shard_dir,
+            prev.next_cold_shard,
+            &format!("{what}, cold"),
+        );
         if matches!(step, DamagedChanged | DamagedColdRefilled) {
             taken += hot.len() + cold.len() - before;
-            kept += head.shard_dir.iter().filter(|e| prev.shard_dir.contains(e)).count()
+            kept += head
+                .shard_dir
+                .iter()
+                .filter(|e| prev.shard_dir.contains(e))
+                .count()
                 + head
                     .cold_shard_dir
                     .iter()
@@ -924,7 +1022,11 @@ async fn fresh_builds_continue_the_shard_numbering() {
         for (f, p) in ["h", "c"].into_iter().enumerate() {
             for i in 0..=48 {
                 let n = format!("{p}{i}.num.test");
-                let want = if text[f].contains(&format!("||{n}^\n")) { "block" } else { "none" };
+                let want = if text[f].contains(&format!("||{n}^\n")) {
+                    "block"
+                } else {
+                    "none"
+                };
                 assert_eq!(decide(&b, &pages, &Q::name(&n)), want, "{what}: {n}");
             }
         }
@@ -961,9 +1063,12 @@ async fn a_build_stopped_part_way_is_rebuilt_at_start() {
     // so the bundle is new again.
     settle(&c, "rb").await;
     let reference_head = build_row(&c, "rb").await.unwrap().1.unwrap();
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb", None).await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb", None)
+        .await
+        .unwrap();
     // Drive a build by hand into its key pass and stop it there.
-    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "rb");
+    let mut job =
+        picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "rb");
     for _ in 0..8 {
         job.step().await.unwrap();
     }
@@ -976,7 +1081,9 @@ async fn a_build_stopped_part_way_is_rebuilt_at_start() {
         "nothing was published"
     );
     // Start-time recovery.
-    let n = picket_core::compiler::recover(&picket_core::compiler::BuildCx::of(&c.state)).await.unwrap();
+    let n = picket_core::compiler::recover(&picket_core::compiler::BuildCx::of(&c.state))
+        .await
+        .unwrap();
     assert!(n >= 1);
     let head = settle(&c, "rb").await.unwrap();
     assert_eq!(
@@ -1126,7 +1233,9 @@ async fn the_scan_after_a_skipped_one_meets_every_key() {
         .collect();
     save(&c, "sb", &format!("{many}@@/^zz1\\.example$/\n")).await;
     build(&c, "sk1").await.unwrap();
-    let (state, _) = alert(&c, "bundle_guardrail:sk1:cancel_scan").await.expect("skipped");
+    let (state, _) = alert(&c, "bundle_guardrail:sk1:cancel_scan")
+        .await
+        .expect("skipped");
     assert_eq!(state, "open");
     assert!(cancellations(&c, "sk1").await.is_empty());
     // The keyed exceptions leave; the pattern and the key it cancels don't change.
@@ -1166,7 +1275,11 @@ async fn exception_patterns_meet_every_key_of_other_feeds() {
     assert_eq!(w["proven"], true, "{w}");
     assert_eq!(w["exhaustive"], true, "{w}");
     assert_eq!(w["cancelled"], 1, "{w}");
-    assert!(alert(&c, "bundle_guardrail:pk1:cancel_scan_incomplete").await.is_none());
+    assert!(
+        alert(&c, "bundle_guardrail:pk1:cancel_scan_incomplete")
+            .await
+            .is_none()
+    );
 
     // An exception pattern added when the block it cancels is unchanged (an incremental build
     // whose changed keys don't include it), after more than a chunk of other cancellers; and a
@@ -1178,7 +1291,11 @@ async fn exception_patterns_meet_every_key_of_other_feeds() {
     let found = cancellations(&c, "pk1").await;
     assert_eq!(found.len(), 3, "{:?}", found.keys());
     let w = &found["@@/^k0007\\.example$/"].details;
-    assert_eq!((w["proven"].clone(), w["cancelled"].clone()), (json!(true), json!(1)), "{w}");
+    assert_eq!(
+        (w["proven"].clone(), w["cancelled"].clone()),
+        (json!(true), json!(1)),
+        "{w}"
+    );
     assert_eq!(w["sample"], json!(["||k0007.example^ (pa)"]));
     assert_eq!(found["@@||k0011.example^|"].details["cancelled"], 1);
 
@@ -1190,8 +1307,16 @@ async fn exception_patterns_meet_every_key_of_other_feeds() {
     assert_eq!(found.len(), 4, "{:?}", found.keys());
     assert!(found.values().all(|a| a.count == 1), "{found:?}");
     let w = &found["@@/^k0013\\.example$/"].details;
-    assert_eq!((w["exhaustive"].clone(), w["cancelled"].clone()), (json!(true), json!(1)), "{w}");
-    assert!(alert(&c, "bundle_guardrail:pk1:cancel_scan_incomplete").await.is_none());
+    assert_eq!(
+        (w["exhaustive"].clone(), w["cancelled"].clone()),
+        (json!(true), json!(1)),
+        "{w}"
+    );
+    assert!(
+        alert(&c, "bundle_guardrail:pk1:cancel_scan_incomplete")
+            .await
+            .is_none()
+    );
 }
 
 /// #87: candidates the scan cuts show as an incomplete scan, never as a complete count, and the
@@ -1227,7 +1352,9 @@ async fn a_cut_scan_says_so_and_resolves_when_complete() {
     save(&c, "qb", "@@||elsewhere.test^\n").await;
     build(&c, "qk1").await.unwrap();
     assert!(cancellations(&c, "qk1").await.is_empty());
-    let (state, _) = alert(&c, "bundle_guardrail:qk1:cancel_scan_incomplete").await.unwrap();
+    let (state, _) = alert(&c, "bundle_guardrail:qk1:cancel_scan_incomplete")
+        .await
+        .unwrap();
     assert_eq!(state, "resolved");
     // A `$badfilter` rule meets only its own key: the keys below it aren't read, nor cut.
     save(&c, "qa", &format!("{blocks}||example.org^\n")).await;
@@ -1237,7 +1364,9 @@ async fn a_cut_scan_says_so_and_resolves_when_complete() {
     let w = &found["||example.org^$badfilter"];
     assert_eq!(w.details["exhaustive"], true, "{}", w.details);
     assert_eq!(w.details["cancelled"], 1, "{}", w.details);
-    let (state, _) = alert(&c, "bundle_guardrail:qk1:cancel_scan_incomplete").await.unwrap();
+    let (state, _) = alert(&c, "bundle_guardrail:qk1:cancel_scan_incomplete")
+        .await
+        .unwrap();
     assert_eq!(state, "resolved");
 }
 
@@ -1311,7 +1440,11 @@ async fn broad_severities(c: &Core, bundle: &str) -> BTreeMap<String, (String, u
             (
                 a.details["rule"].as_str().unwrap().to_string(),
                 (
-                    serde_json::to_value(a.severity).unwrap().as_str().unwrap().to_string(),
+                    serde_json::to_value(a.severity)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
                     a.count as u64,
                 ),
             )
@@ -1354,7 +1487,11 @@ async fn scoped_manual_broad_blocks_are_warnings() {
         rules
             .iter()
             .map(|r| {
-                let sev = if warning.contains(r) { "warning" } else { "critical" };
+                let sev = if warning.contains(r) {
+                    "warning"
+                } else {
+                    "critical"
+                };
                 (r.to_string(), sev.to_string())
             })
             .collect()
@@ -1437,17 +1574,17 @@ async fn scoped_manual_broad_blocks_are_warnings() {
     build(&c, "sb").await.unwrap();
     let now = broad_severities(&c, "sb").await;
     assert_eq!(severities(now.clone()), expected(&every));
-    assert!(now.values().all(|(_, n)| *n == 1), "unchanged rules count nothing: {now:?}");
+    assert!(
+        now.values().all(|(_, n)| *n == 1),
+        "unchanged rules count nothing: {now:?}"
+    );
     let (a, history, _) = {
         let a = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
         c.state.alerts.get(a.id).await.unwrap()
     };
     assert_eq!(a.count, 1);
     assert!(a.title.contains("selected audience"), "{}", a.title);
-    assert!(
-        history.iter().any(|h| h.change == "reclassified"),
-        "{history:?}"
-    );
+    assert!(history.iter().any(|h| h.change == "reclassified"), "{history:?}");
     assert_eq!(
         open_alerts(&c, "broad_block", "sb")
             .await
@@ -1457,7 +1594,11 @@ async fn scoped_manual_broad_blocks_are_warnings() {
         1
     );
     // The scoped rule leaves its feed: its finding resolves; the rest stand.
-    let left: Vec<&str> = all_a.iter().copied().filter(|r| *r != "$client=kids-tablet").collect();
+    let left: Vec<&str> = all_a
+        .iter()
+        .copied()
+        .filter(|r| *r != "$client=kids-tablet")
+        .collect();
     save(&c, "sa", &format!("||ads.example^\n{}\n", left.join("\n"))).await;
     build(&c, "sb").await.unwrap();
     assert_eq!(
@@ -1642,20 +1783,21 @@ async fn versions_reach_edge_configs_within_budgets() {
         "id": "with-lookup", "name": "With lookup", "lookup_providers": [{"provider": "lp", "timing": "before_answer"}]
     })).await;
     let mut signals = common::wait::Signals::of(&c.state);
-    signals.until("the verdict directory", || async {
-        c.state
-            .db
-            .read(|db| {
-                Ok::<_, anyhow::Error>(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM verdict_set_state WHERE provider_id = 'lp')",
-                    [],
-                    |row| row.get(0),
-                )?)
-            })
-            .await
-            .unwrap()
-    })
-    .await;
+    signals
+        .until("the verdict directory", || async {
+            c.state
+                .db
+                .read(|db| {
+                    Ok::<_, anyhow::Error>(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM verdict_set_state WHERE provider_id = 'lp')",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        })
+        .await;
     let directory_alert = format!("bundle_over_budget:{}:verdict:directories", edge.id);
     let mut edge_def = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
     let initial_budget = edge_def["bundle_budget_mib"].as_u64().unwrap();
@@ -1830,7 +1972,10 @@ async fn intelligent_tiering_ranks_and_moves_keys() {
     settle(&c, "tier").await;
     let parts = || async {
         let rows = c.state.keys.head_rows("tier").unwrap();
-        let cold = rows.iter().filter(|r| r.1 == picket_rules::compile::Part::Cold).count() as i64;
+        let cold = rows
+            .iter()
+            .filter(|r| r.1 == picket_rules::compile::Part::Cold)
+            .count() as i64;
         (rows.len() as i64 - cold, cold)
     };
     let per = picket_core::compiler::tier::HOT_BYTES_PER_KEY as i64;
@@ -1889,7 +2034,12 @@ fn psl_key(bundle: &str, feed: &str) -> String {
 
 /// The alert under `key`.
 async fn alert_of(c: &Core, key: &str) -> picket_core::alerts::Alert {
-    c.state.alerts.get_by_key(key).await.unwrap().unwrap_or_else(|| panic!("no alert {key}"))
+    c.state
+        .alerts
+        .get_by_key(key)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no alert {key}"))
 }
 
 fn is_open(a: &picket_core::alerts::Alert) -> bool {
@@ -1909,8 +2059,26 @@ async fn resolve_by_hand(c: &Core, key: &str) {
 
 /// Twenty public suffixes below the top level, sorted.
 const SUFFIXES: [&str; 20] = [
-    "ac.uk", "co.jp", "co.nz", "co.uk", "com.au", "com.br", "edu.au", "gov.uk", "ltd.uk", "me.uk",
-    "ne.jp", "net.au", "net.br", "net.nz", "or.jp", "org.au", "org.nz", "org.uk", "plc.uk", "police.uk",
+    "ac.uk",
+    "co.jp",
+    "co.nz",
+    "co.uk",
+    "com.au",
+    "com.br",
+    "edu.au",
+    "gov.uk",
+    "ltd.uk",
+    "me.uk",
+    "ne.jp",
+    "net.au",
+    "net.br",
+    "net.nz",
+    "or.jp",
+    "org.au",
+    "org.nz",
+    "org.uk",
+    "plc.uk",
+    "police.uk",
 ];
 
 fn psl_rules(suffixes: &[&str], extra: &str) -> String {
@@ -1936,9 +2104,20 @@ async fn public_suffix_warnings_are_grouped_per_bundle_and_feed() {
         json!({"id": "p1", "name": "p1", "feeds": [{"feed": "pa"}, {"feed": "pb"}]}),
     )
     .await;
-    put_entity(&c, "bundles", "p2", json!({"id": "p2", "name": "p2", "feeds": [{"feed": "pa"}]})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "p2",
+        json!({"id": "p2", "name": "p2", "feeds": [{"feed": "pa"}]}),
+    )
+    .await;
     // co.uk twice: two rules, one suffix.
-    save(&c, "pa", &psl_rules(&SUFFIXES, "||co.uk^$important\n||fine.example^\n")).await;
+    save(
+        &c,
+        "pa",
+        &psl_rules(&SUFFIXES, "||co.uk^$important\n||fine.example^\n"),
+    )
+    .await;
     save(&c, "pb", "||com.au^\n").await;
     build(&c, "p1").await.unwrap();
     build(&c, "p2").await.unwrap();
@@ -1973,12 +2152,21 @@ async fn public_suffix_warnings_are_grouped_per_bundle_and_feed() {
     let items = page["items"].as_array().unwrap();
     assert_eq!(items.len(), 15);
     let co = items.iter().find(|i| i["suffix"] == "co.uk").unwrap();
-    let mut rules: Vec<&str> = co["rules"].as_array().unwrap().iter().map(|r| r["rule"].as_str().unwrap()).collect();
+    let mut rules: Vec<&str> = co["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["rule"].as_str().unwrap())
+        .collect();
     rules.sort_unstable();
     assert_eq!(rules, ["||co.uk^", "||co.uk^$important"]);
     assert!(co["rules"][0]["line"].as_i64().unwrap() > 0);
     let cursor = page["next_cursor"].as_str().unwrap();
-    let (_, page2) = get(&c, &format!("/bundles/p1/public-suffixes?feed=pa&limit=15&cursor={cursor}")).await;
+    let (_, page2) = get(
+        &c,
+        &format!("/bundles/p1/public-suffixes?feed=pa&limit=15&cursor={cursor}"),
+    )
+    .await;
     assert_eq!(page2["items"].as_array().unwrap().len(), 5);
     assert!(page2["next_cursor"].is_null());
     let (_, all) = get(&c, "/bundles/p1/public-suffixes").await;
@@ -1987,7 +2175,12 @@ async fn public_suffix_warnings_are_grouped_per_bundle_and_feed() {
 
     // A suffix leaves: the summary follows, no new occurrence.
     let fewer: Vec<&str> = SUFFIXES.iter().copied().filter(|s| *s != "police.uk").collect();
-    save(&c, "pa", &psl_rules(&fewer, "||co.uk^$important\n||fine.example^\n")).await;
+    save(
+        &c,
+        "pa",
+        &psl_rules(&fewer, "||co.uk^$important\n||fine.example^\n"),
+    )
+    .await;
     build(&c, "p1").await.unwrap();
     let a = alert_of(&c, &psl_key("p1", "pa")).await;
     assert!(is_open(&a));
@@ -1996,13 +2189,29 @@ async fn public_suffix_warnings_are_grouped_per_bundle_and_feed() {
 
     // Resolved by hand: a rebuild with the same suffixes leaves it resolved.
     resolve_by_hand(&c, &psl_key("p1", "pa")).await;
-    save(&c, "pa", &psl_rules(&fewer, "||co.uk^$important\n||fine.example^\n||other.example^\n")).await;
+    save(
+        &c,
+        "pa",
+        &psl_rules(&fewer, "||co.uk^$important\n||fine.example^\n||other.example^\n"),
+    )
+    .await;
     build(&c, "p1").await.unwrap();
-    assert!(!is_open(&alert_of(&c, &psl_key("p1", "pa")).await), "nothing new: stays resolved");
+    assert!(
+        !is_open(&alert_of(&c, &psl_key("p1", "pa")).await),
+        "nothing new: stays resolved"
+    );
 
     // The same count with one suffix replaced reopens it, naming the new one.
-    let replaced: Vec<&str> = fewer.iter().map(|s| if *s == "me.uk" { "com.mx" } else { s }).collect();
-    save(&c, "pa", &psl_rules(&replaced, "||co.uk^$important\n||fine.example^\n")).await;
+    let replaced: Vec<&str> = fewer
+        .iter()
+        .map(|s| if *s == "me.uk" { "com.mx" } else { s })
+        .collect();
+    save(
+        &c,
+        "pa",
+        &psl_rules(&replaced, "||co.uk^$important\n||fine.example^\n"),
+    )
+    .await;
     build(&c, "p1").await.unwrap();
     let a = alert_of(&c, &psl_key("p1", "pa")).await;
     assert!(is_open(&a), "a suffix it hadn't shown reopens it");
@@ -2010,7 +2219,13 @@ async fn public_suffix_warnings_are_grouped_per_bundle_and_feed() {
     assert_eq!(a.details["added"], json!(["com.mx"]));
 
     // Feed pb leaves p1: its warning resolves. p2 is deleted: its warning resolves.
-    put_entity(&c, "bundles", "p1", json!({"id": "p1", "name": "p1", "feeds": [{"feed": "pa"}]})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "p1",
+        json!({"id": "p1", "name": "p1", "feeds": [{"feed": "pa"}]}),
+    )
+    .await;
     build(&c, "p1").await.unwrap();
     assert!(!is_open(&alert_of(&c, &psl_key("p1", "pb")).await));
     assert!(is_open(&alert_of(&c, &psl_key("p1", "pa")).await));
@@ -2033,7 +2248,13 @@ async fn public_suffix_pages_bound_the_rules_of_each_suffix() {
     use picket_core::compiler::api::PUBLIC_SUFFIX_RULES;
     let c = core().await;
     manual_feed(&c, "pm", json!({})).await;
-    put_entity(&c, "bundles", "pm1", json!({"id": "pm1", "name": "pm1", "feeds": [{"feed": "pm"}]})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "pm1",
+        json!({"id": "pm1", "name": "pm1", "feeds": [{"feed": "pm"}]}),
+    )
+    .await;
     let n = PUBLIC_SUFFIX_RULES * 2 + 5;
     let mut text: String = (0..n).map(|i| format!("||co.uk^$ctag=tag{i}\n")).collect();
     text.push_str("||org.uk^\n");
@@ -2054,15 +2275,25 @@ async fn public_suffix_pages_bound_the_rules_of_each_suffix() {
     assert_eq!(first.len(), PUBLIC_SUFFIX_RULES, "{co}");
     let cursor = co["rules_cursor"].as_str().expect("more rules").to_string();
     let next = page["next_cursor"].as_str().unwrap();
-    let (_, page2) = get(&c, &format!("/bundles/pm1/public-suffixes?feed=pm&limit=1&cursor={next}")).await;
+    let (_, page2) = get(
+        &c,
+        &format!("/bundles/pm1/public-suffixes?feed=pm&limit=1&cursor={next}"),
+    )
+    .await;
     let org = &page2["items"][0];
-    assert_eq!((org["suffix"].clone(), org["rule_count"].clone()), (json!("org.uk"), json!(1)));
+    assert_eq!(
+        (org["suffix"].clone(), org["rule_count"].clone()),
+        (json!("org.uk"), json!(1))
+    );
     assert_eq!(org["rules"][0]["rule"], "||org.uk^");
     assert!(org["rules_cursor"].is_null(), "{org}");
     assert!(page2["next_cursor"].is_null());
 
     // The rest of co.uk's rules, a page at a time, each once.
-    let mut rules: Vec<String> = first.iter().map(|r| r["rule"].as_str().unwrap().to_string()).collect();
+    let mut rules: Vec<String> = first
+        .iter()
+        .map(|r| r["rule"].as_str().unwrap().to_string())
+        .collect();
     let mut cursor = Some(cursor);
     let mut pages = 0;
     while let Some(cur) = cursor {
@@ -2087,12 +2318,29 @@ async fn public_suffix_pages_bound_the_rules_of_each_suffix() {
 
     // Without a cursor the rules start from the first; a bad cursor, a missing suffix and an
     // unknown bundle are refused.
-    let (_, p) = get(&c, "/bundles/pm1/public-suffixes/rules?feed=pm&suffix=co.uk&limit=3").await;
+    let (_, p) = get(
+        &c,
+        "/bundles/pm1/public-suffixes/rules?feed=pm&suffix=co.uk&limit=3",
+    )
+    .await;
     let firsts: Vec<&Value> = p["items"].as_array().unwrap().iter().collect();
     assert_eq!(firsts, first.iter().take(3).collect::<Vec<_>>());
-    assert_eq!(get(&c, "/bundles/pm1/public-suffixes/rules?feed=pm&suffix=co.uk&cursor=%25").await.0, 400);
+    assert_eq!(
+        get(
+            &c,
+            "/bundles/pm1/public-suffixes/rules?feed=pm&suffix=co.uk&cursor=%25"
+        )
+        .await
+        .0,
+        400
+    );
     assert_eq!(get(&c, "/bundles/pm1/public-suffixes/rules?feed=pm").await.0, 400);
-    assert_eq!(get(&c, "/bundles/nope/public-suffixes/rules?feed=pm&suffix=co.uk").await.0, 404);
+    assert_eq!(
+        get(&c, "/bundles/nope/public-suffixes/rules?feed=pm&suffix=co.uk")
+            .await
+            .0,
+        404
+    );
     let (_, none) = get(&c, "/bundles/pm1/public-suffixes/rules?feed=pm&suffix=com.au").await;
     assert_eq!(none["items"], json!([]));
     assert!(none["next_cursor"].is_null());
@@ -2106,7 +2354,13 @@ async fn public_suffix_pages_bound_the_rules_of_each_suffix() {
 async fn public_suffix_rule_counts_replacements_and_bundles_that_stop_blocking() {
     let c = core().await;
     manual_feed(&c, "pc", json!({})).await;
-    put_entity(&c, "bundles", "pc1", json!({"id": "pc1", "name": "pc1", "feeds": [{"feed": "pc"}]})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "pc1",
+        json!({"id": "pc1", "name": "pc1", "feeds": [{"feed": "pc"}]}),
+    )
+    .await;
     let key = psl_key("pc1", "pc");
     save(&c, "pc", "||co.uk^\n||org.uk^\n").await;
     build(&c, "pc1").await.unwrap();
@@ -2115,7 +2369,10 @@ async fn public_suffix_rule_counts_replacements_and_bundles_that_stop_blocking()
     save(&c, "pc", "||co.uk^\n||co.uk^$important\n||org.uk^\n").await;
     build(&c, "pc1").await.unwrap();
     let a = alert_of(&c, &key).await;
-    assert_eq!((a.details["suffixes"].clone(), a.details["rules"].clone()), (json!(2), json!(3)));
+    assert_eq!(
+        (a.details["suffixes"].clone(), a.details["rules"].clone()),
+        (json!(2), json!(3))
+    );
     resolve_by_hand(&c, &key).await;
     // The first co.uk rule goes; the one added after the warning was shown stays.
     save(&c, "pc", "||co.uk^$important\n||org.uk^\n").await;
@@ -2143,7 +2400,13 @@ async fn public_suffix_rule_counts_replacements_and_bundles_that_stop_blocking()
     assert!(!is_open(&alert_of(&c, &key).await));
     assert_eq!(get(&c, "/bundles/pc1/public-suffixes").await.1["total"], 0);
     // Back to DNS rules: raised again; then an allow bundle, which blocks nothing.
-    put_entity(&c, "bundles", "pc1", json!({"id": "pc1", "name": "pc1", "feeds": [{"feed": "pc"}]})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "pc1",
+        json!({"id": "pc1", "name": "pc1", "feeds": [{"feed": "pc"}]}),
+    )
+    .await;
     build(&c, "pc1").await.unwrap();
     assert!(is_open(&alert_of(&c, &key).await));
     put_entity(
@@ -2164,7 +2427,13 @@ async fn public_suffix_rule_counts_replacements_and_bundles_that_stop_blocking()
 async fn a_hand_resolved_public_suffix_warning_survives_a_restart() {
     let c = core().await;
     manual_feed(&c, "pr", json!({})).await;
-    put_entity(&c, "bundles", "pr1", json!({"id": "pr1", "name": "pr1", "feeds": [{"feed": "pr"}]})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "pr1",
+        json!({"id": "pr1", "name": "pr1", "feeds": [{"feed": "pr"}]}),
+    )
+    .await;
     save(&c, "pr", "||co.uk^\n||org.uk^\n").await;
     build(&c, "pr1").await.unwrap();
     resolve_by_hand(&c, &psl_key("pr1", "pr")).await;
@@ -2172,7 +2441,10 @@ async fn a_hand_resolved_public_suffix_warning_survives_a_restart() {
     assert!(!is_open(&alert_of(&c, &psl_key("pr1", "pr")).await));
     save(&c, "pr", "||co.uk^\n||org.uk^\n||fine.example^\n").await;
     build(&c, "pr1").await.unwrap();
-    assert!(!is_open(&alert_of(&c, &psl_key("pr1", "pr")).await), "same suffixes: stays resolved");
+    assert!(
+        !is_open(&alert_of(&c, &psl_key("pr1", "pr")).await),
+        "same suffixes: stays resolved"
+    );
     save(&c, "pr", "||co.uk^\n||org.uk^\n||me.uk^\n").await;
     build(&c, "pr1").await.unwrap();
     let a = alert_of(&c, &psl_key("pr1", "pr")).await;
@@ -2195,7 +2467,9 @@ async fn restarted(c: Core) -> Core {
         disk_watch: false,
         ..Default::default()
     };
-    let (state, info) = picket_core::run::start_with(dir.path(), stop.clone(), opts).await.unwrap();
+    let (state, info) = picket_core::run::start_with(dir.path(), stop.clone(), opts)
+        .await
+        .unwrap();
     let session = common::new_session(&state);
     Core {
         dir,

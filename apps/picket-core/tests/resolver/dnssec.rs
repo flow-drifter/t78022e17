@@ -30,8 +30,7 @@ fn ts(t: Timestamp) -> String {
 }
 
 const BOOT: &str = "b0";
-const UPSTREAM: &str =
-    r#"{"group": "cloudflare", "upstream": "cf-dot-1", "ms": 3, "cached": false, "stale": false, "ip": "1.1.1.1", "tls_host": "one.one.one.one", "operator": "cloudflare"}"#;
+const UPSTREAM: &str = r#"{"group": "cloudflare", "upstream": "cf-dot-1", "ms": 3, "cached": false, "stale": false, "ip": "1.1.1.1", "tls_host": "one.one.one.one", "operator": "cloudflare"}"#;
 
 struct Setup {
     c: common::Core,
@@ -549,9 +548,10 @@ async fn an_upstream_servfail_is_a_candidate_never_retried() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn items_wait_while_no_edge_is_reachable() {
     let time = picket_core::clock::ManualTime::new();
-    let s = Setup::with_time(Some(
-        json!({"alerts": {"delays": {"dnssec_unavailable": "1s"}}}),
-    ), Some(&time))
+    let s = Setup::with_time(
+        Some(json!({"alerts": {"delays": {"dnssec_unavailable": "1s"}}})),
+        Some(&time),
+    )
     .await;
     s.world
         .unreachable
@@ -707,7 +707,11 @@ async fn coverage_adds_up_with_unchecked_dropped_and_queued_answers() {
     );
     assert_eq!(s.metric("dnssec_coverage", &[("class", "dropped")]).await, 1.0);
     assert_eq!(s.metric("dnssec_dropped", &[("reason", "full")]).await, 1.0);
-    assert_eq!(s.metric("queue_dropped", &[("queue", "dnssec"), ("reason", "full")]).await, 1.0);
+    assert_eq!(
+        s.metric("queue_dropped", &[("queue", "dnssec"), ("reason", "full")])
+            .await,
+        1.0
+    );
     // Still queued: dnssec_answers less the coverage total.
     let classified = s.metric("dnssec_coverage", &[]).await;
     let queued = picket_core::dnssec::queue_depth(&s.c.state).await.unwrap() as f64;
@@ -768,23 +772,39 @@ async fn chain_queries_go_from_core_to_the_groups_members() {
     // The production resolver and client.
     state
         .dnssec
-        .set_resolver(Arc::new(picket_core::dnssec::resolver::GroupResolver::new(Arc::downgrade(state))));
+        .set_resolver(Arc::new(picket_core::dnssec::resolver::GroupResolver::new(
+            Arc::downgrade(state),
+        )));
     state
         .dnssec
         .group
-        .set_client(Arc::new(picket_core::lookups::clients::CoreDns::new(&Default::default())));
+        .set_client(Arc::new(picket_core::lookups::clients::CoreDns::new(
+            &Default::default(),
+        )));
     // A resolver run by the operator: its certificate comes from a private CA in a trust store.
     let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA").unwrap();
     let (addr, paths) = common::zones::doh_server(s.world.clone(), &ca, "dns.home.arpa").await;
     let (dead, dead_hits) = dead_member().await;
-    put_entity(&s.c, "trust-stores", "private", json!({"id": "private", "name": "Private CA", "pem": ca.trust_pem(), "mozilla_roots": false})).await;
+    put_entity(
+        &s.c,
+        "trust-stores",
+        "private",
+        json!({"id": "private", "name": "Private CA", "pem": ca.trust_pem(), "mozilla_roots": false}),
+    )
+    .await;
     let doh = |id: &str, port: u16| {
         json!({"id": id, "name": id, "protocol": "doh", "ip": "127.0.0.1", "port": port,
                "tls_host": "dns.home.arpa", "path": "/dns-query", "trust_store": "private", "operator": "home"})
     };
     put_entity(&s.c, "upstreams", "dead", doh("dead", dead.port())).await;
     put_entity(&s.c, "upstreams", "live", doh("live", addr.port())).await;
-    put_entity(&s.c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["dead"]})).await;
+    put_entity(
+        &s.c,
+        "upstream-groups",
+        "audit",
+        json!({"id": "audit", "name": "Audit", "upstreams": ["dead"]}),
+    )
+    .await;
     let r = ui(&s.c, Method::PUT, "/settings")
         .json(&json!({"dnssec": {"group": "audit"}}))
         .send()
@@ -792,20 +812,39 @@ async fn chain_queries_go_from_core_to_the_groups_members() {
         .unwrap();
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
     // No member reachable: the item waits with no attempt used, and only the member was tried.
-    s.post(s.logged("www.test", "A", s.world.answer(&name("www.test."), RecordType::A), Timestamp::now()))
-        .await;
+    s.post(s.logged(
+        "www.test",
+        "A",
+        s.world.answer(&name("www.test."), RecordType::A),
+        Timestamp::now(),
+    ))
+    .await;
     s.run().await;
     assert_eq!(picket_core::dnssec::queue_depth(state).await.unwrap(), 1);
-    assert_eq!(s.sql::<i64>("SELECT attempts FROM dnssec_queue").await, 0, "waiting uses no attempt");
+    assert_eq!(
+        s.sql::<i64>("SELECT attempts FROM dnssec_queue").await,
+        0,
+        "waiting uses no attempt"
+    );
     let tried = dead_hits.load(std::sync::atomic::Ordering::SeqCst);
     assert!(tried >= 1, "the dead member was tried");
     assert!(paths.lock().unwrap().is_empty());
     // A second member: the first, which failed, is passed over and the second answers.
-    put_entity(&s.c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["dead", "live"]})).await;
+    put_entity(
+        &s.c,
+        "upstream-groups",
+        "audit",
+        json!({"id": "audit", "name": "Audit", "upstreams": ["dead", "live"]}),
+    )
+    .await;
     due_now(&s, "dnssec_queue").await;
     picket_core::dnssec::drain(state).await.unwrap();
     assert_eq!(s.outcome("www.test").await, "secure");
-    assert_eq!(dead_hits.load(std::sync::atomic::Ordering::SeqCst), tried, "passed over for 30 s");
+    assert_eq!(
+        dead_hits.load(std::sync::atomic::Ordering::SeqCst),
+        tried,
+        "passed over for 30 s"
+    );
     let p = paths.lock().unwrap().clone();
     assert!(!p.is_empty());
     assert!(p.iter().all(|x| x == "/dns-query cd=true do=true"), "{p:?}");
@@ -820,13 +859,30 @@ async fn chain_queries_go_from_core_to_the_groups_members() {
     s.run().await;
     picket_core::dnssec::drain(state).await.unwrap();
     assert_eq!(s.outcome("www.expired.test").await, "bogus");
-    let a = state.alerts.get_by_key("dnssec_bogus:expired.test").await.unwrap().expect("raised");
+    let a = state
+        .alerts
+        .get_by_key("dnssec_bogus:expired.test")
+        .await
+        .unwrap()
+        .expect("raised");
     assert_eq!(a.details["validator_group"], json!("audit"), "{}", a.details);
     let by = a.details["validator_answered_by"].as_array().unwrap();
     assert_eq!(by.len(), 1, "{}", a.details);
     assert_eq!(
-        (&by[0]["group"], &by[0]["upstream"], &by[0]["ip"], &by[0]["port"], &by[0]["route"]),
-        (&json!("audit"), &json!("live"), &json!("127.0.0.1"), &json!(addr.port()), &json!("direct")),
+        (
+            &by[0]["group"],
+            &by[0]["upstream"],
+            &by[0]["ip"],
+            &by[0]["port"],
+            &by[0]["route"]
+        ),
+        (
+            &json!("audit"),
+            &json!("live"),
+            &json!("127.0.0.1"),
+            &json!(addr.port()),
+            &json!("direct")
+        ),
         "{}",
         a.details
     );
@@ -841,15 +897,25 @@ async fn fallback_queries_go_to_a_dot_member() {
     let state = &s.c.state;
     state
         .dnssec
-        .set_resolver(Arc::new(picket_core::dnssec::resolver::GroupResolver::new(Arc::downgrade(state))));
+        .set_resolver(Arc::new(picket_core::dnssec::resolver::GroupResolver::new(
+            Arc::downgrade(state),
+        )));
     state
         .dnssec
         .group
-        .set_client(Arc::new(picket_core::lookups::clients::CoreDns::new(&Default::default())));
+        .set_client(Arc::new(picket_core::lookups::clients::CoreDns::new(
+            &Default::default(),
+        )));
     let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA").unwrap();
     let (addr, seen) = common::zones::dot_server(s.world.clone(), &ca, "dot.home.arpa").await;
     let (failing, failed_seen) = common::zones::servfail_dot_server(&ca, "dot.home.arpa").await;
-    put_entity(&s.c, "trust-stores", "private", json!({"id": "private", "name": "Private CA", "pem": ca.trust_pem()})).await;
+    put_entity(
+        &s.c,
+        "trust-stores",
+        "private",
+        json!({"id": "private", "name": "Private CA", "pem": ca.trust_pem()}),
+    )
+    .await;
     put_entity(
         &s.c,
         "upstreams",
@@ -866,7 +932,13 @@ async fn fallback_queries_go_to_a_dot_member() {
                "tls_host": "dot.home.arpa", "trust_store": "private", "operator": "home"}),
     )
     .await;
-    put_entity(&s.c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["failing", "dot"]})).await;
+    put_entity(
+        &s.c,
+        "upstream-groups",
+        "audit",
+        json!({"id": "audit", "name": "Audit", "upstreams": ["failing", "dot"]}),
+    )
+    .await;
     let r = ui(&s.c, Method::PUT, "/settings")
         .json(&json!({"dnssec": {"group": "audit"}}))
         .send()
@@ -874,15 +946,30 @@ async fn fallback_queries_go_to_a_dot_member() {
         .unwrap();
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
     // A truncated answer: core's own (fallback) query.
-    s.post(vec![s.q("www.test", "A", "NOERROR", "allow", None, &["192.0.2.1"], json!({"truncated": true}))])
-        .await;
+    s.post(vec![s.q(
+        "www.test",
+        "A",
+        "NOERROR",
+        "allow",
+        None,
+        &["192.0.2.1"],
+        json!({"truncated": true}),
+    )])
+    .await;
     s.run().await;
     picket_core::dnssec::drain(state).await.unwrap();
     let r = s.results("www.test").await;
-    assert_eq!((r[0].0.as_str(), &r[0].1["kind"]), ("secure", &json!("fallback")), "{r:?}");
+    assert_eq!(
+        (r[0].0.as_str(), &r[0].1["kind"]),
+        ("secure", &json!("fallback")),
+        "{r:?}"
+    );
     assert_eq!(r[0].1["group"], json!("audit"), "{r:?}");
     assert_eq!(r[0].1["answered_by"][0]["upstream"], json!("dot"), "{r:?}");
-    assert!(s.world.asked("www.test.", "A") >= 1, "the fallback query went to the member");
+    assert!(
+        s.world.asked("www.test.", "A") >= 1,
+        "the fallback query went to the member"
+    );
     let seen = seen.lock().unwrap().clone();
     assert!(!seen.is_empty());
     assert!(seen.iter().all(|x| x == "dot cd=true do=true"), "{seen:?}");
@@ -890,7 +977,11 @@ async fn fallback_queries_go_to_a_dot_member() {
     // (queries already in flight when it failed may have reached it too).
     let failed = failed_seen.lock().unwrap().len();
     assert!(failed >= 1 && failed < seen.len(), "{failed} of {}", seen.len());
-    assert_eq!(r[0].1["answered_by"].as_array().unwrap().len(), 1, "only dot answered: {r:?}");
+    assert_eq!(
+        r[0].1["answered_by"].as_array().unwrap().len(),
+        1,
+        "only dot answered: {r:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1099,9 +1190,33 @@ async fn the_cross_check_stays_independent_of_the_upstream_that_answered() {
     // then (an edit since moved the group to the checker's operator), so it gets no answer.
     let unsaid = json!({"upstream": {"group": "checker", "upstream": "cf-dot-1", "ms": 3, "cached": false, "stale": false}});
     s.post(vec![
-        s.q("same.example.com", "A", "NOERROR", "allow", None, &["0.0.0.0"], same),
-        s.q("other.example.com", "A", "NOERROR", "allow", None, &["0.0.0.0"], other),
-        s.q("unsaid.example.com", "A", "NOERROR", "allow", None, &["0.0.0.0"], unsaid),
+        s.q(
+            "same.example.com",
+            "A",
+            "NOERROR",
+            "allow",
+            None,
+            &["0.0.0.0"],
+            same,
+        ),
+        s.q(
+            "other.example.com",
+            "A",
+            "NOERROR",
+            "allow",
+            None,
+            &["0.0.0.0"],
+            other,
+        ),
+        s.q(
+            "unsaid.example.com",
+            "A",
+            "NOERROR",
+            "allow",
+            None,
+            &["0.0.0.0"],
+            unsaid,
+        ),
     ])
     .await;
     run_all(&s).await;
@@ -1312,7 +1427,10 @@ async fn a_resolver_run_by_an_upstreams_operator_is_refused() {
             json!({"id": "cf-alt", "name": "Cloudflare alt", "protocol": "doh", "ip": "1.0.0.1", "port": 443,
                    "tls_host": "cloudflare-dns.com", "path": "/dns-query", "operator": "cloudflare"}),
         ),
-        ("/upstream-groups", json!({"id": "cf-check", "name": "CF check", "upstreams": ["cf-alt"]})),
+        (
+            "/upstream-groups",
+            json!({"id": "cf-check", "name": "CF check", "upstreams": ["cf-alt"]}),
+        ),
     ] {
         let r = ui(&s.c, Method::POST, path).json(&body).send().await.unwrap();
         assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
@@ -2508,27 +2626,171 @@ async fn signed_answers_through_aliases_are_judged_part_by_part() {
     // (what, qname, qtype, the answer's shape: NXDOMAIN, NODATA or data at the chain's end,
     // CNAMEs followed, the chain's end, the verdict)
     let cases: &[(&str, &str, &str, &str, usize, &str, &str)] = &[
-        ("a wildcard CNAME from a parent zone into its child's denial", "a.d.pz.test", "A", "NXDOMAIN", 1, "gone.cz.pz.test", "secure"),
-        ("an NXDOMAIN behind a CNAME", "alias-nx.test", "A", "NXDOMAIN", 1, "gone.test", "secure"),
-        ("a NODATA behind a CNAME", "alias-www.test", "AAAA", "NODATA", 1, "www.test", "secure"),
-        ("data behind a CNAME", "alias-www.test", "A", "data", 1, "www.test", "secure"),
-        ("a denial in an unsigned zone behind a signed CNAME", "alias-unsigned.test", "A", "NXDOMAIN", 1, "gone.unsigned.test", "insecure"),
-        ("a denial in another signed zone (its SOA)", "alias-other.test", "A", "NXDOMAIN", 1, "gone.other.test", "secure"),
-        ("a denial in the CNAME's parent zone", "alias.other.test", "A", "NXDOMAIN", 1, "gone.test", "secure"),
-        ("three CNAMEs across two zones", "hop1.test", "A", "NXDOMAIN", 3, "gone.test", "secure"),
-        ("a wildcard-expanded CNAME to an NXDOMAIN", "a.b.wild.test", "A", "NXDOMAIN", 1, "gone.test", "secure"),
+        (
+            "a wildcard CNAME from a parent zone into its child's denial",
+            "a.d.pz.test",
+            "A",
+            "NXDOMAIN",
+            1,
+            "gone.cz.pz.test",
+            "secure",
+        ),
+        (
+            "an NXDOMAIN behind a CNAME",
+            "alias-nx.test",
+            "A",
+            "NXDOMAIN",
+            1,
+            "gone.test",
+            "secure",
+        ),
+        (
+            "a NODATA behind a CNAME",
+            "alias-www.test",
+            "AAAA",
+            "NODATA",
+            1,
+            "www.test",
+            "secure",
+        ),
+        (
+            "data behind a CNAME",
+            "alias-www.test",
+            "A",
+            "data",
+            1,
+            "www.test",
+            "secure",
+        ),
+        (
+            "a denial in an unsigned zone behind a signed CNAME",
+            "alias-unsigned.test",
+            "A",
+            "NXDOMAIN",
+            1,
+            "gone.unsigned.test",
+            "insecure",
+        ),
+        (
+            "a denial in another signed zone (its SOA)",
+            "alias-other.test",
+            "A",
+            "NXDOMAIN",
+            1,
+            "gone.other.test",
+            "secure",
+        ),
+        (
+            "a denial in the CNAME's parent zone",
+            "alias.other.test",
+            "A",
+            "NXDOMAIN",
+            1,
+            "gone.test",
+            "secure",
+        ),
+        (
+            "three CNAMEs across two zones",
+            "hop1.test",
+            "A",
+            "NXDOMAIN",
+            3,
+            "gone.test",
+            "secure",
+        ),
+        (
+            "a wildcard-expanded CNAME to an NXDOMAIN",
+            "a.b.wild.test",
+            "A",
+            "NXDOMAIN",
+            1,
+            "gone.test",
+            "secure",
+        ),
         // hickory 0.26.4's NSEC check of a wildcard expanded one label below its parent wants an
         // NSEC covering the wildcard itself, which exists, so the CNAME fails closed (Bogus,
         // EDE 6), as any such expansion does without a CNAME.
-        ("a wildcard expanded one label down (hickory: fails closed)", "x.wild.test", "A", "NXDOMAIN", 1, "gone.test", "bogus"),
-        ("a CNAME question", "alias-nx.test", "CNAME", "data", 0, "alias-nx.test", "secure"),
-        ("a CNAME question a wildcard answers", "a.b.wild.test", "CNAME", "data", 0, "a.b.wild.test", "secure"),
-        ("an empty non-terminal's NODATA", "ent.test", "A", "NODATA", 0, "ent.test", "secure"),
-        ("an empty non-terminal's NODATA behind a CNAME", "alias-ent.test", "A", "NODATA", 1, "ent.test", "secure"),
-        ("a NODATA whose bitmap spans windows 0, 4 and 255", "bits.test", "AAAA", "NODATA", 0, "bits.test", "secure"),
-        ("a NODATA for a type in no window", "alias-bits.test", "TYPE999", "NODATA", 1, "bits.test", "secure"),
-        ("data of a window 4 type behind a CNAME", "alias-bits.test", "TYPE1234", "data", 1, "bits.test", "secure"),
-        ("data of a window 255 type", "bits.test", "TYPE65280", "data", 0, "bits.test", "secure"),
+        (
+            "a wildcard expanded one label down (hickory: fails closed)",
+            "x.wild.test",
+            "A",
+            "NXDOMAIN",
+            1,
+            "gone.test",
+            "bogus",
+        ),
+        (
+            "a CNAME question",
+            "alias-nx.test",
+            "CNAME",
+            "data",
+            0,
+            "alias-nx.test",
+            "secure",
+        ),
+        (
+            "a CNAME question a wildcard answers",
+            "a.b.wild.test",
+            "CNAME",
+            "data",
+            0,
+            "a.b.wild.test",
+            "secure",
+        ),
+        (
+            "an empty non-terminal's NODATA",
+            "ent.test",
+            "A",
+            "NODATA",
+            0,
+            "ent.test",
+            "secure",
+        ),
+        (
+            "an empty non-terminal's NODATA behind a CNAME",
+            "alias-ent.test",
+            "A",
+            "NODATA",
+            1,
+            "ent.test",
+            "secure",
+        ),
+        (
+            "a NODATA whose bitmap spans windows 0, 4 and 255",
+            "bits.test",
+            "AAAA",
+            "NODATA",
+            0,
+            "bits.test",
+            "secure",
+        ),
+        (
+            "a NODATA for a type in no window",
+            "alias-bits.test",
+            "TYPE999",
+            "NODATA",
+            1,
+            "bits.test",
+            "secure",
+        ),
+        (
+            "data of a window 4 type behind a CNAME",
+            "alias-bits.test",
+            "TYPE1234",
+            "data",
+            1,
+            "bits.test",
+            "secure",
+        ),
+        (
+            "data of a window 255 type",
+            "bits.test",
+            "TYPE65280",
+            "data",
+            0,
+            "bits.test",
+            "secure",
+        ),
     ];
     let mut lines = Vec::new();
     let mut ids = Vec::new();
@@ -2553,8 +2815,15 @@ async fn signed_answers_through_aliases_are_judged_part_by_part() {
             owner = next;
             followed += 1;
         }
-        assert_eq!((followed, owner.clone()), (*hops, name(&format!("{end}."))), "{what}: {m:?}");
-        let data = m.answers.iter().any(|r| r.record_type() == rtype && r.name == owner);
+        assert_eq!(
+            (followed, owner.clone()),
+            (*hops, name(&format!("{end}."))),
+            "{what}: {m:?}"
+        );
+        let data = m
+            .answers
+            .iter()
+            .any(|r| r.record_type() == rtype && r.name == owner);
         let got = match (rcode.as_str(), data) {
             ("NXDOMAIN", false) => "NXDOMAIN",
             ("NOERROR", false) => "NODATA",
@@ -2617,8 +2886,18 @@ async fn tampered_denials_behind_a_cname_are_never_secure() {
     let cases = [
         ("NSEC records taken out", "alias-nx.test", "A", no_nsec),
         ("NSEC signatures taken out", "alias-nx.test", "A", unsigned_nsec),
-        ("the authority section taken out", "alias-nx.test", "A", no_authority),
-        ("an NSEC that claims the type", "alias-www.test", "AAAA", claims_type),
+        (
+            "the authority section taken out",
+            "alias-nx.test",
+            "A",
+            no_authority,
+        ),
+        (
+            "an NSEC that claims the type",
+            "alias-www.test",
+            "AAAA",
+            claims_type,
+        ),
     ];
     let mut lines = Vec::new();
     let mut ids = Vec::new();
@@ -2644,7 +2923,15 @@ async fn fallback_answers_through_aliases_are_judged_part_by_part() {
     let s = Setup::new(None).await;
     let mut lines = Vec::new();
     for qname in ["alias-nx.test", "alias-unsigned.test", "a.b.wild.test"] {
-        lines.push(s.q(qname, "A", "NXDOMAIN", "allow", None, &[], json!({"truncated": true})));
+        lines.push(s.q(
+            qname,
+            "A",
+            "NXDOMAIN",
+            "allow",
+            None,
+            &[],
+            json!({"truncated": true}),
+        ));
     }
     s.post(lines).await;
     s.run().await;
@@ -2671,7 +2958,17 @@ async fn aliased_denials_are_judged_as_of_their_receive_time() {
     let wire = s.world.answer(&name("alias.past.test."), RecordType::A);
     let (a, id) = s.answer(&wire);
     let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
-    let q = |at: Timestamp| s.q("alias.past.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+    let q = |at: Timestamp| {
+        s.q(
+            "alias.past.test",
+            "A",
+            "NXDOMAIN",
+            "allow",
+            Some((&id, at)),
+            &[],
+            json!({}),
+        )
+    };
     s.post(vec![a, q(ago(120))]).await;
     s.run().await;
     s.post(vec![q(ago(118))]).await;
@@ -2697,7 +2994,17 @@ async fn the_deciding_part_names_the_failure() {
     let wire = s.world.answer(&name("alias-past.test."), RecordType::A);
     let (a, id) = s.answer(&wire);
     let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
-    let q = |at: Timestamp| s.q("alias-past.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+    let q = |at: Timestamp| {
+        s.q(
+            "alias-past.test",
+            "A",
+            "NXDOMAIN",
+            "allow",
+            Some((&id, at)),
+            &[],
+            json!({}),
+        )
+    };
     s.post(vec![a, q(ago(120)), q(ago(1))]).await;
     s.run().await;
     let r = s.results("alias-past.test").await;
@@ -2705,7 +3012,11 @@ async fn the_deciding_part_names_the_failure() {
     let by = |o: &str| r.iter().find(|(x, _)| x == o).unwrap_or_else(|| panic!("{r:?}"));
     assert_eq!(by("secure").1["ede"], json!(null), "before the expiry: {r:?}");
     let bogus = &by("bogus").1;
-    assert_eq!(bogus["ede"], json!(7), "Signature Expired, from the target's denial: {r:?}");
+    assert_eq!(
+        bogus["ede"],
+        json!(7),
+        "Signature Expired, from the target's denial: {r:?}"
+    );
     assert_eq!(bogus["zone"], json!("past.test"), "{r:?}");
 }
 
@@ -2719,7 +3030,17 @@ async fn an_ede_is_timed_by_the_deciding_parts_signatures() {
     let wire = s.world.answer(&name("x.wp.test."), RecordType::A);
     let (a, id) = s.answer(&wire);
     let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
-    let q = |at: Timestamp| s.q("x.wp.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+    let q = |at: Timestamp| {
+        s.q(
+            "x.wp.test",
+            "A",
+            "NXDOMAIN",
+            "allow",
+            Some((&id, at)),
+            &[],
+            json!({}),
+        )
+    };
     s.post(vec![a, q(ago(120)), q(ago(1))]).await;
     s.run().await;
     let r = s.results("x.wp.test").await;
@@ -2752,7 +3073,15 @@ async fn nsec_records_at_a_delegation_stay_with_their_zones() {
     for m in [&m, &reversed] {
         let (a, id) = s.answer(&m.to_vec().unwrap());
         lines.push(a);
-        lines.push(s.q("a.d.pz.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({})));
+        lines.push(s.q(
+            "a.d.pz.test",
+            "A",
+            "NXDOMAIN",
+            "allow",
+            Some((&id, at)),
+            &[],
+            json!({}),
+        ));
         ids.push(id);
     }
     s.post(lines).await;
@@ -2772,7 +3101,17 @@ async fn an_indeterminate_servfail_result_is_checked_again() {
         .lock()
         .unwrap()
         .insert("www.expired.test.".into());
-    let servfail = || s.q("www.expired.test", "A", "SERVFAIL", "servfail", None, &[], json!({}));
+    let servfail = || {
+        s.q(
+            "www.expired.test",
+            "A",
+            "SERVFAIL",
+            "servfail",
+            None,
+            &[],
+            json!({}),
+        )
+    };
     s.post(vec![servfail()]).await;
     s.run().await;
     assert_eq!(s.results("www.expired.test").await[0].0, "indeterminate");
@@ -2801,15 +3140,40 @@ async fn a_negative_record_taking_an_insecure_result_is_cross_checked() {
         "www.unsigned.test".into(),
         (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None),
     );
-    let noerror = s.q("www.unsigned.test", "A", "NOERROR", "allow", None, &["192.0.2.2"], json!({"truncated": true}));
-    let servfail = || s.q("www.unsigned.test", "A", "SERVFAIL", "servfail", None, &[], json!({}));
+    let noerror = s.q(
+        "www.unsigned.test",
+        "A",
+        "NOERROR",
+        "allow",
+        None,
+        &["192.0.2.2"],
+        json!({"truncated": true}),
+    );
+    let servfail = || {
+        s.q(
+            "www.unsigned.test",
+            "A",
+            "SERVFAIL",
+            "servfail",
+            None,
+            &[],
+            json!({}),
+        )
+    };
     s.post(vec![noerror]).await;
     run_all(&s).await;
     assert_eq!(s.outcome("www.unsigned.test").await, "insecure");
-    assert!(f.asked.lock().unwrap().is_empty(), "NOERROR with data isn't a negative candidate");
+    assert!(
+        f.asked.lock().unwrap().is_empty(),
+        "NOERROR with data isn't a negative candidate"
+    );
     s.post(vec![servfail()]).await;
     run_all(&s).await;
-    assert_eq!(s.results("www.unsigned.test").await.len(), 1, "the result is reused");
+    assert_eq!(
+        s.results("www.unsigned.test").await.len(),
+        1,
+        "the result is reused"
+    );
     assert_eq!(f.asked.lock().unwrap().as_slice(), ["www.unsigned.test"]);
     assert_eq!(
         s.metric("crosscheck", &[("check", "negative"), ("result", "disagree")])
@@ -2860,8 +3224,16 @@ async fn a_fallback_record_joining_a_servfail_item_keeps_its_retries() {
         name: name("www.test."),
         asked: tx,
     }));
-    s.post(vec![s.q("www.test", "A", "SERVFAIL", "servfail", None, &[], json!({}))])
-        .await;
+    s.post(vec![s.q(
+        "www.test",
+        "A",
+        "SERVFAIL",
+        "servfail",
+        None,
+        &[],
+        json!({}),
+    )])
+    .await;
     picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
     let st = s.c.state.clone();
     let checking = tokio::spawn(async move { picket_core::dnssec::drain(&st).await.unwrap() });
@@ -2870,8 +3242,16 @@ async fn a_fallback_record_joining_a_servfail_item_keeps_its_retries() {
         .await
         .unwrap()
         .unwrap();
-    s.post(vec![s.q("www.test", "A", "NOERROR", "allow", None, &["192.0.2.1"], json!({"truncated": true}))])
-        .await;
+    s.post(vec![s.q(
+        "www.test",
+        "A",
+        "NOERROR",
+        "allow",
+        None,
+        &["192.0.2.1"],
+        json!({"truncated": true}),
+    )])
+    .await;
     picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
     resume.send(()).unwrap();
     checking.await.unwrap();
@@ -2902,7 +3282,17 @@ async fn root_queries_are_validated() {
     let wire = s.world.answer(&hickory_proto::rr::Name::root(), RecordType::NS);
     let at = Timestamp::now();
     s.post(s.logged("", "NS", wire, at)).await;
-    let fallback = |qname: &str| s.q(qname, "SOA", "NOERROR", "allow", None, &[], json!({"truncated": true}));
+    let fallback = |qname: &str| {
+        s.q(
+            qname,
+            "SOA",
+            "NOERROR",
+            "allow",
+            None,
+            &[],
+            json!({"truncated": true}),
+        )
+    };
     s.post(vec![fallback(""), fallback(".")]).await;
     s.run().await;
     let r = s.results("").await;
@@ -2912,7 +3302,11 @@ async fn root_queries_are_validated() {
         assert_eq!(detail["attempts"], json!(0), "{r:?}");
     }
     assert!(s.results(".").await.is_empty());
-    assert_eq!(s.world.asked(".", "SOA"), 1, "one fallback query for both spellings");
+    assert_eq!(
+        s.world.asked(".", "SOA"),
+        1,
+        "one fallback query for both spellings"
+    );
     // The result is reused for either spelling.
     s.post(vec![fallback(".")]).await;
     s.run().await;

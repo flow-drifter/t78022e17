@@ -283,7 +283,10 @@ async fn the_reserve_keeps_room_for_the_last_days_builds() {
     build(&c, "b").await.expect("built");
     assert_eq!(c.state.keys.work_files(), 0, "the build's work file went with it");
     let work = c.state.retention.build_work_peak(c.state.clock.instant());
-    assert!(work < 100, "the build's key work was not in core.db: {work} pages");
+    assert!(
+        work < 100,
+        "the build's key work was not in core.db: {work} pages"
+    );
     run_retention(&c).await;
     let m = c.state.retention.last_maintenance().unwrap();
     assert_eq!(m.build_work, work, "{m:?}");
@@ -753,10 +756,16 @@ async fn key_hits_of_a_damaged_key_set_stay_until_it_is_whole() {
     c.state.compiler.fail_next_build("dd", "held by the test");
     c.state.compiler.fail_next_build("rr", "held by the test");
     let mut events = c.state.compiler.events();
-    reg.install(reg.assemble("dd", None, Vec::new(), None, None, Default::default()).unwrap());
+    reg.install(
+        reg.assemble("dd", None, Vec::new(), None, None, Default::default())
+            .unwrap(),
+    );
     reg.mark_damaged("dd", "a test found a file missing");
     let e = common::wait::next_build(&c, &mut events, "dd").await;
-    assert!(matches!(e, picket_core::compiler::BuildEvent::Failed { .. }), "{e:?}");
+    assert!(
+        matches!(e, picket_core::compiler::BuildEvent::Failed { .. }),
+        "{e:?}"
+    );
     let file = reg.view("rr").keys[0].clone();
     let (off, len) = file.filter_part();
     let mut bytes = std::fs::read(file.path()).unwrap();
@@ -787,10 +796,25 @@ async fn key_hits_of_a_damaged_key_set_stay_until_it_is_whole() {
     assert_eq!(c.state.scheduler.heavy.stats().failed, 0, "the step did not fail");
     assert!(reg.is_damaged("rr"), "the read marked the set");
     let e = common::wait::next_build(&c, &mut events, "rr").await;
-    assert!(matches!(e, picket_core::compiler::BuildEvent::Failed { .. }), "{e:?}");
-    assert_eq!(hit_keys(&c, "dd").await, ["org.gone", "org.kept"], "no files: nothing known");
-    assert_eq!(hit_keys(&c, "rr").await, ["org.gone", "org.kept"], "unreadable: nothing known");
-    assert_eq!(hit_keys(&c, "zz").await, ["org.kept"], "a whole set's gone key loses its hit");
+    assert!(
+        matches!(e, picket_core::compiler::BuildEvent::Failed { .. }),
+        "{e:?}"
+    );
+    assert_eq!(
+        hit_keys(&c, "dd").await,
+        ["org.gone", "org.kept"],
+        "no files: nothing known"
+    );
+    assert_eq!(
+        hit_keys(&c, "rr").await,
+        ["org.gone", "org.kept"],
+        "unreadable: nothing known"
+    );
+    assert_eq!(
+        hit_keys(&c, "zz").await,
+        ["org.kept"],
+        "a whole set's gone key loses its hit"
+    );
 
     // Whole again (as its full build leaves it): its hits go as anyone's.
     keys.put_head("dd", &[("org.kept", 2)]).unwrap();
@@ -1134,7 +1158,11 @@ async fn bundle_retention_follows_core_clock() {
     for id in v1_blobs.union(&v2_blobs) {
         let (row, file) = blob(id.clone()).await;
         let (_, _, created_at) = row.expect("a registered bundle blob");
-        assert_eq!(created_at, picket_core::util::ts(&origin), "blob {id} is stamped on core's clock");
+        assert_eq!(
+            created_at,
+            picket_core::util::ts(&origin),
+            "blob {id} is stamped on core's clock"
+        );
         assert!(file);
     }
 
@@ -1145,7 +1173,11 @@ async fn bundle_retention_follows_core_clock() {
     let (used, _) = version(v1.clone()).await.unwrap();
     assert!(used.is_some(), "v1 stays inside bundle_versions on core's clock");
     let (used, _) = version(v2.clone()).await.unwrap();
-    assert_eq!(used, Some(Some(c.state.clock.now_ts())), "the live version is used at core's time");
+    assert_eq!(
+        used,
+        Some(Some(c.state.clock.now_ts())),
+        "the live version is used at core's time"
+    );
     for id in &only_v1 {
         assert!(blob(id.clone()).await.1, "v1's blob {id} stays");
     }

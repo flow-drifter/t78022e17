@@ -294,7 +294,10 @@ async fn older_partitions_are_analysed_and_retro_matched() {
     .await;
     assert_eq!(s.part::<i64>(then, "PRAGMA user_version"), 2, "never migrated");
     let timings: String = s.part(then, "SELECT timings_json FROM events WHERE seq = 1");
-    assert_eq!(serde_json::from_str::<Value>(&timings).unwrap(), json!({"total":41,"filter":6}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&timings).unwrap(),
+        json!({"total":41,"filter":6})
+    );
     let id = picket_core::logs::record::record_id(&ts(then), &s.edge.id, "b-o", 1);
     let (status, detail) = get(&s.c, &format!("/logs/{id}")).await;
     assert_eq!(status, 200);
@@ -373,7 +376,10 @@ async fn a_poisoned_record_is_skipped_and_other_partitions_go_on() {
         s.metric_total("analysis_skipped", "\"work\":\"analysis\"").await,
         1.0
     );
-    assert_eq!(s.metric_total("queue_dropped", "\"queue\":\"attribution\"").await, 1.0);
+    assert_eq!(
+        s.metric_total("queue_dropped", "\"queue\":\"attribution\"").await,
+        1.0
+    );
     assert_eq!(analysis::drain(&s.c.state).await.unwrap(), 0);
 }
 
@@ -466,8 +472,10 @@ async fn an_idle_analysis_loop_waits() {
     let before = s.c.state.analysis.turns();
     s.c.state.analysis.set_paused(false);
     let idle = s.c.state.analysis.idle_after(before).await;
-    assert!(idle - before <= 3, "an idle loop span from turn {before} to {idle}");
-
+    assert!(
+        idle - before <= 3,
+        "an idle loop span from turn {before} to {idle}"
+    );
 }
 
 /// README §2 Bounded: a turn that leaves work ready starts the next at once, but a paused loop
@@ -506,6 +514,8 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
     pause.resume.notify_one();
     // The already-ready follow-up observes the pause and must then park.
     let idle = st.analysis.idle_after(before).await;
-    assert!(idle - before <= 3, "paused loop span from turn {before} to {idle}");
-
+    assert!(
+        idle - before <= 3,
+        "paused loop span from turn {before} to {idle}"
+    );
 }

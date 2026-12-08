@@ -69,7 +69,12 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
     .await;
     put_entity(&c,"lookup-providers","reputation",json!({"id":"reputation","name":"Reputation","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"pointer":"/risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
     save(&c, &format!("{RULES}||192.0.2.88^\n||rewrite.preview.demo^$dnsrewrite=192.0.2.70\n||rewrite.preview.demo^$dnsrewrite=2001:db8::70\n||negative.preview.demo^$dnsrewrite=NXDOMAIN\n")).await;
-    for id in ["preview-profile", "check-everything", "no-filter", "with-provider"] {
+    for id in [
+        "preview-profile",
+        "check-everything",
+        "no-filter",
+        "with-provider",
+    ] {
         let mut p = profile();
         p["id"] = json!(id);
         p["upstream_group"] = json!("sample");
@@ -80,7 +85,9 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
                 p["block"] = json!([]);
                 p["allow"] = json!([]);
             }
-            "with-provider" => p["lookup_providers"] = json!([{"provider":"reputation","timing":"before_answer"}]),
+            "with-provider" => {
+                p["lookup_providers"] = json!([{"provider":"reputation","timing":"before_answer"}])
+            }
             _ => {}
         }
         put_entity(&c, "profiles", id, p).await;
@@ -123,7 +130,9 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
     .unwrap();
     let edge = &running.edge;
     let serving = c.state.edges.publisher.current(&registered.id).unwrap();
-    let mut d = picket_edge::desired::Desired::from_policy(picket_api::edge_config::EdgeConfig::clone(&serving.config));
+    let mut d = picket_edge::desired::Desired::from_policy(picket_api::edge_config::EdgeConfig::clone(
+        &serving.config,
+    ));
     d.bundles = serving.manifest.bundles.clone();
     d.verdict_sets = serving.manifest.verdict_sets.clone();
     let cfg = Arc::new(d);

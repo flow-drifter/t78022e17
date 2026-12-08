@@ -103,20 +103,39 @@ async fn a_tls_refusal_title_claims_only_what_the_client_lacked() {
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
     let cases = [
-        ("192.168.1.51", json!("tls11_or_older"), "192.168.1.51 offers no TLS 1.3, so listener lan-dot refuses it"),
-        ("192.168.1.52", json!("no_tls13"), "192.168.1.52 offers no TLS 1.3, so listener lan-dot refuses it"),
+        (
+            "192.168.1.51",
+            json!("tls11_or_older"),
+            "192.168.1.51 offers no TLS 1.3, so listener lan-dot refuses it",
+        ),
+        (
+            "192.168.1.52",
+            json!("no_tls13"),
+            "192.168.1.52 offers no TLS 1.3, so listener lan-dot refuses it",
+        ),
         (
             "192.168.1.53",
             json!("no_signature_algorithms"),
             "192.168.1.53 sends no TLS signature algorithms, so listener lan-dot refuses its handshake",
         ),
-        ("192.168.1.54", json!("a_later_reason"), "listener lan-dot refuses the TLS handshake of 192.168.1.54"),
-        ("192.168.1.55", Value::Null, "listener lan-dot refuses the TLS handshake of 192.168.1.55"),
+        (
+            "192.168.1.54",
+            json!("a_later_reason"),
+            "listener lan-dot refuses the TLS handshake of 192.168.1.54",
+        ),
+        (
+            "192.168.1.55",
+            Value::Null,
+            "listener lan-dot refuses the TLS handshake of 192.168.1.55",
+        ),
     ];
     let batch: Vec<Value> = (1..)
         .zip(&cases)
         .map(|(seq, (client, offered, _))| {
-            tls_refused(seq, json!({"source_addr": client, "offered": offered, "sni": null}))
+            tls_refused(
+                seq,
+                json!({"source_addr": client, "offered": offered, "sni": null}),
+            )
         })
         .collect();
     assert_eq!(a.post_logs(&batch).await.status(), 200);
@@ -254,7 +273,12 @@ async fn a_deleted_edges_tls_refusal_alerts_resolve_and_keep_their_history() {
     for (seq, d) in (1u64..).zip(&devices) {
         assert_eq!(gone.post_logs(&[tls_refused(seq, d.clone())]).await.status(), 200);
     }
-    assert_eq!(kept.post_logs(&[tls_refused(1, devices[1].clone())]).await.status(), 200);
+    assert_eq!(
+        kept.post_logs(&[tls_refused(1, devices[1].clone())])
+            .await
+            .status(),
+        200
+    );
     let gone_keys = [
         format!("edge_tls_version_refused:{}:02:00:00:00:00:01", gone.id),
         format!("edge_tls_version_refused:{}:old-printer", gone.id),
@@ -271,7 +295,11 @@ async fn a_deleted_edges_tls_refusal_alerts_resolve_and_keep_their_history() {
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     for key in &gone_keys {
         let al = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
-        assert_eq!((al.state, al.severity), (AlertState::Resolved, Severity::Warning), "{key}");
+        assert_eq!(
+            (al.state, al.severity),
+            (AlertState::Resolved, Severity::Warning),
+            "{key}"
+        );
         assert_eq!(al.edge.as_deref(), Some(gone.id.as_str()), "{key}");
         let (_, history, _) = c.state.alerts.get(al.id).await.unwrap();
         let changes: Vec<&str> = history.iter().map(|h| h.change.as_str()).collect();

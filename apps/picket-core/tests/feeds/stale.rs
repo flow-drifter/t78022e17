@@ -165,7 +165,10 @@ async fn schedule(c: &Core) -> (Option<u64>, String) {
         .json()
         .await
         .unwrap();
-    (v["period_s"].as_u64(), v["pattern"].as_str().unwrap_or_default().to_string())
+    (
+        v["period_s"].as_u64(),
+        v["pattern"].as_str().unwrap_or_default().to_string(),
+    )
 }
 
 /// FP8 (feed-scheduling.md §4 "Rebuild", §6): a learner rebuild replays the epoch's warm start
@@ -178,7 +181,11 @@ async fn a_rebuild_keeps_the_warm_start() {
     let before = c.state.feeds.learner("gh-list").unwrap();
     assert!(before.changes.len() >= 19, "{:?}", before.changes);
     let (period, pattern) = schedule(&c).await;
-    assert_eq!(period, Some(86_400), "the warm start learned a daily feed: {pattern}");
+    assert_eq!(
+        period,
+        Some(86_400),
+        "the warm start learned a daily feed: {pattern}"
+    );
     assert!(pattern.starts_with("daily at "), "{pattern}");
     c.state.feeds.rebuild_learners_now(&c.state).await;
     let after = c.state.feeds.learner("gh-list").unwrap();
@@ -190,5 +197,9 @@ async fn a_rebuild_keeps_the_warm_start() {
     let t = picket_core::feeds::schedule::to_secs(Timestamp::now());
     let (a, b) = (after.rate(t), before.rate(t));
     assert!(a > b / 3.0 && a < b * 3.0, "rate {a} after vs {b} before");
-    assert_eq!(schedule(&c).await, (period, pattern), "the rebuild learned the same schedule");
+    assert_eq!(
+        schedule(&c).await,
+        (period, pattern),
+        "the rebuild learned the same schedule"
+    );
 }

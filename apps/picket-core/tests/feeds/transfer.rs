@@ -91,7 +91,9 @@ async fn save(c: &Core, feed: &str, content: &str) {
         None
     };
     let r = ui(c, Method::PUT, &format!("/feeds/{feed}/file"))
-        .base_version(&base).header("content-type", "text/plain").body(content.to_string())
+        .base_version(&base)
+        .header("content-type", "text/plain")
+        .body(content.to_string())
         .send()
         .await
         .unwrap();
@@ -101,7 +103,13 @@ async fn save(c: &Core, feed: &str, content: &str) {
 /// Imports `body` as the UI sends it: a feed export as JSON, anything else as a file.
 async fn import(c: &Core, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
     let json = picket_core::feeds::body::looks_like_export(&body);
-    import_as(c, path, if json { "application/json" } else { "text/plain" }, body).await
+    import_as(
+        c,
+        path,
+        if json { "application/json" } else { "text/plain" },
+        body,
+    )
+    .await
 }
 
 async fn import_as(c: &Core, path: &str, content_type: &str, body: Vec<u8>) -> (StatusCode, Value) {
@@ -158,7 +166,11 @@ async fn a_new_feeds_import_stores_only_into_the_feed_it_created() {
             resume.send(()).unwrap();
         };
         let ((st, v), ()) = tokio::join!(write, race);
-        let want = if again { StatusCode::CONFLICT } else { StatusCode::NOT_FOUND };
+        let want = if again {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::NOT_FOUND
+        };
         assert_eq!(st, want, "{id}: {v}");
         assert_eq!(
             count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", id).await,
@@ -207,9 +219,16 @@ async fn a_new_feeds_import_stores_only_while_its_feed_reads_it() {
         let ((st, v), ()) = tokio::join!(write, race);
         if ok {
             assert_eq!(st, StatusCode::CREATED, "{id}: {v}");
-            assert_eq!(get_json(&c, &format!("/feeds/{id}/file")).await["content"], "a.example\n");
+            assert_eq!(
+                get_json(&c, &format!("/feeds/{id}/file")).await["content"],
+                "a.example\n"
+            );
         } else {
-            assert_eq!((st, &v["error"]["code"]), (StatusCode::CONFLICT, &json!("conflict")), "{id}: {v}");
+            assert_eq!(
+                (st, &v["error"]["code"]),
+                (StatusCode::CONFLICT, &json!("conflict")),
+                "{id}: {v}"
+            );
             assert_eq!(
                 count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", &id).await,
                 0,
@@ -254,7 +273,12 @@ async fn a_write_is_checked_against_the_feed_it_is_stored_into() {
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), StatusCode::CREATED, "{id}: {}", r.text().await.unwrap());
+        assert_eq!(
+            r.status(),
+            StatusCode::CREATED,
+            "{id}: {}",
+            r.text().await.unwrap()
+        );
         assert_eq!(
             c.state.feeds.def(id).map(|d| d.format),
             Some(FeedFormat::Plain),
@@ -274,14 +298,19 @@ async fn a_write_is_checked_against_the_feed_it_is_stored_into() {
                     .header("content-type", "text/plain")
                     .body("x.example\n")
             } else {
-                ui(&c, Method::POST, &format!("/feeds/{id}/file/lines")).json(&json!({"lines": ["x.example"]}))
+                ui(&c, Method::POST, &format!("/feeds/{id}/file/lines"))
+                    .json(&json!({"lines": ["x.example"]}))
             }
             .send()
             .await
             .unwrap();
             (r.status(), r.json().await.unwrap_or(Value::Null))
         };
-        let want = if saved { StatusCode::OK } else { StatusCode::UNPROCESSABLE_ENTITY };
+        let want = if saved {
+            StatusCode::OK
+        } else {
+            StatusCode::UNPROCESSABLE_ENTITY
+        };
         assert_eq!(st, want, "{id}: {v}");
         assert_eq!(
             count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", id).await,
@@ -384,12 +413,7 @@ async fn adblock_round_trips_through_both_exports() {
         "{text}"
     );
     assert!(text.trim_end().ends_with("! picket-first-seen: none"), "{text}");
-    let (st, v) = import(
-        &c,
-        "/feeds/import?id=copy2",
-        text.as_bytes().to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/import?id=copy2", text.as_bytes().to_vec()).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     runs_done(&c, "copy2", 1).await;
     assert_eq!(entries(&c, "copy2"), src);
@@ -462,12 +486,7 @@ async fn misp_round_trips_with_its_type_and_dates() {
         (f["type"].as_str(), f["picket_first_seen"]["a.example"].as_str()),
         (Some("string"), Some(day("2020-01-02").as_str()))
     );
-    let (st, v) = import(
-        &c,
-        "/feeds/import?id=w3",
-        file.as_bytes().to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/import?id=w3", file.as_bytes().to_vec()).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     runs_done(&c, "w3", 1).await;
     assert_eq!(entries(&c, "w3"), src);
@@ -544,7 +563,9 @@ async fn merging_and_replacing_a_manual_feed() {
     let (st, v) = import(
         &c,
         &format!("/feeds/m/import?mode=merge&base_version={v1}"),
-        "! picket-first-seen: 2019-01-01\na.example\n! picket-first-seen: none\nb.example\n".as_bytes().to_vec(),
+        "! picket-first-seen: 2019-01-01\na.example\n! picket-first-seen: none\nb.example\n"
+            .as_bytes()
+            .to_vec(),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -608,10 +629,7 @@ async fn merging_and_replacing_a_manual_feed() {
     assert_eq!(st, StatusCode::OK, "{v}");
     runs_done(&c, "m", 4).await;
     assert_eq!(
-        entries(&c, "m")
-            .iter()
-            .map(|e| e.1.as_str())
-            .collect::<Vec<_>>(),
+        entries(&c, "m").iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
         vec!["z.example"]
     );
     // Appends to a misp-warninglist feed are refused.
@@ -654,12 +672,7 @@ async fn merging_into_an_aggregate_provider_feed() {
         .await
         .unwrap();
     // Replacing a provider feed is refused.
-    let (st, _) = import(
-        &c,
-        "/feeds/agg/import?mode=replace",
-        b"x.example\n".to_vec(),
-    )
-    .await;
+    let (st, _) = import(&c, "/feeds/agg/import?mode=replace", b"x.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     // Keys in order: picket_feed_export first, feed before entries.
     let export =
@@ -805,12 +818,7 @@ async fn an_accepted_provider_import_survives_a_full_heavy_lane_and_a_restart() 
     agg_feed(&c).await;
     let gate = block_heavy_lane(&c).await;
     let dropped = c.state.scheduler.heavy.stats().dropped;
-    let (st, v) = import(
-        &c,
-        "/feeds/agg/import?mode=merge",
-        b"imported.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/agg/import?mode=merge", b"imported.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["run_queued"], true);
     assert!(
@@ -832,8 +840,7 @@ async fn an_accepted_provider_import_survives_a_full_heavy_lane_and_a_restart() 
     picket_core::feeds::resume_imports_now(&c.state).await;
     let mut applied = false;
     for _ in 0..150 {
-        if entries(&c, "agg").iter().any(|e| e.1 == "imported.example") && !c.state.feeds.is_busy("agg")
-        {
+        if entries(&c, "agg").iter().any(|e| e.1 == "imported.example") && !c.state.feeds.is_busy("agg") {
             applied = true;
             break;
         }
@@ -902,19 +909,12 @@ async fn an_import_is_bound_to_the_feed_and_settings_it_was_checked_against() {
         "{imp}"
     );
     assert!(
-        !entries(&c, "agg")
-            .iter()
-            .any(|e| e.1.contains("stale-format")),
+        !entries(&c, "agg").iter().any(|e| e.1.contains("stale-format")),
         "nothing checked under the old settings was ingested"
     );
     // Accepted, then the feed is deleted and created again under its id.
     let gate = block_heavy_lane(&c).await;
-    let (st, v) = import(
-        &c,
-        "/feeds/agg/import?mode=merge",
-        b"old-feed.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/agg/import?mode=merge", b"old-feed.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     gate.notify_one();
     wait_until("the heavy lane to drain", || async {
@@ -950,12 +950,7 @@ async fn an_import_is_bound_to_the_feed_and_settings_it_was_checked_against() {
     let c2 = std::sync::Arc::new(c);
     let c3 = c2.clone();
     let req = tokio::spawn(async move {
-        import(
-            &c3,
-            "/feeds/agg/import?mode=merge",
-            b"raced.example\n".to_vec(),
-        )
-        .await
+        import(&c3, "/feeds/agg/import?mode=merge", b"raced.example\n".to_vec()).await
     });
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     put_feed(&c2, "agg", |v| {
@@ -1224,7 +1219,10 @@ async fn import_target(misp: bool) -> (TestServer, Core, Vec<u8>) {
 async fn queued_import_job(
     c: &Core,
     body: Vec<u8>,
-) -> (picket_core::feeds::ingest::IngestJob, std::sync::Arc<tokio::sync::Notify>) {
+) -> (
+    picket_core::feeds::ingest::IngestJob,
+    std::sync::Arc<tokio::sync::Notify>,
+) {
     let gate = block_heavy_lane_with(c, false).await;
     let (st, v) = import(c, "/feeds/agg/import?mode=merge", body).await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -1460,12 +1458,7 @@ async fn a_provider_feed_holds_one_waiting_import_and_deleting_it_drops_that_imp
     let c = core_with(Some(&srv)).await;
     agg_feed(&c).await;
     let gate = block_heavy_lane(&c).await;
-    let (st, v) = import(
-        &c,
-        "/feeds/agg/import?mode=merge",
-        b"first.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/agg/import?mode=merge", b"first.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     wait_until("the refused run's retry", || async {
         c.state.feeds.import_retry_at("agg").is_some() && !c.state.feeds.is_busy("agg")
@@ -1474,12 +1467,7 @@ async fn a_provider_feed_holds_one_waiting_import_and_deleting_it_drops_that_imp
     wait_until("the refusal counted", || async { import_attempts(&c).await >= 1 }).await;
     let (mut compress, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
     drop(resume);
-    let (st, v) = import(
-        &c,
-        "/feeds/agg/import?mode=merge",
-        b"second.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/agg/import?mode=merge", b"second.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert_eq!(v["error"]["code"], "busy", "{v}");
     assert_eq!(pending_imports(&c).await, 1, "the second import isn't stored");
@@ -1629,8 +1617,13 @@ async fn waiting_imports_are_bounded_in_bytes() {
             .db
             .write(move |db| {
                 let b3: String =
-                    db.query_row("SELECT blob FROM feed_imports WHERE feed_id = 'agg1'", [], |r| r.get(0))?;
-                let size = std::io::copy(&mut picket_core::blobs::open_text(&data_dir, &b3)?, &mut std::io::sink())?;
+                    db.query_row("SELECT blob FROM feed_imports WHERE feed_id = 'agg1'", [], |r| {
+                        r.get(0)
+                    })?;
+                let size = std::io::copy(
+                    &mut picket_core::blobs::open_text(&data_dir, &b3)?,
+                    &mut std::io::sink(),
+                )?;
                 let tx = db.transaction()?;
                 picket_core::blobs::register(&tx, &b3, "download", size, &picket_core::util::now_ts())?;
                 tx.commit()?;
@@ -1666,18 +1659,31 @@ async fn waiting_imports_are_bounded_in_bytes() {
         import(&c, "/feeds/agg5/import?mode=merge", b"x.example\n".to_vec()),
         lose_size
     );
-    assert_eq!((st, &body["error"]["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")), "{body}");
+    assert_eq!(
+        (st, &body["error"]["code"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")),
+        "{body}"
+    );
     assert_eq!(pending_imports(&c).await, 4);
     let_go(&c).await;
     let digest = blake3::hash(b"x.example\n").to_hex().to_string();
-    assert_eq!(count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await, 0);
+    assert_eq!(
+        count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await,
+        0
+    );
     // Known again: admitted, once.
     restore(&c).await;
     let (st, body) = import(&c, "/feeds/agg5/import?mode=merge", b"x.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(pending_imports(&c).await, 5);
-    assert_eq!(count(&c, "SELECT count(*) FROM feed_imports WHERE feed_id = ?1", "agg5").await, 1);
-    assert_eq!(count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await, 1);
+    assert_eq!(
+        count(&c, "SELECT count(*) FROM feed_imports WHERE feed_id = ?1", "agg5").await,
+        1
+    );
+    assert_eq!(
+        count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await,
+        1
+    );
     gate.notify_one();
 }
 
@@ -1701,13 +1707,20 @@ async fn a_merge_accepted_before_the_feeds_first_run_still_takes_its_list() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
     let parts = futures_util::stream::unfold(rx, |mut rx| async move {
         let part = rx.recv().await?;
-        Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())), rx))
+        Some((
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())),
+            rx,
+        ))
     });
     tx.send(r#"{"name": "n", "type": "string", "#).unwrap();
-    let merge = ui(&c, Method::POST, &format!("/feeds/bare/import?mode=merge&base_version={version}"))
-        .header("content-type", "text/plain")
-        .body(reqwest::Body::wrap_stream(parts))
-        .send();
+    let merge = ui(
+        &c,
+        Method::POST,
+        &format!("/feeds/bare/import?mode=merge&base_version={version}"),
+    )
+    .header("content-type", "text/plain")
+    .body(reqwest::Body::wrap_stream(parts))
+    .send();
     let first_run = async {
         wait_until("the merge accepted, its body arriving", || async {
             std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, |d| d.count()) > 0
@@ -1725,7 +1738,11 @@ async fn a_merge_accepted_before_the_feeds_first_run_still_takes_its_list() {
             .read(|db| Ok::<_, anyhow::Error>(picket_core::feeds::store::applied_misp_type(db, "bare")?))
             .await
             .unwrap();
-        assert_eq!(applied.as_deref(), Some("string"), "the first run applied the list type");
+        assert_eq!(
+            applied.as_deref(),
+            Some("string"),
+            "the first run applied the list type"
+        );
         tx.send(r#""list": ["y.example"]}"#).unwrap();
         drop(tx);
     };
@@ -1736,7 +1753,10 @@ async fn a_merge_accepted_before_the_feeds_first_run_still_takes_its_list() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let file = get_json(&c, "/feeds/bare/file").await;
     let content = file["content"].as_str().unwrap();
-    assert!(content.contains("x.example") && content.contains("y.example"), "{content}");
+    assert!(
+        content.contains("x.example") && content.contains("y.example"),
+        "{content}"
+    );
 }
 
 async fn import_ids(c: &Core) -> Vec<(i64, String)> {
@@ -1771,12 +1791,7 @@ async fn a_deleted_feeds_queued_import_never_removes_another_feeds_import() {
     .await;
     runs_done(&c, "other", 1).await;
     let gate = block_heavy_lane_with(&c, false).await;
-    let (st, v) = import(
-        &c,
-        "/feeds/agg/import?mode=merge",
-        b"deleted.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/agg/import?mode=merge", b"deleted.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let old = import_ids(&c).await;
     assert_eq!(old.len(), 1, "{old:?}");
@@ -1787,12 +1802,7 @@ async fn a_deleted_feeds_queued_import_never_removes_another_feeds_import() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(pending_imports(&c).await, 0);
-    let (st, v) = import(
-        &c,
-        "/feeds/other/import?mode=merge",
-        b"kept.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/other/import?mode=merge", b"kept.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let new = import_ids(&c).await;
     assert_eq!(new.len(), 1, "{new:?}");
@@ -1849,12 +1859,7 @@ async fn an_import_dropped_after_its_attempts_is_a_rejected_run_that_says_why() 
     };
     // Refused every time: dropped once its attempts are spent, as a rejected run.
     let gate = block_heavy_lane(&c).await;
-    let (st, v) = import(
-        &c,
-        "/feeds/agg/import?mode=merge",
-        b"refused.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/agg/import?mode=merge", b"refused.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     refusals(picket_core::feeds::ingest::MAX_IMPORT_ATTEMPTS + 1).await;
     wait_until("the import dropped", || async {
@@ -1883,12 +1888,7 @@ async fn an_import_dropped_after_its_attempts_is_a_rejected_run_that_says_why() 
     );
     // Refused until its attempts are spent, then started: rejected at its start, saying why.
     let gate = block_heavy_lane(&c).await;
-    let (st, v) = import(
-        &c,
-        "/feeds/agg/import?mode=merge",
-        b"late.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/agg/import?mode=merge", b"late.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     refusals(picket_core::feeds::ingest::MAX_IMPORT_ATTEMPTS).await;
     wait_until("the last refusal counted", || async {
@@ -2050,7 +2050,9 @@ async fn query_settings_never_override_an_export() {
     let (st, v) = import(
         &c,
         "/feeds/import?id=bare&category=security&redirects=drop&strict_hostnames=true",
-        r#"{"name": "n", "type": "string", "list": ["x.example"]}"#.as_bytes().to_vec(),
+        r#"{"name": "n", "type": "string", "list": ["x.example"]}"#
+            .as_bytes()
+            .to_vec(),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
@@ -2061,8 +2063,13 @@ async fn query_settings_never_override_an_export() {
         &c,
         &format!("/feeds/bare/import?mode=merge&base_version={version}&strict_hostnames=true"),
         br#"{"name":"n","type":"string","list":["y.example"]}"#.to_vec(),
-    ).await;
-    assert_eq!(status, StatusCode::OK, "raw MISP inherits the target's hostname policy: {result}");
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "raw MISP inherits the target's hostname policy: {result}"
+    );
     assert_eq!(
         (
             f["format"].as_str(),
@@ -2095,9 +2102,17 @@ async fn a_plain_list_import_takes_rule_policy_and_safety_check_against() {
         json!({"redirects": "drop", "client_rules": "drop", "browser_changes": "keep"}),
         "{f}"
     );
-    let (st, v) = import(&c, "/feeds/import?id=p2&safety_check_against=warn-common", list.clone()).await;
+    let (st, v) = import(
+        &c,
+        "/feeds/import?id=p2&safety_check_against=warn-common",
+        list.clone(),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    assert_eq!(get_json(&c, "/feeds/p2").await["safety_check_against"], json!(["warn-common"]));
+    assert_eq!(
+        get_json(&c, "/feeds/p2").await["safety_check_against"],
+        json!(["warn-common"])
+    );
     // Defaults: a manual feed keeps all three; safety_check_against follows the category.
     let (st, v) = import(&c, "/feeds/import?id=p3", list.clone()).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
@@ -2109,7 +2124,12 @@ async fn a_plain_list_import_takes_rule_policy_and_safety_check_against() {
         "{f}"
     );
     // Validated like the feed's fields: safety_check_against names warn bundles only.
-    let (st, v) = import(&c, "/feeds/import?id=p4&safety_check_against=block-common", list.clone()).await;
+    let (st, v) = import(
+        &c,
+        "/feeds/import?id=p4&safety_check_against=block-common",
+        list.clone(),
+    )
+    .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert_eq!(field(&v), Some("safety_check_against"), "{v}");
     assert!(c.state.feeds.def("p4").is_none());
@@ -2124,7 +2144,10 @@ async fn a_plain_list_import_takes_rule_policy_and_safety_check_against() {
 /// decompressed); an export may be 32 times it. Nothing is created on a refusal.
 #[tokio::test(flavor = "multi_thread")]
 async fn imports_are_told_apart_by_media_type() {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}, "feeds": {"max_download_mib": 1}}))).await;
+    let c = common::start_core(Some(
+        json!({"web": {"tls": "off"}, "feeds": {"max_download_mib": 1}}),
+    ))
+    .await;
     let misp = r#"{"name": "n", "type": "hostname", "list": ["a.example", "b.example"]}"#;
     // A MISP list is a file, whichever file type says so; gzip allowed.
     let (st, v) = import_as(&c, "/feeds/import?id=m1", "application/octet-stream", misp.into()).await;
@@ -2143,11 +2166,31 @@ async fn imports_are_told_apart_by_media_type() {
     let export = get(&c, "/feeds/m1/export").await.bytes().await.unwrap().to_vec();
     let big = "x.example\n".repeat(110_000);
     for (ct, body, status, says) in [
-        ("application/json", misp.as_bytes().to_vec(), 422, "a MISP list included"),
-        ("application/json", br#"{"file": "a.example\n"}"#.to_vec(), 422, "feed export"),
+        (
+            "application/json",
+            misp.as_bytes().to_vec(),
+            422,
+            "a MISP list included",
+        ),
+        (
+            "application/json",
+            br#"{"file": "a.example\n"}"#.to_vec(),
+            422,
+            "feed export",
+        ),
         ("text/plain", export.clone(), 422, "feed export"),
-        ("application/octet-stream", b"\xff\xfe".to_vec(), 422, "line 1 isn't UTF-8"),
-        ("multipart/form-data; boundary=x", b"a.example\n".to_vec(), 415, "application/json"),
+        (
+            "application/octet-stream",
+            b"\xff\xfe".to_vec(),
+            422,
+            "line 1 isn't UTF-8",
+        ),
+        (
+            "multipart/form-data; boundary=x",
+            b"a.example\n".to_vec(),
+            415,
+            "application/json",
+        ),
         ("text/plain", big.clone().into_bytes(), 413, "cap"),
     ] {
         let (st, v) = import_as(&c, "/feeds/import?id=refused&format=plain", ct, body).await;
@@ -2178,7 +2221,8 @@ async fn manual_writes_return_saved_at_which_the_run_carries() {
     let c = core_with(None).await;
     create_feed(&c, json!({"id": "m", "name": "M", "format": "adblock"})).await;
     let r = ui(&c, Method::PUT, "/feeds/m/file")
-        .header("content-type", "text/plain").body("||a.example^\n".to_string())
+        .header("content-type", "text/plain")
+        .body("||a.example^\n".to_string())
         .send()
         .await
         .unwrap();
@@ -2207,7 +2251,9 @@ async fn manual_writes_return_saved_at_which_the_run_carries() {
     // An unchanged save gives the current file's.
     let v = appended["version"].as_str().unwrap();
     let r = ui(&c, Method::PUT, "/feeds/m/file")
-        .base_version(v).header("content-type", "text/plain").body("||a.example^\n||b.example^\n".to_string())
+        .base_version(v)
+        .header("content-type", "text/plain")
+        .body("||a.example^\n||b.example^\n".to_string())
         .send()
         .await
         .unwrap();
@@ -2215,12 +2261,7 @@ async fn manual_writes_return_saved_at_which_the_run_carries() {
     assert_eq!(same["changed"], false, "{same}");
     assert_eq!(same["saved_at"].as_str(), Some(at2.as_str()), "{same}");
     // An import into a new manual feed and into an existing one.
-    let (st, v) = import(
-        &c,
-        "/feeds/import?id=n",
-        b"||c.example^\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/import?id=n", b"||c.example^\n".to_vec()).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     runs_done(&c, "n", 1).await;
     let run = get_json(&c, "/feeds/n/runs?limit=1").await["items"][0].clone();
@@ -2292,7 +2333,8 @@ async fn manual_status_and_feed_run_events_carry_version_and_saved_at() {
     );
     let mut rx = c.state.events.subscribe();
     let r = ui(&c, Method::PUT, "/feeds/m/file")
-        .header("content-type", "text/plain").body("||a.example^\n".to_string())
+        .header("content-type", "text/plain")
+        .body("||a.example^\n".to_string())
         .send()
         .await
         .unwrap();
@@ -2308,7 +2350,9 @@ async fn manual_status_and_feed_run_events_carry_version_and_saved_at() {
     // A full heavy lane refuses the next save's run: the status shows the retry coming.
     let gate = block_heavy_lane(&c).await;
     let r = ui(&c, Method::PUT, "/feeds/m/file")
-        .base_version(&saved["version"]).header("content-type", "text/plain").body("||a.example^\n||b.example^\n".to_string())
+        .base_version(&saved["version"])
+        .header("content-type", "text/plain")
+        .body("||a.example^\n||b.example^\n".to_string())
         .send()
         .await
         .unwrap();
@@ -2494,7 +2538,12 @@ async fn plain_options_that_read_alike_are_the_same_setting() {
     let exports = |id: &'static str| {
         let c = &c;
         async move {
-            let json = get(c, &format!("/feeds/{id}/export")).await.bytes().await.unwrap().to_vec();
+            let json = get(c, &format!("/feeds/{id}/export"))
+                .await
+                .bytes()
+                .await
+                .unwrap()
+                .to_vec();
             let file = get(c, &format!("/feeds/{id}/export?as=file"))
                 .await
                 .bytes()
@@ -2511,7 +2560,12 @@ async fn plain_options_that_read_alike_are_the_same_setting() {
                 .as_str()
                 .unwrap()
                 .to_string();
-            let (st, v) = import(c, &format!("/feeds/{into}/import?mode=merge&base_version={v}"), body).await;
+            let (st, v) = import(
+                c,
+                &format!("/feeds/{into}/import?mode=merge&base_version={v}"),
+                body,
+            )
+            .await;
             (st, format!("{from} into {into}: {v}"))
         }
     };
@@ -2521,7 +2575,12 @@ async fn plain_options_that_read_alike_are_the_same_setting() {
             assert_eq!(st, StatusCode::OK, "{what}");
         }
     }
-    for (from, into) in [("subs", "omitted"), ("subs", "exact"), ("omitted", "subs"), ("exact", "subs")] {
+    for (from, into) in [
+        ("subs", "omitted"),
+        ("subs", "exact"),
+        ("omitted", "subs"),
+        ("exact", "subs"),
+    ] {
         for body in exports(from).await {
             let (st, what) = merge(from, into, body).await;
             assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{what}");
@@ -2529,10 +2588,16 @@ async fn plain_options_that_read_alike_are_the_same_setting() {
     }
     common::settled(&c).await;
     let before = runs(&c, "omitted").await;
-    put_feed(&c, "omitted", |v| v["format_options"] = json!({"domains_as": "exact"})).await;
+    put_feed(&c, "omitted", |v| {
+        v["format_options"] = json!({"domains_as": "exact"})
+    })
+    .await;
     common::settled(&c).await;
     assert_eq!(runs(&c, "omitted").await, before, "no re-ingest");
-    put_feed(&c, "omitted", |v| v["format_options"] = json!({"domains_as": "subdomains"})).await;
+    put_feed(&c, "omitted", |v| {
+        v["format_options"] = json!({"domains_as": "subdomains"})
+    })
+    .await;
     runs_done(&c, "omitted", before + 1).await;
 }
 
@@ -2555,12 +2620,7 @@ async fn an_import_cleanup_never_removes_another_feeds_record_with_the_same_id()
     .await;
     runs_done(&c, "other", 1).await;
     let gate = block_heavy_lane_with(&c, false).await;
-    let (st, v) = import(
-        &c,
-        "/feeds/agg/import?mode=merge",
-        b"deleted.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/agg/import?mode=merge", b"deleted.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let old = import_ids(&c).await;
     assert_eq!(old.len(), 1, "{old:?}");
@@ -2570,12 +2630,7 @@ async fn an_import_cleanup_never_removes_another_feeds_record_with_the_same_id()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let (st, v) = import(
-        &c,
-        "/feeds/other/import?mode=merge",
-        b"kept.example\n".to_vec(),
-    )
-    .await;
+    let (st, v) = import(&c, "/feeds/other/import?mode=merge", b"kept.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let old_id = old[0].0;
     c.state

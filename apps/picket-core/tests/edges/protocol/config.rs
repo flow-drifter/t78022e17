@@ -35,11 +35,31 @@ async fn config_objects_etags_ranges_and_access_rules() {
     assert_eq!(cfg["edge"]["id"], a.id.as_str());
     assert_eq!(cfg["edge"]["name"], "edge-a");
     // Only the edge's own: not under another edge's path, nor another edge's config under its own.
-    assert_eq!(b.get(&format!("/objects/configs/{}/{cid}.json", a.fp_path)).await.status(), 403);
-    assert_eq!(b.get(&format!("/objects/configs/{}/{cid}.json", b.fp_path)).await.status(), 404);
+    assert_eq!(
+        b.get(&format!("/objects/configs/{}/{cid}.json", a.fp_path))
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        b.get(&format!("/objects/configs/{}/{cid}.json", b.fp_path))
+            .await
+            .status(),
+        404
+    );
     // A name that isn't an id is no object (the client already folds `..` away).
-    assert_eq!(a.get(&format!("/objects/configs/{}/x.json", a.fp_path)).await.status(), 404);
-    assert_eq!(a.get(&format!("/objects/configs/{}/{cid}.json.bak", a.fp_path)).await.status(), 404);
+    assert_eq!(
+        a.get(&format!("/objects/configs/{}/x.json", a.fp_path))
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(
+        a.get(&format!("/objects/configs/{}/{cid}.json.bak", a.fp_path))
+            .await
+            .status(),
+        404
+    );
 
     // 304 on a matching If-None-Match: the status alone.
     let (st, etag, _) = a.config(Some(&id)).await;
@@ -181,7 +201,12 @@ async fn only_a_missing_blob_answers_404() {
             let gone = picket_core::blobs::put(&tx, &dd, kind, b"a blob whose file is deleted")?;
             let mut i = 0u32;
             let broken = loop {
-                let b = picket_core::blobs::put(&tx, &dd, kind, format!("a blob core can't reach {i}").as_bytes())?;
+                let b = picket_core::blobs::put(
+                    &tx,
+                    &dd,
+                    kind,
+                    format!("a blob core can't reach {i}").as_bytes(),
+                )?;
                 if b[..2] != gone[..2] {
                     break b;
                 }
@@ -269,7 +294,8 @@ async fn requests_ride_in_the_config_and_stay_pending_until_applied() {
     assert!(
         eventually(|| async {
             let (_, _, cfg) = a.config(None).await;
-            cfg["requests"]["revoked_allows"]["id"] == rid.as_str() && cfg["requests"]["revoked_allows"]["allows"] == json!(["a-19"])
+            cfg["requests"]["revoked_allows"]["id"] == rid.as_str()
+                && cfg["requests"]["revoked_allows"]["allows"] == json!(["a-19"])
         })
         .await
     );
@@ -313,7 +339,10 @@ async fn requests_ride_in_the_config_and_stay_pending_until_applied() {
     let rid2 = picket_core::edges::requests::revoke_allow(&c.state, &a.id, "a-20")
         .await
         .unwrap();
-    assert!(eventually(|| async { a.config(None).await.2["requests"]["revoked_allows"]["id"] == rid2.as_str() }).await);
+    assert!(
+        eventually(|| async { a.config(None).await.2["requests"]["revoked_allows"]["id"] == rid2.as_str() })
+            .await
+    );
     a.post_logs(&[json!({"t": "allow", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 2, "action": "expired",
                          "allow_id": "a-20", "source_addr": "192.168.1.140", "kind": "dns", "target": "x.example", "via": "expiry"})])
         .await;
@@ -366,7 +395,11 @@ async fn pins_end_on_a_have_report_and_convergence_is_tracked() {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match events.recv().await {
-                Ok(e) if e.kind == "edge_status" && e.data["edge"] == a.id.as_str() && e.data["event"] == "heartbeat" => {
+                Ok(e)
+                    if e.kind == "edge_status"
+                        && e.data["edge"] == a.id.as_str()
+                        && e.data["event"] == "heartbeat" =>
+                {
                     break;
                 }
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}

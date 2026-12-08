@@ -69,12 +69,13 @@ async fn column(c: &Core, col: &str) -> Option<String> {
 }
 
 async fn alert_state(c: &Core, key: &str) -> Option<String> {
-    c.state
-        .alerts
-        .get_by_key(key)
-        .await
-        .unwrap()
-        .map(|a| serde_json::to_value(a.state).unwrap().as_str().unwrap().to_string())
+    c.state.alerts.get_by_key(key).await.unwrap().map(|a| {
+        serde_json::to_value(a.state)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
 }
 
 /// A build reports the head it committed; the status API and the build row agree with it. A
@@ -163,7 +164,10 @@ async fn a_failed_build_is_retried_after_the_retry_delay() {
         Some(picket_core::util::ts(&time.now())),
         "recorded at the core's clock"
     );
-    assert_eq!(alert_state(&c, "bundle_build_failed:b").await.as_deref(), Some("open"));
+    assert_eq!(
+        alert_state(&c, "bundle_build_failed:b").await.as_deref(),
+        Some("open")
+    );
     assert_eq!(
         c.state.compiler.pending().retrying,
         vec![("b".to_string(), failed_at + RETRY_AFTER)],
@@ -212,9 +216,15 @@ async fn requests_during_a_build_merge_into_one_more_build() {
     let (at_commit_tx, at_commit) = tokio::sync::oneshot::channel::<()>();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     c.state.compiler.pause_next_commit(Box::pin(async move {
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = at_commit_tx.send(());
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = released.await;
     }));
     let mut events = c.state.compiler.events();
@@ -230,8 +240,15 @@ async fn requests_during_a_build_merge_into_one_more_build() {
     request(&c, "third", true);
     let p = c.state.compiler.pending();
     assert_eq!(p.running, vec!["b".to_string()], "{p:?}");
-    assert_eq!(p.requested, vec!["b".to_string()], "merged into one request: {p:?}");
-    assert!(p.queued.is_empty(), "nothing queued beside the running build: {p:?}");
+    assert_eq!(
+        p.requested,
+        vec!["b".to_string()],
+        "merged into one request: {p:?}"
+    );
+    assert!(
+        p.queued.is_empty(),
+        "nothing queued beside the running build: {p:?}"
+    );
 
     release.send(()).unwrap();
     let ha = match next_build(&c, &mut events, "b").await {
@@ -266,13 +283,24 @@ async fn requests_during_a_build_merge_into_one_more_build() {
 
 /// Holds the next build at its commit: resolves once it is there, and lets it go when the
 /// returned sender is used (or dropped).
-fn hold_next_commit(c: &Core) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+fn hold_next_commit(
+    c: &Core,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let (at_commit_tx, at_commit) = tokio::sync::oneshot::channel::<()>();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     c.state.compiler.pause_next_commit(Box::pin(async move {
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = at_commit_tx.send(());
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = released.await;
     }));
     (at_commit, release)
@@ -542,17 +570,31 @@ async fn build_now_answers_the_attempt_its_build_ends_after() {
     let mut events = c.state.compiler.events();
     let asked = build_now(&c, "b").await;
     assert_eq!(asked["attempt"], a, "{asked}");
-    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built { .. }
+    ));
     idle(&c).await;
     let st = status_of(&c, "b").await;
-    assert_eq!((st["attempt"].as_i64(), st["status"].as_str()), (Some(a + 1), Some("ok")), "{st}");
+    assert_eq!(
+        (st["attempt"].as_i64(), st["status"].as_str()),
+        (Some(a + 1), Some("ok")),
+        "{st}"
+    );
 
     c.state.compiler.fail_next_build("b", "injected failure");
     let asked = build_now(&c, "b").await;
     assert_eq!(asked["attempt"], a + 1, "{asked}");
-    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Failed { .. }));
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Failed { .. }
+    ));
     let st = status_of(&c, "b").await;
-    assert_eq!((st["attempt"].as_i64(), st["status"].as_str()), (Some(a + 2), Some("failed")), "{st}");
+    assert_eq!(
+        (st["attempt"].as_i64(), st["status"].as_str()),
+        (Some(a + 2), Some("failed")),
+        "{st}"
+    );
     assert!(st["failed_at"].is_string(), "{st}");
 
     // A build already running when Build now is asked for: its end is not the one asked for.
@@ -562,15 +604,25 @@ async fn build_now_answers_the_attempt_its_build_ends_after() {
     let asked = build_now(&c, "b").await;
     assert_eq!(asked["attempt"], a + 2, "{asked}");
     release.send(()).unwrap();
-    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built { .. }
+    ));
     let st = status_of(&c, "b").await;
     if st["attempt"] == a + 3 {
         assert_eq!(st["building"], true, "the build asked for still waits: {st}");
     }
-    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built { .. }
+    ));
     idle(&c).await;
     let st = status_of(&c, "b").await;
-    assert_eq!((st["attempt"].as_i64(), st["building"].as_bool()), (Some(a + 4), Some(false)), "{st}");
+    assert_eq!(
+        (st["attempt"].as_i64(), st["building"].as_bool()),
+        (Some(a + 4), Some(false)),
+        "{st}"
+    );
     assert_eq!(st["failed_at"], serde_json::Value::Null, "{st}");
 }
 
@@ -584,8 +636,17 @@ async fn a_build_failure_says_what_stays_and_retiring_resolves_it() {
     save_quietly(&c, "||a.example^\n").await;
     let mut events = c.state.compiler.events();
     c.state.compiler.fail_next_build("b", "first failure");
-    put_entity(&c, "bundles", "b", json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}]})).await;
-    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Failed { .. }));
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Failed { .. }
+    ));
     assert_eq!(
         alert_title(&c, "bundle_build_failed:b").await.as_deref(),
         Some("Bundle b failed its first build; it has no built version yet")
@@ -594,17 +655,30 @@ async fn a_build_failure_says_what_stays_and_retiring_resolves_it() {
 
     // The retry (asked for here) builds it; a later failure keeps that version.
     request(&c, "retry", true);
-    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built { .. }
+    ));
     c.state.compiler.fail_next_build("b", "second failure");
     request(&c, "again", true);
-    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Failed { .. }));
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Failed { .. }
+    ));
     assert_eq!(
         alert_title(&c, "bundle_build_failed:b").await.as_deref(),
         Some("Bundle b failed to build; edges keep its previous version")
     );
-    assert_eq!(alert_state(&c, "bundle_build_failed:b").await.as_deref(), Some("open"));
+    assert_eq!(
+        alert_state(&c, "bundle_build_failed:b").await.as_deref(),
+        Some("open")
+    );
 
-    let r = ui(&c, Method::DELETE, "/bundles/b").json(&json!({})).send().await.unwrap();
+    let r = ui(&c, Method::DELETE, "/bundles/b")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     assert_eq!(
         next_build(&c, &mut events, "b").await,
@@ -630,14 +704,25 @@ async fn a_build_row_of_another_incarnation_counts_as_none() {
     let live: i64 = c
         .state
         .db
-        .read(|db| Ok::<_, anyhow::Error>(db.query_row("SELECT incarnation FROM bundles WHERE id = 'b'", [], |r| r.get(0))?))
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT incarnation FROM bundles WHERE id = 'b'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
         .await
         .unwrap();
     let mut events = c.state.compiler.events();
-    picket_core::compiler::retire(&cx, "b", Some(live.wrapping_add(1))).await.unwrap();
+    picket_core::compiler::retire(&cx, "b", Some(live.wrapping_add(1)))
+        .await
+        .unwrap();
     assert_eq!(build_row(&c, "b").await.unwrap().1.as_deref(), Some(h1.as_str()));
     assert!(
-        matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)),
+        matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
         "no retirement"
     );
 
@@ -645,18 +730,32 @@ async fn a_build_row_of_another_incarnation_counts_as_none() {
     c.state
         .db
         .write(|db| {
-            db.execute("UPDATE bundle_builds SET incarnation = incarnation + 1 WHERE bundle_id = 'b'", [])?;
+            db.execute(
+                "UPDATE bundle_builds SET incarnation = incarnation + 1 WHERE bundle_id = 'b'",
+                [],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
         .unwrap();
     let st = status_of(&c, "b").await;
-    assert_eq!((st["status"].as_str(), st["attempt"].as_i64()), (Some("never"), Some(0)), "{st}");
+    assert_eq!(
+        (st["status"].as_str(), st["attempt"].as_i64()),
+        (Some("never"), Some(0)),
+        "{st}"
+    );
     picket_core::compiler::derive_pending(&cx, "test").await.unwrap();
-    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built { .. }
+    ));
     idle(&c).await;
     let st = status_of(&c, "b").await;
-    assert_eq!((st["status"].as_str(), st["attempt"].as_i64()), (Some("ok"), Some(1)), "{st}");
+    assert_eq!(
+        (st["status"].as_str(), st["attempt"].as_i64()),
+        (Some("ok"), Some(1)),
+        "{st}"
+    );
 }
 
 /// #148: a build of a bundle that publishes no edge version leaves no shard rows of the edge

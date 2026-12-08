@@ -137,7 +137,9 @@ async fn prometheus_exports_job_ms_by_kind() {
         })
         .collect();
     assert!(
-        kinds.iter().all(|k| !k.contains(':') && !k.contains("quad9") && !k.contains("spamhaus")),
+        kinds
+            .iter()
+            .all(|k| !k.contains(':') && !k.contains("quad9") && !k.contains("spamhaus")),
         "a kind, not a provider: {kinds:?}"
     );
     assert_eq!(
@@ -155,28 +157,60 @@ async fn queue_registry_reports_live_gates_and_windowed_drops() {
     c.state.clock.pin(false);
     let now = c.state.clock.now();
     let reason = picket_core::queues::DropReason::Full;
-    c.state.metrics.count(&c.state.metrics_db, vec![
-        reason.metric("crosscheck", now - jiff::SignedDuration::from_mins(2), 2.0),
-        reason.metric("crosscheck", now - jiff::SignedDuration::from_hours(2), 3.0),
-    ]).await;
+    c.state
+        .metrics
+        .count(
+            &c.state.metrics_db,
+            vec![
+                reason.metric("crosscheck", now - jiff::SignedDuration::from_mins(2), 2.0),
+                reason.metric("crosscheck", now - jiff::SignedDuration::from_hours(2), 3.0),
+            ],
+        )
+        .await;
     let clock = c.state.clock.clone();
-    c.state.db.write(move |db| {
-        let tx = db.transaction()?;
-        picket_core::metrics::outbox::queue_in(&tx, &[reason.metric("lookup", now, 4.0)], &clock)?;
-        tx.commit()?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    c.state
+        .db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            picket_core::metrics::outbox::queue_in(&tx, &[reason.metric("lookup", now, 4.0)], &clock)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     picket_core::metrics::outbox::flush(&c.state).await.unwrap();
-    assert!(c.state.metrics.counters.totals().iter().any(|((name, labels), count)|
-        name == "queue_dropped" && labels.get("queue").is_some_and(|q| q == "lookup") && *count == 4.0));
+    assert!(
+        c.state
+            .metrics
+            .counters
+            .totals()
+            .iter()
+            .any(|((name, labels), count)| name == "queue_dropped"
+                && labels.get("queue").is_some_and(|q| q == "lookup")
+                && *count == 4.0)
+    );
     let (st, list) = get(&c, "/queues?window=1h").await;
     assert_eq!(st, StatusCode::OK, "{list}");
     let rows = list.as_array().unwrap();
-    for id in ["light", "heavy", "lookup", "dnssec", "feed_check", "attribution", "retro_match", "feed_store_maintenance", "feed_rebuild"] {
+    for id in [
+        "light",
+        "heavy",
+        "lookup",
+        "dnssec",
+        "feed_check",
+        "attribution",
+        "retro_match",
+        "feed_store_maintenance",
+        "feed_rebuild",
+    ] {
         assert!(rows.iter().any(|r| r["id"] == id), "{id}");
     }
     let lookup = rows.iter().find(|r| r["id"] == "lookup").unwrap();
-    assert_eq!(lookup["dropped"]["by_reason"], json!({}), "untimed drops have no window");
+    assert_eq!(
+        lookup["dropped"]["by_reason"],
+        json!({}),
+        "untimed drops have no window"
+    );
     let audit = rows.iter().find(|r| r["id"] == "crosscheck").unwrap();
     assert_eq!(audit["status"]["waiting_reason"], "clock_unsynchronised");
     assert_eq!(audit["dropped"], json!({"window_s":3600,"by_reason":{"full":2}}));
@@ -193,28 +227,45 @@ async fn queue_registry_reports_live_gates_and_windowed_drops() {
     assert_eq!(get(&c, "/queues/absent").await.0, StatusCode::NOT_FOUND);
 
     // Make one durable depth unreadable and sample the other owners in the same pass.
-    c.state.db.write(|db| {
-        db.execute_batch("ALTER TABLE dnssec_queue RENAME TO unavailable_dnssec_queue")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    c.state
+        .db
+        .write(|db| {
+            db.execute_batch("ALTER TABLE dnssec_queue RENAME TO unavailable_dnssec_queue")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     let depths = picket_core::queues::registry::gauges(&c.state).await;
-    let sampled = |id: &str| depths.iter().any(|(_, labels, _)| labels.get("queue").is_some_and(|name| name == id));
+    let sampled = |id: &str| {
+        depths
+            .iter()
+            .any(|(_, labels, _)| labels.get("queue").is_some_and(|name| name == id))
+    };
     assert!(!sampled("dnssec"));
     let (status, list) = get(&c, "/queues").await;
     assert_eq!(status, StatusCode::OK);
     let row = |id: &str| list.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
     assert_eq!(row("dnssec")["status"]["state"], "unavailable");
     assert_ne!(row("light")["status"]["state"], "unavailable");
-    c.state.metrics_db.write(|db| {
-        db.execute_batch("ALTER TABLE points RENAME TO unavailable_points")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    c.state
+        .metrics_db
+        .write(|db| {
+            db.execute_batch("ALTER TABLE points RENAME TO unavailable_points")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     let (status, lane) = get(&c, "/queues/light").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(lane["dropped"]["unavailable"], true);
     assert_ne!(lane["status"]["state"], "unavailable");
-    for id in ["light", "heavy", "lookup", "crosscheck"] { assert!(sampled(id), "{id}"); }
-    assert!(!sampled("bundle_build"), "a heavy kind counts in the heavy lane's depth only");
+    for id in ["light", "heavy", "lookup", "crosscheck"] {
+        assert!(sampled(id), "{id}");
+    }
+    assert!(
+        !sampled("bundle_build"),
+        "a heavy kind counts in the heavy lane's depth only"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -233,10 +284,14 @@ async fn scan_reports_unavailability_and_recovers_at_the_next_sample() {
     let (_, initial) = get(&c, "/queues/attribution").await;
     let last_success = initial["sampled_at"].as_str().expect("first scan sample");
 
-    c.state.db.write(|db| {
-        db.execute_batch("ALTER TABLE log_progress RENAME TO unavailable_log_progress")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    c.state
+        .db
+        .write(|db| {
+            db.execute_batch("ALTER TABLE log_progress RENAME TO unavailable_log_progress")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     sample().await;
     let gauges = picket_core::queues::registry::gauges(&c.state).await;
     for id in ["attribution", "retro_match"] {
@@ -244,13 +299,21 @@ async fn scan_reports_unavailability_and_recovers_at_the_next_sample() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(report["status"]["state"], "unavailable");
         assert_eq!(report["sampled_at"], last_success);
-        assert!(!gauges.iter().any(|(_, labels, _)| labels.get("queue").is_some_and(|v| v == id)));
+        assert!(
+            !gauges
+                .iter()
+                .any(|(_, labels, _)| labels.get("queue").is_some_and(|v| v == id))
+        );
     }
 
-    c.state.db.write(|db| {
-        db.execute_batch("ALTER TABLE unavailable_log_progress RENAME TO log_progress")?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    c.state
+        .db
+        .write(|db| {
+            db.execute_batch("ALTER TABLE unavailable_log_progress RENAME TO log_progress")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     sample().await;
     for id in ["attribution", "retro_match"] {
         let (_, report) = get(&c, &format!("/queues/{id}")).await;

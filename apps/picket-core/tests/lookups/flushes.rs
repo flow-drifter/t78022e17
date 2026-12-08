@@ -133,7 +133,9 @@ async fn a_call_spanning_a_flush_is_dropped_and_made_again() {
     );
     assert_eq!(s.module.calls(), 1);
     // Past the reload delay: the next attempt calls under the new generation.
-    s.c.state.lookups.simulate_clock_offset(jiff::SignedDuration::from_secs(2));
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_secs(2));
     picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
     s.c.state.lookups.wait_released("q9", name).await;
     assert_eq!(s.module.calls(), 2);

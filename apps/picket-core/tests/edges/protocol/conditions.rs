@@ -418,7 +418,10 @@ async fn a_revert_that_cant_run_raises_recovery_unavailable_until_its_leftover_e
     assert_eq!(al.alert_type, picket_core::alerts::AlertType::Operational);
     assert_eq!(al.area, picket_core::alerts::Area::Health);
     assert_eq!(al.edge.as_deref(), Some(a.id.as_str()));
-    assert_eq!(al.title, format!("Edge edge-a: a failed activation can't be undone (manifest {short})"));
+    assert_eq!(
+        al.title,
+        format!("Edge edge-a: a failed activation can't be undone (manifest {short})")
+    );
     assert_eq!(
         al.details,
         json!({"edge": a.id, "target": target, "claimed_target": null,
@@ -430,9 +433,24 @@ async fn a_revert_that_cant_run_raises_recovery_unavailable_until_its_leftover_e
     // leftover (a new attempt from it, its failure, another boot's completion) resolve nothing.
     post(vec![
         leftover("b1", 10),
-        event("b1", 11, "activation_started", json!({"attempt_id": "a1b2c3d4e5f60708", "target_object": short, "seq_start": 11})),
-        event("b1", 12, "activation_failed", json!({"config": "x", "stage": "budget", "reason": "r"})),
-        event("b0", 99, "activation_completed", json!({"attempt_id": "0000000000000001", "target_object": short, "seq_start": 98, "seq_end": 99})),
+        event(
+            "b1",
+            11,
+            "activation_started",
+            json!({"attempt_id": "a1b2c3d4e5f60708", "target_object": short, "seq_start": 11}),
+        ),
+        event(
+            "b1",
+            12,
+            "activation_failed",
+            json!({"config": "x", "stage": "budget", "reason": "r"}),
+        ),
+        event(
+            "b0",
+            99,
+            "activation_completed",
+            json!({"attempt_id": "0000000000000001", "target_object": short, "seq_start": 98, "seq_end": 99}),
+        ),
     ])
     .await;
     let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
@@ -449,13 +467,22 @@ async fn a_revert_that_cant_run_raises_recovery_unavailable_until_its_leftover_e
     .await;
     assert!(!alert_open(&c, &key).await);
     let h = history(al.id).await;
-    assert_eq!(h.last().map(|e| (e.change.as_str(), e.detail.clone())), Some(("resolved", Some(json!({"by": "activation_completed"})))));
+    assert_eq!(
+        h.last().map(|e| (e.change.as_str(), e.detail.clone())),
+        Some(("resolved", Some(json!({"by": "activation_completed"}))))
+    );
 
     // The next leftover reopens it; the revert getting back where it started ends that one.
     post(vec![leftover("b1", 20)]).await;
     let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
     assert_eq!((al.count, al.state), (2, picket_core::alerts::AlertState::Open));
-    post(vec![event("b1", 21, "activation_reverted", json!({"object": "1111111111111111", "target": short}))]).await;
+    post(vec![event(
+        "b1",
+        21,
+        "activation_reverted",
+        json!({"object": "1111111111111111", "target": short}),
+    )])
+    .await;
     assert!(!alert_open(&c, &key).await);
 
     // A hello of the same boot (a new session) keeps it; one from a new boot resolves it.
@@ -468,7 +495,10 @@ async fn a_revert_that_cant_run_raises_recovery_unavailable_until_its_leftover_e
     let (_ws, _) = a.session(hello("b2")).await;
     assert!(!alert_open(&c, &key).await);
     let h = history(al.id).await;
-    assert_eq!(h.last().and_then(|e| e.detail.clone()), Some(json!({"by": "new_boot", "boot": "b2"})));
+    assert_eq!(
+        h.last().and_then(|e| e.detail.clone()),
+        Some(json!({"by": "new_boot", "boot": "b2"}))
+    );
 
     // A late record of the replaced boot raises nothing: its revert is gone.
     post(vec![leftover("b1", 40)]).await;
@@ -477,19 +507,53 @@ async fn a_revert_that_cant_run_raises_recovery_unavailable_until_its_leftover_e
     // A target core never published for the edge is named as the edge claims it, if it is an id
     // at all.
     let other = picket_api::ids::object_id(b"never published");
-    post(vec![event("b2", 1, "recovery_unavailable", json!({"target": other, "reason": "r", "tries": 1}))]).await;
+    post(vec![event(
+        "b2",
+        1,
+        "recovery_unavailable",
+        json!({"target": other, "reason": "r", "tries": 1}),
+    )])
+    .await;
     let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
     assert_eq!(al.state, picket_core::alerts::AlertState::Open);
     assert_eq!(
         al.title,
-        format!("Edge edge-a: a failed activation can't be undone (manifest {})", picket_api::ids::short_id(&other))
+        format!(
+            "Edge edge-a: a failed activation can't be undone (manifest {})",
+            picket_api::ids::short_id(&other)
+        )
     );
-    assert_eq!((&al.details["target"], &al.details["claimed_target"]), (&Value::Null, &json!(other)));
-    post(vec![event("b2", 2, "activation_reverted", json!({"object": "1111111111111111", "target": other}))]).await;
-    post(vec![event("b2", 3, "recovery_unavailable", json!({"target": "not an id\n", "tries": 3}))]).await;
+    assert_eq!(
+        (&al.details["target"], &al.details["claimed_target"]),
+        (&Value::Null, &json!(other))
+    );
+    post(vec![event(
+        "b2",
+        2,
+        "activation_reverted",
+        json!({"object": "1111111111111111", "target": other}),
+    )])
+    .await;
+    post(vec![event(
+        "b2",
+        3,
+        "recovery_unavailable",
+        json!({"target": "not an id\n", "tries": 3}),
+    )])
+    .await;
     let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
-    assert_eq!(al.title, "Edge edge-a: a failed activation can't be undone (an unknown manifest)");
-    assert_eq!((&al.details["target"], &al.details["claimed_target"], &al.details["reason"]), (&Value::Null, &Value::Null, &Value::Null));
+    assert_eq!(
+        al.title,
+        "Edge edge-a: a failed activation can't be undone (an unknown manifest)"
+    );
+    assert_eq!(
+        (
+            &al.details["target"],
+            &al.details["claimed_target"],
+            &al.details["reason"]
+        ),
+        (&Value::Null, &Value::Null, &Value::Null)
+    );
 }
 
 /// #261 item 16: a `recovery_unavailable` of a boot whose hello core never heard, shipped after
@@ -516,7 +580,10 @@ async fn a_recovery_unavailable_of_an_unheard_boot_older_than_the_hello_raises_n
         c.state.alerts.get_by_key(&key).await.unwrap().is_none(),
         "b1 ran before b2's hello"
     );
-    assert_eq!(a.post_logs(&[leftover("b3", Timestamp::now())]).await.status(), 200);
+    assert_eq!(
+        a.post_logs(&[leftover("b3", Timestamp::now())]).await.status(),
+        200
+    );
     assert!(alert_open(&c, &key).await, "b3's record is newer than b2's hello");
 }
 
@@ -587,9 +654,15 @@ async fn alert_effects_follow_their_reports_in_commit_order() {
     let mdb = c.state.metrics_db.clone();
     let held = tokio::spawn(async move {
         mdb.write(move |_| {
-            #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
             let _ = started_tx.send(());
-            #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test wait bounded by timeout; timeout expiry is expected"
+            )]
             let _ = hold_rx.recv_timeout(Duration::from_secs(120));
             Ok::<_, anyhow::Error>(())
         })
@@ -972,7 +1045,10 @@ async fn the_watcher_never_resolves_a_crash_loop_raised_after_its_read() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let h = tokio::spawn(async move {
             db.write(move |_| {
-                #[expect(clippy::let_underscore_must_use, reason = "test wait bounded by timeout; timeout expiry is expected")]
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test wait bounded by timeout; timeout expiry is expected"
+                )]
                 let _ = rx.recv_timeout(Duration::from_secs(30));
                 Ok::<_, anyhow::Error>(())
             })

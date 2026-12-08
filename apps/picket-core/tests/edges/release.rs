@@ -98,7 +98,9 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
     assert!(cfg["release"].get("rollback").is_none(), "{}", cfg["release"]);
     assert!(cfg["requests"]["install_now"].is_null());
     // The operator sees both versions and that bringing them together is a downgrade to ask for.
-    let view = picket_core::edges::status::view(&c.state, &newer.id).await.unwrap();
+    let view = picket_core::edges::status::view(&c.state, &newer.id)
+        .await
+        .unwrap();
     let rs = serde_json::to_value(&view.release_state).unwrap();
     assert_eq!(
         rs,
@@ -111,7 +113,10 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
         .unwrap_err();
     assert!(e.to_string().contains("downgrade"), "{e}");
     assert!(
-        matches!(e, picket_core::error::CoreError::ConflictCode("would_downgrade", _)),
+        matches!(
+            e,
+            picket_core::error::CoreError::ConflictCode("would_downgrade", _)
+        ),
         "the refusal has a code of its own: {e:?}"
     );
     assert!(
@@ -146,7 +151,9 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
         })
         .await
     );
-    let view = picket_core::edges::status::view(&c.state, &newer.id).await.unwrap();
+    let view = picket_core::edges::status::view(&c.state, &newer.id)
+        .await
+        .unwrap();
     assert_eq!(
         serde_json::to_value(&view.release_state).unwrap()["relation"],
         "same"
@@ -533,7 +540,14 @@ async fn a_held_config_gets_the_new_release_and_the_one_it_was_offered_stays() {
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     let held = c.state.edges.publisher.current(&e.id).unwrap();
     assert_eq!(held.manifest.release.as_ref().unwrap().version, OLD);
-    assert_eq!(held.manifest.requests.install_now.as_ref().map(|r| r.version.as_str()), Some(OLD));
+    assert_eq!(
+        held.manifest
+            .requests
+            .install_now
+            .as_ref()
+            .map(|r| r.version.as_str()),
+        Some(OLD)
+    );
     // The edge fetches it: what it names is pinned.
     let (_, etag, cfg) = e.config(None).await;
     assert_eq!(etag.as_deref(), Some(held.id.as_str()));
@@ -759,10 +773,23 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
     let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
     for arch in ["x86_64", "aarch64"] {
-        write_release(rel.path(), arch, &kp.sk, &kp.pk, &format!("picket-edge {VERSION} {arch}"));
+        write_release(
+            rel.path(),
+            arch,
+            &kp.sk,
+            &kp.pk,
+            &format!("picket-edge {VERSION} {arch}"),
+        );
     }
     const OLD: &str = "0.0.9";
-    write_release_of(rel.path(), OLD, "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {OLD} x86_64"));
+    write_release_of(
+        rel.path(),
+        OLD,
+        "x86_64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {OLD} x86_64"),
+    );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
         picket_core::run::StartOptions {
@@ -784,14 +811,30 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
     }
 
     // aarch64 is now signed by another key: nothing of the release is registered.
-    write_release(rel.path(), "aarch64", &other.sk, &other.pk, &format!("picket-edge {VERSION} aarch64"));
+    write_release(
+        rel.path(),
+        "aarch64",
+        &other.sk,
+        &other.pk,
+        &format!("picket-edge {VERSION} aarch64"),
+    );
     assert!(releases.register(&c.state).await.unwrap().is_none());
     assert!(releases.offer().is_none());
-    let a = c.state.alerts.get_by_key("release_invalid").await.unwrap().expect("raised");
+    let a = c
+        .state
+        .alerts
+        .get_by_key("release_invalid")
+        .await
+        .unwrap()
+        .expect("raised");
     assert_eq!(a.state, picket_core::alerts::AlertState::Open);
     for arch in ["x86_64", "aarch64"] {
         for suffix in ["", ".minisig"] {
-            assert_eq!(release_status(&e, VERSION, arch, suffix).await, 404, "{arch}{suffix}");
+            assert_eq!(
+                release_status(&e, VERSION, arch, suffix).await,
+                404,
+                "{arch}{suffix}"
+            );
         }
     }
     assert_eq!(release_rows(&c, VERSION).await, 0);
@@ -800,13 +843,25 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
     assert_eq!(release_status(&e, OLD, "x86_64", "").await, 200);
 
     // A retry that passes registers all of it and resolves the alert.
-    write_release(rel.path(), "aarch64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} aarch64"));
+    write_release(
+        rel.path(),
+        "aarch64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {VERSION} aarch64"),
+    );
     let offer = releases.register(&c.state).await.unwrap().expect("offered");
     assert_eq!(offer.tarballs.len(), 2);
     for arch in ["x86_64", "aarch64"] {
         assert_eq!(release_status(&e, VERSION, arch, "").await, 200, "{arch}");
     }
-    let a = c.state.alerts.get_by_key("release_invalid").await.unwrap().unwrap();
+    let a = c
+        .state
+        .alerts
+        .get_by_key("release_invalid")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(a.state, picket_core::alerts::AlertState::Resolved);
 
     // An architecture the directory no longer holds isn't offered or downloadable.
@@ -827,7 +882,13 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
 async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_tarball() {
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
-    let tar = write_release(rel.path(), "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} x86_64"));
+    let tar = write_release(
+        rel.path(),
+        "x86_64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {VERSION} x86_64"),
+    );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
         picket_core::run::StartOptions {
@@ -848,7 +909,11 @@ async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_tarball() {
     damaged[last] ^= 0xff;
     std::fs::write(&blob, &damaged).unwrap();
     assert!(releases.register(&c.state).await.unwrap().is_some());
-    assert_eq!(std::fs::read(&blob).unwrap(), tar, "repaired from the verified tarball");
+    assert_eq!(
+        std::fs::read(&blob).unwrap(),
+        tar,
+        "repaired from the verified tarball"
+    );
 }
 
 /// #140 review: a release that fails only to be stored (a directory of the store that can't be
@@ -866,7 +931,13 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     }
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
-    let tar = write_release(rel.path(), "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} x86_64"));
+    let tar = write_release(
+        rel.path(),
+        "x86_64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {VERSION} x86_64"),
+    );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
         picket_core::run::StartOptions {
@@ -883,8 +954,14 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     let prefix = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
     let prefix = prefix.parent().unwrap().to_path_buf();
     std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o000)).unwrap();
-    assert!(std::fs::read_dir(&prefix).is_err(), "not root: the directory is closed to us");
-    assert!(releases.register(&c.state).await.unwrap().is_none(), "withdrawn, fail closed");
+    assert!(
+        std::fs::read_dir(&prefix).is_err(),
+        "not root: the directory is closed to us"
+    );
+    assert!(
+        releases.register(&c.state).await.unwrap().is_none(),
+        "withdrawn, fail closed"
+    );
     assert!(releases.storage_failed(), "marked for another registration");
 
     // Storage recovers while another connection holds the write lock: the background retry's
@@ -902,7 +979,10 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
         assert!(t0.elapsed() < std::time::Duration::from_secs(60), "no retry");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(releases.storage_failed(), "an attempt that didn't commit keeps it marked");
+    assert!(
+        releases.storage_failed(),
+        "an attempt that didn't commit keeps it marked"
+    );
     assert!(releases.offer().is_none());
     assert!(!retry.is_finished(), "the retry goes on");
 
@@ -919,7 +999,13 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
 
     // A check's failure (another key's signature) is not a storage failure.
     let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-    write_release(rel.path(), "x86_64", &other.sk, &other.pk, &format!("picket-edge {VERSION} x86_64"));
+    write_release(
+        rel.path(),
+        "x86_64",
+        &other.sk,
+        &other.pk,
+        &format!("picket-edge {VERSION} x86_64"),
+    );
     assert!(releases.register(&c.state).await.unwrap().is_none());
     assert!(!releases.storage_failed());
 }
@@ -934,8 +1020,20 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
-    let tar = write_release(rel.path(), "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} x86_64"));
-    write_release(rel.path(), "aarch64", &other.sk, &other.pk, &format!("picket-edge {VERSION} aarch64"));
+    let tar = write_release(
+        rel.path(),
+        "x86_64",
+        &kp.sk,
+        &kp.pk,
+        &format!("picket-edge {VERSION} x86_64"),
+    );
+    write_release(
+        rel.path(),
+        "aarch64",
+        &other.sk,
+        &other.pk,
+        &format!("picket-edge {VERSION} aarch64"),
+    );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
         picket_core::run::StartOptions {
@@ -980,7 +1078,13 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
-            picket_core::blobs::register(&tx, &b, picket_core::blobs::kind::DOWNLOAD, 1, &picket_core::util::now_ts())?;
+            picket_core::blobs::register(
+                &tx,
+                &b,
+                picket_core::blobs::kind::DOWNLOAD,
+                1,
+                &picket_core::util::now_ts(),
+            )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })
@@ -999,7 +1103,13 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
-            picket_core::blobs::register(&tx, &g, picket_core::blobs::kind::RELEASE, 1, &picket_core::util::now_ts())?;
+            picket_core::blobs::register(
+                &tx,
+                &g,
+                picket_core::blobs::kind::RELEASE,
+                1,
+                &picket_core::util::now_ts(),
+            )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })
@@ -1015,11 +1125,21 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
             .is_some()
     };
     let hook = picket_core::edges::releases::ReleaseRetention::of(&c.state);
-    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     assert!(known().await, "a file that can't be removed keeps its row");
     std::fs::remove_dir(&p).unwrap();
     std::fs::write(&p, b"x").unwrap();
-    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     assert!(!known().await);
     assert!(!p.exists());
 }
@@ -1045,7 +1165,14 @@ async fn a_start_removes_blob_files_no_row_names() {
         let mut db = picket_core::db::open_connection(&opts, 1024).unwrap();
         let tx = db.transaction().unwrap();
         let b3 = picket_api::ids::object_id(b"a manual file");
-        picket_core::blobs::register(&tx, &b3, picket_core::blobs::kind::MANUAL_FILE, 13, &picket_core::util::now_ts()).unwrap();
+        picket_core::blobs::register(
+            &tx,
+            &b3,
+            picket_core::blobs::kind::MANUAL_FILE,
+            13,
+            &picket_core::util::now_ts(),
+        )
+        .unwrap();
         tx.commit().unwrap();
     }
     let stop = tokio_util::sync::CancellationToken::new();

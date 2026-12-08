@@ -24,7 +24,17 @@ fn t_only(
     reason: Value,
     attempt_id: &str,
 ) -> Value {
-    let mut r = q_with(s, boot, seq, at, profile, qname, decision, reason, Some(attempt_id));
+    let mut r = q_with(
+        s,
+        boot,
+        seq,
+        at,
+        profile,
+        qname,
+        decision,
+        reason,
+        Some(attempt_id),
+    );
     r["t"] = json!("transition");
     r
 }
@@ -48,7 +58,12 @@ async fn two_revisions(s: &Setup, pid: &str, query_log: &str) -> (String, String
     )
     .await;
     let (obj_o, _) = publish_now(s).await;
-    save(&s.c, "f-sec", "||ads.example^\n||tracker.example^\n||extra.example^\n").await;
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||tracker.example^\n||extra.example^\n",
+    )
+    .await;
     build(&s.c, "b1").await.expect("b1 T");
     let (obj_t, _) = publish_next(s, &obj_o).await;
     (obj_o, obj_t)
@@ -56,8 +71,20 @@ async fn two_revisions(s: &Setup, pid: &str, query_log: &str) -> (String, String
 
 fn window_events(boot: &str, start: u64, end: u64, t0: Timestamp, aid: &str, o: &str, t: &str) -> [Value; 2] {
     [
-        ev(boot, start, t0, "activation_started", json!({"attempt_id": aid, "previous_object": o, "target_object": t, "seq_start": start})),
-        ev(boot, end, t0 + jiff::SignedDuration::from_millis(50), "activation_completed", json!({"attempt_id": aid, "previous_object": o, "target_object": t, "seq_start": start, "seq_end": end})),
+        ev(
+            boot,
+            start,
+            t0,
+            "activation_started",
+            json!({"attempt_id": aid, "previous_object": o, "target_object": t, "seq_start": start}),
+        ),
+        ev(
+            boot,
+            end,
+            t0 + jiff::SignedDuration::from_millis(50),
+            "activation_completed",
+            json!({"attempt_id": aid, "previous_object": o, "target_object": t, "seq_start": start, "seq_end": end}),
+        ),
     ]
 }
 
@@ -76,8 +103,28 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
     let [start, end] = window_events("boot-1", 30, 33, t0, aid, &obj_o, &obj_t);
     s.post(vec![
         start,
-        t_only(&s, "boot-1", 31, ms(4), "p-none", "ads.example", "allow", Value::Null, aid),
-        t_only(&s, "boot-1", 32, ms(6), "p-none", "fine.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            31,
+            ms(4),
+            "p-none",
+            "ads.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
+        t_only(
+            &s,
+            "boot-1",
+            32,
+            ms(6),
+            "p-none",
+            "fine.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
         end,
     ])
     .await;
@@ -96,7 +143,11 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
     let (alert_id, _, details) = &fa[0];
     assert_eq!(details["false_allows"], 1, "{details}");
     assert_eq!(details["not_kept"], 0, "{details}");
-    for gone in ["allow_coverage_zero", "allow_coverage_zero_profiles", "logging_off_profiles"] {
+    for gone in [
+        "allow_coverage_zero",
+        "allow_coverage_zero_profiles",
+        "logging_off_profiles",
+    ] {
         assert!(details.get(gone).is_none(), "{gone}: {details}");
     }
     assert_eq!(evidence_rules_count(&s).await, 0);
@@ -107,7 +158,11 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
     assert_eq!(items[0]["seq"], 31);
 
     // Checked: the rows go; nothing reached the query log.
-    assert_eq!(part_rows(&s, t0, "transition_only", aid), 0, "dropped once checked");
+    assert_eq!(
+        part_rows(&s, t0, "transition_only", aid),
+        0,
+        "dropped once checked"
+    );
     let (st, logs) = get(&s.c, "/logs?profile=p-none").await;
     assert_eq!(st, 200, "{logs}");
     assert_eq!(logs["items"].as_array().map(Vec::len), Some(0), "{logs}");
@@ -117,8 +172,18 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
 
     // A late record: the window is checked again, the new row (a fresh rowid past the cursor,
     // though the rows before it were deleted) is replayed and then dropped.
-    s.post(vec![t_only(&s, "boot-1", 34, ms(8), "p-none", "ads.example", "allow", Value::Null, aid)])
-        .await;
+    s.post(vec![t_only(
+        &s,
+        "boot-1",
+        34,
+        ms(8),
+        "p-none",
+        "ads.example",
+        "allow",
+        Value::Null,
+        aid,
+    )])
+    .await;
     assert_eq!(part_rows(&s, t0, "transition_only", aid), 1);
     s.drain().await;
     let w = window_row(&s, aid).await;
@@ -128,8 +193,18 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
     assert_eq!(part_rows(&s, t0, "transition_only", aid), 0);
     // The same batch sent again (its ack lost) after the rows went is still a duplicate: nothing
     // is stored or replayed twice.
-    s.post(vec![t_only(&s, "boot-1", 34, ms(8), "p-none", "ads.example", "allow", Value::Null, aid)])
-        .await;
+    s.post(vec![t_only(
+        &s,
+        "boot-1",
+        34,
+        ms(8),
+        "p-none",
+        "ads.example",
+        "allow",
+        Value::Null,
+        aid,
+    )])
+    .await;
     assert_eq!(part_rows(&s, t0, "transition_only", aid), 0);
     s.drain().await;
     let w = window_row(&s, aid).await;
@@ -150,8 +225,28 @@ async fn blocked_and_problems_profile_replays_its_unlogged_allows() {
     let [start, end] = window_events("boot-1", 10, 13, t0, aid, &obj_o, &obj_t);
     s.post(vec![
         start,
-        q_with(&s, "boot-1", 11, t0, "p-bap", "x.tracker.example", "block", json!({"step": 3, "bundle": "b1", "key": "tracker.example", "kind": "subs", "stage": "query"}), Some(aid)),
-        t_only(&s, "boot-1", 12, t0, "p-bap", "ads.example", "allow", Value::Null, aid),
+        q_with(
+            &s,
+            "boot-1",
+            11,
+            t0,
+            "p-bap",
+            "x.tracker.example",
+            "block",
+            json!({"step": 3, "bundle": "b1", "key": "tracker.example", "kind": "subs", "stage": "query"}),
+            Some(aid),
+        ),
+        t_only(
+            &s,
+            "boot-1",
+            12,
+            t0,
+            "p-bap",
+            "ads.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
         end,
     ])
     .await;
@@ -184,19 +279,59 @@ async fn transition_only_records_past_the_bound_are_counted_once_as_not_kept() {
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
     let [start, end] = window_events("boot-1", 40, 45, t0, aid, &obj_o, &obj_t);
     let first_two = vec![
-        t_only(&s, "boot-1", 41, ms(1), "p-none", "ads.example", "allow", Value::Null, aid),
-        t_only(&s, "boot-1", 42, ms(2), "p-none", "fine.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            41,
+            ms(1),
+            "p-none",
+            "ads.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
+        t_only(
+            &s,
+            "boot-1",
+            42,
+            ms(2),
+            "p-none",
+            "fine.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
     ];
     // Before the window exists (its start in a later batch): counted on its query bounds.
     s.post(first_two.clone()).await;
     // The same batch again takes no room.
     s.post(first_two).await;
-    let third = t_only(&s, "boot-1", 43, ms(3), "p-none", "more.example", "allow", Value::Null, aid);
+    let third = t_only(
+        &s,
+        "boot-1",
+        43,
+        ms(3),
+        "p-none",
+        "more.example",
+        "allow",
+        Value::Null,
+        aid,
+    );
     s.post(vec![third.clone()]).await;
     s.post(vec![third]).await;
     s.post(vec![
         start,
-        t_only(&s, "boot-1", 44, ms(4), "p-none", "last.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            44,
+            ms(4),
+            "p-none",
+            "last.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
         end,
     ])
     .await;
@@ -231,8 +366,24 @@ async fn a_window_whose_start_is_late_keeps_its_records_until_final() {
     let aid = "5555555555555555";
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
     s.post(vec![
-        t_only(&s, "boot-1", 51, ms(4), "p-none", "ads.example", "allow", Value::Null, aid),
-        ev("boot-1", 52, ms(8), "activation_completed", json!({"attempt_id": aid, "target_object": obj_t, "seq_start": 50, "seq_end": 52})),
+        t_only(
+            &s,
+            "boot-1",
+            51,
+            ms(4),
+            "p-none",
+            "ads.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
+        ev(
+            "boot-1",
+            52,
+            ms(8),
+            "activation_completed",
+            json!({"attempt_id": aid, "target_object": obj_t, "seq_start": 50, "seq_end": 52}),
+        ),
     ])
     .await;
     s.drain().await;
@@ -241,8 +392,14 @@ async fn a_window_whose_start_is_late_keeps_its_records_until_final() {
     assert_eq!(w["false_allows"], 0, "{w}");
     assert_eq!(part_rows(&s, t0, "transition_only", aid), 1, "not final: kept");
 
-    s.post(vec![ev("boot-1", 50, t0, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 50}))])
-        .await;
+    s.post(vec![ev(
+        "boot-1",
+        50,
+        t0,
+        "activation_started",
+        json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 50}),
+    )])
+    .await;
     s.drain().await;
     let w = window_row(&s, aid).await;
     assert_eq!(w["status"], "checked", "{w}");
@@ -263,7 +420,17 @@ async fn a_pending_drop_is_retried_on_a_later_turn() {
     let [start, end] = window_events("boot-1", 60, 62, t0, aid, &obj_o, &obj_t);
     s.post(vec![
         start,
-        t_only(&s, "boot-1", 61, t0, "p-none", "fine.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            61,
+            t0,
+            "p-none",
+            "fine.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
         end,
     ])
     .await;
@@ -278,12 +445,11 @@ async fn a_pending_drop_is_retried_on_a_later_turn() {
 
     // As if core stopped between the check's commit and the delete: the row is back and the
     // deletion still recorded.
-    let path = s
-        .c
-        .dir
-        .path()
-        .join("logs")
-        .join(picket_core::logs::partition::partition_file_name(&t0));
+    let path =
+        s.c.dir
+            .path()
+            .join("logs")
+            .join(picket_core::logs::partition::partition_file_name(&t0));
     let hour = picket_core::logs::partition::hour_key(&picket_core::logs::partition::hour_start(&t0));
     let rowid: i64 = {
         let conn = rusqlite::Connection::open(&path).unwrap();
@@ -310,8 +476,14 @@ async fn a_pending_drop_is_retried_on_a_later_turn() {
         .await
         .unwrap();
     assert_eq!(part_rows(&s, t0, "transition_only", aid), 1);
-    picket_core::logs::transition_check::run_pending(&s.c.state).await.unwrap();
-    assert_eq!(part_rows(&s, t0, "transition_only", aid), 0, "dropped on the next turn");
+    picket_core::logs::transition_check::run_pending(&s.c.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        part_rows(&s, t0, "transition_only", aid),
+        0,
+        "dropped on the next turn"
+    );
     let pending: Option<String> = s
         .scalar_core(&format!(
             "SELECT transition_drop_json FROM activation_windows WHERE attempt_id = '{aid}'"
@@ -342,13 +514,35 @@ async fn a_batch_stored_record_by_record_counts_its_transition_only_records_once
     let [start, end] = window_events("boot-1", 70, 78, t0, aid, &obj_o, &obj_t);
     s.post(vec![
         start,
-        t_only(&s, "boot-1", 71, t0, "p-none", "ads.example", "allow", Value::Null, aid),
-        t_only(&s, "boot-1", 72, t0, "p-none", "fine.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            71,
+            t0,
+            "p-none",
+            "ads.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
+        t_only(
+            &s,
+            "boot-1",
+            72,
+            t0,
+            "p-none",
+            "fine.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
         ev("boot-1", 79, t0, "page_file_refetched", json!({})),
         end,
     ])
     .await;
-    let n: i64 = s.scalar_core("SELECT count(*) FROM edge_events WHERE seq IN (70, 78)").await;
+    let n: i64 = s
+        .scalar_core("SELECT count(*) FROM edge_events WHERE seq IN (70, 78)")
+        .await;
     assert_eq!(n, 2, "the other records are stored one by one");
     s.drain().await;
     let w = window_row(&s, aid).await;
@@ -388,20 +582,52 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
     };
     refuse(true).await;
     s.post(vec![
-        t_only(&s, "boot-1", 81, ms(1), "p-none", "ads.example", "allow", Value::Null, aid),
-        t_only(&s, "boot-1", 82, ms(2), "p-none", "fine.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            81,
+            ms(1),
+            "p-none",
+            "ads.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
+        t_only(
+            &s,
+            "boot-1",
+            82,
+            ms(2),
+            "p-none",
+            "fine.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
     ])
     .await;
     assert_eq!(part_rows(&s, t0, "transition_only", aid), 2);
     let bounds: i64 = s
-        .scalar_core(&format!("SELECT count(*) FROM activation_query_bounds WHERE attempt_id = '{aid}'"))
+        .scalar_core(&format!(
+            "SELECT count(*) FROM activation_query_bounds WHERE attempt_id = '{aid}'"
+        ))
         .await;
     assert_eq!(bounds, 0, "core.db recorded nothing");
     refuse(false).await;
     let [start, end] = window_events("boot-1", 80, 84, t0, aid, &obj_o, &obj_t);
     s.post(vec![
         start,
-        t_only(&s, "boot-1", 83, ms(3), "p-none", "more.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            83,
+            ms(3),
+            "p-none",
+            "more.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
         end,
     ])
     .await;
@@ -425,7 +651,17 @@ async fn a_window_whose_records_went_keeps_its_verdicts() {
     let [start, end] = window_events("boot-1", 90, 92, t0, aid, &obj_o, &obj_t);
     s.post(vec![
         start,
-        t_only(&s, "boot-1", 91, ms(4), "p-none", "ads.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            91,
+            ms(4),
+            "p-none",
+            "ads.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
         end,
     ])
     .await;
@@ -481,8 +717,28 @@ async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_che
     // Hour 1: stored, acked, but core.db counts nothing.
     trigger(true).await;
     s.post(vec![
-        t_only(&s, "boot-1", 101, at(h1, 1), "p-none", "ads.example", "allow", Value::Null, aid),
-        t_only(&s, "boot-1", 102, at(h1, 2), "p-none", "fine.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            101,
+            at(h1, 1),
+            "p-none",
+            "ads.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
+        t_only(
+            &s,
+            "boot-1",
+            102,
+            at(h1, 2),
+            "p-none",
+            "fine.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
     ])
     .await;
     trigger(false).await;
@@ -548,7 +804,17 @@ async fn a_window_with_false_blocks_keeps_its_blocked_records() {
             json!({"step": 3, "bundle": "b1", "key": "ads.example", "kind": "subs", "stage": "query"}),
             aid,
         ),
-        t_only(&s, "boot-1", 112, ms(4), "p-fb", "fine.example", "allow", Value::Null, aid),
+        t_only(
+            &s,
+            "boot-1",
+            112,
+            ms(4),
+            "p-fb",
+            "fine.example",
+            "allow",
+            Value::Null,
+            aid,
+        ),
         end,
     ])
     .await;
@@ -556,7 +822,11 @@ async fn a_window_with_false_blocks_keeps_its_blocked_records() {
     let w = window_row(&s, aid).await;
     assert_eq!(w["status"], "checked", "{w}");
     assert_eq!(w["false_blocks"], 1, "{w}");
-    assert_eq!(part_rows(&s, t0, "transition_only", aid), 1, "the blocked record stays");
+    assert_eq!(
+        part_rows(&s, t0, "transition_only", aid),
+        1,
+        "the blocked record stays"
+    );
     let kept: String = s.part(
         t0,
         &format!("SELECT qname FROM transition_only WHERE attempt_id = '{aid}'"),

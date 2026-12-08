@@ -308,15 +308,105 @@ async fn clean_window_including_verdict_set_heads_raises_nothing() {
             "activation_started",
             json!({"attempt_id": aid_clean, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100}),
         ),
-        q_with(&s, "boot-1", 101, t0, "p-vs", "old.example", "block", b_reason("old.example"), Some(aid_clean)),
-        q_with(&s, "boot-1", 102, t0, "p-vs", "old.example", "allow", Value::Null, Some(aid_clean)),
-        q_with(&s, "boot-1", 103, t0, "p-vs", "new.example", "block", b_reason("new.example"), Some(aid_clean)),
-        q_with(&s, "boot-1", 104, t0, "p-vs", "new.example", "allow", Value::Null, Some(aid_clean)),
-        q_with(&s, "boot-1", 105, t0, "p-vs", "shared.example", "block", b_reason("shared.example"), Some(aid_clean)),
-        q_with(&s, "boot-1", 106, t0, "p-vs", "ok.example", "allow", Value::Null, Some(aid_clean)),
-        q_with(&s, "boot-1", 107, t0, "p-vs", "vs-old.example", "block", vs_reason.clone(), Some(aid_clean)),
-        q_with(&s, "boot-1", 108, t0, "p-vs", "vs-old.example", "allow", Value::Null, Some(aid_clean)),
-        q_with(&s, "boot-1", 109, t0, "p-vs", "vs-new.example", "block", vs_reason, Some(aid_clean)),
+        q_with(
+            &s,
+            "boot-1",
+            101,
+            t0,
+            "p-vs",
+            "old.example",
+            "block",
+            b_reason("old.example"),
+            Some(aid_clean),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            102,
+            t0,
+            "p-vs",
+            "old.example",
+            "allow",
+            Value::Null,
+            Some(aid_clean),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            103,
+            t0,
+            "p-vs",
+            "new.example",
+            "block",
+            b_reason("new.example"),
+            Some(aid_clean),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            104,
+            t0,
+            "p-vs",
+            "new.example",
+            "allow",
+            Value::Null,
+            Some(aid_clean),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            105,
+            t0,
+            "p-vs",
+            "shared.example",
+            "block",
+            b_reason("shared.example"),
+            Some(aid_clean),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            106,
+            t0,
+            "p-vs",
+            "ok.example",
+            "allow",
+            Value::Null,
+            Some(aid_clean),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            107,
+            t0,
+            "p-vs",
+            "vs-old.example",
+            "block",
+            vs_reason.clone(),
+            Some(aid_clean),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            108,
+            t0,
+            "p-vs",
+            "vs-old.example",
+            "allow",
+            Value::Null,
+            Some(aid_clean),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            109,
+            t0,
+            "p-vs",
+            "vs-new.example",
+            "block",
+            vs_reason,
+            Some(aid_clean),
+        ),
         ev(
             "boot-1",
             110,
@@ -332,7 +422,17 @@ async fn clean_window_including_verdict_set_heads_raises_nothing() {
             "activation_started",
             json!({"attempt_id": "3333333333333332", "previous_object": obj_o, "target_object": obj_t, "seq_start": 120}),
         ),
-        q_with(&s, "boot-1", 121, t0, "p-vs", "vs-both.example", "allow", Value::Null, Some("3333333333333332")),
+        q_with(
+            &s,
+            "boot-1",
+            121,
+            t0,
+            "p-vs",
+            "vs-both.example",
+            "allow",
+            Value::Null,
+            Some("3333333333333332"),
+        ),
         ev(
             "boot-1",
             122,
@@ -426,25 +526,135 @@ async fn indeterminate_only_window_raises_nothing_and_counts_separately() {
         Some(aid),
     );
     // (2) Unlogged live before_answer provider verdict (name not in verdict set and not in lookups).
-    let r_live_lookup = q_with(&s, "boot-1", 202, t0, "p-ind", "uncached-live.example", "allow", Value::Null, Some(aid));
+    let r_live_lookup = q_with(
+        &s,
+        "boot-1",
+        202,
+        t0,
+        "p-ind",
+        "uncached-live.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     // (3) temp_allowed: true on an allow for a name blocked in both O and T.
-    let mut r_temp_allowed = q_with(&s, "boot-1", 203, t0, "p1", "ads.example", "allow", Value::Null, Some(aid));
+    let mut r_temp_allowed = q_with(
+        &s,
+        "boot-1",
+        203,
+        t0,
+        "p1",
+        "ads.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     r_temp_allowed["temp_allowed"] = json!(true);
     // (4) cold_unchecked hitting a cold key in b-cold.
-    let mut r_cold = q_with(&s, "boot-1", 204, t0, "p-ind", "coldblock.example", "allow", Value::Null, Some(aid));
+    let mut r_cold = q_with(
+        &s,
+        "boot-1",
+        204,
+        t0,
+        "p-ind",
+        "coldblock.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     r_cold["cold_unchecked"] = json!(["b-cold"]);
     // (5) Non-bundle outcomes: forward, local, temp_allow, servfail, refused, ANY.
-    let r_fwd = q_with(&s, "boot-1", 205, t0, "p1", "ads.example", "allow", json!({"step": 0, "kind": "forward"}), Some(aid));
-    let r_local = q_with(&s, "boot-1", 206, t0, "p1", "ads.example", "allow", json!({"step": 0, "kind": "local"}), Some(aid));
-    let r_ta = q_with(&s, "boot-1", 207, t0, "p1", "ads.example", "allow", json!({"step": 1, "kind": "temp_allow"}), Some(aid));
-    let r_sf = q_with(&s, "boot-1", 208, t0, "p1", "ads.example", "servfail", Value::Null, Some(aid));
-    let r_ref = q_with(&s, "boot-1", 209, t0, "p1", "ads.example", "refused", Value::Null, Some(aid));
-    let mut r_any = q_with(&s, "boot-1", 210, t0, "p1", "ads.example", "allow", Value::Null, Some(aid));
+    let r_fwd = q_with(
+        &s,
+        "boot-1",
+        205,
+        t0,
+        "p1",
+        "ads.example",
+        "allow",
+        json!({"step": 0, "kind": "forward"}),
+        Some(aid),
+    );
+    let r_local = q_with(
+        &s,
+        "boot-1",
+        206,
+        t0,
+        "p1",
+        "ads.example",
+        "allow",
+        json!({"step": 0, "kind": "local"}),
+        Some(aid),
+    );
+    let r_ta = q_with(
+        &s,
+        "boot-1",
+        207,
+        t0,
+        "p1",
+        "ads.example",
+        "allow",
+        json!({"step": 1, "kind": "temp_allow"}),
+        Some(aid),
+    );
+    let r_sf = q_with(
+        &s,
+        "boot-1",
+        208,
+        t0,
+        "p1",
+        "ads.example",
+        "servfail",
+        Value::Null,
+        Some(aid),
+    );
+    let r_ref = q_with(
+        &s,
+        "boot-1",
+        209,
+        t0,
+        "p1",
+        "ads.example",
+        "refused",
+        Value::Null,
+        Some(aid),
+    );
+    let mut r_any = q_with(
+        &s,
+        "boot-1",
+        210,
+        t0,
+        "p1",
+        "ads.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     r_any["qtype"] = json!("ANY");
     // (6) truncated: true and answer_missing (via missing `answer` record reference).
-    let mut r_trunc = q_with(&s, "boot-1", 211, t0, "p1", "ads.example", "allow", Value::Null, Some(aid));
+    let mut r_trunc = q_with(
+        &s,
+        "boot-1",
+        211,
+        t0,
+        "p1",
+        "ads.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     r_trunc["truncated"] = json!(true);
-    let mut r_ans_miss = q_with(&s, "boot-1", 212, t0, "p1", "ads.example", "allow", Value::Null, Some(aid));
+    let mut r_ans_miss = q_with(
+        &s,
+        "boot-1",
+        212,
+        t0,
+        "p1",
+        "ads.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
     r_ans_miss["answer_id"] = json!("aaaaaaaaaaaaaaaa");
 
     let lines = vec![
@@ -531,16 +741,60 @@ async fn held_query_is_judged_by_its_snapshot_attempt_id_not_seq_range() {
     let aid1 = "5555555555555551";
     let aid2 = "5555555555555552";
     let lines = vec![
-        ev("boot-1", 10, t0, "activation_started", json!({"attempt_id": aid1, "previous_object": obj_o1, "target_object": obj_t1, "seq_start": 10})),
-        ev("boot-1", 20, t0, "activation_completed", json!({"attempt_id": aid1, "previous_object": obj_o1, "target_object": obj_t1, "seq_start": 10, "seq_end": 20})),
-        ev("boot-1", 21, t0, "activation_started", json!({"attempt_id": aid2, "previous_object": obj_t1, "target_object": obj_t2, "seq_start": 21})),
+        ev(
+            "boot-1",
+            10,
+            t0,
+            "activation_started",
+            json!({"attempt_id": aid1, "previous_object": obj_o1, "target_object": obj_t1, "seq_start": 10}),
+        ),
+        ev(
+            "boot-1",
+            20,
+            t0,
+            "activation_completed",
+            json!({"attempt_id": aid1, "previous_object": obj_o1, "target_object": obj_t1, "seq_start": 10, "seq_end": 20}),
+        ),
+        ev(
+            "boot-1",
+            21,
+            t0,
+            "activation_started",
+            json!({"attempt_id": aid2, "previous_object": obj_t1, "target_object": obj_t2, "seq_start": 21}),
+        ),
         // Logged at seq 25 (inside aid2's seq range!) with attempt_id = aid1:
         // only-o1.example blocked -> valid under O1 (so clean under aid1; would be false block under aid2!).
-        q_with(&s, "boot-1", 25, t0, "p-h", "only-o1.example", "block", json!({"step": 3, "bundle": "b1", "key": "only-o1.example", "kind": "subs", "stage": "query"}), Some(aid1)),
+        q_with(
+            &s,
+            "boot-1",
+            25,
+            t0,
+            "p-h",
+            "only-o1.example",
+            "block",
+            json!({"step": 3, "bundle": "b1", "key": "only-o1.example", "kind": "subs", "stage": "query"}),
+            Some(aid1),
+        ),
         // Logged at seq 26 (inside aid2's seq range!) with attempt_id = aid1:
         // ok-t2.example blocked -> false block under aid1 (allowed in both O1 and T1; would be valid under aid2!).
-        q_with(&s, "boot-1", 26, t0, "p-h", "ok-t2.example", "block", json!({"step": 3, "bundle": "b1", "key": "ok-t2.example", "kind": "subs", "stage": "query"}), Some(aid1)),
-        ev("boot-1", 30, t0, "activation_completed", json!({"attempt_id": aid2, "previous_object": obj_t1, "target_object": obj_t2, "seq_start": 21, "seq_end": 30})),
+        q_with(
+            &s,
+            "boot-1",
+            26,
+            t0,
+            "p-h",
+            "ok-t2.example",
+            "block",
+            json!({"step": 3, "bundle": "b1", "key": "ok-t2.example", "kind": "subs", "stage": "query"}),
+            Some(aid1),
+        ),
+        ev(
+            "boot-1",
+            30,
+            t0,
+            "activation_completed",
+            json!({"attempt_id": aid2, "previous_object": obj_t1, "target_object": obj_t2, "seq_start": 21, "seq_end": 30}),
+        ),
     ];
     s.post(lines).await;
     s.drain().await;
@@ -548,7 +802,10 @@ async fn held_query_is_judged_by_its_snapshot_attempt_id_not_seq_range() {
     let w1 = window_row(&s, aid1).await;
     let w2 = window_row(&s, aid2).await;
     assert_eq!(w2["checked_count"], 0, "aid2 should see neither held query: {w2}");
-    assert_eq!(w1["checked_count"], 2, "aid1 should judge both held queries: {w1}");
+    assert_eq!(
+        w1["checked_count"], 2,
+        "aid1 should judge both held queries: {w1}"
+    );
     assert_eq!(w1["determined_count"], 2, "{w1}");
     assert_eq!(w1["false_blocks"], 1, "{w1}");
 
@@ -596,12 +853,44 @@ async fn reverted_attempt_judges_against_o_and_t_and_post_revert_belongs_to_no_w
     let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
     let aid = "6666666666666666";
     let lines = vec![
-        ev("boot-1", 10, t0, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10})),
+        ev(
+            "boot-1",
+            10,
+            t0,
+            "activation_started",
+            json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10}),
+        ),
         // Logged during revert with attempt_id: only T blocks it -> clean.
-        q_with(&s, "boot-1", 11, t0, "p-rev", "only-t.example", "block", json!({"step": 3, "bundle": "b1", "key": "only-t.example", "kind": "subs", "stage": "query"}), Some(aid)),
-        ev("boot-1", 12, t0, "activation_reverted", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10, "seq_end": 12})),
+        q_with(
+            &s,
+            "boot-1",
+            11,
+            t0,
+            "p-rev",
+            "only-t.example",
+            "block",
+            json!({"step": 3, "bundle": "b1", "key": "only-t.example", "kind": "subs", "stage": "query"}),
+            Some(aid),
+        ),
+        ev(
+            "boot-1",
+            12,
+            t0,
+            "activation_reverted",
+            json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10, "seq_end": 12}),
+        ),
         // After revert, no attempt_id -> belongs to no window.
-        q_with(&s, "boot-1", 13, t0, "p-rev", "always-ok.example", "block", json!({"step": 3, "bundle": "b1", "key": "always-ok.example", "kind": "subs", "stage": "query"}), None),
+        q_with(
+            &s,
+            "boot-1",
+            13,
+            t0,
+            "p-rev",
+            "always-ok.example",
+            "block",
+            json!({"step": 3, "bundle": "b1", "key": "always-ok.example", "kind": "subs", "stage": "query"}),
+            None,
+        ),
     ];
     s.post(lines).await;
     s.drain().await;
@@ -690,19 +979,31 @@ async fn failed_revert_keeps_open_after_degraded_classifies_mixed_state_and_pins
     let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
     let aid1 = "7777777777777771";
     s.post(vec![
-        ev("boot-1", 10, t0, "activation_started", json!({"attempt_id": aid1, "previous_object": obj_o, "target_object": obj_t1, "seq_start": 10})),
-        ev("boot-1", 11, t0, "activation_failed", json!({
-            "attempt_id": aid1,
-            "previous_object": obj_o,
-            "target_object": obj_t1,
-            "seq_start": 10,
-            "seq_end": 11,
-            "published": true,
-            "bundle": "b1",
-            "head": short(&b1_t1),
-            "stage": "fetch",
-            "reason": "simulated revert failure",
-        })),
+        ev(
+            "boot-1",
+            10,
+            t0,
+            "activation_started",
+            json!({"attempt_id": aid1, "previous_object": obj_o, "target_object": obj_t1, "seq_start": 10}),
+        ),
+        ev(
+            "boot-1",
+            11,
+            t0,
+            "activation_failed",
+            json!({
+                "attempt_id": aid1,
+                "previous_object": obj_o,
+                "target_object": obj_t1,
+                "seq_start": 10,
+                "seq_end": 11,
+                "published": true,
+                "bundle": "b1",
+                "head": short(&b1_t1),
+                "stage": "fetch",
+                "reason": "simulated revert failure",
+            }),
+        ),
     ])
     .await;
     s.drain().await;
@@ -718,9 +1019,18 @@ async fn failed_revert_keeps_open_after_degraded_classifies_mixed_state_and_pins
         .db
         .write(move |c| {
             c.execute("UPDATE edge_manifests SET published_at = ?1", [&a2])?;
-            c.execute("UPDATE edge_configs SET published_at = ?1, last_used_at = ?1", [&a2])?;
-            c.execute("UPDATE bundle_versions SET published_at = ?1, superseded_at = ?1, last_used_at = NULL", [&a2])?;
-            c.execute("UPDATE verdict_sets SET published_at = ?1, superseded_at = ?1, last_used_at = NULL", [&a2])?;
+            c.execute(
+                "UPDATE edge_configs SET published_at = ?1, last_used_at = ?1",
+                [&a2],
+            )?;
+            c.execute(
+                "UPDATE bundle_versions SET published_at = ?1, superseded_at = ?1, last_used_at = NULL",
+                [&a2],
+            )?;
+            c.execute(
+                "UPDATE verdict_sets SET published_at = ?1, superseded_at = ?1, last_used_at = NULL",
+                [&a2],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -743,11 +1053,31 @@ async fn failed_revert_keeps_open_after_degraded_classifies_mixed_state_and_pins
             .db
             .read(move |c| {
                 Ok::<_, anyhow::Error>((
-                    c.query_row("SELECT count(*) FROM edge_manifests WHERE manifest_id = ?1", [mo], |r| r.get(0))?,
-                    c.query_row("SELECT count(*) FROM edge_configs WHERE config_id = ?1", [co], |r| r.get(0))?,
-                    c.query_row("SELECT count(*) FROM bundle_versions WHERE head_id = ?1", [bh], |r| r.get(0))?,
-                    c.query_row("SELECT count(*) FROM bundle_versions WHERE head_id = ?1", [ah], |r| r.get(0))?,
-                    c.query_row("SELECT count(*) FROM verdict_sets WHERE head_id = ?1", [vh], |r| r.get(0))?,
+                    c.query_row(
+                        "SELECT count(*) FROM edge_manifests WHERE manifest_id = ?1",
+                        [mo],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT count(*) FROM edge_configs WHERE config_id = ?1",
+                        [co],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT count(*) FROM bundle_versions WHERE head_id = ?1",
+                        [bh],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT count(*) FROM bundle_versions WHERE head_id = ?1",
+                        [ah],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT count(*) FROM verdict_sets WHERE head_id = ?1",
+                        [vh],
+                        |r| r.get(0),
+                    )?,
                 ))
             })
             .await
@@ -762,21 +1092,43 @@ async fn failed_revert_keeps_open_after_degraded_classifies_mixed_state_and_pins
     // Now start an after_degraded attempt (O -> T2): it closes aid1 and carries T1 as leftover!
     let aid2 = "7777777777777772";
     s.post(vec![
-        ev("boot-1", 20, t0, "activation_started", json!({
-            "attempt_id": aid2,
-            "previous_object": obj_o,
-            "target_object": obj_t2,
-            "seq_start": 20,
-            "mode": "after_degraded",
-        })),
-        q_with(&s, "boot-1", 21, t0, "p-mix", "only-t1.example", "block", json!({"step": 3, "bundle": "b1", "key": "only-t1.example", "kind": "subs", "stage": "query"}), Some(aid2)),
-        ev("boot-1", 22, t0, "activation_completed", json!({
-            "attempt_id": aid2,
-            "previous_object": obj_o,
-            "target_object": obj_t2,
-            "seq_start": 20,
-            "seq_end": 22,
-        })),
+        ev(
+            "boot-1",
+            20,
+            t0,
+            "activation_started",
+            json!({
+                "attempt_id": aid2,
+                "previous_object": obj_o,
+                "target_object": obj_t2,
+                "seq_start": 20,
+                "mode": "after_degraded",
+            }),
+        ),
+        q_with(
+            &s,
+            "boot-1",
+            21,
+            t0,
+            "p-mix",
+            "only-t1.example",
+            "block",
+            json!({"step": 3, "bundle": "b1", "key": "only-t1.example", "kind": "subs", "stage": "query"}),
+            Some(aid2),
+        ),
+        ev(
+            "boot-1",
+            22,
+            t0,
+            "activation_completed",
+            json!({
+                "attempt_id": aid2,
+                "previous_object": obj_o,
+                "target_object": obj_t2,
+                "seq_start": 20,
+                "seq_end": 22,
+            }),
+        ),
     ])
     .await;
     s.drain().await;
@@ -804,15 +1156,14 @@ async fn failed_revert_keeps_open_after_degraded_classifies_mixed_state_and_pins
 
     // Once checked, T1 is no longer pinned by any open/pending activation window.
     let cutoff = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 90)));
-    let pinned = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(picket_core::logs::transition_check::pinned_revisions(c, &cutoff)?)
-        })
-        .await
-        .unwrap();
+    let pinned =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(picket_core::logs::transition_check::pinned_revisions(c, &cutoff)?)
+            })
+            .await
+            .unwrap();
     assert!(!pinned.manifests.contains(&obj_t1), "pin released after check");
     assert!(!pinned.bundles.contains(&("b1".into(), b1_t1)));
     assert!(!pinned.verdict_sets.contains(&("q9".into(), vs_t1)));
@@ -879,17 +1230,29 @@ async fn retry_resume_new_boot_and_start_from_disk() {
 
     // (b) Open window on boot-1 closed by a newer boot arriving via a log batch.
     let aid_b1_open = "8888888888888883";
-    s.post(vec![
-        ev("boot-1", 20, t0, "activation_started", json!({"attempt_id": aid_b1_open, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20})),
-    ])
+    s.post(vec![ev(
+        "boot-1",
+        20,
+        t0,
+        "activation_started",
+        json!({"attempt_id": aid_b1_open, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20}),
+    )])
     .await;
     s.drain().await;
     assert_eq!(window_row(&s, aid_b1_open).await["status"], "open");
 
     let t1 = t0 + jiff::SignedDuration::from_secs(10);
-    s.post(vec![
-        q_with(&s, "boot-2", 1, t1, "p-rr", "only-t.example", "allow", Value::Null, None),
-    ])
+    s.post(vec![q_with(
+        &s,
+        "boot-2",
+        1,
+        t1,
+        "p-rr",
+        "only-t.example",
+        "allow",
+        Value::Null,
+        None,
+    )])
     .await;
     s.drain().await;
     let wb1 = window_row(&s, aid_b1_open).await;
@@ -898,9 +1261,13 @@ async fn retry_resume_new_boot_and_start_from_disk() {
 
     // (c) Open window on boot-2 closed by a new boot arriving via WebSocket `hello`.
     let aid_b2_open = "8888888888888884";
-    s.post(vec![
-        ev("boot-2", 10, t1, "activation_started", json!({"attempt_id": aid_b2_open, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10})),
-    ])
+    s.post(vec![ev(
+        "boot-2",
+        10,
+        t1,
+        "activation_started",
+        json!({"attempt_id": aid_b2_open, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10}),
+    )])
     .await;
     s.drain().await;
     assert_eq!(window_row(&s, aid_b2_open).await["status"], "open");
@@ -915,16 +1282,38 @@ async fn retry_resume_new_boot_and_start_from_disk() {
     let t2 = t1 + jiff::SignedDuration::from_secs(10);
     let aid_disk = "8888888888888885";
     s.post(vec![
-        ev("boot-3", 5, t2, "activation_unstaged", json!({
-            "reason": "start_from_disk",
-            "attempt_id": aid_disk,
-            "previous_object": obj_o,
-            "leftover_objects": [obj_t],
-            "seq_start": 5,
-        })),
+        ev(
+            "boot-3",
+            5,
+            t2,
+            "activation_unstaged",
+            json!({
+                "reason": "start_from_disk",
+                "attempt_id": aid_disk,
+                "previous_object": obj_o,
+                "leftover_objects": [obj_t],
+                "seq_start": 5,
+            }),
+        ),
         // Blocked by leftover T, while O allows it at step 2 -> transition_false_block with mixed_state.
-        q_with(&s, "boot-3", 6, t2, "p-rr", "only-t.example", "block", json!({"step": 3, "bundle": "b1", "key": "only-t.example", "kind": "subs", "stage": "query"}), Some(aid_disk)),
-        ev("boot-3", 7, t2, "activation_completed", json!({"attempt_id": aid_disk, "previous_object": obj_o, "seq_start": 5, "seq_end": 7})),
+        q_with(
+            &s,
+            "boot-3",
+            6,
+            t2,
+            "p-rr",
+            "only-t.example",
+            "block",
+            json!({"step": 3, "bundle": "b1", "key": "only-t.example", "kind": "subs", "stage": "query"}),
+            Some(aid_disk),
+        ),
+        ev(
+            "boot-3",
+            7,
+            t2,
+            "activation_completed",
+            json!({"attempt_id": aid_disk, "previous_object": obj_o, "seq_start": 5, "seq_end": 7}),
+        ),
     ])
     .await;
     s.drain().await;

@@ -36,7 +36,11 @@ async fn doh(tls_name: &str) -> (TestServer, String) {
         let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
         reply.add_query(question.clone());
         if question.name() == &lists && question.query_type() == RecordType::A {
-            reply.add_answer(Record::from_rdata(lists.clone(), 30, RData::A(A([127, 0, 0, 1].into()))));
+            reply.add_answer(Record::from_rdata(
+                lists.clone(),
+                30,
+                RData::A(A([127, 0, 0, 1].into())),
+            ));
         }
         Reply::ok(reply.to_vec().unwrap()).header("content-type", "application/dns-message")
     })
@@ -52,8 +56,11 @@ fn asked_for_lists(srv: &TestServer) -> usize {
     srv.seen()
         .iter()
         .filter(|s| {
-            Message::from_vec(&s.body)
-                .is_ok_and(|m| m.queries.iter().any(|q| q.name() == &lists && q.query_type() == RecordType::A))
+            Message::from_vec(&s.body).is_ok_and(|m| {
+                m.queries
+                    .iter()
+                    .any(|q| q.name() == &lists && q.query_type() == RecordType::A)
+            })
         })
         .count()
 }
@@ -73,11 +80,21 @@ async fn count(c: &common::Core, sql: &'static str, id: &str) -> i64 {
 }
 
 async fn accepted_runs(c: &common::Core, feed: &str) -> i64 {
-    count(c, "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'", feed).await
+    count(
+        c,
+        "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'",
+        feed,
+    )
+    .await
 }
 
 async fn checks(c: &common::Core, provider: &str) -> i64 {
-    count(c, "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1", provider).await
+    count(
+        c,
+        "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1",
+        provider,
+    )
+    .await
 }
 
 /// Adds an `http` provider for `https://LISTS/<id>.txt`; its first check starts at once.
@@ -115,25 +132,56 @@ async fn feed_downloads_resolve_through_cores_resolver_group() {
     .await;
     // Each member trusts its own CA alone (a named trust store each, #11).
     for (id, ca) in [("ca-1", &ca1), ("ca-2", &ca2)] {
-        send(&c, Method::POST, "/trust-stores", json!({"id": id, "name": id, "pem": ca})).await;
+        send(
+            &c,
+            Method::POST,
+            "/trust-stores",
+            json!({"id": id, "name": id, "pem": ca}),
+        )
+        .await;
     }
     let upstream = |id: &str, srv: &TestServer, tls_host: &str, store: &str| {
         json!({"id": id, "name": id, "protocol": "doh", "ip": srv.addr.ip(), "port": srv.addr.port(),
                "tls_host": tls_host, "path": "/dns-query", "trust_store": store, "operator": id})
     };
-    send(&c, Method::POST, "/upstreams", upstream("doh-1", &d1, "resolver-one.example", "ca-1")).await;
-    send(&c, Method::POST, "/upstreams", upstream("doh-2", &d2, "resolver-two.example", "ca-2")).await;
+    send(
+        &c,
+        Method::POST,
+        "/upstreams",
+        upstream("doh-1", &d1, "resolver-one.example", "ca-1"),
+    )
+    .await;
+    send(
+        &c,
+        Method::POST,
+        "/upstreams",
+        upstream("doh-2", &d2, "resolver-two.example", "ca-2"),
+    )
+    .await;
     let group = |members: &[&str]| json!({"id": "core-dns", "name": "Core DNS", "upstreams": members, "strategy": "failover"});
     send(&c, Method::POST, "/upstream-groups", group(&["doh-1"])).await;
-    send(&c, Method::PUT, "/settings", json!({"resolver": {"group": "core-dns"}})).await;
+    send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"resolver": {"group": "core-dns"}}),
+    )
+    .await;
     let (_, refs) = get(&c, "/references?kind=upstream_group&id=core-dns").await;
     assert!(
-        refs["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == "settings" && u["role"] == "core_resolver"),
+        refs["used_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["kind"] == "settings" && u["role"] == "core_resolver"),
         "{refs}"
     );
 
     provider(&c, "p1").await;
-    assert!(eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await, "the download through doh-1");
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await,
+        "the download through doh-1"
+    );
     assert!(asked_for_lists(&d1) >= 1, "doh-1 resolved the list's host");
     assert_eq!(asked_for_lists(&d2), 0, "doh-2 isn't in the group yet");
 
@@ -141,18 +189,42 @@ async fn feed_downloads_resolve_through_cores_resolver_group() {
     send(&c, Method::PUT, "/upstream-groups/core-dns", group(&["doh-2"])).await;
     let before = asked_for_lists(&d1);
     provider(&c, "p2").await;
-    assert!(eventually(|| async { accepted_runs(&c, "p2").await >= 1 }).await, "the download through doh-2");
-    assert!(asked_for_lists(&d2) >= 1, "doh-2 resolved the list's host after the group edit");
-    assert_eq!(asked_for_lists(&d1), before, "doh-1 left the group and isn't asked again");
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p2").await >= 1 }).await,
+        "the download through doh-2"
+    );
+    assert!(
+        asked_for_lists(&d2) >= 1,
+        "doh-2 resolved the list's host after the group edit"
+    );
+    assert_eq!(
+        asked_for_lists(&d1),
+        before,
+        "doh-1 left the group and isn't asked again"
+    );
 
     // doh-2's upstream now names doh-1's CA: each member keeps its own roots, so the member's
     // certificate is refused, and nothing falls back to the host's resolver.
-    send(&c, Method::PUT, "/upstreams/doh-2", upstream("doh-2", &d2, "resolver-two.example", "ca-1")).await;
+    send(
+        &c,
+        Method::PUT,
+        "/upstreams/doh-2",
+        upstream("doh-2", &d2, "resolver-two.example", "ca-1"),
+    )
+    .await;
     let asked = asked_for_lists(&d2);
     provider(&c, "p3").await;
     assert!(eventually(|| async { checks(&c, "p3").await >= 1 && !c.state.feeds.is_checking("p3") }).await);
-    assert_eq!(asked_for_lists(&d2), asked, "a member that fails TLS answers nothing");
-    assert_eq!(accepted_runs(&c, "p3").await, 0, "no download without the group's answer");
+    assert_eq!(
+        asked_for_lists(&d2),
+        asked,
+        "a member that fails TLS answers nothing"
+    );
+    assert_eq!(
+        accepted_runs(&c, "p3").await,
+        0,
+        "no download without the group's answer"
+    );
 }
 
 /// A UDP DNS server on loopback that records the names it is asked and answers every A query
@@ -168,8 +240,12 @@ async fn recording_upstream() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>)
             let Ok((n, from)) = s.recv_from(&mut buf).await else {
                 return;
             };
-            let Ok(q) = Message::from_vec(&buf[..n]) else { continue };
-            let Some(question) = q.queries.first().cloned() else { continue };
+            let Ok(q) = Message::from_vec(&buf[..n]) else {
+                continue;
+            };
+            let Some(question) = q.queries.first().cloned() else {
+                continue;
+            };
             seen.lock()
                 .unwrap()
                 .push(question.name().to_string().trim_end_matches('.').to_string());
@@ -178,9 +254,16 @@ async fn recording_upstream() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>)
             reply.metadata.recursion_available = true;
             reply.add_query(question.clone());
             if question.query_type() == RecordType::A {
-                reply.add_answer(Record::from_rdata(question.name().clone(), 60, RData::A(A([192, 0, 2, 1].into()))));
+                reply.add_answer(Record::from_rdata(
+                    question.name().clone(),
+                    60,
+                    RData::A(A([192, 0, 2, 1].into())),
+                ));
             }
-            #[expect(clippy::let_underscore_must_use, reason = "test mock server I/O where the peer may be gone")]
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test mock server I/O where the peer may be gone"
+            )]
             let _ = s.send_to(&reply.to_vec().unwrap(), from).await;
         }
     });
@@ -198,12 +281,29 @@ async fn a_dns_lookup_provider_asks_its_own_group_not_the_forwarding_one() {
     let (v1, v1_names) = recording_upstream().await;
     let (v2, v2_names) = recording_upstream().await;
     for (id, addr) in [("fwd", fwd), ("v1", v1), ("v2", v2)] {
-        put_entity(&c, "upstreams", id, json!({"id": id, "name": id, "protocol": "udp", "ip": "127.0.0.1",
-            "port": addr.port(), "operator": "lan"}))
+        put_entity(
+            &c,
+            "upstreams",
+            id,
+            json!({"id": id, "name": id, "protocol": "udp", "ip": "127.0.0.1",
+            "port": addr.port(), "operator": "lan"}),
+        )
         .await;
     }
-    put_entity(&c, "upstream-groups", "forwarding", json!({"id": "forwarding", "name": "Forwarding", "upstreams": ["fwd"]})).await;
-    put_entity(&c, "upstream-groups", "verdicts", json!({"id": "verdicts", "name": "Verdicts", "upstreams": ["v1"]})).await;
+    put_entity(
+        &c,
+        "upstream-groups",
+        "forwarding",
+        json!({"id": "forwarding", "name": "Forwarding", "upstreams": ["fwd"]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "upstream-groups",
+        "verdicts",
+        json!({"id": "verdicts", "name": "Verdicts", "upstreams": ["v1"]}),
+    )
+    .await;
     let (st, mut p) = get(&c, "/profiles/default").await;
     assert_eq!(st, 200, "{p}");
     p["upstream_group"] = json!("forwarding");
@@ -224,8 +324,14 @@ async fn a_dns_lookup_provider_asks_its_own_group_not_the_forwarding_one() {
         .unwrap();
     let (_, refs) = get(&c, "/references?kind=upstream_group&id=verdicts").await;
     assert!(
-        refs["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == "lookup_provider"
-            && u["id"] == "filter" && u["role"] == "verdict_servers" && u["field"] == "config.servers.group"),
+        refs["used_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["kind"] == "lookup_provider"
+                && u["id"] == "filter"
+                && u["role"] == "verdict_servers"
+                && u["field"] == "config.servers.group"),
         "{refs}"
     );
     let asked = |names: &Arc<Mutex<Vec<String>>>, name: &str| names.lock().unwrap().iter().any(|n| n == name);
@@ -242,18 +348,43 @@ async fn a_dns_lookup_provider_asks_its_own_group_not_the_forwarding_one() {
 
     // A recheck-free lookup on core for a client's name: still the provider's group only.
     let client = c.state.lookups.client("filter").expect("core runs the provider");
-    let answer = client.lookup_async("client-name.example", AsyncOptions::default()).await;
+    let answer = client
+        .lookup_async("client-name.example", AsyncOptions::default())
+        .await;
     assert!(matches!(answer.result, AsyncResult::Answer { .. }), "{answer:?}");
     assert!(asked(&v1_names, "client-name.example"));
-    assert!(!asked(&fwd_names, "client-name.example"), "never through the forwarding group");
+    assert!(
+        !asked(&fwd_names, "client-name.example"),
+        "never through the forwarding group"
+    );
     assert!(!asked(&fwd_names, "selftest.example"));
 
     // The group now holds v2: the provider's next verdict query goes there, with no edit to it.
-    put_entity(&c, "upstream-groups", "verdicts", json!({"id": "verdicts", "name": "Verdicts", "upstreams": ["v2"]})).await;
-    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
-    let cl = c.state.lookups.client("filter").expect("core still runs the provider");
-    let a = cl.lookup_async("after-edit.example", AsyncOptions::default()).await;
+    put_entity(
+        &c,
+        "upstream-groups",
+        "verdicts",
+        json!({"id": "verdicts", "name": "Verdicts", "upstreams": ["v2"]}),
+    )
+    .await;
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
+    let cl = c
+        .state
+        .lookups
+        .client("filter")
+        .expect("core still runs the provider");
+    let a = cl
+        .lookup_async("after-edit.example", AsyncOptions::default())
+        .await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
-    assert!(asked(&v2_names, "after-edit.example"), "the edited group's new member answers");
+    assert!(
+        asked(&v2_names, "after-edit.example"),
+        "the edited group's new member answers"
+    );
     assert!(!asked(&v1_names, "after-edit.example"));
 }

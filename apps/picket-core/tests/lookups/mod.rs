@@ -190,8 +190,15 @@ impl Setup {
     async fn observe(&self, query: Value) -> Vec<picket_core::lookups::receipts::Receipt> {
         use picket_core::lookups::ingest::{QueryInfo, apply_observed};
         let record = serde_json::from_value(query).unwrap();
-        apply_observed(&self.c.state, "e1", vec![QueryInfo::of(&record, false)], Vec::new())
-            .await.unwrap().1
+        apply_observed(
+            &self.c.state,
+            "e1",
+            vec![QueryInfo::of(&record, false)],
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+        .1
     }
 
     async fn post(&self, lines: Vec<Value>) {
@@ -269,17 +276,23 @@ async fn held_lookup_at(
                 start.notify_one();
                 finish.notified().await;
             }
-            Ok(Answer { verdict: Verdict::Clean, detail: None })
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
         })
     });
     let mode = if recheck { "before_answer" } else { "after_answer" };
     let s = Setup::with_time(
-        vec![http_json(json!({"limits":{"max_inflight":1},"recheck":{"enabled":recheck,"after":["1h"],"jitter":"0s"}}))],
+        vec![http_json(
+            json!({"limits":{"max_inflight":1},"recheck":{"enabled":recheck,"after":["1h"],"jitter":"0s"}}),
+        )],
         json!({"id":"kids","name":"Kids","lookup_providers":[{"provider":"q9","timing":mode}]}),
         module,
         time,
         true,
-    ).await;
+    )
+    .await;
     (s, entered, release)
 }
 
@@ -311,12 +324,12 @@ async fn insert_block(c: &Core, name: &str, generation: &str) {
         .unwrap();
 }
 
+mod answers;
+mod clocks;
+mod e2e;
+mod flushes;
+mod provider_status;
+mod providers;
 mod queue;
 mod rechecks;
-mod answers;
 mod verdict_sets;
-mod flushes;
-mod clocks;
-mod providers;
-mod e2e;
-mod provider_status;

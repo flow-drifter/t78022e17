@@ -72,7 +72,10 @@ async fn sign_in_use_and_sign_out_over_tls() {
     assert_eq!(view["idle_timeout_s"], 3600);
     let created: jiff::Timestamp = view["created_at"].as_str().unwrap().parse().unwrap();
     let expires: jiff::Timestamp = view["expires_at"].as_str().unwrap().parse().unwrap();
-    assert_eq!(expires.duration_since(created), jiff::SignedDuration::from_hours(12));
+    assert_eq!(
+        expires.duration_since(created),
+        jiff::SignedDuration::from_hours(12)
+    );
 
     let cookie = format!("__Host-picket-session={token}");
     let r = get_session(&base, &cookie).await;
@@ -89,14 +92,21 @@ async fn sign_in_use_and_sign_out_over_tls() {
     let r = sign_out(&base, Some(&cookie)).await;
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     let cleared = set_cookie(&r);
-    assert!(cleared.starts_with("__Host-picket-session=;") && cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(
+        cleared.starts_with("__Host-picket-session=;") && cleared.contains("Max-Age=0"),
+        "{cleared}"
+    );
     let r = get_session(&base, &cookie).await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(set_cookie(&r), "");
     assert_eq!(code(r).await, "session_expired");
     // Signing out without a session is fine too.
     assert_eq!(sign_out(&base, None).await.status(), StatusCode::NO_CONTENT);
-    assert_eq!(c.state.auth.sessions.count(), 1, "only the harness's session is left");
+    assert_eq!(
+        c.state.auth.sessions.count(),
+        1,
+        "only the harness's session is left"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -112,11 +122,19 @@ async fn plain_http_uses_a_cookie_without_secure() {
         set_cookie(&r),
         format!("picket-session={token}; Path=/; HttpOnly; SameSite=Strict")
     );
-    assert_eq!(get_session(&base, &format!("picket-session={token}")).await.status(), StatusCode::OK);
+    assert_eq!(
+        get_session(&base, &format!("picket-session={token}"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
     let r = get_session(&base, &format!("__Host-picket-session={token}")).await;
     assert_eq!(code(r).await, "unauthenticated");
     let r = sign_out(&base, Some(&format!("picket-session={token}"))).await;
-    assert_eq!(set_cookie(&r), "picket-session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    assert_eq!(
+        set_cookie(&r),
+        "picket-session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+    );
     // Behind a proxy that ends TLS (web.tls off, the page https://): the plain name core reads on
     // this connection, but Secure, so the browser never sends it in clear.
     let page = format!("https://127.0.0.1:{}", c.web().port());
@@ -179,7 +197,10 @@ async fn plain_http_uses_a_cookie_without_secure() {
 /// sets no cookie, so the browser keeps the replacement; signing out still clears the cookie.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_session_expired_keeps_the_replacement_cookie() {
-    for (tls, scheme, name) in [(false, "http", "picket-session"), (true, "https", "__Host-picket-session")] {
+    for (tls, scheme, name) in [
+        (false, "http", "picket-session"),
+        (true, "https", "__Host-picket-session"),
+    ] {
         let c = start_core(if tls { None } else { plain() }).await;
         let base = c.base(scheme);
         let old = cookie_for(&set_session(&sign_in(&base, &c.init.password).await).unwrap());
@@ -196,7 +217,11 @@ async fn a_late_session_expired_keeps_the_replacement_cookie() {
         // Requests still carrying the replaced cookie, a read and a change, answered late.
         let r = get_session(&base, &old).await;
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-        assert!(r.headers().get("set-cookie").is_none(), "{scheme}: {:?}", r.headers());
+        assert!(
+            r.headers().get("set-cookie").is_none(),
+            "{scheme}: {:?}",
+            r.headers()
+        );
         assert_eq!(code(r).await, "session_expired");
         let r = client()
             .put(format!("{base}/api/ui/v1/settings"))
@@ -207,7 +232,11 @@ async fn a_late_session_expired_keeps_the_replacement_cookie() {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-        assert!(r.headers().get("set-cookie").is_none(), "{scheme}: {:?}", r.headers());
+        assert!(
+            r.headers().get("set-cookie").is_none(),
+            "{scheme}: {:?}",
+            r.headers()
+        );
         // The replacement the browser holds still stands.
         assert_eq!(get_session(&base, &renewed).await.status(), StatusCode::OK);
         // Signing out expires the cookie, with the ended one as with the current one.
@@ -215,7 +244,10 @@ async fn a_late_session_expired_keeps_the_replacement_cookie() {
             let r = sign_out(&base, Some(cookie)).await;
             assert_eq!(r.status(), StatusCode::NO_CONTENT);
             let cleared = set_cookie(&r);
-            assert!(cleared.starts_with(&format!("{name}=;")) && cleared.contains("Max-Age=0"), "{cleared}");
+            assert!(
+                cleared.starts_with(&format!("{name}=;")) && cleared.contains("Max-Age=0"),
+                "{cleared}"
+            );
         }
         assert_eq!(code(get_session(&base, &renewed).await).await, "session_expired");
     }
@@ -232,14 +264,37 @@ async fn every_ui_api_answer_is_no_store() {
     let api = |p: &str| format!("{base}/api/ui/v1{p}");
     let ended = cookie_for("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
     let cases: Vec<(&str, reqwest::RequestBuilder, StatusCode)> = vec![
-        ("a read", client().get(api("/session")).header("cookie", c.cookie()), StatusCode::OK),
-        ("data", client().get(api("/identity")).header("cookie", c.cookie()), StatusCode::OK),
-        ("no session", client().get(api("/identity")), StatusCode::UNAUTHORIZED),
-        ("an ended session", client().get(api("/identity")).header("cookie", &ended), StatusCode::UNAUTHORIZED),
-        ("an unknown endpoint", client().get(api("/no-such-thing")).header("cookie", c.cookie()), StatusCode::NOT_FOUND),
+        (
+            "a read",
+            client().get(api("/session")).header("cookie", c.cookie()),
+            StatusCode::OK,
+        ),
+        (
+            "data",
+            client().get(api("/identity")).header("cookie", c.cookie()),
+            StatusCode::OK,
+        ),
+        (
+            "no session",
+            client().get(api("/identity")),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "an ended session",
+            client().get(api("/identity")).header("cookie", &ended),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "an unknown endpoint",
+            client().get(api("/no-such-thing")).header("cookie", c.cookie()),
+            StatusCode::NOT_FOUND,
+        ),
         (
             "a change without X-Picket-UI",
-            client().put(api("/settings")).header("cookie", c.cookie()).json(&json!({})),
+            client()
+                .put(api("/settings"))
+                .header("cookie", c.cookie())
+                .json(&json!({})),
             StatusCode::FORBIDDEN,
         ),
         (
@@ -258,7 +313,11 @@ async fn every_ui_api_answer_is_no_store() {
                 .json(&json!({"user": "admin", "password": c.init.password})),
             StatusCode::OK,
         ),
-        ("a sign-out", client().delete(api("/session")).header("X-Picket-UI", "1"), StatusCode::NO_CONTENT),
+        (
+            "a sign-out",
+            client().delete(api("/session")).header("X-Picket-UI", "1"),
+            StatusCode::NO_CONTENT,
+        ),
     ];
     for (what, req, want) in cases {
         let r = req.send().await.unwrap();
@@ -285,7 +344,11 @@ async fn a_retried_sign_out_ends_only_the_session_it_names() {
     let id_of = |t: String| {
         let base = base.clone();
         async move {
-            let v: Value = get_session(&base, &format!("picket-session={t}")).await.json().await.unwrap();
+            let v: Value = get_session(&base, &format!("picket-session={t}"))
+                .await
+                .json()
+                .await
+                .unwrap();
             v["id"].as_str().unwrap().to_string()
         }
     };
@@ -307,7 +370,10 @@ async fn a_retried_sign_out_ends_only_the_session_it_names() {
     assert_eq!(id_a.len(), 22);
     assert_ne!(id_a, id_b);
     // The id is no credential: presented as a cookie, it names nothing.
-    assert_eq!(code(get_session(&base, &cookie(&id_a)).await).await, "session_expired");
+    assert_eq!(
+        code(get_session(&base, &cookie(&id_a)).await).await,
+        "session_expired"
+    );
 
     // The browser now holds B (another tab's sign-in): a retry for A ends nothing, sets no cookie.
     let r = retry(cookie(&b), id_a.clone()).await;
@@ -320,7 +386,10 @@ async fn a_retried_sign_out_ends_only_the_session_it_names() {
 
     // Both cookies presented at once, in either order: the cookie can't be cleared for A alone, so
     // nothing is ended and none is set.
-    for cookies in [format!("{}; {}", cookie(&b), cookie(&a)), format!("{}; {}", cookie(&a), cookie(&b))] {
+    for cookies in [
+        format!("{}; {}", cookie(&b), cookie(&a)),
+        format!("{}; {}", cookie(&a), cookie(&b)),
+    ] {
         let r = retry(cookies, id_a.clone()).await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
         assert!(r.headers().get("set-cookie").is_none());
@@ -333,7 +402,10 @@ async fn a_retried_sign_out_ends_only_the_session_it_names() {
     let r = retry(cookie(&a), id_a.clone()).await;
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     assert!(set_cookie(&r).contains("Max-Age=0"));
-    assert_eq!(code(get_session(&base, &cookie(&a)).await).await, "session_expired");
+    assert_eq!(
+        code(get_session(&base, &cookie(&a)).await).await,
+        "session_expired"
+    );
     assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
 
     // Again for A, already ended, while the browser still presents A's cookie: true of A, the stale
@@ -346,11 +418,17 @@ async fn a_retried_sign_out_ends_only_the_session_it_names() {
     // A retry for B with B's cookie ends B; a sign-out naming nothing signs out what it presents.
     let r = retry(cookie(&b), id_b).await;
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    assert_eq!(code(get_session(&base, &cookie(&b)).await).await, "session_expired");
+    assert_eq!(
+        code(get_session(&base, &cookie(&b)).await).await,
+        "session_expired"
+    );
     let d = sign_in_as().await;
     let r = sign_out(&base, Some(&cookie(&d))).await;
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    assert_eq!(code(get_session(&base, &cookie(&d)).await).await, "session_expired");
+    assert_eq!(
+        code(get_session(&base, &cookie(&d)).await).await,
+        "session_expired"
+    );
 }
 
 /// Sign-in is read before there is a session,/// Sign-in is read before there is a session, and the password change checks a password: their
@@ -424,7 +502,9 @@ async fn a_cookie_set_before_sign_in_never_becomes_the_session() {
     assert_ne!(new, mine);
     assert_eq!(code(get_session(&base, &old).await).await, "session_expired");
     assert_eq!(
-        get_session(&base, &format!("picket-session={new}")).await.status(),
+        get_session(&base, &format!("picket-session={new}"))
+            .await
+            .status(),
         StatusCode::OK
     );
     // A wrong password sets no cookie.
@@ -463,7 +543,9 @@ async fn sign_in_and_out_need_the_mutation_guards() {
     // endpoint's to refuse: 415.
     for (r, want) in [
         (
-            client().post(&url).json(&json!({"user": "admin", "password": c.init.password})),
+            client()
+                .post(&url)
+                .json(&json!({"user": "admin", "password": c.init.password})),
             StatusCode::FORBIDDEN,
         ),
         (
@@ -528,7 +610,10 @@ async fn the_limits_are_settings_that_apply_at_once() {
     assert_eq!(view["idle_timeout_s"], 1800);
     let created: jiff::Timestamp = view["created_at"].as_str().unwrap().parse().unwrap();
     let expires: jiff::Timestamp = view["expires_at"].as_str().unwrap().parse().unwrap();
-    assert_eq!(expires.duration_since(created), jiff::SignedDuration::from_hours(2));
+    assert_eq!(
+        expires.duration_since(created),
+        jiff::SignedDuration::from_hours(2)
+    );
     for bad in [
         json!({"web": {"session_idle": "1m"}}),
         json!({"web": {"session_idle": "3h", "session_lifetime": "2h"}}),
@@ -588,7 +673,11 @@ async fn ended_sessions_close_their_websockets() {
     let mut ws_harness = open_events(&c, &c.cookie()).await;
     assert_eq!(sign_out(&base, Some(&a)).await.status(), StatusCode::NO_CONTENT);
     assert_eq!(close_code(&mut ws_a, Duration::from_secs(10)).await, Some(4401));
-    assert_eq!(close_code(&mut ws_b, Duration::from_millis(500)).await, None, "b's session stands");
+    assert_eq!(
+        close_code(&mut ws_b, Duration::from_millis(500)).await,
+        None,
+        "b's session stands"
+    );
     // A password change from b ends every session; b's browser gets a new one.
     let r = client()
         .post(format!("{base}/api/ui/v1/account/password"))
@@ -601,7 +690,10 @@ async fn ended_sessions_close_their_websockets() {
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     let renewed = cookie_for(&set_session(&r).unwrap());
     assert_eq!(close_code(&mut ws_b, Duration::from_secs(10)).await, Some(4401));
-    assert_eq!(close_code(&mut ws_harness, Duration::from_secs(10)).await, Some(4401));
+    assert_eq!(
+        close_code(&mut ws_harness, Duration::from_secs(10)).await,
+        Some(4401)
+    );
     // A new socket needs a current session.
     let mut ws = open_events(&c, &renewed).await;
     assert_eq!(close_code(&mut ws, Duration::from_millis(500)).await, None);
@@ -658,7 +750,10 @@ async fn a_session_ended_during_the_upgrade_closes_its_websocket() {
     client_end.read_exact(&mut status).await.unwrap();
     assert_eq!(&status, b"HTTP/1.1 101", "the upgrade passed the session check");
     // The rest of the 101 is still in the pipe: the pump hasn't started.
-    assert_eq!(sign_out(&base, Some(&cookie)).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        sign_out(&base, Some(&cookie)).await.status(),
+        StatusCode::NO_CONTENT
+    );
     // Read the rest of the 101 a byte at a time, so no WebSocket frame is read with it.
     let mut tail = [0u8; 4];
     while &tail != b"\r\n\r\n" {
@@ -787,15 +882,24 @@ async fn concurrent_password_changes_from_one_current_password() {
                 .status()
         })
     };
-    let (one, two) = (change(x, "the first new password"), change(y, "the second new password"));
+    let (one, two) = (
+        change(x, "the first new password"),
+        change(y, "the second new password"),
+    );
     let (one, two) = (one.await.unwrap(), two.await.unwrap());
-    let ok = [one, two].iter().filter(|s| **s == StatusCode::NO_CONTENT).count();
+    let ok = [one, two]
+        .iter()
+        .filter(|s| **s == StatusCode::NO_CONTENT)
+        .count();
     assert_eq!(ok, 1, "{one} {two}");
     for s in [one, two] {
         assert!(
             matches!(
                 s,
-                StatusCode::NO_CONTENT | StatusCode::CONFLICT | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+                StatusCode::NO_CONTENT
+                    | StatusCode::CONFLICT
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::UNAUTHORIZED
             ),
             "{s}"
         );
@@ -804,7 +908,10 @@ async fn concurrent_password_changes_from_one_current_password() {
     let second = sign_in(&base, "the second new password").await.status() == StatusCode::OK;
     assert!(first != second, "exactly one new password works");
     assert_eq!(first, one == StatusCode::NO_CONTENT);
-    assert_eq!(sign_in(&base, &c.init.password).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        sign_in(&base, &c.init.password).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -821,7 +928,12 @@ async fn a_restart_ends_every_session_and_an_offline_reset_applies_at_it() {
     snapshot_dir(c.dir.path(), dir.path());
     let old_password = c.init.password.clone();
     drop(c);
-    let o = run_bin(&["passwd", "--data-dir", &dir.path().display().to_string(), "--generate"]);
+    let o = run_bin(&[
+        "passwd",
+        "--data-dir",
+        &dir.path().display().to_string(),
+        "--generate",
+    ]);
     assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
     let reset = String::from_utf8_lossy(&o.stdout).trim().to_string();
     let stop = tokio_util::sync::CancellationToken::new();
@@ -832,14 +944,19 @@ async fn a_restart_ends_every_session_and_an_offline_reset_applies_at_it() {
         disk_watch: false,
         ..Default::default()
     };
-    let (state, info) = picket_core::run::start_with(dir.path(), stop.clone(), opts).await.unwrap();
+    let (state, info) = picket_core::run::start_with(dir.path(), stop.clone(), opts)
+        .await
+        .unwrap();
     let _stop = stop.drop_guard();
     assert_eq!(state.auth.sessions.count(), 0);
     let base = format!("http://127.0.0.1:{}", info.web[0].port());
     let r = get_session(&base, &before).await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(code(r).await, "session_expired");
-    assert_eq!(sign_in(&base, &old_password).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        sign_in(&base, &old_password).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(sign_in(&base, &reset).await.status(), StatusCode::OK);
 }
 
@@ -869,7 +986,11 @@ async fn sign_out_and_sign_in_handle_cookie_overflow_with_bounded_revocation() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(set_cookie(&r), "", "refused sign-in must not set a session cookie");
+    assert_eq!(
+        set_cookie(&r),
+        "",
+        "refused sign-in must not set a session cookie"
+    );
     assert_eq!(code(r).await, "bad_request");
     assert_eq!(get_session(&base, &cookie_a).await.status(), StatusCode::OK);
     assert_eq!(get_session(&base, &cookie_b).await.status(), StatusCode::OK);
@@ -933,7 +1054,10 @@ async fn sign_out_and_sign_in_handle_cookie_overflow_with_bounded_revocation() {
     let r = client()
         .post(format!("{base}/api/ui/v1/session"))
         .header("X-Picket-UI", "1")
-        .header("cookie", format!("u1=1; {TLS_COOKIE}=ignored; {bogus_31}; {cookie_b}"))
+        .header(
+            "cookie",
+            format!("u1=1; {TLS_COOKIE}=ignored; {bogus_31}; {cookie_b}"),
+        )
         .json(&json!({"user": "admin", "password": c.init.password}))
         .send()
         .await
@@ -941,7 +1065,10 @@ async fn sign_out_and_sign_in_handle_cookie_overflow_with_bounded_revocation() {
     assert_eq!(r.status(), StatusCode::OK);
     let tok_c = set_session(&r).unwrap();
     let cookie_c = format!("{PLAIN_COOKIE}={tok_c}");
-    assert_eq!(get_session(&base, &cookie_b).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get_session(&base, &cookie_b).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(get_session(&base, &cookie_c).await.status(), StatusCode::OK);
 
     let mut req_ok = client()
@@ -952,9 +1079,15 @@ async fn sign_out_and_sign_in_handle_cookie_overflow_with_bounded_revocation() {
     let r = req_ok.send().await.unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     assert!(set_cookie(&r).contains("Max-Age=0"));
-    assert_eq!(get_session(&base, &cookie_c).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get_session(&base, &cookie_c).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // 5. Definite idempotent logout with missing or <=32 ended cookies still answers 204.
     assert_eq!(sign_out(&base, None).await.status(), StatusCode::NO_CONTENT);
-    assert_eq!(sign_out(&base, Some(&cookie_c)).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        sign_out(&base, Some(&cookie_c)).await.status(),
+        StatusCode::NO_CONTENT
+    );
 }

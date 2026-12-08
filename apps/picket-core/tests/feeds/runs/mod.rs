@@ -253,7 +253,12 @@ async fn source_gen(c: &Core, feed: &str) -> Option<i64> {
 async fn retention_pass(c: &Core) {
     use picket_core::retention::RetentionHook;
     let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
-    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == Step::More
+    {}
 }
 
 /// A server for the in-flight races: `/<feed>.txt` serves `a` names, slowly (one chunk after
@@ -377,10 +382,10 @@ async fn save_and_run(c: &Core, feed: &str, n: i64, text: String) {
     .await;
 }
 
-mod holds;
-mod retention;
 mod checks;
 mod edits_and_deletions;
-mod unfinished_runs;
+mod holds;
 mod hostname_policy;
 mod rebuilds;
+mod retention;
+mod unfinished_runs;
