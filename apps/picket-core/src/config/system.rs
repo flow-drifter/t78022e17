@@ -91,19 +91,19 @@ fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef 
     let (name, description) = match id {
         "lookup-exclude" => (
             "Lookup exclusions",
-            "Local names (local, lan, arpa, home.arpa) from the Lookup exclusions feed. Exclude it in a lookup provider's scope so these names are never sent to that provider. It never blocks or allows.",
+            "Names to keep from lookup providers: exclude it in a provider's scope and these names are never sent to that provider. It never blocks or allows. Starts with the Lookup exclusions feed's local names (local, lan, arpa, home.arpa).",
         ),
         "allow-common" => (
             "Common allows",
-            "Names answered even when a block bundle lists them, from the Manual allow feed. The default profile allows with it.",
+            "Names answered even when a block bundle lists them, for the profiles that allow with it. Starts with the Manual allow feed.",
         ),
         "block-common" => (
             "Common blocks",
-            "The Manual block feed, and the Canaries feed, which turns off browsers' own encrypted DNS and iCloud Private Relay so devices keep asking Picket. The default profile blocks with it.",
+            "Names blocked for the profiles that block with it. Starts with the Manual block feed and the Canaries feed, which turns off browsers' own encrypted DNS and iCloud Private Relay so devices keep asking Picket.",
         ),
         "warn-common" => (
             "Common warninglist",
-            "Well-known names that block lists must not catch, from the Manual warn feed. Security feeds are checked against it in list safety checks. Reference data on core only: it never blocks, allows or raises alerts itself, and edges never get it.",
+            "Well-known names that block lists must not catch: security feeds are checked against it in list safety checks. Reference data on core only: it never blocks, allows or raises alerts itself, and edges never get it. Starts with the Manual warn feed.",
         ),
         "ids-common" => (
             "Common IDS rules",
