@@ -106,7 +106,7 @@ export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail 
               ? ([
                   [
                     "Suricata rules",
-                    <span className="space-y-1">
+                    <span key="rules-file" className="space-y-1">
                       <CopyValue value={`${window.location.origin}${d.rules_file}`} label={`Copy the Suricata rules address of ${bundle.id}`} />
                       <span className="block text-small text-muted-foreground">The rules of the bundle's Suricata feeds as written, for an IDS.</span>
                     </span>,
