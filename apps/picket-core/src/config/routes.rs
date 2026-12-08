@@ -17,7 +17,7 @@
 //!   the query that started it gave up first.
 //! - **HTTP clients' reach** (#303). Feed and lookup providers' requests go through reqwest's
 //!   proxy, which doesn't say which hop a connect failure was: an answer marks the proxy
-//!   reachable, and a connect failure has core check the proxy itself (TCP and an HTTPS proxy's
+//!   reachable, and a connect failure (or a request given up first) has core check the proxy itself (TCP and an HTTPS proxy's
 //!   TLS, [`StreamRoute::reach`]), at most once each [`PROBE_EVERY`] per proxy.
 
 use std::collections::HashMap;
@@ -249,9 +249,13 @@ impl Dialer for ProxyDialer {
             }
             probed.insert(proxy.to_owned(), now);
         }
+        // Called from a dropped send too, perhaps as the runtime shuts down.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let me = self.clone();
         let proxy = proxy.to_owned();
-        tokio::spawn(async move { me.probe(&proxy).await });
+        runtime.spawn(async move { me.probe(&proxy).await });
     }
 }
 

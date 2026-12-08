@@ -398,10 +398,10 @@ impl CoreHttp {
         if let Some(b) = req.body {
             rb = rb.body(b);
         }
-        let sent = rb.send().await;
-        if let Some(watch) = &built.proxy_watch {
-            watch.observe(&sent);
-        }
+        let sent = match &built.proxy_watch {
+            Some(watch) => watch.send(rb).await,
+            None => rb.send().await,
+        };
         let resp = sent.map_err(|e| {
             if e.is_connect() {
                 HttpError::Connect(reqwest_text(e))
