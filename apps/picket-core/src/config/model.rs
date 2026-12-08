@@ -1364,6 +1364,11 @@ pub struct SecretMeta {
     pub name: String,
     /// The value itself is write-only and never returned.
     pub has_value: bool,
+    /// Moves on with each stored value (`secrets.revision`): what a proxy route's identity
+    /// names, so a rotation rebuilds the clients built for it (#66).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub revision: String,
 }
 
 // ---------------------------------------------------------------------------------------------

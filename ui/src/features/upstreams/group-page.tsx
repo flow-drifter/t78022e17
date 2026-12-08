@@ -341,17 +341,16 @@ function useNamers(): { namers: GroupNamers; queries: { data: unknown; error: un
 /**
  * Why a consumer that is not a profile would refuse the group's upstreams (#11, #72): core's
  * resolver, the cross-check and the DNSSEC audit take 1 to 8 DNS over TLS or DNS over HTTPS
- * upstreams, a `dns` lookup provider 1 to 8 of one kind. None of them follows a group's route
- * yet, so none takes a group with a proxy (#66). Core refuses the group's save while any of them
- * would.
+ * upstreams, a `dns` lookup provider 1 to 8 of one kind. Core refuses the group's save while any
+ * of them would.
  */
-export function consumerRefusals(id: string, ids: string[], upstreams: UpstreamDef[], settings: Settings | undefined, providers: LookupProviderDef[] | undefined, proxy: unknown = null): string[] {
+export function consumerRefusals(id: string, ids: string[], upstreams: UpstreamDef[], settings: Settings | undefined, providers: LookupProviderDef[] | undefined): string[] {
   const out: string[] = [];
-  const core = typeof proxy === "string" ? "it has a proxy, which only edges forwarding queries follow so far" : encryptedGroupProblem(ids, upstreams);
+  const core = encryptedGroupProblem(ids, upstreams);
   if (core && resolverGroupOf(settings) === id) out.push(`core's resolver uses this group, and ${core}`);
   if (core && settings?.crosscheck?.group === id) out.push(`the cross-check uses this group, and ${core}`);
   if (core && settings?.dnssec?.group === id) out.push(`the DNSSEC audit uses this group, and ${core}`);
-  const lookup = typeof proxy === "string" ? core : lookupGroupProblem(ids, upstreams);
+  const lookup = lookupGroupProblem(ids, upstreams);
   const asking = (providers ?? []).filter((p) => lookupGroupOf(p) === id);
   if (lookup && asking.length > 0) out.push(`${asking.length === 1 ? "the lookup provider" : "the lookup providers"} ${asking.map((p) => p.name || p.id).join(", ")} ${asking.length === 1 ? "sends its" : "send their"} verdict queries to this group, and ${lookup}`);
   return out;
@@ -406,7 +405,7 @@ function RefusalsNote({ refusals }: { refusals: string[] }) {
       item={{
         tone: "critical",
         title: "Core refuses these upstreams for what uses this group",
-        effect: `${refusals.map((r) => r.replace(/^./, (c) => c.toUpperCase())).join(". ")}. Change those first, or keep this group direct, with at most ${MAX_ASKED_MEMBERS} upstreams of the kind they take.`,
+        effect: `${refusals.map((r) => r.replace(/^./, (c) => c.toUpperCase())).join(". ")}. Change those first, or keep this group to at most ${MAX_ASKED_MEMBERS} upstreams of the kind they take.`,
       }}
     />
   );
@@ -720,7 +719,7 @@ export function GroupForm({
   });
   const ids = effectiveIds(v, members);
   const known = withMembers(all, members);
-  const refusals = saved && known ? consumerRefusals(saved.id ?? "", ids, known, namers.settings, namers.lookupProviders, proxyId) : [];
+  const refusals = saved && known ? consumerRefusals(saved.id ?? "", ids, known, namers.settings, namers.lookupProviders) : [];
   const words = formWords(saved, !!onCancel);
   const presetName = presetOfView(source);
   const setPresetIn = (p: PresetRef | null) => {
@@ -793,7 +792,7 @@ export function GroupForm({
           <FormSection title="Route" tally={live.tally(["proxy"])}>
             <SettingField
               label={LABELS.proxy}
-              help="How edges reach the group's upstreams when they forward queries through it: directly, or through a saved proxy, to each upstream's own address with its own certificate check."
+              help="How every consumer of the group reaches its upstreams: directly, or through a saved proxy, to each upstream's own address with its own certificate check. Edges forwarding queries, core's resolver, the cross-check, the DNSSEC audit and DNS lookup providers all follow it."
               provenance={live.prov("proxy", (x) => (typeof x === "string" ? x : "Direct"))}
               onReset={() => live.reset("proxy")}
               live

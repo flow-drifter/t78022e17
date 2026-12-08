@@ -71,6 +71,7 @@ test_modules!(
     metrics_export,
     metrics_outbox,
     networks,
+    proxy_routes,
     query_preview,
     recheck,
     retention,

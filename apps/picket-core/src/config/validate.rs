@@ -2251,9 +2251,8 @@ fn group_rules(m: &Model, o: &mut Out) {
 /// #66: a group's route. It names a proxy that exists, and a routed group takes only DoT and
 /// DoH members (a proxy could read and change plain answers); DoT through an HTTP(S) proxy warns
 /// (many allow CONNECT only to 443). Edges run at most [`edge_limits::ROUTED_MEMBERS`] routed
-/// members. Only edges forwarding through the group follow its route so far: core's resolver,
-/// the cross-check, the DNSSEC audit and `dns` lookup providers would connect directly, so they
-/// can't use a routed group.
+/// members. Every consumer of the group follows its route: edges forwarding through it, and
+/// core's resolver, the cross-check, the DNSSEC audit and `dns` lookup providers.
 fn group_route_rules(m: &Model, o: &mut Out) {
     let e = "upstream_group";
     for (id, g) in &m.upstream_groups {
@@ -2313,31 +2312,6 @@ fn group_route_rules(m: &Model, o: &mut Out) {
                 ),
             );
         }
-    }
-    let routed = |g: &str| m.upstream_groups.get(g).is_some_and(|d| d.proxy.is_some());
-    let mut core_users: Vec<(&str, &str, &str, &str)> = Vec::new();
-    if let Some(g) = m.settings.resolver.group() {
-        core_users.push(("settings", "resolver", "group", g));
-    }
-    if let Some(g) = &m.settings.crosscheck.group {
-        core_users.push(("settings", "crosscheck", "group", g));
-    }
-    core_users.push(("settings", "dnssec", "group", &m.settings.dnssec.group));
-    for (id, p) in &m.lookup_providers {
-        if let Some(g) = super::shared::lookup_group(p) {
-            core_users.push(("lookup_provider", id, "config.servers", g));
-        }
-    }
-    for (entity, id, field, g) in core_users.into_iter().filter(|u| routed(u.3)) {
-        o.err(
-            entity,
-            id,
-            Some(field),
-            "routed_group_unsupported",
-            format!(
-                "upstream group {g:?} has a proxy; only edges forwarding queries follow a group's route so far, so this can't use it: choose a direct group"
-            ),
-        );
     }
 }
 
@@ -3479,8 +3453,7 @@ mod tests {
     }
 
     /// #66: a routed group names a proxy that exists and takes DoT and DoH only, warning on DoT
-    /// through an HTTP(S) proxy; core's own groups and `dns` providers can't use a routed group
-    /// yet, as they would connect directly.
+    /// through an HTTP(S) proxy; core's own groups and `dns` providers take a routed group.
     #[test]
     fn group_routes_need_encrypted_members_and_known_proxies() {
         use picket_api::edge_config::UpstreamProtocol as P;
@@ -3549,8 +3522,8 @@ mod tests {
             codes(&m, "upstream_group", "gone"),
             [(Severity::Error, "unknown_proxy".to_owned())]
         );
-        // Core's resolver, the cross-check, the DNSSEC audit and a `dns` provider ask a group
-        // themselves: a routed one is refused until they follow its route.
+        // Core's resolver, the cross-check, the DNSSEC audit and a `dns` provider follow a
+        // group's route: a routed group is theirs to use.
         m.settings.resolver =
             crate::settings::Resolver::Group(crate::settings::GroupRef { group: "ok".into() });
         m.settings.crosscheck.group = Some("ok".into());
@@ -3565,12 +3538,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        let refused = [(Severity::Error, "routed_group_unsupported".to_owned())];
-        for key in ["resolver", "crosscheck", "dnssec"] {
-            assert_eq!(codes(&m, "settings", key), refused, "{key}");
-        }
-        assert_eq!(codes(&m, "lookup_provider", "lp"), refused);
-        m.upstream_groups.get_mut("ok").unwrap().proxy = None;
         for key in ["resolver", "crosscheck", "dnssec"] {
             assert_eq!(codes(&m, "settings", key), [], "{key}");
         }

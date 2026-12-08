@@ -549,6 +549,7 @@ async fn put_secret(
     Ok(Json(SecretMeta {
         name,
         has_value: true,
+        revision: String::new(),
     }))
 }
 

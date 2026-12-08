@@ -15,6 +15,7 @@ pub mod networks;
 pub mod presets;
 pub mod profile_live;
 pub mod refs;
+pub mod routes;
 pub mod secrets;
 pub mod shared;
 pub mod sources;
@@ -108,6 +109,8 @@ pub struct ConfigStore {
     refs_retry: Arc<RefsRetry>,
     /// Runs on the writer after every commit, before the generation moves on ([`Self::on_commit`]).
     on_commit: Arc<std::sync::OnceLock<CommitHook>>,
+    /// Dials through core's named proxies (#66, [`routes`]).
+    dialer: Arc<routes::ProxyDialer>,
 }
 
 /// State another part of core keeps from core.db and must never let lag a commit: it reads it
@@ -226,13 +229,16 @@ impl ConfigStore {
             secrets_key.clone(),
         )));
         let settings = Arc::new(ArcSwap::from_pointee(settings));
+        let refs: Arc<ArcSwap<shared::Refs>> = Default::default();
+        let dialer = routes::ProxyDialer::new(Arc::clone(&refs), Arc::clone(&sources));
         Self {
             modules,
             db,
             secrets_key,
             sources,
             settings: settings.clone(),
-            refs: Default::default(),
+            refs,
+            dialer,
             generation: Arc::new(tx),
             refs_retry: Arc::new(RefsRetry {
                 rt: tokio::runtime::Handle::try_current().ok(),
@@ -272,17 +278,29 @@ impl ConfigStore {
 
     /// Core's resolver as it runs now: `None` for the host's. Before the references are read
     /// (`load_refs`), a group with no member, which builds no client: nothing falls back to the
-    /// host's resolver because the setting wasn't read yet.
+    /// host's resolver because the setting wasn't read yet. A group with a route dials through
+    /// it (#66, [`routes`]).
     pub fn core_resolver(&self) -> Option<crate::settings::ResolverGroup> {
         let r = self.refs();
         if !r.loaded {
             return Some(crate::settings::ResolverGroup {
+                route: None,
                 id: "(not read yet)".into(),
                 order: picket_download::client::resolver::MemberOrder::Failover,
                 members: vec![],
             });
         }
-        r.core_resolver.clone()
+        r.core_resolver.clone().map(|mut g| {
+            if let Some(route) = &mut g.route {
+                route.dialer = Some(self.dialer());
+            }
+            g
+        })
+    }
+
+    /// How core's DNS clients dial through its named proxies (#66).
+    pub fn dialer(&self) -> picket_download::client::resolver::Dialers {
+        self.dialer.dialers()
     }
 
     pub fn db(&self) -> &Db {

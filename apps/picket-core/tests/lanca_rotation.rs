@@ -248,6 +248,7 @@ async fn lan_client_reaches(state: &SharedState) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("{e}"))?;
     let server = DnsServer {
+        proxy: None,
         transport: picket_api::edge_config::UpstreamProtocol::Doh,
         ip: bind.ip(),
         port: bind.port(),

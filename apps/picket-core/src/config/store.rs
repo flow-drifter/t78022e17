@@ -706,15 +706,22 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     }
 
     if want(EntityKind::Secret) {
-        let mut st = conn.prepare("SELECT name, length(value_enc) FROM secrets")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut st = conn.prepare("SELECT name, length(value_enc), revision FROM secrets")?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
         for row in rows {
-            let (name, len) = row?;
+            let (name, len, revision) = row?;
             m.secrets.insert(
                 name.clone(),
                 SecretMeta {
                     name,
                     has_value: len > 1,
+                    revision,
                 },
             );
         }

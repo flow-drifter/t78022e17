@@ -211,6 +211,7 @@ pub(crate) mod tests {
             upstream: id.into(),
             operator: "quad9".into(),
             server: DnsServer {
+                proxy: None,
                 transport: picket_api::edge_config::UpstreamProtocol::Dot,
                 ip: "192.0.2.1".parse().unwrap(),
                 port: 853,

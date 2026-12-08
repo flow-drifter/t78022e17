@@ -189,6 +189,7 @@ fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
         && a.mozilla_roots == b.mozilla_roots
         && a.connect_timeout == b.connect_timeout
         && a.max_redirects == b.max_redirects
+        && a.dialer == b.dialer
 }
 
 /// One provider's HTTP client, built from core's current options with the provider's own roots,
@@ -344,10 +345,13 @@ impl HttpClient for CoreHttp {
     }
 }
 
-/// One provider's DNS server client.
+/// One provider's DNS server client. A server with a proxy (a member of a routed group, #66)
+/// is dialed through it, a new tunnel for each query, so a proxy's edit or a rotated credential
+/// reaches the next one; nothing is sent directly when the proxy fails.
 pub struct CoreDns {
     extra_roots: Vec<Vec<u8>>,
     doh: Mutex<HashMap<DnsServer, reqwest::Client>>,
+    dialer: Option<crate::modules::download::client::resolver::Dialers>,
 }
 
 impl CoreDns {
@@ -355,6 +359,100 @@ impl CoreDns {
         Self {
             extra_roots: opts.extra_roots.clone(),
             doh: Mutex::new(HashMap::new()),
+            dialer: opts.dialer.clone(),
+        }
+    }
+
+    /// A tunnel through `proxy` to `s`, within [`CONNECT_TIMEOUT`].
+    async fn tunnel(&self, proxy: &str, s: &DnsServer) -> Result<picket_proxy::Tunnel, DnsClientError> {
+        let dialer = self
+            .dialer
+            .as_ref()
+            .ok_or_else(|| DnsClientError::Connect(format!("proxy {proxy} isn't available here")))?;
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        dialer
+            .0
+            .dial(proxy, SocketAddr::new(s.ip, s.port), deadline)
+            .await
+            .map_err(|e| DnsClientError::Connect(e.to_string()))
+    }
+
+    /// The TLS stream to `s` (its own name and trust), over `tcp`: direct or a proxy's tunnel.
+    async fn tls<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        s: &DnsServer,
+        alpn: &[&[u8]],
+        tcp: S,
+    ) -> Result<tokio_rustls::client::TlsStream<S>, DnsClientError> {
+        let host = s
+            .tls_host
+            .clone()
+            .ok_or_else(|| DnsClientError::Connect("an encrypted server needs tls_host".into()))?;
+        let tls = tls_config(
+            roots(&self.extra_roots, s).map_err(|e| DnsClientError::Connect(e.to_string()))?,
+            alpn,
+        )
+        .map_err(|e| DnsClientError::Connect(e.to_string()))?;
+        let name = rustls_pki_types::ServerName::try_from(host)
+            .map_err(|_| DnsClientError::Connect("tls_host isn't a TLS name".into()))?;
+        connecting(tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp)).await
+    }
+
+    /// A query to a routed server (#66): DoT, or DoH over one HTTP/2 connection, through a
+    /// tunnel to the server's own address.
+    async fn routed(&self, proxy: &str, s: &DnsServer, query: &[u8]) -> Result<Vec<u8>, DnsClientError> {
+        match s.transport {
+            UpstreamProtocol::Udp | UpstreamProtocol::Tcp => Err(DnsClientError::Connect(
+                "a plain server never goes through a proxy".into(),
+            )),
+            UpstreamProtocol::Dot => {
+                let tunnel = self.tunnel(proxy, s).await?;
+                let tls = self.tls(s, &[b"dot"], tunnel).await?;
+                exchange_framed(tls, query).await
+            }
+            UpstreamProtocol::Doh => {
+                let tunnel = self.tunnel(proxy, s).await?;
+                let tls = self.tls(s, &[b"h2"], tunnel).await?;
+                let (mut sender, conn) = connecting(hyper::client::conn::http2::handshake(
+                    hyper_util::rt::TokioExecutor::new(),
+                    hyper_util::rt::TokioIo::new(tls),
+                ))
+                .await?;
+                tokio::spawn(async move {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the connection's errors reach the request"
+                    )]
+                    let _ = conn.await;
+                });
+                let req = http::Request::post(doh_url(s)?.as_str())
+                    .header(http::header::CONTENT_TYPE, "application/dns-message")
+                    .header(http::header::ACCEPT, "application/dns-message")
+                    .body(http_body_util::Full::new(bytes::Bytes::copy_from_slice(query)))
+                    .map_err(|e| DnsClientError::Transport(e.to_string()))?;
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| DnsClientError::Transport(e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(DnsClientError::Transport(format!(
+                        "HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+                let body = http_body_util::Limited::new(resp.into_body(), MAX_DNS);
+                let bytes = http_body_util::BodyExt::collect(body)
+                    .await
+                    .map_err(|e| {
+                        if e.is::<http_body_util::LengthLimitError>() {
+                            DnsClientError::TooLarge
+                        } else {
+                            DnsClientError::Transport(e.to_string())
+                        }
+                    })?
+                    .to_bytes();
+                Ok(bytes.to_vec())
+            }
         }
     }
 
@@ -457,17 +555,7 @@ impl CoreDns {
 
     async fn doh(&self, s: &DnsServer, query: &[u8]) -> Result<Vec<u8>, DnsClientError> {
         let c = self.doh_client(s)?;
-        let host = s.tls_host.as_deref().unwrap_or_default();
-        let path = s.path.as_deref().unwrap_or("/dns-query");
-        // The edge's transport sends the same path (picket_api::edge_config::is_doh_path).
-        if !picket_api::edge_config::is_doh_path(path) {
-            return Err(DnsClientError::Connect(format!(
-                "DoH path {path:?}: it must be {}",
-                picket_api::edge_config::DOH_PATH_RULE
-            )));
-        }
-        let url = url::Url::parse(&format!("https://{host}:{}{}", s.port, path))
-            .map_err(|_| DnsClientError::Connect("a DoH URL that doesn't parse".into()))?;
+        let url = doh_url(s)?;
         let resp = c
             .post(url)
             .header(http::header::CONTENT_TYPE, "application/dns-message")
@@ -499,6 +587,21 @@ impl CoreDns {
         }
         Ok(out)
     }
+}
+
+/// A DoH server's URL: its TLS name, port and path.
+fn doh_url(s: &DnsServer) -> Result<url::Url, DnsClientError> {
+    let host = s.tls_host.as_deref().unwrap_or_default();
+    let path = s.path.as_deref().unwrap_or("/dns-query");
+    // The edge's transport sends the same path (picket_api::edge_config::is_doh_path).
+    if !picket_api::edge_config::is_doh_path(path) {
+        return Err(DnsClientError::Connect(format!(
+            "DoH path {path:?}: it must be {}",
+            picket_api::edge_config::DOH_PATH_RULE
+        )));
+    }
+    url::Url::parse(&format!("https://{host}:{}{}", s.port, path))
+        .map_err(|_| DnsClientError::Connect("a DoH URL that doesn't parse".into()))
 }
 
 /// Writes one length-prefixed message and reads one back (RFC 1035 §4.2.2, RFC 7858).
@@ -549,6 +652,9 @@ impl DnsServerClient for CoreDns {
         timeout: Duration,
     ) -> Result<Vec<u8>, DnsClientError> {
         let fut = async {
+            if let Some(proxy) = &server.proxy {
+                return self.routed(proxy, server, query).await;
+            }
             match server.transport {
                 UpstreamProtocol::Udp => Self::udp(server, query).await,
                 UpstreamProtocol::Tcp => Self::tcp(server, query).await,
@@ -604,6 +710,7 @@ mod tests {
         for transport in [UpstreamProtocol::Dot, UpstreamProtocol::Doh] {
             let s = DnsServer {
                 transport,
+                proxy: None,
                 ip: addr.ip(),
                 port: addr.port(),
                 tls_host: Some("dns.example".into()),
@@ -727,6 +834,7 @@ mod tests {
         });
         let dns = CoreDns::new(&HttpOptions::default());
         let target = DnsServer {
+            proxy: None,
             transport: UpstreamProtocol::Udp,
             ip: addr.ip(),
             port: addr.port(),
@@ -764,6 +872,7 @@ mod tests {
             let _ = n;
         });
         let s = DnsServer {
+            proxy: None,
             transport: UpstreamProtocol::Udp,
             ip: addr.ip(),
             port: addr.port(),

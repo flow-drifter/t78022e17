@@ -87,6 +87,9 @@ pub struct HttpOptions {
     pub route_guard: Option<RouteGuard>,
     /// Core's resolver, its upstream group resolved: `None` for the host's.
     pub resolver: Option<crate::client::resolver::ResolverGroup>,
+    /// How core's DNS clients dial a routed group's members (#66). `None`: nothing goes through
+    /// a proxy, so a route fails, never goes direct.
+    pub dialer: Option<crate::client::resolver::Dialers>,
 }
 
 impl Default for HttpOptions {
@@ -109,6 +112,7 @@ impl Default for HttpOptions {
             proxy: None,
             route_guard: None,
             resolver: None,
+            dialer: None,
         }
     }
 }
@@ -730,6 +734,10 @@ impl Http {
 /// [`SKIP_FAILED`](resolver::SKIP_FAILED) while another works, and every member is tried before the lookup fails. The
 /// edge's hedging and breakers are not reproduced: core resolves a few service names, not client
 /// traffic.
+///
+/// A group with a route (#66, [`GroupRoute`](resolver::GroupRoute)) dials every member's DoT
+/// and DoH connection through its proxy to the member's own IP, with the member's own TLS name
+/// and trust; nothing is sent directly, and a proxy that fails fails the lookup.
 pub mod resolver {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
@@ -808,6 +816,133 @@ pub mod resolver {
         pub id: String,
         pub order: MemberOrder,
         pub members: Vec<ResolverUpstream>,
+        /// The group's route (#66): its members' connections tunnel through this proxy.
+        /// `None`: direct.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub route: Option<GroupRoute>,
+    }
+
+    /// Opens tunnels through core's named proxies (#66), the proxy's definition and
+    /// credentials read when it dials.
+    pub trait Dialer: Send + Sync {
+        fn dial(
+            &self,
+            proxy: &str,
+            destination: SocketAddr,
+            deadline: tokio::time::Instant,
+        ) -> futures_util::future::BoxFuture<'static, std::io::Result<picket_proxy::Tunnel>>;
+    }
+
+    /// A [`Dialer`] in the options and routes clients are built with; equal when it is the
+    /// same one.
+    #[derive(Clone)]
+    pub struct Dialers(pub Arc<dyn Dialer>);
+
+    impl std::fmt::Debug for Dialers {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Dialers")
+        }
+    }
+
+    impl PartialEq for Dialers {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    /// A group's route: the proxy, what it is (its definition and the revisions of its
+    /// credentials, so a client built for another is rebuilt), and how to dial through it.
+    /// Without a dialer every connection fails: a route never falls back to a direct
+    /// connection.
+    #[derive(Clone, Debug)]
+    pub struct GroupRoute {
+        pub proxy: String,
+        /// The proxy as its consumers connect through it, in a form that compares.
+        pub definition: String,
+        pub dialer: Option<Dialers>,
+    }
+
+    /// Routes compare as what they are: the proxy and its definition. Whether a dialer is
+    /// attached (a group read from core.db, or as core's clients run it) doesn't make them
+    /// different routes.
+    impl PartialEq for GroupRoute {
+        fn eq(&self, other: &Self) -> bool {
+            self.proxy == other.proxy && self.definition == other.definition
+        }
+    }
+
+    impl Eq for GroupRoute {}
+
+    /// hickory's runtime with every TCP connection (DoT and DoH) dialed through a group's
+    /// route, and no UDP at all: a routed group's members are encrypted, and nothing goes
+    /// direct.
+    #[derive(Clone)]
+    struct RoutedRuntime {
+        tokio: TokioRuntimeProvider,
+        route: GroupRoute,
+    }
+
+    impl hickory_resolver::net::runtime::RuntimeProvider for RoutedRuntime {
+        type Handle = hickory_resolver::net::runtime::TokioHandle;
+        type Timer = hickory_resolver::net::runtime::TokioTime;
+        type Udp = tokio::net::UdpSocket;
+        type Tcp = hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd<picket_proxy::Tunnel>;
+
+        fn create_handle(&self) -> Self::Handle {
+            self.tokio.create_handle()
+        }
+
+        fn connect_tcp(
+            &self,
+            server_addr: SocketAddr,
+            _bind_addr: Option<SocketAddr>,
+            timeout: Option<Duration>,
+        ) -> std::pin::Pin<Box<dyn Send + std::future::Future<Output = std::io::Result<Self::Tcp>>>> {
+            let route = self.route.clone();
+            Box::pin(async move {
+                let dialer = route.dialer.ok_or_else(|| {
+                    std::io::Error::other(format!("proxy {} isn't available to core", route.proxy))
+                })?;
+                let deadline = tokio::time::Instant::now() + timeout.unwrap_or(MEMBER_TIMEOUT);
+                dialer
+                    .0
+                    .dial(&route.proxy, server_addr, deadline)
+                    .await
+                    .map(hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd)
+            })
+        }
+
+        fn bind_udp(
+            &self,
+            _local_addr: SocketAddr,
+            _server_addr: SocketAddr,
+        ) -> std::pin::Pin<Box<dyn Send + std::future::Future<Output = std::io::Result<Self::Udp>>>> {
+            Box::pin(async {
+                Err(std::io::Error::other(
+                    "a routed group's members are DoT or DoH: no UDP is sent",
+                ))
+            })
+        }
+    }
+
+    /// One member's resolver: direct, or through the group's route.
+    #[derive(Clone)]
+    enum MemberResolver {
+        Direct(TokioResolver),
+        Routed(hickory_resolver::Resolver<RoutedRuntime>),
+    }
+
+    impl MemberResolver {
+        async fn lookup_ip(
+            &self,
+            host: &str,
+        ) -> Result<hickory_resolver::lookup_ip::LookupIp, hickory_resolver::net::NetError> {
+            match self {
+                Self::Direct(r) => r.lookup_ip(host).await,
+                Self::Routed(r) => r.lookup_ip(host).await,
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug, Default)]
@@ -818,7 +953,7 @@ pub mod resolver {
     }
 
     struct Member {
-        inner: TokioResolver,
+        inner: MemberResolver,
         label: String,
     }
 
@@ -829,7 +964,7 @@ pub mod resolver {
         answer_port: u16,
     }
 
-    fn member_resolver(up: &ResolverUpstream) -> anyhow::Result<TokioResolver> {
+    fn member_resolver(up: &ResolverUpstream, route: Option<&GroupRoute>) -> anyhow::Result<MemberResolver> {
         let name: Arc<str> = Arc::from(up.tls_host.as_str());
         let mut conn = match up.protocol {
             EncryptedProtocol::Dot => ConnectionConfig::tls(name),
@@ -850,14 +985,31 @@ pub mod resolver {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let mut b =
-            TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default()).with_tls_config(tls);
-        // One attempt within the member's own budget: the next member is the retry.
-        b.options_mut().timeout = MEMBER_TIMEOUT;
-        b.options_mut().attempts = 1;
-        // The group answers every name: `/etc/hosts` doesn't stand in for it.
-        b.options_mut().use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
-        b.build().map_err(|e| anyhow::anyhow!("core's resolver: {e}"))
+        macro_rules! build {
+            ($b:expr) => {{
+                let mut b = $b.with_tls_config(tls);
+                // One attempt within the member's own budget: the next member is the retry.
+                b.options_mut().timeout = MEMBER_TIMEOUT;
+                b.options_mut().attempts = 1;
+                // The group answers every name: `/etc/hosts` doesn't stand in for it.
+                b.options_mut().use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
+                b.build()
+                    .map_err(|e| anyhow::anyhow!("core's resolver: {e}"))
+            }};
+        }
+        Ok(match route {
+            None => MemberResolver::Direct(build!(TokioResolver::builder_with_config(
+                cfg,
+                TokioRuntimeProvider::default()
+            ))?),
+            Some(route) => MemberResolver::Routed(build!(hickory_resolver::Resolver::builder_with_config(
+                cfg,
+                RoutedRuntime {
+                    tokio: TokioRuntimeProvider::default(),
+                    route: route.clone(),
+                }
+            ))?),
+        })
     }
 
     impl CoreResolver {
@@ -870,7 +1022,7 @@ pub mod resolver {
                 .iter()
                 .map(|up| {
                     Ok(Member {
-                        inner: member_resolver(up)?,
+                        inner: member_resolver(up, group.route.as_ref())?,
                         label: format!("{}:{}", up.ip, up.port),
                     })
                 })
@@ -949,7 +1101,7 @@ pub mod resolver {
         fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
             let port = self.answer_port;
             let host = name.as_str().to_string();
-            let tries: Vec<(usize, TokioResolver, String)> = self
+            let tries: Vec<(usize, MemberResolver, String)> = self
                 .order(Instant::now())
                 .into_iter()
                 .filter_map(|i| self.members.get(i).map(|m| (i, m.inner.clone(), m.label.clone())))
@@ -1091,6 +1243,7 @@ pub mod resolver {
                 }
             };
             let g = ResolverGroup {
+                route: None,
                 id: "g".into(),
                 order: MemberOrder::Failover,
                 members: vec![silent().await, silent().await],
@@ -1134,6 +1287,7 @@ pub mod resolver {
         #[test]
         fn an_empty_group_is_refused() {
             let g = ResolverGroup {
+                route: None,
                 id: "g".into(),
                 order: MemberOrder::Failover,
                 members: vec![],
@@ -1313,6 +1467,7 @@ mod tests {
         };
         let opts = HttpOptions {
             resolver: Some(crate::client::resolver::ResolverGroup {
+                route: None,
                 id: "quad9".into(),
                 order: crate::client::resolver::MemberOrder::Failover,
                 members: vec![up],
@@ -1344,6 +1499,7 @@ mod tests {
             connect_timeout: Duration::from_millis(200),
             response_timeout: Duration::from_millis(200),
             resolver: Some(resolver::ResolverGroup {
+                route: None,
                 id: "g".into(),
                 order: resolver::MemberOrder::Failover,
                 members: vec![resolver::ResolverUpstream {
@@ -1422,6 +1578,7 @@ mod tests {
             response_timeout: Duration::from_millis(200),
             extra_roots: vec![lists.root_der.clone()],
             resolver: Some(resolver::ResolverGroup {
+                route: None,
                 id: "g".into(),
                 order: resolver::MemberOrder::Failover,
                 members: vec![

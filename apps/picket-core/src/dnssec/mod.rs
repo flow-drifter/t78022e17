@@ -216,7 +216,10 @@ pub fn start(state: &SharedState, opts: &crate::modules::download::client::HttpO
             *g = Some(Arc::new(resolver::GroupResolver::new(Arc::downgrade(state))));
         }
     }
-    state.dnssec.group.init(opts);
+    // The audit's and the cross-check's members dial through their group's route (#66).
+    let mut opts = opts.clone();
+    opts.dialer = Some(state.config.dialer());
+    state.dnssec.group.init(&opts);
     // Validation. A turn may wait on `dnssec.max_per_minute` tokens for long (work beyond the
     // rate waits, core.md §8), so the cross-check and the monitor run in their own loops.
     tokio::spawn(crate::queues::run::<Validation>(state.clone()));
