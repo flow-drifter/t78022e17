@@ -2404,8 +2404,32 @@ fn provider_route_rules(m: &Model, o: &mut Out) {
 /// (`edges::render`); core runs every feed and lookup provider and the groups it asks itself.
 /// The refusal names the consumer, the proxy and the location.
 fn proxy_reach_rules(m: &Model, o: &mut Out) {
-    use super::shared::{lookup_group, provider_dns_group, provider_proxy};
-    let group_proxy = |g: &str| m.upstream_groups.get(g).and_then(|d| d.proxy.as_deref());
+    edge_reach_rules(m, o);
+    core_reach_rules(m, o);
+    for (id, p) in &m.proxies {
+        if let EdgeSet::Listed(edges) = &p.reachable_from.edges {
+            for e in edges.iter().filter(|e| !m.edges.contains_key(*e)) {
+                o.warn(
+                    "proxy",
+                    id,
+                    Some("reachable_from.edges"),
+                    "unknown_edge",
+                    format!("reachable_from names no edge {e:?}"),
+                );
+            }
+        }
+    }
+}
+
+/// The proxy of group `g`'s route, if it has one.
+fn group_proxy<'a>(m: &'a Model, g: &str) -> Option<&'a str> {
+    m.upstream_groups.get(g).and_then(|d| d.proxy.as_deref())
+}
+
+/// What every edge runs: each of its proxies reachable from every edge ([`proxy_reach_rules`]).
+fn edge_reach_rules(m: &Model, o: &mut Out) {
+    use super::shared::{lookup_group, provider_proxy};
+    let group_proxy = |g: &str| group_proxy(m, g);
     // (entity, id, field, proxy) for what every edge runs.
     let mut on_edges: Vec<(&str, &str, &str, &str)> = Vec::new();
     for g in crate::edges::render::edge_groups(m) {
@@ -2439,6 +2463,12 @@ fn proxy_reach_rules(m: &Model, o: &mut Out) {
             );
         }
     }
+}
+
+/// What core runs: each of its proxies reachable from core ([`proxy_reach_rules`]).
+fn core_reach_rules(m: &Model, o: &mut Out) {
+    use super::shared::{lookup_group, provider_dns_group, provider_proxy};
+    let group_proxy = |g: &str| group_proxy(m, g);
     // What core runs: (entity, id, field, proxy).
     let mut on_core: Vec<(&str, &str, &str, &str)> = Vec::new();
     for p in m.feed_providers.values() {
@@ -2477,19 +2507,6 @@ fn proxy_reach_rules(m: &Model, o: &mut Out) {
                     "core runs it, and proxy {pid:?} isn't reachable from core: add core to the proxy's reachable_from, or choose another route"
                 ),
             );
-        }
-    }
-    for (id, p) in &m.proxies {
-        if let EdgeSet::Listed(edges) = &p.reachable_from.edges {
-            for e in edges.iter().filter(|e| !m.edges.contains_key(*e)) {
-                o.warn(
-                    "proxy",
-                    id,
-                    Some("reachable_from.edges"),
-                    "unknown_edge",
-                    format!("reachable_from names no edge {e:?}"),
-                );
-            }
         }
     }
 }
