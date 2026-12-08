@@ -53,26 +53,22 @@ describe("an HTTP lookup provider's routes", () => {
     expect(intentOf({ id: "risk", name: "Risk", module: "http_json", proxy: "egress", preset: null }, ["proxy"], LOOKUP_LAYERS)).toMatchObject({ proxy: "egress" });
   });
 
-  it("shows the effective route of the group its names resolve through, inherited or chosen, and of a dns provider's servers' group", async () => {
+  it("shows the effective route of the group its names resolve through when it chooses one", async () => {
     const user = userEvent.setup();
     const cloudflare = fixtures["/upstream-groups"].items[0]!;
     const routed = { ...cloudflare, id: "routed-dns", name: "Routed DNS", preset: null, members: [], proxy: "egress" };
     const groups = entityStore("upstream-groups", [cloudflare, routed]);
     const proxies = entityStore("proxies", [{ id: "egress", name: "Egress", protocol: "http", address: "192.0.2.12:3128" }]);
-    const settings = fixtures["/settings"];
-    mockApi([
-      ...groups.routes,
-      ...proxies.routes,
-      { method: "GET", path: "/settings", body: { ...settings, settings: { ...settings.settings, resolver: { group: "routed-dns" } } } },
-    ]);
+    mockApi([...groups.routes, ...proxies.routes]);
     renderApp("/new/lookup-provider");
     const form = await screen.findByRole("form", { name: "New lookup provider" }, T);
     await user.type(within(form).getByLabelText(/^Name/), "Risk");
     await user.click(within(form).getByRole("combobox", { name: "Module" }));
     await user.click(await screen.findByRole("option", { name: "http_json" }));
-    // Inherited: core's resolver group and its proxy, the default profile's group, direct.
+    // Inherited: the help says where (core's resolver on core, the default profile's group on an edge).
     const routes = () => [...form.querySelectorAll("[data-slot=effective-route]")].map((e) => e.textContent);
-    await waitFor(() => expect(routes().join(" ")).toMatch(/On core its names resolve through core's resolver group routed-dns, through proxy Egress \(egress\)\. On an edge they resolve through the default profile's group cloudflare, directly\./), T);
+    expect(await within(form).findByText(/Inherited: core's resolver on core, the default profile's group on an edge/, {}, T)).toBeInTheDocument();
+    expect(routes()).toEqual([]);
     // Chosen: the chosen group's route, here and on edges.
     await user.click(within(form).getByRole("button", { name: /Names resolve through/ }));
     const dialog = within(await screen.findByRole("dialog", { name: "Choose an upstream group" }, T));
@@ -88,7 +84,7 @@ describe("an HTTP lookup provider's routes", () => {
     expect(routes()).toEqual(["Its names resolve through the group's upstreams through proxy Egress (egress)."]);
     // Reset the group: inherited again.
     await user.click(within(form).getByRole("button", { name: "Inherit again" }));
-    await waitFor(() => expect(routes().join(" ")).toMatch(/^On core its names resolve through core's resolver group routed-dns/), T);
+    await waitFor(() => expect(routes()).toEqual([]), T);
     // What a save sends: the group chosen here, never the route it shows.
     expect(intentOf({ id: "risk", name: "Risk", module: "http_json", dns_group: "routed-dns", preset: null }, ["dns_group"], LOOKUP_LAYERS)).toMatchObject({ dns_group: "routed-dns" });
   });

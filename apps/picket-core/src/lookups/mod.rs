@@ -460,9 +460,18 @@ async fn provider_routes(state: &AppState, model: &Model) -> BTreeMap<String, cl
                             mozilla_roots: r.mozilla_roots,
                         }
                     });
-                    crate::feeds::proxy::resolve_proxy(&state.config, def, trust)
+                    let route = crate::feeds::proxy::resolve_proxy(&state.config, def, trust)
                         .await
-                        .map_err(|e| format!("proxy {pid}: {e:#}"))
+                        .map_err(|e| format!("proxy {pid}: {e:#}"));
+                    // Credentials only with the definition they were read for: a proxy edited
+                    // meanwhile never gets them on its old endpoint.
+                    if state.config.refs().proxies.get(pid).map(|p| &p.def) == Some(def) {
+                        route
+                    } else {
+                        Err(format!(
+                            "proxy {pid}: its definition changed while its credentials were read"
+                        ))
+                    }
                 }
             };
             out.insert(id.clone(), clients::ProviderRoute::Proxy(route));

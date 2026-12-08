@@ -10,7 +10,7 @@ import { ProvenanceAside, SettingField, liveClass, liveState } from "@/component
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useEntities, useSettings } from "@/api/queries";
+import { useEntities } from "@/api/queries";
 import type { BundleDef, LookupProviderDef } from "@/api/types";
 import { nextRuns, parseCron } from "@/lib/cron";
 import { formatTime, humanize } from "@/lib/format";
@@ -452,14 +452,12 @@ function LookupRoutes({ api, live }: Readonly<{ api: LookupForm; live: boolean }
           )}
         </GroupPicker>
       )}
-      {proxy === null && group === null && <InheritedRoutes />}
     </>
   );
 }
 
 /** A group's effective route in words: its proxy, or direct (#66). */
-function routeWords(groupId: string | null, groups: { id?: string; proxy?: string | null }[] | undefined, proxies: { id: string; name: string }[] | undefined): string {
-  if (groupId === null) return "directly, by the host's resolver";
+function routeWords(groupId: string, groups: { id?: string; proxy?: string | null }[] | undefined, proxies: { id: string; name: string }[] | undefined): string {
   const g = groups?.find((x) => x.id === groupId);
   if (!g) return groups ? `through group ${groupId}, which doesn't exist` : "…";
   const p = typeof g.proxy === "string" ? g.proxy : null;
@@ -480,27 +478,6 @@ function GroupRoute({ group, lead }: Readonly<{ group: string; lead: string }>) 
   );
 }
 
-/**
- * Where an inheriting provider's names resolve, with each group's route (#66): core's resolver
- * on core, the default profile's group on an edge.
- */
-function InheritedRoutes() {
-  const settings = useSettings();
-  const profiles = useEntities("profiles");
-  const groups = useEntities("upstream-groups");
-  const proxies = useEntities("proxies");
-  const s = settings.data?.settings;
-  if (!s) return null;
-  const resolver = !s.resolver || s.resolver === "system" ? null : s.resolver.group;
-  const defaultProfile = profiles.data?.find((p) => p.id === s.default_profile);
-  const edgeGroup = defaultProfile?.upstream_group ?? null;
-  return (
-    <p className="text-small text-muted-foreground" data-slot="effective-route">
-      On core its names resolve {resolver === null ? "through the host's resolver, directly" : `through core's resolver group ${resolver}, ${routeWords(resolver, groups.data, proxies.data)}`}. On an edge they resolve{" "}
-      {edgeGroup === null ? "through the edge's default group" : `through the default profile's group ${edgeGroup}, ${routeWords(edgeGroup, groups.data, proxies.data)}`}.
-    </p>
-  );
-}
 
 /** What happens when it cannot answer, which names it is asked about, and the advanced limits. */
 export function LookupBehaviour({ api }: { api: LookupForm }) {

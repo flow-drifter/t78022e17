@@ -2352,7 +2352,9 @@ fn provider_route_rules(m: &Model, o: &mut Out) {
                 "The selected proxy does not exist.".into(),
             );
         }
-        if let Some(g) = p.dns_group.as_deref().filter(|_| !dns) {
+        // Only the group it resolves through: a proxied provider has the proxy resolve its
+        // names, so a group it kept is neither checked nor held.
+        if let Some(g) = super::shared::provider_dns_group(p) {
             let Some(def) = m.upstream_groups.get(g) else {
                 o.err(
                     e,
@@ -2363,10 +2365,6 @@ fn provider_route_rules(m: &Model, o: &mut Out) {
                 );
                 continue;
             };
-            // Only what it resolves through: a proxied provider has the proxy resolve its names.
-            if super::shared::provider_dns_group(p).is_none() {
-                continue;
-            }
             if def
                 .upstreams
                 .iter()
@@ -3710,6 +3708,11 @@ mod tests {
         assert_eq!(
             with(provider("http_json", Some("relay"), Some("plain"))),
             Vec::<String>::new()
+        );
+        assert_eq!(
+            with(provider("http_json", Some("relay"), Some("gone"))),
+            Vec::<String>::new(),
+            "nor checked, so the group can go"
         );
         assert_eq!(with(provider("dns", Some("relay"), None)), ["proxy_not_http"]);
         assert_eq!(with(provider("dns", None, Some("enc"))), ["dns_group_not_http"]);

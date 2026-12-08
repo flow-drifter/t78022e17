@@ -343,11 +343,7 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         if let Some(proxy) = super::shared::provider_proxy(p) {
             push(K::LookupProvider, id, "proxy", "proxy", K::Proxy, proxy);
         }
-        if let Some(g) = p
-            .dns_group
-            .as_deref()
-            .filter(|_| p.module != picket_lookup::modules::dns::ID)
-        {
+        if let Some(g) = super::shared::provider_dns_group(p) {
             push(
                 K::LookupProvider,
                 id,
@@ -496,11 +492,15 @@ mod tests {
             used_by.contains(&(EntityKind::LookupProvider, "lp".to_owned())),
             "{used_by:?}"
         );
-        assert!(
-            of(&m, EntityKind::UpstreamGroup, "g")
+        // Its DNS group is held only while it connects directly: the proxy resolves its names.
+        let holds = |m: &Model| {
+            of(m, EntityKind::UpstreamGroup, "g")
                 .used_by
                 .iter()
                 .any(|r| r.kind == EntityKind::LookupProvider && r.field == "dns_group")
-        );
+        };
+        assert!(!holds(&m));
+        m.lookup_providers.get_mut("lp").unwrap().proxy = None;
+        assert!(holds(&m));
     }
 }

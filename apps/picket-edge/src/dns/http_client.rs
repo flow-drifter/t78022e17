@@ -91,12 +91,23 @@ enum Sender {
     H2(http2::SendRequest<Full<Bytes>>),
 }
 
+/// What a connection was opened through: the route and its connector (`None`: direct).
+type Tag = Option<(Arc<Route>, Opened)>;
+
+fn same_tag(a: &Tag, b: &Tag) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some((ra, oa)), Some((rb, ob))) => Arc::ptr_eq(ra, rb) && oa.same(ob),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct Pool {
     h2: HashMap<Origin, http2::SendRequest<Full<Bytes>>>,
     h1: HashMap<Origin, Vec<http1::SendRequest<Full<Bytes>>>>,
-    /// Through a proxy: the route its connections were opened through, and with what.
-    route: Option<(Arc<Route>, Opened)>,
+    /// What every connection it holds was opened through.
+    tag: Tag,
 }
 
 pub struct EdgeHttpClient {
@@ -188,39 +199,53 @@ impl EdgeHttpClient {
         self.tls_builds.load(Ordering::Relaxed)
     }
 
-    async fn pooled(&self, o: &Origin) -> Option<Sender> {
+    /// Whether a connection opened through `tag` may still be used: direct and still direct,
+    /// or through the route in force with its credentials as they are.
+    fn usable(&self, tag: &Tag) -> bool {
+        match (tag, self.route().ok().flatten()) {
+            (None, None) => true,
+            (Some((route, opened)), Some(now)) => Arc::ptr_eq(route, &now) && route.is_current(opened),
+            _ => false,
+        }
+    }
+
+    async fn pooled(&self, o: &Origin) -> Option<(Sender, Tag)> {
         let mut p = self.pool.lock().await;
         // Connections through a proxy since edited, or with credentials since rotated, go.
-        if let Some((route, opened)) = &p.route
-            && !(self
-                .route()
-                .ok()
-                .flatten()
-                .is_some_and(|now| Arc::ptr_eq(&now, route))
-                && route.is_current(opened))
-        {
+        if !self.usable(&p.tag) {
             p.h2.clear();
             p.h1.clear();
-            p.route = None;
+            p.tag = None;
         }
         if let Some(s) = p.h2.get(o) {
             if !s.is_closed() {
-                return Some(Sender::H2(s.clone()));
+                return Some((Sender::H2(s.clone()), p.tag.clone()));
             }
             p.h2.remove(o);
         }
         if let Some(list) = p.h1.get_mut(o) {
             while let Some(s) = list.pop() {
                 if !s.is_closed() && s.is_ready() {
-                    return Some(Sender::H1(s));
+                    let tag = p.tag.clone();
+                    return Some((Sender::H1(s), tag));
                 }
             }
         }
         None
     }
 
-    async fn give_back(&self, o: &Origin, s: Sender) {
+    /// Back to the pool, unless it was opened through a route or credentials since replaced:
+    /// such a connection is dropped, never handed to the next request.
+    async fn give_back(&self, o: &Origin, s: Sender, tag: Tag) {
+        if !self.usable(&tag) {
+            return;
+        }
         let mut p = self.pool.lock().await;
+        if !same_tag(&p.tag, &tag) {
+            p.h2.clear();
+            p.h1.clear();
+            p.tag = tag;
+        }
         match s {
             Sender::H2(s) => {
                 if !s.is_closed() {
@@ -238,10 +263,14 @@ impl EdgeHttpClient {
         }
     }
 
-    async fn connect(&self, o: &Origin, dest: &Dest, deadline: Instant) -> Result<Sender, HttpError> {
+    async fn connect(&self, o: &Origin, dest: &Dest, deadline: Instant) -> Result<(Sender, Tag), HttpError> {
         if let Some(route) = self.route()? {
             return self.connect_routed(route, o, dest, deadline).await;
         }
+        self.connect_direct(o, dest, deadline).await.map(|s| (s, None))
+    }
+
+    async fn connect_direct(&self, o: &Origin, dest: &Dest, deadline: Instant) -> Result<Sender, HttpError> {
         let addrs: Vec<IpAddr> = match dest.ip {
             Some(ip) => vec![ip],
             None => self
@@ -303,7 +332,7 @@ impl EdgeHttpClient {
         o: &Origin,
         dest: &Dest,
         deadline: Instant,
-    ) -> Result<Sender, HttpError> {
+    ) -> Result<(Sender, Tag), HttpError> {
         let destination = match dest.ip {
             Some(ip) => picket_proxy::Destination::Address(SocketAddr::new(ip, o.port)),
             None => picket_proxy::Destination::Name {
@@ -331,9 +360,7 @@ impl EdgeHttpClient {
         } else {
             h1(stream, deadline).await
         }?;
-        // What its pooled connections were opened with.
-        self.pool.lock().await.route = Some((route, opened));
-        Ok(sender)
+        Ok((sender, Some((route, opened))))
     }
 }
 
@@ -437,7 +464,7 @@ impl HttpClient for EdgeHttpClient {
             b.body(Full::new(body.clone()))
                 .map_err(|e| HttpError::Refused(crate::diag::cap(e)))
         };
-        let mut sender = match self.pooled(&origin).await {
+        let (mut sender, mut tag) = match self.pooled(&origin).await {
             Some(s) => s,
             None => self.connect(&origin, &dest, deadline).await?,
         };
@@ -450,7 +477,7 @@ impl HttpClient for EdgeHttpClient {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) if e.is_closed() || e.is_canceled() => {
                 // A pooled connection that went away: once more on a fresh one.
-                sender = self.connect(&origin, &dest, deadline).await?;
+                (sender, tag) = self.connect(&origin, &dest, deadline).await?;
                 let again = match &mut sender {
                     Sender::H1(s) => {
                         tokio::time::timeout_at(deadline.into(), s.send_request(build(false)?)).await
@@ -482,7 +509,7 @@ impl HttpClient for EdgeHttpClient {
                 HttpError::Transport(crate::diag::cap(e))
             }
         })?;
-        self.give_back(&origin, sender).await;
+        self.give_back(&origin, sender, tag).await;
         Ok(HttpResponse {
             status,
             headers,
