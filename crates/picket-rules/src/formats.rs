@@ -1,5 +1,5 @@
-//! Streaming feed parsers (feeds.md §4, §5): `adblock`, `hosts`, `plain` and `misp-warninglist`,
-//! the `picket-first-seen` directive, and the counts a run records.
+//! Streaming feed parsers (feeds.md §4, §5): `adblock`, `hosts`, `plain`, `suricata` and
+//! `misp-warninglist`, the `picket-first-seen` directive, and the counts a run records.
 //!
 //! Lines are read one at a time from a `BufRead` with a bounded buffer: a line longer than
 //! [`ParseConfig::max_line_len`] is a parse error and is skipped without being held in memory.
@@ -37,6 +37,8 @@ pub enum Format {
     Hosts,
     Plain,
     MispWarninglist,
+    /// Suricata rules ([`crate::suricata`]).
+    Suricata,
 }
 
 /// `format_options.domains_as` for `plain` feeds (feeds.md §1, §4).
@@ -128,7 +130,7 @@ pub struct ParseStats {
     /// Rules dropped on purpose, per type.
     pub warnings: TypeCounts,
     /// Rules dropped on purpose, per reason (`UnknownModifier`, `TooWide`, `AdguardOnly`,
-    /// `Conditional`, `InvalidModifierValue`, `UnsupportedValue`).
+    /// `Conditional`, `InvalidModifierValue`, `UnsupportedValue`, `Unconverted`).
     pub warning_reasons: std::collections::BTreeMap<String, u64>,
     /// Entries emitted, per type (before modes and `rule_policy`).
     pub entries: TypeCounts,
@@ -318,7 +320,7 @@ where
     }
 }
 
-/// Parses a line format (`adblock`, `hosts`, `plain`) from one reader.
+/// Parses a line format (`adblock`, `hosts`, `plain`, `suricata`) from one reader.
 pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
     mut reader: R,
     cfg: &ParseConfig,
@@ -455,7 +457,7 @@ pub fn parse_expires_header(comment: &str) -> Option<u64> {
 fn comment_body(format: Format, text: &str) -> Option<&str> {
     match format {
         Format::Adblock => text.strip_prefix('!'),
-        Format::Hosts => text.strip_prefix('#'),
+        Format::Hosts | Format::Suricata => text.strip_prefix('#'),
         Format::Plain => text
             .strip_prefix('!')
             .or_else(|| text.strip_prefix('#'))
@@ -481,6 +483,7 @@ pub fn parse_line_with(
         Format::Adblock => classify::classify_adblock_with(text, in_conditional, strict),
         Format::Hosts => hosts_line(text, strict),
         Format::Plain => plain_line(text, domains_as, strict),
+        Format::Suricata => crate::suricata::suricata_line(text, strict),
         Format::MispWarninglist => Line::Items(vec![Item::Error(ErrorReason::Syntax)]),
     }
 }

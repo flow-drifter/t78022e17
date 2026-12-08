@@ -1,7 +1,9 @@
 //! Bundled feed presets (feeds.md §9), shipped in `data/feed-presets.json` and compiled in:
 //! each a feed provider with its feeds (HaGeZi TIF and Ultimate as two feeds of one `hagezi`
 //! provider; OISD big and the AdGuard DNS filter, `github` providers; the alphaMountain community threat 1000 list with
-//! `dns: aggregate`; FireHOL level 1), each provider's `files` selecting just its own feeds,
+//! `dns: aggregate`; FireHOL level 1; Emerging Threats Open, an `http` provider over the ET Open
+//! Suricata archive whose security members are `suricata` feeds), each provider's `files`
+//! selecting just its own feeds,
 //! and the two rebinding presets, `plain` manual feeds with the private IPv4 and IPv6 ranges.
 //! Every preset goes in `block-common`.
 //!
@@ -821,7 +823,7 @@ mod tests {
     #[test]
     fn presets_parse_and_validate() {
         let p = all();
-        assert_eq!(p.len(), 7);
+        assert_eq!(p.len(), 8);
         let mut m = crate::config::Model::default();
         let reg = crate::modules::download::builtin();
         let mut cats: Vec<(String, String)> = Vec::new();
@@ -879,6 +881,8 @@ mod tests {
             ("hagezi:adblock/tif.txt", "security"),
             ("alphamountain:community-threat-1000", "security"),
             ("firehol:response", "security"),
+            ("emerging-threats:rules/emerging-malware.rules", "security"),
+            ("emerging-threats:rules/botcc.rules", "security"),
             ("private-ipv4", "security"),
             ("private-ipv6", "security"),
             ("adguard:Filters/filter.txt", "privacy"),

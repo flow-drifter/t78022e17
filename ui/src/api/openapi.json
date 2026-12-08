@@ -1913,6 +1913,13 @@
           "purpose": {
             "type": "string"
           },
+          "rules_file": {
+            "description": "The Suricata rules file's URL path, when the bundle has `suricata` feeds.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "safety_checks": {
             "description": "Whether its safety checks ran (UI need A-42): a block bundle's against each warn and allow\nbundle concerned, a warn or allow bundle's of each block bundle it concerns; empty for a\nbundle in no such pair.",
             "items": {
@@ -2153,6 +2160,13 @@
           },
           "purpose": {
             "type": "string"
+          },
+          "rules_file": {
+            "description": "The Suricata rules file's URL path, when the bundle has `suricata` feeds.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "stats": {
             "description": "The last build's counts and sizes."
@@ -5810,6 +5824,7 @@
           "adblock",
           "hosts",
           "plain",
+          "suricata",
           "misp-warninglist"
         ],
         "type": "string"
@@ -25610,6 +25625,7 @@
                 "adblock",
                 "hosts",
                 "plain",
+                "suricata",
                 "misp-warninglist"
               ],
               "type": "string"
@@ -26479,6 +26495,7 @@
                 "adblock",
                 "hosts",
                 "plain",
+                "suricata",
                 "misp-warninglist"
               ],
               "type": "string"

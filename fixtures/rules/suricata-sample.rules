@@ -1,0 +1,18 @@
+# Suricata rules in the shape of Emerging Threats Open (example names and documentation addresses).
+# picket-first-seen: 2026-11-01
+alert dns $HOME_NET any -> any any (msg:"ET MALWARE Example CnC Domain in DNS Lookup"; dns.query; content:"cnc.example"; nocase; bsize:11; reference:md5,0123456789abcdef0123456789abcdef; classtype:trojan-activity; sid:9000001; rev:1; metadata:created_at 2026_11_01, deployment Perimeter, confidence High, signature_severity Major, updated_at 2026_11_01;)
+alert dns $HOME_NET any -> any any (msg:"ET MALWARE Example Domain and Subdomains in DNS Lookup"; dns.query; dotprefix; content:".evil.example"; nocase; endswith; fast_pattern; classtype:trojan-activity; sid:9000002; rev:1;)
+alert dns $HOME_NET any -> any any (msg:"ET MALWARE Example Legacy DNS Query"; dns_query; content:"legacy.example"; depth:14; nocase; isdataat:!1,relative; classtype:trojan-activity; sid:9000003; rev:2;)
+alert dns $HOME_NET any -> any any (msg:"ET MALWARE Example Suffix"; dns.query; content:".dyn.example"; endswith; classtype:bad-unknown; sid:9000004; rev:1;)
+alert dns $HOME_NET any -> any any (msg:"ET MALWARE Example DGA"; dns.query; pcre:"/^[a-z]{16}\.dga\.example$/i"; classtype:bad-unknown; sid:9000005; rev:1;)
+alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"ET MALWARE Observed Example CnC Domain in TLS SNI"; flow:established,to_server; tls.sni; bsize:14; content:"sni-c2.example"; classtype:domain-c2; sid:9000006; rev:1;)
+alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"ET MALWARE Observed Example Domain in TLS SNI (substring)"; flow:established,to_server; tls.sni; content:"phish-login"; classtype:domain-c2; sid:9000007; rev:1;)
+alert tls $EXTERNAL_NET any -> $HOME_NET any (msg:"ET MALWARE Observed Malicious SSL Cert"; flow:established,to_client; tls.cert_subject; content:"CN=cert-c2.example"; nocase; endswith; classtype:domain-c2; sid:9000008; rev:1;)
+alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"ET MALWARE Example HTTP Host"; flow:established,to_server; http.host; content:"http-c2.example"; bsize:15; classtype:trojan-activity; sid:9000009; rev:1;)
+alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"ET MALWARE Example Legacy Host"; flow:established,to_server; content:"old-host.example"; http_host; classtype:trojan-activity; sid:9000010; rev:1;)
+alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"ET MALWARE Example Checkin"; flow:established,to_server; http.method; content:"POST"; http.uri; content:"/gate.php"; http.host; content:".shared.example"; endswith; classtype:trojan-activity; sid:9000011; rev:1;)
+alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:"ET MALWARE Example Payload"; flow:established,to_server; content:"|de ad be ef|"; depth:4; classtype:trojan-activity; sid:9000012; rev:1;)
+alert ip $HOME_NET any -> [192.0.2.10,192.0.2.11,198.51.100.0/24] any (msg:"ET CNC Example Tracker Reported CnC Server group 1"; threshold: type limit, track by_src, seconds 3600, count 1; flowbits:set,ET.Evil; flowbits:set,ET.BotccIP; classtype:trojan-activity; sid:9000013; rev:4;)
+alert ip [203.0.113.0/25,2001:db8:bad::/48] any -> $HOME_NET any (msg:"ET DROP Example Listed Traffic Inbound group 1"; reference:url,example.org/drop; threshold: type limit, track by_src, seconds 3600, count 1; classtype:misc-attack; flowbits:set,ET.Evil; flowbits:set,ET.DROPIP; sid:9000014; rev:7;)
+pass dns $HOME_NET any -> any any (msg:"Local pass"; dns.query; content:"ok.example"; bsize:10; sid:9000015; rev:1;)
+#alert dns $HOME_NET any -> any any (msg:"ET MALWARE Disabled"; dns.query; content:"disabled.example"; bsize:16; classtype:trojan-activity; sid:9000016; rev:1;)

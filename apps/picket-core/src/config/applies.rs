@@ -6,8 +6,8 @@
 //!   record) and client rules (`$client`, `$ctag`); `hosts` holds DNS rules and redirects (a line
 //!   mapping a name to an address that isn't a block address); `plain` holds DNS and IP rules
 //!   and reads names `exact` or with their subdomains (`format_options.domains_as`); a MISP
-//!   warninglist holds DNS and IP entries and is reference data only (picket-rules
-//!   `formats`, `misp`).
+//!   warninglist holds DNS and IP entries and is reference data only; `suricata` holds the DNS
+//!   and IP rules copied from Suricata rules (picket-rules `formats`, `misp`, `suricata`).
 //! - **A feed's settings:** a policy option applies where the format can hold what it governs
 //!   and the rule type it governs isn't dropped; a mode applies where the format produces its
 //!   rule type; `domains_as` applies to `plain` only.
@@ -52,6 +52,7 @@ pub fn format_info(format: FeedFormat) -> FormatInfo {
         FeedFormat::Hosts => (vec![Dns], &["redirects"], &[]),
         FeedFormat::Plain => (vec![Dns, Ip], &[], &["domains_as"]),
         FeedFormat::MispWarninglist => (vec![Dns, Ip], &[], &[]),
+        FeedFormat::Suricata => (vec![Dns, Ip], &[], &[]),
     };
     FormatInfo {
         format,

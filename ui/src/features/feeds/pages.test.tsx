@@ -542,7 +542,7 @@ describe("a feed's settings", () => {
     renderApp("/feeds/manual-block?tab=settings");
     await screen.findByRole("form", { name: "Edit feed" }, T);
     const list = await optionsOf(user, /^Format/);
-    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["Adblock", "Hosts", "Plain domains", "MISP warninglist"]);
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["Adblock", "Hosts", "Plain domains", "Suricata rules", "MISP warninglist"]);
     // A manual list has no provider: neither it nor the modules are read for it.
     expect(calls.some((c) => c.path === "/download-modules" || c.path.startsWith("/feed-providers/"))).toBe(false);
   });

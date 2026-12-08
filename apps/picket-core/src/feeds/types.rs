@@ -155,6 +155,7 @@ impl IngestParams {
             FeedFormat::Hosts => picket_rules::formats::Format::Hosts,
             FeedFormat::Plain => picket_rules::formats::Format::Plain,
             FeedFormat::MispWarninglist => picket_rules::formats::Format::MispWarninglist,
+            FeedFormat::Suricata => picket_rules::formats::Format::Suricata,
         }
     }
 

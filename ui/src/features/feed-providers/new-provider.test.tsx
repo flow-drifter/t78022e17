@@ -168,7 +168,7 @@ describe("a new provider's feed settings follow its download module", () => {
     await pick(user, form, /^http /);
     const format = formatOf(form);
     expect(format).not.toHaveAccessibleDescription(/writes/);
-    expect((await optionsNow(user, format)).map((o) => o.textContent)).toEqual(["adblock", "hosts", "plain", "misp-warninglist"]);
+    expect((await optionsNow(user, format)).map((o) => o.textContent)).toEqual(["adblock", "hosts", "plain", "suricata", "misp-warninglist"]);
   });
 
   it("starts a new pattern from the module's default feed, and shows core's refusal of a format at the format", async () => {

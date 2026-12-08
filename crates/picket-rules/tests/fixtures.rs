@@ -158,6 +158,7 @@ fn stored_rules_round_trip() {
         ("plain-mixed.txt", Format::Plain),
         ("misp-list.json", Format::MispWarninglist),
         ("misp-cidr.json", Format::MispWarninglist),
+        ("suricata-sample.rules", Format::Suricata),
     ] {
         let (e, _) = parse(file, format, DomainsAs::Exact);
         assert!(!e.is_empty(), "{file}");
@@ -177,6 +178,45 @@ fn stored_rules_round_trip() {
             }
         }
     }
+}
+
+#[test]
+fn suricata_sample() {
+    // #308: rules matching only a name or only listed addresses are copied; the rest are
+    // warnings, the disabled rule a comment.
+    let (e, s) = parse("suricata-sample.rules", Format::Suricata, DomainsAs::Exact);
+    assert_eq!((s.rule_lines, s.errors, s.skipped), (15, 0, 3), "{s:?}");
+    assert_eq!(s.warning_reasons.get("Unconverted"), Some(&3));
+    assert_eq!((s.entries.dns, s.entries.ip), (10, 5));
+    let got: Vec<(Kind, &str, Flags)> = e
+        .iter()
+        .map(|x| (x.rule.kind, x.rule.key.as_str(), x.rule.flags))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Kind::Name, "example.cnc", Flags::B_EXACT),
+            (Kind::Name, "example.evil", Flags::B_EXACT | Flags::B_SUBS),
+            (Kind::Name, "example.legacy", Flags::B_EXACT),
+            (Kind::Name, "example.dyn", Flags::B_SUBS),
+            (Kind::Regex, "/^[a-z]{16}\\.dga\\.example$/", Flags::B_EXACT),
+            (Kind::Name, "example.sni-c2", Flags::B_EXACT),
+            (Kind::Regex, "/phish-login/", Flags::B_EXACT),
+            (Kind::Name, "example.cert-c2", Flags::B_EXACT),
+            (Kind::Name, "example.http-c2", Flags::B_EXACT),
+            (Kind::Regex, "/old-host\\.example/", Flags::B_EXACT),
+            (Kind::IpRange, "192.0.2.10", Flags::B_EXACT),
+            (Kind::IpRange, "192.0.2.11", Flags::B_EXACT),
+            (Kind::IpRange, "198.51.100.0/24", Flags::B_EXACT),
+            (Kind::IpRange, "203.0.113.0/25", Flags::B_EXACT),
+            (Kind::IpRange, "2001:db8:bad::/48", Flags::B_EXACT),
+        ]
+    );
+    // Each entry keeps its rule as written, and the first-seen directive applies.
+    assert!(
+        e.iter()
+            .all(|x| x.raw.starts_with("alert ") && x.first_seen.is_some())
+    );
 }
 
 #[test]

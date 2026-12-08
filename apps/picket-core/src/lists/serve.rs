@@ -4,6 +4,7 @@
 //! without a session. `ETag` is the BLAKE3 of the text, `Last-Modified` the write time, `304`
 //! for a matching `If-None-Match`, and the gzip copy when the client accepts it. A list core
 //! doesn't serve (an unknown bundle or profile, a profile whose list is off) is `404`.
+//! `GET /lists/<bundle>.rules` is a bundle's Suricata rules file ([`super::rules`]).
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -44,6 +45,9 @@ fn not_found() -> Response {
 
 /// `GET /lists/{*path}`.
 pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: HeaderMap) -> Response {
+    if let Some(bundle) = p.strip_suffix(".rules").filter(|b| segment_ok(b)) {
+        return super::rules::get(&s, bundle, &headers).await;
+    }
     let Some(path) = list_path(&p) else {
         return not_found();
     };

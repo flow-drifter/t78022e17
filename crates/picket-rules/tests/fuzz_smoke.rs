@@ -73,6 +73,7 @@ fn seeds() -> Vec<String> {
         "protocol-port.txt",
         "hagezi-hosts-sample.txt",
         "plain-mixed.txt",
+        "suricata-sample.rules",
     ] {
         let text = std::fs::read_to_string(format!("{dir}{f}")).unwrap();
         out.extend(text.lines().map(String::from));
@@ -183,7 +184,7 @@ fn mutated_feeds_and_misp() {
     let base = seeds().join("\n");
     for _ in 0..200 {
         let bytes = mutate(&mut rng, &base);
-        for format in [Format::Adblock, Format::Hosts, Format::Plain] {
+        for format in [Format::Adblock, Format::Hosts, Format::Plain, Format::Suricata] {
             let cfg = ParseConfig {
                 max_line_len: 256,
                 ..ParseConfig::new(format, DomainsAs::Exact, Timestamp::now())

@@ -632,3 +632,78 @@ async fn a_rule_types_change_reaches_the_profile_lists() {
     })
     .await;
 }
+
+/// A Suricata feed (#308): the rules Picket can express become the bundle's name and address
+/// rules, and `/lists/<bundle>.rules` serves every rule as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suricata_rules_file() {
+    let c = core().await;
+    manual_feed(&c, "et", json!({"format": "suricata", "category": "security"})).await;
+    manual_feed(&c, "ab", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "sb",
+        json!({"id": "sb", "name": "sb", "feeds": [{"feed": "et"}, {"feed": "ab"}]}),
+    )
+    .await;
+    let rules = "# ET-style header\n\
+        alert dns $HOME_NET any -> any any (msg:\"ET MALWARE x\"; dns.query; content:\"bad.example\"; nocase; bsize:11; sid:1; rev:1;)\n\
+        alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET MALWARE y\"; flow:established,to_server; tls.sni; dotprefix; content:\".c2.example\"; endswith; sid:2; rev:1;)\n\
+        alert ip $HOME_NET any -> [192.0.2.7,198.51.100.0/24] any (msg:\"ET CNC z\"; threshold: type limit, track by_src, seconds 3600, count 1; sid:3; rev:1;)\n\
+        alert http $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET MALWARE w\"; http.uri; content:\"/gate.php\"; http.host; content:\"shared.example\"; sid:4; rev:1;)\n\
+        #alert dns $HOME_NET any -> any any (msg:\"disabled\"; dns.query; content:\"off.example\"; bsize:11; sid:5; rev:1;)";
+    save(&c, "et", rules).await;
+    save(&c, "ab", "||adblock.example^\n").await;
+    build(&c, "sb").await;
+    let m = reference(&c, "sb").await;
+    for (q, want) in [
+        (Q::name("bad.example"), true),
+        (Q::name("www.bad.example"), false),
+        (Q::name("c2.example"), true),
+        (Q::name("a.c2.example"), true),
+        (Q::name("shared.example"), false),
+        (Q::name("off.example"), false),
+        (Q::ip("192.0.2.7"), true),
+        (Q::ip("198.51.100.9"), true),
+        (Q::ip("192.0.2.8"), false),
+    ] {
+        assert_eq!(decide_ref(&m, &q) != "none", want, "{q:?}");
+    }
+    let (_, st) = get(&c, "/bundles/sb/status").await;
+    assert_eq!(st["rules_file"], "/lists/sb.rules");
+    let r = fetch(&c, "/lists/sb.rules", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let etag = r.headers()["etag"].to_str().unwrap().to_string();
+    let text = r.text().await.unwrap();
+    assert_eq!(
+        text,
+        format!("# picket feed: et\n{rules}\n"),
+        "the feed's rules as written"
+    );
+    let r = fetch(&c, "/lists/sb.rules", &[("If-None-Match", &etag)]).await;
+    assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+    // A new file is a new version.
+    save(&c, "et", "alert dns any any -> any any (msg:\"v2\"; dns.query; content:\"v2.example\"; bsize:10; sid:9; rev:1;)\n").await;
+    let r = fetch(&c, "/lists/sb.rules", &[("If-None-Match", &etag)]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.text().await.unwrap().contains("v2.example"));
+    // No Suricata feed, no file.
+    put_entity(
+        &c,
+        "bundles",
+        "sb",
+        json!({"id": "sb", "name": "sb", "feeds": [{"feed": "ab"}]}),
+    )
+    .await;
+    assert_eq!(
+        fetch(&c, "/lists/sb.rules", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        fetch(&c, "/lists/nope.rules", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let (_, st) = get(&c, "/bundles/sb/status").await;
+    assert_eq!(st["rules_file"], Value::Null);
+}

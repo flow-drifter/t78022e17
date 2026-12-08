@@ -7,12 +7,12 @@ import type { FeedDef, ModuleInfo } from "@/api/types";
 export type FeedFormat = NonNullable<FeedDef["format"]>;
 
 /** Every format, in the order they are offered. */
-export const FEED_FORMATS = ["adblock", "hosts", "plain", "misp-warninglist"] as const satisfies readonly FeedFormat[];
+export const FEED_FORMATS = ["adblock", "hosts", "plain", "suricata", "misp-warninglist"] as const satisfies readonly FeedFormat[];
 /** A format core adds is missing above: this stops compiling until it is listed. */
 export const EVERY_FEED_FORMAT_LISTED: FeedFormat extends (typeof FEED_FORMATS)[number] ? true : never = true;
 
 /** The formats of a list written or pasted here, line by line. A MISP warninglist is a JSON file: it comes by import. */
-export const LINE_FORMATS = ["adblock", "hosts", "plain"] as const satisfies readonly FeedFormat[];
+export const LINE_FORMATS = ["adblock", "hosts", "plain", "suricata"] as const satisfies readonly FeedFormat[];
 
 type Module = Pick<ModuleInfo, "id" | "formats" | "default_feed">;
 
