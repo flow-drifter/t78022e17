@@ -105,16 +105,28 @@ async fn a_route_guard_refusal_opens_no_connection() {
 
 #[tokio::test]
 async fn a_content_encoded_body_is_refused_rather_than_read_as_the_body() {
-    let server = TestServer::start(&["feed.example"], |_| Reply::ok("{\"a\": 1}").gzip()).await;
+    // Compressed; and a coding in a second field after `identity` (not plain text either).
+    let server = TestServer::start(&["feed.example"], |r| match r.path.as_str() {
+        "/gzip" => Reply::ok("{\"a\": 1}").gzip(),
+        _ => {
+            let mut reply = Reply::ok("{\"a\": 1}");
+            reply.headers.push(("content-encoding".into(), "identity".into()));
+            reply.headers.push(("content-encoding".into(), "br".into()));
+            reply
+        }
+    })
+    .await;
     let relay = TestRelay::start(server.addr).await;
     let admitted = Arc::new(AtomicUsize::new(0));
-    let err = Http::new(options(&server, &relay, &admitted))
-        .unwrap()
-        .send(Req::get("https://feed.example/x".parse().unwrap()))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, HttpError::Transport(t) if t.contains("content-encoded")),
-        "{err}"
-    );
+    let http = Http::new(options(&server, &relay, &admitted)).unwrap();
+    for path in ["/gzip", "/repeated"] {
+        let err = http
+            .send(Req::get(format!("https://feed.example{path}").parse().unwrap()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, HttpError::Transport(t) if t.contains("content-encoded")),
+            "{path}: {err}"
+        );
+    }
 }

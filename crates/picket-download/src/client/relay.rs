@@ -65,8 +65,12 @@ impl RelayClient {
             http::HeaderValue::from_static("identity"),
         );
         let resp = self.client.request(req).await?;
-        if let Some(coding) = resp.headers().get(http::header::CONTENT_ENCODING)
-            && !coding.as_bytes().eq_ignore_ascii_case(b"identity")
+        // Every `Content-Encoding` field, each of which may list several codings.
+        if resp
+            .headers()
+            .get_all(http::header::CONTENT_ENCODING)
+            .iter()
+            .any(|coding| !coding.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"))
         {
             return Err("the server sent a content-encoded body, though asked for none".into());
         }
