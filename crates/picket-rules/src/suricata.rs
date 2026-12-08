@@ -6,19 +6,26 @@
 //!
 //! - **Names.** A rule whose only condition is one `content` (or one `pcre`) on a name buffer
 //!   (`dns.query`, `tls.sni`, `http.host`, or a content with the legacy `http_host` modifier),
-//!   or one `CN=` content on `tls.cert_subject`, becomes a `dns` rule. A content anchored at both
+//!   or one content on `tls.cert_subject`, becomes a `dns` rule. A content anchored at both
 //!   ends (`bsize` equal to its length, `startswith` with `endswith`, `depth` equal to its length,
-//!   `isdataat:!1,relative`) is the exact name; `dotprefix` with `.name` and an end anchor is the
-//!   name and its subdomains; `.name` with an end anchor is its subdomains only; any other
-//!   content is an escaped `/regex/` rule, and a `pcre` its own regex (when Go's syntax takes it).
+//!   `isdataat:!1,relative`) is the exact name (an address there is an `ip` indicator);
+//!   `dotprefix` with `.name` and an end anchor is the name and its subdomains; `.name` with an
+//!   end anchor is its subdomains only; a whole domain under a larger `bsize` (the rule matches
+//!   names around it) is the domain and its subdomains; any other content is an escaped
+//!   `/regex/` rule, and a `pcre` its own regex (when Go's syntax takes it). A `CN=` content is
+//!   the name after it; a certificate subject content that is just a domain is the domain and
+//!   its subdomains.
+//! - **Several name conditions.** Contents and a `pcre` anchored at the end (`…$/`) on the name
+//!   are the `pcre`'s regex: the contents are its prefilters. A `.domain` content with an end
+//!   anchor and only negated contents beside it (`content:!"www"`) is the domain as above: the
+//!   negations exempt names under a malicious domain.
 //! - **Addresses.** A rule without payload conditions whose header names literal addresses
 //!   (`alert ip $HOME_NET any -> [192.0.2.1,198.51.100.0/24] any`) gives an `ip` indicator per
 //!   address, whichever side names them. Its protocol and ports aren't kept: a listed address is
 //!   blocked whole.
 //!
-//! Anything else (another buffer, a second content, a negation, `flowbits:isset`, a keyword this
-//! module doesn't know, header addresses together with a payload match, `pass` rules, and rules
-//! about a malware kill-switch domain, which must keep resolving) isn't
+//! Anything else (another buffer, other combinations of contents, `flowbits:isset`, a keyword
+//! this module doesn't know, header addresses together with a payload match, `pass` rules) isn't
 //! copied: blocking the whole name or address would block more than the rule does. Such a rule
 //! is a warning ([`WarnReason::Unconverted`]), never a parse error. Commented-out rules are
 //! comments.
@@ -71,10 +78,14 @@ enum Matcher {
     Content {
         buf: Buffer,
         bytes: Vec<u8>,
+        negated: bool,
         start: bool,
         end: bool,
         depth: Option<usize>,
         offset: Option<usize>,
+        /// A modifier that places it against another content (`distance`, `within`, another
+        /// `isdataat`): fine beside a `pcre` that decides, not on its own.
+        relative: bool,
     },
     Pcre {
         buf: Buffer,
@@ -146,7 +157,7 @@ pub(crate) fn suricata_line(text: &str, strict: bool) -> Line {
                     .collect(),
             )
         }
-        [m] if !has_literal(src) && !has_literal(dst) => name_items(m, &rule, strict),
+        [_, ..] if !has_literal(src) && !has_literal(dst) => name_rules(&rule, strict),
         _ => unconverted(),
     }
 }
@@ -192,10 +203,6 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
     for (name, value) in options {
         let name = name.to_ascii_lowercase();
         let n = name.as_str();
-        // A kill-switch domain (WannaCry's) must resolve: blocking it would start the malware.
-        if n == "msg" && is_kill_switch(value) {
-            return None;
-        }
         if NEUTRAL.contains(&n) {
             continue;
         }
@@ -211,16 +218,15 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
             "pkt_data" => buf = Buffer::Payload,
             "content" => {
                 let (negated, bytes) = content_bytes(value)?;
-                if negated {
-                    return None;
-                }
                 out.matchers.push(Matcher::Content {
                     buf,
                     bytes,
+                    negated,
                     start: false,
                     end: false,
                     depth: None,
                     offset: None,
+                    relative: false,
                 });
             }
             "pcre" => {
@@ -234,12 +240,13 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
                 }
                 *b = Buffer::Name;
             }
-            "startswith" | "endswith" | "depth" | "offset" | "isdataat" => {
+            "startswith" | "endswith" | "depth" | "offset" | "isdataat" | "distance" | "within" => {
                 let Some(Matcher::Content {
                     start,
                     end,
                     depth,
                     offset,
+                    relative,
                     ..
                 }) = out.matchers.last_mut()
                 else {
@@ -250,13 +257,10 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
                     "endswith" => *end = true,
                     "depth" => *depth = Some(value.trim().parse().ok()?),
                     "offset" => *offset = Some(value.trim().parse().ok()?),
-                    _ => {
-                        let v: String = value.split_whitespace().collect();
-                        if v != "!1,relative" {
-                            return None;
-                        }
-                        *end = true;
+                    "isdataat" if value.split_whitespace().collect::<String>() == "!1,relative" => {
+                        *end = true
                     }
+                    _ => *relative = true,
                 }
             }
             "bsize" if buf == Buffer::Name => out.bsize = Some(value.trim().parse().ok()?),
@@ -269,61 +273,132 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
     Some(out)
 }
 
-/// True for a rule about a kill-switch domain (ET writes "Killswitch" in its message).
-fn is_kill_switch(msg: &str) -> bool {
-    let m: String = msg
-        .chars()
-        .filter(|c| c.is_ascii_alphabetic())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    m.contains("killswitch")
+/// The rule for a rule's name matchers (module docs).
+fn name_rules(rule: &Options, strict: bool) -> Line {
+    let (mut pcres, mut positives, mut negations) = (Vec::new(), Vec::new(), 0usize);
+    for m in &rule.matchers {
+        match m {
+            Matcher::Pcre {
+                buf: Buffer::Name,
+                body,
+            } => pcres.push(body),
+            Matcher::Content { negated: true, .. } => negations = negations.saturating_add(1),
+            Matcher::Content { .. } => positives.push(m),
+            Matcher::Pcre { .. } => return unconverted(),
+        }
+    }
+    match (pcres.as_slice(), positives.as_slice()) {
+        // DNS regex rules are case-insensitive, so `i` changes nothing.
+        ([body], []) if negations == 0 && !rule.dotprefix && rule.bsize.is_none() => {
+            regex_items(body, strict)
+        }
+        // The contents are prefilters of a pcre that matches the whole name to its end.
+        ([body], [_, ..])
+            if negations == 0 && ends_anchored(body) && rule.on_name() && implies(body, &positives) =>
+        {
+            regex_items(body, strict)
+        }
+        ([], [m]) if negations == 0 => content_items(m, rule, strict),
+        // `.domain` with `content:!"www"` beside it: the domain.
+        ([], [m @ Matcher::Content { bytes, end: true, .. }])
+            if bytes.starts_with(b".") && rule.on_name() =>
+        {
+            content_items(m, rule, strict)
+        }
+        _ => unconverted(),
+    }
 }
 
-/// The rule for a rule's one matcher, when it is on a name buffer (module docs).
-fn name_items(m: &Matcher, rule: &Options, strict: bool) -> Line {
-    match m {
-        // DNS regex rules are case-insensitive, so `i` changes nothing.
-        Matcher::Pcre {
-            buf: Buffer::Name,
-            body,
-        } if !rule.dotprefix && rule.bsize.is_none() => regex_items(body, strict),
-        Matcher::Content {
-            buf,
-            bytes,
-            start,
-            end,
-            depth,
-            offset,
-        } => {
-            let Ok(text) = std::str::from_utf8(bytes) else {
-                return unconverted();
-            };
-            let text = text.to_ascii_lowercase();
-            let len = text.len();
-            if offset.is_some_and(|o| o != 0) || depth.is_some_and(|d| d != len) {
-                return unconverted();
-            }
-            let start = *start || depth.is_some();
-            match buf {
-                Buffer::Name => {
-                    let exact = match rule.bsize {
-                        None => false,
-                        Some(b) if b == len && !rule.dotprefix => true,
-                        Some(_) => return unconverted(),
-                    };
-                    name_content(&text, start || exact, *end || exact, rule.dotprefix, strict)
-                }
-                Buffer::Subject => {
-                    let Some(cn) = text.strip_prefix("cn=") else {
-                        return unconverted();
-                    };
-                    subject_content(cn, *end, strict)
-                }
-                Buffer::Payload => unconverted(),
-            }
-        }
-        Matcher::Pcre { .. } => unconverted(),
+impl Options {
+    /// True when every matcher inspects a name buffer.
+    fn on_name(&self) -> bool {
+        self.matchers.iter().all(|m| match m {
+            Matcher::Content { buf, .. } | Matcher::Pcre { buf, .. } => *buf == Buffer::Name,
+        })
     }
+}
+
+/// True when each content's text is written literally in the pcre, so the pcre alone matches
+/// no more than the rule (`content:"lnstagram"; pcre:"/\.(?:tk|ml)$/"` is every `.tk` name
+/// without its content).
+fn implies(body: &str, contents: &[&Matcher]) -> bool {
+    let re = body
+        .to_ascii_lowercase()
+        .replace("\\x2e", ".")
+        .replace("\\.", ".")
+        .replace("\\-", "-");
+    contents.iter().all(|m| match m {
+        Matcher::Content { bytes, .. } => std::str::from_utf8(bytes).is_ok_and(|t| {
+            let t = t.to_ascii_lowercase();
+            let t = t.trim_matches('.');
+            !t.is_empty() && re.contains(t)
+        }),
+        Matcher::Pcre { .. } => false,
+    })
+}
+
+/// True for a regex that ends in an unescaped `$`.
+fn ends_anchored(body: &str) -> bool {
+    let Some(rest) = body.strip_suffix('$') else {
+        return false;
+    };
+    let slashes = rest.bytes().rev().take_while(|&b| b == b'\\').count();
+    slashes % 2 == 0
+}
+
+/// The rule for one positive content (module docs).
+fn content_items(m: &Matcher, rule: &Options, strict: bool) -> Line {
+    let Matcher::Content {
+        buf,
+        bytes,
+        start,
+        end,
+        depth,
+        offset,
+        relative: false,
+        ..
+    } = m
+    else {
+        return unconverted();
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return unconverted();
+    };
+    let text = text.to_ascii_lowercase();
+    let len = text.len();
+    if offset.is_some_and(|o| o != 0) || depth.is_some_and(|d| d != len) {
+        return unconverted();
+    }
+    let start = *start || depth.is_some();
+    match buf {
+        Buffer::Name => match rule.bsize {
+            None => name_content(&text, start, *end, rule.dotprefix, strict),
+            Some(b) if b == len && !rule.dotprefix => name_content(&text, true, true, false, strict),
+            // A whole domain in a longer name: the names around a malicious domain.
+            Some(b) if b > len && !rule.dotprefix && !start && is_domain(&text) => {
+                exact(&text, DomainsAs::Subdomains, strict)
+            }
+            Some(_) => unconverted(),
+        },
+        Buffer::Subject => match text.strip_prefix("cn=") {
+            Some(cn) => subject_content(cn, *end, strict),
+            None if is_domain(text.trim_start_matches('.')) => match text.strip_prefix('.') {
+                Some(base) => exact(&format!("*.{base}"), DomainsAs::Exact, strict),
+                None => exact(&text, DomainsAs::Subdomains, strict),
+            },
+            None => unconverted(),
+        },
+        Buffer::Payload => unconverted(),
+    }
+}
+
+/// True for a domain name: name text with a dot inside, not an address.
+fn is_domain(text: &str) -> bool {
+    is_name_text(text)
+        && !text.starts_with('.')
+        && !text.ends_with('.')
+        && text.contains('.')
+        && text.parse::<IpAddr>().is_err()
 }
 
 /// A name buffer's content (module docs).
@@ -342,7 +417,10 @@ fn name_content(text: &str, start: bool, end: bool, dotprefix: bool, strict: boo
             (false, false) => regex_items(&format!("(^|\\.){}", escape(base)), strict),
         },
         _ => match (start, end, dotted) {
-            (true, true, _) => exact(text, DomainsAs::Exact, strict),
+            (true, true, _) => match text.parse::<IpAddr>() {
+                Ok(ip) => Line::Items(vec![Item::Rule(ip_indicator(IpRange::single(ip)))]),
+                Err(_) => exact(text, DomainsAs::Exact, strict),
+            },
             (false, true, Some(base)) => exact(&format!("*.{base}"), DomainsAs::Exact, strict),
             (false, true, None) => regex_items(&format!("{}$", escape(text)), strict),
             (true, false, _) => regex_items(&format!("^{}", escape(text)), strict),
@@ -674,11 +752,28 @@ mod tests {
             ),
             // Two contents on the name.
             (DNS, "dns.query; content:\"bad\"; content:\".example\"; endswith;"),
-            // A content and a pcre.
+            // Contents and a pcre not anchored at the end, or a negation beside them.
             (
                 DNS,
-                "dns.query; content:\".example\"; pcre:\"/^[a-z]+\\.example$/\";",
+                "dns.query; content:\"tiktok\"; pcre:\"/tiktok.{0,30}\\.ml/\";",
             ),
+            (
+                DNS,
+                "dns.query; content:\".example\"; content:!\".doh.\"; pcre:\"/^[a-z]+\\.example$/\";",
+            ),
+            // Two positive contents beside a negation.
+            (
+                DNS,
+                "tls.sni; content:\"outlook\"; content:\".github.io\"; endswith; content:!\"www\";",
+            ),
+            // A negation on another buffer.
+            (
+                "alert http $HOME_NET any -> $EXTERNAL_NET any",
+                "http.host; content:\".bad.example\"; endswith; http.uri; content:!\"/ok\";",
+            ),
+            // A larger `bsize` around text that isn't a whole domain, or at its start.
+            (DNS, "dns.query; bsize:20; content:\"evil\";"),
+            (DNS, "dns.query; bsize:20; content:\"bad.example\"; startswith;"),
             (DNS, "dns.query; content:!\"bad.example\";"),
             (DNS, "dns.query; content:\"bad.example\"; bsize:>20;"),
             (DNS, "dns.query; content:\"bad.example\"; offset:2;"),
@@ -716,7 +811,6 @@ mod tests {
             (DNS, "dns.query; pcre:\"/bad/R\";"),
             // Content no name holds.
             (DNS, "dns.query; content:\"bad|0d 0a|\";"),
-            (DNS, "dns.query; content:\"1.2.3.4\"; bsize:7;"),
             (
                 "pass dns $HOME_NET any -> any any",
                 "dns.query; content:\"ok.example\"; bsize:10;",
@@ -724,14 +818,89 @@ mod tests {
         ] {
             not_converted(&rule(header, opts));
         }
-        // A kill-switch domain keeps resolving.
-        not_converted(
-            "alert http $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET MALWARE W32/WannaCry.Ransomware Killswitch Domain HTTP Request 1\"; flow:established,to_server; http.host; content:\"iuqerfsodp9ifjaposdfjhgosurijfaewrwergwea\"; fast_pattern; sid:2024298; rev:3;)",
+    }
+
+    #[test]
+    fn several_name_conditions() {
+        // Contents that prefilter a pcre anchored at the end: the pcre.
+        assert_eq!(
+            regex(&rule(
+                DNS,
+                "dns.query; bsize:13; content:\"thre3\"; fast_pattern; content:\".top\"; nocase; endswith; pcre:\"/^(?:[a-z]{2})thre3(?:[a-z]{2})\\x2etop$/\";",
+            )),
+            "/^(?:[a-z]{2})thre3(?:[a-z]{2})\\x2etop$/"
         );
+        assert_eq!(
+            regex(&rule(
+                DNS,
+                "dns.query; content:\"61643\"; offset:5; depth:5; content:\"31303\"; distance:7; within:5; pcre:\"/^[a-z0-9]{5}61643[0-9]{2}31303\\.bad\\.example$/\";",
+            )),
+            "/^[a-z0-9]{5}61643[0-9]{2}31303\\.bad\\.example$/"
+        );
+        // Contents the pcre doesn't hold: the pcre alone would match far more.
+        not_converted(&rule(
+            "alert http $HOME_NET any -> $EXTERNAL_NET any",
+            "http.host; content:\"lnstagram\"; fast_pattern; pcre:\"/\\.(?:tk|gq|ga|xyz|ml|cf)$/\";",
+        ));
         not_converted(&rule(
             DNS,
-            "msg:\"Kill-Switch lookup\"; dns.query; content:\"ks.example\"; bsize:10;",
+            "dns.query; content:\"efkezwpdxpsq3l\"; startswith; pcre:\"/\\.[a-z]{26}\\.[a-z]{2,8}$/\";",
         ));
+        // An escaped `$` doesn't anchor.
+        not_converted(&rule(DNS, "dns.query; content:\"x\"; pcre:\"/x\\$/\";"));
+        // `.domain` with negations beside it: the domain.
+        assert_eq!(
+            name(&rule(
+                DNS,
+                "dns.query; dotprefix; content:\".bad.example\"; fast_pattern; nocase; endswith; content:!\"www\";",
+            )),
+            ("example.bad".into(), Flags::B_EXACT | Flags::B_SUBS)
+        );
+    }
+
+    #[test]
+    fn domains_in_longer_names_and_subjects() {
+        // A whole domain under a larger `bsize`: the domain and its subdomains.
+        assert_eq!(
+            name(&rule(
+                DNS,
+                "dns.query; bsize:21; content:\"htardwarehu.icu\"; fast_pattern; nocase;"
+            )),
+            ("icu.htardwarehu".into(), Flags::B_EXACT | Flags::B_SUBS)
+        );
+        // A subject content that is a domain, without `CN=`.
+        assert_eq!(
+            name(&rule(
+                TLS,
+                "tls.cert_subject; content:\"system-services.site\"; fast_pattern;"
+            )),
+            ("site.system-services".into(), Flags::B_EXACT | Flags::B_SUBS)
+        );
+        assert_eq!(
+            name(&rule(
+                TLS,
+                "tls.cert_subject; content:\".livehost.live\"; nocase; isdataat:!1,relative;"
+            )),
+            ("live.livehost".into(), Flags::B_SUBS)
+        );
+        // An address as the exact host: an `ip` indicator.
+        let r = read(&rule(
+            "alert http $HOME_NET any -> $EXTERNAL_NET any",
+            "flow:established,to_server; http.host; bsize:13; content:\"198.51.100.61\";",
+        ))
+        .unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            (r[0].0, r[0].1, r[0].2.as_str()),
+            (RuleType::Ip, Kind::IpRange, "198.51.100.61")
+        );
+        // Kill-switch rules convert like any other (#308: a plain block).
+        assert_eq!(
+            regex(
+                "alert http $HOME_NET any -> $EXTERNAL_NET any (msg:\"ET MALWARE W32/WannaCry.Ransomware Killswitch Domain HTTP Request 1\"; flow:established,to_server; http.host; content:\"iuqerfsodp9ifjaposdfjhgosurijfaewrwergwea\"; fast_pattern; sid:2024298; rev:3;)"
+            ),
+            "/iuqerfsodp9ifjaposdfjhgosurijfaewrwergwea/"
+        );
     }
 
     #[test]
