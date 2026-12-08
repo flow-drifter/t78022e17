@@ -2019,6 +2019,18 @@ fn feed_provider_rules() {
         c.create(EntityKind::FeedProvider, sqs("s0", "nope")),
         "unknown_queue",
     );
+    // Core polls the queue: its proxy must be reachable from core.
+    c.ok(
+        EntityKind::Proxy,
+        json!({"id": "edge-only", "name": "Edge only", "address": "192.0.2.9:1080",
+               "reachable_from": {"core": false, "edges": "all"}}),
+    );
+    let mut routed = queue("q1", lists, "${secret:aws_id}");
+    routed["proxy"] = json!("edge-only");
+    refused(
+        c.update(EntityKind::SqsQueue, "q1", routed),
+        "proxy_unreachable_from",
+    );
     c.ok(EntityKind::FeedProvider, sqs("s1", "q1"));
     c.ok(EntityKind::FeedProvider, sqs("s2", "q1"));
     // The cap: at most feeds.max_per_provider feeds; past it, none is created and the save says so.

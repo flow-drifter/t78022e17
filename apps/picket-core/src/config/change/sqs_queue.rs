@@ -4,7 +4,8 @@
 //!   refusal names them.
 //! - **Storage.** The `sqs_queues` row, and its `sqs_queue_state` row with a new `gen` at each
 //!   save that changes it, so a poll task started for the old definition writes nothing more
-//!   and the next reload starts one for the new.
+//!   and the next reload starts one for the new. Another queue URL also ends the receive streak
+//!   and forgets the recent message ids.
 
 use anyhow::Result;
 use rusqlite::Transaction;
@@ -68,8 +69,17 @@ impl Handler for SqsQueue {
     ) -> Result<()> {
         let q = &after.sqs_queues[id];
         write_sqs_queue(tx, q)?;
-        if before.sqs_queues.get(id) != Some(q) {
+        let old = before.sqs_queues.get(id);
+        if old != Some(q) {
             new_gen(tx, id)?;
+        }
+        if old.is_some_and(|o| o.queue_url != q.queue_url) {
+            // Another queue: the old one's receive streak and message ids say nothing of it.
+            tx.execute(
+                "UPDATE sqs_queue_state SET receive_failing_since = NULL, recent_ids_json = '[]'
+                 WHERE queue_id = ?1",
+                [id],
+            )?;
         }
         Ok(())
     }

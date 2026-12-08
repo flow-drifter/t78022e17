@@ -104,6 +104,9 @@ struct Polls {
     tasks: HashMap<String, Task>,
     /// Queues polled since their streaks last ended: one that is no longer wanted ends them.
     polled: HashSet<String>,
+    /// The first sync has run: until then, every queue is taken as polled, so one a previous
+    /// run left with an open alert and no enabled subscriber ends it.
+    started: bool,
 }
 
 /// Test-only interleavings of reloads, syncs and poll completions.
@@ -310,6 +313,9 @@ pub async fn sync(state: &SharedState) {
         t.cancel.cancel();
         false
     });
+    if !std::mem::replace(&mut m.started, true) {
+        m.polled.extend(defined.iter().cloned());
+    }
     let left: Vec<String> = m
         .polled
         .iter()
@@ -340,15 +346,16 @@ pub async fn sync(state: &SharedState) {
     }
     state.feeds.retain_queue_pools(|q| m.tasks.contains_key(q));
     // The tasks of these queues are stopped above, so nothing they had in flight lands after
-    // their streaks end here.
+    // their streaks end here. One whose end can't be stored is tried again at the next sync.
     for q in left {
-        m.polled.remove(&q);
         let by = if defined.contains(&q) {
             "no enabled feed provider subscribes"
         } else {
             "SQS queue deleted"
         };
-        queue_left(state, &q, by).await;
+        if queue_left(state, &q, by).await {
+            m.polled.remove(&q);
+        }
     }
 }
 
@@ -800,6 +807,9 @@ enum Recorded {
     Gone,
     /// The database refused it (the caller decides what that means: a nudge deletes nothing).
     Failed,
+    /// A subscriber a message matched was edited or disabled since the poll read it: nothing is
+    /// recorded, and the messages come back once the runtime has the edit.
+    Stale,
 }
 
 /// Applies an event to the queue's stored state, the subscribers' nudges, and `sqs_queue_down`
@@ -865,7 +875,7 @@ async fn record_nudges(
             // it ends the queue's state (`sqs::sync` before [`queue_left`]), so a result of a
             // request still in flight never lands after that (README §2 Alerts).
             if cancel.is_cancelled() || !owner.is_current(&tx)? {
-                return Ok::<_, anyhow::Error>(None);
+                return Ok::<_, anyhow::Error>(Err(Recorded::Gone));
             }
             let q = owner.id();
             let mut st = load_state(&tx, q)?.unwrap_or_default();
@@ -880,7 +890,10 @@ async fn record_nudges(
                 Step::Receive(messages, subscribers) => {
                     st.last_receive_at = Some(ts.clone());
                     st.receive_failing_since = None;
-                    nudged = record_messages(&tx, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)?;
+                    match record_messages(&tx, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)? {
+                        Some(n) => nudged = n,
+                        None => return Ok(Err(Recorded::Stale)),
+                    }
                     None
                 }
                 Step::ReceiveFailed(e) => {
@@ -926,15 +939,15 @@ async fn record_nudges(
             alerts.condition_in(&tx, &spec, since, threshold, now, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
-            Ok(Some((ch, nudged)))
+            Ok(Ok((ch, nudged)))
         })
         .await;
     match r {
-        Ok(Some((ch, nudged))) => {
+        Ok(Ok((ch, nudged))) => {
             state.alerts.announce(ch);
             (Recorded::Stored, nudged)
         }
-        Ok(None) => (Recorded::Gone, vec![]),
+        Ok(Err(outcome)) => (outcome, vec![]),
         Err(e) => {
             tracing::warn!(queue = %queue, error = %format!("{e:#}"), "cannot record the SQS queue's state");
             (Recorded::Failed, vec![])
@@ -943,7 +956,8 @@ async fn record_nudges(
 }
 
 /// Counts newly received messages in the queue's state and records the nudges of the subscribers
-/// they matched that are still current; returns those providers.
+/// they matched; returns those providers, or none when one of them is no longer current (an edit
+/// the runtime hasn't reloaded yet: the caller records nothing and leaves the messages in SQS).
 fn record_messages(
     tx: &rusqlite::Transaction<'_>,
     st: &mut QueueState,
@@ -952,18 +966,19 @@ fn record_messages(
     subscribers: &[Subscriber],
     ts: &str,
     nudged_at: &str,
-) -> anyhow::Result<Vec<String>> {
-    // A provider edited or disabled since it was read keeps no nudge of this queue's (its
-    // reload reads it again).
-    let current = subscribers
-        .iter()
-        .map(|s| s.is_current(tx))
-        .collect::<anyhow::Result<Vec<bool>>>()?;
+) -> anyhow::Result<Option<Vec<String>>> {
     let mut last: HashMap<usize, String> = HashMap::new();
-    for (id, nudges, unreadable) in messages {
+    for (_, nudges, _) in &messages {
+        for i in nudges {
+            if !last.contains_key(i) && !subscribers[*i].is_current(tx)? {
+                return Ok(None);
+            }
+            last.insert(*i, String::new());
+        }
+    }
+    for (id, hits, unreadable) in messages {
         st.last_message_at = Some(ts.to_owned());
         st.received = st.received.saturating_add(1);
-        let hits: Vec<usize> = nudges.into_iter().filter(|i| current[*i]).collect();
         if hits.is_empty() {
             st.unmatched = st.unmatched.saturating_add(1);
         } else {
@@ -994,7 +1009,7 @@ fn record_messages(
         )?;
         nudged.push(p.clone());
     }
-    Ok(nudged)
+    Ok(Some(nudged))
 }
 
 /// Matches the messages not seen before against the subscribers, and records them before any
@@ -1178,7 +1193,7 @@ async fn poll(state: SharedState, owner: Arc<PollOwner>, cancel: CancellationTok
         let (outcome, msgs) = record_received(&state, &owner, &cancel, msgs, &seen, &subscribers).await;
         match outcome {
             Recorded::Gone => return true,
-            Recorded::Failed => {
+            Recorded::Failed | Recorded::Stale => {
                 // Leave the messages in SQS so they can return after their visibility timeout.
                 failures += 1;
                 sleep_receive_backoff(&state, &cancel, backoff(failures)).await;
@@ -1232,8 +1247,8 @@ async fn sleep_receive_backoff(state: &SharedState, cancel: &CancellationToken, 
 /// A queue deleted, or left without an enabled subscriber: its `sqs_queue_down` resolves (`by`)
 /// and the receive and delete streaks end, as nothing reads the queue any more
 /// (feed-scheduling.md §7, README §2 Alerts). The caller stopped the task first ([`sync`]), so
-/// nothing it had in flight lands after this.
-async fn queue_left(state: &SharedState, queue: &str, by: &'static str) {
+/// nothing it had in flight lands after this. False when that couldn't be stored.
+async fn queue_left(state: &SharedState, queue: &str, by: &'static str) -> bool {
     let alerts = state.alerts.clone();
     let q = queue.to_string();
     let r = state
@@ -1253,9 +1268,13 @@ async fn queue_left(state: &SharedState, queue: &str, by: &'static str) {
         })
         .await;
     match r {
-        Ok(ch) => state.alerts.announce(ch),
+        Ok(ch) => {
+            state.alerts.announce(ch);
+            true
+        }
         Err(e) => {
-            tracing::warn!(queue = %queue, error = %format!("{e:#}"), "cannot end the SQS queue's state")
+            tracing::warn!(queue = %queue, error = %format!("{e:#}"), "cannot end the SQS queue's state");
+            false
         }
     }
 }

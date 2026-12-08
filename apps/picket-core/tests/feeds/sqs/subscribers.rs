@@ -210,8 +210,11 @@ async fn one_poll_paused_only_while_every_subscriber_is_busy() {
         assert!(!c.state.feeds.sqs_running(p).await, "a task for provider {p}");
     }
     let release = CancellationToken::new();
-    let held = *q.lock().unwrap().receives.borrow();
-    q.lock().unwrap().hold_receives = Some(release.clone());
+    let held = {
+        let mut g = q.lock().unwrap();
+        g.hold_receives = Some(release.clone());
+        *g.receives.borrow()
+    };
     wait_receives(&q, held + 1).await;
     let during = *q.lock().unwrap().receives.borrow();
     tokio::time::sleep(Duration::from_secs(2)).await;

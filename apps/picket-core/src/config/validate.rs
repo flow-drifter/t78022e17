@@ -2483,6 +2483,11 @@ fn core_reach_rules(m: &Model, o: &mut Out) {
             on_core.push(("feed_provider", &p.id, "proxy", pid));
         }
     }
+    for q in m.sqs_queues.values() {
+        if let Some(pid) = q.proxy.as_deref() {
+            on_core.push(("sqs_queue", &q.id, "proxy", pid));
+        }
+    }
     for p in m.lookup_providers.values() {
         if let Some(pid) = provider_proxy(p) {
             on_core.push(("lookup_provider", &p.id, "proxy", pid));

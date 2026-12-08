@@ -203,11 +203,11 @@ describe("Secrets", () => {
     const user = userEvent.setup();
     core([{ method: "GET", path, refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "core is busy" } }) }]);
     renderApp("/secrets");
-    expect(await screen.findByText("The providers or proxies could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.", undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText("The providers, proxies or SQS queues could not be read, so what uses each secret is not known, and names that are used but not stored cannot be listed.", undefined, T)).toBeInTheDocument();
     expect(await row("gh_token")).toHaveTextContent("Not known");
     expect(within(screen.getByRole("table", { name: "Secrets" })).queryByText("hook_secret")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Delete gh_token" }));
-    expect(await screen.findByRole("alertdialog", undefined, T)).toHaveTextContent("the providers or proxies could not be read");
+    expect(await screen.findByRole("alertdialog", undefined, T)).toHaveTextContent("the providers, proxies or SQS queues could not be read");
   });
 
   it("says where each value comes from, never the reference syntax, and leaves a read-only source's secrets to it", async () => {

@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { entityStore, page } from "@/test/helpers";
+import { T, entityStore, page } from "@/test/helpers";
 import { mockApi } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 
@@ -28,19 +28,23 @@ it("lists each queue with its state and subscribers, and keeps Delete off while 
   expect(table.getByRole("button", { name: "Delete" })).toBeDisabled();
 });
 
-it("creates a queue, refusing a URL that isn't an SQS queue's", async () => {
+it("creates a queue with its URL, typed key id and stored secret key", async () => {
   const user = userEvent.setup();
   const queues = entityStore("sqs-queues", []);
-  mockApi(queues.routes);
+  const secret = { name: "aws_key", has_value: true, writable: true, revision: "1", updated_at: null, reference: "${secret:aws_key}", edges: [] };
+  mockApi([...queues.routes, { method: "GET", path: "/secrets", body: page([secret]), pure: true }]);
   renderApp("/sqs-queues");
   await user.click(await screen.findByRole("button", { name: "New queue" }));
   const dialog = within(screen.getByRole("dialog", { name: "New SQS queue" }));
   await user.type(dialog.getByLabelText(/^Name/), "Lists");
-  await user.type(dialog.getByRole("textbox", { name: /^Queue URL/ }), "https://example.com/q");
-  expect(dialog.getByText(/Use https:\/\/sqs\./)).toBeVisible();
-  await user.clear(dialog.getByRole("textbox", { name: /^Queue URL/ }));
   await user.type(dialog.getByRole("textbox", { name: /^Queue URL/ }), URL);
   await user.type(dialog.getByRole("textbox", { name: /^Access key id/ }), "AKIAIOSFODNN7EXAMPLE");
   expect(dialog.getByRole("button", { name: "Create queue" })).toBeDisabled();
-  await waitFor(() => expect(queues.list()).toHaveLength(0));
+  await user.click(dialog.getByRole("button", { name: "Choose a secret for Secret access key" }));
+  const chooser = within(await screen.findByRole("dialog", { name: "Choose a secret" }));
+  await user.click(await chooser.findByRole("button", { name: /^aws_key/ }, T));
+  await user.click(dialog.getByRole("button", { name: "Create queue" }));
+  await waitFor(() => expect(queues.list()).toHaveLength(1));
+  expect(queues.list()[0]).toEqual({ id: "lists", name: "Lists", queue_url: URL, access_key_id: "AKIAIOSFODNN7EXAMPLE", secret_access_key: "${secret:aws_key}" });
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New SQS queue" })).toBeNull());
 });

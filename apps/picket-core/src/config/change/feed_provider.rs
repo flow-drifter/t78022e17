@@ -235,6 +235,14 @@ impl Handler for FeedProvider {
             )?;
             set_off.push(SetOff::ProviderTrigger(id.into()));
         }
+        if old.is_some_and(|o| o.sqs_queue() != p.sqs_queue()) {
+            // Its last nudge was another queue's message.
+            tx.execute(
+                "UPDATE feed_provider_state SET last_nudge_at = NULL, last_nudge_message = NULL
+                 WHERE provider_id = ?1",
+                [id],
+            )?;
+        }
         if trigger_changed {
             // Mark the provider's schedule dirty atomically with the trigger edit so a restart
             // before `trigger_edited` persists its re-derived asks and `next_check_at` recovers

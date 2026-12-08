@@ -293,7 +293,7 @@ function QueuePanel({ sub, nudgedAt }: Readonly<{ sub: NonNullable<ProviderStatu
           ["A check a message asked for", nudgedAt ? <TimeAgo value={nudgedAt} /> : "None waiting"],
           ...(q
             ? ([
-                ["Queue alert", q.alert ? <StatusText key="a" tone="critical">The queue can&apos;t be read</StatusText> : "None"],
+                ["Queue alert", q.alert ? <StatusText key="a" tone="critical">Reading or deleting its messages keeps failing</StatusText> : "None"],
                 ["Last time the queue was read", q.last_receive_at ? <TimeAgo value={q.last_receive_at} /> : "Never"],
                 ["Messages", `${formatNumber(q.received)} received · ${formatNumber(q.matched)} matched a subscriber · ${formatNumber(q.unmatched)} matched none · ${formatNumber(q.unreadable)} not JSON`],
                 ["Last error", q.last_error ? <span key="e"><SafeText>{q.last_error}</SafeText> <TimeAgo value={q.last_error_at} /></span> : "None"],

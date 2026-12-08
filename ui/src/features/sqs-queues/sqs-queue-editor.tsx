@@ -9,7 +9,6 @@ import { Input } from "@/components/ui/input";
 import { IdField, useDerivedId } from "@/features/lists/id-field";
 import { ProxyPicker } from "@/features/proxies/proxy-picker";
 import { SecretField, TextOrSecretField } from "@/features/secrets/secret-fields";
-import { QUEUE_URL } from "./data";
 
 /** Creates or edits an SQS queue: where it is, the AWS keys that read it, and its proxy. */
 export function SqsQueueEditor({ saved, onSaved, onClose }: Readonly<{ saved?: SqsQueueDef; onSaved: (queue: SqsQueueDef) => void; onClose: () => void }>) {
@@ -20,8 +19,7 @@ export function SqsQueueEditor({ saved, onSaved, onClose }: Readonly<{ saved?: S
   const [keyId, setKeyId] = React.useState(saved?.access_key_id ?? "");
   const [secretKey, setSecretKey] = React.useState(saved?.secret_access_key ?? "");
   const [proxy, setProxy] = React.useState<string | null>(saved?.proxy ?? null);
-  const urlError = url.trim() && !QUEUE_URL.test(url.trim()) ? "Use https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>." : undefined;
-  const ready = Boolean(name.trim() && id.valid && url.trim() && !urlError && keyId && secretKey);
+  const ready = Boolean(name.trim() && id.valid && url.trim() && keyId && secretKey);
   const submit = async (event: React.SubmitEvent) => {
     event.preventDefault();
     event.stopPropagation();
@@ -45,7 +43,7 @@ export function SqsQueueEditor({ saved, onSaved, onClose }: Readonly<{ saved?: S
               ? <Field label="ID">{(control) => <Input {...control} className="font-mono" disabled value={saved.id} />}</Field>
               : <IdField label="ID" state={id} />}
           </div>
-          <Field label="Queue URL" required error={urlError}>
+          <Field label="Queue URL" required help="https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>">
             {(c) => <Input {...c} className="font-mono" required autoComplete="off" spellCheck={false} placeholder="https://sqs.eu-west-1.amazonaws.com/123456789012/lists" value={url} onChange={(e) => setUrl(e.target.value)} />}
           </Field>
           <Field label="Access key id" required help="Allowed sqs:ReceiveMessage and sqs:DeleteMessage on this queue only. Typed here, or a stored secret.">
