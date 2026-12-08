@@ -535,7 +535,7 @@ adopted), global settings such as `feeds.max_download_mib` (settings, kept above
 included. A same-schema recovery installs it at the next start, which resolves every profile and
 edge from its intent with the starting release's defaults: an inherited value still inherits,
 and an explicitly stored override keeps its value and provenance, one equal to the default
-included (`instance_recovery::profile_and_edge_intents_survive_a_recovery`).
+included (`storage::instance_recovery::profile_and_edge_intents_survive_a_recovery`).
 
 **For the release notes.** A release that changes one of these defaults changes every profile or
 edge that doesn't set the field, at its first start, with no save. Release notes name each such

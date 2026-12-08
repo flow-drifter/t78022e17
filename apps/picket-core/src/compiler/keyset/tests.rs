@@ -593,7 +593,7 @@ fn compare_build(
 }
 
 /// The same random builds read the same from the files as from the tables, and the head ids the
-/// edges get are what they were (tests/compiler.rs keeps those).
+/// edges get are what they were (tests/compiler/builds.rs keeps those).
 #[test]
 fn the_files_read_what_the_tables_read_after_every_build() {
     for seed in [7u64, 99, 1234, 80_001] {

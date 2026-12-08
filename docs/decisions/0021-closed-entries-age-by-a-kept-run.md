@@ -47,5 +47,5 @@ it.
   it, whatever `retention.feed_runs` is.
 - With a short `feed_runs` window, the runs that closed kept entries outlive that window, up to
   `feed_entries`. A run row is small, and there is at most one per change.
-- Test: `tests/feed_runs.rs` `a_closing_run_stays_while_the_entries_it_closed_do` (a manual clock,
+- Test: `tests/feeds/runs/retention.rs` `a_closing_run_stays_while_the_entries_it_closed_do` (a manual clock,
   runs kept a day and entries 30 days).

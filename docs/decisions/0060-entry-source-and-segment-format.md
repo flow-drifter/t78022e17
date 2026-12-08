@@ -404,7 +404,7 @@ that read or wrote `feed_entries` use it. Two tests left with the table: the uni
 open rows, and the undo job's place in a full heavy queue.
 
 The crash matrix of 0003 has two layers. `store/crash.rs` interrupts the store's protocol
-itself, the merge of a store's deltas among them. `tests/store_crash.rs` interrupts core's own
+itself, the merge of a store's deltas among them. `tests/storage/store_crash.rs` interrupts core's own
 publishers, in a core whose feed stores are on the fault-injecting file system
 (`StartOptions::feed_stores`): a feed run, a fold, a rebuild, and a feed's deletion with the
 removal of its store, each at every call that creates, writes, syncs, renames or removes, once
@@ -553,7 +553,7 @@ order comes from the store's external sorter.
   bases of a full build are read from the work file's index by (part, shard, key), not from an
   external sort. The SQL key set stays as the test oracle: `compiler/keyset/tests.rs` drives it
   and the files with the same random builds (fresh, incremental, full, dropping the cold part,
-  splits) and compares every read and the counts after each, and `tests/compiler.rs` keeps the
+  splits) and compares every read and the counts after each, and `tests/compiler/builds.rs` keeps the
   head ids the table store gave.
 - The seam gained `BuildKeys::prefetch_bases` (the head keys of every shard the build rebuilds
   as a base, staged in one pass), `shard_hashes` takes a set of shards and makes one pass for
@@ -577,7 +577,7 @@ order comes from the store's external sorter.
    the head must be zero.
 2. *The size of the run file and what a routine build writes, from a test with a large address
    feed; per-shard run files if a routine build writes tens of MB.*
-   `tests/bundles.rs::a_routine_build_of_a_large_address_feed_writes_a_bounded_amount`: 100,000
+   `tests/compiler/bundles.rs::a_routine_build_of_a_large_address_feed_writes_a_bounded_amount`: 100,000
    addresses (no two adjacent, so 100,000 runs) make a run file of 499,723 bytes, 5.0 bytes per
    run. A routine run that replaced 50 of them wrote 499,692 bytes: the run file again, and no
    key file, since only address rules changed. With a million addresses
@@ -598,7 +598,7 @@ order comes from the store's external sorter.
    damage again), and request a forced build whose reason is "key set damaged: …"; the build
    logs a warning and runs fresh, its commit clears the mark. A start never fails over a damaged
    key set, nor over a sync of its sweep of `bundles/` (logged; the next start sweeps again).
-   `tests/store_crash.rs::a_damaged_key_set_builds_in_full_and_holds_up_no_other_bundle`
+   `tests/storage/store_crash.rs::a_damaged_key_set_builds_in_full_and_holds_up_no_other_bundle`
    checks each of the three cases: the keys as they were, a new version whose shards are all
    bases, the mark gone, another bundle of the same feed untouched.
 
@@ -613,11 +613,11 @@ order comes from the store's external sorter.
    bundle whose set is damaged until the set is whole again, and a profile's pruned browser list
    prunes nothing while one of its bundles' sets is damaged or a read of one fails (what the
    bundle holds is unknown; the full build's commit rebuilds the list). The key scrub skips a set
-   marked in memory whose row does not say so yet. `tests/store_crash.rs` reaches damage in a
+   marked in memory whose row does not say so yet. `tests/storage/store_crash.rs` reaches damage in a
    cold-capable bundle through a read (a byte of the key filter, and of the block of a key hit
    since the last build) and through the scrub (a block, after a read the scrub retries an hour
-   later), each ending in the full build without a restart; `tests/retention.rs` and
-   `tests/lists.rs` check the readers. Unit tests check that damage in a replaced view's file
+   later), each ending in the full build without a restart; `tests/storage/retention.rs` and
+   `tests/compiler/browser_lists.rs` check the readers. Unit tests check that damage in a replaced view's file
    marks nobody, that a failure of the moment marks nothing, and that the first reason found
    stays the mark's, in memory as in the row.
 5. *`publish()` swaps the view before subscribers hear of it; a subscriber cannot undo or hold
@@ -648,7 +648,7 @@ bundle's retirement. On the writer:
 5. replaced files are unlinked when their last reader lets go of them.
 
 The crash matrices interrupt it for most kinds: `store::crash` (a run, a merge, a fold, and a
-merge dropped because a fold replaced what it read) and `tests/store_crash.rs` (a feed run, a
+merge dropped because a fold replaced what it read) and `tests/storage/store_crash.rs` (a feed run, a
 fold, a rebuild, a deletion with its store's removal, a routine bundle build, and the full build
 of a damaged key set). Each call on the stores' file system that creates, writes, syncs, renames
 or unlinks fails once as an error the job sees and once as a power cut; readers see the state
