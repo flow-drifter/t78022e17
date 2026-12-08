@@ -13,6 +13,7 @@ picket-api.workspace = true
 idna.workspace = true
 icu_properties.workspace = true
 regex-automata.workspace = true
+regex-syntax.workspace = true
 aho-corasick.workspace = true
 schemars.workspace = true
 serde.workspace = true

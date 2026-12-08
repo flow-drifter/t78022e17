@@ -123,13 +123,14 @@ pub(crate) fn suricata_line(text: &str, strict: bool) -> Line {
     let Some(body) = rest.trim_end().strip_suffix(')') else {
         return syntax();
     };
-    let head: Vec<&str> = header.split_whitespace().collect();
+    let head = header_fields(header);
     let [action, _proto, src, _sport, dir, dst, _dport] = head.as_slice() else {
         return syntax();
     };
-    if !matches!(*dir, "->" | "<>" | "=>") {
+    if !matches!(dir.as_str(), "->" | "<>" | "=>") {
         return syntax();
     }
+    let (src, dst) = (src.as_str(), dst.as_str());
     let action = action.to_ascii_lowercase();
     if action != "pass" && !BLOCK_ACTIONS.contains(&action.as_str()) {
         return syntax();
@@ -294,7 +295,7 @@ fn name_rules(rule: &Options, strict: bool) -> Line {
         }
         // The contents are prefilters of a pcre that matches the whole name to its end.
         ([body], [_, ..])
-            if negations == 0 && ends_anchored(body) && rule.on_name() && implies(body, &positives) =>
+            if negations == 0 && ends_anchored(body) && rule.on_name() && implies(body, &positives, rule) =>
         {
             regex_items(body, strict)
         }
@@ -318,23 +319,139 @@ impl Options {
     }
 }
 
-/// True when each content's text is written literally in the pcre, so the pcre alone matches
-/// no more than the rule (`content:"lnstagram"; pcre:"/\.(?:tk|ml)$/"` is every `.tk` name
-/// without its content).
-fn implies(body: &str, contents: &[&Matcher]) -> bool {
-    let re = body
-        .to_ascii_lowercase()
-        .replace("\\x2e", ".")
-        .replace("\\.", ".")
-        .replace("\\-", "-");
-    contents.iter().all(|m| match m {
-        Matcher::Content { bytes, .. } => std::str::from_utf8(bytes).is_ok_and(|t| {
-            let t = t.to_ascii_lowercase();
-            let t = t.trim_matches('.');
-            !t.is_empty() && re.contains(t)
-        }),
-        Matcher::Pcre { .. } => false,
-    })
+/// True when every match of the pcre satisfies each content with its anchors, and `bsize`: each
+/// content is a literal in the regex's top-level sequence (not inside an alternation or a
+/// repetition), right after `^` for `startswith` and right before `$` for `endswith`, and a
+/// `bsize` is the length of every match of a regex anchored at both ends. Then the pcre alone
+/// matches no more than the rule. Containment in the regex's text isn't enough:
+/// `content:"bad"; pcre:"/^(bad|good)\.example$/"` also matches `good.example`.
+fn implies(body: &str, contents: &[&Matcher], rule: &Options) -> bool {
+    if rule.dotprefix {
+        return false;
+    }
+    let Ok(hir) = regex_syntax::ParserBuilder::new()
+        .unicode(false)
+        .utf8(false)
+        .build()
+        .parse(body)
+    else {
+        return false;
+    };
+    let parts = top_level(&hir);
+    let anchored = matches!(parts.first(), Some(Part::Start)) && matches!(parts.last(), Some(Part::End));
+    if let Some(b) = rule.bsize {
+        let p = hir.properties();
+        if !anchored || p.minimum_len() != Some(b) || p.maximum_len() != Some(b) {
+            return false;
+        }
+    }
+    contents.iter().all(|m| content_implied(m, &parts))
+}
+
+/// One element of a regex's top-level sequence; adjacent literals are one run.
+#[derive(Debug, PartialEq, Eq)]
+enum Part {
+    Start,
+    End,
+    Lit(Vec<u8>),
+    Other,
+}
+
+/// The regex's top-level sequence.
+fn top_level(hir: &regex_syntax::hir::Hir) -> Vec<Part> {
+    use regex_syntax::hir::{HirKind, Look};
+    let items: &[regex_syntax::hir::Hir] = match hir.kind() {
+        HirKind::Concat(items) => items,
+        _ => std::slice::from_ref(hir),
+    };
+    let mut out: Vec<Part> = Vec::new();
+    for h in items {
+        let part = match h.kind() {
+            HirKind::Look(Look::Start) => Part::Start,
+            HirKind::Look(Look::End) => Part::End,
+            HirKind::Literal(l) => Part::Lit(l.0.to_vec()),
+            HirKind::Capture(c) => match c.sub.kind() {
+                HirKind::Literal(l) => Part::Lit(l.0.to_vec()),
+                _ => Part::Other,
+            },
+            _ => Part::Other,
+        };
+        match (out.last_mut(), part) {
+            (Some(Part::Lit(run)), Part::Lit(more)) => run.extend_from_slice(&more),
+            (_, part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// True when every match with this top-level sequence holds the content where it must be.
+fn content_implied(m: &Matcher, parts: &[Part]) -> bool {
+    let Matcher::Content {
+        bytes,
+        negated: false,
+        start,
+        end,
+        depth,
+        offset,
+        relative: false,
+        ..
+    } = m
+    else {
+        return false;
+    };
+    let c = bytes.to_ascii_lowercase();
+    if c.is_empty() || offset.is_some_and(|o| o != 0) || depth.is_some_and(|d| d != c.len()) {
+        return false;
+    }
+    let start = *start || depth.is_some();
+    let run = |p: Option<&Part>| match p {
+        Some(Part::Lit(r)) => Some(r.to_ascii_lowercase()),
+        _ => None,
+    };
+    if start {
+        let first = matches!(parts.first(), Some(Part::Start));
+        if !first || !run(parts.get(1)).is_some_and(|r| r.starts_with(&c)) {
+            return false;
+        }
+    }
+    if *end {
+        let n = parts.len();
+        let last = matches!(parts.last(), Some(Part::End));
+        let before = n.checked_sub(2).and_then(|i| parts.get(i));
+        if !last || !run(before).is_some_and(|r| r.ends_with(&c)) {
+            return false;
+        }
+    }
+    parts
+        .iter()
+        .any(|p| run(Some(p)).is_some_and(|r| r.windows(c.len()).any(|w| w == c.as_slice())))
+}
+
+/// A rule header's fields: split at whitespace outside brackets, so a spaced address list
+/// (`[192.0.2.1, 198.51.100.1]`) stays one field, as Suricata reads it.
+fn header_fields(header: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0u32;
+    for c in header.chars() {
+        match c {
+            '[' => depth = depth.saturating_add(1),
+            ']' => depth = depth.saturating_sub(1),
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+            c if c.is_whitespace() => continue,
+            _ => {}
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// True for a regex that ends in an unescaped `$`.
@@ -746,6 +863,14 @@ mod tests {
                 (RuleType::Ip, Kind::IpRange, "2001:db8::/32"),
             ]
         );
+        // A spaced list is one field, as Suricata reads it.
+        let spaced = read(&rule(
+            "alert ip $HOME_NET any -> [192.0.2.1, 198.51.100.1] any",
+            "",
+        ))
+        .unwrap();
+        let keys: Vec<&str> = spaced.iter().map(|r| r.2.as_str()).collect();
+        assert_eq!(keys, ["192.0.2.1", "198.51.100.1"]);
         let inbound = read(&rule("alert tcp 203.0.113.7 any -> $HOME_NET any", "")).unwrap();
         assert_eq!(inbound.len(), 1);
         assert_eq!(inbound[0].2, "203.0.113.7");
@@ -839,13 +964,11 @@ mod tests {
             )),
             "/^(?:[a-z]{2})thre3(?:[a-z]{2})\\x2etop$/"
         );
-        assert_eq!(
-            regex(&rule(
-                DNS,
-                "dns.query; content:\"61643\"; offset:5; depth:5; content:\"31303\"; distance:7; within:5; pcre:\"/^[a-z0-9]{5}61643[0-9]{2}31303\\.bad\\.example$/\";",
-            )),
-            "/^[a-z0-9]{5}61643[0-9]{2}31303\\.bad\\.example$/"
-        );
+        // Contents with positions the pcre's top level doesn't show (`offset`, `distance`).
+        not_converted(&rule(
+            DNS,
+            "dns.query; content:\"61643\"; offset:5; depth:5; content:\"31303\"; distance:7; within:5; pcre:\"/^[a-z0-9]{5}61643[0-9]{2}31303\\.bad\\.example$/\";",
+        ));
         // Contents the pcre doesn't hold: the pcre alone would match far more.
         not_converted(&rule(
             "alert http $HOME_NET any -> $EXTERNAL_NET any",
@@ -855,6 +978,16 @@ mod tests {
             DNS,
             "dns.query; content:\"efkezwpdxpsq3l\"; startswith; pcre:\"/\\.[a-z]{26}\\.[a-z]{2,8}$/\";",
         ));
+        // Containment in the regex's text isn't a proof (an alternation, an anchor the pcre
+        // doesn't keep, a length it doesn't fix).
+        for opts in [
+            "dns.query; content:\"bad\"; pcre:\"/^(bad|good)\\.example$/\";",
+            "dns.query; content:\"bad\"; startswith; pcre:\"/^[a-z]*bad\\.example$/\";",
+            "dns.query; bsize:20; content:\"bad\"; pcre:\"/^[a-z]*bad\\.example$/\";",
+            "dns.query; content:\"bad\"; pcre:\"/^(?:bad)?\\.example$/\";",
+        ] {
+            not_converted(&rule(DNS, opts));
+        }
         // An escaped `$` doesn't anchor.
         not_converted(&rule(DNS, "dns.query; content:\"x\"; pcre:\"/x\\$/\";"));
         // `.domain` with negations beside it: the domain.

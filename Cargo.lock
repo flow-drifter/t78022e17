@@ -2705,6 +2705,7 @@ dependencies = [
  "jiff",
  "picket-api",
  "regex-automata",
+ "regex-syntax",
  "rustix",
  "schemars",
  "serde",

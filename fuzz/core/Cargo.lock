@@ -2350,6 +2350,7 @@ dependencies = [
  "jiff",
  "picket-api",
  "regex-automata",
+ "regex-syntax",
  "schemars",
  "serde",
  "serde_json",
