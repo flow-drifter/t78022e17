@@ -226,7 +226,10 @@ fn comparisons_and_paths() {
         c.decide(&json!({"matches": [{"score": 2}, {"score": 9}, {"score": 8}]})),
         Verdict::Block { score: Some(s), .. } if s == 9.0
     ));
-    assert_eq!(c.decide(&json!({"matches": [{"score": 2}, {"score": 5}]})), Verdict::Clean);
+    assert_eq!(
+        c.decide(&json!({"matches": [{"score": 2}, {"score": 5}]})),
+        Verdict::Clean
+    );
 }
 
 #[test]
@@ -293,9 +296,18 @@ fn config_checks() {
         );
     }
     for (verdict, why) in [
-        (json!({"path": "/s", "block_if": ">= 1"}), "verdict.path: not a JSONPath query"),
-        (json!({"path": "$..a..b", "block_if": ">= 1"}), "verdict.path: at most 1 descendant"),
-        (json!({"path": format!("$.{}", "a".repeat(600)), "block_if": ">= 1"}), "verdict.path: path over 512 bytes"),
+        (
+            json!({"path": "/s", "block_if": ">= 1"}),
+            "verdict.path: not a JSONPath query",
+        ),
+        (
+            json!({"path": "$..a..b", "block_if": ">= 1"}),
+            "verdict.path: at most 1 descendant",
+        ),
+        (
+            json!({"path": format!("$.{}", "a".repeat(600)), "block_if": ">= 1"}),
+            "verdict.path: path over 512 bytes",
+        ),
         (json!({"path": "$.s"}), "block_if, clean_if or both"),
         (json!({"path": "$.s", "block_if": "about 7"}), "block_if"),
         (json!({"path": "$.s", "clean_if": "< x"}), "clean_if"),
