@@ -152,6 +152,17 @@ describe("Secrets", () => {
     expect(alert).toHaveTextContent("It is still used: feed provider late-one refers to it. Remove it from what uses it first.");
   });
 
+  it("says core's words when its middleware refuses the delete, not that something uses the secret", async () => {
+    const user = userEvent.setup();
+    core([{ method: "DELETE", path: "/secrets/spare", refuses: true, body: () => reply(409, { error: { code: "dataset_replaced", message: "an instance recovery replaced the data this page read; reload it and make the change again" } }) }]);
+    renderApp("/secrets");
+    await user.click(await screen.findByRole("button", { name: "Delete spare" }, T));
+    await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Delete secret" }));
+    const alert = (await screen.findByText("spare was not deleted", undefined, T)).closest("[role=alert]") as HTMLElement;
+    expect(alert).toHaveTextContent("an instance recovery replaced the data this page read; reload it and make the change again");
+    expect(alert).not.toHaveTextContent("It is still used");
+  });
+
   it("stores a new secret, and checks its name and value before sending", async () => {
     const user = userEvent.setup();
     const { calls } = core();

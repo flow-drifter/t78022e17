@@ -526,7 +526,8 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
     },
     onError: (e) => {
       // Runs stored meanwhile are read again as the write ends (pageWrite, manual-line.ts).
-      if (e instanceof ApiError && e.status === 409) setConflict(true);
+      // Core's middleware gives `409 dataset_replaced` to any change (web/protect.rs): no edit conflict.
+      if (e instanceof ApiError && e.status === 409 && e.code === "conflict") setConflict(true);
       setSaid({ tone: "failed", text: `Not saved: ${errorMessage(e)}` });
     },
   });

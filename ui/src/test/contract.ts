@@ -487,12 +487,18 @@ export function isEvidenceCursor(c: string): boolean {
  *   committed config within its bounded wait), `422 invalid` (the module names no self-test),
  *   `503 busy` (the light lane is full);
  * - an alert's evidence: `400 bad_request` (a limit or cursor core didn't give), `404 not_found`.
+ *
+ * Core's middleware answers any change before its handler (web/protect.rs `guard`, decision record
+ * 0240): `409 dataset_replaced` and `503 starting` pass on every mutating operation (MIDDLEWARE).
  */
 const REFUSALS: Record<string, Record<number, string[]>> = {
   "PUT /settings": { 400: ["bad_request"], 404: [], 409: ["lanca_root_changed", "settings_changed"], 422: ["invalid", "validation"], 503: ["unavailable"] },
   "POST /lookup-providers/{id}/test": { 400: ["bad_request"], 404: ["not_found"], 409: ["conflict"], 422: ["invalid"], 503: ["busy"] },
   "GET /alerts/{id}/evidence": { 400: ["bad_request"], 404: ["not_found"], 409: [], 422: [] },
 };
+
+/** The refusals core's middleware gives any change on the UI API (web/protect.rs `guard`), by status. */
+const MIDDLEWARE: Record<number, string> = { 409: "dataset_replaced", 503: "starting" };
 
 /** Core's Test now answer while its lookup runtime hasn't reached the committed config (lookups/api.rs `committed_in_runtime`). */
 export const TEST_NOW_RELOADING = { status: 409, body: { error: { code: "conflict", message: "provider is being reloaded" } } } as const;
@@ -508,6 +514,7 @@ export function refusalViolations(method: string, path: string, status: number, 
   const known = found ? REFUSALS[`${method} ${found.template}`] : undefined;
   if (!known || !Object.hasOwn(known, status)) return [];
   const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
+  if (!["GET", "HEAD", "OPTIONS", "TRACE"].includes(method) && Object.hasOwn(MIDDLEWARE, status) && MIDDLEWARE[status] === code) return [];
   if (status === 503 && code === undefined) return [];
   const codes = known[status]!;
   if (codes.length === 0) return [`${method} ${found!.template}: core's handler never answers ${status}`];

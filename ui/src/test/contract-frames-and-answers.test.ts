@@ -44,6 +44,21 @@ describe("the contract models core's events and answers (unit)", () => {
     expect(takeViolations()).toEqual([expect.stringMatching(/answers this request 409 lanca_root_changed/)]);
   });
 
+  it("accepts core's middleware refusals on every change, before the handler's own", () => {
+    const replaced = { error: { code: "dataset_replaced", message: "an instance recovery replaced the data this page read; reload it and make the change again" } };
+    const starting = { error: { code: "starting", message: "core is finishing an instance recovery; try again in a moment" } };
+    const stale = contractViolations("PUT", "/settings", new URLSearchParams("base_version=0000000000000000"), { retention: { metrics: "5d" } }, (p) => (p === "/settings" ? ROTATING : undefined));
+    expect(refusalViolations("PUT", "/settings", 409, replaced, stale)).toEqual([]);
+    expect(refusalViolations("PUT", "/settings", 503, starting)).toEqual([]);
+    expect(refusalViolations("POST", "/lookup-providers/p1/test", 409, replaced)).toEqual([]);
+    expect(refusalViolations("POST", "/lookup-providers/p1/test", 503, starting)).toEqual([]);
+    // Not on a read, and not under another status.
+    expect(refusalViolations("GET", "/alerts/1/evidence", 409, replaced)).toEqual([expect.stringMatching(/never answers 409/)]);
+    expect(refusalViolations("PUT", "/settings", 503, { error: { code: "dataset_replaced", message: "" } })).toEqual([expect.stringMatching(/503 has code unavailable/)]);
+    // A status the middleware never gives, without a code, is still the handler's.
+    expect(refusalViolations("PUT", "/settings", 404, {})).toEqual([expect.stringMatching(/never answers 404/)]);
+  });
+
   it("checks the event frames a test emits for the new and changed events, and a recovery's answer", () => {
     for (const t of ["lanca", "lanca_served", "dnssec_queued", "alert", "feed_run"]) for (const f of W5.events[t]!) expect(eventViolations(f), t).toEqual([]);
     const rotated = lancaEvent("rotated");

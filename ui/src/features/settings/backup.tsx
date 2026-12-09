@@ -209,8 +209,12 @@ function useRecovery(sentId: string | null, lostAt: number | null) {
   });
 }
 
-/** A send that failed on its way (no answer, or a gateway's): core may have taken the file. */
-const lostAnswer = (e: unknown) => e instanceof ApiError && (e.status === 0 || (e.status >= 500 && e.status !== 507));
+/**
+ * A send that failed on its way (no answer, or a gateway's): core may have taken the file. Core's
+ * middleware refusing any change while a recovered install is unconfirmed (`503 starting`,
+ * web/protect.rs) took nothing.
+ */
+const lostAnswer = (e: unknown) => e instanceof ApiError && (e.status === 0 || (e.status >= 500 && e.status !== 507 && !(e.status === 503 && e.code === "starting")));
 
 /** The colour of an operation's phase: done, refused or failed, or under way. */
 function phaseTone(phase: RecoveryOperation["phase"]): string {

@@ -216,8 +216,9 @@ async function deleteSecret(name: string): Promise<void> {
   try {
     await unwrap(client.DELETE("/api/ui/v1/secrets/{name}", { params: { path: { name } } }));
   } catch (e) {
-    // Core refuses to delete a secret a provider still names.
-    if (e instanceof ApiError && e.status === 409) throw new Error(`It is still used: ${errorMessage(e)}. Remove it from what uses it first.`, { cause: e });
+    // Core refuses to delete a secret a provider still names (`409 conflict`; its middleware's
+    // `409 dataset_replaced` is another refusal, said in core's words).
+    if (e instanceof ApiError && e.status === 409 && e.code === "conflict") throw new Error(`It is still used: ${errorMessage(e)}. Remove it from what uses it first.`, { cause: e });
     throw e;
   }
 }

@@ -48,7 +48,9 @@ export function passwordRefusal(e: unknown): string {
     case 403:
       return "The current password is wrong. Nothing was changed. Wrong attempts count toward the limit on failed sign-ins.";
     case 409:
-      return "The password was changed somewhere else at the same moment. Yours was not applied.";
+      // Core's middleware gives `409 dataset_replaced` to any change (web/protect.rs).
+      if (e.code === "conflict") return "The password was changed somewhere else at the same moment. Yours was not applied.";
+      return errorMessage(e);
     case 413:
       return "The request was too large for core. Nothing was changed. A password can be at most 1,024 bytes.";
     case 422:

@@ -3,7 +3,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { mockApi, mutations, type Call } from "@/test/mock-api";
+import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
 import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
 import { TopLevelKeys, importBody, inspectFile } from "@/lib/import-file";
@@ -84,6 +84,20 @@ describe("an import into a manual feed sends a fresh base_version", () => {
     // The version came without the file's content (F4).
     expect(core.st.fileReads).toBe(1);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+  }, 20000);
+
+  it("says core's words when its middleware refuses the import, not that the file changed", async () => {
+    const user = userEvent.setup();
+    const core = manualCore();
+    mockApi([
+      ...core.routes,
+      { method: "POST", path: "/feeds/manual-block/import", refuses: true, body: () => reply(409, { error: { code: "dataset_replaced", message: "an instance recovery replaced the data this page read; reload it and make the change again" } }) },
+    ]);
+    renderApp("/feeds/manual-block");
+    await screen.findByTestId("code-editor", undefined, T);
+    await importOnce(user);
+    expect(await within(screen.getByRole("dialog")).findByText("an instance recovery replaced the data this page read; reload it and make the change again", undefined, T)).toBeInTheDocument();
+    expect(screen.queryByText(/The file changed since this page read it/)).toBeNull();
   }, 20000);
 
   it("reads the version again after a 409, so the next try goes through", async () => {

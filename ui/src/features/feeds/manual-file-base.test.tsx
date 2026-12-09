@@ -5,7 +5,7 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { mockApi, mutations } from "@/test/mock-api";
+import { mockApi, mutations, reply } from "@/test/mock-api";
 import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
 import { socket } from "@/test/sockets";
@@ -55,6 +55,20 @@ describe("the editor's base is the version its save returned", () => {
     // Reload shows the other writer's line.
     await user.click(screen.getByRole("button", { name: /Reload the file/ }));
     await waitFor(() => expect(editorView().state.doc.toString()).toContain("||concurrent.example^"), T);
+  });
+
+  it("a save core's middleware refuses (an instance recovery replaced the data) is no edit conflict", async () => {
+    const user = userEvent.setup();
+    const core = manualCore();
+    mockApi([
+      { method: "PUT", path: "/feeds/manual-block/file", refuses: true, body: () => reply(409, { error: { code: "dataset_replaced", message: "an instance recovery replaced the data this page read; reload it and make the change again" } }) },
+      ...core.routes,
+    ]);
+    renderApp("/feeds/manual-block");
+    await typeAtEnd("||mine.example^\n");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Not saved: an instance recovery replaced the data this page read; reload it and make the change again", undefined, T)).toBeInTheDocument();
+    expect(screen.queryByText("The file changed since you opened it")).toBeNull();
   });
 
   it("reloads a clean editor when a run of another version arrives, and warns a dirty one", async () => {
