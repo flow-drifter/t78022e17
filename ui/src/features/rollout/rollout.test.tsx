@@ -110,6 +110,26 @@ describe("each edge's state for a configuration change", () => {
     expect(proto).toMatchObject({ state: "applied", reason: "Not affected: this change leaves its configuration as it is." });
   });
 
+  it("drops a blocked edge's render failure once its status names a configuration at the save's revision or later (#395)", () => {
+    const f = { ...follow({ a: "c1" }), effects: { builds: [], edges: [], edge_configs: {}, blocked: { a: 'edge "a" needs lookup module "http_json" for synchronous provider "q9"' }, revision: 7, none: false } };
+    const failure = 'Core can\'t render this change for it: edge "a" needs lookup module "http_json" for synchronous provider "q9".';
+    // Rendered before the save's revision: the failure still holds.
+    const old = statuses({ a: status({ config: { id: "c1", named_at: before, active_at: before }, revision: 6 }) });
+    expect(configRollout(old, f, true)[0]).toMatchObject({ state: "unconfirmed", reason: failure });
+    // Core rendered it at the save's revision or later: its normal rollout state, never "Not affected".
+    const pending = statuses({ a: status({ config: { id: "c2", named_at: after }, revision: 7 }) });
+    expect(configRollout(pending, f, true)[0]).toMatchObject({ state: "pending" });
+    const applied = statuses({ a: status({ config: { id: "c2", named_at: after, active_at: after }, revision: 8 }) });
+    const done = configRollout(applied, f, true)[0]!;
+    expect(done.state).toBe("applied");
+    expect(done.reason).toMatch(/^since /);
+    // A later change restored the old configuration: rendered at a later revision, it holds the save, same id or not.
+    const restored = statuses({ a: status({ config: { id: "c1", named_at: after, active_at: after }, revision: 8 }) });
+    expect(configRollout(restored, f, true)[0]!.state).toBe("applied");
+    const failed = statuses({ a: status({ config: { id: "c2", named_at: after, state: "failed", reason: "rejected" }, revision: 7 }) });
+    expect(configRollout(failed, f, true)[0]!.state).toBe("failed");
+  });
+
   it("counts only the configuration the save gives the edge, or one core rendered at the save's revision or later (#148, #251)", () => {
     const f = { ...follow({ a: "c1" }), effects: { builds: [], edges: ["a"], edge_configs: { a: "c3" }, blocked: {}, revision: 7, none: false } };
     // Another administrator's change (c2, revision 6) published after this page read c1: not this save's.
