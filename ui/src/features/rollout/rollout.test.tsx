@@ -123,6 +123,9 @@ describe("each edge's state for a configuration change", () => {
     const done = configRollout(applied, f, true)[0]!;
     expect(done.state).toBe("applied");
     expect(done.reason).toMatch(/^since /);
+    // A later change restored the old configuration: rendered at a later revision, it holds the save, same id or not.
+    const restored = statuses({ a: status({ config: { id: "c1", named_at: after, active_at: after }, revision: 8 }) });
+    expect(configRollout(restored, f, true)[0]!.state).toBe("applied");
     const failed = statuses({ a: status({ config: { id: "c2", named_at: after, state: "failed", reason: "rejected" }, revision: 7 }) });
     expect(configRollout(failed, f, true)[0]!.state).toBe("failed");
   });

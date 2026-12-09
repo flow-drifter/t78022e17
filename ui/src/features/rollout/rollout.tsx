@@ -101,6 +101,9 @@ function isNewConfig(follow: Follow, edge: string, item: RolloutItem, status: Ed
   const target = follow.effects?.edge_configs[edge];
   const revision = follow.effects?.revision;
   if (target !== undefined && revision != null) return item.published === target || (status.config_revision ?? -1) >= revision;
+  // Core could not render the save for this edge: one it rendered at the save's revision or later
+  // holds the save, whatever its id (a later change may have restored the old configuration).
+  if (revision != null && follow.effects && Object.hasOwn(follow.effects.blocked, edge)) return (status.config_revision ?? -1) >= revision;
   // No new id yet (it comes once the save's builds are in): a configuration rendered before the
   // save's revision is not the save's, whatever else was published since the baseline.
   if (revision != null && (status.config_revision ?? -1) < revision) return false;
