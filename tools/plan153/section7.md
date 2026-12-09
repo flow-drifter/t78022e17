@@ -12,7 +12,7 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | §7 item | Rule | Where it stands |
 |---|---|---|
 | 4. IP range deltas | JSON lines against binary | **Settled**: codec 2 (#69) wins on wire, decode time and allocations. |
-| 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. **Fixed partitions: rejected** on physical writes, journal included (#118): 3.2–4.4× split/merge's device writes at 16 partitions, 10.6–14.9× at 64. Legacy pages write 1.29–1.78× front-coded; exact overlays 1.29× slot-only at 4 MiB. |
+| 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. **Fixed partitions: rejected** on physical writes, journal included (#118): 3.2–4.4× split/merge's device writes at 16 partitions, 10.6–14.9× at 64. Legacy pages write 1.29–1.78× front-coded; exact overlays 1.26–1.29× slot-only at 4 MiB. |
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded; batches settled (#119).** Every real, unpadded config plans as one batch at 64, 128 and 384 MiB, so `BATCH_RESERVE` never binds there. The revert from a cold store: closed without a measurement. |
 | 7. `status.activations` | the counts §9 item 3 reads | **Plumbing covered; narrowing closed**: the counters that fired work, and tests cover the plumbing of the ones that didn't, so the scripted boot isn't needed. Which taints to narrow would need deployed edges, and Picket won't have any: closed without a measurement. |
@@ -239,8 +239,8 @@ Device MB after the first revision (the first download, 4.1–24.5 MB, is left o
   both; its deltas are 6–7% larger, 0.5–0.6 MB of file bytes against gaps of 13.9 and 54.5 MB, so
   the pages make the difference.
 - **Exact against slot-only at 4 MiB a bundle:** exact overlays compact twice as often (8 budget
-  compactions against 4) and write 1.29× the device bytes (cold 69.7 MB against 54.0; hot 64.8
-  against 51.5). Exact membership stays, for correctness; this is its write cost.
+  compactions against 4) and write 1.29× the device bytes in the cold tier (69.7 MB against 54.0) and 1.26× in the hot
+  (64.8 against 51.5). Exact membership stays, for correctness; this is its write cost.
 - **The 16 MiB budget and the 30-day backstop:** at 16 MiB the overlay reached the budget once in
   68.6 days, and the age backstop rebuilt the base once.
 
