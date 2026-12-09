@@ -4738,6 +4738,14 @@ export interface components {
          */
         Effects: {
             /**
+             * @description Edges core can't render a configuration for from the changed model, with the render
+             *     failure (a synchronous lookup provider's module the edge doesn't report, say): the change
+             *     doesn't reach them until that is fixed. Not among `edges`.
+             */
+            blocked: {
+                [key: string]: string;
+            };
+            /**
              * @description Bundles whose definition as the compiler reads it changed (members, their rule types
              *     and tiers, the action, the limits): each is built again before its edges get it.
              */
@@ -4754,7 +4762,7 @@ export interface components {
              *     (the edge's config names that bundle).
              */
             edges: string[];
-            /** @description Nothing to deliver: no build and no edge. */
+            /** @description Nothing to deliver: no build, no edge and no blocked edge. */
             none: boolean;
             /**
              * Format: int64

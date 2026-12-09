@@ -4753,6 +4753,13 @@
       "Effects": {
         "description": "What a configuration change sets in motion (UI need A-3), so a page can follow exactly this\nchange and stop when it is done.",
         "properties": {
+          "blocked": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Edges core can't render a configuration for from the changed model, with the render\nfailure (a synchronous lookup provider's module the edge doesn't report, say): the change\ndoesn't reach them until that is fixed. Not among `edges`.",
+            "type": "object"
+          },
           "builds": {
             "description": "Bundles whose definition as the compiler reads it changed (members, their rule types\nand tiers, the action, the limits): each is built again before its edges get it.",
             "items": {
@@ -4775,7 +4782,7 @@
             "type": "array"
           },
           "none": {
-            "description": "Nothing to deliver: no build and no edge.",
+            "description": "Nothing to deliver: no build, no edge and no blocked edge.",
             "type": "boolean"
           },
           "revision": {
@@ -4791,6 +4798,7 @@
           "builds",
           "edges",
           "edge_configs",
+          "blocked",
           "none"
         ],
         "type": "object"

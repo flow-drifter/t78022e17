@@ -88,14 +88,24 @@ describe("each edge's state for a configuration change", () => {
 
   it("says an edge the save's effects leave out is not affected, and one they name waits for its builds (A-3)", () => {
     const s = statuses({ a: status({ config: { id: "c1", named_at: before, active_at: before } }), b: status({ config: { id: "c1", named_at: before, active_at: before } }) });
-    const f = { ...follow({ a: "c1", b: "c1" }), effects: { builds: ["block-common"], edges: ["b"], edge_configs: {}, none: false } };
+    const f = { ...follow({ a: "c1", b: "c1" }), effects: { builds: ["block-common"], edges: ["b"], edge_configs: {}, blocked: {}, none: false } };
     const [a, b] = configRollout(s, f, true);
     expect(a).toMatchObject({ state: "applied", reason: "Not affected: this change leaves its configuration as it is." });
     expect(b).toMatchObject({ state: "unconfirmed", reason: "Waiting for the bundles this change builds again; core publishes the new configuration once they are built." });
   });
 
+  it("keeps an edge core can't render the save for unconfirmed with the failure, apart from changed and unaffected edges (#265)", () => {
+    const cfg = { config: { id: "c1", named_at: before, active_at: before } };
+    const s = statuses({ blocked: status(cfg), changed: status(cfg), same: status(cfg) });
+    const f = { ...follow({ blocked: "c1", changed: "c1", same: "c1" }), effects: { builds: [], edges: ["changed"], edge_configs: { changed: "c2" }, blocked: { blocked: 'edge "blocked" needs lookup module "http_json" for synchronous provider "q9"' }, revision: 7, none: false } };
+    const [blocked, changed, same] = configRollout(s, f, true);
+    expect(blocked).toMatchObject({ state: "unconfirmed", reason: 'Core can\'t render this change for it: edge "blocked" needs lookup module "http_json" for synchronous provider "q9".' });
+    expect(changed).toMatchObject({ state: "unconfirmed", reason: "Waiting for core to publish the new configuration to this edge…" });
+    expect(same).toMatchObject({ state: "applied", reason: "Not affected: this change leaves its configuration as it is." });
+  });
+
   it("counts only the configuration the save gives the edge, or one core rendered at the save's revision or later (#148, #251)", () => {
-    const f = { ...follow({ a: "c1" }), effects: { builds: [], edges: ["a"], edge_configs: { a: "c3" }, revision: 7, none: false } };
+    const f = { ...follow({ a: "c1" }), effects: { builds: [], edges: ["a"], edge_configs: { a: "c3" }, blocked: {}, revision: 7, none: false } };
     // Another administrator's change (c2, revision 6) published after this page read c1: not this save's.
     const other = statuses({ a: status({ config: { id: "c2", named_at: after, active_at: after }, revision: 6 }) });
     expect(configRollout(other, f)[0]).toMatchObject({ state: "unconfirmed", reason: "Waiting for core to publish the new configuration to this edge…" });

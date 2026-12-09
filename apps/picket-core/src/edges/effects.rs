@@ -6,7 +6,8 @@
 //! ([`crate::compiler::spec::Spec`]) differs; an edge's object changes when it renders
 //! differently from the two models with the same live inputs (heads, secrets, release, requests:
 //! read once, now, so only the configuration differs), or when it names a bundle that is built
-//! again. A change that differs in nothing an edge or a build reads has `none`.
+//! again. An edge the changed model can't be rendered for is blocked. A change that differs in
+//! nothing an edge or a build reads, and blocks no edge, has `none`.
 
 use std::collections::BTreeMap;
 
@@ -41,10 +42,15 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
     let shared = crate::edges::publish::SharedInputs::peek(state, after).await?;
     let mut edges = Vec::new();
     let mut edge_configs = BTreeMap::new();
+    let mut blocked = BTreeMap::new();
     for (id, def) in &after.edges {
         let st = state.edges.publisher.edge_state(state, def, &shared).await?;
-        let Ok(new) = crate::edges::render(after, id, &st) else {
-            continue;
+        let new = match crate::edges::render(after, id, &st) {
+            Ok(new) => new,
+            Err(e) => {
+                blocked.insert(id.clone(), e.to_string());
+                continue;
+            }
         };
         let old = before
             .edges
@@ -66,11 +72,12 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
             }
         }
     }
-    let none = builds.is_empty() && edges.is_empty();
+    let none = builds.is_empty() && edges.is_empty() && blocked.is_empty();
     Ok(Effects {
         builds,
         edges,
         edge_configs,
+        blocked,
         revision: None,
         none,
     })
