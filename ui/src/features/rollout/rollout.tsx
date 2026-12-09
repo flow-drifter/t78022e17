@@ -134,7 +134,7 @@ export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = fa
     const status = s.statuses.get(id);
     if (!status) return { ...base, state: "unconfirmed", reason: s.unread.includes(id) ? "Its status could not be read." : "Reading its status…" };
     const st = rolloutOfStatus(status);
-    const blocked = follow?.effects?.blocked[id];
+    const blocked = follow?.effects && Object.hasOwn(follow.effects.blocked, id) ? follow.effects.blocked[id] : undefined;
     if (blocked !== undefined) return { ...base, state: "unconfirmed", offline: !st.online, reason: `Core can't render this change for it: ${escapeControl(blocked)}.` };
     if (follow?.effects && !follow.effects.edges.includes(id)) return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };
     const c = st.config;
