@@ -156,6 +156,8 @@ export function useSaveSettings() {
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: qk.settings });
       void qc.invalidateQueries({ queryKey: qk.issues });
+      // A shown preview of another write may depend on the settings (the default profile).
+      void qc.invalidateQueries({ queryKey: qk.impacts });
       // The default profile is a setting: what each device gets is core's (`configured`, A-4).
       void qc.invalidateQueries({ queryKey: ["devices"] });
       // The sign-in limits are settings (`web.session_idle`, `web.session_lifetime`), and they
