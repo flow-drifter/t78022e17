@@ -327,6 +327,21 @@ describe("an edge's page", () => {
     expect(screen.getByRole("group", { name: "This edge" })).toHaveTextContent(/Connection: Online.*Platform: UniFi gateway.*Version: 0\.1\.0/);
   });
 
+  it("says its listeners are being read, or could not be read, never that none is assigned (#149)", async () => {
+    let resolveListeners!: (v: unknown) => void;
+    networkCore({}, [{ method: "GET", path: "/listeners", body: () => new Promise((r) => (resolveListeners = r)) }]);
+    const view = renderApp(`/edges/${EDGE_ID}`);
+    expect(await screen.findByText("Checking which listeners are assigned to this edge…", undefined, T)).toBeInTheDocument();
+    expect(screen.queryByText(/No listener is assigned to this edge/)).toBeNull();
+    resolveListeners(page([]));
+    expect(await screen.findByText(/No listener is assigned to this edge, so it answers no queries/, undefined, T)).toBeInTheDocument();
+    view.unmount();
+    networkCore({}, [{ method: "GET", path: "/listeners", body: () => reply(500, { error: { code: "internal", message: "boom" } }) }]);
+    renderApp(`/edges/${EDGE_ID}`);
+    expect(await screen.findByText("Which listeners are assigned to this edge is not known: the listeners could not be read.", undefined, T)).toBeInTheDocument();
+    expect(screen.queryByText(/No listener is assigned to this edge/)).toBeNull();
+  });
+
   it("lists the interfaces the edge reports, with each one's link, kind and addresses, and how current the report is (#7)", async () => {
     const interfaces = {
       state: "ok",

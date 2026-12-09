@@ -180,9 +180,9 @@ function Attention({ status: s }: { status: EdgeStatusView }) {
 }
 
 /** The listeners assigned to this edge, each with what the edge reports about it. */
-function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeStatusView | undefined; listeners: ListenerDef[] }) {
+function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeStatusView | undefined; listeners: { data: ListenerDef[] | undefined; error: unknown } }) {
   const id = edge.id ?? "";
-  const mine = listeners.filter((l) => (l.edges ?? []).includes(id));
+  const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
   const rollout = configRollout({ edges: [edge], statuses: new Map(status ? [[id, status]] : []), loading: false, unread: [], error: null })[0];
   const add = (
     <Button asChild variant="outline" size="sm">
@@ -193,7 +193,13 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
   );
   return (
     <Panel title="Listeners" description="The addresses on which this edge answers DNS queries, and whether it opened each." actions={add}>
-      {mine.length === 0 ? (
+      {listeners.data === undefined ? (
+        listeners.error ? (
+          <p className="text-small text-attention-foreground">Which listeners are assigned to this edge is not known: the listeners could not be read.</p>
+        ) : (
+          <p className="text-small text-muted-foreground">Checking which listeners are assigned to this edge…</p>
+        )
+      ) : mine.length === 0 ? (
         <p className="text-body text-muted-foreground">
           No listener is assigned to this edge, so it answers no queries. Assign one on its page under{" "}
           <Link to="/listeners" className="underline underline-offset-2">
@@ -311,7 +317,7 @@ function Overview({ edge, status: s, listeners }: Readonly<{ edge: EdgeView; sta
           />
         </Panel>
       </div>
-      <Listeners edge={edge} status={s} listeners={listeners.data ?? []} />
+      <Listeners edge={edge} status={s} listeners={listeners} />
       <InterfaceInventory status={s} edge={edge} listeners={listeners} />
       <Panel title="Published and applied" description="Each version core published to this edge, and whether the edge reports running it.">
         <EdgeRolloutList edges={versions} label="Versions core published to this edge" empty="Core has not published anything to this edge yet." />

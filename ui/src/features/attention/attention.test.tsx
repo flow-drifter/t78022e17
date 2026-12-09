@@ -133,7 +133,10 @@ describe("the edges as a source", () => {
     await waitFor(() => expect(needs).toHaveTextContent("Could not check: conditions on their way to an alert. Items from there may be missing."), T);
     expect(needs).toHaveTextContent("Nothing found in what could be checked.");
     expect(needs).not.toHaveTextContent("Nothing needs your attention");
-    expect(await screen.findByRole("button", { name: "What needs attention is not known" }, T)).toBeInTheDocument();
+    const button = await screen.findByRole("button", { name: "What needs attention is not known" }, T);
+    // Its icon is the "?" its text says, never the all-clear check (#149).
+    expect(button.querySelector("svg")?.getAttribute("class")).toMatch(/lucide-circle-(help|question)/);
+    expect(button.querySelector("svg")?.getAttribute("class")).not.toMatch(/circle-check/);
   });
 });
 

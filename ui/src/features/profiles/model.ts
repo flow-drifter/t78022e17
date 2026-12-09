@@ -394,6 +394,7 @@ export function valueWords(path: string, v: ProfileValues): string {
   const value = valueAt(v, path);
   const say = SAY[path];
   if (path === "traffic_alerts.lookup_providers") return value === null ? "every security lookup provider" : (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "none";
+  if (path === "forward_zones") return (value as string[]).map(escapeControl).join(", ");
   if (path === "admitted_sources") return (value as SourceRef[]).length ? (value as SourceRef[]).map(refWords).join(", ") : "no one";
   if (value === null || value === undefined) return "—";
   if (say) return say(value as never);

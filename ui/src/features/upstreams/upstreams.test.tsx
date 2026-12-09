@@ -2,7 +2,7 @@
 // and forward zones on one page, each saying what uses it; object pages with forms that only show
 // what applies to the protocol; deletes that say what still uses the object instead of asking and
 // then failing. Against core's captured answers, with a little state of its own.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
@@ -106,6 +106,50 @@ describe("the Upstreams page", () => {
     // Three create actions, each named for what it creates.
     for (const name of ["New upstream group", "New upstream", "New forward zone"]) expect(screen.getByRole("link", { name })).toBeInTheDocument();
     expect(screen.getByText(/Core's own lookups .* use the system resolver of core's host/)).toBeInTheDocument();
+  });
+
+  it("says an upstream's groups are being read, or could not be read, never that it is in none (#149)", async () => {
+    const busy = () => reply(503, { error: { code: "busy", message: "core is busy" } });
+    core([{ method: "GET", path: "/upstream-groups", refuses: true, body: busy }]);
+    const shown = renderApp("/upstreams");
+    const upstreams = await screen.findByRole("table", { name: "Upstreams" }, T);
+    const router = within(upstreams).getByRole("link", { name: "Router" }).closest("tr") as HTMLElement;
+    await waitFor(() => expect(router).toHaveTextContent("Not known: part of the configuration could not be read"), T);
+    expect(router).not.toHaveTextContent("In no group");
+    shown.unmount();
+    // While the groups are still being read, it says so.
+    core([{ method: "GET", path: "/upstream-groups", body: () => new Promise(() => undefined) }]);
+    renderApp("/upstreams");
+    const pending = await screen.findByRole("table", { name: "Upstreams" }, T);
+    const row = within(pending).getByRole("link", { name: "Router" }).closest("tr") as HTMLElement;
+    expect(row).toHaveTextContent("Checking…");
+    expect(row).not.toHaveTextContent("In no group");
+  });
+
+  it("keeps groups and profiles with one display name apart (#149)", async () => {
+    const twins = [
+      { id: "home-a", name: "Home", strategy: "failover", upstreams: ["router"] },
+      { id: "home-b", name: "Home", strategy: "failover", upstreams: ["router"] },
+    ];
+    const profiles = [
+      { id: "kids-a", name: "Kids", upstream_group: "home-a" },
+      { id: "kids-b", name: "Kids", upstream_group: "home-b" },
+    ];
+    core([{ method: "GET", path: "/profiles", pure: true, body: () => page(profiles) }], { groups: twins });
+    const errors = vi.spyOn(console, "error");
+    try {
+      const shown = renderApp("/upstreams");
+      const upstreams = await screen.findByRole("table", { name: "Upstreams" }, T);
+      const router = within(upstreams).getByRole("link", { name: "Router" }).closest("tr") as HTMLElement;
+      await waitFor(() => expect(within(router).getAllByRole("link", { name: "Home" }).map((a) => a.getAttribute("href"))).toEqual(["/upstream-groups/home-a", "/upstream-groups/home-b"]), T);
+      shown.unmount();
+      renderApp("/upstreams/router");
+      // Each profile counts once, by its id, though they share a name.
+      await screen.findByText(/send queries to it, for profile Kids, profile Kids\./, undefined, T);
+      expect(errors.mock.calls.flat().join(" ")).not.toMatch(/same key/);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it("the old tab addresses and the bare collections land on the one page", async () => {
@@ -508,7 +552,7 @@ describe("an upstream group", () => {
       const row = (await within(table).findByRole("link", { name: "Spare" }, T)).closest("tr") as HTMLElement;
       // Only once the read has failed does the row say what a failure leaves it saying.
       await waitFor(() => expect(shown.queryClient.getQueryCache().getAll().some((q) => q.state.status === "error")).toBe(true), T);
-      expect(row).toHaveTextContent("Not known yet");
+      expect(row).toHaveTextContent("Not known: part of the configuration could not be read");
       expect(row).not.toHaveTextContent("Not used");
       return shown;
     };

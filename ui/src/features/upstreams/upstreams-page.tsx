@@ -1,7 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { PlusIcon } from "lucide-react";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
-import type { Consumer } from "@/components/patterns/impact";
+import { consumerKey, type Consumer, type Consumers } from "@/components/patterns/impact";
 import { Empty, Explain, PageHeader, Panel } from "@/components/patterns/page";
 import { QueryView } from "@/components/patterns/states";
 import { StatusText } from "@/components/patterns/status";
@@ -12,7 +12,7 @@ import type { ForwardZoneDef, ProfileDef, UpstreamDef, UpstreamGroupDef } from "
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, ZONE_FALLBACK, label } from "@/lib/terms";
 import { ConfigRollout } from "@/features/rollout/rollout";
 import { joinBind } from "@/features/network/addresses";
-import { groupTransport, groupUsers, upstreamUsers, zoneUsers, type GroupNamers } from "@/features/network/references";
+import { groupTransport, groupUsers, readState, upstreamUsers, zoneUsers, type GroupNamers } from "@/features/network/references";
 import { presetRefOf } from "@/features/lists/inherit";
 import type { PresetInfo } from "@/features/lists/live";
 import { PresetLink } from "@/features/presets/preset-link";
@@ -40,6 +40,17 @@ function New({ to, children, size = "sm" }: { size?: "sm" | "default"; to: "/new
   );
 }
 
+/** A cell worked out from lists not all read yet: still being read, or one failed. Never "none". */
+function NotKnown({ state }: { state: Exclude<Consumers["state"], "known"> }) {
+  return state === "loading" ? (
+    <span className="text-small text-muted-foreground">Checking…</span>
+  ) : (
+    <StatusText tone="attention" className="text-small">
+      Not known: part of the configuration could not be read
+    </StatusText>
+  );
+}
+
 function More({ n }: { n: number }) {
   return n > SHOWN ? <span className="text-small text-muted-foreground"> and {n - SHOWN} more</span> : null;
 }
@@ -60,7 +71,7 @@ function Users({ profiles, zones, others = [], none }: { profiles: ProfileDef[];
       </Link>
     )),
     ...others.map((c) => (
-      <Link key={`o:${c.kind}:${c.label}`} to={c.to} params={c.params as never} search={c.search as never} className="hover:underline">
+      <Link key={`o:${consumerKey(c)}`} to={c.to} params={c.params as never} search={c.search as never} className="hover:underline">
         {c.kind === "Lookup provider" ? "lookup provider " : ""}
         <SafeText>{c.kind === "Setting" ? c.label.toLowerCase() : c.label}</SafeText>
       </Link>
@@ -79,7 +90,7 @@ function Users({ profiles, zones, others = [], none }: { profiles: ProfileDef[];
   );
 }
 
-function Groups({ groups, upstreams, profiles, zones, namers, known, presets }: { groups: UpstreamGroupDef[]; upstreams: UpstreamDef[]; profiles: ProfileDef[]; zones: ForwardZoneDef[]; namers: GroupNamers; known: boolean; presets: PresetInfo[] | undefined }) {
+function Groups({ groups, upstreams, profiles, zones, namers, users, presets }: { groups: UpstreamGroupDef[]; upstreams: UpstreamDef[]; profiles: ProfileDef[]; zones: ForwardZoneDef[]; namers: GroupNamers; users: Consumers["state"]; presets: PresetInfo[] | undefined }) {
   const by = new Map(upstreams.map((u) => [u.id ?? "", u]));
   const columns: Column<UpstreamGroupDef>[] = [
     {
@@ -135,10 +146,10 @@ function Groups({ groups, upstreams, profiles, zones, namers, known, presets }: 
       priority: "detail",
       from: "md",
       cell: (g) =>
-        known ? (
+        users === "known" ? (
           <Users profiles={profiles.filter((p) => p.upstream_group === g.id)} zones={zones.filter((z) => z.group === g.id)} others={groupUsers(g.id ?? "", [], [], namers)} none="Not used: no query goes through it" />
         ) : (
-          <span className="text-small text-muted-foreground">Not known yet</span>
+          <NotKnown state={users} />
         ),
     },
     { id: "id", header: "Id", priority: "detail", from: "lg", cell: (g) => <Mono>{g.id}</Mono> },
@@ -166,7 +177,7 @@ const groupName = (groups: UpstreamGroupDef[], id: string) => groups.find((g) =>
  * The upstreams: the admin's own first, then each group's members (built from its preset, read-only),
  * badged with their group. The rows say which groups ask each one, as before.
  */
-function Upstreams({ upstreams, groups, presets }: { upstreams: UpstreamDef[]; groups: UpstreamGroupDef[]; presets: PresetInfo[] | undefined }) {
+function Upstreams({ upstreams, groups, presets }: { upstreams: UpstreamDef[]; groups: { data: UpstreamGroupDef[] | undefined; error: unknown }; presets: PresetInfo[] | undefined }) {
   const rows = [...upstreams.filter((u) => !u.owner), ...upstreams.filter((u) => u.owner)];
   const columns: Column<UpstreamDef>[] = [
     {
@@ -181,7 +192,7 @@ function Upstreams({ upstreams, groups, presets }: { upstreams: UpstreamDef[]; g
           </Link>
           {u.owner ? (
             <Link to="/upstream-groups/$groupId" params={{ groupId: u.owner }} className="inline-flex items-center gap-1 rounded-md border bg-muted px-1.5 py-0.5 text-caption hover:bg-accent" data-slot="owned-badge">
-              <span>From group</span> <SafeText>{groupName(groups, u.owner)}</SafeText>
+              <span>From group</span> <SafeText>{groupName(groups.data ?? [], u.owner)}</SafeText>
             </Link>
           ) : (
             <PresetOf kind="upstream" def={u} presets={presets} />
@@ -194,12 +205,14 @@ function Upstreams({ upstreams, groups, presets }: { upstreams: UpstreamDef[]; g
       header: "In groups",
       priority: "status",
       cell: (u) => {
-        const mine = upstreamUsers(u.id ?? "", groups);
+        const read = readState([groups]);
+        if (read !== "known") return <NotKnown state={read} />;
+        const mine = upstreamUsers(u.id ?? "", groups.data ?? []);
         if (mine.length === 0) return <StatusText tone="neutral">In no group: not asked</StatusText>;
         return (
           <span>
             {mine.slice(0, SHOWN).map((c, i) => (
-              <span key={c.label}>
+              <span key={consumerKey(c)}>
                 {i > 0 && ", "}
                 <Link to="/upstream-groups/$groupId" params={c.params as { groupId: string }} className="hover:underline">
                   <SafeText>{c.label}</SafeText>
@@ -232,7 +245,7 @@ function Upstreams({ upstreams, groups, presets }: { upstreams: UpstreamDef[]; g
   );
 }
 
-function Zones({ zones, groups, profiles, known }: { zones: ForwardZoneDef[]; groups: UpstreamGroupDef[]; profiles: ProfileDef[]; known: boolean }) {
+function Zones({ zones, groups, profiles, users }: { zones: ForwardZoneDef[]; groups: UpstreamGroupDef[]; profiles: ProfileDef[]; users: Consumers["state"] }) {
   const groupName = (id: string | undefined) => groups.find((g) => g.id === id)?.name || id || "";
   const columns: Column<ForwardZoneDef>[] = [
     {
@@ -250,7 +263,7 @@ function Zones({ zones, groups, profiles, known }: { zones: ForwardZoneDef[]; gr
       id: "users",
       header: "Listed by profiles",
       priority: "status",
-      cell: (z) => (known ? <Users profiles={profiles.filter((p) => zoneUsers(z.id ?? "", [p]).length > 0)} none="No profile lists it: it routes nothing" /> : <span className="text-small text-muted-foreground">Not known yet</span>),
+      cell: (z) => (users === "known" ? <Users profiles={profiles.filter((p) => zoneUsers(z.id ?? "", [p]).length > 0)} none="No profile lists it: it routes nothing" /> : <NotKnown state={users} />),
     },
     {
       id: "group",
@@ -298,7 +311,7 @@ export function UpstreamsPage() {
   const resolver = settings.data?.settings.resolver;
   const namers: GroupNamers = { settings: settings.data?.settings, lookupProviders: lookupProviders.data };
   // What uses a group is known once every list that can name one is read: never "Not used" before.
-  const known = profiles.data !== undefined && zones.data !== undefined && settings.data !== undefined && lookupProviders.data !== undefined;
+  const groupUsersRead = readState([profiles, zones, settings, lookupProviders]);
   return (
     <div className="space-y-4">
       <PageHeader
@@ -319,12 +332,12 @@ export function UpstreamsPage() {
         }
       >
         <QueryView query={groups} what="Upstream groups" rows={3}>
-          {(list) => <Groups groups={list} upstreams={upstreams.data ?? []} profiles={profiles.data ?? []} zones={zones.data ?? []} namers={namers} known={known} presets={groupPresets.data} />}
+          {(list) => <Groups groups={list} upstreams={upstreams.data ?? []} profiles={profiles.data ?? []} zones={zones.data ?? []} namers={namers} users={groupUsersRead} presets={groupPresets.data} />}
         </QueryView>
       </Panel>
       <Panel title="Upstreams" description="Single resolvers. One answers queries only through the groups that list it. A group's members, built from its preset, are listed after your own." actions={<New to="/new/upstream">New upstream</New>}>
         <QueryView query={upstreams} what="Upstreams" rows={4}>
-          {(list) => <Upstreams upstreams={list} groups={groups.data ?? []} presets={upstreamPresets.data} />}
+          {(list) => <Upstreams upstreams={list} groups={groups} presets={upstreamPresets.data} />}
         </QueryView>
       </Panel>
       <Panel
@@ -333,7 +346,7 @@ export function UpstreamsPage() {
         actions={<New to="/new/forward-zone">New forward zone</New>}
       >
         <QueryView query={zones} what="Forward zones" rows={2}>
-          {(list) => <Zones zones={list} groups={groups.data ?? []} profiles={profiles.data ?? []} known={profiles.data !== undefined} />}
+          {(list) => <Zones zones={list} groups={groups.data ?? []} profiles={profiles.data ?? []} users={readState([profiles])} />}
         </QueryView>
       </Panel>
       <Explain>

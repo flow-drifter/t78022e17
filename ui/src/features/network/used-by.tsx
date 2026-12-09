@@ -1,13 +1,11 @@
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { Trash2Icon } from "lucide-react";
-import { ConfirmImpact, type Consumer, type Consumers } from "@/components/patterns/impact";
+import { ConfirmImpact, consumerKey, type Consumer, type Consumers } from "@/components/patterns/impact";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { SafeText } from "@/components/patterns/text";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-
-const consumerKey = (c: Consumer) => `${c.kind}:${c.to ?? ""}:${c.params ? Object.values(c.params).join("/") : ""}:${c.label}`;
 
 function ConsumerLine({ c }: { c: Consumer }) {
   return (

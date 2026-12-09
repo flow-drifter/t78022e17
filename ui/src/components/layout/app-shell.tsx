@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
-import { CircleAlertIcon, CircleCheckIcon, LoaderIcon, MenuIcon, MonitorIcon, MoonIcon, RefreshCwIcon, SunIcon, TriangleAlertIcon, WifiIcon, WifiOffIcon } from "lucide-react";
+import { CircleAlertIcon, CircleCheckIcon, CircleHelpIcon, LoaderIcon, MenuIcon, MonitorIcon, MoonIcon, RefreshCwIcon, SunIcon, TriangleAlertIcon, WifiIcon, WifiOffIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -158,7 +158,8 @@ function AttentionButton({ items, state, openAlerts, openAlertsAtLeast, watched,
         ? `No alert is open; ${watching === 1 ? "1 condition is" : `${watching} conditions are`} being watched`
         : "Nothing needs attention"
       : `${n} ${n === 1 ? "item needs" : "items need"} attention`;
-  const Icon = n === 0 && watching === 0 ? CircleCheckIcon : critical ? CircleAlertIcon : TriangleAlertIcon;
+  // Not known with nothing found yet is "?", as its text says: never the all-clear check.
+  const Icon = n === 0 && !state.complete ? CircleHelpIcon : n === 0 && watching === 0 ? CircleCheckIcon : critical ? CircleAlertIcon : TriangleAlertIcon;
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
