@@ -133,8 +133,8 @@ pub trait SpoolEnv: Send + Sync {
     fn disk_delta(&self, _loc: Loc, _delta: i64) {}
     /// The spool is evicting at `loc` (true) or no longer is (false): `spool_evicting`.
     fn evicting(&self, _loc: Loc, _on: bool) {}
-    /// Why the last write went to `data_dir` although the SSD passes (`floor`, `write_error`), or
-    /// `None` when it didn't: `spool_off_ssd`.
+    /// Why the last write went to `data_dir` although the SSD passes (`no_room`, `write_error`),
+    /// or `None` when it reached the SSD: `spool_off_ssd`.
     fn spool_off_ssd(&self, _reason: Option<&'static str>) {}
 }
 
@@ -406,8 +406,14 @@ impl Spool {
             let mut off = None;
             if let Some(ssd) = dirs.ssd.as_ref() {
                 match self.append_member(Loc::Ssd, ssd, class, &entries[start..], env, limits, header) {
-                    Ok(Some(n)) => done = Some(n),
-                    Ok(None) => off = Some("floor"),
+                    Ok(Some((n, wrote))) => {
+                        done = Some(n);
+                        // Only records that reached the SSD say it takes them again.
+                        if wrote {
+                            env.spool_off_ssd(None);
+                        }
+                    }
+                    Ok(None) => off = Some("no_room"),
                     Err(e) => {
                         tracing::warn!(
                             "spool write on the SSD failed, using data_dir: {}",
@@ -418,22 +424,27 @@ impl Spool {
                     }
                 }
             }
-            env.spool_off_ssd(off);
             let n = match done {
                 Some(n) => n,
-                None => self
-                    .append_member(
-                        Loc::DataDir,
-                        &dirs.data,
-                        class,
-                        &entries[start..],
-                        env,
-                        limits,
-                        header,
-                    )?
-                    .ok_or_else(|| {
-                        io::Error::other("no room in the spool: data_dir is down to its free-space floor")
-                    })?,
+                None => {
+                    let (n, wrote) = self
+                        .append_member(
+                            Loc::DataDir,
+                            &dirs.data,
+                            class,
+                            &entries[start..],
+                            env,
+                            limits,
+                            header,
+                        )?
+                        .ok_or_else(|| {
+                            io::Error::other("no room in the spool: data_dir is down to its free-space floor")
+                        })?;
+                    if wrote && off.is_some() {
+                        env.spool_off_ssd(off);
+                    }
+                    n
+                }
             };
             if n == 0 {
                 return Err(io::Error::other("spool append made no progress"));
@@ -444,7 +455,9 @@ impl Spool {
     }
 
     /// Writes one member with as many leading entries as fit [`MEMBER_RAW`] and the segment's
-    /// raw budget. Returns how many entries it wrote, or `None` when `loc` has no room (a floor).
+    /// raw budget. Returns how many entries it took and whether it wrote any (entries that are
+    /// only optional supplements may be left out), or `None` when `loc` has no room (a floor or
+    /// a cap with nothing left to evict).
     #[expect(
         clippy::too_many_arguments,
         reason = "one member append: where, what and the limits, all borrowed from the caller"
@@ -458,7 +471,7 @@ impl Spool {
         env: &dyn SpoolEnv,
         limits: &Limits,
         header: &HeaderGen,
-    ) -> io::Result<Option<usize>> {
+    ) -> io::Result<Option<(usize, bool)>> {
         // Build the member against the open segment's answer set, then make room. Eviction may
         // take that very segment (it can be the oldest bulk one); the member is then rebuilt for
         // the new segment, so every answer stays in the segment of the records referencing it.
@@ -482,7 +495,7 @@ impl Spool {
             };
             let m = build_member(&seg.answers, entries, header, room, available)?;
             if m.records == 0 {
-                return Ok(Some(m.taken));
+                return Ok(Some((m.taken, false)));
             }
             if !self.make_room(loc, m.bytes.len() as u64, env, cap, space) {
                 return Ok(None);
@@ -562,7 +575,7 @@ impl Spool {
                 meta.answers.clear();
             }
         }
-        Ok(Some(m.taken))
+        Ok(Some((m.taken, true)))
     }
 
     fn write_member(&mut self, f: &mut std::fs::File, member: &[u8]) -> io::Result<()> {
@@ -1563,7 +1576,7 @@ pub(crate) mod tests {
                 .iter()
                 .any(|k| k.loc == Loc::DataDir && k.class == Class::Security)
         );
-        assert_eq!(*env.off.lock().unwrap(), Some("floor"));
+        assert_eq!(*env.off.lock().unwrap(), Some("no_room"));
         // Room again: the next write reaches the SSD and says so.
         *env.space.lock().unwrap() = Some(SsdSpace {
             avail: 100 << 30,

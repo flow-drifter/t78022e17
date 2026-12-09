@@ -396,7 +396,7 @@ export const EDGE_CONDITION: Terms = {
   firmware_check_failed: { label: "The self-check after a firmware change failed", help: "The edge keeps running; what the new firmware changed may have broken part of its setup." },
   secrets_unavailable: { label: "The edge cannot use its secrets", help: "Its lookup providers keep the secret values they had. One that has none makes no calls until the edge can open what core sends it." },
   diag_off_ssd: { label: "Diagnostics cannot be written to the SSD", help: "Filtering continues. The edge's diagnostics go to the gateway's own storage instead, which wears it." },
-  spool_off_ssd: { label: "Waiting log records cannot be written to the SSD", help: "Filtering continues and no record is lost. The records go to the gateway's own storage instead, which wears it." },
+  spool_off_ssd: { label: "Waiting log records cannot be written to the SSD", help: "Filtering continues. The records go to the gateway's own storage instead, which wears it." },
   oom_killed: { label: "The edge was killed for lack of memory", help: "It answered nothing until it restarted. After three such kills during the same configuration and bundle versions it stops trying them and keeps filtering with what it ran before." },
 };
 

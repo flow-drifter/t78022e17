@@ -180,7 +180,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
         "spool_off_ssd" => format!(
             "its log spool writes records to the gateway's own storage instead of its SSD ({})",
             match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
-                Some("floor") => "the SSD is down to its free-space floor",
+                Some("no_room") => "there is no room for them on the SSD",
                 _ => "writes to the SSD fail",
             }
         ),

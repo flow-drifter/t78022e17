@@ -96,7 +96,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   },
   edge_spool_off_ssd: {
     effect: "The edge's SSD works, but the log records it holds for core go to the gateway's own storage instead, which wears it.",
-    next: "If the reason is the free-space floor, free space on the SSD or move other data off it.",
+    next: "If there is no room on the SSD, free space there or move other data off it.",
   },
   edge_secrets_unavailable: {
     effect: "The edge cannot open the secrets core sent it. Its lookup providers keep the values they had; one that has none makes no calls.",

@@ -790,24 +790,31 @@ impl Storage {
     /// The heartbeat's `disk` block.
     pub fn disk_snapshot(&self) -> Disk {
         let counted = self.disk.counted.load(Relaxed);
+        let parts = self
+            .ssd
+            .as_ref()
+            .filter(|_| counted)
+            .map(|_| self.disk.ssd_parts());
         Disk {
             data_dir: Some(DiskUse {
                 used: counted.then(|| self.disk.get(Loc::DataDir)),
                 ..fs_use(&self.data.root)
             }),
             ssd_dir: self.ssd.as_ref().map(|s| DiskUse {
-                used: counted.then(|| self.disk.get(Loc::Ssd)),
+                // The parts' sum, from the same reading as `ssd_parts`.
+                used: parts.map(|p| {
+                    p.bundles
+                        .saturating_add(p.spool)
+                        .saturating_add(p.verdicts)
+                        .saturating_add(p.logs)
+                }),
                 ..if self.ssd_passing() {
                     fs_use(&s.root)
                 } else {
                     DiskUse::default()
                 }
             }),
-            ssd_parts: self
-                .ssd
-                .as_ref()
-                .filter(|_| counted)
-                .map(|_| self.disk.ssd_parts()),
+            ssd_parts: parts,
         }
     }
 
@@ -1490,11 +1497,11 @@ mod tests {
                 .find(|c| c.kind == condition_kind::SPOOL_OFF_SSD)
                 .map(|c| c.detail.unwrap()["reason"].as_str().unwrap().to_owned())
         };
-        s.spool_off_ssd(Some("floor"));
+        s.spool_off_ssd(Some("no_room"));
         assert_eq!(reason(&conds), None, "not before the SSD passes");
         s.apply(SsdState::Passing);
-        s.spool_off_ssd(Some("floor"));
-        assert_eq!(reason(&conds).as_deref(), Some("floor"));
+        s.spool_off_ssd(Some("no_room"));
+        assert_eq!(reason(&conds).as_deref(), Some("no_room"));
         s.spool_off_ssd(None);
         assert_eq!(reason(&conds), None);
         s.spool_off_ssd(Some("write_error"));
