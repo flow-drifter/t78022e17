@@ -2852,17 +2852,24 @@ async fn signed_answers_through_aliases_are_judged_part_by_part() {
             "gone.test",
             "secure",
         ),
-        // hickory 0.26.4's NSEC check of a wildcard expanded one label below its parent wants an
-        // NSEC covering the wildcard itself, which exists, so the CNAME fails closed (Bogus,
-        // EDE 6), as any such expansion does without a CNAME.
+        // Issue #205: proved by its closest encloser where hickory 0.26.4 can't.
         (
-            "a wildcard expanded one label down (hickory: fails closed)",
+            "a wildcard expanded one label down",
             "x.wild.test",
             "A",
             "NXDOMAIN",
             1,
             "gone.test",
-            "bogus",
+            "secure",
+        ),
+        (
+            "a CNAME question a wildcard one label up answers",
+            "x.wild.test",
+            "CNAME",
+            "data",
+            0,
+            "x.wild.test",
+            "secure",
         ),
         (
             "a CNAME question",
@@ -3000,7 +3007,7 @@ async fn signed_answers_through_aliases_are_judged_part_by_part() {
 /// NSEC records taken out, their signatures taken out, the whole authority section taken out,
 /// or an NSEC that claims the type exists, it is never Secure (each was Secure before: hickory
 /// checked the target's NSEC records against the question's name, and the verdict ignored the
-/// authority section beside answers).
+/// authority section beside answers). Nor is a wildcard expansion without its NSEC (issue #205).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tampered_denials_behind_a_cname_are_never_secure() {
     use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC};
@@ -3028,6 +3035,9 @@ async fn tampered_denials_behind_a_cname_are_never_secure() {
             r.data = RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(n.next_domain_name().clone(), types)));
         }
     }
+    // Issue #205: a wildcard expansion one label down without its NSEC proof.
+    let mut no_wildcard_proof = w.answer_message(&name("x.wild.test."), RecordType::CNAME);
+    no_wildcard_proof.authorities.retain(|r| !is_nsec(r));
     let cases = [
         ("NSEC records taken out", "alias-nx.test", "A", no_nsec),
         ("NSEC signatures taken out", "alias-nx.test", "A", unsigned_nsec),
@@ -3042,6 +3052,12 @@ async fn tampered_denials_behind_a_cname_are_never_secure() {
             "alias-www.test",
             "AAAA",
             claims_type,
+        ),
+        (
+            "a wildcard expansion's NSEC taken out",
+            "x.wild.test",
+            "CNAME",
+            no_wildcard_proof,
         ),
     ];
     let mut lines = Vec::new();
@@ -3067,7 +3083,12 @@ async fn tampered_denials_behind_a_cname_are_never_secure() {
 async fn fallback_answers_through_aliases_are_judged_part_by_part() {
     let s = Setup::new(None).await;
     let mut lines = Vec::new();
-    for qname in ["alias-nx.test", "alias-unsigned.test", "a.b.wild.test"] {
+    for qname in [
+        "alias-nx.test",
+        "alias-unsigned.test",
+        "a.b.wild.test",
+        "x.wild.test",
+    ] {
         lines.push(s.q(
             qname,
             "A",
@@ -3084,6 +3105,7 @@ async fn fallback_answers_through_aliases_are_judged_part_by_part() {
         ("alias-nx.test", "secure"),
         ("alias-unsigned.test", "insecure"),
         ("a.b.wild.test", "secure"),
+        ("x.wild.test", "secure"),
     ] {
         let r = s.results(qname).await;
         assert_eq!(r.len(), 1, "{qname}: {r:?}");
@@ -3166,14 +3188,26 @@ async fn the_deciding_part_names_the_failure() {
 }
 
 /// Issue #138 item 76: an EDE's timing comes from the deciding part's signatures only.
-/// `x.wp.test.` is a wildcard expanded one label below its parent (hickory 0.26.4 can't prove
-/// it: Bogus, EDE 6) to `gone.past.test.`, whose data signatures expired an hour ago. The
-/// wildcard decides either way; the target's expired signatures never turn its EDE into 7.
+/// `x.wp.test.` is a wildcard expanded one label below its parent (Secure since issue #205) to
+/// `gone.past.test.`, whose data signatures expired an hour ago. With the wildcard's NSEC taken
+/// out, the wildcard decides either way (NSEC Missing, 12); the target's expired signatures
+/// never turn its EDE into 7.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ede_is_timed_by_the_deciding_parts_signatures() {
+    use hickory_proto::dnssec::rdata::DNSSECRData;
     let s = Setup::new(None).await;
-    let wire = s.world.answer(&name("x.wp.test."), RecordType::A);
-    let (a, id) = s.answer(&wire);
+    let mut m = s.world.answer_message(&name("x.wp.test."), RecordType::A);
+    let past = name("past.test.");
+    let before = m.authorities.len();
+    m.authorities.retain(|r| {
+        let nsec = match &r.data {
+            RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().type_covered == RecordType::NSEC,
+            _ => r.record_type() == RecordType::NSEC,
+        };
+        !nsec || past.zone_of(&r.name)
+    });
+    assert!(m.authorities.len() < before, "the wildcard's NSEC: {m:?}");
+    let (a, id) = s.answer(&m.to_vec().unwrap());
     let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
     let q = |at: Timestamp| {
         s.q(
@@ -3192,7 +3226,7 @@ async fn an_ede_is_timed_by_the_deciding_parts_signatures() {
     assert_eq!(r.len(), 2, "{r:?}");
     for (outcome, detail) in &r {
         assert_eq!(outcome, "bogus", "{r:?}");
-        assert_eq!(detail["ede"], json!(6), "the wildcard's own EDE: {r:?}");
+        assert_eq!(detail["ede"], json!(12), "the wildcard's own EDE: {r:?}");
         assert_ne!(detail["zone"], json!("past.test"), "{r:?}");
     }
 }

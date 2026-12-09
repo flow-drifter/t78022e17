@@ -42,6 +42,10 @@
 //!   response's time (a logged answer's `received_at`, a fallback answer's arrival). NXDOMAIN
 //!   beside data of the question's type, or a CNAME with more than one target, is never Secure;
 //!   a loop or more than [`MAX_ALIAS_HOPS`] CNAMEs is Indeterminate.
+//! - **Wildcard expansions** (issue #205): hickory 0.26.4 judges an answer expanded from a
+//!   wildcard one label below its parent Bogus. Where it does, a positive answer whose every
+//!   expansion has RFC 4035 §5.3.4's closest-encloser proof among the NSEC records hickory
+//!   verified is judged by its records' signatures instead ([`with_expansions_proved`]).
 //! - Trust anchors: hickory's built-in root KSKs (tests inject their own); its work limits
 //!   (KeyTrap, NSEC3 iterations) stay at their defaults.
 
@@ -1083,6 +1087,83 @@ fn outcome_of(result: &Result<DnsResponse, NetError>) -> (Option<Outcome>, Optio
     }
 }
 
+/// hickory's result with its NSEC error lifted from a positive answer whose every wildcard
+/// expansion this proves itself (issue #205): hickory 0.26.4 wants an NSEC covering the wildcard
+/// of the closest encloser it derives, which for a name one label below the wildcard's parent is
+/// the source of synthesis itself, so such an answer is always Bogus. The verdict is then read
+/// from the records' own proofs, hickory's signature checks.
+fn with_expansions_proved(result: Result<DnsResponse, NetError>) -> Result<DnsResponse, NetError> {
+    match result {
+        Err(NetError::Dns(DnsError::Nsec {
+            response,
+            proof: Proof::Bogus,
+            ..
+        })) if expansions_proved(&response) => Ok(*response),
+        r => r,
+    }
+}
+
+/// Whether `m` is a NOERROR answer with at least one RRset hickory verified through a wildcard
+/// signature, each proved by RFC 4035 §5.3.4 from the NSEC records hickory verified: an NSEC
+/// the signer's zone signed covers the expanded name, and the closest encloser it proves is the
+/// wildcard's parent (the signature's labels), so no closer name exists.
+fn expansions_proved(m: &Message) -> bool {
+    use hickory_net::proto::dnssec::rdata::NSEC;
+    if m.metadata.response_code != ResponseCode::NoError
+        || m.authorities.iter().any(|r| r.record_type() == RecordType::NSEC3)
+    {
+        return false;
+    }
+    let nsecs: Vec<(&Name, &NSEC)> = m
+        .authorities
+        .iter()
+        .filter(|r| r.proof == Proof::Secure)
+        .filter_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::NSEC(n)) => Some((&r.name, n)),
+            _ => None,
+        })
+        .collect();
+    // Labels shared from the root, as RFC 4034 §6.1 orders them.
+    let common = |a: &Name, b: &Name| {
+        a.iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
+            .count()
+    };
+    let proved = |owner: &Name, sig: &RRSIG| {
+        let (labels, signer) = (usize::from(sig.input().num_labels), &sig.input().signer_name);
+        signer.zone_of(&owner.trim_to(labels))
+            && nsecs.iter().any(|(o, n)| {
+                let next = n.next_domain_name();
+                let covers = owner > *o && (owner < next || (next <= *o && next.zone_of(owner)));
+                // Signed by the wildcard's own zone: a child zone can't deny names of its parent.
+                let by_signer = m.authorities.iter().any(|s| {
+                    s.proof == Proof::Secure
+                        && s.name == **o
+                        && matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g))
+                            if g.input().type_covered == RecordType::NSEC && g.input().signer_name == *signer)
+                });
+                by_signer
+                    && covers
+                    && !(n.is_ancestor_delegation() && o.zone_of(owner))
+                    && common(owner, o).max(common(owner, next)) == labels
+            })
+    };
+    let mut expansions = m
+        .answers
+        .iter()
+        .filter(|r| r.proof == Proof::Secure)
+        .filter_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().num_labels < r.name.num_labels() => {
+                Some((&r.name, g))
+            }
+            _ => None,
+        })
+        .peekable();
+    expansions.peek().is_some() && expansions.all(|(owner, sig)| proved(owner, sig))
+}
+
 /// The most CNAMEs a chain is followed through.
 pub const MAX_ALIAS_HOPS: usize = 16;
 
@@ -1675,7 +1756,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                     .unwrap_or_default()
             };
             let sigs_seen = || trace.lock().map(|t| t.rrsigs.len()).unwrap_or(0);
-            let whole = fresh().lookup(query.clone(), opts).first_answer().await;
+            let whole = with_expansions_proved(fresh().lookup(query.clone(), opts).first_answer().await);
             let fetched = match &logged_msg {
                 Some(_) => None,
                 None => trace.lock().ok().and_then(|t| t.original.clone()),
@@ -1711,7 +1792,9 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                         if let Ok(mut g) = part.lock() {
                             *g = Some(p);
                         }
-                        results.push(fresh().lookup(q, opts).first_answer().await);
+                        results.push(with_expansions_proved(
+                            fresh().lookup(q, opts).first_answer().await,
+                        ));
                         diags.push(Diag {
                             kinds: kinds(),
                             message,
@@ -2156,6 +2239,68 @@ mod tests {
         m.authorities = vec![soa("unsigned.test.")];
         assert_eq!(authority_for(&m, &n("gone.unsigned.test."), true).len(), 1);
         assert!(authority_for(&m, &n("gone.test."), true).is_empty());
+    }
+
+    /// Issue #205: a wildcard expansion is proved when a verified NSEC signed by the signer's
+    /// zone covers the expanded name and proves the wildcard's parent its closest encloser, at
+    /// any depth below it; never without that NSEC, with one hickory didn't verify, with one
+    /// another zone signed, or with one proving a closer name exists.
+    #[test]
+    fn wildcard_expansions_are_proved_by_their_closest_encloser() {
+        let secure = |mut r: Record| {
+            r.proof = Proof::Secure;
+            r
+        };
+        let answer = |owner: &str, labels: u8, proof: Vec<Record>| {
+            let (_, mut m) = msg(
+                owner,
+                RecordType::CNAME,
+                ResponseCode::NoError,
+                vec![
+                    secure(cname(owner, "gone.test.")),
+                    secure(sig(owner, RecordType::CNAME, "test.", labels)),
+                ],
+            );
+            m.authorities = proof;
+            m
+        };
+        let proof = |owner: &str, next: &str, signer: &str| {
+            vec![
+                secure(nsec(owner, next)),
+                secure(sig(owner, RecordType::NSEC, signer, 3)),
+            ]
+        };
+        let wild = || proof("*.wild.test.", "www.test.", "test.");
+        assert!(expansions_proved(&answer("x.wild.test.", 2, wild())));
+        assert!(expansions_proved(&answer("a.b.wild.test.", 2, wild())));
+        assert!(!expansions_proved(&answer("x.wild.test.", 2, vec![])));
+        assert!(!expansions_proved(&answer(
+            "x.wild.test.",
+            2,
+            vec![
+                nsec("*.wild.test.", "www.test."),
+                sig("*.wild.test.", RecordType::NSEC, "test.", 3)
+            ]
+        )));
+        // A child zone's NSEC never denies its parent's names.
+        assert!(!expansions_proved(&answer(
+            "x.wild.test.",
+            2,
+            proof("evil.wild.test.", "z.wild.test.", "evil.wild.test.")
+        )));
+        // b.wild.test. exists: *.wild.test. can't synthesise a.b.wild.test.
+        assert!(!expansions_proved(&answer(
+            "a.b.wild.test.",
+            2,
+            proof("b.wild.test.", "www.test.", "test.")
+        )));
+        // wild.test. exists: *.test. can't synthesise x.wild.test.
+        assert!(!expansions_proved(&answer("x.wild.test.", 1, wild())));
+        // A NXDOMAIN, or an answer not expanded from a wildcard, isn't lifted.
+        let mut nx = answer("x.wild.test.", 2, wild());
+        nx.metadata.response_code = ResponseCode::NXDomain;
+        assert!(!expansions_proved(&nx));
+        assert!(!expansions_proved(&answer("x.wild.test.", 3, wild())));
     }
 
     fn judged(proofs: &[Proof]) -> Result<DnsResponse, NetError> {
