@@ -7,6 +7,8 @@
 //!   arm-cold-probe <keys_scale1> <keys_old> <work_dir> [--inpage-rounds N] [--cold-rounds N]
 //!   compaction-ssd <history_json> <feeds_dir> <ssd_dir> [--block-dev DEV] [--write-ssd 0|1]
 //!   ip-deltas <ip_feeds_dir> [--rounds N]
+//!   physical-writes <history_json> <revisions_dir> <root> [--tier hot|cold] [--layout split|fixedN]
+//!     [--budget-mib N] [--overlay exact|slot] [--codec front|legacy] [--block-dev DEV] [--revisions N]
 //!   rich-rules <adguard_filter> <psl_path> <keys_old_raw> [--rounds N]
 
 #![allow(
@@ -40,16 +42,20 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use picket_bundle::alloc::{Allowance, range_ops_bytes};
 use picket_bundle::checksum::SetChecksum;
-use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules};
+use picket_bundle::compile::{
+    BuildOptions, CompileOptions, PartOf, build, compile_rules, place_and_prune, segment_hints,
+};
 use picket_bundle::delta::candidate::{self, write_key_delta};
 use picket_bundle::delta::{
     DeltaHeader, DeltaInput, KeyOp, MAX_OPS, RangeDelta, RangeOp, read_range_input,
     write_range_delta,
 };
 use picket_bundle::hash::{KeyHash, bundle_hash_seed};
-use picket_bundle::head::{COLD_BF8, COLD_IDX, COLD_PAGES, DeltaRef, PartKind, RICH};
+use picket_bundle::head::{
+    COLD_BF8, COLD_IDX, COLD_PAGES, DeltaRef, Head, Hint, PATTERNS, PartKind, RICH, ShardRef,
+};
 use picket_bundle::ips::{IpShardId, Run};
-use picket_bundle::overrides::OverridesPart;
+use picket_bundle::overrides::{OverridesPart, OverridesRef, overrides_of};
 use picket_bundle::overlay::{MAX_OVERLAY_ENTRIES, table_bytes};
 use picket_bundle::page::front::{Directory, find as front_find};
 use picket_bundle::page::{
@@ -59,10 +65,16 @@ use picket_bundle::page::{
 use picket_bundle::reader::{ColdBaseBlobs, ColdProbe, ColdShard};
 use picket_bundle::rich::RichSegment;
 use picket_bundle::runs::diff_runs;
-use picket_bundle::shard_dir::{Histogram, ShardDir, plan as plan_shards};
+use picket_bundle::patterns::PatternInput;
+use picket_bundle::rich::RichBuilder;
+use picket_bundle::shard_dir::{Histogram, ShardDir, ShardEntry, plan as plan_shards};
 use picket_bundle::value::Value;
-use picket_bundle::writer::{ColdBaseWriter, DeltaTarget, KeyChange, key_delta, shard_of as dir_shard_of};
+use picket_bundle::writer::{
+    Blob, ColdBaseWriter, DeltaTarget, HotBaseWriter, KeyChange, key_delta, segments,
+    shard_of as dir_shard_of,
+};
 use picket_rules::Flags;
+use picket_rules::compile::Part;
 use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines, parse_rfc3339};
 use picket_rules::matcher::BundlePurpose;
 use picket_rules::psl::PublicSuffixList;
@@ -3210,15 +3222,788 @@ fn rich_rules_cmd(args: &[String]) {
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
 }
 
+// ============================================================================
+// Subcommand: physical-writes (#118)
+// ============================================================================
+//
+// Replays a feed's revisions through core's compiler and compaction rules and writes every file
+// the edge keeps for one bundle, as the edge writes it, so the block device's own counters (journal
+// included) can be read around the run. One configuration per run; `run_physical_writes.sh` gives
+// each run a fresh ext4 image on a loop device and reads the device's counters after unmounting it.
+
+/// Production's default `max_shard_keys` (`BundleDef::default`, `BuildOptions::new`).
+const PW_MAX_SHARD_KEYS: u64 = 1_000_000;
+/// Core's age backstop: a base older than this is rebuilt.
+const PW_AGE_S: i64 = 30 * 86_400;
+/// Core's chain backstop: a shard with this many deltas is rebuilt.
+const PW_CHAIN: u64 = 1000;
+
+/// One revision as core's compiler places it: keys by part, and the head's other objects.
+struct PwRevision {
+    hot: BTreeMap<String, Value>,
+    cold: BTreeMap<String, Value>,
+    patterns: Blob,
+    rich: Blob,
+    segment_hints: BTreeMap<String, Hint>,
+    overrides: Option<(Blob, OverridesRef)>,
+    answers_digest: String,
+    has_answers: bool,
+}
+
+/// Core's compile of one revision (`compile.rs` `build`, without writing the shards): parse,
+/// compile, place by the feed's tier and prune, then the segments and `overrides.bin`.
+fn pw_compile(text: &[u8], date: &str, cold_tier: bool, seed: u64) -> PwRevision {
+    let cfg = ParseConfig::new(Format::Adblock, DomainsAs::Exact, parse_rfc3339(date).unwrap());
+    let mut rules = Vec::new();
+    parse_lines(text, &cfg, |e| rules.push(e.rule)).unwrap();
+    let c = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, None));
+    assert!(c.ip_rules.is_empty(), "the replay writes no IP shards");
+    let cold_part = |_: &str, _: Flags| Part::Cold;
+    let part_of: Option<PartOf<'_>> = if cold_tier { Some(&cold_part) } else { None };
+    let (placed, _) = place_and_prune(&c.keys, part_of, true);
+    let mut rich = RichBuilder::new();
+    rich.set_entities(c.entities.clone());
+    let mut hot = BTreeMap::new();
+    let mut cold = BTreeMap::new();
+    for (k, (part, v)) in placed {
+        let value = if v.rich.is_empty() {
+            Value::flags_only(v.flags)
+        } else {
+            Value::new(v.flags | Flags::HAS_RICH, rich.set(&v.rich))
+        };
+        match part {
+            Part::Hot => hot.insert(k, value),
+            Part::Cold => cold.insert(k, value),
+        };
+    }
+    let inputs: Vec<PatternInput> = c
+        .patterns
+        .iter()
+        .map(|p| PatternInput {
+            rich_set: p.spec.rich.as_ref().map(|r| rich.set(std::slice::from_ref(r))),
+            spec: p.spec.clone(),
+            admit: p.admit,
+        })
+        .collect();
+    let seg = segments(&inputs, c.pattern_budget, &rich).unwrap();
+    let keys: BTreeMap<&str, Value> = hot
+        .iter()
+        .chain(cold.iter())
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    let ov = overrides_of(
+        BundlePurpose::Block,
+        seed,
+        &rich,
+        keys.iter().map(|(k, v)| (k.as_bytes(), *v)),
+        &inputs,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    PwRevision {
+        segment_hints: segment_hints(&seg.patterns.bytes, &seg.rich.bytes).unwrap(),
+        patterns: seg.patterns,
+        rich: seg.rich,
+        overrides: ov.file,
+        answers_digest: ov.answers_digest,
+        has_answers: ov.has_answers,
+        hot,
+        cold,
+    }
+}
+
+/// The files the run has written, by path under its root, and the bytes written of each kind.
+struct PwDisk {
+    root: PathBuf,
+    present: BTreeSet<String>,
+    written: BTreeMap<&'static str, (u64, u64)>,
+    deletes: u64,
+}
+
+impl PwDisk {
+    /// Writes a file as the edge does (tmp → fsync → rename → directory fsync), unless the edge
+    /// already has it: every file but `active.json` is named by its content.
+    fn put(&mut self, kind: &'static str, rel: String, bytes: &[u8]) {
+        if rel != "active.json" && self.present.contains(&rel) {
+            return;
+        }
+        let path = self.root.join(&rel);
+        let (dir, name) = (
+            path.parent().unwrap(),
+            path.file_name().unwrap().to_str().unwrap(),
+        );
+        atomic_write_synced(dir, name, bytes);
+        self.present.insert(rel);
+        let e = self.written.entry(kind).or_default();
+        e.0 += bytes.len() as u64;
+        e.1 += 1;
+    }
+
+    /// The edge's garbage collection: after an activation, files neither the active nor the
+    /// previous head uses are deleted.
+    fn gc(&mut self, keep: &BTreeSet<String>) {
+        let gone: Vec<String> = self
+            .present
+            .iter()
+            .filter(|p| *p != "active.json" && !keep.contains(*p))
+            .cloned()
+            .collect();
+        for p in gone {
+            fs::remove_file(self.root.join(&p)).unwrap();
+            self.present.remove(&p);
+            self.deletes += 1;
+        }
+    }
+}
+
+struct PwShard {
+    row: SimShard,
+    sref: ShardRef,
+    /// Paths of the base's files and of each delta.
+    files: Vec<String>,
+}
+
+struct PwPart {
+    cold: bool,
+    dir: ShardDir,
+    next: u32,
+    shards: BTreeMap<u32, PwShard>,
+    rebuilds: BTreeMap<&'static str, u64>,
+    deltas: u64,
+}
+
+struct PwCfg {
+    cold_tier: bool,
+    /// `Some(bits)`: a fixed partition of `1 << bits` shards that never splits or merges.
+    fixed_bits: Option<u8>,
+    budget_bytes: u64,
+    exact: bool,
+    legacy: bool,
+}
+
+/// Builds and writes one shard's base from the keys it holds at `seq` (its row's age is the
+/// caller's to set).
+fn pw_base(
+    cfg: &PwCfg,
+    cold: bool,
+    shard: u32,
+    keys: &[(&str, Value)],
+    seed: u64,
+    seq: u64,
+    disk: &mut PwDisk,
+) -> PwShard {
+    let mut files = Vec::new();
+    let (id, checksum, cost) = if !cold {
+        let mut w = HotBaseWriter::new("b", shard, seed);
+        for (k, v) in keys {
+            w.insert(k.as_bytes(), *v).unwrap();
+        }
+        let base = w.finish().unwrap();
+        for b in std::iter::once(&base.manifest).chain(base.files.iter().map(|(_, b)| b)) {
+            let rel = format!("bundles/b/blobs/{}", b.id);
+            disk.put("hot_base", rel.clone(), &b.bytes);
+            files.push(rel);
+        }
+        (base.id().to_owned(), base.checksum, base.cost())
+    } else {
+        let mut w = ColdBaseWriter::new("b", shard, seed);
+        for (k, v) in keys {
+            w.insert(k.as_bytes(), *v).unwrap();
+        }
+        let base = w.finish().unwrap();
+        if cfg.legacy {
+            // Legacy codec-1 pages, with the same filter; its manifest names pages and filter.
+            let ks: Vec<&[u8]> = keys.iter().map(|(k, _)| k.as_bytes()).collect();
+            let identity = (u128::from(seq) << 32) | u128::from(shard) | (1 << 127);
+            let (pages, _) = write_legacy_codec1_pages(&ks, seed, shard, identity);
+            let bf8 = base.file(COLD_BF8).unwrap();
+            let pages_id = blake3::hash(&pages).to_hex().to_string();
+            let man = serde_json::to_vec(&json!({
+                "format": 1,
+                "files": {
+                    "cold.pages": {"blob": pages_id, "size": pages.len()},
+                    "cold.bf8": {"blob": bf8.id, "size": bf8.bytes.len()},
+                }
+            }))
+            .unwrap();
+            let man_id = blake3::hash(&man).to_hex().to_string();
+            for (id, b) in [
+                (&man_id, man.as_slice()),
+                (&pages_id, pages.as_slice()),
+                (&bf8.id, bf8.bytes.as_slice()),
+            ] {
+                let rel = format!("bundles/b/cold/{id}");
+                disk.put("cold_base", rel.clone(), b);
+                files.push(rel);
+            }
+            (man_id, base.checksum, base.cost())
+        } else {
+            for b in std::iter::once(&base.manifest).chain(base.files.iter().map(|(_, b)| b)) {
+                let rel = format!("bundles/b/cold/{}", b.id);
+                disk.put("cold_base", rel.clone(), &b.bytes);
+                files.push(rel);
+            }
+            (base.id().to_owned(), base.checksum, base.cost())
+        }
+    };
+    PwShard {
+        row: SimShard::default(),
+        sref: ShardRef {
+            shard,
+            base: id,
+            seq,
+            checksum,
+            deltas: Vec::new(),
+            base_seq: seq,
+            ram: cost.ram,
+            scratch: cost.scratch,
+        },
+        files,
+    }
+}
+
+/// Builds and writes one shard's delta, and adds it to the shard's chain and overlay.
+fn pw_delta(
+    cfg: &PwCfg,
+    cold: bool,
+    s: &mut PwShard,
+    changes: &[KeyChange],
+    seq: u64,
+    created_at: &str,
+    disk: &mut PwDisk,
+) {
+    let (bytes, dref, new_checksum) = if cold && cfg.legacy {
+        // The legacy JSON-lines delta the codec-1 runs of §7 item 2 wrote.
+        let ops: Vec<KeyOp> = changes
+            .iter()
+            .map(|c| match c.new {
+                Some(value) => KeyOp::Upsert {
+                    key: c.key.clone(),
+                    value,
+                },
+                None => KeyOp::Delete { key: c.key.clone() },
+            })
+            .collect();
+        let h = DeltaHeader {
+            bundle: "b".into(),
+            shard: None,
+            cold_shard: Some(s.sref.shard),
+            ip_shard: None,
+            base: s.sref.base.clone(),
+            seq,
+            prev_checksum: s.sref.checksum,
+            mid_checksum: None,
+            new_checksum: s.sref.checksum,
+            created_at: created_at.into(),
+        };
+        let bytes = write_key_delta(&h, &ops);
+        let blob = Blob::new(bytes);
+        let r = blob.delta_ref(seq, ops.len() as u32, blob.bytes.len() as u64);
+        (blob, r, s.sref.checksum)
+    } else {
+        let d = key_delta(
+            &DeltaTarget {
+                bundle: "b",
+                base: &s.sref.base,
+                seq,
+                prev: s.sref.checksum,
+                created_at,
+            },
+            if cold { PartKind::Cold } else { PartKind::Hot },
+            s.sref.shard,
+            changes,
+        )
+        .unwrap();
+        let r = d.reference();
+        (d.blob, r, d.header.new_checksum)
+    };
+    let rel = format!("bundles/b/{}/{}", if cold { "cold" } else { "blobs" }, bytes.id);
+    disk.put(
+        if cold { "cold_delta" } else { "hot_delta" },
+        rel.clone(),
+        &bytes.bytes,
+    );
+    s.files.push(rel);
+    s.sref.deltas.push(dref);
+    s.sref.seq = seq;
+    s.sref.checksum = new_checksum;
+    for c in changes {
+        if s.row.touched_keys.insert(c.key.clone()) {
+            s.row.overlay_entries += 1;
+            s.row.overlay_key_bytes += c.key.len() as u64;
+        }
+    }
+    s.row.deltas += 1;
+}
+
+fn pw_fixed_dir(bits: u8) -> ShardDir {
+    let entries = (0..1u32 << bits)
+        .map(|i| ShardEntry {
+            prefix: i,
+            prefix_bits: bits,
+            shard: i,
+        })
+        .collect();
+    ShardDir::new(entries).unwrap()
+}
+
+/// Keys by shard.
+fn pw_by_shard<'k>(
+    dir: &ShardDir,
+    seed: u64,
+    keys: &'k BTreeMap<String, Value>,
+) -> BTreeMap<u32, Vec<(&'k str, Value)>> {
+    let mut out: BTreeMap<u32, Vec<(&str, Value)>> = BTreeMap::new();
+    for e in dir.entries() {
+        out.insert(e.shard, Vec::new());
+    }
+    for (k, v) in keys {
+        out.entry(dir.shard_of(KeyHash::of(seed, k.as_bytes())))
+            .or_default()
+            .push((k.as_str(), *v));
+    }
+    out
+}
+
+/// The changed keys between two revisions' keys, by shard.
+fn pw_changes(
+    dir: &ShardDir,
+    seed: u64,
+    old: &BTreeMap<String, Value>,
+    new: &BTreeMap<String, Value>,
+) -> BTreeMap<u32, Vec<KeyChange>> {
+    let mut out: BTreeMap<u32, Vec<KeyChange>> = BTreeMap::new();
+    let mut push = |k: &str, o: Option<Value>, n: Option<Value>| {
+        out.entry(dir.shard_of(KeyHash::of(seed, k.as_bytes())))
+            .or_default()
+            .push(KeyChange {
+                key: k.as_bytes().to_vec(),
+                old: o,
+                new: n,
+            });
+    };
+    let (mut a, mut b) = (old.iter().peekable(), new.iter().peekable());
+    loop {
+        match (a.peek(), b.peek()) {
+            (None, None) => break,
+            (Some((ka, va)), Some((kb, vb))) if ka == kb => {
+                if va != vb {
+                    push(ka, Some(**va), Some(**vb));
+                }
+                a.next();
+                b.next();
+            }
+            (Some((ka, va)), Some((kb, _))) if ka < kb => {
+                push(ka, Some(**va), None);
+                a.next();
+            }
+            (Some((ka, va)), None) => {
+                push(ka, Some(**va), None);
+                a.next();
+            }
+            (_, Some((kb, vb))) => {
+                push(kb, None, Some(**vb));
+                b.next();
+            }
+        }
+    }
+    out
+}
+
+fn pw_part_keys(rev: &PwRevision, cold: bool) -> &BTreeMap<String, Value> {
+    if cold { &rev.cold } else { &rev.hot }
+}
+
+fn physical_writes_cmd(args: &[String]) {
+    let history_json = Path::new(&args[0]);
+    let revs_dir = Path::new(&args[1]);
+    let root = PathBuf::from(&args[2]);
+    let mut cfg = PwCfg {
+        cold_tier: false,
+        fixed_bits: None,
+        budget_bytes: 16 << 20,
+        exact: true,
+        legacy: false,
+    };
+    let mut block_dev: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut i = 3;
+    while i < args.len() {
+        let v = args.get(i + 1).map(String::as_str).unwrap_or("");
+        match args[i].as_str() {
+            "--tier" => {
+                cfg.cold_tier = match v {
+                    "hot" => false,
+                    "cold" => true,
+                    _ => panic!("--tier hot|cold"),
+                }
+            }
+            "--layout" => {
+                cfg.fixed_bits = match v {
+                    "split" => None,
+                    _ => {
+                        let n: u32 = v
+                            .strip_prefix("fixed")
+                            .and_then(|n| n.parse().ok())
+                            .expect("--layout split|fixedN");
+                        assert!(
+                            n.is_power_of_two() && (2..=256).contains(&n),
+                            "fixedN: N a power of two, 2-256"
+                        );
+                        Some(n.trailing_zeros() as u8)
+                    }
+                }
+            }
+            "--budget-mib" => cfg.budget_bytes = v.parse::<u64>().unwrap() << 20,
+            "--overlay" => {
+                cfg.exact = match v {
+                    "exact" => true,
+                    "slot" => false,
+                    _ => panic!("--overlay exact|slot"),
+                }
+            }
+            "--codec" => {
+                cfg.legacy = match v {
+                    "front" => false,
+                    "legacy" => true,
+                    _ => panic!("--codec front|legacy"),
+                }
+            }
+            "--block-dev" => block_dev = Some(v.to_owned()),
+            "--revisions" => limit = Some(v.parse().unwrap()),
+            other => panic!("unknown flag {other}"),
+        }
+        i += 2;
+    }
+    let manifest: Json = serde_json::from_slice(&fs::read(history_json).unwrap()).unwrap();
+    let mut commits: Vec<&Json> = manifest["commits"].as_array().unwrap().iter().collect();
+    if let Some(n) = limit {
+        commits.truncate(n);
+    }
+    assert!(commits.len() >= 2);
+    for d in ["bundles/b/heads", "bundles/b/blobs", "bundles/b/cold"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let sync_fs = || {
+        assert!(
+            Command::new("sync")
+                .arg("-f")
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let dev_sectors = || block_dev.as_deref().and_then(block_dev_sectors_written);
+    sync_fs();
+    let dev_start = dev_sectors();
+    let t0 = Instant::now();
+    let seed = bundle_hash_seed("b");
+    let mut disk = PwDisk {
+        root: root.clone(),
+        present: BTreeSet::new(),
+        written: BTreeMap::new(),
+        deletes: 0,
+    };
+    let new_part = |cold: bool| {
+        let (dir, next) = match cfg.fixed_bits {
+            Some(bits) => (pw_fixed_dir(bits), 1u32 << bits),
+            None => (ShardDir::single(0), 1),
+        };
+        PwPart {
+            cold,
+            dir,
+            next,
+            shards: BTreeMap::new(),
+            rebuilds: BTreeMap::new(),
+            deltas: 0,
+        }
+    };
+    let mut parts = [new_part(false), new_part(true)];
+    let mut prev: Option<PwRevision> = None;
+    let mut keep_prev: BTreeSet<String> = BTreeSet::new();
+    let mut prev_head = String::new();
+    let mut peak_overlay = 0u64;
+    let mut budget_events = 0u64;
+    let mut dev_after_first = None;
+    let mut first_keys = (0usize, 0usize);
+    let mut compile_s = 0f64;
+    for (seq, c) in commits.iter().enumerate() {
+        let seq = seq as u64;
+        let date = c["date"].as_str().unwrap();
+        let now = parse_iso_days(date);
+        let text = fs::read(revs_dir.join(c["file"].as_str().unwrap())).unwrap();
+        let tc = Instant::now();
+        let rev = pw_compile(&text, date, cfg.cold_tier, seed);
+        compile_s += tc.elapsed().as_secs_f64();
+        drop(text);
+        if seq == 0 {
+            first_keys = (rev.hot.len(), rev.cold.len());
+        }
+        // Which shards rebuild their base, which get a delta, and their changes.
+        let mut plans: Vec<(BTreeSet<u32>, BTreeMap<u32, Vec<KeyChange>>)> = Vec::new();
+        for part in &mut parts {
+            let keys = pw_part_keys(&rev, part.cold);
+            // A cold part exists from the first revision with cold keys (the hot part always).
+            if part.cold && part.shards.is_empty() && keys.is_empty() {
+                plans.push((BTreeSet::new(), BTreeMap::new()));
+                continue;
+            }
+            let mut rebuild: BTreeSet<u32> = BTreeSet::new();
+            if part.shards.is_empty() {
+                if cfg.fixed_bits.is_none() {
+                    let mut hist = Histogram::default();
+                    for k in keys.keys() {
+                        hist.add(KeyHash::of(seed, k.as_bytes()));
+                    }
+                    let p = plan_shards(&ShardDir::single(0), &hist, PW_MAX_SHARD_KEYS, 1).unwrap();
+                    part.dir = p.dir;
+                    part.next = part.dir.max_shard() + 1;
+                }
+                rebuild.extend(part.dir.entries().iter().map(|e| e.shard));
+                *part.rebuilds.entry("first").or_default() += rebuild.len() as u64;
+                plans.push((rebuild, BTreeMap::new()));
+                continue;
+            }
+            if cfg.fixed_bits.is_none() {
+                let mut hist = Histogram::default();
+                for k in keys.keys() {
+                    hist.add(KeyHash::of(seed, k.as_bytes()));
+                }
+                let p = plan_shards(&part.dir, &hist, PW_MAX_SHARD_KEYS, part.next).unwrap();
+                for e in p.dir.entries() {
+                    if !part.shards.contains_key(&e.shard) {
+                        rebuild.insert(e.shard);
+                        *part.rebuilds.entry("split_merge").or_default() += 1;
+                    }
+                }
+                part.dir = p.dir;
+                part.next = part.next.max(part.dir.max_shard() + 1);
+                let live: BTreeSet<u32> = part.dir.entries().iter().map(|e| e.shard).collect();
+                part.shards.retain(|s, _| live.contains(s));
+            }
+            let old = pw_part_keys(prev.as_ref().unwrap(), part.cold);
+            let changes = pw_changes(&part.dir, seed, old, keys);
+            for e in part.dir.entries() {
+                let sh = e.shard;
+                if rebuild.contains(&sh) {
+                    continue;
+                }
+                let s = &part.shards[&sh];
+                let ops = changes.get(&sh).map_or(0, |c| c.len() as u64);
+                let reason = if s.row.created_at_s < now - PW_AGE_S {
+                    Some("age")
+                } else if s.row.deltas + 1 > PW_CHAIN {
+                    Some("chain")
+                } else if ops > MAX_OPS as u64 || s.row.overlay_entries + ops > MAX_OVERLAY_ENTRIES as u64 {
+                    Some("cap")
+                } else {
+                    None
+                };
+                if let Some(r) = reason {
+                    rebuild.insert(sh);
+                    *part.rebuilds.entry(r).or_default() += 1;
+                }
+            }
+            plans.push((rebuild, changes));
+        }
+        // The overlay budget: past it, the largest overlays (both parts) rebuild first.
+        let mut cands: Vec<(u64, usize, u32)> = Vec::new();
+        let mut total = 0u64;
+        for (pi, part) in parts.iter().enumerate() {
+            let (rebuild, changes) = &plans[pi];
+            for (sh, s) in &part.shards {
+                if rebuild.contains(sh) || !part.dir.entries().iter().any(|e| e.shard == *sh) {
+                    continue;
+                }
+                let mut r = SimShard {
+                    overlay_entries: s.row.overlay_entries,
+                    overlay_key_bytes: s.row.overlay_key_bytes,
+                    ..Default::default()
+                };
+                if let Some(ch) = changes.get(sh) {
+                    r.overlay_entries += ch.len() as u64;
+                    r.overlay_key_bytes += ch.iter().map(|c| c.key.len() as u64).sum::<u64>();
+                }
+                let b = r.overlay_bytes(cfg.exact);
+                if b > 0 {
+                    total += b;
+                    cands.push((b, pi, *sh));
+                }
+            }
+        }
+        peak_overlay = peak_overlay.max(total);
+        if total > cfg.budget_bytes {
+            budget_events += 1;
+            cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let mut cur = total;
+            for (b, pi, sh) in cands {
+                if cur <= cfg.budget_bytes {
+                    break;
+                }
+                plans[pi].0.insert(sh);
+                *parts[pi].rebuilds.entry("budget").or_default() += 1;
+                cur -= b;
+            }
+        }
+        // Write the version: bases, deltas, segments, overrides.bin, the head, active.json.
+        for (pi, part) in parts.iter_mut().enumerate() {
+            let (rebuild, changes) = &plans[pi];
+            if !rebuild.is_empty() {
+                let by_shard = pw_by_shard(&part.dir, seed, pw_part_keys(&rev, part.cold));
+                for sh in rebuild {
+                    let mut s = pw_base(&cfg, part.cold, *sh, &by_shard[sh], seed, seq, &mut disk);
+                    s.row.created_at_s = now;
+                    part.shards.insert(*sh, s);
+                }
+            }
+            for (sh, ch) in changes {
+                if rebuild.contains(sh) {
+                    continue;
+                }
+                let s = part.shards.get_mut(sh).unwrap();
+                pw_delta(&cfg, part.cold, s, ch, seq, date, &mut disk);
+                part.deltas += 1;
+            }
+        }
+        let mut keep: BTreeSet<String> = BTreeSet::new();
+        for (kind, b) in [("segment", &rev.patterns), ("segment", &rev.rich)] {
+            let rel = format!("bundles/b/blobs/{}", b.id);
+            disk.put(kind, rel.clone(), &b.bytes);
+            keep.insert(rel);
+        }
+        if let Some((b, _)) = &rev.overrides {
+            let rel = format!("bundles/b/blobs/{}", b.id);
+            disk.put("overrides", rel.clone(), &b.bytes);
+            keep.insert(rel);
+        }
+        for part in &parts {
+            for s in part.shards.values() {
+                keep.extend(s.files.iter().cloned());
+            }
+        }
+        let [hot, cold] = &parts;
+        let head = Head {
+            bundle: "b".into(),
+            format: picket_bundle::FORMAT,
+            hash_seed: seed,
+            shard_dir: hot.dir.entries().to_vec(),
+            shards: hot.shards.values().map(|s| s.sref.clone()).collect(),
+            cold_shard_dir: if cold.shards.is_empty() {
+                Vec::new()
+            } else {
+                cold.dir.entries().to_vec()
+            },
+            cold_shards: cold.shards.values().map(|s| s.sref.clone()).collect(),
+            ip_shards: Vec::new(),
+            segments: [
+                (PATTERNS.to_owned(), rev.patterns.id.clone()),
+                (RICH.to_owned(), rev.rich.id.clone()),
+            ]
+            .into_iter()
+            .collect(),
+            segment_hints: rev.segment_hints.clone(),
+            ip_pattern_classes: Vec::new(),
+            feed_runs: [("hagezi".to_owned(), seq + 1)].into_iter().collect(),
+            issued_at: date.to_owned(),
+            purpose: BundlePurpose::Block,
+            max_shard_keys: if cfg.fixed_bits.is_some() {
+                0
+            } else {
+                PW_MAX_SHARD_KEYS
+            },
+            next_shard: hot.next,
+            next_cold_shard: if cold.shards.is_empty() { 0 } else { cold.next },
+            overrides: rev.overrides.as_ref().map(|(_, r)| r.clone()),
+            answers_digest: rev.answers_digest.clone(),
+            has_answers: rev.has_answers,
+        };
+        let (hb, head_id) = head.to_blob();
+        let rel = format!("bundles/b/heads/{head_id}.json");
+        disk.put("head", rel.clone(), &hb);
+        keep.insert(rel);
+        let active = serde_json::to_vec(&json!({
+            "format": 1,
+            "bundles": {"b": {"head": head_id, "previous": prev_head}},
+        }))
+        .unwrap();
+        disk.put("active_json", "active.json".to_owned(), &active);
+        let mut both = keep.clone();
+        both.extend(keep_prev.iter().cloned());
+        disk.gc(&both);
+        keep_prev = keep;
+        prev_head = head_id;
+        prev = Some(rev);
+        if seq == 0 {
+            sync_fs();
+            dev_after_first = dev_sectors();
+        }
+    }
+    sync_fs();
+    let dev_end = dev_sectors();
+    let elapsed = t0.elapsed().as_secs_f64();
+    let first = commits.first().unwrap();
+    let last = commits.last().unwrap();
+    let span_days = (parse_iso_days(last["date"].as_str().unwrap())
+        - parse_iso_days(first["date"].as_str().unwrap())) as f64
+        / 86_400.0;
+    let sectors = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(a), Some(b)) => Some((b - a) * 512),
+        _ => None,
+    };
+    let part_json = |p: &PwPart| {
+        json!({
+            "shards_end": p.shards.len(),
+            "rebuilds": p.rebuilds,
+            "deltas": p.deltas,
+        })
+    };
+    let last_rev = prev.unwrap();
+    let out = json!({
+        "measurement": "physical_writes",
+        "config": {
+            "tier": if cfg.cold_tier { "cold" } else { "hot" },
+            "layout": cfg.fixed_bits.map_or("split".to_owned(), |b| format!("fixed{}", 1u32 << b)),
+            "max_shard_keys": if cfg.fixed_bits.is_some() { 0 } else { PW_MAX_SHARD_KEYS },
+            "overlay_budget_mib": cfg.budget_bytes >> 20,
+            "overlay": if cfg.exact { "exact" } else { "slot" },
+            "cold_codec": if cfg.legacy { "legacy" } else { "front" },
+        },
+        "history": {
+            "revisions": commits.len(),
+            "first_sha": first["sha"],
+            "last_sha": last["sha"],
+            "span_days": span_days,
+            "keys_first": {"hot": first_keys.0, "cold": first_keys.1},
+            "keys_last": {"hot": last_rev.hot.len(), "cold": last_rev.cold.len()},
+        },
+        "hot": part_json(&parts[0]),
+        "cold": part_json(&parts[1]),
+        "budget_events": budget_events,
+        "peak_overlay_bytes": peak_overlay,
+        "logical": disk.written.iter().map(|(k, (b, f))| (k.to_string(), json!({"bytes": b, "files": f}))).collect::<serde_json::Map<_, _>>(),
+        "logical_total_bytes": disk.written.values().map(|(b, _)| b).sum::<u64>(),
+        "files_written": disk.written.values().map(|(_, f)| f).sum::<u64>(),
+        "files_deleted": disk.deletes,
+        "block_dev": block_dev,
+        "dev_write_bytes_first_revision": sectors(dev_start, dev_after_first),
+        "dev_write_bytes_total_before_unmount": sectors(dev_start, dev_end),
+        "compile_s": compile_s,
+        "elapsed_s": elapsed,
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("arm-cold-probe") => arm_cold_probe_cmd(&args[1..]),
         Some("compaction-ssd") => compaction_ssd_cmd(&args[1..]),
+        Some("physical-writes") => physical_writes_cmd(&args[1..]),
         Some("ip-deltas") => ip_deltas_cmd(&args[1..]),
         Some("rich-rules") => rich_rules_cmd(&args[1..]),
         _ => panic!(
-            "usage: plan153_bundle_measure <arm-cold-probe|compaction-ssd|ip-deltas|rich-rules> ..."
+            "usage: plan153_bundle_measure <arm-cold-probe|compaction-ssd|ip-deltas|physical-writes|rich-rules> ..."
         ),
     }
 }

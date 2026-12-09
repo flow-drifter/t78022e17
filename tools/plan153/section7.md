@@ -12,15 +12,14 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | §7 item | Rule | Where it stands |
 |---|---|---|
 | 4. IP range deltas | JSON lines against binary | **Settled**: codec 2 (#69) wins on wire, decode time and allocations. |
-| 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. Physical writes, journal included, and fixed partitions: open. |
+| 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. **Fixed partitions: rejected** on physical writes, journal included (#118): 3.2–4.4× split/merge's device writes at 16 partitions, 10.6–14.9× at 64. Legacy pages write 1.29–1.78× front-coded; exact overlays 1.26–1.29× slot-only at 4 MiB. |
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded; batches settled (#119).** Every real, unpadded config plans as one batch at 64, 128 and 384 MiB, so `BATCH_RESERVE` never binds there. The revert from a cold store: closed without a measurement. |
 | 7. `status.activations` | the counts §9 item 3 reads | **Plumbing covered; narrowing closed**: the counters that fired work, and tests cover the plumbing of the ones that didn't, so the scripted boot isn't needed. Which taints to narrow would need deployed edges, and Picket won't have any: closed without a measurement. |
 | 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query timed out or got the wrong response code (answers weren't compared). The comparison with `d309166` is closed unmeasured, as is a real in-window p99 (a window holds too few queries for one). `BATCH_RESERVE`: it doesn't cover RSS and isn't meant to; the budget counts accounted memory (#88). |
 | 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Settled on the supported Cortex-A73 gateway.** Front coding adds about 5 µs of CPU per end-to-end cold hit. |
 
-#29 stays open for item 2's physical writes and fixed partitions. "What would settle the rest", at
-the end, lists the method each needs. Decision record 0190 records the settled outcomes.
+Every item is now settled or closed; decision record 0190 records the outcomes.
 
 ## The runs
 
@@ -198,7 +197,58 @@ and front-coded writes a third more files. Only cold shards are written — no h
 tiering, where production allows a million and tiers by policy; it never split or merged a shard,
 which, under those caps, says nothing about fixed partitions. So front-coded against legacy on the
 device, and exact against slot-only at 4 MiB a bundle where exact overlays compact twice as often,
-are open.
+were left to the next run, below.
+
+### Physical writes, journal included (#118)
+
+`run_physical_writes.sh` on a GitHub-hosted `ubuntu-26.04` runner (4 × AMD EPYC 9V74, kernel 7.0),
+harness at `6f46af9`, product code identical to `main` at `74b420c`; results and machine metadata
+in [`results/2026-12-09-physical-writes/`](results/2026-12-09-physical-writes/summary.md). The
+`physical-writes` subcommand of `bundle_measure.rs` replays 152 HaGeZi Ultimate revisions over
+68.6 days (2026-10-01 to 2026-12-08, [`hagezi_history.json`](hagezi_history.json); 287,640 keys
+compiled at the first, 272,134 at the last) through core's compiler with production's
+1M-key shard cap, the feed's whole tier hot (the default) or cold, and core's compaction rules. It
+writes every file the edge keeps for the bundle as the edge writes it (tmp, `fsync`, rename,
+directory `fsync`; named by content; deleted once neither the active nor the previous head uses
+it): heads, hot and cold bases and deltas, segments, `overrides.bin`, and `active.json` once a
+revision. Each run has a fresh ext4 image (`data=ordered`, `commit=5`, tables initialised by
+`mkfs`) on its own loop device, whose sectors-written counter is read before the run and after
+unmounting, so journal commits and checkpoints are counted. Two repeats each agree within 0.2%;
+an idle mount, 30 s and unmount writes 12 kB.
+
+Device MB after the first revision (the first download, 4.1–24.5 MB, is left out):
+
+| tier, overlay budget | split/merge | 16 fixed partitions | 64 fixed partitions |
+|---|---:|---:|---:|
+| cold, 16 MiB | 47.5 | 205.2 (4.32×) | 703.3 (14.81×) |
+| cold, 4 MiB | 69.7 | 220.3 (3.16×) | 740.4 (10.62×) |
+| hot, 16 MiB | 46.2 | 201.4 (4.36×) | 690.7 (14.94×) |
+| hot, 4 MiB | 64.8 | 213.0 (3.29×) | 717.0 (11.06×) |
+
+- **Fixed partitions: rejected.** At 1M keys a shard the list is one shard, and each revision
+  writes one delta and one head. A fixed partition writes a delta for every partition a revision
+  touches (nearly all of them, here), and every head lists every partition's chain: 2,832–3,003 files and
+  5.5–9.5 MB of heads at 16 partitions, 10,372–11,023 files and 22.0–37.2 MB at 64, against 465–489
+  files and 0.3–0.7 MB. Each file costs its `fsync`s' journal commits, so the device writes
+  5.7–12.9× the file bytes, against 1.3–2.5× for split/merge. Smaller rebuilds don't make up for it:
+  at 4 MiB in the cold tier 16 partitions wrote fewer file bytes (40.5 MB against 43.1) and still
+  3.2× the device bytes.
+- **Front-coded against legacy pages** (cold tier): legacy writes 1.29× the device bytes at 16 MiB
+  (61.4 MB against 47.5) and 1.78× at 4 MiB (124.2 against 69.7), and 11.5 MB against 4.8 for the
+  first download. Legacy here is codec 1 as the runs above wrote it, pages and JSON-lines deltas
+  both; its deltas are 6–7% larger, 0.5–0.6 MB of file bytes against gaps of 13.9 and 54.5 MB, so
+  the pages make the difference.
+- **Exact against slot-only at 4 MiB a bundle:** exact overlays compact twice as often (8 budget
+  compactions against 4) and write 1.29× the device bytes in the cold tier (69.7 MB against 54.0) and 1.26× in the hot
+  (64.8 against 51.5). Exact membership stays, for correctness; this is its write cost.
+- **The 16 MiB budget and the 30-day backstop:** at 16 MiB the overlay reached the budget once in
+  68.6 days, and the age backstop rebuilt the base once.
+
+**Limits.** One bundle on one filesystem configuration. The counter is what ext4 sent to the block
+layer, not what reaches flash. The edge's other activation state (its journal and further
+`active.json` steps) is modelled as one `active.json` write a revision, the same in every
+configuration. The fixed layouts partition the hot part in the cold tier too, though it is empty:
+32–128 small rebuilds by age over the run.
 
 ## Item 3 — cold-probe CPU on the supported gateway
 
@@ -437,11 +487,7 @@ window's p99*). The whole run's p99 stayed at 414–460 µs against 403–454 µ
 For #29, the measurements the method above couldn't make (item 5 was settled by #67 / #99, which
 measured rich-rule CPU in context with paired A/B realistic activations; see decision record 0190):
 
-- **Physical writes.** Count block-device writes, journal included (a loopback ext4 image and its
-  `/sys/block` statistics on a runner, `nvme smart-log` on hardware); write hot shards, heads and
-  `overrides.bin` too; use production's shard caps and tiering; replay at least 60 days so the
-  16 MiB budget and the 30-day backstop both come into play. Compare front-coded with legacy, and
-  exact with slot-only at 4 MiB a bundle. Fixed partitions get their answer from that run (#118).
+- **Physical writes** were measured by #118 (item 2, *Physical writes, journal included*).
 
 **Harness defects (fixed for the next campaign; #117).** The gateway run above fixed the hosted cold
 probe's tick clock and residency checks (#108). Every remaining harness defect found in the hosted

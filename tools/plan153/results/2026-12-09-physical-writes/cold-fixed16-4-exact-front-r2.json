@@ -1,0 +1,85 @@
+{
+  "block_dev": "loop2",
+  "budget_events": 40,
+  "cold": {
+    "deltas": 2346,
+    "rebuilds": {
+      "age": 4,
+      "budget": 63,
+      "first": 16
+    },
+    "shards_end": 16
+  },
+  "compile_s": 189.33252855,
+  "config": {
+    "cold_codec": "front",
+    "layout": "fixed16",
+    "max_shard_keys": 0,
+    "overlay": "exact",
+    "overlay_budget_mib": 4,
+    "tier": "cold"
+  },
+  "dev_write_bytes_first_revision": 9707520,
+  "dev_write_bytes_total_before_unmount": 229834752,
+  "elapsed_s": 220.471162952,
+  "files_deleted": 2439,
+  "files_written": 3003,
+  "history": {
+    "first_sha": "1dff30129cf4261bb5f094ad7af93f5540cca0e4",
+    "keys_first": {
+      "cold": 287640,
+      "hot": 0
+    },
+    "keys_last": {
+      "cold": 272134,
+      "hot": 0
+    },
+    "last_sha": "ca79c6016624f93f7e813b0afa4c3328e8f34664",
+    "revisions": 152,
+    "span_days": 68.56944444444444
+  },
+  "hot": {
+    "deltas": 0,
+    "rebuilds": {
+      "age": 32,
+      "first": 16
+    },
+    "shards_end": 16
+  },
+  "logical": {
+    "active_json": {
+      "bytes": 27600,
+      "files": 152
+    },
+    "cold_base": {
+      "bytes": 24002310,
+      "files": 332
+    },
+    "cold_delta": {
+      "bytes": 10412510,
+      "files": 2346
+    },
+    "head": {
+      "bytes": 6095788,
+      "files": 152
+    },
+    "hot_base": {
+      "bytes": 5165,
+      "files": 18
+    },
+    "overrides": {
+      "bytes": 40,
+      "files": 1
+    },
+    "segment": {
+      "bytes": 63,
+      "files": 2
+    }
+  },
+  "logical_total_bytes": 40543476,
+  "measurement": "physical_writes",
+  "peak_overlay_bytes": 6356407,
+  "name": "cold-fixed16-4-exact-front",
+  "repeat": 2,
+  "dev_write_bytes_total": 230047744
+}
