@@ -293,10 +293,7 @@ impl Upstream {
         // A routed member's counters are its route's own (#66): `<upstream>@<group>` in the
         // heartbeat's `upstream` map, so its RTT, errors and invalid answers never mix with the
         // same upstream reached directly or through another group.
-        let counters = match route {
-            None => metrics.upstream.get(id),
-            Some((group, _)) => metrics.upstream.get(&format!("{id}@{group}")),
-        };
+        let counters = metrics.upstream.get(&metric_key(id, route.map(|(g, _)| g)));
         let route = route.map(|(_, r)| Arc::clone(r));
         let ep = Endpoint {
             protocol: cfg.protocol,
@@ -427,6 +424,15 @@ type GroupGens = HashMap<String, (Vec<(String, UpstreamCfg)>, Option<Proxy>, u32
 
 /// An upstream actor's identity: the upstream, and for a routed member its group (#66).
 type MemberKey = (String, Option<String>);
+
+/// A member's key in the heartbeat's `upstream` map: its upstream's id, or
+/// `<upstream>@<group>` for a routed member (#66).
+fn metric_key(id: &str, group: Option<&str>) -> String {
+    match group {
+        None => id.to_owned(),
+        Some(g) => format!("{id}@{g}"),
+    }
+}
 
 /// The pool.
 pub struct UpstreamPool {
@@ -561,6 +567,13 @@ impl UpstreamPool {
         *gens = next_gens;
         drop(gens);
         self.upstreams.store(Arc::new(next));
+        // Retired members keep their running totals, so one the config restores carries on from
+        // them, until they would leave the next config's members no room in the map (#298).
+        let live = self.metric_keys();
+        self.metrics.upstream.retain_past(
+            crate::metrics::MAX_KEYS - MAX_UPSTREAMS - MAX_ROUTED_MEMBERS,
+            |k| live.contains(k),
+        );
         // A snapshot holding the groups this replaces resolves with them to its end.
         self.groups.store(Arc::new(groups));
         // Groups that are gone hold no condition.
@@ -647,6 +660,16 @@ impl UpstreamPool {
             return None;
         }
         Some(ups)
+    }
+
+    /// The `upstream` keys of the members the config runs now: the heartbeat reports only these,
+    /// so retired ids never crowd them out at core (#298).
+    pub fn metric_keys(&self) -> HashSet<String> {
+        self.upstreams
+            .load()
+            .keys()
+            .map(|(id, group)| metric_key(id, group.as_deref()))
+            .collect()
     }
 
     pub fn group(&self, id: &str) -> Option<Arc<Group>> {

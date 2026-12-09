@@ -628,3 +628,61 @@ async fn a_proxy_edit_reroutes_only_the_routed_members() {
     assert!(Arc::ptr_eq(&member(&pool, "dot", None), &direct));
     assert_eq!(pool.group("direct").unwrap().generation, direct_gen);
 }
+
+/// The heartbeat reports only the members the config runs now, so ids retired by config edits
+/// never crowd an active member out at core (#298). A retired member's running total carries on
+/// when the config restores it, and churn past the map's bound never makes a member share the
+/// `other` entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_heartbeat_reports_only_the_members_the_config_runs() {
+    let dot = dot_server().await;
+    let cfg = |plain: &str, group: &str| {
+        edge_config(
+            serde_json::json!({
+                "dot": upstream_json("dot", &dot),
+                plain: {"protocol": "udp", "ip": "127.0.0.1", "port": 53},
+            }),
+            serde_json::json!({
+                group: {"upstreams": ["dot"], "strategy": "failover", "proxy": "p"},
+            }),
+            serde_json::json!({"p": {"protocol": "socks5", "address": "127.0.0.1:1080"}}),
+        )
+    };
+    let keys = |v: &[&str]| {
+        v.iter()
+            .map(|k| (*k).to_owned())
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let pool = pool();
+    assert!(pool.configure(&cfg("a", "g1")).is_empty());
+    assert_eq!(pool.metric_keys(), keys(&["a", "dot", "dot@g1"]));
+    member(&pool, "a", None).counters.queries.fetch_add(3, SeqCst);
+
+    // The group is replaced and `a` retired: neither old key is reported any more.
+    assert!(pool.configure(&cfg("b", "g2")).is_empty());
+    assert_eq!(pool.metric_keys(), keys(&["b", "dot", "dot@g2"]));
+    // Restored, `a` carries on from its running total.
+    assert!(pool.configure(&cfg("a", "g2")).is_empty());
+    assert_eq!(member(&pool, "a", None).counters.queries.load(SeqCst), 3);
+
+    for i in 0..crate::metrics::MAX_KEYS + 10 {
+        assert!(
+            pool.configure(&cfg(&format!("u{i}"), &format!("g{i}")))
+                .is_empty()
+        );
+    }
+    let held = pool.metrics.upstream.snapshot(|_| ());
+    assert!(held.len() <= crate::metrics::MAX_KEYS);
+    assert!(!held.contains_key("other"));
+    let last = crate::metrics::MAX_KEYS + 9;
+    let up = member(&pool, &format!("u{last}"), None);
+    up.counters.queries.fetch_add(1, SeqCst);
+    assert_eq!(
+        pool.metrics
+            .upstream
+            .get(&format!("u{last}"))
+            .queries
+            .load(SeqCst),
+        1
+    );
+}
