@@ -1105,7 +1105,7 @@ fn with_expansions_proved(result: Result<DnsResponse, NetError>) -> Result<DnsRe
 
 /// Whether `m` is a NOERROR answer with at least one RRset hickory verified through a wildcard
 /// signature, each proved by RFC 4035 §5.3.4 from the NSEC records hickory verified: an NSEC
-/// of the signer's zone covers the expanded name, and the closest encloser it proves is the
+/// the signer's zone signed covers the expanded name, and the closest encloser it proves is the
 /// wildcard's parent (the signature's labels), so no closer name exists.
 fn expansions_proved(m: &Message) -> bool {
     use hickory_net::proto::dnssec::rdata::NSEC;
@@ -1137,7 +1137,14 @@ fn expansions_proved(m: &Message) -> bool {
             && nsecs.iter().any(|(o, n)| {
                 let next = n.next_domain_name();
                 let covers = owner > *o && (owner < next || (next <= *o && next.zone_of(owner)));
-                signer.zone_of(o)
+                // Signed by the wildcard's own zone: a child zone can't deny names of its parent.
+                let by_signer = m.authorities.iter().any(|s| {
+                    s.proof == Proof::Secure
+                        && s.name == **o
+                        && matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g))
+                            if g.input().type_covered == RecordType::NSEC && g.input().signer_name == *signer)
+                });
+                by_signer
                     && covers
                     && !(n.is_ancestor_delegation() && o.zone_of(owner))
                     && common(owner, o).max(common(owner, next)) == labels
@@ -2234,10 +2241,10 @@ mod tests {
         assert!(authority_for(&m, &n("gone.test."), true).is_empty());
     }
 
-    /// Issue #205: a wildcard expansion is proved when a verified NSEC of the signer's zone
-    /// covers the expanded name and proves the wildcard's parent its closest encloser, at any
-    /// depth below it; never without that NSEC, with one hickory didn't verify, or with one
-    /// proving a closer name exists.
+    /// Issue #205: a wildcard expansion is proved when a verified NSEC signed by the signer's
+    /// zone covers the expanded name and proves the wildcard's parent its closest encloser, at
+    /// any depth below it; never without that NSEC, with one hickory didn't verify, with one
+    /// another zone signed, or with one proving a closer name exists.
     #[test]
     fn wildcard_expansions_are_proved_by_their_closest_encloser() {
         let secure = |mut r: Record| {
@@ -2257,20 +2264,35 @@ mod tests {
             m.authorities = proof;
             m
         };
-        let wild = || vec![secure(nsec("*.wild.test.", "www.test."))];
+        let proof = |owner: &str, next: &str, signer: &str| {
+            vec![
+                secure(nsec(owner, next)),
+                secure(sig(owner, RecordType::NSEC, signer, 3)),
+            ]
+        };
+        let wild = || proof("*.wild.test.", "www.test.", "test.");
         assert!(expansions_proved(&answer("x.wild.test.", 2, wild())));
         assert!(expansions_proved(&answer("a.b.wild.test.", 2, wild())));
         assert!(!expansions_proved(&answer("x.wild.test.", 2, vec![])));
         assert!(!expansions_proved(&answer(
             "x.wild.test.",
             2,
-            vec![nsec("*.wild.test.", "www.test.")]
+            vec![
+                nsec("*.wild.test.", "www.test."),
+                sig("*.wild.test.", RecordType::NSEC, "test.", 3)
+            ]
+        )));
+        // A child zone's NSEC never denies its parent's names.
+        assert!(!expansions_proved(&answer(
+            "x.wild.test.",
+            2,
+            proof("evil.wild.test.", "z.wild.test.", "evil.wild.test.")
         )));
         // b.wild.test. exists: *.wild.test. can't synthesise a.b.wild.test.
         assert!(!expansions_proved(&answer(
             "a.b.wild.test.",
             2,
-            vec![secure(nsec("b.wild.test.", "www.test."))]
+            proof("b.wild.test.", "www.test.", "test.")
         )));
         // wild.test. exists: *.test. can't synthesise x.wild.test.
         assert!(!expansions_proved(&answer("x.wild.test.", 1, wild())));
