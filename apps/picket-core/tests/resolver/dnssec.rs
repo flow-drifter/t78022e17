@@ -1603,9 +1603,9 @@ impl picket_core::dnssec::validator::ChainResolver for StepAtRoot {
     }
 }
 
-/// Issue #206: the chain's memo cell starts from its first check. A chain signature that was
-/// valid when checked but ends before a later chain check of the same validation bounds the
-/// cell, so the Secure verdict isn't reused past that end.
+/// Issue #206: the chain's memo cell holds every chain check of a validation. A chain signature
+/// that was valid when checked but ends before a later chain check of the same validation leaves
+/// no such cell, so the Secure verdict isn't reused past that end (nor at all).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chain_signature_ending_during_a_validation_bounds_its_memo() {
     use picket_core::dnssec::validator::{self, ChainCache, CryptoMemo, Limiter, Shared, Subject};
@@ -1652,7 +1652,10 @@ async fn a_chain_signature_ending_during_a_validation_bounds_its_memo() {
     let now = u64::try_from(time.now().as_second()).unwrap();
     assert!(now >= end, "the clock moved past the signatures' end");
     assert!(memo.get("a1", received, now).is_none(), "not reused past the end");
-    assert!(memo.get("a1", received, end - 1).is_some(), "reused before it");
+    assert!(
+        memo.get("a1", received, end - 1).is_none(),
+        "nor before it: the checks straddle a boundary"
+    );
 }
 
 /// RFC 8914 §4.12: a zone signed by a key without the Zone Key bit is EDE 11.

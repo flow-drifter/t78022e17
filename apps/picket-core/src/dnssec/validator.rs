@@ -215,8 +215,8 @@ pub struct Verdict {
     /// The time cell the verdict holds for: `[lo, hi)` in Unix seconds of the logged answer's
     /// receive time (its own RRSIGs' boundaries).
     pub cell: (u64, u64),
-    /// The wall-clock cell the chain's signatures held for when they were checked: `[lo, hi)`
-    /// around the first chain check.
+    /// The wall-clock cell the chain's signatures held for when they were checked: `[lo, hi)`,
+    /// empty when a signature boundary fell between the first and the last chain check.
     pub chain_cell: (u64, u64),
     /// Reused from the crypto memo.
     pub reused: bool,
@@ -642,8 +642,8 @@ struct Trace {
     bounds: Vec<u64>,
     /// The chain's RRSIG validity boundaries, checked against the wall clock.
     chain_bounds: Vec<u64>,
-    /// When the first chain response was checked: the chain's cell starts from there.
-    chain_from: Option<u64>,
+    /// When the first and the last chain responses were checked.
+    chain_checked: Option<(u64, u64)>,
     /// RRSIGs seen, with the time each was checked against.
     rrsigs: Vec<SigSeen>,
 
@@ -918,7 +918,7 @@ impl Adapter {
         if of != Of::Logged
             && let Ok(mut t) = self.trace.lock()
         {
-            t.chain_from = Some(t.chain_from.map_or(at, |f| f.min(at)));
+            t.chain_checked = Some(t.chain_checked.map_or((at, at), |(f, l)| (f.min(at), l.max(at))));
         }
         self.note_message(&resp, q, of == Of::Logged, at);
         if original && let Ok(mut t) = self.trace.lock() {
@@ -1498,6 +1498,14 @@ fn cell(bounds: &[u64], t: u64) -> (u64, u64) {
     (lo, hi)
 }
 
+/// The chain's cell: the one its checks all fell in, or empty (never reused) when a signature
+/// boundary lies between the first and the last check, as the verdict then holds at no single
+/// time.
+fn chain_cell(bounds: &[u64], (first, last): (u64, u64)) -> (u64, u64) {
+    let c = cell(bounds, first);
+    if c == cell(bounds, last) { c } else { (0, 0) }
+}
+
 /// Verdicts per answer id with the time cells they hold for (crypto reused by answer id) and
 /// when they were found.
 type MemoMap = HashMap<String, Vec<((u64, u64), Instant, Verdict)>>;
@@ -1762,8 +1770,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         requests: t.requests,
         rcode: t.rcode.clone(),
         cell: cell(&t.bounds, as_of),
-        // From the first chain check: a signature that ended between two checks bounds the cell.
-        chain_cell: cell(&t.chain_bounds, t.chain_from.unwrap_or(as_of)),
+        chain_cell: chain_cell(&t.chain_bounds, t.chain_checked.unwrap_or((as_of, as_of))),
         ..Verdict::default()
     };
     if v.unreachable {
@@ -2386,6 +2393,16 @@ mod tests {
         assert_eq!(cell(&[10, 20], 5), (0, 10));
         assert_eq!(cell(&[10, 20], 25), (20, u64::MAX));
         assert_eq!(cell(&[], 25), (0, u64::MAX));
+    }
+
+    #[test]
+    fn a_chain_cell_holds_every_check() {
+        // Checked at 12 and 18, no boundary between: their cell.
+        assert_eq!(chain_cell(&[10, 20, 31], (12, 18)), (10, 20));
+        // An inception at 20 between checks at 15 and 25 (or an expiration's end there): no
+        // time gives the same verdict, so none reuses it.
+        assert_eq!(chain_cell(&[10, 20, 31], (15, 25)), (0, 0));
+        assert_eq!(chain_cell(&[], (15, 25)), (0, u64::MAX));
     }
 
     #[test]
