@@ -102,6 +102,9 @@ describe("each edge's state for a configuration change", () => {
     expect(blocked).toMatchObject({ state: "unconfirmed", reason: 'Core can\'t render this change for it: edge "blocked" needs lookup module "http_json" for synchronous provider "q9".' });
     expect(changed).toMatchObject({ state: "unconfirmed", reason: "Waiting for core to publish the new configuration to this edge…" });
     expect(same).toMatchObject({ state: "applied", reason: "Not affected: this change leaves its configuration as it is." });
+    // The save's answer says why even when the edge's status could not be read.
+    const unread = configRollout(statuses({ blocked: "unread" }), f, true)[0];
+    expect(unread).toMatchObject({ state: "unconfirmed", reason: blocked!.reason });
     // Only the edges core names are blocked: an id that is also an object property is not.
     const proto = configRollout(statuses({ constructor: status(cfg) }), { ...follow({ constructor: "c1" }), effects: { ...f.effects, edges: [] } }, true)[0];
     expect(proto).toMatchObject({ state: "applied", reason: "Not affected: this change leaves its configuration as it is." });
