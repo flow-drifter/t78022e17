@@ -57,6 +57,13 @@ describe("a profile's settings", () => {
     expect(mutations(calls)).toHaveLength(0);
   });
 
+  it("names a profile's forward zones on its closed section, even when nothing else there is set (#149)", async () => {
+    core([DEFAULT, VALIDATOR, { ...KIDS, forward_zones: ["lan"] }]);
+    renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    expect(section(/^Answers and resolution/)).toHaveTextContent("Changed from default: Forward zones lan");
+  });
+
   it("renders only the settings that apply, and warns on a closed section about what is in it", async () => {
     const user = userEvent.setup();
     core([DEFAULT, VALIDATOR, { ...KIDS, block_response: { type: "custom_ip", ipv4: "192.168.1.2", ttl: 10 } }]);

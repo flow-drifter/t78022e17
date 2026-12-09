@@ -32,6 +32,7 @@ import {
   trialTotal,
   unknownLimits,
   validateProfile,
+  valueWords,
   valuesOf,
   withOverride,
   type ProfileValues,
@@ -65,6 +66,11 @@ describe("a profile's values", () => {
 });
 
 describe("where a setting's value comes from", () => {
+  it("says a profile's forward zones in words, an empty list in words no zone id can be (#149)", () => {
+    expect(valueWords("forward_zones", base({ forward_zones: ["lan", "home"] }))).toBe("lan, home");
+    expect(valueWords("forward_zones", base())).toBe("no forward zone");
+  });
+
   it("is Set here when the profile's intent sets it (#71), with what it inherits in words", () => {
     expect(provenanceOf("query_log", base())).toEqual({ source: "default" });
     expect(provenanceOf("query_log", base({ query_log: "blocked_and_problems" }, ["query_log"]))).toEqual({ source: "override", inherited: "All queries" });

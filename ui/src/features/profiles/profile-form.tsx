@@ -401,7 +401,8 @@ export function useProfileForm({
     errorsIn,
     notesIn: (paths) =>
       paths
-        .filter((p) => provenanceOf(p, v, inherited)?.source === "override")
+        // Forward zones are the profile's own list, none by default: listed while it has any.
+        .filter((p) => (p === "forward_zones" ? v.forward_zones.length > 0 : provenanceOf(p, v, inherited)?.source === "override"))
         .map((p) => {
           const f = fieldOf(p);
           return { label: f ? FIELDS[f].label : p, value: valueWords(p, v) };

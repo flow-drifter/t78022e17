@@ -9,7 +9,7 @@ import { usePageDraftGuard } from "@/components/patterns/drafts";
 import { Field } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
 import { FormShell, useFormState } from "@/components/patterns/form-shell";
-import { ImpactNote } from "@/components/patterns/impact";
+import { ImpactNote, consumerKey } from "@/components/patterns/impact";
 import { AddressListInput } from "@/components/patterns/inputs";
 import { Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
@@ -220,15 +220,15 @@ function bodyOf(v: UpstreamValues, view: ResolvedView | undefined): Record<strin
   return body;
 }
 
-/** Whom the groups that list the upstream answer, in words. */
-function forWhom(users: Set<string>): string {
+/** Whom the groups that list the upstream answer, in words (each user once, by its id). */
+function forWhom(users: Map<string, string>): string {
   if (users.size === 0) return ", but no profile or forward zone uses those groups";
   const more = users.size > 6 ? ` and ${users.size - 6} more` : "";
-  return `, for ${[...users].slice(0, 6).join(", ")}${more}`;
+  return `, for ${[...users.values()].slice(0, 6).join(", ")}${more}`;
 }
 
 /** Which groups send queries to the upstream, and for whom. */
-function reachLine(mine: UpstreamGroupDef[], users: Set<string>, saved: boolean): string {
+function reachLine(mine: UpstreamGroupDef[], users: Map<string, string>, saved: boolean): string {
   if (mine.length === 0) return saved ? "No upstream group lists it, so no query is sent to it. Add it to a group to use it." : "A new upstream answers nothing until an upstream group lists it.";
   const groups = mine.length === 1 ? "The group" : `${mine.length} groups:`;
   const verb = mine.length === 1 ? "sends" : "send";
@@ -242,7 +242,7 @@ function Impact({ protocol, saved }: { protocol: Protocol; saved: UpstreamDef | 
   const zones = useEntities("forward-zones");
   if (!groups.data || !profiles.data || !zones.data) return <ImpactNote title="What uses this upstream" lines={[]} unknown="Which groups and profiles use this upstream is not known yet." />;
   const mine = saved ? groups.data.filter((g) => (g.upstreams ?? []).includes(saved.id ?? "")) : [];
-  const users = new Set(mine.flatMap((g) => groupUsers(g.id ?? "", profiles.data, zones.data).map((c) => `${c.kind.toLowerCase()} ${c.label}`)));
+  const users = new Map(mine.flatMap((g) => groupUsers(g.id ?? "", profiles.data, zones.data).map((c) => [consumerKey(c), `${c.kind.toLowerCase()} ${c.label}`] as const)));
   return (
     <ImpactNote
       title="What uses this upstream"

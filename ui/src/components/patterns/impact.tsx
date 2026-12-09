@@ -56,6 +56,12 @@ export interface Consumer {
   effect?: string;
 }
 
+/**
+ * A consumer's identity, for React keys and counting: the object it links to by id, so two with
+ * one display name stay apart; one without an id (a setting) by its fixed label.
+ */
+export const consumerKey = (c: Consumer) => (c.params ? `${c.kind}:${Object.values(c.params).join("/")}` : `${c.kind}:${c.label}`);
+
 export type Consumers =
   | { state: "known"; items: Consumer[] }
   /** Still being read. The action waits. */
@@ -119,7 +125,7 @@ export function ConfirmImpact({
                     </p>
                     <ul className="mt-1 max-h-56 space-y-1 overflow-y-auto" aria-label="Affected objects">
                       {items.slice(0, SHOWN).map((c) => (
-                        <li key={`${c.kind}:${c.label}`} className="flex flex-wrap items-baseline gap-x-1.5">
+                        <li key={consumerKey(c)} className="flex flex-wrap items-baseline gap-x-1.5">
                           <span className="text-small text-muted-foreground">{c.kind}</span>
                           {c.to ? (
                             <Link to={c.to} params={c.params as never} search={c.search as never} className="font-medium underline underline-offset-2">

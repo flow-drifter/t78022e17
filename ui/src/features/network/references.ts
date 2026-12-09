@@ -10,12 +10,17 @@ import { addressOnly, type EdgeInterface } from "./inventory";
 
 type Query<T> = { data: T | undefined; error: unknown };
 
+/** Whether every list is read ("known"), one is not and failed ("unknown"), or one is still being read. */
+export function readState(queries: Query<unknown>[]): Consumers["state"] {
+  if (queries.every((q) => q.data !== undefined)) return "known";
+  return queries.some((q) => q.data === undefined && q.error) ? "unknown" : "loading";
+}
+
 /** The consumers once every list they are worked out from is read; loading or unknown until then. */
 export function consumersFrom(queries: Query<unknown>[], make: () => Consumer[]): Consumers {
-  if (queries.some((q) => q.data === undefined)) {
-    return queries.some((q) => q.data === undefined && q.error) ? { state: "unknown", why: "part of the configuration could not be read" } : { state: "loading" };
-  }
-  return { state: "known", items: make() };
+  const state = readState(queries);
+  if (state === "known") return { state, items: make() };
+  return state === "unknown" ? { state, why: "part of the configuration could not be read" } : { state };
 }
 
 const groupLabel = (g: UpstreamGroupDef) => g.name || g.id || "";
