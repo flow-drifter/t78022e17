@@ -2320,10 +2320,10 @@ impl Bypass {
                 n.addresses.push(addr_text.clone());
                 retained.added_addrs.push(addr_text);
             }
-            if capped_end < n.expires_at {
-                n.expires_at = capped_end;
-                *shortened = true;
-            } else if n.expires_at < capped_end {
+            // The allow keeps its expiry (already capped by the live policy): a timeout retry
+            // grants without `ops`, so a change may have extended it meanwhile. The commit
+            // re-times every key it lists, this one included, to that expiry.
+            if capped_end != n.expires_at {
                 *shortened = true;
             }
             *expanded = true;
@@ -2804,7 +2804,14 @@ impl Bypass {
     /// helper's acks, so a slow helper doesn't hold up other changes (#225).
     async fn retry_timed_out_expansions(&self, edge: &Edge) {
         let mut any_timeout = false;
-        let ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
+        let ids: Vec<String> = edge
+            .allows
+            .snapshot()
+            .allows
+            .iter()
+            .filter(|a| a.kind == AllowKind::Ip && crate::neighbours::parse_mac(&a.device).is_some())
+            .map(|a| a.allow_id.clone())
+            .collect();
         for id in &ids {
             if !self.retry_allow_expansion(edge, id, &mut any_timeout).await {
                 return;
@@ -8202,7 +8209,7 @@ pub(crate) mod tests {
 
             let listed = || edge.allows.list()[0].addresses.contains(&src_new.to_string());
             let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline && !listed() {
+            while Instant::now() < deadline && !(listed() && bypass.deferred_timeout_retry().is_none()) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert!(listed());
@@ -8363,6 +8370,102 @@ pub(crate) mod tests {
             .unwrap();
         assert!(a.addresses.contains(&src_new.to_string()));
         assert!(edge.fw.holds_allow(dev_a, &v4_pair_key(src_new, dst_a)));
+    }
+
+    /// A change that extends the allow while a timeout retry awaits its slow ack keeps its
+    /// expiry: the retry's settlement re-times the new key to it rather than shortening the
+    /// allow back to the expiry the retry granted with.
+    #[tokio::test]
+    async fn timeout_retry_keeps_an_extension_committed_while_it_waits() {
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:77").unwrap();
+        let dev = "aa:bb:cc:dd:ee:77";
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.20".parse().unwrap();
+        let dst: IpAddr = "93.184.216.182".parse().unwrap();
+
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, rt_on) = build_offline_test_edge_with_fw_tuning(
+            &cfg,
+            crate::firewall::FwTuning {
+                allow_ack: Duration::from_secs(30),
+                ..crate::firewall::FwTuning::default()
+            },
+        );
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg)
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace(&[(src, mac), (src_new, mac)]);
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(test_ip_allow("a-ext", dev, src, dst, now, 600))
+            .unwrap();
+        seed_initial_grants(&edge, &mut backend, dev, src, &[(dst, 600)]).await;
+
+        let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+        let retry = tokio::spawn(async move { b.retry_timed_out_expansions(&e).await });
+        let slow = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("the retry's Ensure")
+            .unwrap();
+        assert!(slow.is_ensure() && slow.key() == v4_pair_key(src_new, dst));
+
+        // The device extends the allow while the retry's ack is outstanding.
+        let extended = now.as_second() + 1800;
+        let entry = AllowEntry {
+            allow_id: Some("a-ext".into()),
+            block_id: None,
+            ip: None,
+            expires_at: extended,
+            subdomains: None,
+        };
+        let (b, e, rt) = (Arc::clone(&bypass), Arc::clone(&edge), Arc::clone(&rt_on));
+        let change = tokio::spawn(async move {
+            b.change(
+                &e,
+                &rt,
+                &DeviceKey::Mac(mac),
+                src,
+                vec![entry],
+                false,
+                "extension",
+            )
+            .await
+        });
+        while !change.is_finished() {
+            if let Ok(Some(op)) = tokio::time::timeout(Duration::from_millis(50), backend.recv()).await {
+                op.ack_ok();
+            }
+        }
+        change.await.unwrap().expect("the extension succeeds");
+        let stored = |id: &str| edge.allows.list().into_iter().find(|a| a.allow_id == id).unwrap();
+        assert_eq!(stored("a-ext").expires_at.as_second(), extended);
+
+        slow.ack_ok();
+        let settle = async {
+            while !retry.is_finished() {
+                if let Ok(Some(op)) = tokio::time::timeout(Duration::from_millis(50), backend.recv()).await {
+                    op.ack_ok();
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), settle)
+            .await
+            .expect("the retry finishes once acked");
+        let a = stored("a-ext");
+        assert_eq!(a.expires_at.as_second(), extended, "the extension stays");
+        assert!(a.addresses.contains(&src_new.to_string()));
+        let (old_key, new_key) = (v4_pair_key(src, dst), v4_pair_key(src_new, dst));
+        let (old_exp, new_exp) = (
+            edge.fw.live_exp(&old_key).unwrap(),
+            edge.fw.live_exp(&new_key).unwrap(),
+        );
+        assert!(
+            old_exp.abs_diff(new_exp) <= 1,
+            "both keys follow the extension: {old_exp} vs {new_exp}"
+        );
+        assert!(edge.fw.holds_allow(dev, &new_key));
     }
 
     /// In a multi-allow re-check, an earlier allow provisionally settled into `changes` is
