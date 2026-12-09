@@ -10,7 +10,7 @@
 //! Every route is added once, with its OpenAPI operation, to the list [`routes`] returns: the
 //! router serves that list and `web::openapi` documents it (docs/decisions/0007).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::Router;
@@ -484,20 +484,27 @@ pub struct ListenerValidation {
 }
 
 /// Checks a listener draft against what each of its edges reports and permits, before it is
-/// saved. It changes nothing and refuses nothing: a listener may be saved with problems (an
+/// saved. It changes nothing and refuses no problem: a listener may be saved with problems (an
 /// interface that isn't there yet), and the edge's own checks decide when it applies the config.
+/// It refuses a draft naming more distinct edges than are configured (at least one), rather than
+/// leave some of them out.
 async fn validate_listener(
     State(s): State<SharedState>,
     ApiJson(draft): ApiJson<model::ListenerDef>,
 ) -> ApiResult<Json<ListenerValidation>> {
     let m = s.config.model().await?;
-    let mut ids: Vec<String> = if draft.edges.is_empty() {
+    let ids: BTreeSet<String> = if draft.edges.is_empty() {
         m.edges.keys().cloned().collect()
     } else {
-        draft.edges.iter().take(m.edges.len().max(1)).cloned().collect()
+        draft.edges.iter().cloned().collect()
     };
-    ids.sort();
-    ids.dedup();
+    let bound = m.edges.len().max(1);
+    if ids.len() > bound {
+        return Err(ApiError::bad_request(format!(
+            "edges: names {} distinct edges; at most {bound} can be checked",
+            ids.len()
+        )));
+    }
     let edges = ids
         .into_iter()
         .map(|id| {

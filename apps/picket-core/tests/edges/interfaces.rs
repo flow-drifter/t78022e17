@@ -333,6 +333,25 @@ async fn a_listener_draft_is_checked_against_each_edge() {
     )
     .await;
     assert_eq!(v["edges"].as_array().unwrap().len(), 2);
+    // A repeated edge counts once, so it pushes no other edge out (#343).
+    let v = validate(
+        &c,
+        json!({"id": "lan", "proto": "dns", "bind": "[::]:53", "edges": [a.id, a.id, b.id]}),
+    )
+    .await;
+    assert_eq!(v["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(fit(&v, &b.id)["name"], "edge-b");
+    // More distinct edges than are configured is refused, not cut short.
+    let r = client()
+        .post(format!("{}/api/ui/v1/listener-checks", c.base("http")))
+        .header("cookie", c.cookie())
+        .header("X-Picket-UI", "1")
+        .json(&json!({"id": "lan", "proto": "dns", "bind": "[::]:53",
+                      "edges": [a.id, "gone", b.id]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
     // The check saved nothing, and a saved listener carries the same check in the edge's status.
     assert!(c.state.config.model().await.unwrap().listeners.is_empty());
     c.state
