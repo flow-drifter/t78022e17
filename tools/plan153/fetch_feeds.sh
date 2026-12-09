@@ -54,34 +54,7 @@ fetch "https://raw.githubusercontent.com/ipverse/rir-ip/7b5924b7a57637fa7745e691
     "ip/rir_us_v6_new.txt" "6fe8f2184a2d61a2aafbb5ae2fcd7085ad0b421afd431d1c696104fe0342e10f"
 
 if [[ ${FETCH_HISTORY:-1} == 1 ]]; then
-    python3 -I - "$here/hagezi_nov_history.json" "$work/hagezi_nov" <<'PY'
-import concurrent.futures, hashlib, json, os, sys, urllib.request
-manifest = json.load(open(sys.argv[1]))
-outdir = sys.argv[2]
-def get(row):
-    dst = os.path.join(outdir, row["file"])
-    if os.path.exists(dst):
-        data = open(dst, "rb").read()
-    else:
-        url = f"https://raw.githubusercontent.com/{manifest['repo']}/{row['sha']}/{manifest['path']}"
-        data = urllib.request.urlopen(url, timeout=30).read()
-    got = hashlib.sha256(data).hexdigest()
-    assert got == row["sha256"], f"{row['file']}: expected {row['sha256']} got {got}"
-    if not os.path.exists(dst):
-        # Written whole and verified, then renamed into place.
-        tmp = dst + ".part"
-        try:
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, dst)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-            raise
-with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-    list(ex.map(get, manifest["commits"]))
-print(f"Verified {len(manifest['commits'])} HaGeZi November revisions")
-PY
+    python3 -I "$here/fetch_history.py" "$here/hagezi_nov_history.json" "$work/hagezi_nov"
 fi
 
 # The sorted keys of the `||name^` rules in each input, derived again on every run from the feeds
