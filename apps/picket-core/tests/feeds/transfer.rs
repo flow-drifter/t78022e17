@@ -2282,6 +2282,112 @@ async fn imports_are_told_apart_by_media_type() {
     assert_eq!(st, StatusCode::CREATED, "{v}");
 }
 
+/// The applied MISP list type of `feed`.
+async fn applied_type(c: &Core, feed: &'static str) -> Option<String> {
+    c.state
+        .db
+        .read(move |db| Ok::<_, anyhow::Error>(picket_core::feeds::store::applied_misp_type(db, feed)?))
+        .await
+        .unwrap()
+}
+
+/// An untyped MISP list replacing a manual MISP feed's file, accepted before the feed's first run
+/// gives it its list type (the heavy lane held until the replacement's body is arriving), is
+/// refused once that run has applied the type: stored, it would leave the feed a file the MISP
+/// parser reads no rules from.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untyped_replacement_is_refused_once_the_feeds_first_run_types_it() {
+    let c = core_with(None).await;
+    let gate = block_heavy_lane_with(&c, false).await;
+    let (st, v) = import(
+        &c,
+        "/feeds/import?id=bare",
+        br#"{"name": "n", "type": "string", "list": ["x.example"]}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let version = v["version"].as_str().unwrap().to_string();
+    assert_eq!(runs(&c, "bare").await, 0, "its first run waits");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let parts = futures_util::stream::unfold(rx, |mut rx| async move {
+        let part = rx.recv().await?;
+        Some((
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())),
+            rx,
+        ))
+    });
+    tx.send(r#"{"name": "n", "#).unwrap();
+    let replace = ui(
+        &c,
+        Method::POST,
+        &format!("/feeds/bare/import?mode=replace&base_version={version}"),
+    )
+    .header("content-type", "text/plain")
+    .body(reqwest::Body::wrap_stream(parts))
+    .send();
+    let first_run = async {
+        wait_until("the replacement accepted, its body arriving", || async {
+            std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, |d| d.count()) > 0
+        })
+        .await;
+        gate.notify_one();
+        runs_done(&c, "bare", 1).await;
+        assert_eq!(applied_type(&c, "bare").await.as_deref(), Some("string"));
+        tx.send(r#""list": ["y.example"]}"#).unwrap();
+        drop(tx);
+    };
+    let (r, ()) = tokio::join!(replace, first_run);
+    let r = r.unwrap();
+    let st = r.status();
+    let v: Value = r.json().await.unwrap_or(Value::Null);
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    let file = get_json(&c, "/feeds/bare/file").await;
+    assert_eq!(file["version"].as_str(), Some(version.as_str()), "{file}");
+}
+
+/// A merge into a manual MISP feed builds its list from the feed's current file and keeps that
+/// file's type, so it is held against that type, not only the applied run's: a newer save of
+/// another type whose run hasn't applied yet refuses a merge of the applied type (`422`), and the
+/// file stays as saved. An untyped list is refused into a feed whose type is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_is_held_against_the_current_files_list_type() {
+    let c = core_with(None).await;
+    let (st, v) = import(
+        &c,
+        "/feeds/import?id=bare",
+        br#"{"name": "n", "type": "string", "list": ["x.example"]}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    runs_done(&c, "bare", 1).await;
+    let gate = block_heavy_lane_with(&c, false).await;
+    save(&c, "bare", r#"{"type": "hostname", "list": ["h.example"]}"#).await;
+    let version = get_json(&c, "/feeds/bare/file").await["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        applied_type(&c, "bare").await.as_deref(),
+        Some("string"),
+        "the save's run waits"
+    );
+    for body in [
+        br#"{"name": "n", "type": "string", "list": ["y.example"]}"#.as_slice(),
+        br#"{"name": "n", "list": ["y.example"]}"#.as_slice(),
+    ] {
+        let (st, v) = import(
+            &c,
+            &format!("/feeds/bare/import?mode=merge&base_version={version}"),
+            body.to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    }
+    let file = get_json(&c, "/feeds/bare/file").await;
+    assert_eq!(file["version"].as_str(), Some(version.as_str()), "{file}");
+    gate.notify_one();
+}
+
 /// F3 (feeds.md §1, api.md §7): saves, appends and imports into manual feeds return the file's
 /// `saved_at` beside its version; the run that reads the file carries it as `updated_at`, and
 /// `GET feeds/{id}/file` gives the same.

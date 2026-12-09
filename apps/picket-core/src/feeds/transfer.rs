@@ -825,7 +825,8 @@ fn merge_misp(
     let mut ty: Option<String> = None;
     let mut budget = max;
     let io = |e: rusqlite::Error| std::io::Error::other(e.to_string());
-    for p in current.into_iter().chain(std::iter::once(imported)) {
+    let has_current = current.is_some();
+    for (i, p) in current.into_iter().chain(std::iter::once(imported)).enumerate() {
         let tx = c.transaction().map_err(anyhow::Error::from)?;
         {
             let mut ins = tx
@@ -843,6 +844,15 @@ fn merge_misp(
                     })
                 })
                 .map_err(|e| manual::body_err(BodyError::from(e), max))?;
+            // The merged list keeps the current file's type, so the import must have it too: the
+            // current file may be a newer save than the run the import was accepted against.
+            if has_current
+                && i == 1
+                && let Some(cur) = ty.as_deref()
+                && t.as_deref() != Some(cur)
+            {
+                return Err(misp_type_refusal(t.as_deref(), cur, "the feed's file"));
+            }
             if ty.is_none() {
                 ty = t;
             }
@@ -959,15 +969,27 @@ fn same_format(def: &FeedDef, made: &Made, target_type: Option<&str>) -> Result<
             d(&ours)
         )));
     }
+    // An untyped list stored into a manual feed of a known type would leave it a file the MISP
+    // parser reads no rules from.
     if def.format == FeedFormat::MispWarninglist
-        && let (Some(a), Some(b)) = (s.misp_type.as_deref(), target_type)
-        && a != b
+        && let Some(b) = target_type
+        && s.misp_type.as_deref().map_or(def.is_manual(), |a| a != b)
     {
-        return Err(invalid(format!(
-            "the import is a MISP list of type {a:?} and the feed's {b:?}: they need the same type"
-        )));
+        return Err(misp_type_refusal(s.misp_type.as_deref(), b, "the feed's"));
     }
     Ok(())
+}
+
+/// An import whose MISP list type (none: `import` untyped) differs from `target`'s (`422`).
+fn misp_type_refusal(import: Option<&str>, target: &str, of: &str) -> SaveError {
+    match import {
+        Some(a) => invalid(format!(
+            "the import is a MISP list of type {a:?} and {of} {target:?}: they need the same type"
+        )),
+        None => invalid(format!(
+            "the import is a MISP list with no type and {of} is of type {target:?}: they need the same type"
+        )),
+    }
 }
 
 /// Two `safety_check_against` lists name the same warn bundles (feeds.md §1: the bundles a feed is checked
@@ -1317,6 +1339,7 @@ pub async fn import(
                 .ok_or_else(|| invalid("a new manual feed needs an id (?id=)"))?;
             let def = new_manual_def(&id, name, &s, made.declared.as_ref(), made.settings.is_some(), &q)?;
             let body = crate::config::feed_live::feed_body(&def);
+            let own_type = s.misp_type.clone();
             // The feed this import created is the one it may store its file into, while it reads
             // files as created: its source generation and how it reads files are read in the
             // transaction that creates it, so a deletion, a re-creation with its id or an edit
@@ -1329,7 +1352,7 @@ pub async fn import(
                     actor.clone(),
                     crate::config::SaveOpts::default(),
                     move |_| Ok(Op::Create(body)),
-                    |tx, out| {
+                    move |tx, out| {
                         let created = crate::config::store::load_feed(tx, &out.id)
                             .map_err(crate::error::CoreError::Other)?
                             .ok_or_else(|| {
@@ -1340,7 +1363,7 @@ pub async fn import(
                         let binding = super::store::ImportBinding {
                             format: created.format,
                             format_options: created.format_options,
-                            misp_type: None,
+                            misp_type: own_type,
                         };
                         Ok((super::store::source_gen(tx, &out.id)?, binding))
                     },
@@ -1676,9 +1699,10 @@ pub(super) fn reads_as(
 
 /// True while manual feed `feed` still takes an import checked as `b` says (`manual::Needs::Reads`):
 /// the same format and effective `format_options`, and, `b.misp_type` being the import's own MISP
-/// list type, the feed's applied list type the same when both are known, as at the import's
-/// acceptance ([`same_format`]). A feed whose first run gives it its type meanwhile still takes
-/// an import of that type.
+/// list type, the feed's applied list type, once known, the same, as at the import's acceptance
+/// ([`same_format`]). A feed whose first run gives it its type meanwhile still takes an import
+/// of that type, but no longer an untyped one. A merge also holds the import's type against the
+/// current file's ([`merge_misp`]), which the write is stored only over (`manual::still_current`).
 pub(super) fn reads_alike_for_import(
     c: &rusqlite::Connection,
     feed: &str,
@@ -1693,7 +1717,8 @@ pub(super) fn reads_alike_for_import(
     Ok(
         match (b.misp_type.as_deref(), super::store::applied_misp_type(c, feed)?) {
             (Some(import), Some(applied)) => import == applied,
-            _ => true,
+            (None, Some(_)) => false,
+            (_, None) => true,
         },
     )
 }

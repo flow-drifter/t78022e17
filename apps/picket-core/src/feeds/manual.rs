@@ -130,7 +130,7 @@ pub(crate) enum Needs {
     Lines,
     /// An import: the feed still reads files as the import was checked against: its format and
     /// effective `format_options`, and the import's own MISP list type against the feed's
-    /// applied one when both are known, as at its acceptance (`transfer::reads_alike_for_import`).
+    /// applied one once known, as at its acceptance (`transfer::reads_alike_for_import`).
     Reads(super::store::ImportBinding),
 }
 
