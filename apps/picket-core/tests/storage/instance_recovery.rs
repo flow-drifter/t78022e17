@@ -214,6 +214,26 @@ async fn validated(c: &Core, id: &str) -> Value {
     find(&recovery_view(c).await)
 }
 
+/// A change without a session to a path outside the UI API, optionally naming a dataset: what
+/// its router answers, never the guard's `starting` or `dataset_replaced` (#340).
+async fn post_outside_the_api(c: &Core, path: &str, dataset: Option<&str>) -> reqwest::Response {
+    let mut req = common::client()
+        .post(format!("{}{path}", c.base("http")))
+        .header("X-Picket-UI", "1");
+    if let Some(d) = dataset {
+        req = req.header("x-picket-dataset", d);
+    }
+    req.send().await.unwrap()
+}
+
+const OUTSIDE_THE_API: [&str; 5] = [
+    "/lists/x",
+    "/lanca/x",
+    "/browser-extension/x",
+    "/healthz",
+    "/some-ui-route",
+];
+
 /// The start the re-executed process makes: on a copy of `c`'s directory (an in-process core
 /// never releases its directory), with `c` stopped first.
 async fn restart(c: Core, srv: &TestServer) -> Core {
@@ -328,6 +348,16 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    // Nor is one outside the UI API: those paths answer as their router does, whatever dataset
+    // it names.
+    for path in OUTSIDE_THE_API {
+        let named = post_outside_the_api(&b, path, Some(&dataset_before))
+            .await
+            .status();
+        let unnamed = post_outside_the_api(&b, path, None).await.status();
+        assert_eq!(named, unnamed, "{path}");
+        assert_ne!(named, StatusCode::CONFLICT, "{path}");
+    }
     // Signing in is no change to the data: a page of the replaced dataset signs in, then reloads.
     let r = common::client()
         .post(format!("{}/api/ui/v1/session", b.base("http")))
@@ -726,6 +756,11 @@ async fn nothing_is_taken_until_the_install_is_confirmed() {
     let r = edge.post_logs_once(std::slice::from_ref(&line)).await;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(r.headers().contains_key("retry-after"));
+    // Outside the UI API, a request without a session isn't told core is starting.
+    for path in OUTSIDE_THE_API {
+        let r = post_outside_the_api(&a, path, None).await;
+        assert_ne!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
     // Refused before anything was taken.
     assert_eq!(
         q_i64(&a, "SELECT count(*) FROM secrets WHERE name = 'held'").await,

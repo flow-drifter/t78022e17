@@ -228,8 +228,10 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
     }
 
     // 6. No change while the install this start runs is unconfirmed (decision record 0240): a
-    // rollback would undo it. Confirmation follows the listeners within moments.
-    if is_mutating(req.method())
+    // rollback would undo it. Confirmation follows the listeners within moments. Only on the UI
+    // API, once the session is checked: other paths answer as their router does.
+    if class == PathClass::Api
+        && is_mutating(req.method())
         && !state.recovery.confirmed()
         && !signs_in_or_out(req.method(), req.uri().path())
     {
@@ -245,7 +247,8 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
     // recovery replaced what it was made from. Checked once the session is: a recovery ends every
     // session, so a page of the replaced dataset is asked to sign in first, and the dataset is
     // never told to a request without one. Signing in and out change no data.
-    if is_mutating(req.method())
+    if class == PathClass::Api
+        && is_mutating(req.method())
         && let Some(d) = req.headers().get(DATASET_HEADER)
         && d.as_bytes() != state.recovery.dataset.as_bytes()
         && !signs_in_or_out(req.method(), req.uri().path())
