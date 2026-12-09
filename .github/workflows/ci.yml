@@ -26,8 +26,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Main pushes share one running slot and one replaceable pending slot. Each runs the full suite.
-  group: ci-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
+  # Each main commit can build as soon as runners are available.
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: never
@@ -70,7 +70,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      # Only PRs select jobs from their diff. A main build also covers superseded pushes.
+      # Only PRs select jobs from their diff. Main builds run the full suite.
       - name: Select jobs by changed paths
         id: filter
         if: github.event_name == 'pull_request'
