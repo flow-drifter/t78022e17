@@ -511,6 +511,9 @@ pub struct Feeds {
     learners: Mutex<HashMap<String, Learner>>,
     /// Manual feed uploads and imports in progress ([`manual::MAX_UPLOADS`]).
     uploads: Arc<tokio::sync::Semaphore>,
+    /// The busy discards' lookups of a saved discard in progress ([`pending::discard`]): the
+    /// readers of the shared pool they hold, at most one.
+    discard_lookups: Arc<tokio::sync::Semaphore>,
     /// Request-body bytes spooled now, across uploads ([`manual`]).
     spooled: Arc<std::sync::atomic::AtomicU64>,
     /// The SQS long-poll tasks ([`sqs`]).
@@ -576,6 +579,7 @@ impl Feeds {
             save_locks: Mutex::new(HashMap::new()),
             learners: Mutex::new(HashMap::new()),
             uploads: Arc::new(tokio::sync::Semaphore::new(manual::MAX_UPLOADS)),
+            discard_lookups: Arc::new(tokio::sync::Semaphore::new(1)),
             spooled: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sqs: sqs::Tasks::default(),
             maintain: Arc::default(),
@@ -633,6 +637,12 @@ impl Feeds {
     /// A slot for one manual feed upload or import, if one is free (README §2 Bounded).
     pub(crate) fn upload_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.uploads.clone().try_acquire_owned().ok()
+    }
+
+    /// The slot for a busy discard's lookup, if no other holds it (README §2 Bounded): a reader
+    /// it takes stays held until its read ends, even once its request has answered.
+    pub(crate) fn discard_lookup_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.discard_lookups.clone().try_acquire_owned().ok()
     }
 
     /// The shared count of spooled request-body bytes.
