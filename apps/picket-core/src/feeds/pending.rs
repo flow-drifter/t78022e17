@@ -24,8 +24,8 @@
 //!   waits for nor takes the feed), for as long as that discard stands: a later judgement of
 //!   the run (an `update_gates` edit re-gating it) or the feed's deletion ends it, and a run
 //!   held again by a re-gate is discarded again like any. A request overlapping a discard not
-//!   yet committed, or one whose lookup fails or gets no reader within [`BUSY_LOOKUP_WAIT`],
-//!   is still `409 busy`.
+//!   yet committed, or one whose lookup fails, gets no reader within [`BUSY_LOOKUP_WAIT`] or
+//!   finds another busy discard's lookup still reading, is still `409 busy`.
 //!
 //! Every end of a wait is recorded on the run's row ([`Resolution`]), and a waiting run that is
 //! applied moves to a new id with `source_run` naming the old one, which `GET
@@ -483,7 +483,9 @@ fn discard_stands(r: &RunRow) -> bool {
 }
 
 /// The longest a busy discard waits for its lookup ([`discarded`]), a reader of the shared pool
-/// included (README §2 Bounded): readers taken by other work never hold up its `409 busy`.
+/// included (README §2 Bounded): readers taken by other work never hold up its `409 busy`. A
+/// lookup that outlasts it keeps its reader until its read ends, so these lookups hold one
+/// reader at most ([`super::Feeds::discard_lookup_slot`]).
 const BUSY_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The feed's run `run` while a committed discard of it stands ([`discard_stands`]): what a
@@ -491,8 +493,13 @@ const BUSY_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// doesn't hold it up. Only a row of this feed's current life is read (none of a deleted feed
 /// with its id whose purge waits: its runs are older than the purge's), only a rejected one,
 /// and only its resolution is decoded before it is known to be the discard: any other row,
-/// whatever else it holds, leaves the answer `409 busy`.
+/// whatever else it holds, leaves the answer `409 busy`. So does another busy discard's lookup
+/// still reading: it is an error.
 async fn discarded(s: &SharedState, feed: &str, run: i64) -> anyhow::Result<Option<RunRow>> {
+    let slot = s
+        .feeds
+        .discard_lookup_slot()
+        .ok_or_else(|| anyhow::anyhow!("another busy discard's lookup is still reading"))?;
     let f = feed.to_string();
     let sql = format!(
         "SELECT {} FROM feed_runs WHERE id = ?1 AND feed_id = ?2 AND status = 'rejected'
@@ -501,6 +508,8 @@ async fn discarded(s: &SharedState, feed: &str, run: i64) -> anyhow::Result<Opti
     );
     let row =
         s.db.read(move |c| {
+            // The slot is held as long as the reader, past a request that stopped waiting.
+            let _slot = slot;
             c.query_row(&sql, params![run, f], |row| {
                 let rusqlite::types::ValueRef::Text(bytes) = row.get_ref("resolution_json")? else {
                     return Ok(None);

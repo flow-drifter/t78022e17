@@ -1234,6 +1234,75 @@ async fn a_busy_discard_never_waits_for_a_reader() {
     );
 }
 
+/// #223: busy discards' lookups hold one reader of the core database at most, even once their
+/// requests have answered. Here each lookup is stalled for seconds (the purges table swapped for
+/// a slow view while a check holds the feed), and more retries than there are readers come at
+/// once: each is `409 busy`, and an unrelated read still gets a reader while the lookup reads.
+/// Once it ends, a retry answers the row the discard saved, the feed still busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_busy_discard_lookups_leave_readers_free() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    let (st, first) = post(&c, &path, Value::Null).await;
+    assert_eq!(
+        (st, first["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{first}"
+    );
+    let release = hold_check(&c, &h, "rd").await;
+    let sql = |batch: &'static str| {
+        let db = c.state.db.clone();
+        async move {
+            db.write(move |db| Ok::<_, anyhow::Error>(db.execute_batch(batch)?))
+                .await
+                .unwrap();
+        }
+    };
+    // Some seconds of counting for every lookup that reads it.
+    sql("ALTER TABLE feed_purges RENAME TO feed_purges_away;
+         CREATE VIEW feed_purges(feed_id, run_id, at) AS
+           WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000000)
+           SELECT 'none' || max(i), max(i), '' FROM n;")
+    .await;
+    let retries = futures_util::future::join_all((0..8).map(|_| post(&c, &path, Value::Null))).await;
+    sql("DROP VIEW feed_purges; ALTER TABLE feed_purges_away RENAME TO feed_purges;").await;
+    for (st, e) in retries {
+        assert_eq!(
+            (st, e["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("busy")),
+            "{e}"
+        );
+    }
+    let db = c.state.db.clone();
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        db.read(|db| {
+            Ok::<i64, anyhow::Error>(db.query_row("SELECT count(*) FROM feed_runs", [], |r| r.get(0))?)
+        }),
+    )
+    .await
+    .expect("an unrelated read gets a reader while the lookup reads")
+    .unwrap();
+    assert!(n > 0);
+    let saved = Mutex::new(None);
+    wait_until("a retry to answer the saved row", || async {
+        let (st, row) = post(&c, &path, Value::Null).await;
+        let done = st == StatusCode::OK;
+        *saved.lock().unwrap() = Some(row);
+        done
+    })
+    .await;
+    assert_eq!(
+        saved.into_inner().unwrap(),
+        Some(first),
+        "the row the discard saved"
+    );
+    assert!(c.state.feeds.is_busy("rd"), "the held check still holds the feed");
+    release_check(&c, &h, release, "rd").await;
+}
+
 /// #126: a rejected update is not accepted by hand.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejected_update_is_not_overridable() {
