@@ -191,7 +191,7 @@ impl Dnssec {
         self.cap.store(cap.max(1), Ordering::Relaxed);
     }
 
-    fn shared(&self) -> Option<Shared> {
+    fn shared(&self, clock: &Arc<crate::clock::Clock>) -> Option<Shared> {
         let resolver = self.resolver.lock().ok()?.clone()?;
         let anchors = self
             .anchors
@@ -204,6 +204,7 @@ impl Dnssec {
             cache: self.cache.clone(),
             limiter: self.limiter.clone(),
             anchors,
+            clock: clock.clone(),
         })
     }
 }
@@ -746,7 +747,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     if !settings.dnssec.audit.enabled || state.scheduler.light.is_full() {
         return Ok(0);
     }
-    let Some(shared) = state.dnssec.shared() else {
+    let Some(shared) = state.dnssec.shared(&state.clock) else {
         return Ok(0);
     };
     let now_s = state.clock.now_ts();
@@ -885,7 +886,8 @@ async fn check(state: &AppState, shared: &Shared, it: &Item) -> Verdict {
     match (it.kind, &it.wire, &it.answer_id) {
         (Kind::Answer, Some(wire), Some(id)) => {
             let t = epoch(it.received_at.as_deref(), state.clock.now());
-            if let Some(v) = state.dnssec.memo.get(id, t) {
+            let now = u64::try_from(state.clock.now().as_second()).unwrap_or(0);
+            if let Some(v) = state.dnssec.memo.get(id, t, now) {
                 return v;
             }
             let v = validator::validate(shared, Subject::Logged { query, wire }, t).await;
