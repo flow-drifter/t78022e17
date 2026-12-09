@@ -129,6 +129,19 @@ export function resyncPagedLists(qc: QueryClient, replaced = false): Set<string>
 }
 
 /**
+ * "Re-check loaded pages": reads a mounted bounded list's loaded range again through the reconnect
+ * path (`resyncPagedLists`), keeping its depth. Its sweep reads every loaded page, so its later
+ * passes do not mark the pages earlier ones read (`olderUnchecked`).
+ */
+function recheckLoadedPages(qc: QueryClient, hash: string): void {
+  const entries = pagedObservers.get(qc)?.get(hash);
+  const query = qc.getQueryCache().get(hash);
+  if (!entries || !query || !resyncObserverGroup(entries)) return;
+  const state = getQueryState(query);
+  state.recheckGen = state.resyncGen;
+}
+
+/**
  * Refreshes the paged lists matching `filters` after an event that says rows were added (lists
  * whose loaded rows never change, new ones coming first): a list a mounted `usePagedList` shows
  * reads again as that hook does, at most once per PAGED_EVENT_GAP_MS (an event within it, or
@@ -201,6 +214,27 @@ function commitHeadData<P extends ListPage>(
   clearError();
 }
 
+/**
+ * Whether older loaded pages are now kept without having been read again (`olderUnchecked`). Set
+ * before the commit so the render it causes shows it: by a first-page-only read on mount or coming
+ * back online (`markKept`), and by a reconnect pass that kept pages an earlier pass read, unless
+ * the operator's re-check started that sweep. A reconnect's first pass reads the loaded range
+ * again, so it clears the mark, as does a list left with one page.
+ */
+function noteUncheckedPages(
+  state: PagedQueryState,
+  mode: RefreshMode,
+  pages: number,
+  reusedScanned: boolean,
+  markKept: boolean,
+  startedResyncGen: number,
+): void {
+  if (pages <= 1) state.olderUnchecked = false;
+  else if (mode === "head") state.olderUnchecked ||= markKept;
+  else if (!reusedScanned) state.olderUnchecked = false;
+  else if (startedResyncGen !== state.recheckGen) state.olderUnchecked = true;
+}
+
 /** Reads the first page and joins or authoritatively revalidates it. */
 async function executeHeadRead<P extends ListPage, S>(deps: {
   qc: QueryClient;
@@ -210,8 +244,9 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
   find: () => CachedPagedQuery<P> | undefined;
   callbacks: PagedCallbacks<P, S>;
   mode: RefreshMode;
+  markKept: boolean;
 }): Promise<HeadReadOutcome> {
-  const { qc, hash, signal, query, find, callbacks, mode } = deps;
+  const { qc, hash, signal, query, find, callbacks, mode, markKept } = deps;
   const startedResyncGen = getQueryState(query).resyncGen;
   const baseline = {
     at: query.state.dataUpdatedAt,
@@ -244,6 +279,7 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
       state.pendingGap = false;
       state.lastResyncResumeCount = -1;
     }
+    noteUncheckedPages(getQueryState(query), mode, resolved.data.pages.length, resolved.reusedScanned, markKept, startedResyncGen);
     commitHeadData(qc, query, resolved.data, resolved.meta, callbacks.keep !== undefined, resolved.trackTail, () =>
       setQueryFailedHead(qc, hash, query, null),
     );
@@ -408,12 +444,13 @@ async function runHeadRefresh<P extends ListPage>(
   bounded: boolean,
   reading: boolean,
   onlyIfStale: boolean,
-  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<HeadReadOutcome>,
+  markKept: boolean,
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode, markKept?: boolean) => Promise<HeadReadOutcome>,
 ): Promise<void> {
   if (reading || !query || !usesHeadRefresh(query, bounded)) return;
   const needsResync = isResyncPending(query);
   if (query.state.fetchStatus !== "idle" || (onlyIfStale && !query.isStale() && !needsResync)) return;
-  await readHead(query, needsResync ? "resync" : "head");
+  await readHead(query, needsResync ? "resync" : "head", markKept);
 }
 
 async function runRetryHead<P extends ListPage>(
@@ -553,7 +590,7 @@ function createReadRunner<P extends ListPage, S>(deps: {
     const q = find();
     return q !== undefined && queryStates.get(q)?.activeRead !== undefined;
   };
-  const readHead = async (query: CachedPagedQuery<P>, mode: RefreshMode = "head"): Promise<HeadReadOutcome> => {
+  const readHead = async (query: CachedPagedQuery<P>, mode: RefreshMode = "head", markKept = false): Promise<HeadReadOutcome> => {
     if (mountSignal.aborted) return "superseded";
     // Freeze observer callbacks on start so re-keying the initiating observer cannot redirect shared reads.
     const callbacks = latest.current;
@@ -564,7 +601,7 @@ function createReadRunner<P extends ListPage, S>(deps: {
     state.activeRead = { ctrl: readCtrl, token };
     let outcome: HeadReadOutcome = "superseded";
     try {
-      outcome = await executeHeadRead({ qc, hash, signal: readCtrl.signal, query, find, callbacks, mode });
+      outcome = await executeHeadRead({ qc, hash, signal: readCtrl.signal, query, find, callbacks, mode, markKept });
       return outcome;
     } finally {
       finishHeadRead({ qc, hash, query, state, token, mode, outcome, aborted: readCtrl.signal.aborted });
@@ -624,22 +661,22 @@ function handleContinueResync<P extends ListPage>(args: {
 function triggerMountRefresh<P extends ListPage>(
   initialQuery: CachedPagedQuery<P> | undefined,
   signal: AbortSignal,
-  refresh: (onlyIfStale: boolean) => Promise<void>,
+  refresh: (onlyIfStale: boolean, markKept?: boolean) => Promise<void>,
 ): void {
   if (initialQuery && isResyncPending(initialQuery) && initialQuery.state.fetchStatus !== "idle") {
     const afterFetch = () => {
-      if (!signal.aborted) void refresh(true);
+      if (!signal.aborted) void refresh(true, true);
     };
     void initialQuery.promise?.then(afterFetch, afterFetch);
     return;
   }
-  void refresh(true);
+  void refresh(true, true);
 }
 
 function subscribeRefreshTriggers(
   interval: number | undefined,
   isBounded: () => boolean,
-  refresh: (onlyIfStale: boolean) => Promise<void>,
+  refresh: (onlyIfStale: boolean, markKept?: boolean) => Promise<void>,
 ): () => void {
   const poll =
     interval === undefined
@@ -651,7 +688,7 @@ function subscribeRefreshTriggers(
     if (focused) void refresh(true);
   });
   const unsubscribeOnline = onlineManager.subscribe((online) => {
-    if (online && isBounded()) void refresh(true);
+    if (online && isBounded()) void refresh(true, true);
   });
   return () => {
     clearInterval(poll);
@@ -681,7 +718,10 @@ function attachPagedRefresh<P extends ListPage, S>(deps: {
   }
   setResyncing(hasPendingGap(initialQuery));
   const runner = createReadRunner({ qc, hash, mountSignal: ctrl.signal, find, latest });
-  const refresh = (onlyIfStale: boolean) => runHeadRefresh(find(), isBounded(), runner.isReading(), onlyIfStale, runner.readHead);
+  // Mount and coming back online may follow missed records anywhere in the list: a first-page-only
+  // read then marks the older pages it kept (`olderUnchecked`).
+  const refresh = (onlyIfStale: boolean, markKept = false) =>
+    runHeadRefresh(find(), isBounded(), runner.isReading(), onlyIfStale, markKept, runner.readHead);
   retryHeadRef.current = () => runRetryHead(find(), isBounded(), runner.isReading(), runner.readHead);
   const events = createPagedEventHandler({
     qc,
@@ -947,7 +987,8 @@ function readPagedProxyProp(
  * next page that lands meanwhile, or is still out, holds reads as new. A failed read shows as the
  * list's error until the list's data changes again (Retry reads every loaded page, or runs a
  * merge-preserving head refresh when `keep` bounds a live window). Events that add rows read the
- * same way, throttled (`refreshPagedLists`).
+ * same way, throttled (`refreshPagedLists`). A bounded list says when older loaded pages were kept
+ * without being read again (`olderUnchecked`); `recheckLoaded` reads them all again.
  */
 export function usePagedList<P extends ListPage, S = undefined>({
   queryKey,
@@ -1005,8 +1046,12 @@ export function usePagedList<P extends ListPage, S = undefined>({
   const wrapRefetch = bounded && !q.isFetchNextPageError && !replacementPending;
   const isResyncing = hasPendingGap(cached) || (!replacementPending && resyncing && isResyncPending(cached));
   const isRefetchError = !replacementPending && effectiveError !== null && q.data !== undefined && !isPaginationError;
-  return new Proxy(q as typeof q & { isResyncing: boolean }, {
+  const olderUnchecked =
+    bounded && !replacementPending && !isResyncing && (q.data?.pages.length ?? 0) > 1 && cached !== undefined && queryStates.get(cached)?.olderUnchecked === true;
+  return new Proxy(q as typeof q & { isResyncing: boolean; olderUnchecked: boolean; recheckLoaded: () => void }, {
     get(target, prop) {
+      if (prop === "olderUnchecked") return olderUnchecked;
+      if (prop === "recheckLoaded") return () => recheckLoadedPages(qc, hash);
       if (prop === "refetch" && wrapRefetch) {
         return () =>
           retryOrRefetch(

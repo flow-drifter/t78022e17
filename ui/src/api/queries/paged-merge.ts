@@ -823,6 +823,8 @@ export interface ResolvedRefresh<P extends ListPage> {
   meta: HeadMeta | undefined;
   trackTail: boolean;
   clearedResync: boolean;
+  /** A reconnect pass kept older pages an earlier pass of the same sweep read, without reading them again. */
+  reusedScanned: boolean;
 }
 
 async function resolvePlannedBoundary<P extends ListPage>(args: {
@@ -844,10 +846,10 @@ async function resolvePlannedBoundary<P extends ListPage>(args: {
     skipPruneCheck: hasRetain === false,
     cleanPages,
   });
-  if (plan.kind === "none") return { data: materializeView(view), meta, trackTail: false, clearedResync: false };
+  if (plan.kind === "none") return { data: materializeView(view), meta, trackTail: false, clearedResync: false, reusedScanned: false };
   if (plan.kind === "prune") {
     const pruned = buildPrunedCommit(view, meta, head.items.length, retain, rowKey);
-    return { data: pruned.data, meta: pruned.meta, trackTail: false, clearedResync: false };
+    return { data: pruned.data, meta: pruned.meta, trackTail: false, clearedResync: false, reusedScanned: false };
   }
   const revalidated = await revalidateBoundary({
     plan,
@@ -861,7 +863,7 @@ async function resolvePlannedBoundary<P extends ListPage>(args: {
     maxSteps: remainingSteps,
   });
   if (!revalidated) return null;
-  return { data: revalidated.data, meta: revalidated.meta, trackTail: true, clearedResync: false };
+  return { data: revalidated.data, meta: revalidated.meta, trackTail: true, clearedResync: false, reusedScanned: false };
 }
 
 async function resolveResyncContinuation<P extends ListPage>(
@@ -882,6 +884,7 @@ async function resolveResyncContinuation<P extends ListPage>(
         meta: bridged.meta,
         trackTail: bridged.droppedTail || env.tailTracked,
         clearedResync: bridged.meta.pending === undefined,
+        reusedScanned: true,
       };
     }
     view = viewFromData(bridged.data);
@@ -895,6 +898,7 @@ async function resolveResyncContinuation<P extends ListPage>(
       meta: res.meta,
       trackTail: res.prunedTail || env.tailTracked,
       clearedResync: res.meta.pending === undefined,
+      reusedScanned: false,
     };
   }
   const resolved = await resolvePlannedBoundary({ env, view, meta, remainingSteps, cleanPages });
@@ -903,6 +907,7 @@ async function resolveResyncContinuation<P extends ListPage>(
     ...resolved,
     trackTail: resolved.trackTail || env.tailTracked,
     clearedResync: resolved.meta?.pending === undefined,
+    reusedScanned: true,
   };
 }
 
@@ -929,6 +934,7 @@ async function resolveResyncRefresh<P extends ListPage>(
         meta: res.meta,
         trackTail: res.prunedTail || env.tailTracked,
         clearedResync: res.meta.pending === undefined,
+        reusedScanned: true,
       };
     }
     const prevSplit = findPendingSplit(prevPending, env.oldData.pages, env.rowKey);
@@ -943,6 +949,7 @@ async function resolveResyncRefresh<P extends ListPage>(
     meta: res.meta,
     trackTail: res.prunedTail || env.tailTracked,
     clearedResync: res.meta.pending === undefined,
+    reusedScanned: false,
   };
 }
 
@@ -951,7 +958,7 @@ export async function resolveBoundedRefresh<P extends ListPage>(
 ): Promise<ResolvedRefresh<P> | null> {
   if (args.mode === "resync") return resolveResyncRefresh(args);
   const initial = mergeHeadCore(args.oldData, args.head, args.rowKey);
-  if (!args.retain) return { data: materializeView(initial.view), meta: undefined, trackTail: false, clearedResync: false };
+  if (!args.retain) return { data: materializeView(initial.view), meta: undefined, trackTail: false, clearedResync: false, reusedScanned: false };
   const env: RefreshEnv<P> = { ...args, retain: args.retain, hasRetain: true };
   const prevMeta = getHeadMeta(args.oldData.pages[0]);
   const cleanPages = activeCleanPages(prevMeta?.retainCache, args.snap, args.hasSnapshot === true, args.retain);
@@ -962,7 +969,7 @@ export async function resolveBoundedRefresh<P extends ListPage>(
     const bridged = await bridgeHeadGap(env, initial.meta, initial.headKeys, cleanPages);
     if (!bridged) return null;
     if (bridged.kind === "done") {
-      return { data: bridged.data, meta: bridged.meta, trackTail: bridged.droppedTail || args.tailTracked, clearedResync: false };
+      return { data: bridged.data, meta: bridged.meta, trackTail: bridged.droppedTail || args.tailTracked, clearedResync: false, reusedScanned: false };
     }
     view = viewFromData(bridged.data);
     meta = bridged.meta;

@@ -55,6 +55,11 @@ export interface PagedQueryState {
   lastUserSuccessCount: number;
   lastResyncResumeCount: number;
   readGen: number;
+  /** Older loaded pages were kept without being read again (a first-page-only refresh on mount or
+   * coming back online, or a reconnect pass that reused pages scanned before it). */
+  olderUnchecked: boolean;
+  /** The resync generation the operator's "Re-check loaded pages" started, or -1. */
+  recheckGen: number;
   activeRead?: ActiveQueryRead;
   continueTimer?: ReturnType<typeof setTimeout>;
   inFlightRefetch?: RefetchCycle;
@@ -102,6 +107,8 @@ export function getQueryState(query: object): PagedQueryState {
       lastUserSuccessCount: -1,
       lastResyncResumeCount: -1,
       readGen: 0,
+      olderUnchecked: false,
+      recheckGen: -1,
     };
     queryStates.set(query, state);
   }
@@ -337,7 +344,7 @@ function handleCacheError(qc: QueryClient, hash: string, state: PagedQueryState 
 }
 
 function syncCommitBookkeeping(
-  query: { state: { dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
+  query: { state: { dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown; fetchMeta?: unknown } },
   state: PagedQueryState | undefined,
   manual: boolean | undefined,
 ): void {
@@ -354,11 +361,13 @@ function syncCommitBookkeeping(
   state.inFlightRefetch = undefined;
   state.authoritativeCommit = undefined;
   state.lastUserSuccessCount = query.state.dataUpdateCount;
+  // TanStack's refetch read every loaded page again; a next page only added one.
+  if (!(query.state.fetchMeta as { fetchMore?: unknown } | null | undefined)?.fetchMore) state.olderUnchecked = false;
 }
 
 function handleCacheUpdate(
   qc: QueryClient,
-  query: { queryHash: string; queryKey: readonly unknown[]; state: { data?: unknown; dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
+  query: { queryHash: string; queryKey: readonly unknown[]; state: { data?: unknown; dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown; fetchMeta?: unknown } },
   action: { type: string; manual?: boolean },
 ): void {
   const state = queryStates.get(query);
@@ -460,6 +469,7 @@ export function fenceReplacementCache(qc: QueryClient): void {
     state.authoritativeCommit = undefined;
     state.seenIndex = undefined;
     state.failedHead = undefined;
+    state.olderUnchecked = false;
     // Cancel in-flight fetches without revert BEFORE clearing data/error so a subsequent
     // cancelQueries({ silent: true }) (which defaults revert: true) cannot restore old state.
     void query.cancel({ silent: true, revert: false });
