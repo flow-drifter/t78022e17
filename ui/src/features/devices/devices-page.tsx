@@ -24,13 +24,13 @@ import { DeviceMacs, MacList, deviceLabel } from "./mac";
 import { devicesUsingProfile, impactLine, protectionFor, type Protection } from "./protection";
 
 /** The devices the edges saw in the retained query log. */
-export function useSeenDevices() {
-  return useQuery({ queryKey: ["devices"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/devices", { signal })) });
+export function useSeenDevices(enabled = true) {
+  return useQuery({ enabled, queryKey: ["devices"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/devices", { signal })) });
 }
 
-/** A device key's name among the seen devices, else the key itself. */
-export function useDeviceLabel(): (key: string) => string {
-  const devices = useSeenDevices();
+/** A device key's name among the seen devices (read while `enabled`), else the key itself. */
+export function useDeviceLabel(enabled = true): (key: string) => string {
+  const devices = useSeenDevices(enabled);
   return (key) => {
     const d = devices.data?.items.find((x) => x.key === key);
     return d ? deviceLabel(d) : key;

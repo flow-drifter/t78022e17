@@ -336,7 +336,7 @@ describe("a device", () => {
 
   it("with no client entry follows the default profile, and offers an entry rather than a silent one", async () => {
     const observed = { profile: "p1", selected: "listener_endpoint", edge: EDGE, listener: "doh-lan", queries: 3, last_seen: "2026-11-23T10:00:00Z" };
-    core([{ method: "GET", path: "/devices/192.0.2.11/protection", body: () => ({ ...(protectionAnswer("/devices/192.0.2.11/protection", () => undefined) as Rec), configured: { profile: "default", reason: "default", client: null }, observed: [observed] }) }]);
+    core([{ method: "GET", path: "/devices/192.0.2.11/protection", body: () => ({ ...(protectionAnswer("/devices/192.0.2.11/protection", () => undefined) as Rec), observed: [observed] }) }]);
     renderApp("/devices/192.0.2.11");
     const protection = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
     await waitFor(() => expect(protection).toHaveTextContent("By the current configuration it gets the profile default because it is the default profile: no client entry names this device."), T);
@@ -352,6 +352,41 @@ describe("a device", () => {
     expect(await screen.findByText("Not in the retained query log", undefined, T)).toBeInTheDocument();
     const protection = screen.getByRole("heading", { name: "Protection" }).closest("section") as HTMLElement;
     await waitFor(() => expect(protection).toHaveTextContent("No profile applies: no client entry names this device and no default profile is set. Its queries are refused."), T);
+  });
+
+  it("shows a device that isn't on the first page of devices, last seen days ago, without reading that page", async () => {
+    const old = {
+      key: "attic", mac: null, macs: [], addresses: ["192.0.2.12", "192.0.2.99"], name: "lan", ptr: null, dhcp_name: null, client: "lan", edge: EDGE,
+      last_seen: new Date(Date.now() - 2 * 86_400_000).toISOString(), queries: 41, blocked: 7, configured: { profile: "p1", reason: "client_range", client: "lan" },
+    };
+    // `/protection` reads the last day only: no record, so no address to match the entry's range with.
+    const protection = protectionAnswer("/devices/attic/protection", () => undefined) as Rec;
+    const { calls } = core([
+      { method: "GET", path: "/devices/attic", body: old },
+      { method: "GET", path: "/devices/attic/protection", body: { ...protection, configured: { profile: "default", reason: "default", client: null } } },
+    ]);
+    renderApp("/devices/attic");
+    const identity = (await screen.findByRole("heading", { name: "Identity" }, T)).closest("section") as HTMLElement;
+    expect(identity).toHaveTextContent("192.0.2.12, 192.0.2.99");
+    expect(identity).toHaveTextContent(EDGE);
+    expect(screen.getByText(/2\.0 d ago/)).toBeInTheDocument();
+    expect(screen.queryByText("Not in the retained query log")).toBeNull();
+    const panel = screen.getByRole("heading", { name: "Protection" }).closest("section") as HTMLElement;
+    await waitFor(() => expect(panel).toHaveTextContent("it gets the profile p1 because the client entry lan, whose source range contains its address, assigns it."), T);
+    await screen.findByLabelText("Profile assigned by the client entry lan", undefined, T);
+    expect(gets(calls, "/devices")).toHaveLength(0);
+  });
+
+  it("reads the other devices' names only once a profile change is being previewed", async () => {
+    const user = userEvent.setup();
+    const { calls } = core();
+    renderApp("/devices/tablet");
+    const select = await screen.findByLabelText("Profile assigned by the client entry tablet", undefined, T);
+    await screen.findByText("50.0 %", undefined, T);
+    expect(gets(calls, "/devices")).toHaveLength(0);
+    await user.click(select);
+    await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+    await waitFor(() => expect(gets(calls, "/devices")).toHaveLength(1), T);
   });
 
   it("lists its temporary allows with their state, without repeating whose they are", async () => {

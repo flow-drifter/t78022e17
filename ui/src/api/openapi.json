@@ -22808,6 +22808,50 @@
         ]
       }
     },
+    "/api/ui/v1/devices/{key}": {
+      "get": {
+        "operationId": "getDevice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "One device by its key, as /devices lists it, from all its retained records; 404 when none is retained",
+        "tags": [
+          "logs"
+        ]
+      }
+    },
     "/api/ui/v1/devices/{key}/protection": {
       "get": {
         "operationId": "getDeviceProtection",

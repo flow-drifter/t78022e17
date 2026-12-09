@@ -1345,7 +1345,8 @@ carries `protection.configured` (A-4) and `blocked` count.
 
 **Served** (`apps/picket-core/src/logs/api.rs`): `GET /devices` takes `q`, `profile`, `client`,
 `edge`, a range, `cursor` and `limit` (at most 1,000), and each row carries its blocked count and
-configured profile.
+configured profile. `GET /devices/{key}` gives one row from all the device's retained records
+(`404` when none is retained): the device page reads it, not the list.
 
 ## A-29 Honest statistics — P2
 

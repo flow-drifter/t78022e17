@@ -188,6 +188,67 @@ async fn device_macs_are_only_those_core_currently_knows() {
     assert!(dev(&v, "tablet")["client"].is_null(), "no entry has the old name");
 }
 
+/// `GET devices/{key}` gives a device as the whole list does (its last seen, counts, addresses and
+/// MACs, an address-keyed device's hinted MAC included), though it isn't on the list's first page
+/// and was last seen more than a day ago; `404` for one no retained record names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_is_read_by_its_key_whatever_its_age() {
+    let c = core().await;
+    c.state
+        .config
+        .apply(
+            EntityKind::Client,
+            Op::Create(json!({"name": "living room", "source_ips": ["192.168.1.50"]})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    let edge = FakeEdge::registered(&c, "e1").await;
+    let old = Timestamp::now() - jiff::SignedDuration::from_hours(30);
+    let at = |seq: u64, t: Timestamp, client: &str, device: Option<&str>| {
+        let mut v = q_rec(seq, "x.example", client, device, "kids");
+        v["ts"] = json!(ts(t));
+        v
+    };
+    let before = old - jiff::SignedDuration::from_hours(2);
+    let mut blocked = at(2, old, "192.168.1.51", Some("living room"));
+    blocked["decision"] = json!("block");
+    post(
+        &edge,
+        &[
+            at(1, before, "192.168.1.50", Some("living room")),
+            blocked,
+            at(3, before, "192.168.1.70", Some("02:66:77:88:99:aa")),
+            at(4, old, "192.168.1.70", None),
+            at(5, Timestamp::now(), "192.168.1.80", Some("new")),
+        ],
+    )
+    .await;
+    let (_, first) = get(&c, "/devices?limit=1").await;
+    assert_eq!(first["items"][0]["key"], "new", "{first}");
+    let (_, all) = get(&c, "/devices").await;
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{all}");
+    for d in items {
+        let key = d["key"].as_str().unwrap().replace(' ', "%20");
+        let (st, one) = get(&c, &format!("/devices/{key}")).await;
+        assert_eq!(st, StatusCode::OK, "{one}");
+        assert_eq!(&one, d);
+    }
+    let (_, d) = get(&c, "/devices/living%20room").await;
+    assert_eq!(d["addresses"], json!(["192.168.1.51", "192.168.1.50"]), "{d}");
+    assert_eq!((d["queries"].as_i64(), d["blocked"].as_i64()), (Some(2), Some(1)));
+    assert_eq!(d["last_seen"], json!(ts(old)));
+    let (_, d) = get(&c, "/devices/192.168.1.70").await;
+    assert_eq!(d["macs"], json!(["02:66:77:88:99:aa"]), "{d}");
+    // An address other devices were logged at is no device of its own.
+    for key in ["192.168.1.50", "nope"] {
+        let (st, v) = get(&c, &format!("/devices/{key}")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{key}: {v}");
+    }
+}
+
 /// UI Investigate review: `GET logs?device=` takes the device list's key, `coalesce(device,
 /// client_ip)`: an address-keyed device (no client name or MAC from the edge) finds its queries
 /// by its address, and only the unnamed ones; a named device by its name, not its address.

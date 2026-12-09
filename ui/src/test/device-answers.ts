@@ -1,5 +1,5 @@
 // What core says of a device's protection (API-NEEDS A-4), for answers captured before core said
-// it, for the mock's `/devices/{key}/protection` and `/profiles/{id}/reach`, and for the demo:
+// it, for the mock's `/devices/{key}`, `/devices/{key}/protection` and `/profiles/{id}/reach`, and for the demo:
 // worked out from the clients and the default profile served, the way core does (an entry by
 // MAC, else by range, else the default). A test that states its own answer keeps it. The matcher
 // is passed in: the demo (tsconfig.node.json, no path aliases or JSX) brings a simpler one.
@@ -33,13 +33,21 @@ export function deviceAnswers(entryFor: EntryFor) {
     return { ...b, items: b.items.map((d) => (d.configured !== undefined ? d : { ...d, blocked: d.blocked ?? 0, configured: configuredFor(d, lookup) })) };
   }
 
+  const devicesOf = (lookup: Lookup) => (withConfigured("/devices", lookup("/devices"), lookup) as { items?: SeenDevice[] } | undefined)?.items ?? [];
+
+  /** `GET /devices/{key}`: the served list's device, null for one it doesn't have (core's 404), undefined for another path. */
+  function deviceAnswer(path: string, lookup: Lookup): SeenDevice | null | undefined {
+    const m = /^\/devices\/([^/]+)$/.exec(path);
+    if (!m) return undefined;
+    return devicesOf(lookup).find((x) => x.key === decodeURIComponent(m[1]!)) ?? null;
+  }
+
   /** `GET /devices/{key}/protection`: the configured answer, and the device's records as one row by the same way. */
   function protectionAnswer(path: string, lookup: Lookup): unknown {
     const m = /^\/devices\/([^/]+)\/protection$/.exec(path);
     if (!m) return undefined;
     const key = decodeURIComponent(m[1]!);
-    const list = (withConfigured("/devices", lookup("/devices"), lookup) as { items?: SeenDevice[] } | undefined)?.items ?? [];
-    const d = list.find((x) => x.key === key);
+    const d = devicesOf(lookup).find((x) => x.key === key);
     const configured = d?.configured ?? configuredFor({ key, mac: null, addresses: /^[0-9.:a-f]+$/i.test(key) && !key.includes("-") ? [key] : [] }, lookup);
     const to = new Date().toISOString();
     const from = new Date(Date.now() - 86_400_000).toISOString();
@@ -58,8 +66,7 @@ export function deviceAnswers(entryFor: EntryFor) {
     const m = /^\/profiles\/([^/]+)\/reach$/.exec(path);
     if (!m) return undefined;
     const id = decodeURIComponent(m[1]!);
-    const list = (withConfigured("/devices", lookup("/devices"), lookup) as { items?: SeenDevice[] } | undefined)?.items ?? [];
-    const mine = list.filter((d) => d.configured.profile === id && d.queries > 0);
+    const mine = devicesOf(lookup).filter((d) => d.configured.profile === id && d.queries > 0);
     const by_reason: Record<string, number> = {};
     for (const d of mine) by_reason[d.configured.reason] = (by_reason[d.configured.reason] ?? 0) + 1;
     const { clients, def } = config(lookup);
@@ -75,5 +82,5 @@ export function deviceAnswers(entryFor: EntryFor) {
       range: { from: new Date(Date.now() - 86_400_000).toISOString(), to, step_s: 86_400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
     };
   }
-  return { configuredFor, withConfigured, protectionAnswer, reachAnswer };
+  return { configuredFor, withConfigured, deviceAnswer, protectionAnswer, reachAnswer };
 }

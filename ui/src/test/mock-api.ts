@@ -6,7 +6,7 @@ import { feedIntentView, feedView, providerIntentView, providerView } from "./fe
 import { edgeIntentView, edgeRetentionH, edgeView, profileIntentView, profileView } from "./local-core";
 import { NetStore, viewOf } from "./net-model";
 import { answerViolations, contractViolations, isJsonType, refusalViolations } from "./contract";
-import { protectionAnswer, reachAnswer, withConfigured } from "./devices";
+import { deviceAnswer, protectionAnswer, reachAnswer, withConfigured } from "./devices";
 import { withRollout } from "./rollout";
 import { w5Get } from "./core-w5";
 
@@ -131,8 +131,10 @@ export function mockApi(routes: Route[] = []) {
       return respond(422, { error: { code: "invalid", message: `mock: core would refuse this: ${refused.join("; ")}` } });
     }
     if (req.method === "GET" && Object.hasOwn(fx, path)) return respond(200, withRollout(path, withConfigured(path, fx[path], lookup)));
-    // A device's protection, from the devices and clients served here (test/devices.ts).
+    // A device, and its protection, from the devices and clients served here (test/devices.ts).
     const devicesToo = (p: string) => lookup(p) ?? (p === "/devices" ? w5Get(p, new URLSearchParams()) : undefined);
+    const device = req.method === "GET" ? deviceAnswer(path, devicesToo) : undefined;
+    if (device !== undefined) return device ? respond(200, device) : respond(404, { error: { code: "not_found", message: "no logged query from this device is retained" } });
     const protection = req.method === "GET" ? (protectionAnswer(path, devicesToo) ?? reachAnswer(path, devicesToo)) : undefined;
     if (protection !== undefined) return respond(200, protection);
     // A listener draft's check by a core whose edges have reported nothing yet (web/api.rs

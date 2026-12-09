@@ -6,6 +6,7 @@
 //! | `GET logs/{id}` | one record: the reply the client got, the upstream answer, attribution with roles, lookups, would-blocks, versions |
 //! | `GET top?kind=blocked\|allowed\|clients&window&edge&limit` | the dashboard's top panels (api.md §7) |
 //! | `GET devices` | the devices in the logged records (Clients page) |
+//! | `GET devices/{key}` | one of them, by its key |
 //! | `GET query-summary?device=…\|profile=…&window&edge` | the device and per-profile views |
 //! | `GET trial-results?profile&bundle&window&edge` | a trial bundle's would-blocks |
 //! | `GET alerts/{id}/evidence` | an alert's evidence copies, counts, answers and `wire_mismatch` examples |
@@ -191,6 +192,7 @@ async fn devices(
         None => (None, None),
     };
     let f = query::DeviceFilter {
+        key: None,
         q: q.q.clone(),
         profile: q.profile.clone(),
         client: q.client.clone(),
@@ -217,6 +219,28 @@ async fn devices(
         complete,
         range: used,
     }))
+}
+
+/// One device as `GET devices` lists it without filters: from every record the log keeps.
+async fn device(
+    State(s): State<SharedState>,
+    ApiPath(key): ApiPath<String>,
+) -> ApiResult<Json<query::Device>> {
+    let model = s.config.model().await?;
+    let store = s.logs.writer().store().clone();
+    let f = query::DeviceFilter {
+        key: Some(key),
+        ..Default::default()
+    };
+    let (items, _) = tokio::task::spawn_blocking(move || query::devices(&store, &model, &f))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("device task: {e}")))?
+        .map_err(map_err)?;
+    let device = items
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::not_found("no logged query from this device is retained"))?;
+    Ok(Json(device))
 }
 
 /// The range of a device's or a profile's view (UI need A-4): `window` or `from`/`to`, else
@@ -527,6 +551,16 @@ pub fn routes() -> Routes {
             .query::<DeviceQuery>()
             .ok::<query::DeviceList>(),
             devices,
+        )
+        .route(
+            Op::get(
+                "/devices/{key}",
+                "getDevice",
+                "One device by its key, as /devices lists it, from all its retained records; 404 when none is retained",
+                "logs",
+            )
+            .ok::<query::Device>(),
+            device,
         )
         .route(
             Op::get(

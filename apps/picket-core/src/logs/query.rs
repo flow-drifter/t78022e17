@@ -1571,6 +1571,8 @@ pub struct Device {
 /// The filters of `GET devices` (UI need A-28).
 #[derive(Clone, Debug, Default)]
 pub struct DeviceFilter {
+    /// The one device with this key (`GET devices/{key}`).
+    pub key: Option<String>,
     /// Part of the key, the client name or an address (case-insensitive).
     pub q: Option<String>,
     /// Devices whose records in the range name this profile.
@@ -1647,6 +1649,12 @@ pub fn devices(
         args.push(e.clone());
         clause.push_str(&format!(" AND edge_id = ?{}", args.len()));
     }
+    if let Some(k) = &f.key {
+        // For an address key, other devices' records at that address too: the MAC hint is read
+        // from them.
+        args.push(k.clone());
+        clause.push_str(&format!(" AND (device = ?{0} OR client_ip = ?{0})", args.len()));
+    }
     // A profile filter keeps the devices with a record naming it (any record of theirs counts).
     let profile_keys: Option<std::collections::HashSet<String>> = match &f.profile {
         None => None,
@@ -1711,6 +1719,9 @@ pub fn devices(
                         *e = (key.to_ascii_lowercase(), last.clone());
                     }
                 }
+            }
+            if f.key.as_ref().is_some_and(|k| *k != key) {
+                continue;
             }
             if !acc.contains_key(&key) && acc.len() >= MAX_DEVICES {
                 complete = false;
