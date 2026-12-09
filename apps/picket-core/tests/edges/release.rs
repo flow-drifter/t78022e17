@@ -467,6 +467,14 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
 /// Core with the signed releases of `versions` (x86_64) in its release directory; it registers
 /// its own (`VERSION`) at start.
 async fn core_with_releases(versions: &[&str]) -> (common::Core, tempfile::TempDir, Vec<Vec<u8>>) {
+    core_with_releases_on(versions, None).await
+}
+
+/// [`core_with_releases`], on the manual clock `time` when given.
+async fn core_with_releases_on(
+    versions: &[&str],
+    time: Option<&picket_core::clock::ManualTime>,
+) -> (common::Core, tempfile::TempDir, Vec<Vec<u8>>) {
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
     let tars = versions
@@ -487,12 +495,54 @@ async fn core_with_releases(versions: &[&str]) -> (common::Core, tempfile::TempD
         picket_core::run::StartOptions {
             release_dir: rel.path().to_path_buf(),
             release_keys: vec![kp.pk.to_base64()],
+            time: time.cloned(),
             ..Default::default()
         },
     )
     .await;
     c.state.clock.pin(true);
     (c, rel, tars)
+}
+
+/// #279: release retention reads core's clock. A release nothing offers is marked unoffered at
+/// core's time and goes once core's clock is 72 h past that; core's own release stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn release_retention_follows_core_clock() {
+    const OLD: &str = "0.0.1";
+    let time = picket_core::clock::ManualTime::new();
+    let (c, _rel, _tars) = core_with_releases_on(&[OLD, VERSION], Some(&time)).await;
+    common::settled(&c).await;
+    c.state
+        .edges
+        .releases
+        .register_version(&c.state, OLD)
+        .await
+        .unwrap();
+    c.state.edges.releases.register(&c.state).await.unwrap();
+    let rows = |v: &'static str| {
+        c.state.db.read(move |conn| {
+            Ok::<_, anyhow::Error>(conn.query_row(
+                "SELECT count(*), max(unoffered_at) FROM edge_releases WHERE version = ?1",
+                [v],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            )?)
+        })
+    };
+    run_retention(&c).await;
+    let marked = c.state.clock.now_ts();
+    let (n, unoffered) = rows(OLD).await.unwrap();
+    assert!(n > 0);
+    assert_eq!(unoffered, Some(marked), "unoffered at core's time");
+
+    let keep = picket_core::edges::releases::OTHER_VERSION_KEEP;
+    time.advance(keep - std::time::Duration::from_secs(60));
+    run_retention(&c).await;
+    assert!(rows(OLD).await.unwrap().0 > 0, "kept inside 72 h on core's clock");
+    time.advance(std::time::Duration::from_secs(120));
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    assert_eq!(rows(OLD).await.unwrap().0, 0, "gone 72 h after on core's clock");
+    assert!(rows(VERSION).await.unwrap().0 > 0, "core's own release stays");
 }
 
 /// Sets `sql` (with `?1` the time 73 h ago) in core.db.

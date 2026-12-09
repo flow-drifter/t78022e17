@@ -401,7 +401,7 @@ impl RetentionHook for ReleaseRetention {
         "edge_releases"
     }
 
-    fn step<'a>(&'a self, _cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
+    fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
             // A registration running now goes first; this run leaves releases alone.
             let Ok(registered) = self.releases.registered.try_lock() else {
@@ -410,7 +410,7 @@ impl RetentionHook for ReleaseRetention {
             let Some(current) = registered.clone() else {
                 return Ok(Step::Done);
             };
-            let now = jiff::Timestamp::now();
+            let now = cx.clock.now();
             let keep = jiff::SignedDuration::try_from(OTHER_VERSION_KEEP)
                 .unwrap_or(jiff::SignedDuration::from_hours(72));
             let (cutoff, now) = (crate::util::ts(&(now - keep)), crate::util::ts(&now));

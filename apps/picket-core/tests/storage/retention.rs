@@ -1194,3 +1194,181 @@ async fn bundle_retention_follows_core_clock() {
         assert!(row.is_some() && file, "the live version's blob {id} stays");
     }
 }
+
+/// #279: log retention follows core's clock. A partition stays until core's clock passes the end
+/// of its hour plus `query_logs`, then goes with its progress, as does the progress of an hour
+/// with no partition; the next hour stays. Ingest's window is on the same clock: a record of the
+/// expired hour is dropped as too old, so the partition isn't made again.
+#[tokio::test(flavor = "multi_thread")]
+async fn log_retention_follows_core_clock() {
+    use picket_core::logs::partition::{hour_key, hour_start, partition_file_name};
+
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+    let a = common::edge::FakeEdge::registered(&c, "edge-a").await;
+    let hour = jiff::SignedDuration::from_hours(1);
+    let next = hour_start(&c.state.clock.now());
+    let old = next - hour;
+    let orphan = old - hour;
+    let record = |seq: u64, at: Timestamp| {
+        common::edge::query(
+            "b1",
+            seq,
+            &picket_api::time::format_micros(&at),
+            "x.example",
+            None,
+        )
+    };
+    let r = a
+        .post_logs(&[
+            record(1, old + jiff::SignedDuration::from_mins(30)),
+            record(2, c.state.clock.now()),
+        ])
+        .await;
+    assert_eq!(r.status(), 200);
+    let file = |h: Timestamp| c.dir.path().join("logs").join(partition_file_name(&h));
+    assert!(file(old).exists() && file(next).exists());
+    let (o, n, p) = (hour_key(&old), hour_key(&next), hour_key(&orphan));
+    c.state
+        .db
+        .write(move |conn| {
+            for h in [&o, &n, &p] {
+                conn.execute(
+                    "INSERT OR IGNORE INTO retro_progress(hour, seen) VALUES (?1, 1)",
+                    [h],
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    // Whether the hour has progress kept.
+    let progress = |h: Timestamp| {
+        let k = hour_key(&h);
+        c.state.db.read(move |conn| {
+            Ok::<_, anyhow::Error>(conn.query_row(
+                "SELECT count(*) > 0 FROM retro_progress WHERE hour = ?1",
+                [k],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+    };
+
+    // Core's clock is moved to just before, then just past, the end of each hour plus the
+    // window: first the hour with no partition (it ends where the old hour starts), then the old
+    // hour.
+    let window = c.state.settings().retention.query_logs.as_duration();
+    let to = |end: Timestamp| {
+        let since = Duration::try_from(c.state.clock.now().duration_since(end)).unwrap_or_default();
+        let left = Duration::try_from(end.duration_since(c.state.clock.now())).unwrap_or_default();
+        window + left - since
+    };
+    time.advance(to(old) - Duration::from_secs(60));
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    assert!(
+        progress(orphan).await.unwrap(),
+        "progress of an hour with no partition stays inside query_logs on core's clock"
+    );
+    time.advance(Duration::from_secs(120));
+    run_retention(&c).await;
+    assert!(!progress(orphan).await.unwrap(), "then goes");
+    assert!(
+        file(old).exists() && progress(old).await.unwrap(),
+        "the old hour stays"
+    );
+
+    time.advance(to(next) - Duration::from_secs(60));
+    run_retention(&c).await;
+    assert!(
+        file(old).exists() && progress(old).await.unwrap(),
+        "the old hour stays inside query_logs on core's clock"
+    );
+    time.advance(Duration::from_secs(120));
+    run_retention(&c).await;
+    assert!(
+        !file(old).exists(),
+        "the old hour goes once core's clock passes query_logs"
+    );
+    assert!(!progress(old).await.unwrap(), "its progress goes with it");
+    assert!(file(next).exists(), "the next hour stays");
+    assert!(progress(next).await.unwrap());
+
+    // A record of the expired hour, arriving late, is too old on core's clock.
+    let dropped = || -> f64 {
+        c.state
+            .metrics
+            .counters
+            .totals()
+            .iter()
+            .filter(|((n, l), _)| {
+                n == "log_dropped" && l.get("reason").map(String::as_str) == Some("too_old")
+            })
+            .map(|(_, v)| *v)
+            .sum()
+    };
+    let before = dropped();
+    let r = a
+        .post_logs(&[record(3, old + jiff::SignedDuration::from_mins(45))])
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(dropped() - before, 1.0, "dropped as too old");
+    assert!(!file(old).exists(), "the expired hour isn't made again");
+}
+
+/// #279: the lookups' retention sweep reads core's clock: what it keeps for the log window
+/// (resend ranges, answers no record holds) stays until core's clock passes `query_logs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn verdict_retention_follows_core_clock() {
+    use picket_core::lookups::VerdictRetention;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    let at = c.state.clock.now_ts();
+    c.state
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO lookup_ingested(edge_id, boot, ranges_json, updated_at) VALUES ('e1', 'b1', '[]', ?1)",
+                [&at],
+            )?;
+            conn.execute(
+                "INSERT INTO lookup_unrecorded(name, profile, edge_id, first_seen, last_seen, count, counted_json)
+                 VALUES ('x.example', 'p1', 'e1', ?1, ?1, 1, '{}')",
+                [&at],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let retain = || async {
+        let hook = VerdictRetention::of(&c.state);
+        while hook.step(&RetentionCx::of(&c.state)).await.unwrap() == Step::More {}
+    };
+    let rows = || async {
+        c.state
+            .db
+            .read(|conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT (SELECT count(*) FROM lookup_ingested) + (SELECT count(*) FROM lookup_unrecorded)",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+
+    let window = c.state.settings().retention.query_logs.as_duration();
+    time.advance(window - Duration::from_secs(60));
+    retain().await;
+    assert_eq!(rows().await, 2, "kept inside query_logs on core's clock");
+    time.advance(Duration::from_secs(120));
+    retain().await;
+    assert_eq!(rows().await, 0, "gone once core's clock passes query_logs");
+}

@@ -634,14 +634,16 @@ pub async fn forget_hour(db: &crate::db::Db, hour: Timestamp) -> anyhow::Result<
 /// first batch committed before this write, is never taken (README §2 Restarts: nothing analysed
 /// twice). The file is looked for inside the write, so a progress commit (always after its file
 /// exists) can't fall between the look and the delete.
-/// `settings` give the window, `store` the partitions.
+/// `settings` give the window, `store` the partitions, `now` the time the window ends at (core's
+/// clock).
 pub async fn prune_progress(
     db: &crate::db::Db,
     settings: &crate::settings::Settings,
     store: &super::LogStore,
+    now: Timestamp,
 ) -> anyhow::Result<()> {
     let window = settings.retention.query_logs.as_duration();
-    let cutoff = crate::util::window_start(Timestamp::now(), window);
+    let cutoff = crate::util::window_start(now, window);
     let store = store.clone();
     db.write(move |c| {
         let tx = c.transaction()?;
@@ -687,7 +689,8 @@ pub fn start(state: &SharedState) {
         if let Err(e) = outbox::flush(&st).await {
             tracing::warn!(error = %format!("{e:#}"), "cannot move queued metrics");
         }
-        if let Err(e) = prune_progress(&st.db, &st.settings(), st.logs.writer().store()).await {
+        if let Err(e) = prune_progress(&st.db, &st.settings(), st.logs.writer().store(), st.clock.now()).await
+        {
             tracing::warn!(error = %format!("{e:#}"), "cannot prune log progress");
         }
         // A turn that left work ready (a partition with more records, or more pending hours than

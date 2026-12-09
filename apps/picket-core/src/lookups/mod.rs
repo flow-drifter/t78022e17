@@ -914,14 +914,11 @@ impl crate::retention::RetentionHook for VerdictRetention {
     ) -> crate::scheduler::BoxFuture<'a, anyhow::Result<crate::scheduler::Step>> {
         Box::pin(async move {
             let window = cx.settings.retention.query_logs.as_duration();
-            let now = crate::util::now();
+            let now = cx.clock.now();
             let cutoff = crate::util::window_start(now, window);
             let day_cut = crate::util::day_key(&(now - jiff::SignedDuration::from_hours(24 * 2)));
             let cut_s = crate::util::ts(&cutoff);
-            let trace_cut = crate::util::ts(&crate::logs::partition::hour_start(&crate::util::window_start(
-                cx.clock.now(),
-                window,
-            )));
+            let trace_cut = crate::util::ts(&crate::logs::partition::hour_start(&cutoff));
             let holds = self.scan_holds.clone();
             let n = self
                 .db
