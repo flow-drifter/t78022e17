@@ -212,7 +212,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       onClose();
     },
     onError: (e) => {
-      if (manual && e instanceof ApiError && e.status === 409) {
+      if (manual && e instanceof ApiError && e.status === 409 && e.code === "conflict") {
         // A stale base_version (api.md §7): the cached file is older than core's; the next try
         // reads the version again.
         void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "none" });

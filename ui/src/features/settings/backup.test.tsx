@@ -154,6 +154,18 @@ describe("a recovery", () => {
     expect(await screen.findByText(/Core didn't take the backup: the data disk has too little free space/, undefined, T)).toBeInTheDocument();
   });
 
+  it("says core didn't take the file when its middleware refuses changes while a recovered install is unconfirmed", async () => {
+    const user = userEvent.setup();
+    mockApi([
+      { method: "GET", path: "/instance/recovery", body: view(null) },
+      { method: "POST", path: "/instance/recovery", body: reply(503, { error: { code: "starting", message: "core is finishing an instance recovery; try again in a moment" } }) },
+    ]);
+    renderApp("/settings?tab=export");
+    await chooseAndConfirm(user, backupFile());
+    expect(await screen.findByText(/Core didn't take the backup: core is finishing an instance recovery/, undefined, T)).toBeInTheDocument();
+    expect(screen.queryByText(/Core's answer was lost/)).toBeNull();
+  });
+
   it("says the outcome is unknown when core's answer is lost, and follows its operations until one shows", async () => {
     const user = userEvent.setup();
     let state = view(null);

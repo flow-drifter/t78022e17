@@ -40,6 +40,9 @@ describe("Settings → Password", () => {
     expect(passwordRefusal(new ApiError(422, "invalid", "the password is too short"))).toBe("Core refused the new password: the password is too short. Nothing was changed.");
     expect(passwordRefusal(new ApiError(429, "rate_limited", "x", [], 120))).toMatch(/Too many failed sign-ins or password checks from this address\. Nothing was changed\. Try again in 2 min\./);
     expect(passwordRefusal(new ApiError(503, "busy", "x"))).toMatch(/checking too many passwords at once\. Nothing was changed\. Try again shortly\./);
+    // Core's middleware refuses any change (web/protect.rs): said in its words, not as the handler's.
+    expect(passwordRefusal(new ApiError(409, "dataset_replaced", "an instance recovery replaced the data this page read; reload it and make the change again"))).toBe("an instance recovery replaced the data this page read; reload it and make the change again");
+    expect(passwordRefusal(new ApiError(503, "starting", "core is finishing an instance recovery; try again in a moment"))).toBe("core is finishing an instance recovery; try again in a moment");
   });
 
   it("shows this browser's sign-in, and marks the fields for a password manager", async () => {
