@@ -219,7 +219,7 @@ described below resume when the triggers are restored. Pushes to `main`, schedul
 and manual runs are still enabled.
 
 `ci` and `packages` temporarily run their full suites on pushes to `main`, including docs-only
-pushes. Each workflow finishes its active run and keeps only the newest pending push.
+pushes. CI, package builds, and CodeQL scans for different commits can run in parallel.
 The first CI job, **Changes and lint**, runs typos and zizmor before the builds start.
 Weekly runs also select every build.
 Manual runs (**Actions → ci → Run workflow**) pick every job or a single group such as `rust`,
