@@ -263,9 +263,17 @@ pub struct ConditionAlert {
     pub threshold: Duration,
 }
 
-/// The alerts of a condition snapshot, built before the writer transaction (the model only for
-/// the conditions whose alert gives steps; README §2: no full reads per heartbeat otherwise).
-pub async fn condition_alerts(state: &AppState, edge: &str, list: &[Condition]) -> Vec<ConditionAlert> {
+/// What an edge's condition alerts are built from besides the conditions: read before the
+/// writer transaction (the model only for the conditions whose alert gives steps; README §2: no
+/// full reads per heartbeat otherwise).
+struct ConditionContext {
+    edge: String,
+    name: String,
+    model: Option<crate::config::Model>,
+    settings: Arc<crate::settings::Settings>,
+}
+
+async fn condition_context(state: &AppState, edge: &str, list: &[Condition]) -> ConditionContext {
     let needs_model = list
         .iter()
         .any(|c| c.kind == picket_api::session::condition_kind::REDIRECT_MISSING);
@@ -274,36 +282,67 @@ pub async fn condition_alerts(state: &AppState, edge: &str, list: &[Condition]) 
     } else {
         None
     };
-    let def = model.as_ref().and_then(|m| m.edges.get(edge));
-    let name = state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_string());
-    let settings = state.settings();
-    let mut out = Vec::new();
-    for c in list {
-        let Some((delayed, severity)) = condition_alert(&c.kind) else {
-            continue;
-        };
-        let kind = delayed.kind();
-        let mut details = json!({"edge": edge, "condition": c.kind, "key": c.key, "since": crate::util::ts(&c.since), "detail": c.detail});
-        if let Some(steps) = condition_steps(c, def, model.as_ref()) {
-            details["steps"] = Value::String(steps);
-        }
-        let spec = RaiseSpec::new(
-            kind,
-            severity,
-            condition_key(kind, edge, c.key.as_deref()),
-            condition_title(c, &name),
-            details,
-        )
-        .edge(edge);
-        out.push(ConditionAlert {
-            spec,
-            kind: c.kind.clone(),
-            key: c.key.clone(),
-            since: c.since,
-            threshold: settings.alerts.threshold(delayed),
-        });
+    ConditionContext {
+        edge: edge.to_string(),
+        name: state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_string()),
+        model,
+        settings: state.settings(),
     }
-    out
+}
+
+impl ConditionContext {
+    fn alerts(&self, list: &[Condition]) -> Vec<ConditionAlert> {
+        let edge = self.edge.as_str();
+        let def = self.model.as_ref().and_then(|m| m.edges.get(edge));
+        let mut out = Vec::new();
+        for c in list {
+            let Some((delayed, severity)) = condition_alert(&c.kind) else {
+                continue;
+            };
+            let kind = delayed.kind();
+            let mut details = json!({"edge": edge, "condition": c.kind, "key": c.key, "since": crate::util::ts(&c.since), "detail": c.detail});
+            if let Some(steps) = condition_steps(c, def, self.model.as_ref()) {
+                details["steps"] = Value::String(steps);
+            }
+            let spec = RaiseSpec::new(
+                kind,
+                severity,
+                condition_key(kind, edge, c.key.as_deref()),
+                condition_title(c, &self.name),
+                details,
+            )
+            .edge(edge);
+            out.push(ConditionAlert {
+                spec,
+                kind: c.kind.clone(),
+                key: c.key.clone(),
+                since: c.since,
+                threshold: self.settings.alerts.threshold(delayed),
+            });
+        }
+        out
+    }
+}
+
+/// The alerts of a condition snapshot, built before the writer transaction.
+pub async fn condition_alerts(state: &AppState, edge: &str, list: &[Condition]) -> Vec<ConditionAlert> {
+    condition_context(state, edge, list).await.alerts(list)
+}
+
+/// A held condition's alert in `tx`: raised once past its threshold, and while open its title
+/// and details follow the condition's latest detail without counting another occurrence.
+fn condition_alert_in(
+    alerts: &Alerts,
+    tx: &Transaction<'_>,
+    a: &ConditionAlert,
+    since: Timestamp,
+    now: Timestamp,
+    ch: &mut Changes,
+) -> rusqlite::Result<()> {
+    if alerts.condition_in(tx, &a.spec, Some(since), a.threshold, now, ch)? {
+        alerts.refresh_open_in(tx, &a.spec, ch)?;
+    }
+    Ok(())
 }
 
 /// Applies a condition snapshot (a hello or a stored heartbeat) in `tx`: each held condition
@@ -320,7 +359,7 @@ fn apply_snapshot_in(
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
     for a in specs {
-        alerts.condition_in(tx, &a.spec, Some(a.since), a.threshold, now, ch)?;
+        condition_alert_in(alerts, tx, a, a.since, now, ch)?;
     }
     let carried: std::collections::HashSet<String> = list
         .iter()
@@ -1554,9 +1593,9 @@ async fn offline_tick(
 /// writer against the stored snapshot: a condition a heartbeat cleared and resolved first is
 /// never raised again here.
 async fn condition_tick(state: &AppState, edge: &str, live: &[Condition]) -> CoreResult<()> {
-    let specs = condition_alerts(state, edge, live).await;
+    let ctx = condition_context(state, edge, live).await;
     let alerts = state.alerts.clone();
-    let edge = edge.to_string();
+    let live: Vec<(String, Option<String>)> = live.iter().map(|c| (c.kind.clone(), c.key.clone())).collect();
     let ch = state
         .db
         .write(move |c| {
@@ -1564,20 +1603,24 @@ async fn condition_tick(state: &AppState, edge: &str, live: &[Condition]) -> Cor
             let stored: Vec<Condition> = tx
                 .query_row(
                     "SELECT conditions_json FROM edge_status WHERE edge_id = ?1",
-                    [&edge],
+                    [&ctx.edge],
                     |r| r.get::<_, Option<String>>(0),
                 )
                 .optional()?
                 .flatten()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
+            // The alert is built from the stored condition that authorizes it, so a heartbeat
+            // that changed its detail since the watcher's snapshot raises the new one.
+            let held: Vec<Condition> = stored
+                .into_iter()
+                .filter(|c| live.iter().any(|(k, key)| *k == c.kind && *key == c.key))
+                .collect();
             let now = Timestamp::now();
             let mut ch = Changes::default();
-            for a in &specs {
-                if let Some(c) = stored.iter().find(|c| c.kind == a.kind && c.key == a.key) {
-                    let since = picket_api::time::clamp_to_now(c.since, now);
-                    alerts.condition_in(&tx, &a.spec, Some(since), a.threshold, now, &mut ch)?;
-                }
+            for a in ctx.alerts(&held) {
+                let since = picket_api::time::clamp_to_now(a.since, now);
+                condition_alert_in(&alerts, &tx, &a, since, now, &mut ch)?;
             }
             tx.commit()?;
             alerts.committed(&ch);

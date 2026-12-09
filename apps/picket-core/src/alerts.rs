@@ -782,6 +782,35 @@ impl Alerts {
         }
     }
 
+    /// Brings an open alert's title and details to `spec`'s without raising it again (its count,
+    /// state, `last_seen` and history stay), e.g. a held edge condition whose detail changed
+    /// (core.md §9); announced like a raise when they differ. Returns false when nothing changed.
+    pub fn refresh_open_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        spec: &RaiseSpec,
+        ch: &mut Changes,
+    ) -> rusqlite::Result<bool> {
+        let Some(prep) = prepare(spec) else {
+            return Ok(false);
+        };
+        let n = tx.execute(
+            "UPDATE alerts SET title = ?2, details_json = ?3
+              WHERE dedupe_key = ?1 AND state = 'open' AND (title IS NOT ?2 OR details_json IS NOT ?3)",
+            params![spec.dedupe_key, prep.title, prep.details],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let a = tx.query_row(
+            &format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE dedupe_key = ?1"),
+            [&spec.dedupe_key],
+            row_to_alert,
+        )?;
+        ch.changed.push(a);
+        Ok(true)
+    }
+
     /// Replaces an alert's details without raising it again (its count, state, `last_seen` and
     /// history stay), e.g. a record joining a `dnssec_bogus` alert's names (core.md §8); the
     /// change is announced like a raise. `seen_on` are the edges whose records the details now
