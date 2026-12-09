@@ -1752,7 +1752,7 @@ async fn quiet_core() -> (
 /// F6 (api.md §7 UI WebSocket `job`): each heavy job's start and end reach the event bus with the
 /// fields `GET jobs` returns; a burst is paced (at most one event per gap), each job's end stands
 /// for its start not sent yet (`coalesced`), reports past the bound are counted in `dropped`, and
-/// the newest report comes last, showing the lane idle.
+/// the newest report comes last, showing the burst done.
 #[tokio::test(flavor = "multi_thread")]
 async fn job_events_report_heavy_jobs_paced_and_coalesced() {
     use picket_core::scheduler::Priority;
@@ -1832,8 +1832,14 @@ async fn job_events_report_heavy_jobs_paced_and_coalesced() {
     assert!(end["ms"].is_u64(), "{end}");
     assert!(start["run"].is_u64(), "{start}");
     assert_eq!(end["run"], start["run"], "a run's start and end carry its id");
-    // A burst of 300 jobs: paced and coalesced, the last event showing the lane idle.
+    // A burst of 300 jobs: paced and coalesced, the last event showing them all done.
     job_events_drained(&c, &mut rx).await;
+    let before: Value = get(&c, "/api/ui/v1/jobs", Some(&c.cookie()))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let completed_before = before["heavy_completed"].as_u64().unwrap();
     let t0 = std::time::Instant::now();
     for i in 0..300 {
         c.state
@@ -1869,9 +1875,10 @@ async fn job_events_report_heavy_jobs_paced_and_coalesced() {
     let total = events.len() as u64 + sum("coalesced") + sum("dropped");
     assert!(total >= 600, "{total} reports accounted for");
     let last = events.last().unwrap();
+    // Core's own heavy jobs (a browser-list build) may be running or waiting by then.
     assert!(
-        last["heavy_depth"] == 0 && last["heavy_running"].is_null(),
-        "the newest report comes last, the lane idle: {last}"
+        last["heavy_completed"].as_u64().unwrap() >= completed_before + 300,
+        "the newest report comes last, every burst job done: {last}"
     );
     for e in job_events_drained(&c, &mut rx).await {
         // Other core jobs can start at any time. The burst's final event must stay final.
