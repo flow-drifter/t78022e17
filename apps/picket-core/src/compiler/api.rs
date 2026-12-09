@@ -808,8 +808,15 @@ async fn explain(
                     }
                     rows.extend(view.key_rules(c, &suffix.join("."), &mut bad)?);
                 }
-            } else if let Ok(ips) = view.ip_rules(c, EXPLAIN_MAX_RULES, &mut bad)? {
-                rows.extend(ips);
+            } else if let Some(ip) = ip {
+                // An address matches by its text too (rules.md §6), as the edge and replay match
+                // it: keys at each suffix of its text labels, beside the IP rules.
+                for key in crate::logs::replay::value_keys(&crate::logs::replay::Value::Ip(ip)) {
+                    rows.extend(view.key_rules(c, &key, &mut bad)?);
+                }
+                if let Ok(ips) = view.ip_rules(c, EXPLAIN_MAX_RULES, &mut bad)? {
+                    rows.extend(ips);
+                }
             }
             if let Ok(p) = view.patterns(c, EXPLAIN_MAX_RULES, &mut bad)? {
                 rows.extend(p);
