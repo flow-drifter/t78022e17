@@ -643,7 +643,7 @@
  {
   "kind": "edge_spool_off_ssd",
   "title": "Edge log spool off its SSD",
-  "description": "An edge's SSD passes its checks, but the edge's log spool writes its records to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: evicting older records can't make room on the SSD (its free-space floor, or the spool's limit there), or writes to it fail.",
+  "description": "An edge's SSD passes its checks, but the edge's log spool writes its records to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the SSD is down to its free-space floor and evicting older records can't make room, or writes to it fail.",
   "area": "health",
   "type": "operational",
   "delay": {

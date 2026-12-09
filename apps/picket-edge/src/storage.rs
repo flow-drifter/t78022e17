@@ -708,6 +708,14 @@ impl Storage {
         };
         self.last_check.store(Arc::new(Some(Instant::now())));
         self.apply(st);
+        if st != SsdState::Passing {
+            // The spool's writes to `data_dir` are the SSD's failure now. Every check, not only
+            // on the change: a fallback that raced it may have set the condition after.
+            for c in Class::ALL {
+                self.conditions
+                    .clear(condition_kind::SPOOL_OFF_SSD, Some(c.dir_name()));
+            }
+        }
         // Lines the full queue turned away since the last check: `backlog` until a check
         // interval passes without any.
         self.diag_backlog
@@ -752,11 +760,6 @@ impl Storage {
         if prev != st {
             match st {
                 SsdState::Failing(f) => {
-                    // The spool's writes to `data_dir` are the SSD's failure now.
-                    for c in Class::ALL {
-                        self.conditions
-                            .clear(condition_kind::SPOOL_OFF_SSD, Some(c.dir_name()));
-                    }
                     self.conditions
                         .set(condition_kind::SSD_UNAVAILABLE, None, Some(f.as_str().into()))
                 }
@@ -1518,9 +1521,23 @@ mod tests {
         s.spool_off_ssd(bulk, Some("write_error"));
         s.spool_off_ssd(sec, Some("no_room"));
         assert_eq!(reason(&conds, bulk).as_deref(), Some("write_error"));
-        // The SSD failing clears both: ssd_unavailable says so.
-        s.apply(SsdState::Failing(SsdFailure::Unmounted));
+        // A check that finds the SSD failing clears both, then and at every later check:
+        // ssd_unavailable says so.
+        let bad: SsdCheckFn = Arc::new(|| Err(SsdFailure::Unmounted));
+        s.tune(&StorageTuning {
+            ssd_check: Some(bad),
+            ..StorageTuning::default()
+        });
+        s.check_now();
         assert_eq!((reason(&conds, bulk), reason(&conds, sec)), (None, None));
+        // Set by a fallback that raced the check (as if the state were still passing).
+        conds.set(
+            condition_kind::SPOOL_OFF_SSD,
+            Some("bulk"),
+            Some(serde_json::json!({ "reason": "write_error" })),
+        );
+        s.check_now();
+        assert_eq!(reason(&conds, bulk), None);
     }
 
     #[test]

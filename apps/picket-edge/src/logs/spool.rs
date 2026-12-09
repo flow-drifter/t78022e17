@@ -457,8 +457,8 @@ impl Spool {
 
     /// Writes one member with as many leading entries as fit [`MEMBER_RAW`] and the segment's
     /// raw budget. Returns how many entries it took and whether it wrote any (entries that are
-    /// only optional supplements may be left out), or `None` when `loc` has no room (a floor or
-    /// a cap with nothing left to evict).
+    /// only optional supplements may be left out), or `None` when `loc` has no room (its floor,
+    /// or the SSD's free space can't be read).
     #[expect(
         clippy::too_many_arguments,
         reason = "one member append: where, what and the limits, all borrowed from the caller"
@@ -884,6 +884,17 @@ impl Spool {
     /// Drops whole segments past the retention window, open ones included. Does nothing until
     /// the clock is synchronised.
     pub fn expire(&mut self, now: Timestamp, env: &dyn SpoolEnv, limits: &Limits) {
+        // A class with nothing left on `data_dir` (drained, or the shipper back in memory) no
+        // longer writes there: `spool_off_ssd` would otherwise wait for its next write.
+        for class in Class::ALL {
+            let on_data = self
+                .segs
+                .iter()
+                .any(|(k, m)| k.loc == Loc::DataDir && k.class == class && m.len > 0);
+            if !on_data {
+                env.spool_off_ssd(class, None);
+            }
+        }
         if !env.clock_synced() {
             return;
         }
@@ -1244,8 +1255,8 @@ pub(crate) mod tests {
         pub synced: AtomicBool,
         pub ssd_failures: Mutex<u32>,
         pub evicting: Mutex<Vec<(Loc, bool)>>,
-        /// The last [`SpoolEnv::spool_off_ssd`] reason.
-        pub off: Mutex<Option<&'static str>>,
+        /// The last [`SpoolEnv::spool_off_ssd`] reason, by class.
+        pub off: Mutex<[Option<&'static str>; 2]>,
     }
 
     impl FakeEnv {
@@ -1259,7 +1270,7 @@ pub(crate) mod tests {
                 synced: AtomicBool::new(true),
                 ssd_failures: Mutex::new(0),
                 evicting: Mutex::new(vec![]),
-                off: Mutex::new(None),
+                off: Mutex::new([None; 2]),
             }
         }
     }
@@ -1289,8 +1300,8 @@ pub(crate) mod tests {
         fn evicting(&self, loc: Loc, on: bool) {
             self.evicting.lock().unwrap().push((loc, on));
         }
-        fn spool_off_ssd(&self, _class: Class, reason: Option<&'static str>) {
-            *self.off.lock().unwrap() = reason;
+        fn spool_off_ssd(&self, class: Class, reason: Option<&'static str>) {
+            self.off.lock().unwrap()[class as usize] = reason;
         }
     }
 
@@ -1568,7 +1579,7 @@ pub(crate) mod tests {
             avail: 0,
             floor: 1 << 30,
         });
-        assert_eq!(*env.off.lock().unwrap(), None);
+        assert_eq!(env.off.lock().unwrap()[Class::Security as usize], None);
         let more = entry(10_000, Class::Security, now, None, 0);
         s.append(Class::Security, &[&more], &env, &limits(), &hdr())
             .unwrap();
@@ -1577,7 +1588,7 @@ pub(crate) mod tests {
                 .iter()
                 .any(|k| k.loc == Loc::DataDir && k.class == Class::Security)
         );
-        assert_eq!(*env.off.lock().unwrap(), Some("no_room"));
+        assert_eq!(env.off.lock().unwrap()[Class::Security as usize], Some("no_room"));
         // Room again: the next write reaches the SSD and says so.
         *env.space.lock().unwrap() = Some(SsdSpace {
             avail: 100 << 30,
@@ -1586,7 +1597,7 @@ pub(crate) mod tests {
         let last = entry(10_001, Class::Security, now, None, 0);
         s.append(Class::Security, &[&last], &env, &limits(), &hdr())
             .unwrap();
-        assert_eq!(*env.off.lock().unwrap(), None);
+        assert_eq!(env.off.lock().unwrap()[Class::Security as usize], None);
     }
 
     #[test]
@@ -1605,13 +1616,28 @@ pub(crate) mod tests {
         s.append(Class::Security, &[&e], &env, &limits(), &hdr()).unwrap();
         assert!(*env.ssd_failures.lock().unwrap() >= 1);
         assert!(s.keys().iter().all(|k| k.loc == Loc::DataDir));
-        assert_eq!(*env.off.lock().unwrap(), Some("write_error"));
+        assert_eq!(
+            env.off.lock().unwrap()[Class::Security as usize],
+            Some("write_error")
+        );
+        // Held while the records stay on data_dir; cleared once they're drained.
+        s.expire(Timestamp::now(), &env, &limits());
+        assert_eq!(
+            env.off.lock().unwrap()[Class::Security as usize],
+            Some("write_error")
+        );
+        for k in s.keys() {
+            assert!(s.finish(k, &env, &limits()));
+        }
+        s.expire(Timestamp::now(), &env, &limits());
+        assert_eq!(env.off.lock().unwrap()[Class::Security as usize], None);
+        env.off.lock().unwrap()[Class::Security as usize] = Some("write_error");
         // The SSD no longer passing: the next write clears it (`ssd_unavailable` says so).
         *env.ssd.lock().unwrap() = None;
         let e2 = entry(2, Class::Security, Timestamp::now(), None, 0);
         s.append(Class::Security, &[&e2], &env, &limits(), &hdr())
             .unwrap();
-        assert_eq!(*env.off.lock().unwrap(), None);
+        assert_eq!(env.off.lock().unwrap()[Class::Security as usize], None);
     }
 
     #[test]

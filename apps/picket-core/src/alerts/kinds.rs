@@ -568,7 +568,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Edge log spool off its SSD",
-        "An edge's SSD passes its checks, but the edge's log spool writes its records to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: evicting older records can't make room on the SSD (its free-space floor, or the spool's limit there), or writes to it fail.",
+        "An edge's SSD passes its checks, but the edge's log spool writes its records to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the SSD is down to its free-space floor and evicting older records can't make room, or writes to it fail.",
         Waits(delayed::EDGE_SPOOL_OFF_SSD),
         edge("spool_off_ssd"),
         NotRaised,
