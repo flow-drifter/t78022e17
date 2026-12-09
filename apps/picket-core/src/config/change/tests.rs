@@ -395,7 +395,7 @@ fn an_mtls_tunnel_s_client_certificate_is_stored_normalized() {
         else {
             panic!("{:?}", m.proxies["relay"].authentication)
         };
-        assert_eq!(read(client_certificate).unwrap(), [der.clone()]);
+        assert_eq!(read(client_certificate).unwrap(), std::slice::from_ref(&der));
     }
 }
 
