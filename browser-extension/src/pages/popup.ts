@@ -120,9 +120,13 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
             renderAllows(r.value);
           } else if (r.error.outcomeUnknown === true) {
             // The allow may have ended: the list as the edge has it now replaces this row.
-            if (await loadAllows()) {
-              showStatus(allowsStatus, `${describeError(r.error)} ${OUTCOME_UNKNOWN} The list shows the edge's allows now.`, 'error');
-            }
+            const unknown = `${describeError(r.error)} ${OUTCOME_UNKNOWN}`;
+            const failed = await loadAllows();
+            showStatus(
+              allowsStatus,
+              failed === null ? `${unknown} The list shows the edge's allows now.` : `${unknown} ${describeError(failed)}`,
+              'error',
+            );
           } else {
             end.disabled = false;
             err.hidden = false;
@@ -161,8 +165,8 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
     }
   };
 
-  /** Lists the allows again; false when the edge couldn't list them (the error is shown). */
-  const loadAllows = async (): Promise<boolean> => {
+  /** Lists the allows again; the error when the edge couldn't list them (it is shown), else null. */
+  const loadAllows = async (): Promise<ApiError | null> => {
     listing = true;
     try {
       const r = await send({ type: 'listAllows' });
@@ -172,7 +176,7 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
         allowsList.replaceChildren();
         showStatus(allowsStatus, describeError(r.error), 'error');
       }
-      return r.ok;
+      return r.ok ? null : r.error;
     } finally {
       listing = false;
     }

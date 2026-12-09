@@ -312,6 +312,25 @@ describe('the popup', () => {
     expect(document.querySelector<HTMLElement>('#allows .row-error')?.hidden).toBe(true);
   });
 
+  it('keeps the uncertain outcome of End now in view when listing the allows again fails', async () => {
+    let listed = 0;
+    background({
+      getState: () => state(),
+      listAllows: () => {
+        listed += 1;
+        return listed === 1 ? list(allows) : { ok: false, error: { kind: 'timeout', message: 'timed out' } };
+      },
+      endAllow: () => ({ ok: false, error: { kind: 'network', message: 'connection reset', outcomeUnknown: true } }),
+    });
+    await startPopup(env());
+    document.querySelector<HTMLButtonElement>('#allows li button')?.click();
+    await vi.waitFor(() => {
+      expect($('allows-status').textContent).toContain('may have taken effect anyway');
+    });
+    expect($('allows-status').textContent).toContain("didn't answer in time");
+    expect(rows('allows')).toHaveLength(0);
+  });
+
   it('summarises blocks', () => {
     expect(blockSummary({ host: 'a', kind: 'dns', at: 1 })).toBe('blocked');
   });

@@ -99,8 +99,11 @@ export interface ApiError {
  * reply (a dropped connection, a redirect, a timeout), a 2xx that couldn't be read, a 3xx, or a
  * 5xx. A 4xx is a refusal, and so is a 503 carrying one of the edge's error codes (`clock`,
  * `firewall`, `busy`, `storage`, `unavailable`): the edge undoes or never starts such a change.
- * A 503 without one came from something else on the way (a proxy) and says nothing.
+ * A 503 without one, or with another code, came from something else on the way (a proxy) and
+ * says nothing.
  */
+const EDGE_503_CODES: ReadonlySet<string> = new Set(['clock', 'firewall', 'busy', 'storage', 'unavailable']);
+
 export function replyLost(e: ApiError): boolean {
   switch (e.kind) {
     case 'network':
@@ -108,7 +111,7 @@ export function replyLost(e: ApiError): boolean {
     case 'bad_response':
       return true;
     case 'unavailable':
-      return e.code === undefined;
+      return e.code === undefined || !EDGE_503_CODES.has(e.code);
     case 'http':
       return e.status === undefined || e.status < 400 || e.status >= 500;
     default:
