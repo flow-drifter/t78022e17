@@ -66,6 +66,9 @@ finding yourself; don't wait for a human. Verify it against the code first, then
     `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
     `cargo nextest run --locked -p <package>` for each affected package. CI runs the whole
     workspace (`scripts/ci-rust-tests.sh`); you don't need to locally.
+  - New Rust integration tests: run each one 30 times, to catch flaky tests before they reach
+    `main`: `cargo nextest run --locked -p <package> <test name> --stress-count 30`. Skip tests
+    that take over 10 s.
   - Fuzz workspaces (`fuzz/<ws>`) are separate cargo workspaces: after changing a public
     struct, function signature or return value, list the changed paths in a file and pass that
     file to `scripts/fuzz.sh affected` (a missing file selects every workspace):
