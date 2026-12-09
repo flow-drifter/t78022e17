@@ -53,7 +53,10 @@ async def handle(reader, writer, kind):
         writer.write(ok)
         await writer.drain()
         await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
-    except (OSError, asyncio.IncompleteReadError, ValueError) as e:
+    except asyncio.IncompleteReadError as e:
+        if e.partial:  # not a health check's bare connection
+            print(f"{kind}: {e!r}", flush=True)
+    except (OSError, ValueError) as e:
         print(f"{kind}: {e!r}", flush=True)
     finally:
         writer.close()

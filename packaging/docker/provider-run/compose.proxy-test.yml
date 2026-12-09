@@ -19,11 +19,12 @@ services:
     <<: *python
     command: ["python3", "/srv/test-server.py"]
     healthcheck:
-      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8443), 1)"]
+      test: ["CMD", "python3", "/srv/port-open.py", "8443"]
       interval: 1s
       retries: 30
     volumes:
       - ./test-server.py:/srv/test-server.py:ro
+      - ./port-open.py:/srv/port-open.py:ro
       - ${WORK:?}/www:/srv/www:ro
       - ${WORK:?}/tls:/srv/tls:ro
     networks:
@@ -34,11 +35,12 @@ services:
     <<: *python
     command: ["python3", "/srv/test-proxy.py", "http", "3128"]
     healthcheck:
-      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 3128), 1)"]
+      test: ["CMD", "python3", "/srv/port-open.py", "3128"]
       interval: 1s
       retries: 30
     volumes:
       - ./test-proxy.py:/srv/test-proxy.py:ro
+      - ./port-open.py:/srv/port-open.py:ro
     networks:
       inside:
         ipv4_address: 172.31.250.10
@@ -48,11 +50,12 @@ services:
     <<: *python
     command: ["python3", "/srv/test-proxy.py", "socks5", "1080"]
     healthcheck:
-      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 1080), 1)"]
+      test: ["CMD", "python3", "/srv/port-open.py", "1080"]
       interval: 1s
       retries: 30
     volumes:
       - ./test-proxy.py:/srv/test-proxy.py:ro
+      - ./port-open.py:/srv/port-open.py:ro
     networks:
       inside:
         ipv4_address: 172.31.250.11

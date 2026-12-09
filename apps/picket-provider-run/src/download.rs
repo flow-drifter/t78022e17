@@ -310,29 +310,28 @@ async fn run_once(
     for (file, _) in &p.files {
         last.push(db::last_run(&conn, file)?);
     }
-    let (result, cooldown) = p.check(staging, cancel, state.as_ref(), last, last_ok).await;
+    let (mut result, cooldown) = p.check(staging, cancel, state.as_ref(), last, last_ok).await;
+    // A server cooldown, or the latest rate limit the provider or a file met.
+    let limits = match &result {
+        Err(CheckError::RateLimited { until }) => vec![*until],
+        Err(_) => vec![],
+        Ok(c) => c
+            .files
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Err(CheckError::RateLimited { until }) => Some(*until),
+                _ => None,
+            })
+            .collect(),
+    };
+    let wait = cooldown.into_iter().chain(limits).max();
     let route = p.prepared.route.clone();
     let files = p.files.clone();
-    let lines_out: Vec<String>;
-    let mut wait = cooldown;
-    (conn, lines_out) = {
-        let mut result = result;
-        if let Err(CheckError::RateLimited { until }) = &result {
-            wait = Some(wait.map_or(*until, |w| w.max(*until)));
-        }
-        if let Ok(c) = &result {
-            for (_, r) in &c.files {
-                if let Err(CheckError::RateLimited { until }) = r {
-                    wait = Some(wait.map_or(*until, |w| w.max(*until)));
-                }
-            }
-        }
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let lines = record(&mut conn, &files, &mut result, started, &route)?;
-            Ok((conn, lines))
-        })
-        .await??
-    };
+    let (conn, lines_out) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let lines = record(&mut conn, &files, &mut result, started, &route)?;
+        Ok((conn, lines))
+    })
+    .await??;
     say(out, format_args!("check at {started} via {}", p.prepared.route))?;
     for l in lines_out {
         say(out, format_args!("  {l}"))?;
