@@ -354,13 +354,29 @@ async fn pins_end_on_a_have_report_and_convergence_is_tracked() {
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
     let (mut ws, _) = a.session(hello("b1")).await;
+    // Start-up's builds publish first: the edge fetches (and pins) only A and B.
+    common::settled(&c).await;
     let (_, Some(id_a), cfg_a) = a.config(None).await else {
         panic!()
     };
     add_client(&c, "pc").await;
-    let id_b = recv_changed(&mut ws, &id_a).await.expect("changed");
-    let (st, _, cfg_b) = a.config(Some(&id_a)).await;
-    assert_eq!(st, 200);
+    // A `changed` can name an earlier publication (start-up's, sent before A was fetched), and a
+    // new manifest can still name A (a bundle build changes only the manifest): B is the first
+    // config that holds the client, `id_b` the manifest that named it.
+    let mut last = id_a.clone();
+    let (id_b, cfg_b) = loop {
+        last = recv_changed(&mut ws, &last).await.expect("changed");
+        let (st, etag, cfg) = a.config(Some(&id_a)).await;
+        if st == 200
+            && cfg["clients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["name"] == "pc")
+        {
+            break (etag.unwrap(), cfg);
+        }
+    };
     // Pins name configs by their own id; `fetched` names the manifest (decision record 0131).
     let (config_a, config_b) = (
         cfg_a["config_id"].as_str().unwrap().to_string(),
