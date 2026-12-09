@@ -1317,3 +1317,58 @@ async fn log_retention_follows_core_clock() {
     assert_eq!(dropped() - before, 1.0, "dropped as too old");
     assert!(!file(old).exists(), "the expired hour isn't made again");
 }
+
+/// #279: the lookups' retention sweep reads core's clock: what it keeps for the log window
+/// (resend ranges, answers no record holds) stays until core's clock passes `query_logs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn verdict_retention_follows_core_clock() {
+    use picket_core::lookups::VerdictRetention;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    let at = c.state.clock.now_ts();
+    c.state
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO lookup_ingested(edge_id, boot, ranges_json, updated_at) VALUES ('e1', 'b1', '[]', ?1)",
+                [&at],
+            )?;
+            conn.execute(
+                "INSERT INTO lookup_unrecorded(name, profile, edge_id, first_seen, last_seen, count, counted_json)
+                 VALUES ('x.example', 'p1', 'e1', ?1, ?1, 1, '{}')",
+                [&at],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let retain = || async {
+        let hook = VerdictRetention::of(&c.state);
+        while hook.step(&RetentionCx::of(&c.state)).await.unwrap() == Step::More {}
+    };
+    let rows = || async {
+        c.state
+            .db
+            .read(|conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT (SELECT count(*) FROM lookup_ingested) + (SELECT count(*) FROM lookup_unrecorded)",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+
+    let window = c.state.settings().retention.query_logs.as_duration();
+    time.advance(window - Duration::from_secs(60));
+    retain().await;
+    assert_eq!(rows().await, 2, "kept inside query_logs on core's clock");
+    time.advance(Duration::from_secs(120));
+    retain().await;
+    assert_eq!(rows().await, 0, "gone once core's clock passes query_logs");
+}
