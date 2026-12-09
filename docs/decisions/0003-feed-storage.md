@@ -905,6 +905,12 @@ again; there is no direct probe of the file. The registry caches bundle versions
 `logs/replay.rs` does today, so an explanation touches the control store for nothing and a
 file only where a filter says the key may be there.
 
+The registry's gate also keeps a cache, shared by every reader, of the data blocks it has
+inflated and the id chunks it has decoded: at most 32 MiB in all (`BLOCK_CACHE_BYTES`). A
+build looking up neighbouring ids, and log attribution reading the raw text of each match, find
+them there instead of reading and inflating the file again. Entries leave the cache only to make
+room for new ones, so a cache filled once stays filled while core is idle.
+
 File handles: core raises its soft limit on open files to the hard limit at start. A job holds
 the handles it is using for as long as it uses them, whatever their number; the registry
 closes idle handles beyond 512, least recently used first, and reopens them on demand.
@@ -1081,6 +1087,7 @@ Memory. The store's buffers are fixed sizes, whatever the feed:
 | per entry, while a run is written | one bit (the new-entry rank) and about 0.3 bytes (the block index: about 90 bytes per 8 KiB block) |
 | a reader | one block per section of each segment it is positioned in |
 | an open segment in the registry | its block index, about 0.3 bytes per entry (about 4 MiB for the 12 million entries of the 150-feed workload), and its key filter, 10 bits per distinct key (14 MiB there, measured); filters are capped at 64 MiB in all |
+| the registry's block cache | inflated data blocks and decoded id chunks of any open segment, shared by every reader: at most 32 MiB in all, held while idle (#359: about 19 MiB after a restart in the workload's standard profile, filled by log attribution) |
 | key-set reads | the block index and filter of each key-set file, and a cache of decoded blocks of at most 8 MiB per bundle being read |
 | a build | a 32 MiB sorter for the changed keys, one block per section of each member segment, one block per key-set file; and what the compiler holds on its own (the shard being encoded, the pattern rules up to their cap, the address fold's page), which this record does not change |
 
