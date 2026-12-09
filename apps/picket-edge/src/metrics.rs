@@ -119,6 +119,19 @@ impl<T: Default> Keyed<T> {
         out.unwrap_or_default()
     }
 
+    /// Once the map holds more than `max` keys, drops every key `keep` refuses. A caller still
+    /// holding a dropped key's set counts into it unseen; [`Self::get`] makes that key a new one.
+    pub fn retain_past(&self, max: usize, keep: impl Fn(&str) -> bool) {
+        if self.map.load().len() <= max {
+            return;
+        }
+        self.map.rcu(|m| {
+            let mut next = BTreeMap::clone(m);
+            next.retain(|k, _| keep(k));
+            next
+        });
+    }
+
     pub fn snapshot<S>(&self, f: impl Fn(&T) -> S) -> BTreeMap<String, S> {
         self.map.load().iter().map(|(k, v)| (k.clone(), f(v))).collect()
     }
