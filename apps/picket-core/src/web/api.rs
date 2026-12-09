@@ -1731,7 +1731,7 @@ pub fn routes() -> Routes {
             Op::post(
                 "/instance/recovery",
                 "startRecovery",
-                "Recover the instance from a backup (decision record 0240): the file is stored and validated in the background; once accepted, core restarts, installs it, and keeps the state it replaced for 7 days. Answered once the file is stored (202), with the operation to follow in GET instance/recovery. 409 while another upload or recovery runs; 413 past the bound; 408 when the upload stalls for 60 s; 415 for another media type; 507 without room on the data disk",
+                "Recover the instance from a backup (decision record 0240): the file is stored and validated in the background; once accepted, core restarts, installs it, and keeps the state it replaced for 7 days. Answered once the file is stored (202), with the operation to follow in GET instance/recovery. 409 while another upload or recovery runs; 413 past the bound; 408 when the upload stalls (60 s idle, 4 h in all); 415 for another media type; 507 without room on the data disk",
                 "settings",
             )
             .body_raw(crate::recovery::api::MEDIA, backup_file_schema)

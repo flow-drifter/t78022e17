@@ -629,6 +629,9 @@ pub const DISK_MARGIN: u64 = 512 * 1024 * 1024;
 pub const DISK_MARGIN_FLOOR: u64 = 64 * 1024 * 1024;
 /// How long a download may take no chunk, or an upload send nothing, before it is ended.
 pub const STREAM_IDLE: Duration = Duration::from_secs(60);
+/// The longest a whole upload may take, so a trickling client can't hold the one upload slot. A
+/// backup at the default 64 GiB bound needs ≈ 4.8 MB/s.
+pub const UPLOAD_TOTAL: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// The free space a job writing `bytes` leaves besides them: its own size within (floor, cap).
 pub fn margin_for(bytes: u64, (floor, cap): (u64, u64)) -> u64 {

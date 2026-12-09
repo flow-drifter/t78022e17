@@ -233,7 +233,7 @@ impl Drop for UploadGuard {
 
 /// `POST instance/recovery`: receives a backup to recover the instance from (decision record
 /// 0240). The body streams into `recovery/uploads/` (`413` past the archive bound, `408` when it
-/// stalls, `507` without room); the operation is recorded before the answer (`202`), and its
+/// stalls or outlasts [`super::UPLOAD_TOTAL`], `507` without room); the operation is recorded before the answer (`202`), and its
 /// validation runs whether or not the client stays. `409` while another upload or recovery runs.
 pub async fn post_recovery(
     axum::extract::State(s): axum::extract::State<SharedState>,
@@ -305,15 +305,19 @@ pub async fn post_recovery(
         let mut stream = body.into_data_stream();
         let mut n: u64 = 0;
         let mut checked: u64 = 0;
+        let deadline = tokio::time::Instant::now() + super::UPLOAD_TOTAL;
         loop {
-            let Ok(next) = tokio::time::timeout(idle, stream.next()).await else {
+            let wait = (tokio::time::Instant::now() + idle).min(deadline);
+            let Ok(next) = tokio::time::timeout_at(wait, stream.next()).await else {
+                let why = if tokio::time::Instant::now() >= deadline {
+                    format!("took over {} min", super::UPLOAD_TOTAL.as_secs() / 60)
+                } else {
+                    format!("stalled for {} s", idle.as_secs())
+                };
                 return Err(ApiError::new(
                     StatusCode::REQUEST_TIMEOUT,
                     "timeout",
-                    format!(
-                        "the upload stalled for {} s; send the backup again",
-                        idle.as_secs()
-                    ),
+                    format!("the upload {why}; send the backup again"),
                 ));
             };
             let Some(chunk) = next else { break };
