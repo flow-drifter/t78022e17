@@ -2837,16 +2837,21 @@ fn sqs_queue_rules(m: &Model, o: &mut Out) {
                 "The selected proxy does not exist.".into(),
             );
         }
-        for name in q.secret_refs() {
-            match m.secrets.get(&name) {
-                Some(sm) if sm.has_value => {}
-                _ => o.warn(
-                    e,
-                    id,
-                    Some("secret_access_key"),
-                    "secret_missing",
-                    format!("secret {name:?} has no value yet"),
-                ),
+        for (field, value) in [
+            ("access_key_id", &q.access_key_id),
+            ("secret_access_key", &q.secret_access_key),
+        ] {
+            for name in super::model::secret_refs_in(&serde_json::Value::String(value.clone())) {
+                match m.secrets.get(&name) {
+                    Some(sm) if sm.has_value => {}
+                    _ => o.warn(
+                        e,
+                        id,
+                        Some(field),
+                        "secret_missing",
+                        format!("secret {name:?} has no value yet"),
+                    ),
+                }
             }
         }
     }
