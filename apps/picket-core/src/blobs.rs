@@ -134,6 +134,17 @@ pub fn try_has_text(data_dir: &Path, b3: &str) -> Result<bool> {
     Ok(path(data_dir, b3)?.try_exists()?)
 }
 
+/// True when the store holds feed file `b3` and its text, at most `max` bytes, hashes to `b3`.
+/// A file that is missing, unreadable, damaged or longer is not a match: the caller replaces it
+/// with its verified copy, so a damaged file never outlives a new copy of the same bytes (#278).
+fn text_matches(data_dir: &Path, b3: &str, max: u64) -> bool {
+    use std::io::Read;
+    // `Text` reports its end only once the bytes read hash to `b3`.
+    open_text(data_dir, b3)
+        .and_then(|t| std::io::copy(&mut t.take(max.saturating_add(1)), &mut std::io::sink()))
+        .is_ok_and(|n| n <= max)
+}
+
 /// True when the store holds feed file `b3`, in either form.
 pub fn has_text(data_dir: &Path, b3: &str) -> bool {
     try_has_text(data_dir, b3).unwrap_or(false)
@@ -506,12 +517,13 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
     result
 }
 
-/// [`copy_in`] for a feed file: the store gets its gzip form, unless it has the bytes already.
-/// Returns the text's size.
+/// [`copy_in`] for a feed file: the store gets its gzip form, unless it has the bytes already
+/// ([`text_matches`]: a stored copy whose text fails its hash is replaced). Returns the text's
+/// size.
 pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<u64> {
     use std::io::{Read, Write};
     let dst = gz_path(data_dir, expected)?;
-    let have = try_has_text(data_dir, expected)?;
+    let have = text_matches(data_dir, expected, max);
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!(
@@ -1262,6 +1274,18 @@ mod tests {
             copy_in_text(d.path(), &src, &o3, 1 << 20).unwrap(),
             other.len() as u64
         );
+        // A damaged stored copy is replaced by the verified one (#278).
+        std::fs::write(gz_path(d.path(), &o3).unwrap(), b"damaged").unwrap();
+        assert_eq!(
+            copy_in_text(d.path(), &src, &o3, 1 << 20).unwrap(),
+            other.len() as u64
+        );
+        let mut back = String::new();
+        open_text(d.path(), &o3)
+            .unwrap()
+            .read_to_string(&mut back)
+            .unwrap();
+        assert_eq!(back, other);
         assert!(
             copy_in_text(d.path(), &src, &b3, 1 << 20).is_err(),
             "another file's hash"
@@ -1324,10 +1348,12 @@ mod tests {
 
 /// Adopt a verified feed file in the same writer turn that registers its blob. A staged file
 /// is compressed before that turn ([`picket_download::StagedFile::compressed`]): the writer
-/// only renames, and refuses one that wasn't.
+/// only renames, and refuses one that wasn't. A stored copy is kept only when its text hashes to
+/// the file's ([`text_matches`]); a damaged one is replaced by the verified staged file.
 pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> Result<()> {
+    let size = file.size();
     file.publish(|id, path| {
-        if try_has_text(data_dir, id)? {
+        if text_matches(data_dir, id, size) {
             make_durable(data_dir, id)
         } else {
             place_text(data_dir, id, path)
@@ -1372,6 +1398,23 @@ mod staging_tests {
         let mut again = stage("||a.example^\n").compressed().await.unwrap();
         super::store_staged(d.path(), &mut again).unwrap();
         assert_eq!(left(), 0);
+
+        // A stored copy whose text is damaged (other text, or not gzip at all) is replaced by
+        // the verified staged file of the same bytes (#278).
+        let gz = crate::blobs::gz_path(d.path(), f.blake3()).unwrap();
+        let other_text = {
+            use std::io::Write;
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(b"||z.example^\n").unwrap();
+            e.finish().unwrap()
+        };
+        for damaged in [other_text, b"not gzip".to_vec()] {
+            std::fs::write(&gz, damaged).unwrap();
+            let mut repair = stage("||a.example^\n").compressed().await.unwrap();
+            super::store_staged(d.path(), &mut repair).unwrap();
+            assert_eq!(read(f.blake3()), "||a.example^\n");
+            assert_eq!(left(), 0);
+        }
 
         // Not compressed ahead: refused, and nothing reaches the store.
         let mut g = stage("||b.example^\n");
