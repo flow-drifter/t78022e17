@@ -305,6 +305,11 @@ async fn a_bundled_release_failing_its_check_offers_nothing_and_alerts() {
             .await
             .is_err()
     );
+    // An unknown edge is 404 before the missing offer is reported (#344).
+    assert!(matches!(
+        picket_core::edges::requests::install_now(&c.state, "nope", false).await,
+        Err(picket_core::error::CoreError::NotFound(_))
+    ));
 
     // A release that passes its check resolves the alert.
     write_release(
