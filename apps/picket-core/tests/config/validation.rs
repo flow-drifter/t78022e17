@@ -2259,12 +2259,30 @@ fn feed_providers_reference_secrets_like_lookup_providers() {
         "access_key_id": "${secret:aws_id}", "secret_access_key": "${secret:aws_key}"});
     let out = c.create(EntityKind::SqsQueue, q).unwrap();
     assert!(
-        out.warnings
-            .iter()
-            .any(|w| w.code == "secret_missing" && w.message.contains("aws_key")),
+        out.warnings.iter().any(|w| w.code == "secret_missing"
+            && w.message.contains("aws_key")
+            && w.field.as_deref() == Some("secret_access_key")),
         "{:?}",
         out.warnings
     );
+    assert!(
+        !out.warnings
+            .iter()
+            .any(|w| w.field.as_deref() == Some("access_key_id")),
+        "{:?}",
+        out.warnings
+    );
+    // A missing secret behind access_key_id is reported on that field.
+    let q2 = json!({"id": "q2", "name": "Q2", "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/q2",
+        "access_key_id": "${secret:aws_id2}", "secret_access_key": "${secret:aws_id}"});
+    let out = c.create(EntityKind::SqsQueue, q2).unwrap();
+    let missing: Vec<_> = out
+        .warnings
+        .iter()
+        .filter(|w| w.code == "secret_missing")
+        .map(|w| w.field.as_deref())
+        .collect();
+    assert_eq!(missing, [Some("access_key_id")], "{:?}", out.warnings);
     let r = store::with_tx(&mut c.conn, |tx| {
         store::delete_secret(tx, "aws_id", &Actor::cli())
     });
