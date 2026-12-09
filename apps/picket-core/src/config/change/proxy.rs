@@ -1,6 +1,7 @@
 //! Proxies (#38): named routes for outbound connections.
 //!
-//! - **Validation.** A proxy is never deleted while a feed provider, an SQS queue, an upstream
+//! - **Validation.** An mTLS tunnel's client certificate is stored normalized, as a trust
+//!   store's PEM is (#354). A proxy is never deleted while a feed provider, an SQS queue, an upstream
 //!   group or a lookup provider uses it (#66); the refusal names them.
 //! - **Storage.** The `proxies` row.
 //! - **Sets off.** A change to how the proxy connects (address, protocol, authentication, TLS
@@ -12,7 +13,7 @@ use rusqlite::Transaction;
 use serde_json::Value;
 
 use super::{Cascade, Decode, Handler, SetOff, invalidate_provider_route, parse, with_path_id};
-use crate::config::model::{EntityKind, Model, ProxyDef};
+use crate::config::model::{EntityKind, Model, ProxyAuth, ProxyDef};
 use crate::config::store::write_proxy;
 use crate::error::{CoreError, CoreResult};
 
@@ -23,7 +24,15 @@ impl Handler for Proxy {
     type Def = ProxyDef;
 
     fn decode(_m: &Model, body: Value, cx: &mut Decode) -> CoreResult<ProxyDef> {
-        parse(Self::KIND, with_path_id(body, cx.path_id()))
+        let mut p: ProxyDef = parse(Self::KIND, with_path_id(body, cx.path_id()))?;
+        // Stored as plain PEM, so the tunnel's PEM reader takes exactly what validation took.
+        if let Some(ProxyAuth::ClientCertificate {
+            client_certificate, ..
+        }) = &mut p.authentication
+        {
+            *client_certificate = crate::config::trust::normalized(client_certificate);
+        }
+        Ok(p)
     }
 
     fn id(def: &mut ProxyDef) -> &mut String {
