@@ -62,9 +62,11 @@ cp "$scripts/bundle_measure.rs" "$checkout/crates/picket-bundle/examples/plan153
 )
 bin="$work_dir/target/release/examples/plan153_bundle_measure"
 
+# Fails the run when origin/main can't be compared, rather than recording no difference.
+product_diff=$(git -C "$repo" diff --name-only origin/main HEAD -- . ':!tools/plan153' ':!.github')
 {
   echo "harness_commit=$(git -C "$repo" rev-parse HEAD)"
-  echo "product_diff_from_main=$(git -C "$repo" diff --name-only origin/main HEAD -- . ':!tools/plan153' ':!.github' | wc -l)"
+  echo "product_diff_from_main=$(grep -c . <<< "$product_diff" || true)"
   echo "kernel=$(uname -srvm)"
   echo "nproc=$(nproc)"
   echo "mkfs=$(mkfs.ext4 -V 2>&1 | head -1)"

@@ -235,7 +235,9 @@ Device MB after the first revision (the first download, 4.1–24.5 MB, is left o
   3.2× the device bytes.
 - **Front-coded against legacy pages** (cold tier): legacy writes 1.29× the device bytes at 16 MiB
   (61.4 MB against 47.5) and 1.78× at 4 MiB (124.2 against 69.7), and 11.5 MB against 4.8 for the
-  first download.
+  first download. Legacy here is codec 1 as the runs above wrote it, pages and JSON-lines deltas
+  both; its deltas are 6–7% larger, 0.5–0.6 MB of file bytes against gaps of 13.9 and 54.5 MB, so
+  the pages make the difference.
 - **Exact against slot-only at 4 MiB a bundle:** exact overlays compact twice as often (8 budget
   compactions against 4) and write 1.29× the device bytes (cold 69.7 MB against 54.0; hot 64.8
   against 51.5). Exact membership stays, for correctness; this is its write cost.
