@@ -68,7 +68,8 @@ impl RetentionHook for LogRetention {
     fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
             let window = cx.settings.retention.query_logs.as_duration();
-            let cutoff = crate::util::window_start(jiff::Timestamp::now(), window);
+            let now = cx.clock.now();
+            let cutoff = crate::util::window_start(now, window);
             let writer = self.writer.clone();
             let store = writer.store().clone();
             let list = tokio::task::spawn_blocking(move || store.list()).await??;
@@ -84,7 +85,7 @@ impl RetentionHook for LogRetention {
                 }
             }
             // Progress a stop left behind for partitions already deleted.
-            analysis::prune_progress(&self.db, &cx.settings, self.writer.store()).await?;
+            analysis::prune_progress(&self.db, &cx.settings, self.writer.store(), now).await?;
             // Retro-match's record of feed runs: a run older than the window follows no
             // retained answer (core.md §6).
             let c = crate::util::ts(&picket_api::time::saturating_sub(

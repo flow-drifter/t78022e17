@@ -43,6 +43,7 @@ async fn a_prune_never_takes_the_progress_of_a_live_partition() {
         &s.c.state.db,
         &s.c.state.settings(),
         s.c.state.logs.writer().store(),
+        s.c.state.clock.now(),
     )
     .await
     .unwrap();
@@ -81,6 +82,7 @@ async fn progress_of_hours_past_the_window_goes() {
         &s.c.state.db,
         &s.c.state.settings(),
         s.c.state.logs.writer().store(),
+        s.c.state.clock.now(),
     )
     .await
     .unwrap();
