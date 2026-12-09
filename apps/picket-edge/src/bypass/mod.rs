@@ -1655,7 +1655,6 @@ impl Bypass {
         // firewall would outlast. If the shorter end can't be confirmed, all is put back as on
         // any other failure. Pure shortenings and revocations follow the write, as before.
         let mut confirmed_short: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let shorten_now = self.now();
         for gi in 0..granted.len() {
             let Some((end, entry)) = plans.iter().zip(&plan_entries).find_map(|(p, &entry)| match p {
                 Plan::Create(a) | Plan::Retime { new: a, .. } if a.allow_id == granted[gi].allow_id => {
@@ -1668,7 +1667,9 @@ impl Bypass {
             if end >= granted[gi].granted_end {
                 continue;
             }
-            let secs = secs_left(end, shorten_now);
+            // Measured per key: earlier keys' acks take time, and a key whose end has passed by
+            // now is deleted rather than given a fresh timeout.
+            let secs = secs_left(end, self.now());
             if let Err(err) = edge.fw.shorten_granted_allow(&mut granted[gi].undo, secs).await {
                 undo_grants(edge, &granted);
                 return Err(Refusal::new(
@@ -7633,6 +7634,113 @@ pub(crate) mod tests {
             let after_ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
             assert_eq!(after_ids, before_ids, "storage must stay unchanged for {case}");
             assert_eq!(bypass.rate_count(dev), 0, "zero rate_add on refusal for {case}");
+        }
+    }
+
+    /// Grants a later re-check capped are shortened one after another, each from the committed
+    /// end as it stands when its shortening is sent: a key whose turn comes after earlier acks
+    /// took time gets only what is left, and one whose end has passed by then is deleted
+    /// (issue #247).
+    #[tokio::test]
+    async fn sequential_post_cap_shortenings_measure_each_key_from_the_committed_end() {
+        use crate::edge::ActiveState;
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:62").unwrap();
+        let dev = "aa:bb:cc:dd:ee:62";
+        let key = DeviceKey::Mac(mac1);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let dsts: [IpAddr; 3] = [
+            "93.184.216.171".parse().unwrap(),
+            "93.184.216.172".parse().unwrap(),
+            "93.184.216.173".parse().unwrap(),
+        ];
+        let pair_key = |dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src1),
+            dst,
+        };
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg)
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace(&[(src1, mac1)]);
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        let end_s = now.as_second() + 1800;
+        let entries = dsts
+            .iter()
+            .map(|dst| AllowEntry {
+                allow_id: None,
+                block_id: None,
+                ip: Some(dst.to_string()),
+                expires_at: end_s,
+                subdomains: None,
+            })
+            .collect();
+
+        let (b, e, rt, k) = (Arc::clone(&bypass), Arc::clone(&edge), Arc::clone(&rt_on), key);
+        let req = tokio::spawn(async move { b.change(&e, &rt, &k, src1, entries, false, "extension").await });
+        let mut recv = async || {
+            tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("helper op")
+                .unwrap()
+        };
+        // All three are granted at 1800s; `max_duration` tightens to 240s while the last ack is
+        // held, so the re-check caps every grant.
+        for (i, dst) in dsts.iter().enumerate() {
+            let op = recv().await;
+            assert!(op.is_ensure() && op.key() == pair_key(*dst) && op.timeout_s() > 1700);
+            if i == dsts.len() - 1 {
+                let mut tight = test_bypass_cfg(true, true);
+                tight
+                    .profiles
+                    .get_mut("lan")
+                    .unwrap()
+                    .temporary_allows
+                    .max_duration = picket_api::duration::DurationStr::secs(240);
+                edge.active.store(Arc::new(ActiveState {
+                    dns: Some(Arc::new(DnsRuntime::build(Arc::new(tight)).unwrap())),
+                    ..Default::default()
+                }));
+            }
+            op.ack_ok();
+        }
+
+        // The first shortening's ack takes 100s: the second key gets the ~140s left, not 240s.
+        let s0 = recv().await;
+        assert!(s0.is_ensure() && s0.key() == pair_key(dsts[0]) && s0.timeout_s() <= 245);
+        bypass.clock_skew_s.store(100, Ordering::SeqCst);
+        s0.ack_ok();
+        let s1 = recv().await;
+        assert!(s1.is_ensure() && s1.key() == pair_key(dsts[1]));
+        assert!(
+            s1.timeout_s() <= 145,
+            "a later key must not outlast the committed end, got {}s",
+            s1.timeout_s()
+        );
+        // The second ack takes until past the committed end: the third key is deleted.
+        bypass.clock_skew_s.store(300, Ordering::SeqCst);
+        s1.ack_ok();
+        let s2 = recv().await;
+        assert!(
+            s2.is_delete() && s2.key() == pair_key(dsts[2]),
+            "a key whose committed end has passed is deleted"
+        );
+        s2.ack_ok();
+
+        req.await.unwrap().expect("tightened batch succeeds");
+        assert!(
+            backend.try_recv().is_err(),
+            "nothing is shortened again after the write"
+        );
+        assert!(!edge.fw.holds_allow(dev, &pair_key(dsts[2])));
+        let stored = edge.allows.list();
+        assert_eq!(stored.len(), 3);
+        for a in &stored {
+            assert!(a.expires_at <= now + SignedDuration::from_secs(245));
         }
     }
 
