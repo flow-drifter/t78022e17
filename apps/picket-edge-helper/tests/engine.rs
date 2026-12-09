@@ -275,6 +275,74 @@ fn snapshot_entries_keep_ageing_while_the_restore_runs() {
     assert!(m.iter().all(|(_, t)| *t == Some(8)), "{:?}", &m[1800..]);
 }
 
+/// A backend with Picket's sets, holding a snapshot of `n` global IPv4 entries with `t` seconds
+/// left, as after a reboot with `uptime` s.
+fn restore_env(n: u32, t: u32, uptime: u64) -> Arc<FakeBackend> {
+    let b = Arc::new(FakeBackend::new());
+    let dsts: Vec<String> = (0..n).map(|i| format!("10.0.{}.{}", i / 256, i % 256)).collect();
+    let entries: Vec<(&'static str, Option<&str>, &str, u32)> = dsts
+        .iter()
+        .map(|d| (sets::PICKET_G4, None, d.as_str(), t))
+        .collect();
+    snapshot_with(&b, &entries);
+    for d in &SETS {
+        b.ipset_create(&d.spec()).unwrap();
+    }
+    b.st().uptime = Some(Duration::from_secs(uptime));
+    b
+}
+
+#[test]
+fn snapshot_retries_entries_a_transport_failure_left_unsent() {
+    // 600 entries are two batches; the first breaks after 100 entries, and the rest of it lands
+    // on the retry.
+    let b = restore_env(600, 30, 0);
+    b.st().add_ctl_cuts.push_back(100);
+    let r = snapshot::restore(&*b, &[sets::PICKET_G4]).unwrap();
+    assert_eq!((r.restored, r.skipped, r.failed), (600, 0, 0));
+    assert_eq!(b.members(sets::PICKET_G4).len(), 600);
+}
+
+#[test]
+fn snapshot_retry_skips_entries_that_ran_out_meanwhile() {
+    // 5 s elapsed at the start; the failed attempt takes 8 s, so the 12 s entry has run out by
+    // the retry and the 30 s one is added with 17 s (9 s once the retry's own 8 s have passed).
+    let b = Arc::new(FakeBackend::new());
+    snapshot_with(
+        &b,
+        &[
+            (sets::PICKET_G4, None, "1.1.1.1", 30),
+            (sets::PICKET_G4, None, "2.2.2.2", 12),
+        ],
+    );
+    for d in &SETS {
+        b.ipset_create(&d.spec()).unwrap();
+    }
+    b.st().uptime = Some(Duration::from_secs(5));
+    b.st().add_ctl_delay = Duration::from_secs(8);
+    b.st().add_ctl_cuts.push_back(0);
+    let r = snapshot::restore(&*b, &[sets::PICKET_G4]).unwrap();
+    assert_eq!((r.restored, r.skipped, r.failed), (1, 1, 0));
+    assert_eq!(
+        b.members(sets::PICKET_G4),
+        vec![(Elem::ip(ip("1.1.1.1")), Some(9))]
+    );
+}
+
+#[test]
+fn snapshot_persistent_transport_failure_is_reported_once() {
+    // Every add times out: the first batch is tried twice, the second (after the retry failed)
+    // once, and all entries are reported failed.
+    let b = restore_env(600, 300, 0);
+    b.st().ctl_write_fail.push(sets::PICKET_G4.into());
+    b.st().add_ctl_delay = Duration::from_secs(1);
+    let start = b.mono();
+    let r = snapshot::restore(&*b, &[sets::PICKET_G4]).unwrap();
+    assert_eq!((r.restored, r.skipped, r.failed), (0, 0, 600));
+    assert_eq!(b.mono() - start, Duration::from_secs(3), "three add calls");
+    assert!(b.members(sets::PICKET_G4).is_empty());
+}
+
 #[test]
 fn shutdown_writes_remaining_timeouts() {
     let mut g = unifi("filter-block-all-reject.rules");

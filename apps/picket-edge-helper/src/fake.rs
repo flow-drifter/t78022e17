@@ -273,7 +273,7 @@ pub struct FakeState {
     pub write_fail: bool,
     /// How often the gateway's addresses were read.
     pub addr_reads: usize,
-    /// Time each control-path add batch takes: the clocks move on by this after it is applied
+    /// Time each control-path add batch takes, failed or not: the clocks move on by this after it
     /// (a slow restore).
     pub add_ctl_delay: Duration,
     /// Time each listing of a set's members takes: the clocks move on by this after it.
@@ -287,6 +287,9 @@ pub struct FakeState {
     pub list_header_override: BTreeMap<String, SetHeader>,
     /// Sets whose control-path adds and deletes fail with a netlink timeout.
     pub ctl_write_fail: Vec<String>,
+    /// The next control-path add batches, one per call: each adds only its first `n` entries and
+    /// the rest end in a netlink timeout (the socket broke mid-batch).
+    pub add_ctl_cuts: VecDeque<usize>,
 }
 
 pub struct FakeBackend {
@@ -338,6 +341,7 @@ impl FakeBackend {
                 list_fail: Vec::new(),
                 list_header_override: BTreeMap::new(),
                 ctl_write_fail: Vec::new(),
+                add_ctl_cuts: VecDeque::new(),
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
@@ -681,10 +685,17 @@ impl Backend for FakeBackend {
     }
 
     fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
-        if let Some(r) = self.ctl_write_refused(ops) {
-            return r;
-        }
-        let r = self.do_add(ops);
+        let cut = self.st().add_ctl_cuts.pop_front();
+        let r = if let Some(r) = self.ctl_write_refused(ops) {
+            r
+        } else if let Some(n) = cut {
+            let n = n.min(ops.len());
+            let mut r = self.do_add(&ops[..n]);
+            r.resize(ops.len(), Err(IpsetError::Timeout));
+            r
+        } else {
+            self.do_add(ops)
+        };
         let delay = self.st().add_ctl_delay;
         if !delay.is_zero() && !ops.is_empty() {
             self.advance(delay);
