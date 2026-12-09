@@ -431,3 +431,67 @@ async fn policy_drops_are_bounded() {
     let left = q_i64(&c, "SELECT count(*) FROM policy_drops WHERE feed_id = ?1", "pd").await;
     assert_eq!(left, per as i64);
 }
+
+/// Deleted feeds' runs (#139): feeds whose runs are all pinned don't hide one with work, one step
+/// deletes at most one budget of rows across them, and the applied run whose parameters name the
+/// format of a recorded expiry sweep's entries stays with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleted_feeds_retention_is_bounded_and_keeps_a_recorded_sweeps_format() {
+    use picket_core::retention::RetentionHook;
+    let c = core_with(None, None).await;
+    // Dated in the future, so only the deleted feeds' retention takes them.
+    let at = "9999-01-01T00:00:00.000000Z";
+    let mut sql = String::new();
+    let mut pins = serde_json::Map::new();
+    // 16 deleted feeds with nothing to delete: a bundle version records each one's only run.
+    for i in 0..16 {
+        let (id, feed) = (100 + i, format!("a{i:02}#1"));
+        sql += &format!(
+            "INSERT INTO feed_runs(id, feed_id, updated_at, status) VALUES ({id}, '{feed}', '{at}', 'accepted');"
+        );
+        pins.insert(feed, json!(id));
+    }
+    // A recorded expiry sweep and the applied run before it, whose parameters name its format,
+    // after an older run that may go.
+    sql += &format!(
+        "INSERT INTO feed_runs(id, feed_id, updated_at, status) VALUES (199, 'b#1', '{at}', 'accepted');
+         INSERT INTO feed_runs(id, feed_id, updated_at, status, params_json)
+           VALUES (200, 'b#1', '{at}', 'accepted', '{{}}');
+         INSERT INTO feed_runs(id, feed_id, updated_at, status) VALUES (201, 'b#1', '{at}', 'entries_expired');"
+    );
+    pins.insert("b#1".into(), json!(201));
+    // A deleted feed with more runs than one step's budget.
+    sql += &format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 7000)
+         INSERT INTO feed_runs(id, feed_id, updated_at, status) SELECT i, 'z#1', '{at}', 'accepted' FROM n;
+         INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
+           VALUES ('b', 'h', '{{}}', '{}', 'd', '{at}');",
+        Value::Object(pins)
+    );
+    exec(&c, &sql).await;
+    let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
+    let cx = picket_core::retention::RetentionCx::of(&c.state);
+    let all = || q_i64(&c, "SELECT count(*) FROM feed_runs WHERE feed_id <> ?1", "");
+    assert_eq!(all().await, 16 + 3 + 6001);
+    assert_eq!(hook.step(&cx).await.unwrap(), Step::More);
+    assert_eq!(
+        all().await,
+        16 + 3 + 6001 - 5000,
+        "one step deletes one budget of rows"
+    );
+    assert_eq!(hook.step(&cx).await.unwrap(), Step::Done);
+    assert_eq!(
+        q_i64(&c, "SELECT count(*) FROM feed_runs WHERE feed_id = ?1", "z#1").await,
+        0
+    );
+    assert_eq!(
+        q_i64(&c, "SELECT count(*) FROM feed_runs WHERE feed_id <> ?1", "z#1").await,
+        18,
+        "the recorded runs and the sweep's applied run stay"
+    );
+    assert_eq!(
+        q_i64(&c, "SELECT min(id) FROM feed_runs WHERE feed_id = ?1", "b#1").await,
+        200,
+        "the sweep's feed lost only its older run"
+    );
+}

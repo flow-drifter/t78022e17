@@ -1667,6 +1667,13 @@ impl EntrySource for SegEntries<'_> {
                     run: from,
                 });
             }
+            // An entry the range added and a later run below the floor closed may be gone too.
+            if to < signed(v.floor_run) {
+                return Err(Error::Unavailable {
+                    feed: feed.to_string(),
+                    run: to,
+                });
+            }
             // Only the segments from the first that names a run after `from` hold such records,
             // and the newer state of each is in a later one. A deletion closed everything.
             let closing = by_removed && in_range(v.closed_run);
@@ -3947,6 +3954,13 @@ mod tests {
         s.changed_page("a", 5, 6, true, None, 10).unwrap();
         // Before the store's first run nothing existed: nothing a fold dropped is missed.
         s.changed_page("a", 2, 6, true, None, 10).unwrap();
+        // A range that starts before the store but ends below its floor may miss what a fold
+        // dropped.
+        for by_removed in [false, true] {
+            assert!(unavailable(
+                s.changed_page("a", 2, 4, by_removed, None, 10).map(|_| ())
+            ));
+        }
         // A feed without a store has no entries; that is not an error.
         s.at_key(&[("nope", 4)], "example.h1", false, keep).unwrap();
 
