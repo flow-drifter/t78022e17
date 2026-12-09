@@ -184,6 +184,10 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
   const id = edge.id ?? "";
   const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
   const rollout = configRollout({ edges: [edge], statuses: new Map(status ? [[id, status]] : []), loading: false, unread: [], error: null })[0];
+  // While the listeners are unread, which are assigned is not known: never "none".
+  let unread: React.ReactNode = null;
+  if (listeners.data === undefined && listeners.error) unread = <p className="text-small text-attention-foreground">Which listeners are assigned to this edge is not known: the listeners could not be read.</p>;
+  else if (listeners.data === undefined) unread = <p className="text-small text-muted-foreground">Checking which listeners are assigned to this edge…</p>;
   const add = (
     <Button asChild variant="outline" size="sm">
       <Link to="/new/listener" search={{ edge: id }}>
@@ -193,13 +197,7 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
   );
   return (
     <Panel title="Listeners" description="The addresses on which this edge answers DNS queries, and whether it opened each." actions={add}>
-      {listeners.data === undefined ? (
-        listeners.error ? (
-          <p className="text-small text-attention-foreground">Which listeners are assigned to this edge is not known: the listeners could not be read.</p>
-        ) : (
-          <p className="text-small text-muted-foreground">Checking which listeners are assigned to this edge…</p>
-        )
-      ) : mine.length === 0 ? (
+      {unread ?? (mine.length === 0 ? (
         <p className="text-body text-muted-foreground">
           No listener is assigned to this edge, so it answers no queries. Assign one on its page under{" "}
           <Link to="/listeners" className="underline underline-offset-2">
@@ -230,7 +228,7 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
             );
           })}
         </ul>
-      )}
+      ))}
     </Panel>
   );
 }

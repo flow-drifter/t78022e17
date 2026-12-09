@@ -133,6 +133,13 @@ function ConnectionIndicator({ state }: { state: ConnectionState }) {
   );
 }
 
+/** The attention button's icon. Not known with nothing found yet is "?", as its text says: never the all-clear check. */
+function AttentionIcon({ n, complete, watching, critical }: Readonly<{ n: number; complete: boolean; watching: number; critical: boolean }>) {
+  if (n > 0) return critical ? <CircleAlertIcon aria-hidden /> : <TriangleAlertIcon aria-hidden />;
+  if (!complete) return <CircleHelpIcon aria-hidden />;
+  return watching === 0 ? <CircleCheckIcon aria-hidden /> : <TriangleAlertIcon aria-hidden />;
+}
+
 /** How many items the top bar's panel lists before it sends the reader to Alerts. */
 const ATTENTION_SHOWN = 6;
 
@@ -158,8 +165,6 @@ function AttentionButton({ items, state, openAlerts, openAlertsAtLeast, watched,
         ? `No alert is open; ${watching === 1 ? "1 condition is" : `${watching} conditions are`} being watched`
         : "Nothing needs attention"
       : `${n} ${n === 1 ? "item needs" : "items need"} attention`;
-  // Not known with nothing found yet is "?", as its text says: never the all-clear check.
-  const Icon = n === 0 && !state.complete ? CircleHelpIcon : n === 0 && watching === 0 ? CircleCheckIcon : critical ? CircleAlertIcon : TriangleAlertIcon;
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -169,7 +174,7 @@ function AttentionButton({ items, state, openAlerts, openAlertsAtLeast, watched,
           aria-label={label}
           className={cn("gap-1.5 px-2", n > 0 && (critical ? "text-critical-foreground" : "text-attention-foreground"), n === 0 && "text-muted-foreground")}
         >
-          <Icon aria-hidden />
+          <AttentionIcon n={n} complete={state.complete} watching={watching} critical={critical} />
           <span className="hidden sm:inline">{!state.complete ? (state.loading ? "Checking…" : "Not known") : n === 0 ? (watching > 0 ? `${watching} watched` : "All clear") : `${n} need attention`}</span>
           <span className="sm:hidden" aria-hidden>
             {state.complete ? n : "?"}

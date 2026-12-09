@@ -41,7 +41,7 @@ function New({ to, children, size = "sm" }: { size?: "sm" | "default"; to: "/new
 }
 
 /** A cell worked out from lists not all read yet: still being read, or one failed. Never "none". */
-function NotKnown({ state }: { state: Exclude<Consumers["state"], "known"> }) {
+function NotKnown({ state }: Readonly<{ state: Exclude<Consumers["state"], "known"> }>) {
   return state === "loading" ? (
     <span className="text-small text-muted-foreground">Checking…</span>
   ) : (
@@ -177,7 +177,7 @@ const groupName = (groups: UpstreamGroupDef[], id: string) => groups.find((g) =>
  * The upstreams: the admin's own first, then each group's members (built from its preset, read-only),
  * badged with their group. The rows say which groups ask each one, as before.
  */
-function Upstreams({ upstreams, groups, presets }: { upstreams: UpstreamDef[]; groups: { data: UpstreamGroupDef[] | undefined; error: unknown }; presets: PresetInfo[] | undefined }) {
+function Upstreams({ upstreams, groups, presets }: Readonly<{ upstreams: UpstreamDef[]; groups: { data: UpstreamGroupDef[] | undefined; error: unknown }; presets: PresetInfo[] | undefined }>) {
   const rows = [...upstreams.filter((u) => !u.owner), ...upstreams.filter((u) => u.owner)];
   const columns: Column<UpstreamDef>[] = [
     {
@@ -245,7 +245,7 @@ function Upstreams({ upstreams, groups, presets }: { upstreams: UpstreamDef[]; g
   );
 }
 
-function Zones({ zones, groups, profiles, users }: { zones: ForwardZoneDef[]; groups: UpstreamGroupDef[]; profiles: ProfileDef[]; users: Consumers["state"] }) {
+function Zones({ zones, groups, profiles, users }: Readonly<{ zones: ForwardZoneDef[]; groups: UpstreamGroupDef[]; profiles: ProfileDef[]; users: Consumers["state"] }>) {
   const groupName = (id: string | undefined) => groups.find((g) => g.id === id)?.name || id || "";
   const columns: Column<ForwardZoneDef>[] = [
     {
