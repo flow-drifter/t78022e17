@@ -92,6 +92,8 @@ delayed_kinds! {
     // A full or misconfigured logs directory, not a passing moment: a write that fails once
     // and works again raises nothing.
     EDGE_DIAG_OFF_SSD = "edge_diag_off_ssd", 600, EDGE_CONDITION;
+    // An SSD at its floor, not one write that failed and worked again.
+    EDGE_SPOOL_OFF_SSD = "edge_spool_off_ssd", 600, EDGE_CONDITION;
     // Held for as long as lookups keep going unchecked (the edge ends it two minutes after the
     // last one): a drive's one slow moment raises nothing.
     EDGE_COLD_UNCHECKED = "edge_cold_unchecked", 300, EDGE_CONDITION;
@@ -559,6 +561,16 @@ pub const KINDS: &[KindDef] = &[
         "An edge's SSD passes its checks, but the edge can't write its diagnostics there, so they go to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the logs directory or file has the wrong owner or permissions, the SSD is down to its free-space floor, writes fail, or the SSD takes them more slowly than they come.",
         Waits(delayed::EDGE_DIAG_OFF_SSD),
         edge("diag_off_ssd"),
+        NotRaised,
+    ),
+    k(
+        "edge_spool_off_ssd",
+        O,
+        H,
+        "Edge log spool off its SSD",
+        "An edge's SSD passes its checks, but the edge's log spool writes its records to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the SSD is down to its free-space floor and evicting older records can't make room, or writes to it fail.",
+        Waits(delayed::EDGE_SPOOL_OFF_SSD),
+        edge("spool_off_ssd"),
         NotRaised,
     ),
     k(
@@ -1358,11 +1370,11 @@ mod tests {
         }
         // #127: the 14 kinds with a stated default and the 10 that default to at once, #160's
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
-        // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` (10 min), #66's
-        // `edge_proxy_unreachable` (1 min).
+        // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
+        // (10 min), #66's `edge_proxy_unreachable` (1 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (17, 12));
+        assert_eq!((stated.len(), immediate.len()), (18, 12));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

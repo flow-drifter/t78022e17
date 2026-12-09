@@ -509,6 +509,9 @@ pub struct CgroupMem {
 pub struct Disk {
     pub data_dir: Option<DiskUse>,
     pub ssd_dir: Option<DiskUse>,
+    /// `ssd_dir.used` by what holds it; null with it (#248).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssd_parts: Option<SsdParts>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +526,21 @@ pub struct DiskUse {
     /// bytes (A-15).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserved: Option<u64>,
+    /// The free space the spool and the diagnostic logs leave here, max(1 GiB, 1 % of `size`),
+    /// bytes: below it they stop writing to this file system (#248).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor: Option<u64>,
+}
+
+/// Picket's bytes on the SSD by directory (heartbeat `disk.ssd_parts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SsdParts {
+    pub bundles: u64,
+    pub spool: u64,
+    pub verdicts: u64,
+    /// The service's own diagnostic log files (`logs/`).
+    pub logs: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,6 +616,13 @@ pub mod condition_kind {
     /// reach the proxy, and cleared by the next one that reached it (an answer, or a refusal of
     /// the credentials or the destination), or when the config no longer names the proxy.
     pub const PROXY_UNREACHABLE: &str = "proxy_unreachable";
+    /// The SSD passes its checks but the spool writes a class's segments to `data_dir` (the eMMC
+    /// on UniFi) instead (#248): key the class (`security`, `bulk`). Detail `{"reason": …}`: `no_room` (evicting can't make room for it
+    /// above the SSD's free-space floor, or the free space can't be read) or `write_error`. Set
+    /// by the class's write that reached `data_dir`; cleared by its next one that reaches the
+    /// SSD, once the spool holds none of the class's records on `data_dir` (checked each minute),
+    /// or while the SSD doesn't pass (`ssd_unavailable` says so).
+    pub const SPOOL_OFF_SSD: &str = "spool_off_ssd";
 }
 
 /// Activation attempts on the same targets the edge may not live through before it refuses

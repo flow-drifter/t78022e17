@@ -31,8 +31,7 @@ use picket_api::edge_api::keys;
 use crate::core_client::{ClientError, ObjectReply};
 use crate::edge::Edge;
 use crate::fsutil::{self, WriteOpts};
-use crate::logs::spool::Loc;
-use crate::storage::BundlesLocation;
+use crate::storage::{BundlesLocation, Place, SsdPart};
 
 /// Largest head (`head.json`, verdict-set head) accepted (picket-bundle's own limit).
 pub const MAX_HEAD: u64 = picket_bundle::head::MAX_HEAD_BYTES as u64;
@@ -177,11 +176,13 @@ pub fn head_path(root: &Path, scope: &str, id: &str) -> PathBuf {
     root.join(scope).join("heads").join(format!("{id}.json"))
 }
 
-/// Which storage location a path is in, for disk-use accounting.
-fn loc_of(edge: &Edge, p: &Path) -> Loc {
+/// Where a path's bytes count, for disk-use accounting: the bundle store writes bundle and
+/// verdict-set files.
+fn place_of(edge: &Edge, p: &Path) -> Place {
     match &edge.storage.ssd {
-        Some(s) if p.starts_with(&s.root) => Loc::Ssd,
-        _ => Loc::DataDir,
+        Some(s) if p.starts_with(s.verdicts_dir()) => Place::Ssd(SsdPart::Verdicts),
+        Some(s) if p.starts_with(&s.root) => Place::Ssd(SsdPart::Bundles),
+        _ => Place::DataDir,
     }
 }
 
@@ -191,7 +192,7 @@ pub fn remove(edge: &Edge, path: &Path) {
         && std::fs::remove_file(path).is_ok()
     {
         edge.storage.disk.add(
-            loc_of(edge, path),
+            place_of(edge, path),
             fsutil::byte_delta(0, fsutil::allocated_bytes(&m)),
         );
     }
@@ -205,7 +206,7 @@ pub fn write_file(edge: &Edge, path: &Path, bytes: &[u8]) -> std::io::Result<()>
     fsutil::atomic_write(path, bytes, WriteOpts::mode(0o640))?;
     if let Ok(m) = std::fs::metadata(path) {
         edge.storage.disk.add(
-            loc_of(edge, path),
+            place_of(edge, path),
             fsutil::byte_delta(fsutil::allocated_bytes(&m), 0),
         );
     }
@@ -421,7 +422,7 @@ async fn download_to(
         Ok(final_path) => {
             if let Ok(m) = std::fs::metadata(&final_path) {
                 edge.storage.disk.add(
-                    loc_of(edge, &final_path),
+                    place_of(edge, &final_path),
                     fsutil::byte_delta(fsutil::allocated_bytes(&m), 0),
                 );
             }
@@ -479,7 +480,7 @@ pub async fn place(
             Ok(()) if verifies(dest.to_path_buf(), id.to_owned()).await => {
                 if let Ok(m) = std::fs::metadata(dest) {
                     edge.storage.disk.add(
-                        loc_of(edge, dest),
+                        place_of(edge, dest),
                         fsutil::byte_delta(fsutil::allocated_bytes(&m), 0),
                     );
                 }
@@ -679,7 +680,7 @@ async fn download_page_file(
         Ok(final_path) => {
             if let Ok(m) = tokio::fs::metadata(&final_path).await {
                 edge.storage.disk.add(
-                    loc_of(edge, &final_path),
+                    place_of(edge, &final_path),
                     fsutil::byte_delta(fsutil::allocated_bytes(&m), before),
                 );
             }

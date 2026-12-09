@@ -641,6 +641,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_spool_off_ssd",
+  "title": "Edge log spool off its SSD",
+  "description": "An edge's SSD passes its checks, but the edge's log spool writes its records to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the SSD is down to its free-space floor and evicting older records can't make room, or writes to it fail.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 600,
+   "effective_s": 600,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "spool_off_ssd",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_cold_unchecked",
   "title": "Bundle partly unenforced",
   "description": "An edge can't read a bundle's rules on its SSD in time, so lookups in them pass unchecked.",
