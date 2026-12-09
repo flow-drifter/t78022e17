@@ -3,12 +3,13 @@
 // page reads everything again, says so, and its changes carry the dataset it loaded with, which
 // core refuses from then on).
 import { describe, expect, it, vi } from "vitest";
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { feedRunFrame } from "@/test/events";
 import { notePageDataset } from "@/api/dataset";
+import { session } from "@/api/session";
 import { protectRequest } from "@/api/http";
 import { page } from "@/lib/page";
 import { socket, reconnect } from "@/test/sockets";
@@ -201,6 +202,52 @@ describe("a dataset another than the one the page read (an instance recovery)", 
     await user.click(banner!);
     await waitFor(() => expect(document.getElementById("main")).not.toHaveAttribute("inert"), T);
     expect(screen.queryByText(/couldn't all be read again/)).toBeNull();
+  });
+
+  it("signing in on a page whose own read core refuses shows that refusal there, and takes input (#338)", async () => {
+    const user = userEvent.setup();
+    let signedIn = false;
+    const SESSION = {
+      user: "admin",
+      provider: "local",
+      created_at: "2026-11-24T01:00:00.000000Z",
+      expires_at: "2026-11-24T13:00:00.000000Z",
+      idle_timeout_s: 3600,
+      id: "c2Vzc2lvbi1BLWlkLTAwMQ",
+    };
+    const out = () => reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
+    const { calls, fixtures } = mockApi([
+      { method: "GET", path: "/session", refuses: true, body: () => (signedIn ? SESSION : out()) },
+      { method: "GET", path: "/identity", refuses: true, body: () => (signedIn ? fixtures["/identity"] : out()) },
+      { method: "GET", path: /^\/profiles\/missing/, refuses: true, body: () => reply(404, { error: { code: "not_found", message: "no profile missing" } }) },
+      {
+        method: "POST",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          signedIn = true;
+          return SESSION;
+        },
+      },
+    ]);
+    try {
+      const { router } = renderApp("/profiles/missing");
+      const dialog = await screen.findByRole("dialog", { name: "Sign in to Picket" }, T);
+      // Core's identity read has failed before the user signs in: what the page read is owed.
+      await waitFor(() => expect(gets(calls, "/identity").length).toBeGreaterThan(0), T);
+      await pause(300);
+      await user.type(within(dialog).getByLabelText("Admin password"), "right");
+      await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      // The missing profile is said on its page, which takes input like any other.
+      expect(await screen.findByText("no profile missing", undefined, T)).toBeInTheDocument();
+      await waitFor(() => expect(document.getElementById("main")).not.toHaveAttribute("inert"), T);
+      expect(screen.queryByText(/couldn't all be read again/)).toBeNull();
+      await act(() => router.navigate({ to: "/settings" }));
+      await waitFor(() => expect(document.getElementById("main")).not.toHaveAttribute("inert"), T);
+    } finally {
+      session.set("ok");
+    }
   });
 
   it("a page's changes carry the dataset it loaded with, not a later one", () => {

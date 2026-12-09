@@ -223,8 +223,9 @@ function useCoreUpdate(version: string | undefined): { from: string; to: string 
 /**
  * Reads the page made before it knew its dataset, after core's identity failed, may be of another
  * one (an instance recovery meanwhile, decision record 0240): once the dataset is known they are
- * all read again, and the page takes input only when every one it shows was read again (`failed`
- * with Retry otherwise).
+ * all read again, and the page takes input only when nothing it shows is left from before (`failed`
+ * with Retry otherwise). A read that fails again with nothing kept from before, such as a `404` for
+ * a missing profile, shows only its own answer of now: the page says it, as for any failed read.
  */
 function useReadAgainOnceKnown(known: boolean, identityFailed: boolean) {
   const qc = useQueryClient();
@@ -236,7 +237,7 @@ function useReadAgainOnceKnown(known: boolean, identityFailed: boolean) {
     const failed = qc
       .getQueryCache()
       .getAll()
-      .some((q) => q.getObserversCount() > 0 && q.state.status === "error");
+      .some((q) => q.getObserversCount() > 0 && q.state.status === "error" && q.state.data !== undefined);
     return failed ? "failed" : "idle";
   }, [qc]);
   React.useEffect(() => {
