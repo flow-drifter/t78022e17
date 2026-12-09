@@ -1526,6 +1526,138 @@ async fn a_chain_resigned_since_the_answer_was_received_still_validates() {
     );
 }
 
+/// Issue #206: chain signatures are checked against core's clock, and a memoised verdict holds
+/// only while they would still be valid by it. Once a manual clock passes the zone's signature
+/// expiration, another receive time in the same cell gets a fresh verdict, its chain judged as
+/// of the clock's time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_expired_by_cores_clock_is_judged_again() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(None, Some(&time)).await;
+    let t = u32::try_from(time.now().as_second()).unwrap();
+    let (root, test) = (Key::generate(), Key::generate());
+    // The root's signatures (over `test.`'s DS) end in an hour; `test.`'s hold for a month.
+    let w = two_zones(
+        &root,
+        &test,
+        (t - 86_400, t + 30 * 86_400),
+        (t - 86_400, t + 3600),
+    );
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+    let wire = w.answer(&name("www.test."), RecordType::A);
+    let (a, id) = s.answer(&wire);
+    let received = |ago: i64| time.now() - jiff::SignedDuration::from_secs(ago);
+    let q = |at| {
+        s.q(
+            "www.test",
+            "A",
+            "NOERROR",
+            "allow",
+            Some((&id, at)),
+            &["192.0.2.1"],
+            json!({}),
+        )
+    };
+    s.post(vec![a, q(received(60))]).await;
+    s.run().await;
+    let r = s.results("www.test").await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].0, "secure", "{r:?}");
+    // Two hours on by core's clock (the host's hasn't moved): the DS's signature expired.
+    time.step_wall(jiff::SignedDuration::from_hours(2));
+    let asked = w.total_asked();
+    s.post(vec![q(received(7200 + 30))]).await;
+    s.run().await;
+    let r = s.results("www.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_ne!(r[1].1["reused"], json!(true), "not the memoised verdict: {r:?}");
+    assert_eq!(r[1].0, "bogus", "the chain is judged as of core's clock: {r:?}");
+    assert_eq!(r[1].1["ede"], json!(7), "Signature Expired: {r:?}");
+    assert_eq!(w.total_asked(), asked, "the chain came from the cache: {r:?}");
+}
+
+/// Steps a manual wall clock when the root's DNSKEY RRset is first asked for, after the
+/// validation checked the chain responses below it.
+struct StepAtRoot {
+    world: ZoneResolver,
+    time: picket_core::clock::ManualTime,
+    by: jiff::SignedDuration,
+    stepped: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl picket_core::dnssec::validator::ChainResolver for StepAtRoot {
+    async fn query(
+        &self,
+        n: &hickory_proto::rr::Name,
+        t: RecordType,
+    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
+        if n.is_root()
+            && t == RecordType::DNSKEY
+            && !self.stepped.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.time.step_wall(self.by);
+        }
+        self.world.query(n, t).await
+    }
+}
+
+/// Issue #206: the chain's memo cell holds every chain check of a validation. A chain signature
+/// that was valid when checked but ends before a later chain check of the same validation leaves
+/// no such cell, so the Secure verdict isn't reused past that end (nor at all).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_signature_ending_during_a_validation_bounds_its_memo() {
+    use picket_core::dnssec::validator::{self, ChainCache, CryptoMemo, Limiter, Shared, Subject};
+    let time = picket_core::clock::ManualTime::new();
+    let t = u32::try_from(time.now().as_second()).unwrap();
+    let (root, test) = (Key::generate(), Key::generate());
+    // The root's signatures (over `test.`'s DS) end in ten seconds; `test.`'s hold for a month.
+    // The root's DNSKEY RRset matches the trust anchor, so only the DS's signature counts.
+    let w = two_zones(&root, &test, (t - 86_400, t + 30 * 86_400), (t - 86_400, t + 10));
+    let shared = Shared {
+        resolver: Arc::new(StepAtRoot {
+            world: ZoneResolver(w.clone()),
+            time: time.clone(),
+            by: jiff::SignedDuration::from_hours(1),
+            stepped: Default::default(),
+        }),
+        cache: Arc::new(ChainCache::default()),
+        limiter: Arc::new(Limiter::new(600)),
+        anchors: Arc::new(w.anchors()),
+        clock: Arc::new(picket_core::clock::Clock::with_time(Some(time.clone()))),
+    };
+    let received = u64::from(t) - 60;
+    let v = validator::validate(
+        &shared,
+        Subject::Logged {
+            query: validator::question(&name("www.test."), RecordType::A),
+            wire: &w.answer(&name("www.test."), RecordType::A),
+        },
+        received,
+    )
+    .await;
+    assert_eq!(
+        v.outcome,
+        Some(validator::Outcome::Secure),
+        "`test.`'s DS was checked before its signature expired: {v:?}"
+    );
+    let end = u64::from(t) + 11;
+    assert!(
+        v.chain_cell.1 <= end,
+        "the cell ends with the DS's signature: {v:?}"
+    );
+    let memo = CryptoMemo::default();
+    memo.put("a1", &v);
+    let now = u64::try_from(time.now().as_second()).unwrap();
+    assert!(now >= end, "the clock moved past the signatures' end");
+    assert!(memo.get("a1", received, now).is_none(), "not reused past the end");
+    assert!(
+        memo.get("a1", received, end - 1).is_none(),
+        "nor before it: the checks straddle a boundary"
+    );
+}
+
 /// RFC 8914 §4.12: a zone signed by a key without the Zone Key bit is EDE 11.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_without_the_zone_bit_is_ede_11() {
@@ -1749,6 +1881,7 @@ async fn rate_waits_do_not_use_up_the_validation_timeout() {
         cache: Arc::new(ChainCache::default()),
         limiter: Arc::new(Limiter::new(1)),
         anchors: Arc::new(w.anchors()),
+        clock: Arc::new(picket_core::clock::Clock::new()),
     };
     // Five chain requests (past.test's DNSKEY and DS, test.'s, the root's DNSKEY): four waits of
     // a minute. The answer was received two hours ago, inside its signatures' window.
@@ -1823,6 +1956,7 @@ async fn a_stale_fallback_answer_is_retried_for_ede_3_and_19() {
             cache: Arc::new(ChainCache::default()),
             limiter: Arc::new(Limiter::new(600)),
             anchors: Arc::new(w.anchors()),
+            clock: Arc::new(picket_core::clock::Clock::new()),
         };
         let v = validator::validate(
             &shared,

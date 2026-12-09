@@ -13,8 +13,9 @@
 //!   once per response it verifies, right after the adapter hands it that response. The adapter's
 //!   runtime ([`AsOfRuntime`]) answers from a task-local the adapter sets as it answers: the
 //!   logged answer's own records are checked as of its record's `received_at` (core.md §8), and
-//!   every chain record (DNSKEY and DS answers, and a fallback answer) as of when it is used, so a
-//!   zone that re-signed its chain since the answer was received still validates. Each
+//!   every chain record (DNSKEY and DS answers, and a fallback answer) as of when it is used, on
+//!   core's [`Clock`] (README §2 Clocks), so a zone that re-signed its chain since the answer was
+//!   received still validates. Each
 //!   validation gets its own `DnssecDnsHandle` (hickory's validation cache keys ignore the time).
 //! - **Crypto reused by answer id:** a verdict depends on the receive time only through the
 //!   logged answer's RRSIG inceptions and expirations. [`CryptoMemo`] keeps, per answer id, the
@@ -70,6 +71,8 @@ use hickory_net::xfer::FirstAnswer;
 use hickory_net::{DnsError, DnsHandle, NetError};
 use picket_wire::types::ede_code;
 use serde::{Deserialize, Serialize};
+
+use crate::clock::Clock;
 
 /// The most a validation may take (requests included, `dnssec.max_per_minute` waits not) before
 /// it counts as a failed request.
@@ -212,7 +215,8 @@ pub struct Verdict {
     /// The time cell the verdict holds for: `[lo, hi)` in Unix seconds of the logged answer's
     /// receive time (its own RRSIGs' boundaries).
     pub cell: (u64, u64),
-    /// The wall-clock cell the chain's signatures held for when they were checked: `[lo, hi)`.
+    /// The wall-clock cell the chain's signatures held for when they were checked: `[lo, hi)`,
+    /// empty when a signature boundary fell between the first and the last chain check.
     pub chain_cell: (u64, u64),
     /// Reused from the crypto memo.
     pub reused: bool,
@@ -436,9 +440,14 @@ struct AsOf {
     next: AtomicU64,
 }
 
-/// The wall clock in Unix seconds.
+/// The host's wall clock in Unix seconds: only outside a validation, where no time was set.
 fn unix_now() -> u64 {
     u64::try_from(jiff::Timestamp::now().as_second()).unwrap_or(0)
+}
+
+/// Core's wall clock in Unix seconds (README §2 Clocks).
+fn clock_secs(clock: &Clock) -> u64 {
+    u64::try_from(clock.now().as_second()).unwrap_or(0)
 }
 
 /// Sets the time hickory checks the next response against.
@@ -633,6 +642,8 @@ struct Trace {
     bounds: Vec<u64>,
     /// The chain's RRSIG validity boundaries, checked against the wall clock.
     chain_bounds: Vec<u64>,
+    /// When the first and the last chain responses were checked.
+    chain_checked: Option<(u64, u64)>,
     /// RRSIGs seen, with the time each was checked against.
     rrsigs: Vec<SigSeen>,
 
@@ -735,13 +746,15 @@ pub struct SigWindow {
     pub at: u64,
 }
 
-/// The shared parts of every validation: the resolver, the chain cache and the limiter.
+/// The shared parts of every validation: the resolver, the chain cache, the limiter and core's
+/// clock, which chain and fallback answers are checked against.
 #[derive(Clone)]
 pub struct Shared {
     pub resolver: Arc<dyn ChainResolver>,
     pub cache: Arc<ChainCache>,
     pub limiter: Arc<Limiter>,
     pub anchors: Arc<TrustAnchors>,
+    pub clock: Arc<Clock>,
 }
 
 /// The `DnsHandle` hickory's validator runs over (core.md §8).
@@ -892,15 +905,21 @@ impl Adapter {
     fn respond(&self, q: &Query, wire: Vec<u8>, original: bool, of: Of) -> Result<DnsResponse, NetError> {
         let resp =
             DnsResponse::from_buffer(wire).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
+        let now = || clock_secs(&self.shared.clock);
         let at = match of {
             Of::Logged => logged_time(),
             Of::Fallback => self
                 .trace
                 .lock()
-                .map(|mut t| *t.fallback_at.get_or_insert_with(unix_now))
-                .unwrap_or_else(|_| unix_now()),
-            Of::Chain => unix_now(),
+                .map(|mut t| *t.fallback_at.get_or_insert_with(now))
+                .unwrap_or_else(|_| now()),
+            Of::Chain => now(),
         };
+        if of != Of::Logged
+            && let Ok(mut t) = self.trace.lock()
+        {
+            t.chain_checked = Some(t.chain_checked.map_or((at, at), |(f, l)| (f.min(at), l.max(at))));
+        }
         self.note_message(&resp, q, of == Of::Logged, at);
         if original && let Ok(mut t) = self.trace.lock() {
             t.original = Some(resp.clone().into_message());
@@ -1479,6 +1498,14 @@ fn cell(bounds: &[u64], t: u64) -> (u64, u64) {
     (lo, hi)
 }
 
+/// The chain's cell: the one its checks all fell in, or empty (never reused) when a signature
+/// boundary lies between the first and the last check, as the verdict then holds at no single
+/// time.
+fn chain_cell(bounds: &[u64], (first, last): (u64, u64)) -> (u64, u64) {
+    let c = cell(bounds, first);
+    if c == cell(bounds, last) { c } else { (0, 0) }
+}
+
 /// Verdicts per answer id with the time cells they hold for (crypto reused by answer id) and
 /// when they were found.
 type MemoMap = HashMap<String, Vec<((u64, u64), Instant, Verdict)>>;
@@ -1495,9 +1522,8 @@ pub struct CryptoMemo {
 
 impl CryptoMemo {
     /// A verdict for receive time `t` found earlier: `t` in its cell, the chain's signatures
-    /// still in theirs now, and found within [`MEMO_MAX_AGE`].
-    pub fn get(&self, answer_id: &str, t: u64) -> Option<Verdict> {
-        let now = unix_now();
+    /// still in theirs `now` (core's clock, Unix seconds), and found within [`MEMO_MAX_AGE`].
+    pub fn get(&self, answer_id: &str, t: u64, now: u64) -> Option<Verdict> {
         let g = self.inner.lock().ok()?;
         g.0.get(answer_id)?
             .iter()
@@ -1515,9 +1541,9 @@ impl CryptoMemo {
             })
     }
 
-    /// Keeps a verdict a validation found.
+    /// Keeps a verdict a validation found, unless it can't be reused (its chain cell is empty).
     pub fn put(&self, answer_id: &str, v: &Verdict) {
-        if v.retry() || v.unreachable {
+        if v.retry() || v.unreachable || v.chain_cell.0 >= v.chain_cell.1 {
             return;
         }
         let Ok(mut g) = self.inner.lock() else { return };
@@ -1744,7 +1770,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         requests: t.requests,
         rcode: t.rcode.clone(),
         cell: cell(&t.bounds, as_of),
-        chain_cell: cell(&t.chain_bounds, unix_now()),
+        chain_cell: chain_cell(&t.chain_bounds, t.chain_checked.unwrap_or((as_of, as_of))),
         ..Verdict::default()
     };
     if v.unreachable {
@@ -2367,6 +2393,16 @@ mod tests {
         assert_eq!(cell(&[10, 20], 5), (0, 10));
         assert_eq!(cell(&[10, 20], 25), (20, u64::MAX));
         assert_eq!(cell(&[], 25), (0, u64::MAX));
+    }
+
+    #[test]
+    fn a_chain_cell_holds_every_check() {
+        // Checked at 12 and 18, no boundary between: their cell.
+        assert_eq!(chain_cell(&[10, 20, 31], (12, 18)), (10, 20));
+        // An inception at 20 between checks at 15 and 25 (or an expiration's end there): no
+        // time gives the same verdict, so none reuses it.
+        assert_eq!(chain_cell(&[10, 20, 31], (15, 25)), (0, 0));
+        assert_eq!(chain_cell(&[], (15, 25)), (0, u64::MAX));
     }
 
     #[test]

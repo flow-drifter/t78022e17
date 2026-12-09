@@ -35,6 +35,7 @@ fuzz_target!(|data: &[u8]| {
         cache: Arc::new(ChainCache::default()),
         limiter: Arc::new(Limiter::new(100_000)),
         anchors: Arc::new(TrustAnchors::empty()),
+        clock: Arc::new(picket_core::clock::Clock::new()),
     };
     let qname = validator::parse_name("www.example.com").unwrap();
     for qtype in [RecordType::A, RecordType::DS] {
