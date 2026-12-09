@@ -32,7 +32,8 @@
 //! - **Deleted feeds:** the deletion closed the feed's store and its purge moved its runs to a
 //!   tombstone id (`feeds::purge`). The store goes, rows and files, once no bundle version
 //!   records one of its runs ([`super::maintain`]); its runs (tombstoned) once no version
-//!   records them, with its policy drops and state.
+//!   records them or a run they precede as its newest applied run, with its policy drops and
+//!   state, all within one step's row budget.
 //!
 //! Bundle versions record their feed runs in `bundle_versions.feed_runs_json` as an object of
 //! feed id → run id (the head's `feed_runs`, bundles.md §4), and each bundle's last build in
@@ -102,6 +103,17 @@ UPDATE feed_runs SET blob = NULL WHERE id IN (
                     AND h.status = 'accepted' AND h.blob IS NOT NULL AND coalesce(h.kind, 'download') <> 'import'
                     ORDER BY h.id DESC LIMIT 1), '')) >= ?3)))
   LIMIT ?4)";
+
+/// True for a deleted feed's run `r` that may go (module docs): not open, not recorded (`?1`, the
+/// recorded run ids as a JSON array), and not the newest applied run at or before a recorded one
+/// (whose parameters name the format of a recorded expiry sweep's entries, `logs::replay`).
+const GONE_RUN_DELETABLE: &str = "
+  NOT EXISTS (SELECT 1 FROM feed_runs_open o WHERE o.run_id = r.id)
+  AND r.id NOT IN (SELECT value FROM json_each(?1))
+  AND r.id NOT IN (SELECT a FROM (SELECT (SELECT max(x.id) FROM feed_runs x
+        WHERE x.feed_id = (SELECT y.feed_id FROM feed_runs y WHERE y.id = p.value)
+          AND x.id <= p.value AND x.status = 'accepted') AS a
+      FROM json_each(?1) p) WHERE a IS NOT NULL)";
 
 /// What retained bundle versions record, and what each bundle's last build recorded (the run an
 /// incremental build replays from: warn and browser-only bundles publish no version, and any
@@ -238,26 +250,41 @@ impl RetentionHook for FeedRetention {
                     )?;
                     // Deleted feeds' data, once their purge has run.
                     let gone: Vec<String> = {
-                        let mut st = tx.prepare(
+                        // Only feeds with something left to delete: pinned ones must not hide the rest.
+                        let mut st = tx.prepare(&format!(
                             "SELECT feed_id FROM (
-                               SELECT DISTINCT feed_id FROM feed_runs WHERE feed_id NOT IN (SELECT id FROM feeds)
+                               SELECT DISTINCT r.feed_id FROM feed_runs r
+                                 WHERE r.feed_id NOT IN (SELECT id FROM feeds) AND {GONE_RUN_DELETABLE}
                                UNION SELECT DISTINCT feed_id FROM policy_drops WHERE feed_id NOT IN (SELECT id FROM feeds))
-                             WHERE feed_id NOT IN (SELECT feed_id FROM feed_purges) LIMIT 16",
-                        )?;
-                        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+                             WHERE feed_id NOT IN (SELECT feed_id FROM feed_purges) LIMIT 16"
+                        ))?;
+                        st.query_map([&recorded_json], |r| r.get(0))?
+                            .collect::<rusqlite::Result<_>>()?
                     };
-                    let mut gone_rows = 0usize;
+                    // One row budget across the feeds; what is over it waits for the next step.
+                    let mut gone_rows = 0i64;
                     for feed in &gone {
-                        gone_rows += tx.execute(
-                            "DELETE FROM feed_runs WHERE feed_id = ?1
-                               AND NOT EXISTS (SELECT 1 FROM feed_runs_open o WHERE o.run_id = feed_runs.id)
-                               AND id NOT IN (SELECT value FROM json_each(?2))",
-                            params![feed, recorded_json],
-                        )?;
-                        if crate::util::sat_i64(gone_rows) < CHUNK {
-                            for t in ["policy_drops", "feed_state"] {
-                                tx.execute(&format!("DELETE FROM {t} WHERE feed_id = ?1"), [feed])?;
-                            }
+                        gone_rows += crate::util::sat_i64(tx.execute(
+                            &format!(
+                                "DELETE FROM feed_runs WHERE id IN (SELECT r.id FROM feed_runs r
+                                   WHERE r.feed_id = ?2 AND {GONE_RUN_DELETABLE} LIMIT ?3)"
+                            ),
+                            params![recorded_json, feed, CHUNK - gone_rows],
+                        )?);
+                        if gone_rows < CHUNK {
+                            gone_rows += crate::util::sat_i64(tx.execute(
+                                "DELETE FROM policy_drops WHERE id IN
+                                   (SELECT id FROM policy_drops WHERE feed_id = ?1 LIMIT ?2)",
+                                params![feed, CHUNK - gone_rows],
+                            )?);
+                        }
+                        if gone_rows < CHUNK {
+                            gone_rows += crate::util::sat_i64(
+                                tx.execute("DELETE FROM feed_state WHERE feed_id = ?1", [feed])?,
+                            );
+                        }
+                        if gone_rows >= CHUNK {
+                            break;
                         }
                     }
                     tx.commit()?;
@@ -269,7 +296,7 @@ impl RetentionHook for FeedRetention {
                         || crate::util::sat_i64(released) >= CHUNK
                         || crate::util::sat_i64(blobs.len()) >= CHUNK
                         || crate::util::sat_i64(drops_deleted) >= CHUNK
-                        || crate::util::sat_i64(gone_rows) >= CHUNK;
+                        || gone_rows >= CHUNK;
                     Ok::<_, anyhow::Error>(more)
                 })
                 .await?;
