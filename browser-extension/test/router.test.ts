@@ -268,7 +268,7 @@ describe('message passing from a page', () => {
     }
   });
 
-  it('classes replies by status: 2xx done, 3xx, 5xx and a bare 503 unknown, 4xx and the edge 503s refused', async () => {
+  it('classes replies by status: 2xx done, 3xx, 5xx and a 503 without an edge code unknown, 4xx and the edge 503s refused', async () => {
     const cases: [number, unknown, boolean | 'ok'][] = [
       [200, [], 'ok'],
       [201, [], 'ok'],
@@ -286,6 +286,10 @@ describe('message passing from a page', () => {
       [503, null, true], // a proxy's, not the edge's
       [503, { error: { code: 'firewall', message: 'no ack' } }, false],
       [503, { error: { code: 'storage', message: 'disk full' } }, false],
+      [503, { error: { code: 'clock', message: 'not synced' } }, false],
+      [503, { error: { code: 'busy', message: 'too many' } }, false],
+      [503, { error: { code: 'unavailable', message: 'no config' } }, false],
+      [503, { error: { code: 'overloaded', message: 'try later' } }, true], // a proxy's code
       [504, null, true],
     ];
     for (const [status, body, unknown] of cases) {
