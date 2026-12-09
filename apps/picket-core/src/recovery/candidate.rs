@@ -316,9 +316,17 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
             "the backup holds data/{f}, which its database doesn't name"
         )));
     }
-    // Key-set files: named in each row's JSON list.
+    // Key-set files: named in each row's JSON list. The lists are the backup's: in all they may
+    // name no more files than it holds (itself within `Limits::entries`), checked as each list is
+    // read rather than after.
     let mut named = std::collections::HashSet::new();
     {
+        let held: i64 = c.query_row(
+            "SELECT count(*) FROM idx.files WHERE kind = 'key_set_file'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut left = crate::util::nonneg(held);
         let mut st = c.prepare("SELECT dir, files_json FROM bundle_store WHERE damaged IS NULL")?;
         let mut rows = st.query([])?;
         let mut look = c.prepare(
@@ -326,7 +334,7 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
         )?;
         while let Some(r) = rows.next()? {
             let dir: i64 = r.get(0)?;
-            let files: Vec<crate::store::keys::FileRow> = serde_json::from_str(&r.get::<_, String>(1)?)
+            let files = key_set_files(&r.get::<_, String>(1)?, &mut left)
                 .map_err(|e| invalid(format!("a bundle_store row of the backup is unreadable: {e}")))?;
             for f in files {
                 let got: Option<(i64, Vec<u8>)> = look
@@ -361,6 +369,42 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
     drop(st);
     c.execute("DETACH DATABASE idx", [])?;
     Ok(())
+}
+
+/// A `bundle_store` row's file list, refused once it holds more than `left` files (`left` then
+/// counts down by those it holds).
+fn key_set_files(json: &str, left: &mut u64) -> serde_json::Result<Vec<crate::store::keys::FileRow>> {
+    use serde::de::{DeserializeSeed, Error, SeqAccess, Visitor};
+    struct Bounded<'a>(&'a mut u64);
+    impl<'de> DeserializeSeed<'de> for Bounded<'_> {
+        type Value = Vec<crate::store::keys::FileRow>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Bounded<'_> {
+        type Value = Vec<crate::store::keys::FileRow>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of key-set files")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut files = Vec::new();
+            while let Some(f) = seq.next_element()? {
+                if *self.0 == 0 {
+                    return Err(A::Error::custom(
+                        "it names more key-set files than the backup holds",
+                    ));
+                }
+                *self.0 -= 1;
+                files.push(f);
+            }
+            Ok(files)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(json);
+    let files = Bounded(left).deserialize(&mut de)?;
+    de.end()?;
+    Ok(files)
 }
 
 impl From<rusqlite::Error> for Refusal {

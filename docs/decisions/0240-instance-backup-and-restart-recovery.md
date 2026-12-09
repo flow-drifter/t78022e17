@@ -84,7 +84,8 @@ core stopped during a LAN CA rotation, which its next start finishes).
 ### Recovery
 
 1. **Receive.** `POST instance/recovery` (or `picket-core recover --archive FILE`, offline)
-   streams the file into `recovery/uploads/`. The operation is written to `recovery/state.json`
+   streams the file into `recovery/uploads/`, ending it with `408` when it sends nothing for
+   60 s or takes over 4 h in all (one upload runs at a time, so a trickle can't hold it). The operation is written to `recovery/state.json`
    before the `202`, so a client that goes away afterwards abandons nothing. One whose upload
    ends early leaves nothing behind; one that loses the answer once the whole file arrived can't
    tell whether core took it, and reads `GET instance/recovery` (the UI does). The offline command validates the file where it is and
@@ -102,7 +103,8 @@ core stopped during a LAN CA rotation, which its next start finishes).
    - `core.db`: `integrity_check`, and its whole schema (tables, indexes, triggers, views)
      exactly this release's, read with `trusted_schema = OFF` and defensive mode;
    - every bulk file against the row that names it (size and BLAKE3; blobs by name, a feed
-     file's gzip form by its text), with none missing and none extra;
+     file's gzip form by its text), with none missing and none extra; the key-set file lists
+     together name no more files than the archive holds, checked as they are read;
    - the marker against the manifest;
    - the identity key against its certificate, and the fingerprint against the manifest;
    - the LAN CA key against its root, that root against the manifest and against `lanca_roots`

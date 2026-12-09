@@ -700,6 +700,22 @@ async fn invalid_backups_are_refused_and_change_nothing() {
     let seg_dir = walkdir(&d.join("data/feeds"))[0].parent().unwrap().to_path_buf();
     std::fs::write(seg_dir.join("99-b.seg"), stray).unwrap();
     cases.push(("extra", repack(&d, &m, |_| {}), "doesn't name"));
+    // A key-set file list naming more files than the backup holds (each one it names present).
+    let (d, m) = fresh("key-set-list");
+    let n = rusqlite::Connection::open(d.join("data/core.db"))
+        .unwrap()
+        .execute(
+            "UPDATE bundle_store SET files_json = json_insert(files_json, '$[#]', json_extract(files_json, '$[0]'))
+             WHERE damaged IS NULL AND json_array_length(files_json) > 0",
+            [],
+        )
+        .unwrap();
+    assert!(n > 0, "the instance has a key set with files");
+    cases.push((
+        "key-set list",
+        repack(&d, &m, |_| {}),
+        "names more key-set files than the backup holds",
+    ));
     // A damaged database.
     let (d, m) = fresh("db");
     {
