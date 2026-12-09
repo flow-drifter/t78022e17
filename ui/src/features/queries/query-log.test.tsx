@@ -1710,6 +1710,46 @@ describe("live and paused", () => {
       });
       expect(reads()).toHaveLength(callsAfterFresh);
     }));
+
+  it("says when a reconnect reused older pages, and re-checks them on request", () =>
+    withFakeClock("2026-11-25T01:25:00Z", async () => {
+      const user = userEvent.setup({ advanceTimers: (ms) => vi.advanceTimersByTime(ms) });
+      const baseMs = Date.parse("2026-11-25T01:24:00Z");
+      let rowsOnCore = Array.from({ length: 24 }, (_, i) => makeLogRow(`u-${24 - i}`, new Date(baseMs - i * 10_000).toISOString(), { seq: 24 - i }));
+      const { reads } = mockPagedLogs(() => rowsOnCore, { pageSize: () => 2 });
+      const { queryClient } = renderApp("/queries?from=2026-11-25T01:00:00Z&to=2026-11-25T01:25:00Z&tz=utc");
+      await screen.findByText("u-24.example", undefined, T);
+      for (let i = 1; i < 10; i++) {
+        await user.click(screen.getByRole("button", { name: "Load older records" }));
+        await waitFor(() => expect(cachedLogPages(queryClient).ids).toHaveLength((i + 1) * 2), T);
+      }
+      expect(screen.queryByTestId("older-unchecked")).toBeNull();
+      // Pass 1 reads the first page and 8 more; then a late record lands in the third page, under an
+      // unchanged first page, before pass 2.
+      const beforeReconnect = reads().length;
+      act(() => resync(queryClient));
+      await waitFor(() => expect(reads().length).toBe(beforeReconnect + 9), T);
+      rowsOnCore = [...rowsOnCore.slice(0, 5), makeLogRow("u-late", new Date(baseMs - 45_000).toISOString(), { seq: 150 }), ...rowsOnCore.slice(5)];
+      for (let step = 0; step < 8 && screen.queryByTestId("resync-pending"); step++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+      }
+      await waitFor(() => expect(screen.queryByTestId("resync-pending")).toBeNull(), T);
+      expect(await screen.findByTestId("older-unchecked", undefined, T)).toHaveTextContent(/older loaded records may be missing/);
+      expect(screen.queryByText("u-late.example")).toBeNull();
+
+      await user.click(screen.getByRole("button", { name: "Re-check loaded pages" }));
+      for (let step = 0; step < 8 && !screen.queryByText("u-late.example"); step++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+      }
+      expect(await screen.findByText("u-late.example", undefined, T)).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByTestId("resync-pending")).toBeNull(), T);
+      expect(screen.queryByTestId("older-unchecked")).toBeNull();
+      expect(cachedLogPages(queryClient).ids).toContain("u-5");
+    }));
 });
 
 describe("a record (GET logs/{id})", () => {

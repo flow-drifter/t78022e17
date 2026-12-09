@@ -102,6 +102,19 @@ function ResyncStatus({ query }: Readonly<{ query: Readonly<{ isResyncing: boole
   );
 }
 
+/** Older loaded pages kept without being read again (usePagedList's `olderUnchecked`), and the way to read them. */
+function UncheckedPages({ query }: Readonly<{ query: Readonly<{ olderUnchecked: boolean; recheckLoaded: () => void }> }>) {
+  if (!query.olderUnchecked) return null;
+  return (
+    <div data-testid="older-unchecked" className="flex flex-wrap items-center gap-2 text-caption text-muted-foreground">
+      <span>Only the newest records were read again; older loaded records may be missing some that arrived meanwhile.</span>
+      <Button variant="outline" size="sm" onClick={query.recheckLoaded}>
+        Re-check loaded pages
+      </Button>
+    </div>
+  );
+}
+
 export function QueryLogPage() {
   const search: QueriesSearch = useSearch({ strict: false });
   const navigate = useNavigate();
@@ -223,6 +236,7 @@ export function QueryLogPage() {
         <div className="space-y-3">
           <PagedListError query={q} placement="top" what="older records" />
           <ResyncStatus query={q} />
+          <UncheckedPages query={q} />
           <CollectionTable
             label="Queries"
             columns={columns}

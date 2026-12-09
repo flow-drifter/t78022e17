@@ -55,6 +55,11 @@ export interface PagedQueryState {
   lastUserSuccessCount: number;
   lastResyncResumeCount: number;
   readGen: number;
+  /** Older loaded pages were kept without being read again (a first-page-only refresh on mount or
+   * coming back online, or a reconnect pass that reused pages scanned before it). */
+  olderUnchecked: boolean;
+  /** The resync generation the operator's "Re-check loaded pages" started, or -1. */
+  recheckGen: number;
   activeRead?: ActiveQueryRead;
   continueTimer?: ReturnType<typeof setTimeout>;
   inFlightRefetch?: RefetchCycle;
@@ -102,6 +107,8 @@ export function getQueryState(query: object): PagedQueryState {
       lastUserSuccessCount: -1,
       lastResyncResumeCount: -1,
       readGen: 0,
+      olderUnchecked: false,
+      recheckGen: -1,
     };
     queryStates.set(query, state);
   }
@@ -241,6 +248,14 @@ export function notifyObserversFailed(qc: QueryClient, hash: string): void {
   for (const entry of observerSnapshot(entries)) entry.notifyFailed();
 }
 
+/** Sets a query's `olderUnchecked` and re-renders its mounted lists: the flag is not query data. */
+export function setOlderUnchecked(qc: QueryClient, hash: string, query: object, value: boolean): void {
+  const state = getQueryState(query);
+  if (state.olderUnchecked === value) return;
+  state.olderUnchecked = value;
+  notifyObserversFailed(qc, hash);
+}
+
 export function setQueryFailedHead(qc: QueryClient, hash: string, query: object, failed: FailedHeadRead | null): void {
   const state = failed ? getQueryState(query) : queryStates.get(query);
   if (!state) return;
@@ -358,7 +373,7 @@ function syncCommitBookkeeping(
 
 function handleCacheUpdate(
   qc: QueryClient,
-  query: { queryHash: string; queryKey: readonly unknown[]; state: { data?: unknown; dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
+  query: { queryHash: string; queryKey: readonly unknown[]; state: { data?: unknown; dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown; fetchMeta?: unknown } },
   action: { type: string; manual?: boolean },
 ): void {
   const state = queryStates.get(query);
@@ -369,6 +384,10 @@ function handleCacheUpdate(
   if (action.type !== "success") return;
   pruneStaleSeenIndex(state, query.state.data);
   syncCommitBookkeeping(query, state, action.manual);
+  // TanStack's refetch read every loaded page again; a next page only added one.
+  if (state && !action.manual && !(query.state.fetchMeta as { fetchMore?: unknown } | null | undefined)?.fetchMore) {
+    setOlderUnchecked(qc, query.queryHash, query, false);
+  }
   const resyncPending = isResyncPending(query);
   const replacementPending = isReplacementPending(query);
   if (replacementPending || resyncPending) {
@@ -460,6 +479,7 @@ export function fenceReplacementCache(qc: QueryClient): void {
     state.authoritativeCommit = undefined;
     state.seenIndex = undefined;
     state.failedHead = undefined;
+    state.olderUnchecked = false;
     // Cancel in-flight fetches without revert BEFORE clearing data/error so a subsequent
     // cancelQueries({ silent: true }) (which defaults revert: true) cannot restore old state.
     void query.cancel({ silent: true, revert: false });
