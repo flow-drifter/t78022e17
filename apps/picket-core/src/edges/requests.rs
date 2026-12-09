@@ -140,7 +140,8 @@ pub async fn flush(state: &AppState, edge: &str, provider: Option<String>) -> Co
 
 /// **Update** (core.md §5): sets `release.install_now` to a new id with the offered release's
 /// version and BLAKE3 for the edge's architecture. Refused while core offers no release, or the
-/// edge's architecture isn't known yet (it reports it in `hello`).
+/// edge's architecture isn't known yet (it reports it in `hello`); an unknown edge is
+/// `NotFound` first.
 ///
 /// An edge that runs a newer release than the offered one is downgraded only on purpose (#184):
 /// the request is refused unless `downgrade` is set, and then it is recorded as a downgrade from
@@ -148,6 +149,15 @@ pub async fn flush(state: &AppState, edge: &str, provider: Option<String>) -> Co
 /// checks against what it runs). `downgrade` for an edge that isn't newer is an ordinary
 /// update request.
 pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreResult<String> {
+    // An unknown edge is 404 before any release or architecture check (#344).
+    let edge_s = edge.to_string();
+    if !state
+        .db
+        .read(move |c| Ok::<_, CoreError>(edge_exists(c, &edge_s)?))
+        .await?
+    {
+        return Err(CoreError::NotFound(format!("no edge {edge:?}")));
+    }
     let offer = state
         .edges
         .releases
