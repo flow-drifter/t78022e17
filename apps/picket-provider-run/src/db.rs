@@ -249,7 +249,7 @@ pub fn add_run(tx: &Transaction<'_>, r: &Run<'_>) -> Result<()> {
 }
 
 /// Records `line` of `file` as first seen at `first` (the earliest wins) and, from a download,
-/// last seen at `last`. An import (`last: None`) dates a line's history only: a new line is last
+/// last seen at `last`, the check's time, which marks it as on the current list. An import (`last: None`) dates a line's history only: a new line is last
 /// seen at `first`, and a known line's `last_seen_at`, which says whether it is on the current
 /// list ([`record_unchanged`]), stays as it was. True when the line is new.
 pub fn put_record(
@@ -268,7 +268,7 @@ pub fn put_record(
     }
     let mut seen = tx.prepare_cached(
         "UPDATE records SET first_seen_at = min(first_seen_at, ?3),
-            last_seen_at = CASE WHEN ?4 IS NULL THEN last_seen_at ELSE max(last_seen_at, ?4) END
+            last_seen_at = coalesce(?4, last_seen_at)
          WHERE file = ?1 AND line = ?2",
     )?;
     seen.execute(params![file, line, first, last])?;

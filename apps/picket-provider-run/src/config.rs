@@ -117,14 +117,17 @@ pub fn env_name(name: &str) -> String {
 /// `PICKET_SECRET_<NAME>_FILE` names (one trailing line break dropped). A missing one is an error
 /// naming the reference, never a value.
 pub fn read_secrets(names: &[String], env: &Env) -> Result<BTreeMap<String, String>> {
-    // Two names that read one variable (`api-key`, `api_key`) would get one value.
+    // Two names that read one variable (`api-key` and `api_key`, or `key_file` and `key`'s
+    // `_FILE`) would get one value.
     let mut vars = BTreeMap::new();
     for name in names {
-        if let Some(other) = vars.insert(env_name(name), name) {
-            bail!(
-                "secret references ${{secret:{other}}} and ${{secret:{name}}} both read {}: rename one",
-                env_name(name)
-            );
+        let var = env_name(name);
+        for v in [format!("{var}_FILE"), var] {
+            if let Some(other) = vars.insert(v.clone(), name) {
+                bail!(
+                    "secret references ${{secret:{other}}} and ${{secret:{name}}} both read {v}: rename one"
+                );
+            }
         }
     }
     let mut out = BTreeMap::new();
@@ -363,5 +366,11 @@ mod tests {
         let err = read_secrets(&["missing".into()], &e).unwrap_err().to_string();
         assert!(err.contains("${secret:missing}"), "{err}");
         assert!(err.contains("PICKET_SECRET_MISSING_FILE"), "{err}");
+
+        // `key_file`'s variable is `key`'s file fallback.
+        let err = read_secrets(&["key".into(), "key_file".into()], &e)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("both read PICKET_SECRET_KEY_FILE"), "{err}");
     }
 }
