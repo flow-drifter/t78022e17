@@ -821,7 +821,7 @@ impl RetentionHook for MetricsRetention {
     fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
             let window = cx.settings.retention.metrics.as_duration();
-            let cutoff = crate::util::window_start(jiff::Timestamp::now(), window).as_millisecond();
+            let cutoff = crate::util::window_start(cx.clock.now(), window).as_millisecond();
             let cache = self.series.clone();
             let n = self
                 .metrics_db
@@ -968,6 +968,56 @@ mod tests {
         // the first, never the deleted one, and the same id for the second.
         assert_ne!(resolve("old").await, old_id);
         assert_eq!(resolve("recent").await, recent_id);
+    }
+
+    /// #279: the metrics hook ages series out on core's clock: a series whose only value is at
+    /// core's time stays until that clock passes `retention.metrics`, then goes.
+    #[tokio::test]
+    async fn metrics_retention_follows_core_clock() {
+        use crate::retention::{RetentionCx, RetentionHook};
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::metrics(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::METRICS).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let series = store::SeriesCache::default();
+        let time = crate::clock::ManualTime::new();
+        let cx = RetentionCx {
+            clock: std::sync::Arc::new(crate::clock::Clock::with_time(Some(time.clone()))),
+            settings: std::sync::Arc::default(),
+        };
+        let at = cx.clock.now().as_millisecond();
+        let (s, c) = (series.clone(), db.clone());
+        c.write(move |c| {
+            let tx = c.transaction()?;
+            let mut p = store::Pending::default();
+            let id = s.resolve(&tx, "x", &labels("", &[]), false, &mut p)?.unwrap();
+            tx.execute(
+                "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, 1.0)",
+                rusqlite::params![id, at],
+            )?;
+            tx.commit()?;
+            s.publish(p);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+        let hook = MetricsRetention::new(db.clone(), series);
+        let left = || async {
+            db.read(|c| {
+                Ok::<_, anyhow::Error>(
+                    c.query_row("SELECT count(*) FROM series", [], |r| r.get::<_, i64>(0))?,
+                )
+            })
+            .await
+            .unwrap()
+        };
+        let window = cx.settings.retention.metrics.as_duration();
+        time.advance(window - std::time::Duration::from_secs(60));
+        while hook.step(&cx).await.unwrap() == Step::More {}
+        assert_eq!(left().await, 1, "kept inside the window on core's clock");
+        time.advance(std::time::Duration::from_secs(120));
+        while hook.step(&cx).await.unwrap() == Step::More {}
+        assert_eq!(left().await, 0, "gone once core's clock passes the window");
     }
 
     #[test]
