@@ -361,8 +361,9 @@ No unpadded large-budget case ran, so how many batches a real config takes there
 (`plan_object`), with no padding, at 64, 128 and 384 MiB. Bundles use production's defaults
 (`max_shard_keys` 1,000,000, no hot/cold tiering): HaGeZi Ultimate (282,351 keys, 3.5 MB
 accounted), the AdGuard DNS filter (198,863 keys, 8.2 MB) and HaGeZi TIF (879,749 keys, 10.5 MB).
-The planner's output is deterministic; the figures are from the hosted run in
-[`results/2026-12-09-119`](results/2026-12-09-119/), identical to a local run.
+The planner's output is deterministic; the figures are from a hosted `ubuntu-26.04` run of harness
+commit `f0f5d661` in [`results/2026-12-09-119`](results/2026-12-09-119/) (its log, and the records
+extracted from it), identical to a local run.
 
 | config | update | batches | planned peak B | largest rise B |
 |---|---|---:|---:|---:|
