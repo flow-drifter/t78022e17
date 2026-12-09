@@ -247,6 +247,39 @@ async fn collect_keeps_first_seen_dates_across_restarts_and_absences() {
         .collect();
     assert_eq!(outcomes, ["changed", "unchanged", "changed", "changed"]);
 
+    // An import dates history only: a.example, imported with today's date, stays on the current
+    // list that the next unchanged check confirms.
+    let today = dir.path().join("today.txt");
+    std::fs::write(&today, "a.example\nimported.example\n").unwrap();
+    let now = jiff::Timestamp::now().to_string();
+    run(
+        &runner(&srv, &[]),
+        &[
+            "import",
+            "--db",
+            s(&db),
+            "--file",
+            "response",
+            "--format",
+            "plain",
+            "--first-seen",
+            &now,
+            s(&today),
+        ],
+    )
+    .await
+    .unwrap();
+    let out = run(&runner(&srv, &[]), &collect).await.unwrap();
+    assert!(out.contains("response: unchanged"), "{out}");
+    let latest: String = conn
+        .query_row("SELECT seen_at FROM files WHERE name = 'response'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let current = exported(&runner(&srv, &[]), &db, "response", &["--seen-since", &latest]).await;
+    let lines: Vec<&str> = current.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(lines, ["a.example", "c.example"]);
+
     // Another module's checks never go into this file.
     let err = run(
         &runner(&srv, &[]),
@@ -485,6 +518,78 @@ async fn import_takes_dates_from_directives_or_the_command_and_the_earliest_wins
         ))
         .unwrap()
     );
+}
+
+#[tokio::test]
+async fn adblock_rules_inside_conditionals_are_not_kept() {
+    let srv = TestServer::start(&["lists.example"], |_| Reply::status(404)).await;
+    let r = runner(&srv, &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    let list = dir.path().join("ads.txt");
+    std::fs::write(
+        &list,
+        "[Adblock Plus 2.0]\n||a.example^\n!#if env_mobile\n||m.example^\n!#endif\n||b.example^\n",
+    )
+    .unwrap();
+    run(
+        &r,
+        &[
+            "import",
+            "--db",
+            s(&db),
+            "--file",
+            "ads",
+            "--format",
+            "adblock",
+            "--first-seen",
+            "2024-01-01",
+            s(&list),
+        ],
+    )
+    .await
+    .unwrap();
+    let lines: Vec<String> = exported(&r, &db, "ads", &[])
+        .await
+        .into_iter()
+        .map(|(_, l)| l)
+        .collect();
+    assert_eq!(lines, ["[Adblock Plus 2.0]", "||a.example^", "||b.example^"]);
+}
+
+#[tokio::test]
+async fn configs_with_a_credential_in_clear_or_clashing_secret_names_are_refused() {
+    let srv = TestServer::start(&["lists.example"], |_| Reply::ok("x.example\n")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({"config": {"url": "https://lists.example/list.txt?apikey=0123456789abcdef"}}),
+    );
+    let err = run(
+        &runner(&srv, &[]),
+        &["check", "--module", "http", "--config", s(&cfg)],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("may hold a credential in clear"), "{err}");
+    assert!(!err.contains("0123456789abcdef"), "{err}");
+
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({"config": {
+            "url": "https://lists.example/list.txt",
+            "headers": {"Authorization": "${secret:api-key}", "X-Key": "${secret:api_key}"}
+        }}),
+    );
+    let err = run(
+        &runner(&srv, &[("PICKET_SECRET_API_KEY", "value-1234567890")]),
+        &["check", "--module", "http", "--config", s(&cfg)],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("both read PICKET_SECRET_API_KEY"), "{err}");
 }
 
 #[tokio::test]

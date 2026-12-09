@@ -56,7 +56,7 @@ pub fn import(
                 };
                 let d = db::ts(d);
                 lines += 1;
-                if db::put_record(&tx, file, text, &d, &d)? {
+                if db::put_record(&tx, file, text, &d, None)? {
                     new += 1;
                 }
             }

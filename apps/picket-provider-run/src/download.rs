@@ -253,19 +253,21 @@ pub async fn collect(
     let p = Provider::new(runner, module, config)?;
     let mut conn = db::open(db_path)?;
     let location = p.module.epoch_key(&p.stored);
-    let moved = db::bind_provider(&mut conn, p.module.id(), &location)?;
+    // One transaction: a file refused here leaves the database bound as it was.
+    let moved = {
+        let tx = conn.transaction()?;
+        let moved = db::bind_provider(&tx, p.module.id(), &location)?;
+        for (file, format) in &p.files {
+            db::ensure_file(&tx, file, *format)?;
+        }
+        tx.commit()?;
+        moved
+    };
     if moved {
         say(
             out,
             format_args!("the provider's location changed: its state starts afresh"),
         )?;
-    }
-    {
-        let tx = conn.transaction()?;
-        for (file, format) in &p.files {
-            db::ensure_file(&tx, file, *format)?;
-        }
-        tx.commit()?;
     }
     // Staged files sit beside the database, on the same volume.
     let staging = db_path

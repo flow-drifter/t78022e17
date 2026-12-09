@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use picket_core::config::model::{ProxyDef, ProxyProtocol, TrustStoreDef};
+use picket_core::config::credentials::find_literal;
+use picket_core::config::model::{ProxyAuth, ProxyDef, ProxyProtocol, TrustStoreDef};
 use picket_core::config::routes::{ProxyDialer, http_route};
 use picket_core::config::shared::ProxyRef;
 use picket_core::config::trust::Roots;
@@ -116,6 +117,16 @@ pub fn env_name(name: &str) -> String {
 /// `PICKET_SECRET_<NAME>_FILE` names (one trailing line break dropped). A missing one is an error
 /// naming the reference, never a value.
 pub fn read_secrets(names: &[String], env: &Env) -> Result<BTreeMap<String, String>> {
+    // Two names that read one variable (`api-key`, `api_key`) would get one value.
+    let mut vars = BTreeMap::new();
+    for name in names {
+        if let Some(other) = vars.insert(env_name(name), name) {
+            bail!(
+                "secret references ${{secret:{other}}} and ${{secret:{name}}} both read {}: rename one",
+                env_name(name)
+            );
+        }
+    }
     let mut out = BTreeMap::new();
     for name in names {
         let var = env_name(name);
@@ -161,6 +172,25 @@ impl Prepared {
     /// Resolves `cfg`'s secrets (the module config's and the proxy's) from `env` and builds the
     /// route core would build for them, on `base` (the client's timeouts and test overrides).
     pub fn new(cfg: &RunConfig, module_config: &Value, base: &HttpOptions, env: &Env) -> Result<Self> {
+        // As core refuses on save: a credential belongs in a secret, not in the config (or the
+        // database, which keeps the provider's location).
+        if let Some(path) = find_literal(module_config) {
+            bail!(
+                "config.{path} may hold a credential in clear; store it as a secret and write ${{secret:name}} there"
+            );
+        }
+        if let Some(p) = &cfg.proxy {
+            // As core's validation: a client certificate authenticates an mTLS relay only, and a
+            // username and password any other proxy.
+            let certificate = matches!(p.authentication, Some(ProxyAuth::ClientCertificate { .. }));
+            let relay = p.protocol == ProxyProtocol::MtlsTunnel;
+            if certificate != relay {
+                bail!(
+                    "proxy {}: an mTLS tunnel takes a client certificate and its key, any other proxy a username and password or none",
+                    p.id
+                );
+            }
+        }
         let mut names = secrets::referenced_names(module_config).map_err(|e| anyhow!("config: {e}"))?;
         let auth = cfg.proxy.as_ref().and_then(|p| p.authentication.as_ref());
         if let Some(auth) = auth {
@@ -179,7 +209,10 @@ impl Prepared {
             ..base.clone()
         };
         let (route, dns_proxy) = match &cfg.proxy {
-            None => ("direct".to_owned(), None),
+            None => {
+                http.proxy = None;
+                ("direct".to_owned(), None)
+            }
             Some(proxy) => {
                 let credentials: Option<Credentials> = auth
                     .map(|a| a.credentials(|n| values.get(n).cloned()))

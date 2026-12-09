@@ -69,7 +69,9 @@ CI (`packages.yml`) builds the default image and keeps it as a workflow artifact
 | `selftest --module <id> --config cfg.json [--timeout 10s]` | Runs the module's self-test once. Fails on a wrong verdict or a failed call. |
 
 Dates are a day (`2021-06-01`, midnight UTC) or RFC 3339. Errors go to standard error and the
-exit status isn't zero. `PICKET_PROVIDER_RUN_LOG` sets the log filter (default `warn`).
+exit status isn't zero. `collect` records a failed check in the `runs` table and carries on: its
+exit status says only whether it could run (the config, the secrets, the database), so a script
+reads the outcome from its output or the `runs` table. `PICKET_PROVIDER_RUN_LOG` sets the log filter (default `warn`).
 
 `SIGINT` and `SIGTERM` stop a check under way and `collect`'s schedule.
 
@@ -106,6 +108,10 @@ With a `proxy`, the module's requests go through it (SOCKS5, HTTP CONNECT, HTTPS
 relay) and nothing goes direct. A lookup module's DNS queries go through it too: `dot` and `doh`
 servers are reached through a tunnel to their address, and a plain `udp` or `tcp` server fails.
 
+A SOCKS5 or plain HTTP proxy gets its username and password in clear, before any TLS: use one
+with credentials only over a link you trust, or an `https` proxy (its own certificate checked
+against the proxy's `trust_store`), as in core (decision record 0210).
+
 `check`, `lookup` and `selftest` print the route first, and each `collect` run names it (the
 `runs` table keeps it too):
 
@@ -121,9 +127,17 @@ So a deployment behind a proxy can be checked from the output.
 [`packaging/docker/provider-run/compose.proxy-test.yml`](../../packaging/docker/provider-run/compose.proxy-test.yml)
 puts the runner on a network with no way out but an HTTP CONNECT proxy and a SOCKS5 proxy, in
 front of an HTTPS list server. `proxy-test.sh <image>` runs `check` through each proxy, and once
-without one, which must fail; CI runs it on the image it builds. To try the image behind a real
-proxy, point a `cfg.json`'s `proxy` at it, run `check` with the file's `runner` service (or a
-plain `docker run` on the proxy's network), and read the route in the output.
+without one, which must fail; CI runs it on the image it builds.
+
+To try the image behind a real proxy, point a `cfg.json`'s `proxy` at it and run `check` where
+the runner can reach the proxy, then read the route in the output. The Compose file's `runner`
+is on the internal `inside` network only, so outside the test use a plain `docker run` on a
+network that reaches the proxy:
+
+```sh
+docker run --rm --network <proxy-network> -v "$PWD/cfg.json:/data/cfg.json:ro" \
+  picket-provider-run check --module http --config /data/cfg.json
+```
 
 ## Secrets
 
@@ -141,7 +155,9 @@ services:
     environment:
       PICKET_SECRET_API_KEY_FILE: /run/secrets/api_key
     secrets: [api_key]
-    volumes: [provider-data:/data]
+    volumes:
+      - provider-data:/data
+      - ./cfg.json:/data/cfg.json:ro
 secrets:
   api_key:
     file: ./api_key.txt
@@ -158,14 +174,15 @@ and never written to the SQLite file, the output or an export.
 Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (another is refused).
 
 - `records`: one row per distinct line per file: `file`, `line` (as listed, trimmed; blank and
-  comment lines aren't kept), `first_seen_at`, `last_seen_at`. A line keeps its first date across
+  comment lines aren't kept, nor an adblock list's rules inside `!#if` … `!#endif`, which
+  would lose their condition), `first_seen_at`, `last_seen_at`. A line keeps its first date across
   restarts and across runs where it is missing and then comes back.
 - `runs`: one row per file per check: `started_at`, `finished_at`, `route`, `outcome`
   (`changed`, `unchanged`, `missing`, `rate-limited`, `failed`), the source's `version`, `bytes`,
   `lines` and the `error` text.
 - `files`: each file's `format`, the module's last run of it (`updated_at`, `version`, `state`),
   so conditional requests carry on after a restart, and `seen_at`, when its current list was last
-  confirmed (its lines carry that `last_seen_at`).
+  confirmed (its lines carry that `last_seen_at`; an import dates history and never changes it).
 - `provider`: the `module`, its `location` and its `state`. When the config points elsewhere (a
   new location, as core starts a new epoch), the module's state and the files' last runs start
   afresh; the records stay.

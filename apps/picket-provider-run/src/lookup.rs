@@ -68,11 +68,14 @@ impl Provider {
             return (Err("not a domain name".into()), Duration::ZERO);
         };
         let ctx = self.ctx.with_deadline(started + timeout);
-        let r = tokio::time::timeout(timeout, self.module.lookup(&ctx, &self.config, &name)).await;
-        let r = match r {
-            Err(_) => Err(format!("timed out after {} ms", timeout.as_millis())),
-            Ok(Err(e)) => Err(lookup_error(&e)),
-            Ok(Ok(a)) => Ok(a),
+        let call = tokio::time::timeout(timeout, self.module.lookup(&ctx, &self.config, &name));
+        let r = tokio::select! {
+            () = self.ctx.cancelled().cancelled() => Err("stopped".to_owned()),
+            r = call => match r {
+                Err(_) => Err(format!("timed out after {} ms", timeout.as_millis())),
+                Ok(Err(e)) => Err(lookup_error(&e)),
+                Ok(Ok(a)) => Ok(a),
+            },
         };
         (r, started.elapsed())
     }
@@ -115,6 +118,9 @@ pub async fn lookup(
     let mut failed = 0;
     for name in names {
         let (r, took) = p.call(name, timeout).await;
+        if p.ctx.cancelled().is_cancelled() {
+            bail!("stopped");
+        }
         let ms = took.as_millis();
         match r {
             Ok(a) => say(out, format_args!("{name}: {} in {ms} ms", verdict_text(&a)))?,
@@ -148,11 +154,13 @@ pub async fn selftest(
         Expect::Clean => "clean",
     };
     let (r, took) = p.call(&test.name, timeout).await;
+    // A self-test name may come from a secret.
+    let shown = error_text(&test.name);
     let ms = took.as_millis();
     let a = match r {
         Ok(a) => a,
         Err(e) => {
-            say(out, format_args!("self-test {}: {e} in {ms} ms", test.name))?;
+            say(out, format_args!("self-test {shown}: {e} in {ms} ms"))?;
             bail!("the self-test failed");
         }
     };
@@ -164,7 +172,7 @@ pub async fn selftest(
         out,
         format_args!(
             "self-test {}: expected {expect}, got {} in {ms} ms: {}",
-            test.name,
+            shown,
             verdict_text(&a),
             if pass { "pass" } else { "fail" }
         ),

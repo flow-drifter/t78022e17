@@ -96,8 +96,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 /// Binds the database to `module` at `location`; true when the location moved. A database of
 /// another module is refused; a new location (core's new epoch: the provider's config points at
 /// other files) drops the state and every file's last run, keeping the records.
-pub fn bind_provider(c: &mut Connection, module: &str, location: &str) -> Result<bool> {
-    let tx = c.transaction()?;
+pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Result<bool> {
     let row: Option<(String, String)> = tx
         .query_row("SELECT module, location FROM provider WHERE id = 1", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -127,7 +126,6 @@ pub fn bind_provider(c: &mut Connection, module: &str, location: &str) -> Result
         }
         Some(_) => false,
     };
-    tx.commit()?;
     Ok(moved)
 }
 
@@ -250,18 +248,27 @@ pub fn add_run(tx: &Transaction<'_>, r: &Run<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Records `line` of `file` as seen from `first` to `last`: the earliest first and the latest last
-/// sighting win. True when the line is new.
-pub fn put_record(tx: &Transaction<'_>, file: &str, line: &str, first: &str, last: &str) -> Result<bool> {
+/// Records `line` of `file` as first seen at `first` (the earliest wins) and, from a download,
+/// last seen at `last`. An import (`last: None`) dates a line's history only: a new line is last
+/// seen at `first`, and a known line's `last_seen_at`, which says whether it is on the current
+/// list ([`record_unchanged`]), stays as it was. True when the line is new.
+pub fn put_record(
+    tx: &Transaction<'_>,
+    file: &str,
+    line: &str,
+    first: &str,
+    last: Option<&str>,
+) -> Result<bool> {
     let mut add = tx.prepare_cached(
         "INSERT INTO records(file, line, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(file, line) DO NOTHING",
     )?;
-    if add.execute(params![file, line, first, last])? == 1 {
+    if add.execute(params![file, line, first, last.unwrap_or(first)])? == 1 {
         return Ok(true);
     }
     let mut seen = tx.prepare_cached(
-        "UPDATE records SET first_seen_at = min(first_seen_at, ?3), last_seen_at = max(last_seen_at, ?4)
+        "UPDATE records SET first_seen_at = min(first_seen_at, ?3),
+            last_seen_at = CASE WHEN ?4 IS NULL THEN last_seen_at ELSE max(last_seen_at, ?4) END
          WHERE file = ?1 AND line = ?2",
     )?;
     seen.execute(params![file, line, first, last])?;
@@ -283,7 +290,7 @@ pub fn record_download(
     let mut new = 0u64;
     let mut count = |line: &str| -> Result<()> {
         lines += 1;
-        if put_record(tx, file, line, &now, &now)? {
+        if put_record(tx, file, line, &now, Some(&now))? {
             new += 1;
         }
         Ok(())
@@ -326,7 +333,9 @@ pub enum Line<'a> {
 }
 
 /// Calls `f` for each line of `r` that isn't blank: an entry, or a comment as `format` reads one
-/// (picket-rules' reading). Bytes that aren't UTF-8 are replaced.
+/// (picket-rules' reading). Bytes that aren't UTF-8 are replaced. An adblock list's entries inside
+/// `!#if` … `!#endif` are left out: a rule kept without its condition would apply everywhere
+/// once imported.
 pub fn for_each_line<R: BufRead>(
     mut r: R,
     format: FeedFormat,
@@ -334,6 +343,7 @@ pub fn for_each_line<R: BufRead>(
 ) -> Result<()> {
     let rules = rules_format(format)?;
     let mut buf = Vec::with_capacity(256);
+    let mut if_depth = 0u32;
     loop {
         buf.clear();
         if r.read_until(b'\n', &mut buf)? == 0 {
@@ -345,7 +355,19 @@ pub fn for_each_line<R: BufRead>(
             continue;
         }
         match picket_rules::formats::comment_body(rules, text) {
-            Some(body) => f(Line::Comment(body))?,
+            Some(body) => {
+                // As picket-rules counts an adblock list's conditionals.
+                if format == FeedFormat::Adblock {
+                    let d = body.trim_start();
+                    if d.starts_with("#if") {
+                        if_depth = if_depth.saturating_add(1);
+                    } else if d.starts_with("#endif") {
+                        if_depth = if_depth.saturating_sub(1);
+                    }
+                }
+                f(Line::Comment(body))?;
+            }
+            None if if_depth > 0 => {}
             None => f(Line::Entry(text))?,
         }
     }
