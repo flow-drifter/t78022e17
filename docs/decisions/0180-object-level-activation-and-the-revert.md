@@ -1380,11 +1380,13 @@ objects differ and those figures are history, not a current reading. The cases:
 - **T2 arriving while T's revert is pending.** The gate offers T2 once the revert has ended;
   reaching the other order needs the revert to stop first, which takes O's files for the shards
   the attempt swapped away from both the store and core — the crafted setup
-  `unrecoverable_revert` has, not something the random draw arranges. It also widens the
-  assertion: a leftover of T's attempt with T2 arriving over it has three participating
-  revisions, where `Violations::intermediate` takes two, so the gate would have to hold those
-  publications to O, T and T2 at once.
-  `core_going_back_to_o_finishes_a_pending_revert` still covers O's own object arriving then.
+  `unrecoverable_revert` has, not something the random draw arranges. That focused test holds
+  it instead (#121): with T2 completing over T's leftover (`Then::Newer`) and failing over it
+  first (`Then::NewerFailing`), every publication from T2's offer on is held to O, T and T2 at
+  once through `Violations::intermediate`, which takes any number of revisions, and at least
+  one must serve shards of all three heads. It runs one block bundle with no split, union or
+  transitional allow list, so every query is held; the gate's `held_queries` still compares two
+  revisions. `core_going_back_to_o_finishes_a_pending_revert` covers O's own object arriving then.
 - **A restart mid-attempt and mid-revert**, held to the gate's assertion. Cutting an attempt
   short is easy — `Running::shutdown` waits only for the log shipper, not for the activation — but
   making the cut land *inside* an attempt needs a hold point that stops the publisher. The gate's
