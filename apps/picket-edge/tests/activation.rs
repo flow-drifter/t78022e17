@@ -10799,6 +10799,7 @@ async fn a_revert_that_cant_run_raises_recovery_unavailable_and_the_target_resum
 /// stays unavailable and core sends T2 after `recovery_unavailable`. Its attempt runs from the
 /// leftover, so it is degraded (`after_degraded`) even though it fits: one
 /// `activation_unstaged` naming T2 and the object whose revert left the state, and T2 completes.
+/// Every publication from T2's offer on is held to O, T and T2 at once (#121).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_newer_target_from_a_leftover_runs_degraded_and_says_so() {
     unrecoverable_revert(Then::Newer).await;
@@ -10809,7 +10810,8 @@ async fn a_newer_target_from_a_leftover_runs_degraded_and_says_so() {
 /// T2's files is unavailable at first. T2's attempt replaces T's head in the record while T's
 /// parts serve, so T moves to `held`; T2 fails, its revert undoes its batches and stops at T's
 /// again. Meanwhile the record keeps O as `previous` and T held (on disk too), and `have` lists
-/// T2, O and T. Once core serves the file T2 completes, and the config swap clears `held`.
+/// T2, O and T. Once core serves the file T2 completes, and the config swap clears `held`. Every
+/// publication from T2's offer on, its revert's included, is held to O, T and T2 at once (#121).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_a_newer_target_replaced_under_a_leftover_is_held_until_the_swap() {
     unrecoverable_revert(Then::NewerFailing).await;
@@ -10841,15 +10843,23 @@ enum Then {
 /// T fails and its revert can't run ([`a_revert_that_cant_run_raises_recovery_unavailable_and_the_target_resumes`]);
 /// then what `then` says.
 async fn unrecoverable_revert(then: Then) {
-    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| {
+        let mut c = plan_config(up, ids, &[], 256);
+        // Every publication asks every name from one client.
+        c["limits"] = json!({"client_qps": 1_000_000, "client_inflight": 10_000});
+        c
+    };
     let o = excepted("b", 1, 4_000, 6, 1_000);
     let t = excepted("b", 2, 4_000, 3, 1_000);
+    let (watch, observer) = LeftoverAnswers::observer();
     let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
         t.bundles.step_by_step = true;
+        t.bundles.observe = Some(observer);
         t.convergence.retry_min = Duration::from_millis(100);
         t.convergence.retry_max = Duration::from_millis(100);
     })
     .await;
+    watch.complete("O", &case.r.edge, 6).await;
     let o_id = case.r.edge.bundles.record().heads["b"].active.clone();
     let t_plan = {
         let active_o = case.r.edge.active().bundles.get("b").unwrap().clone();
@@ -10943,6 +10953,9 @@ async fn unrecoverable_revert(then: Then) {
         (0, 1),
         "{counts:?}"
     );
+    // Every publication from here on, T2's attempts over the leftover and their reverts to it
+    // included, is held to O, T and T2 at once.
+    let t2_from = watch.seen.lock().unwrap().len();
     if then == Then::NewerTooBig {
         let t2 = excepted("b", 3, 4_000, 3, 1_000);
         let t2_id = publish(&case.core, &t2.head, &t2.blobs);
@@ -11150,7 +11163,91 @@ async fn unrecoverable_revert(then: Then) {
         Then::NewerTooBig => unreachable!(),
     }
     assert_eq!(counts.recovery_unavailable, 1, "{counts:?}");
+    if then != Then::Resume {
+        watch.complete("T2", &edge, 3).await;
+        watch.held_to_o_t_t2(t2_from);
+    }
     case.r.shutdown().await;
+}
+
+/// The answers [`unrecoverable_revert`] holds its publications to (#121): `O` allows `x0` to
+/// `x5.b.demo`, T and T2 only `x0` to `x2`; all three block `b.demo` and leave the `u` names
+/// alone. One block bundle, no split, union or transitional allow list: every query is held.
+#[derive(Debug)]
+struct LeftoverAnswers {
+    queries: Vec<objects::ObjectQuery>,
+    seen: Watched,
+}
+
+impl LeftoverAnswers {
+    fn observer() -> (Self, Arc<dyn picket_edge::bundles::PublicationObserver>) {
+        let mut names: Vec<String> = (0..6).map(|i| format!("x{i}.b.demo")).collect();
+        names.push("b.demo".to_owned());
+        names.extend(spread("u", 7, 40).iter().map(|l| l[2..l.len() - 1].to_owned()));
+        let (seen, observer) = Watch::observer(&names);
+        let queries = names
+            .into_iter()
+            .map(|name| objects::ObjectQuery {
+                client: "10.0.0.1".parse().unwrap(),
+                name,
+            })
+            .collect();
+        (LeftoverAnswers { queries, seen }, observer)
+    }
+
+    /// The answers of a revision with `exceptions` of the `x` names.
+    fn reference(&self, exceptions: usize) -> Vec<objects::Seen> {
+        let upstream = objects::Seen::Answer(vec!["93.184.216.34".parse().unwrap()]);
+        self.queries
+            .iter()
+            .map(
+                |q| match q.name.strip_prefix('x').and_then(|x| x.split_once('.')) {
+                    Some((i, _)) if i.parse::<usize>().unwrap() < exceptions => upstream.clone(),
+                    Some(_) => objects::Seen::Blocked,
+                    None if q.name == "b.demo" => objects::Seen::Blocked,
+                    None => upstream.clone(),
+                },
+            )
+            .collect()
+    }
+
+    /// The edge, at a complete revision, serves its reference.
+    async fn complete(&self, what: &str, edge: &picket_edge::edge::Edge, exceptions: usize) {
+        let mut v = objects::Violations::default();
+        let seen = objects::evaluate(edge, &self.queries).await;
+        v.complete(what, &self.queries, &self.reference(exceptions), &seen);
+        assert!(v.0.is_empty(), "{}", v.summary());
+    }
+
+    /// Each publication from the `from`th on is held to O, T and T2 (#153 §3.11), and at least
+    /// one served shards of all three heads at once.
+    fn held_to_o_t_t2(&self, from: usize) {
+        // T2 holds T's exceptions: its own shards, the same answers.
+        let (o, t, t2) = (self.reference(6), self.reference(3), self.reference(3));
+        let revisions: [&[objects::Seen]; 3] = [&o, &t, &t2];
+        let upstream = objects::Seen::Answer(vec!["93.184.216.34".parse().unwrap()]);
+        let held = vec![true; self.queries.len()];
+        let seen = self.seen.lock().unwrap();
+        let mut v = objects::Violations::default();
+        let mut three_heads = 0;
+        for (i, (object, _, s, versions)) in seen[from..].iter().enumerate() {
+            let phase = format!("publication {i} at {object:?}");
+            v.intermediate(&phase, &self.queries, &revisions, s, &upstream, &held);
+            let heads = match versions.as_ref().and_then(|v| v.bundles.get("b")) {
+                Some(BundleVersion::Parts(p)) => {
+                    p.shards.values().collect::<std::collections::BTreeSet<_>>().len()
+                }
+                _ => 1,
+            };
+            three_heads += usize::from(heads == 3);
+        }
+        assert!(v.0.is_empty(), "{} violations:\n{}", v.0.len(), v.summary());
+        assert!(
+            three_heads > 0,
+            "a publication mixing O's, T's and T2's shards: {:?}",
+            &seen[from..]
+        );
+    }
 }
 
 /// While a journal is pending only it publishes bundles (#153 §3.7, "Other writers"): T fails
