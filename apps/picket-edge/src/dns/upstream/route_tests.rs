@@ -686,3 +686,132 @@ async fn the_heartbeat_reports_only_the_members_the_config_runs() {
         1
     );
 }
+
+/// A query for `name`'s A record.
+fn query(name: &str) -> Vec<u8> {
+    let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        q.push(u8::try_from(label.len()).unwrap());
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    q
+}
+
+/// The edge's provider name resolution as its config gives it: `pool`'s routes and groups.
+fn names(
+    pool: &Arc<UpstreamPool>,
+) -> (
+    Arc<crate::dns::resolve::Resolver>,
+    Arc<crate::dns::lookups::UpstreamNames>,
+) {
+    let resolver = crate::dns::resolve::Resolver::new(
+        crate::dns::cache::DnsCache::new(Default::default()),
+        Arc::clone(pool),
+    );
+    let names = Arc::new(crate::dns::lookups::UpstreamNames::new(Arc::downgrade(&resolver)));
+    (resolver, names)
+}
+
+/// #66: an edge `dns` lookup provider's server in a routed group is asked through the group's
+/// proxy; with the proxy offline its query fails and nothing asks the server directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dns_providers_routed_server_fails_with_its_proxy_offline() {
+    use picket_lookup::DnsServerClient as _;
+    let dot = dot_server().await;
+    let f = proxy(Kind::Http).await;
+    let cfg = edge_config(
+        serde_json::json!({}),
+        serde_json::json!({}),
+        serde_json::json!({"p": proxy_json(Kind::Http, &f)}),
+    );
+    let pool = pool();
+    assert!(pool.configure(&cfg).is_empty());
+    let (_resolver, names) = names(&pool);
+    let client = crate::dns::lookups::EdgeDnsClient::new(names);
+    let server = picket_lookup::DnsServer {
+        transport: picket_api::edge_config::UpstreamProtocol::Dot,
+        ip: dot.addr.ip(),
+        port: dot.addr.port(),
+        tls_host: Some(UPSTREAM.into()),
+        trust_store: Some(dot.pem.clone()),
+        mozilla_roots: false,
+        path: None,
+        proxy: Some("p".into()),
+    };
+    let ask = |name: &str| {
+        let (client, server, q) = (&client, &server, query(name));
+        async move { client.query(server, &q, Duration::from_secs(5)).await }
+    };
+    ask("routed.example").await.expect("answered through the proxy");
+    let seen: Vec<String> = f.tunnels.lock().unwrap().iter().map(|t| t.0.clone()).collect();
+    assert_eq!(seen, [dot.addr.to_string()], "to the server's address");
+
+    f.offline();
+    let accepts = dot.accepts.load(SeqCst);
+    // A connection the proxy dropped is noticed, and the reconnect fails at the proxy.
+    let mut failed = false;
+    for i in 0..10 {
+        failed |= ask(&format!("offline{i}.example")).await.is_err();
+        if failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(failed, "the provider's query fails with its proxy offline");
+    assert_eq!(
+        dot.accepts.load(SeqCst),
+        accepts,
+        "nothing asked the server directly"
+    );
+}
+
+/// #66: an HTTP lookup provider whose host names resolve through a routed `dns_group` resolves
+/// them through the group's proxy; with that proxy offline its request fails, and nothing asks
+/// the group's member directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_providers_routed_dns_group_fails_with_its_proxy_offline() {
+    use picket_lookup::HttpClient as _;
+    let dot = dot_server().await;
+    let f = proxy(Kind::Socks5).await;
+    let cfg = edge_config(
+        serde_json::json!({"dot": upstream_json("dot", &dot)}),
+        serde_json::json!({"names": {"upstreams": ["dot"], "strategy": "failover", "proxy": "p"}}),
+        serde_json::json!({"p": proxy_json(Kind::Socks5, &f)}),
+    );
+    let pool = pool();
+    assert!(pool.configure(&cfg).is_empty());
+    let (_resolver, names) = names(&pool);
+    let ips = names
+        .lookup_in("api.example", Some("names"))
+        .await
+        .expect("the group's member answers through the proxy");
+    assert!(ips.contains(&std::net::IpAddr::from([192, 0, 2, 1])), "{ips:?}");
+    let seen: Vec<String> = f.tunnels.lock().unwrap().iter().map(|t| t.0.clone()).collect();
+    assert_eq!(seen, [dot.addr.to_string()], "to the member's address");
+
+    f.offline();
+    // Until it refuses connections: the proxy is gone.
+    while TcpStream::connect(f.addr).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let accepts = dot.accepts.load(SeqCst);
+    let client = crate::dns::http_client::EdgeHttpClient::with_trust_store(names, None, false, None)
+        .routed(None, Some("names"));
+    let req = picket_lookup::HttpRequest {
+        method: http::Method::GET,
+        url: url::Url::parse("https://api.other.example/v1/x").unwrap(),
+        headers: http::HeaderMap::new(),
+        body: None,
+        timeout: Duration::from_secs(30),
+        max_body: 1 << 16,
+    };
+    // Its name doesn't resolve: the request fails before it connects anywhere.
+    let e = client.send(req).await.expect_err("its proxy is offline");
+    assert!(format!("{e:?}").contains("has no address"), "{e:?}");
+    assert_eq!(
+        dot.accepts.load(SeqCst),
+        accepts,
+        "nothing asked the member directly"
+    );
+}

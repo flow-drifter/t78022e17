@@ -1112,3 +1112,58 @@ async fn the_watcher_never_resolves_a_crash_loop_raised_after_its_read() {
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     assert!(!alert_open(&c, &key).await);
 }
+
+/// #66: an edge heartbeat carrying `proxy_unreachable` for proxy `relay` raises
+/// `edge_proxy_unreachable` once held past its 60 s delay, naming that proxy and that edge only;
+/// a heartbeat without it resolves the alert.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeats_proxy_unreachable_raises_edge_proxy_unreachable_for_its_proxy_and_edge() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let b = FakeEdge::registered(&c, "edge-b").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let (_wb, _) = b.session(hello("b1")).await;
+    let report = |since: Timestamp| {
+        let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+        hb["conditions"] = json!([{"kind": "proxy_unreachable", "key": "relay", "since": ts(since)}]);
+        json!({"type": "heartbeat", "data": hb})
+    };
+    let key = format!("edge_proxy_unreachable:{}:relay", a.id);
+    // Held for less than its delay: nothing yet.
+    send(&mut ws, report(Timestamp::now())).await;
+    assert!(eventually(|| async { c.state.edges.hub.live(&a.id).heartbeat.is_some() }).await);
+    assert!(
+        !alert_open(&c, &key).await,
+        "edge_proxy_unreachable waits for its 60 s"
+    );
+
+    send(
+        &mut ws,
+        report(Timestamp::now() - jiff::SignedDuration::from_mins(2)),
+    )
+    .await;
+    assert!(eventually(|| alert_open(&c, &key)).await);
+    let alert = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(alert.kind, "edge_proxy_unreachable");
+    assert_eq!(alert.edge.as_deref(), Some(a.id.as_str()), "{alert:?}");
+    assert!(
+        alert.title.contains("edge-a") && alert.title.contains("proxy relay"),
+        "{}",
+        alert.title
+    );
+    assert_eq!(alert.details["key"], "relay");
+    assert_eq!(alert.details["edge"], json!(a.id));
+    assert!(
+        !alert_open(&c, &format!("edge_proxy_unreachable:{}:relay", b.id)).await,
+        "only the reporting edge's"
+    );
+
+    // Reached again: the next heartbeat without the condition resolves it.
+    send(
+        &mut ws,
+        json!({"type": "heartbeat", "data": heartbeat("b1", Timestamp::now(), 2000, 0)}),
+    )
+    .await;
+    assert!(eventually(|| async { !alert_open(&c, &key).await }).await);
+}
