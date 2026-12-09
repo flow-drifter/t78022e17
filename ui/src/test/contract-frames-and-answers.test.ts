@@ -55,6 +55,8 @@ describe("the contract models core's events and answers (unit)", () => {
     // Not on a read, and not under another status.
     expect(refusalViolations("GET", "/alerts/1/evidence", 409, replaced)).toEqual([expect.stringMatching(/never answers 409/)]);
     expect(refusalViolations("PUT", "/settings", 503, { error: { code: "dataset_replaced", message: "" } })).toEqual([expect.stringMatching(/503 has code unavailable/)]);
+    // A status the middleware never gives, without a code, is still the handler's.
+    expect(refusalViolations("PUT", "/settings", 404, {})).toEqual([expect.stringMatching(/never answers 404/)]);
   });
 
   it("checks the event frames a test emits for the new and changed events, and a recovery's answer", () => {

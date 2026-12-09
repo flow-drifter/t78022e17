@@ -214,7 +214,7 @@ function useRecovery(sentId: string | null, lostAt: number | null) {
  * middleware refusing any change while a recovered install is unconfirmed (`503 starting`,
  * web/protect.rs) took nothing.
  */
-const lostAnswer = (e: unknown) => e instanceof ApiError && (e.status === 0 || (e.status >= 500 && e.status !== 507 && e.code !== "starting"));
+const lostAnswer = (e: unknown) => e instanceof ApiError && (e.status === 0 || (e.status >= 500 && e.status !== 507 && !(e.status === 503 && e.code === "starting")));
 
 /** The colour of an operation's phase: done, refused or failed, or under way. */
 function phaseTone(phase: RecoveryOperation["phase"]): string {

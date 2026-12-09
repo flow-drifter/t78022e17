@@ -514,7 +514,7 @@ export function refusalViolations(method: string, path: string, status: number, 
   const known = found ? REFUSALS[`${method} ${found.template}`] : undefined;
   if (!known || !Object.hasOwn(known, status)) return [];
   const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
-  if (!["GET", "HEAD", "OPTIONS", "TRACE"].includes(method) && MIDDLEWARE[status] === code) return [];
+  if (!["GET", "HEAD", "OPTIONS", "TRACE"].includes(method) && Object.hasOwn(MIDDLEWARE, status) && MIDDLEWARE[status] === code) return [];
   if (status === 503 && code === undefined) return [];
   const codes = known[status]!;
   if (codes.length === 0) return [`${method} ${found!.template}: core's handler never answers ${status}`];
