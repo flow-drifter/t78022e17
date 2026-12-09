@@ -3542,7 +3542,7 @@ def _in_range(val: float, lo: float, hi: float) -> bool:
 
 
 def _sum_extract_and_check_rss(
-    sc: dict[str, Any], hv: float | None, ctx: str, errors: list[str]
+    sc: dict[str, Any], ctx: str, errors: list[str]
 ) -> tuple[dict[str, float | None], bool]:
     keys = (
         "hwm_start_mib", "hwm_end_mib",
@@ -3552,10 +3552,9 @@ def _sum_extract_and_check_rss(
         "rss_shmem_median_mib",
     )
     v = {k: strict_float(sc, k, ctx, errors, non_negative=True) for k in keys}
+    # VmHWM is not checked against VmRSS or across samples: the kernel reports it from
+    # approximate, lazily updated counters, so it can fall or read below VmRSS (#158).
     order_ok = True
-    if v["hwm_start_mib"] is not None and v["hwm_end_mib"] is not None and v["hwm_start_mib"] > v["hwm_end_mib"] + 1e-6:
-        errors.append(f"{ctx}: hwm_start_mib exceeds hwm_end_mib")
-        order_ok = False
     order_ok &= _check_rss_series_order(
         v["rss_min_mib"], v["rss_max_mib"], [v["rss_median_mib"], v["rss_start_mib"], v["rss_end_mib"]],
         f"{ctx}: unordered settled RSS min/median/max/start/end", errors,
@@ -3568,12 +3567,6 @@ def _sum_extract_and_check_rss(
         v["rss_file_min_mib"], v["rss_file_max_mib"], [v["rss_file_median_mib"], v["rss_file_end_mib"]],
         f"{ctx}: unordered settled RSS file min/median/max/end", errors,
     )
-    if v["rss_max_mib"] is not None and v["hwm_end_mib"] is not None and v["rss_max_mib"] > v["hwm_end_mib"] + 0.05:
-        errors.append(f"{ctx}: settled rss_max_mib exceeds hwm_end_mib")
-        order_ok = False
-    if v["hwm_end_mib"] is not None and hv is not None and v["hwm_end_mib"] > hv + 0.05:
-        errors.append(f"{ctx}: settled hwm_end_mib exceeds {METRIC_RUN_HWM}")
-        order_ok = False
     return v, order_ok
 
 
@@ -3754,7 +3747,7 @@ def _sum_process_repeat(
     ws_run, we_run, dur, nsamp = _sum_check_window_bounds(
         sc, ctx.settle_s, ctx.min_duration_s, ctx.min_samples, iv, rctx, ctx.errors
     )
-    rss_v, order_ok = _sum_extract_and_check_rss(sc, hv, rctx, ctx.errors)
+    rss_v, order_ok = _sum_extract_and_check_rss(sc, rctx, ctx.errors)
     clean_smaps = validate_and_select_smaps(sc.get("smaps"), rctx, ctx.errors)
     if clean_smaps is not None:
         order_ok &= _sum_crosscheck_smaps(clean_smaps, rss_v, rctx, ctx.errors)

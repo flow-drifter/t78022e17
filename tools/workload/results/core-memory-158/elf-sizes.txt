@@ -1,0 +1,3 @@
+   text    data     bss     dec     hex filename
+54007544 1283848   27456 55318848 34c1940 e56249f/picket-core
+60846014 1383632   26256 62255902 3b5f31e a31d8d9/picket-core

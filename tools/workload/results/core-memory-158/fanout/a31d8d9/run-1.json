@@ -1,0 +1,271 @@
+{
+  "repeat": 1,
+  "profile": "fanout",
+  "commit": "a31d8d915d59cbe9bde47217157dd7aebf9ad26f",
+  "label": "a31d8d9",
+  "core_sha256": "12cc6e71afedf0c6b6ec25de24a2f76aa95a461e816fb26fe21c65bbad40c3f5",
+  "edge_sha256": "fc1737b4c1bbd2a872fd70621e456a284acffeb10ca04bc7a17952c1d3fea0c3",
+  "run_core_hwm_mib": 104.645,
+  "contended_phases": [],
+  "settled_core": {
+    "condition": "drained (quiet confirmed and post-load edge heartbeat received)",
+    "drain_quiet_met": true,
+    "drain_heartbeat_seen": true,
+    "drain_deadline_hit": false,
+    "drain_quiet_samples": 51,
+    "drain_scrape_failures": 0,
+    "drain_log_resets": 0,
+    "restarted": false,
+    "shutdown_graceful": true,
+    "shutdown_forced": false,
+    "shutdown_exit_code": 0,
+    "core_exe_name": "picket-core",
+    "pids_seen": 1,
+    "pid_matches_expected": true,
+    "core_start_clock_verified": true,
+    "sample_interval_ms": 250,
+    "target_duration_s": 30.0,
+    "duration_s": 29.75,
+    "window_start_since_core_start_s": 90.648,
+    "window_end_since_core_start_s": 120.398,
+    "samples": 120,
+    "hwm_start_mib": 104.953,
+    "hwm_end_mib": 104.645,
+    "rss_median_mib": 104.238,
+    "rss_min_mib": 104.238,
+    "rss_max_mib": 104.953,
+    "rss_start_mib": 104.953,
+    "rss_end_mib": 104.238,
+    "rss_anon_median_mib": 59.359,
+    "rss_anon_min_mib": 59.359,
+    "rss_anon_max_mib": 60.074,
+    "rss_anon_end_mib": 59.359,
+    "rss_file_median_mib": 44.879,
+    "rss_file_min_mib": 44.879,
+    "rss_file_max_mib": 44.879,
+    "rss_file_end_mib": 44.879,
+    "rss_shmem_median_mib": 0.0,
+    "smaps": {
+      "total": {
+        "size_kib": 204208,
+        "rss_kib": 106740,
+        "pss_kib": 104418,
+        "private_dirty_kib": 60828,
+        "anonymous_kib": 60784,
+        "mappings": 77
+      },
+      "categories": {
+        "anon_rw": {
+          "size_kib": 76452,
+          "rss_kib": 32088,
+          "pss_kib": 32088,
+          "private_dirty_kib": 32088,
+          "anonymous_kib": 32088,
+          "mappings": 29
+        },
+        "binary_data": {
+          "size_kib": 96,
+          "rss_kib": 96,
+          "pss_kib": 96,
+          "private_dirty_kib": 96,
+          "anonymous_kib": 96,
+          "mappings": 1
+        },
+        "binary_rodata": {
+          "size_kib": 14108,
+          "rss_kib": 6512,
+          "pss_kib": 6512,
+          "private_dirty_kib": 1264,
+          "anonymous_kib": 1264,
+          "mappings": 2
+        },
+        "binary_text": {
+          "size_kib": 46584,
+          "rss_kib": 38208,
+          "pss_kib": 38208,
+          "private_dirty_kib": 0,
+          "anonymous_kib": 0,
+          "mappings": 1
+        },
+        "data_files": {
+          "size_kib": 96,
+          "rss_kib": 96,
+          "pss_kib": 96,
+          "private_dirty_kib": 44,
+          "anonymous_kib": 0,
+          "mappings": 3
+        },
+        "heap": {
+          "size_kib": 27724,
+          "rss_kib": 27132,
+          "pss_kib": 27132,
+          "private_dirty_kib": 27132,
+          "anonymous_kib": 27132,
+          "mappings": 1
+        },
+        "other": {
+          "size_kib": 35520,
+          "rss_kib": 8,
+          "pss_kib": 0,
+          "private_dirty_kib": 0,
+          "anonymous_kib": 0,
+          "mappings": 19
+        },
+        "shared_lib_data": {
+          "size_kib": 20,
+          "rss_kib": 20,
+          "pss_kib": 20,
+          "private_dirty_kib": 20,
+          "anonymous_kib": 20,
+          "mappings": 4
+        },
+        "shared_lib_rodata": {
+          "size_kib": 964,
+          "rss_kib": 676,
+          "pss_kib": 59,
+          "private_dirty_kib": 32,
+          "anonymous_kib": 32,
+          "mappings": 12
+        },
+        "shared_lib_text": {
+          "size_kib": 2492,
+          "rss_kib": 1752,
+          "pss_kib": 55,
+          "private_dirty_kib": 0,
+          "anonymous_kib": 0,
+          "mappings": 4
+        },
+        "stack": {
+          "size_kib": 152,
+          "rss_kib": 152,
+          "pss_kib": 152,
+          "private_dirty_kib": 152,
+          "anonymous_kib": 152,
+          "mappings": 1
+        }
+      },
+      "top_mappings": [
+        {
+          "category": "binary_text",
+          "perms": "r-xp",
+          "name": "<core-bin>",
+          "size_kib": 46584,
+          "rss_kib": 38208,
+          "pss_kib": 38208,
+          "private_dirty_kib": 0,
+          "anonymous_kib": 0
+        },
+        {
+          "category": "anon_rw",
+          "perms": "rw-p",
+          "name": "[anon]",
+          "size_kib": 30108,
+          "rss_kib": 29764,
+          "pss_kib": 29764,
+          "private_dirty_kib": 29764,
+          "anonymous_kib": 29764
+        },
+        {
+          "category": "heap",
+          "perms": "rw-p",
+          "name": "[heap]",
+          "size_kib": 27724,
+          "rss_kib": 27132,
+          "pss_kib": 27132,
+          "private_dirty_kib": 27132,
+          "anonymous_kib": 27132
+        },
+        {
+          "category": "binary_rodata",
+          "perms": "r--p",
+          "name": "<core-bin>",
+          "size_kib": 12844,
+          "rss_kib": 5248,
+          "pss_kib": 5248,
+          "private_dirty_kib": 0,
+          "anonymous_kib": 0
+        },
+        {
+          "category": "shared_lib_text",
+          "perms": "r-xp",
+          "name": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+          "size_kib": 1652,
+          "rss_kib": 1376,
+          "pss_kib": 37,
+          "private_dirty_kib": 0,
+          "anonymous_kib": 0
+        },
+        {
+          "category": "binary_rodata",
+          "perms": "r--p",
+          "name": "<core-bin>",
+          "size_kib": 1264,
+          "rss_kib": 1264,
+          "pss_kib": 1264,
+          "private_dirty_kib": 1264,
+          "anonymous_kib": 1264
+        },
+        {
+          "category": "anon_rw",
+          "perms": "rw-p",
+          "name": "[anon]",
+          "size_kib": 22572,
+          "rss_kib": 896,
+          "pss_kib": 896,
+          "private_dirty_kib": 896,
+          "anonymous_kib": 896
+        },
+        {
+          "category": "anon_rw",
+          "perms": "rw-p",
+          "name": "[anon]",
+          "size_kib": 22572,
+          "rss_kib": 564,
+          "pss_kib": 564,
+          "private_dirty_kib": 564,
+          "anonymous_kib": 564
+        },
+        {
+          "category": "anon_rw",
+          "perms": "rw-p",
+          "name": "[anon]",
+          "size_kib": 516,
+          "rss_kib": 328,
+          "pss_kib": 328,
+          "private_dirty_kib": 328,
+          "anonymous_kib": 328
+        },
+        {
+          "category": "anon_rw",
+          "perms": "rw-p",
+          "name": "[anon]",
+          "size_kib": 328,
+          "rss_kib": 328,
+          "pss_kib": 328,
+          "private_dirty_kib": 328,
+          "anonymous_kib": 328
+        },
+        {
+          "category": "shared_lib_rodata",
+          "perms": "r--p",
+          "name": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+          "size_kib": 312,
+          "rss_kib": 184,
+          "pss_kib": 4,
+          "private_dirty_kib": 0,
+          "anonymous_kib": 0
+        },
+        {
+          "category": "shared_lib_text",
+          "perms": "r-xp",
+          "name": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+          "size_kib": 184,
+          "rss_kib": 184,
+          "pss_kib": 4,
+          "private_dirty_kib": 0,
+          "anonymous_kib": 0
+        }
+      ]
+    }
+  }
+}

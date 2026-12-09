@@ -3,7 +3,7 @@ name: measure-core-memory-158
 # Temporary hosted measurement workflow for issue #158 (remove once the #158 campaign completes).
 # It builds and runs the measured commits under the same runner account that validates and uploads
 # the results, so it only measures commits already on main (#213).
-# Runs on a dedicated GitHub-hosted ubuntu-latest runner, isolated from shared host workloads and
+# Runs on a dedicated GitHub-hosted ubuntu-26.04 runner, isolated from shared host workloads and
 # distinct from #118 and #119. Always resolves and builds actual origin/main (and the base commit)
 # as immutable SHAs while executing the measurement harness from this branch.
 on:
@@ -39,9 +39,6 @@ on:
         required: false
         default: "1"
         type: string
-  push:
-    branches:
-      - bench/core-post-restart-rss-158
 
 permissions:
   contents: read
@@ -49,7 +46,7 @@ permissions:
 jobs:
   measure-core-memory:
     name: Core post-restart HWM & settled RSS (#158, x86_64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04  # cloud runners only; ubuntu-latest may land on a self-hosted runner
     timeout-minutes: 240
     env:
       CARGO_TERM_COLOR: never
