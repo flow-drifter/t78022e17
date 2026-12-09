@@ -1167,3 +1167,80 @@ async fn a_heartbeats_proxy_unreachable_raises_edge_proxy_unreachable_for_its_pr
     .await;
     assert!(eventually(|| async { !alert_open(&c, &key).await }).await);
 }
+
+/// #394: a held condition whose detail changes while its alert is open refreshes the alert's
+/// title and details without counting another occurrence.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_condition_alert_follows_a_changed_reason_without_counting_again() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let since = Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    let report = |up: u64, reason: &str| {
+        let mut hb = heartbeat("b1", Timestamp::now(), up, 0);
+        hb["conditions"] = json!([{"kind": "spool_off_ssd", "key": "security", "since": ts(since),
+                                   "detail": {"reason": reason}}]);
+        json!({"type": "heartbeat", "data": hb})
+    };
+    let key = format!("edge_spool_off_ssd:{}:security", a.id);
+    send(&mut ws, report(1000, "no_room")).await;
+    assert!(eventually(|| alert_open(&c, &key)).await);
+    let first = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert!(first.title.contains("no room"), "{}", first.title);
+
+    send(&mut ws, report(2000, "write_error")).await;
+    assert!(
+        eventually(|| async {
+            let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+            al.details["detail"]["reason"] == "write_error"
+        })
+        .await
+    );
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert!(al.title.contains("writes to the SSD fail"), "{}", al.title);
+    assert_eq!(al.count, first.count, "not another occurrence");
+    assert_eq!(al.id, first.id);
+}
+
+/// #394: the watcher builds a condition's alert from the stored condition that authorizes the
+/// raise, so a heartbeat that changed the reason after the watcher's snapshot opens the alert
+/// with the new reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watcher_raises_a_condition_alert_with_the_stored_reason() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let set_delay = |d: &'static str| {
+        let c = &c;
+        async move {
+            let r = common::feeds::ui(c, reqwest::Method::PUT, "/settings")
+                .json(&json!({"alerts": {"delays": {"edge_spool_off_ssd": d}}}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
+        }
+    };
+    set_delay("2h").await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let since = Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    let cond = |reason: &str| json!({"kind": "spool_off_ssd", "key": "security", "since": ts(since), "detail": {"reason": reason}});
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["conditions"] = json!([cond("write_error")]);
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { !c.state.edges.hub.live(&a.id).conditions.is_empty() }).await);
+    let key = format!("edge_spool_off_ssd:{}:security", a.id);
+    assert!(!alert_open(&c, &key).await, "held under its delay");
+    // The watcher's snapshot still says no_room (taken before that heartbeat was stored); the
+    // delay then ends.
+    c.state.edges.hub.update_live(&a.id, |l| {
+        l.conditions = vec![serde_json::from_value(cond("no_room")).unwrap()];
+    });
+    set_delay("10m").await;
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(al.state, picket_core::alerts::AlertState::Open);
+    assert_eq!(al.details["detail"]["reason"], "write_error");
+    assert!(al.title.contains("writes to the SSD fail"), "{}", al.title);
+}

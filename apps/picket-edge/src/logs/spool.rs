@@ -884,8 +884,10 @@ impl Spool {
     /// Drops whole segments past the retention window, open ones included. Does nothing until
     /// the clock is synchronised.
     pub fn expire(&mut self, now: Timestamp, env: &dyn SpoolEnv, limits: &Limits) {
-        // A class with nothing left on `data_dir` (drained, or the shipper back in memory) no
-        // longer writes there: `spool_off_ssd` would otherwise wait for its next write.
+        self.expire_old(now, env, limits);
+        // A class with nothing left on `data_dir` (drained, expired just now, or the shipper back
+        // in memory) no longer writes there: `spool_off_ssd` would otherwise wait for its next
+        // write.
         for class in Class::ALL {
             let on_data = self
                 .segs
@@ -895,6 +897,9 @@ impl Spool {
                 env.spool_off_ssd(class, None);
             }
         }
+    }
+
+    fn expire_old(&mut self, now: Timestamp, env: &dyn SpoolEnv, limits: &Limits) {
         if !env.clock_synced() {
             return;
         }
@@ -1637,6 +1642,30 @@ pub(crate) mod tests {
         let e2 = entry(2, Class::Security, Timestamp::now(), None, 0);
         s.append(Class::Security, &[&e2], &env, &limits(), &hdr())
             .unwrap();
+        assert_eq!(env.off.lock().unwrap()[Class::Security as usize], None);
+    }
+
+    #[test]
+    fn expiring_the_last_data_dir_segment_clears_spool_off_ssd_in_the_same_call() {
+        let d = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(d.path());
+        std::fs::write(d.path().join("ssdfile"), b"x").unwrap();
+        *env.ssd.lock().unwrap() = Some(d.path().join("ssdfile/spool"));
+        *env.space.lock().unwrap() = Some(SsdSpace {
+            avail: 100 << 30,
+            floor: 1 << 30,
+        });
+        let mut s = Spool::open(&env, Arc::default());
+        let old = Timestamp::now() - jiff::SignedDuration::from_hours(80);
+        let e = entry(1, Class::Security, old, None, 0);
+        s.append(Class::Security, &[&e], &env, &limits(), &hdr()).unwrap();
+        assert!(s.keys().iter().all(|k| k.loc == Loc::DataDir));
+        assert_eq!(
+            env.off.lock().unwrap()[Class::Security as usize],
+            Some("write_error")
+        );
+        s.expire(Timestamp::now(), &env, &limits());
+        assert!(s.is_empty(), "retention deleted the data_dir segment");
         assert_eq!(env.off.lock().unwrap()[Class::Security as usize], None);
     }
 
