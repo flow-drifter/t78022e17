@@ -17,6 +17,9 @@
 //! [`MAX_NESTING`] deep and no `$` but its first character, checked before it is parsed. That keeps
 //! parsing under a millisecond and a query's work within a small multiple of the document's
 //! size.
+//!
+//! The same check refuses a path that ends inside a string literal: `serde_json_path` 0.7 panics
+//! on one that ends in an escape (`$['\u`), its string parser being a streaming one.
 
 pub mod compare;
 
@@ -55,6 +58,8 @@ pub enum PathError {
     TooDeep,
     #[error("$ only at the start (no absolute queries inside a filter)")]
     InnerRoot,
+    #[error("unterminated string literal")]
+    Unterminated,
     #[error("not a JSONPath query: {0}")]
     Invalid(String),
 }
@@ -95,7 +100,8 @@ impl fmt::Display for JsonPath {
 }
 
 /// The module doc's bounds, read from the text before it is parsed: outside string literals,
-/// counts `..` and commas, follows bracket depth and finds a `$` past the first character.
+/// counts `..` and commas, follows bracket depth, finds a `$` past the first character and a
+/// string literal left open.
 fn check_shape(text: &str) -> Result<(), PathError> {
     let (mut descendants, mut commas, mut depth) = (0, 0, 0usize);
     let mut quote = None;
@@ -123,6 +129,9 @@ fn check_shape(text: &str) -> Result<(), PathError> {
             (None, '$') if i > 0 => return Err(PathError::InnerRoot),
             _ => {}
         }
+    }
+    if quote.is_some() {
+        return Err(PathError::Unterminated);
     }
     if descendants > MAX_DESCENDANTS {
         return Err(PathError::TooManyDescendants);
@@ -254,6 +263,24 @@ mod tests {
         ] {
             assert!(JsonPath::parse(ok).is_ok(), "{ok}");
         }
+        for open in [
+            "$['a",
+            r#"$["a\""#,
+            "$['\\",
+            "$['\\u",
+            "$[\"\\uD800\\u",
+            "$[?@ == '\\u",
+        ] {
+            assert_eq!(
+                JsonPath::parse(open).unwrap_err(),
+                PathError::Unterminated,
+                "{open}"
+            );
+        }
+        // The nightly fuzz crash (#357): it panicked inside serde_json_path.
+        let crash =
+            "$.matches[?\r\r\r\r\r\r\r\r\r@.t9pees[?\r\r@.tyeeps[?\r\r\r\r\r\r\r\r\r@.type == '$.m\\u";
+        assert_eq!(JsonPath::parse(crash).unwrap_err(), PathError::Unterminated);
         let p = JsonPath::parse("$['a..b']").unwrap();
         assert_eq!(p.select(&json!({"a..b": 1})), vec![&json!(1)]);
         assert_eq!(p.to_string(), "$['a..b']");
