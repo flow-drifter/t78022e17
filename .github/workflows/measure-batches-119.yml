@@ -57,7 +57,7 @@ jobs:
           PLAN153_FEEDS="$RUNNER_TEMP/feeds" \
             cargo test --locked -p picket-edge --test plan153_edge_heap unpadded_batch_counts \
               -- --exact --nocapture --test-threads=1 | tee "$out/unpadded_batches.log"
-          grep -q '^test unpadded_batch_counts ... ok$' "$out/unpadded_batches.log"
+          grep -q '^test result: ok. 1 passed' "$out/unpadded_batches.log"
           {
             echo "harness_sha=$GITHUB_SHA"
             echo "rustc=$(rustc --version)"
