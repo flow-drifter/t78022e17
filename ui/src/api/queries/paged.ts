@@ -25,6 +25,7 @@ import {
   type ListData,
   type ListPage,
   type RefreshMode,
+  type ResolvedRefresh,
 } from "./paged-merge";
 import {
   abortQueryRead,
@@ -50,6 +51,7 @@ import {
   queryStates,
   registerObserver,
   resyncObserverGroup,
+  setOlderUnchecked,
   setQueryFailedHead,
   syncPaginationSeen,
   usesHeadRefresh,
@@ -215,24 +217,25 @@ function commitHeadData<P extends ListPage>(
 }
 
 /**
- * Whether older loaded pages are now kept without having been read again (`olderUnchecked`). Set
- * before the commit so the render it causes shows it: by a first-page-only read on mount or coming
- * back online (`markKept`), and by a reconnect pass that kept pages an earlier pass read, unless
- * the operator's re-check started that sweep. A reconnect's first pass reads the loaded range
- * again, so it clears the mark, as does a list left with one page.
+ * Whether older loaded pages are still kept without having been read again (`olderUnchecked`) once
+ * a read commits: a reconnect pass that kept pages an earlier pass read marks them, unless the
+ * operator's re-check started that sweep; a reconnect's first pass reads the loaded range again,
+ * so it clears the mark, as does a list left with one page. (A first-page-only read on mount or
+ * coming back online marks them when it starts: `attachPagedRefresh`.)
  */
-function noteUncheckedPages(
-  state: PagedQueryState,
+function noteUncheckedPages<P extends ListPage>(
+  qc: QueryClient,
+  hash: string,
+  query: CachedPagedQuery<P>,
   mode: RefreshMode,
-  pages: number,
-  reusedScanned: boolean,
-  markKept: boolean,
+  resolved: ResolvedRefresh<P>,
   startedResyncGen: number,
 ): void {
-  if (pages <= 1) state.olderUnchecked = false;
-  else if (mode === "head") state.olderUnchecked ||= markKept;
-  else if (!reusedScanned) state.olderUnchecked = false;
-  else if (startedResyncGen !== state.recheckGen) state.olderUnchecked = true;
+  const state = getQueryState(query);
+  let next = state.olderUnchecked;
+  if (resolved.data.pages.length <= 1) next = false;
+  else if (mode === "resync") next = resolved.reusedScanned && (next || startedResyncGen !== state.recheckGen);
+  setOlderUnchecked(qc, hash, query, next);
 }
 
 /** Reads the first page and joins or authoritatively revalidates it. */
@@ -244,9 +247,8 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
   find: () => CachedPagedQuery<P> | undefined;
   callbacks: PagedCallbacks<P, S>;
   mode: RefreshMode;
-  markKept: boolean;
 }): Promise<HeadReadOutcome> {
-  const { qc, hash, signal, query, find, callbacks, mode, markKept } = deps;
+  const { qc, hash, signal, query, find, callbacks, mode } = deps;
   const startedResyncGen = getQueryState(query).resyncGen;
   const baseline = {
     at: query.state.dataUpdatedAt,
@@ -279,7 +281,7 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
       state.pendingGap = false;
       state.lastResyncResumeCount = -1;
     }
-    noteUncheckedPages(getQueryState(query), mode, resolved.data.pages.length, resolved.reusedScanned, markKept, startedResyncGen);
+    noteUncheckedPages(qc, hash, query, mode, resolved, startedResyncGen);
     commitHeadData(qc, query, resolved.data, resolved.meta, callbacks.keep !== undefined, resolved.trackTail, () =>
       setQueryFailedHead(qc, hash, query, null),
     );
@@ -444,13 +446,14 @@ async function runHeadRefresh<P extends ListPage>(
   bounded: boolean,
   reading: boolean,
   onlyIfStale: boolean,
-  markKept: boolean,
-  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode, markKept?: boolean) => Promise<HeadReadOutcome>,
+  onHeadRead: ((query: CachedPagedQuery<P>) => void) | undefined,
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<HeadReadOutcome>,
 ): Promise<void> {
   if (reading || !query || !usesHeadRefresh(query, bounded)) return;
   const needsResync = isResyncPending(query);
   if (query.state.fetchStatus !== "idle" || (onlyIfStale && !query.isStale() && !needsResync)) return;
-  await readHead(query, needsResync ? "resync" : "head", markKept);
+  if (!needsResync) onHeadRead?.(query);
+  await readHead(query, needsResync ? "resync" : "head");
 }
 
 async function runRetryHead<P extends ListPage>(
@@ -590,7 +593,7 @@ function createReadRunner<P extends ListPage, S>(deps: {
     const q = find();
     return q !== undefined && queryStates.get(q)?.activeRead !== undefined;
   };
-  const readHead = async (query: CachedPagedQuery<P>, mode: RefreshMode = "head", markKept = false): Promise<HeadReadOutcome> => {
+  const readHead = async (query: CachedPagedQuery<P>, mode: RefreshMode = "head"): Promise<HeadReadOutcome> => {
     if (mountSignal.aborted) return "superseded";
     // Freeze observer callbacks on start so re-keying the initiating observer cannot redirect shared reads.
     const callbacks = latest.current;
@@ -601,7 +604,7 @@ function createReadRunner<P extends ListPage, S>(deps: {
     state.activeRead = { ctrl: readCtrl, token };
     let outcome: HeadReadOutcome = "superseded";
     try {
-      outcome = await executeHeadRead({ qc, hash, signal: readCtrl.signal, query, find, callbacks, mode, markKept });
+      outcome = await executeHeadRead({ qc, hash, signal: readCtrl.signal, query, find, callbacks, mode });
       return outcome;
     } finally {
       finishHeadRead({ qc, hash, query, state, token, mode, outcome, aborted: readCtrl.signal.aborted });
@@ -719,9 +722,13 @@ function attachPagedRefresh<P extends ListPage, S>(deps: {
   setResyncing(hasPendingGap(initialQuery));
   const runner = createReadRunner({ qc, hash, mountSignal: ctrl.signal, find, latest });
   // Mount and coming back online may follow missed records anywhere in the list: a first-page-only
-  // read then marks the older pages it kept (`olderUnchecked`).
+  // read then marks the older pages it keeps (`olderUnchecked`) as it starts, so a failed read and
+  // its Retry leave them marked too.
+  const markOlder = (q: CachedPagedQuery<P>) => {
+    if (pagesLoaded(q) > 1) setOlderUnchecked(qc, hash, q, true);
+  };
   const refresh = (onlyIfStale: boolean, markKept = false) =>
-    runHeadRefresh(find(), isBounded(), runner.isReading(), onlyIfStale, markKept, runner.readHead);
+    runHeadRefresh(find(), isBounded(), runner.isReading(), onlyIfStale, markKept ? markOlder : undefined, runner.readHead);
   retryHeadRef.current = () => runRetryHead(find(), isBounded(), runner.isReading(), runner.readHead);
   const events = createPagedEventHandler({
     qc,

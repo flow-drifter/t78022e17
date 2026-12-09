@@ -20,9 +20,11 @@ function setup(initial: Item[], pageSize = 2) {
   let store = initial;
   const cursors: (string | undefined)[] = [];
   let beforeRead: ((n: number, cursor: string | undefined) => void) | undefined;
+  let failing = false;
   const fetchPage = async (cursor: string | undefined): Promise<Page> => {
     cursors.push(cursor);
     beforeRead?.(cursors.length, cursor);
+    if (failing) throw new Error("core unreachable");
     const start = cursor ? store.findIndex((r) => r.id === cursor) + 1 : 0;
     const items = store.slice(start, start + pageSize);
     return { items, next_cursor: start + pageSize < store.length ? items.at(-1)!.id : null };
@@ -50,6 +52,9 @@ function setup(initial: Item[], pageSize = 2) {
     onRead: (f: typeof beforeRead) => {
       beforeRead = f;
     },
+    fail: (on: boolean) => {
+      failing = on;
+    },
     stale: () => act(() => void qc.invalidateQueries({ queryKey: key, refetchType: "none" })),
   };
 }
@@ -72,6 +77,37 @@ describe("older loaded pages a refresh did not read again", () => {
     expect(ids(again.result.current.data)).toEqual(["r11", "r10", "r9", "r8", "r7", "r6", "r5"]);
     expect(again.result.current.olderUnchecked).toBe(true);
     again.unmount();
+  });
+
+  it("marks them when the remount's refresh finds nothing new, and when it fails and Retry reads the first page", async () => {
+    const fx = setup(rowsFrom(10));
+    const first = await fx.mountPages(3);
+    const loaded = ids(first.result.current.data);
+    first.unmount();
+    fx.stale();
+    const before = fx.cursors.length;
+    const same = fx.mount();
+    await waitFor(() => expect(same.result.current.olderUnchecked).toBe(true), T);
+    expect(fx.cursors.slice(before)).toEqual([undefined]);
+    expect(ids(same.result.current.data)).toEqual(loaded);
+    same.unmount();
+
+    // A list re-checked since (a full refetch) is unmarked; its next remount read fails.
+    const query = fx.qc.getQueryCache().find({ queryKey: ["unchecked-pages"] })!;
+    await act(() => query.fetch());
+    expect(fx.qc.getQueryData<InfiniteData<Page>>(["unchecked-pages"])?.pages).toHaveLength(3);
+    fx.stale();
+    fx.fail(true);
+    const failed = fx.mount();
+    await waitFor(() => expect(failed.result.current.error).not.toBeNull(), T);
+    expect(failed.result.current.olderUnchecked).toBe(true);
+    fx.fail(false);
+    fx.setStore([{ id: "r11", score: 11 }, ...rowsFrom(10)]);
+    await act(() => failed.result.current.refetch());
+    await waitFor(() => expect(ids(failed.result.current.data)[0]).toBe("r11"), T);
+    expect(failed.result.current.error).toBeNull();
+    expect(failed.result.current.olderUnchecked).toBe(true);
+    failed.unmount();
   });
 
   it("marks them after a first-page-only refresh on coming back online, not on a focus refresh", async ({ onTestFinished }) => {

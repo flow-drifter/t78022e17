@@ -248,6 +248,14 @@ export function notifyObserversFailed(qc: QueryClient, hash: string): void {
   for (const entry of observerSnapshot(entries)) entry.notifyFailed();
 }
 
+/** Sets a query's `olderUnchecked` and re-renders its mounted lists: the flag is not query data. */
+export function setOlderUnchecked(qc: QueryClient, hash: string, query: object, value: boolean): void {
+  const state = getQueryState(query);
+  if (state.olderUnchecked === value) return;
+  state.olderUnchecked = value;
+  notifyObserversFailed(qc, hash);
+}
+
 export function setQueryFailedHead(qc: QueryClient, hash: string, query: object, failed: FailedHeadRead | null): void {
   const state = failed ? getQueryState(query) : queryStates.get(query);
   if (!state) return;
@@ -344,7 +352,7 @@ function handleCacheError(qc: QueryClient, hash: string, state: PagedQueryState 
 }
 
 function syncCommitBookkeeping(
-  query: { state: { dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown; fetchMeta?: unknown } },
+  query: { state: { dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
   state: PagedQueryState | undefined,
   manual: boolean | undefined,
 ): void {
@@ -361,8 +369,6 @@ function syncCommitBookkeeping(
   state.inFlightRefetch = undefined;
   state.authoritativeCommit = undefined;
   state.lastUserSuccessCount = query.state.dataUpdateCount;
-  // TanStack's refetch read every loaded page again; a next page only added one.
-  if (!(query.state.fetchMeta as { fetchMore?: unknown } | null | undefined)?.fetchMore) state.olderUnchecked = false;
 }
 
 function handleCacheUpdate(
@@ -378,6 +384,10 @@ function handleCacheUpdate(
   if (action.type !== "success") return;
   pruneStaleSeenIndex(state, query.state.data);
   syncCommitBookkeeping(query, state, action.manual);
+  // TanStack's refetch read every loaded page again; a next page only added one.
+  if (state && !action.manual && !(query.state.fetchMeta as { fetchMore?: unknown } | null | undefined)?.fetchMore) {
+    setOlderUnchecked(qc, query.queryHash, query, false);
+  }
   const resyncPending = isResyncPending(query);
   const replacementPending = isReplacementPending(query);
   if (replacementPending || resyncPending) {
