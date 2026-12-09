@@ -14,14 +14,13 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | 4. IP range deltas | JSON lines against binary | **Settled**: codec 2 (#69) wins on wire, decode time and allocations. |
 | 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. Physical writes, journal included, and fixed partitions: open. |
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
-| 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
+| 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded; batches settled (#119).** Every real, unpadded config plans as one batch at 64, 128 and 384 MiB, so `BATCH_RESERVE` never binds there. The revert from a cold store: closed without a measurement. |
 | 7. `status.activations` | the counts §9 item 3 reads | **Plumbing covered; narrowing closed**: the counters that fired work, and tests cover the plumbing of the ones that didn't, so the scripted boot isn't needed. Which taints to narrow would need deployed edges, and Picket won't have any: closed without a measurement. |
 | 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query timed out or got the wrong response code (answers weren't compared). The comparison with `d309166` is closed unmeasured, as is a real in-window p99 (a window holds too few queries for one). `BATCH_RESERVE`: it doesn't cover RSS and isn't meant to; the budget counts accounted memory (#88). |
 | 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Settled on the supported Cortex-A73 gateway.** Front coding adds about 5 µs of CPU per end-to-end cold hit. |
 
-#29 stays open for item 2's physical writes and fixed partitions, and item 6 on real configs and a
-cold store. "What would settle the rest", at the end, lists the
-method each needs. Decision record 0190 records the settled outcomes.
+#29 stays open for item 2's physical writes and fixed partitions. "What would settle the rest", at
+the end, lists the method each needs. Decision record 0190 records the settled outcomes.
 
 ## The runs
 
@@ -356,6 +355,40 @@ with companion bundles to force several batches, and `BATCH_RESERVE` is 2% of th
 step into a batch, and the 35 batches against 7 for the HaGeZi base replacement are that padding.
 No unpadded large-budget case ran, so how many batches a real config takes there isn't measured.
 
+### Real configs (#119)
+
+`unpadded_batch_counts` in `edge_heap_measure.rs` plans real configs with the edge's own planner
+(`plan_object`), with no padding, at 64, 128 and 384 MiB. Bundles use production's defaults
+(`max_shard_keys` 1,000,000, no hot/cold tiering): HaGeZi Ultimate (282,351 keys, 3.5 MB
+accounted), the AdGuard DNS filter (198,863 keys, 8.2 MB) and HaGeZi TIF (879,749 keys, 10.5 MB).
+The planner's output is deterministic; the figures are from a hosted `ubuntu-26.04` run of harness
+commit `f0f5d661` in [`results/2026-12-09-119`](results/2026-12-09-119/) (its log, and the records
+extracted from it), identical to a local run.
+
+| config | update | batches | planned peak B | largest rise B |
+|---|---|---:|---:|---:|
+| HaGeZi Ultimate | delta | 1 | 4,111,789 | 629,192 |
+| HaGeZi Ultimate | base | 1 | 7,294,121 | 3,811,524 |
+| AdGuard | delta | 1 | 8,506,393 | 289,237 |
+| AdGuard | base | 1 | 11,339,166 | 3,122,010 |
+| HaGeZi changes; AdGuard, TIF unchanged | delta | 1 | 22,797,952 | 629,192 |
+| HaGeZi changes; AdGuard, TIF unchanged | base | 1 | 25,980,284 | 3,811,524 |
+| HaGeZi and AdGuard change; TIF unchanged | delta | 1 | 22,853,340 | 684,580 |
+| HaGeZi and AdGuard change; TIF unchanged | base | 1 | 28,868,445 | 6,699,685 |
+
+Every case is the same at all three budgets: everything fits at once (one batch, no layer or
+union), the outcome is normal, and no step is taken without revert headroom. Re-cutting the steps
+with no reserve gives the same single batch. The tightest case, both lists replaced at 64 MiB,
+leaves 38,240,419 B free at its peak against a 1,342,177 B reserve. So on a real config the batch
+plan and `BATCH_RESERVE` change nothing, and nothing here asks the planner to change. These are
+the planner's accounted peaks, not measured heap; how accounted memory relates to RSS is #88's.
+
+**The revert from a cold store: closed without a measurement.** What matters for correctness,
+that a revert republishes from the store and fetches no old object from core (old companion heads
+included, #117), is already checked. A cold page cache adds only disk reads, so it changes the
+revert's time and nothing else, and that time only means something on the gateway's flash, where
+no run is planned.
+
 ## Item 7 — the `status.activations` counts
 
 | | routine boot | injected-fault boot |
@@ -409,8 +442,6 @@ measured rich-rule CPU in context with paired A/B realistic activations; see dec
   `overrides.bin` too; use production's shard caps and tiering; replay at least 60 days so the
   16 MiB budget and the 30-day backstop both come into play. Compare front-coded with legacy, and
   exact with slot-only at 4 MiB a bundle. Fixed partitions get their answer from that run (#118).
-- **The revert from a cold store**, and batch counts and per-batch peaks on unpadded configs at 64,
-  128 and 384 MiB (#119).
 
 **Harness defects (fixed for the next campaign; #117).** The gateway run above fixed the hosted cold
 probe's tick clock and residency checks (#108). Every remaining harness defect found in the hosted
@@ -623,6 +654,5 @@ predate these fixes):
   (including any unrelated host traffic); operators running the UniFi hardware campaign must keep
   mount topology and unrelated host disk activity stable throughout the measurement window.
 
-The harness changes #118 and #119 need (block-device physical writes under production shard caps
-and 60+ days of history; unpadded configs and cold-store reverts) remain separate work for those
-issues.
+The harness change #118 needs (block-device physical writes under production shard caps and 60+
+days of history) remains separate work for that issue.

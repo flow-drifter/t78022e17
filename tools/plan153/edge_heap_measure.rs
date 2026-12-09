@@ -839,6 +839,202 @@ fn tune_tight_scenario(
     (budget_mib, out_comps, plan)
 }
 
+/// One bundle of a real config: its name, its old version (`None`: the config adds it), and its
+/// new version (`None`: unchanged).
+struct ConfigBundle<'a> {
+    name: &'a str,
+    old: &'a BuiltBundle,
+    new: Option<(&'a Head, &'a Store)>,
+}
+
+/// Plans a whole real config's update, as the edge would, with nothing added to it.
+fn plan_config(bundles: &[ConfigBundle<'_>], budget_mib: u32) -> ObjectPlan {
+    let mut active: HashMap<Arc<str>, Arc<Bundle>> = HashMap::new();
+    let mut heads: HashMap<String, Head> = HashMap::new();
+    let mut old_bundles = BTreeMap::new();
+    let mut new_bundles = BTreeMap::new();
+    for b in bundles {
+        let (old_id, old_loaded) = load_mem_bundle(&b.old.head, &b.old.blobs);
+        active.insert(Arc::from(b.name), old_loaded);
+        heads.insert(old_id.clone(), b.old.head.clone());
+        old_bundles.insert(b.name.to_owned(), old_id.clone());
+        let new_id = match b.new {
+            Some((h, _)) => {
+                let id = picket_api::ids::object_id(&h.to_bytes());
+                heads.insert(id.clone(), h.clone());
+                id
+            }
+            None => old_id,
+        };
+        new_bundles.insert(b.name.to_owned(), new_id);
+    }
+    let target = ActivationTarget {
+        object_id: "plan-check".into(),
+        config_version: "v1".into(),
+        config_hash: "h1".into(),
+        config: Arc::new(desired_for(budget_mib, new_bundles)),
+        config_changed: false,
+        from_disk: false,
+        attempt_id: None,
+        cautious: false,
+    };
+    let old_des = desired_for(budget_mib, old_bundles);
+    let pinned = HashMap::new();
+    plan_object(&Start {
+        target: &target,
+        old: Some(&old_des),
+        active: &active,
+        heads: &heads,
+        sets: &BTreeMap::new(),
+        set_heads: &BTreeMap::new(),
+        cold_ok: true,
+        outside: 0,
+        waitable: 0,
+        pinned: &pinned,
+        leftover: false,
+        step_by_step: false,
+        split_staged: false,
+    })
+}
+
+/// #119: batch counts and planned per-batch peaks of real, unpadded configs at 64, 128 and
+/// 384 MiB, and whether `BATCH_RESERVE` changes them. The planner alone decides the batches, so
+/// this plans without running an edge. Bundles are built with production's defaults
+/// (`max_shard_keys` 1,000,000, no hot/cold tiering).
+#[test]
+fn unpadded_batch_counts() {
+    const PROD_MAX_SHARD_KEYS: u64 = 1_000_000;
+    let dir = feeds_dir();
+    let psl = PublicSuffixList::parse(&std::fs::read_to_string(psl_path()).unwrap());
+    let read = |f: &str| -> Vec<String> {
+        std::fs::read_to_string(dir.join(f))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let hagezi_old = read("old.txt");
+    let hagezi_new = read("new.txt");
+    let tif = read("tif.txt");
+    let adguard = read("adguard_filter.txt");
+    // One AdGuard revision is pinned; the next adds the same churn `verify_layers_batches_and_reserve` uses.
+    let mut adguard_v2 = adguard.clone();
+    adguard_v2.push("@@||extra-allow-v2.plan153.example^".to_owned());
+    adguard_v2.push("||extra-block-v2.plan153.example^".to_owned());
+    for k in 0..400u32 {
+        adguard_v2.push(format!("||adg-delta-churn-{k:04}.plan153.example^"));
+    }
+
+    // Each changing bundle: its old build, its next version as a delta, and as a base.
+    let versions = |name: &str, old: &[String], new: &[String]| {
+        let b1 = build_with_psl(name, old, Some(&psl), None, PROD_MAX_SHARD_KEYS);
+        let refs: Vec<&str> = new.iter().map(String::as_str).collect();
+        let (dh, ds, _, _) = incremental(&b1.head, &b1.blobs, &b1.hot_keys, &b1.cold_keys, &refs, None, 1);
+        let mut base = build_with_psl(name, new, Some(&psl), None, PROD_MAX_SHARD_KEYS);
+        picket_bundle::alloc::rehint(&mut base.head, &|id| base.blobs.get(id).cloned()).unwrap();
+        (b1, (dh, ds), base)
+    };
+    let (hg1, hg_delta, hg_base) = versions("hagezi_ultimate", &hagezi_old, &hagezi_new);
+    let (adg1, adg_delta, adg_base) = versions("adguard_dns", &adguard, &adguard_v2);
+    let tif1 = build_with_psl("hagezi_tif", &tif, Some(&psl), None, PROD_MAX_SHARD_KEYS);
+
+    for b in [&hg1, &adg1, &tif1] {
+        let (_, l) = load_mem_bundle(&b.head, &b.blobs);
+        println!(
+            "PLAN153_119_BUNDLE {}",
+            json!({"bundle": b.head.bundle, "keys": b.hot_keys.len() + b.cold_keys.len(),
+                   "memory_usage": l.memory_usage()})
+        );
+    }
+
+    for mode in ["delta", "base"] {
+        let (hg_new, adg_new) = if mode == "delta" {
+            ((&hg_delta.0, &hg_delta.1), (&adg_delta.0, &adg_delta.1))
+        } else {
+            ((&hg_base.head, &hg_base.blobs), (&adg_base.head, &adg_base.blobs))
+        };
+        let hg = |new| ConfigBundle {
+            name: "hagezi_ultimate",
+            old: &hg1,
+            new,
+        };
+        let adg = |new| ConfigBundle {
+            name: "adguard_dns",
+            old: &adg1,
+            new,
+        };
+        let tifb = || ConfigBundle {
+            name: "hagezi_tif",
+            old: &tif1,
+            new: None,
+        };
+        let configs: [(&str, Vec<ConfigBundle<'_>>); 4] = [
+            ("hagezi_ultimate", vec![hg(Some(hg_new))]),
+            ("adguard_dns", vec![adg(Some(adg_new))]),
+            (
+                "hagezi_ultimate_changes+adguard+tif",
+                vec![hg(Some(hg_new)), adg(None), tifb()],
+            ),
+            (
+                "hagezi_ultimate_and_adguard_change+tif",
+                vec![hg(Some(hg_new)), adg(Some(adg_new)), tifb()],
+            ),
+        ];
+        for (config, bundles) in &configs {
+            for budget_mib in [64u32, 128, 384] {
+                let p = plan_config(bundles, budget_mib);
+                // The same steps cut with no reserve: the batches `BATCH_RESERVE` costs.
+                let no_reserve = if p.all_at_once {
+                    p.batches.len()
+                } else {
+                    picket_edge::bundles::plan::batch::batches(p.start, &p.steps, p.budget, 0, &p.detach)
+                        .len()
+                };
+                let max_peak = p.batches.iter().map(|b| b.peak).max().unwrap_or(p.start);
+                let max_rise = p
+                    .batches
+                    .iter()
+                    .map(|b| b.peak.saturating_sub(b.start))
+                    .max()
+                    .unwrap_or(0);
+                let outcome = match &p.outcome {
+                    PlanOutcome::Normal => "normal".to_owned(),
+                    PlanOutcome::Degraded(_) => "degraded".to_owned(),
+                    PlanOutcome::Wait { reason, .. } => format!("wait: {reason}"),
+                    PlanOutcome::Refused(r) => format!("refused: {}", r.reason),
+                };
+                println!(
+                    "PLAN153_119_PLAN {}",
+                    json!({
+                        "config": config,
+                        "mode": mode,
+                        "budget_mib": budget_mib,
+                        "outcome": outcome,
+                        // The variant only: a layer's debug form names every overrides blob.
+                        "modes": p.modes.iter().map(|(k, v)| {
+                            let d = format!("{v:?}");
+                            (k.clone(), d.split('(').next().unwrap_or_default().to_owned())
+                        }).collect::<BTreeMap<_, _>>(),
+                        "all_at_once": p.all_at_once,
+                        "steps": p.steps.len(),
+                        "batches": p.batches.len(),
+                        "batches_without_reserve": no_reserve,
+                        "steps_per_batch": p.batches.iter().map(|b| b.steps.len()).collect::<Vec<_>>(),
+                        "start": p.start,
+                        "steady": p.steady,
+                        "budget": p.budget,
+                        "reserve": p.reserve,
+                        "max_batch_peak": max_peak,
+                        "max_batch_rise": max_rise,
+                        "headroom_at_peak": p.budget.saturating_sub(max_peak),
+                        "revert_headroom": p.revert_headroom().len(),
+                    })
+                );
+            }
+        }
+    }
+}
+
 fn pick_revert_fail_blob(
     label: &str,
     plan: &ObjectPlan,

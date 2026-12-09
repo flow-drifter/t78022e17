@@ -140,9 +140,12 @@ activation deltas including blob fetch, verification, storage and shard rebindin
 `+0.47–8.72 ms` on HaGeZi workloads and `+2.43–4.42 ms` on tiny standalone 10k-only bundles
 (`5.97–8.13 ms` total activation, where standalone warm parse is an estimated `~15%`).
 
-#29 stays open for physical writes with the journal and fixed partitions, and for batch counts,
-per-batch peaks and the revert on real configs and a cold store (the campaign padded every case and
-reverted from a warm one). The `status.activations` counters the campaign's boots never fired are
+#29 stays open for physical writes with the journal and fixed partitions. On real, unpadded
+configs (HaGeZi Ultimate, the AdGuard DNS filter and HaGeZi TIF, alone and together), every update
+plans as one batch at 64, 128 and 384 MiB, peaking at 29 MB planned, so `BATCH_RESERVE` never binds
+and the batch plan needs no change (#119, [§7 item 6](../../tools/plan153/section7.md)). The revert
+from a cold store is closed without a measurement: the revert is already checked to fetch nothing
+from core, and a cold cache changes only its time, which matters only on gateway flash. The `status.activations` counters the campaign's boots never fired are
 covered by tests instead ([§7 item 7](../../tools/plan153/section7.md)). #88 settled what the budget
 counts: accounted memory, not RSS (`BATCH_RESERVE` was never meant to cover allocator retention;
 `docs/edge-activation.md`). #68 has landed.
