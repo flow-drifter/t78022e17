@@ -1944,6 +1944,82 @@ async fn bundle_routes() {
     assert_eq!(st, reqwest::StatusCode::NOT_FOUND);
 }
 
+/// Explaining an address (#143, item 94): the rules keyed at its text labels count beside its IP
+/// rules, as they do on the edge (`lookup_ip`) and in the reference matcher (`match_ip`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_matches_an_address_by_its_text_too() {
+    let c = core().await;
+    manual_feed(&c, "xf", json!({})).await;
+    manual_feed(&c, "xh", json!({"format": "hosts"})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "xb",
+        json!({"id": "xb", "name": "xb", "feeds": [{"feed": "xf"}, {"feed": "xh"}]}),
+    )
+    .await;
+    save(&c, "xf", "||3.2.1^\n").await;
+    save(&c, "xh", "192.0.2.1 5.6.7.8\n").await;
+    let head = build(&c, "xb").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    let reference = reference(&c, "xb").await;
+    for (addr, rule) in [("4.3.2.1", "||3.2.1^"), ("5.6.7.8", "192.0.2.1 5.6.7.8")] {
+        let q = Q::ip(addr);
+        let want = decide_ref(&reference, &q);
+        assert_eq!(decide(&b, &pages, &q), want, "{addr}: the edge");
+        assert_ne!(want, "none", "{addr}");
+        let (_, e) = get(&c, &format!("/bundles/xb/explain?name={addr}")).await;
+        assert_ne!(e["outcome"], "none", "{addr}: {e}");
+        assert_eq!(e["matches"][0]["rule"], rule, "{addr}: {e}");
+    }
+}
+
+/// Short-pattern rewrites (#143, item 75): rewrites under patterns whose shortcut urlfilter
+/// doesn't index, one of them a second rule with the same pattern (filed once), decide on the
+/// published bundle as the reference matcher does, and the head's answer fields equal the
+/// reference compile's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_pattern_rewrites_follow_the_reference() {
+    let c = core().await;
+    manual_feed(&c, "sf", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "sb",
+        json!({"id": "sb", "name": "sb", "feeds": [{"feed": "sf"}]}),
+    )
+    .await;
+    save(
+        &c,
+        "sf",
+        "||ab*^$dnsrewrite=NOERROR;CNAME;aaaa.example,dnstype=AAAA\n\
+         ||pad.example^\n\
+         ||ab*^$dnsrewrite=NOERROR;CNAME;dup.example\n\
+         ||a*^$dnsrewrite=NOERROR;CNAME;later.example\n\
+         ||abc.example^$dnsrewrite=NOERROR;CNAME;indexed.example\n",
+    )
+    .await;
+    let head = build(&c, "sb").await.unwrap();
+    let (b, pages, h) = load(&c, &head);
+    let (_, st) = get(&c, "/bundles/sb/status").await;
+    assert_eq!(st["stats"]["exact_rewrite_order"], true, "{st}");
+    let reference = reference(&c, "sb").await;
+    let aaaa = |n: &str| Q {
+        qtype: 28,
+        ..Q::name(n)
+    };
+    for (q, want) in [
+        (Q::name("abx.example"), "rewrite cname dup.example"),
+        (aaaa("abx.example"), "rewrite cname aaaa.example"),
+        (Q::name("ax.example"), "rewrite cname later.example"),
+        (Q::name("abc.example"), "rewrite cname indexed.example"),
+    ] {
+        assert_eq!(decide_ref(&reference, &q), want, "{q:?}: the reference");
+        assert_eq!(decide(&b, &pages, &q), want, "{q:?}: the published bundle");
+    }
+    assert_eq!(layer_fields(&h), layer_fields(&reference_head(&c, "sb").await));
+}
+
 /// Hot and cold parts (build-and-test.md §5; bundles.md §1 Tiers, §2 Tiering): an
 /// auto feed's keys all start hot; the build that pushes the hot part past
 /// `hot_max_mib` re-ranks, and the keys ranking within it stay hot while the rest move cold (both

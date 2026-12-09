@@ -1566,7 +1566,7 @@ pub fn gather(
 
 /// The keys a value is looked up at: each suffix of the name, or of an address's text labels
 /// (reversed, lowercase), up to the first label with a dot.
-fn value_keys(value: &Value) -> Vec<String> {
+pub(crate) fn value_keys(value: &Value) -> Vec<String> {
     let labels: Vec<Vec<u8>> = match value {
         Value::Name(l) => l.clone(),
         Value::Ip(ip) => {

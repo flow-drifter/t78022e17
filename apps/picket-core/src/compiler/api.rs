@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use super::source::View;
 use super::spec::{self, Spec};
 use crate::entries::{Entries, EntrySource, HEAD};
+use crate::logs::replay::Value;
 use crate::scheduler::Priority;
 use crate::state::SharedState;
 use crate::web::api::{Page, PageQuery, decode_cursor, encode_cursor};
@@ -793,22 +794,24 @@ async fn explain(
             let view = View::new(&entries, &spec, &runs);
             let mut bad = 0u64;
             let mut rows: Vec<super::source::Row> = Vec::new();
-            if ip.is_none() {
-                let rn = picket_rules::OwnedName::from_dotted(&name);
-                let labels: Vec<String> = rn
-                    .as_labels()
-                    .iter()
-                    .map(|l| String::from_utf8_lossy(l).into_owned())
-                    .collect();
-                // Keys at each suffix of the name, whole wire labels (rules.md §3).
-                for i in 0..labels.len() {
-                    let suffix: Vec<&str> = labels[i..].iter().rev().map(String::as_str).collect();
-                    if suffix.iter().any(|l| l.contains('.')) {
-                        continue;
-                    }
-                    rows.extend(view.key_rules(c, &suffix.join("."), &mut bad)?);
-                }
-            } else if let Ok(ips) = view.ip_rules(c, EXPLAIN_MAX_RULES, &mut bad)? {
+            // Keys at each suffix of the name, whole wire labels (rules.md §3), or of an address's
+            // text labels, beside its IP rules (rules.md §6), as the edge and replay match it.
+            let value = match ip {
+                Some(ip) => Value::Ip(ip),
+                None => Value::Name(
+                    picket_rules::OwnedName::from_dotted(&name)
+                        .as_labels()
+                        .iter()
+                        .map(|l| l.to_vec())
+                        .collect(),
+                ),
+            };
+            for key in crate::logs::replay::value_keys(&value) {
+                rows.extend(view.key_rules(c, &key, &mut bad)?);
+            }
+            if ip.is_some()
+                && let Ok(ips) = view.ip_rules(c, EXPLAIN_MAX_RULES, &mut bad)?
+            {
                 rows.extend(ips);
             }
             if let Ok(p) = view.patterns(c, EXPLAIN_MAX_RULES, &mut bad)? {
