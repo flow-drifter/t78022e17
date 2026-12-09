@@ -1235,6 +1235,11 @@ async fn configure(inst: &Instance) -> Result<()> {
         // measure REFUSED answers. 100,000 is current core's maximum and stays above
         // the generated rate; the results still report refusals if it ever binds (README).
         let mut edge = a.get(&format!("/edges/{}", e.id)).await?;
+        // The read view adds `listeners` and `status`, which a write refuses.
+        if let Some(view) = edge.as_object_mut() {
+            view.remove("listeners");
+            view.remove("status");
+        }
         edge["limits"]["client_qps"] = json!(100_000);
         a.send(reqwest::Method::PUT, &format!("/edges/{}", e.id), &edge)
             .await?;
