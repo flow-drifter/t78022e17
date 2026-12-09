@@ -1541,9 +1541,9 @@ impl CryptoMemo {
             })
     }
 
-    /// Keeps a verdict a validation found.
+    /// Keeps a verdict a validation found, unless it can't be reused (its chain cell is empty).
     pub fn put(&self, answer_id: &str, v: &Verdict) {
-        if v.retry() || v.unreachable {
+        if v.retry() || v.unreachable || v.chain_cell.0 >= v.chain_cell.1 {
             return;
         }
         let Ok(mut g) = self.inner.lock() else { return };
