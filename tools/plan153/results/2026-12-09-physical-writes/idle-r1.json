@@ -1,0 +1,9 @@
+{
+  "measurement": "physical_writes",
+  "config": {
+    "tier": "idle"
+  },
+  "name": "idle",
+  "repeat": 1,
+  "dev_write_bytes_total": 12288
+}

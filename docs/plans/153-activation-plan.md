@@ -1276,7 +1276,7 @@ binary rich rules are deferred (§6.2).
 | Binary rich rules | **Keep current** (`rich.json` and the charged deserializer); defer | No comparison exists. Rich sets hold custom and modifier rules: small, but with a large format surface and parity risk. §7 item 5 would decide. |
 | FST validator | **Keep current** | The node-once validator took 40.9 s / 490 MiB, against 5.2 s / 137 MiB for the current one, at 13.9M keys locally; cloud 19.9 s / 491 MiB against 2.8 s / 138 MiB (evidence `components.csv`, `dag` against `fst`). |
 | Exact overlays | **Adopt** | §2 |
-| Fixed partitions, retiring overlays, whole-base replacement by default | Defer | No churn measurement supports them; the evidence and the owner's recommendation agree. |
+| Fixed partitions, retiring overlays, whole-base replacement by default | Reject | Measured against churn: each writes several times what incremental overlays at `max_shard_keys` do (decision record 0190, #118). |
 
 
 <!-- split -->
