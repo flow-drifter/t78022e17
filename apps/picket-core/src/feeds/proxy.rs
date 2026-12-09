@@ -6,16 +6,15 @@
 use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
-use picket_proxy::Credentials;
 use rusqlite::OptionalExtension;
 
 use super::{Feeds, sqs::PollOwner};
 use crate::config::ConfigStore;
-use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol};
+use crate::config::model::ProxyDef;
 use crate::config::trust::Roots;
 use crate::error::CoreError;
 use crate::modules::download::client::{
-    Http, HttpError, HttpOptions, HttpRoute, ProxyTrust, ProxyWatch, RouteGuard, Socks5,
+    Http, HttpError, HttpOptions, HttpRoute, ProxyTrust, ProxyWatch, RouteGuard,
 };
 use crate::settings::ResolverGroup;
 use crate::state::SharedState;
@@ -213,44 +212,7 @@ pub(crate) async fn resolve_proxy(
     } else {
         None
     };
-    let basic = credentials.clone().and_then(Credentials::basic);
-    match proxy.protocol {
-        ProxyProtocol::Socks5 => Ok(HttpRoute::Socks5(Socks5::new(proxy.address, basic)?)),
-        ProxyProtocol::Http | ProxyProtocol::Https => HttpRoute::connect_proxy(
-            proxy.address,
-            proxy.protocol == ProxyProtocol::Https,
-            proxy.tls_server_name.as_deref(),
-            basic,
-        )?
-        // Only the proxy's own certificate: destinations keep the provider's roots.
-        .with_proxy_trust_store(proxy_trust_store),
-        ProxyProtocol::MtlsTunnel => {
-            let (
-                Some(ProxyAuth::ClientCertificate {
-                    client_certificate, ..
-                }),
-                Some(Credentials::ClientKey(key)),
-            ) = (&proxy.authentication, credentials)
-            else {
-                bail!("an mTLS relay needs its client certificate and key");
-            };
-            // The relay's own certificate, checked against its trust store (the public roots
-            // without one); destinations keep the provider's roots inside its tunnel.
-            let roots = crate::modules::download::client::store_roots(
-                proxy_trust_store.as_ref().map(|t| t.pem.as_str()),
-                proxy_trust_store.as_ref().is_some_and(|t| t.mozilla_roots),
-                &[],
-                "the proxy's trust store",
-            )?;
-            Ok(HttpRoute::Relay(picket_proxy::MtlsTunnel::new(
-                proxy.address,
-                proxy.tls_server_name.as_deref(),
-                roots,
-                client_certificate,
-                &key,
-            )?))
-        }
-    }
+    crate::config::routes::http_route(proxy, credentials, proxy_trust_store)
 }
 
 /// A provider's download pool, for the route it was built for.

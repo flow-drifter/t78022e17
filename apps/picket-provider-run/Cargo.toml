@@ -1,0 +1,46 @@
+[package]
+name = "picket-provider-run"
+description = "Runs one download or lookup module on its own, and keeps what a download module collects in SQLite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "picket-provider-run"
+path = "src/main.rs"
+
+[dependencies]
+# The host's services, as core runs a module (#324): its module catalogues, proxy definitions and
+# routes, trust stores, lookup clients and file-export comment markers.
+picket-core.workspace = true
+picket-api.workspace = true
+picket-download.workspace = true
+picket-lookup.workspace = true
+picket-proxy.workspace = true
+picket-provider-sdk.workspace = true
+# which lines of a list are comments, and its `picket-first-seen` directives
+picket-rules.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+picket-download = { workspace = true, features = ["testkit"] }
+picket-provider-sdk = { workspace = true, features = ["testkit"] }
+# the reference modules a module author starts from (fixtures/provider-workspace), run here as
+# an author's runner would
+reference-download = { path = "../../fixtures/provider-workspace/reference-download" }
+reference-lookup = { path = "../../fixtures/provider-workspace/reference-lookup" }
+tempfile.workspace = true

@@ -749,6 +749,50 @@ async fn merging_into_an_aggregate_provider_feed() {
     );
 }
 
+/// #324: `picket-provider-run export`'s file (the runner's test writes the same) merged into an
+/// `aggregate` provider feed gives its entries the runner's first-seen dates. An imported entry
+/// the next download doesn't list stays open (dropped, for the feed's `expire_after`): the
+/// runner's `--seen-since` leaves out lines its provider stopped listing long ago.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_run_export_dates_an_aggregate_feed() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("both.example\nlive.example\n")).await;
+    let c = core_with(Some(&srv)).await;
+    create_feed(
+        &c,
+        json!({"id": "agg", "name": "Agg", "provider": "http", "provider_config": {"url": format!("https://{HOST}/agg.txt")},
+               "format": "plain", "modes": {"dns": {"mode": "aggregate"}}}),
+    )
+    .await;
+    runs_done(&c, "agg", 1).await;
+    let file = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/provider-run/export.txt"
+    ))
+    .unwrap();
+    let (st, v) = import(&c, "/feeds/agg/import?mode=merge", file).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    runs_done(&c, "agg", 2).await;
+    let dates = |c: &Core| -> Vec<(String, String)> {
+        entries(c, "agg")
+            .into_iter()
+            .map(|(_, raw, first)| (raw, first))
+            .collect()
+    };
+    let imported = dates(&c);
+    assert_eq!(
+        imported,
+        [
+            ("both.example".into(), "2021-06-01T00:00:00.000000Z".into()),
+            ("live.example".into(), imported[1].1.clone()),
+            ("new.example".into(), "2023-01-01T00:00:00.000000Z".into()),
+            ("old.example".into(), "2022-03-01T00:00:00.000000Z".into()),
+        ],
+        "the earliest date wins over the feed's own download"
+    );
+    common::feeds::check_now(&c, "agg").await;
+    assert_eq!(dates(&c), imported, "not listed by the next download, still open");
+}
+
 /// Blocks the heavy lane with a job waiting on the returned gate, and fills its queue (`fill`).
 async fn block_heavy_lane_with(c: &Core, fill: bool) -> std::sync::Arc<tokio::sync::Notify> {
     use picket_core::scheduler::{HeavyLane, Priority};

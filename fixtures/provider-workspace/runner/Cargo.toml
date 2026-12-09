@@ -1,0 +1,15 @@
+[package]
+name = "consumer-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "picket-provider-run"
+path = "src/main.rs"
+
+[dependencies]
+picket-core = { path = "../../../apps/picket-core" }
+picket-provider-run = { path = "../../../apps/picket-provider-run" }
+reference-lookup = { path = "../reference-lookup" }
+reference-download = { path = "../reference-download" }

@@ -1,0 +1,218 @@
+# picket-provider-run
+
+Runs one download or lookup module on its own, outside Picket: once from the command line, or
+on a schedule in a container. For a download module it keeps every line the provider ever listed,
+with the date it was first seen, in a SQLite file. That history can later be imported into a
+Picket feed.
+
+Use it to develop a module against the real provider, or to start collecting a provider's
+history before Picket runs (Picket's `aggregate` mode keeps first-seen dates only from the day a
+feed is added, and Picket drops removed entries and old downloads after a few days).
+
+A module runs here as it runs in core, on core's own code: its config is checked and normalized
+as core does on save, its secrets are resolved and redacted as core does, its requests go through
+core's HTTP client (and a lookup module's DNS queries through core's DNS server client) on the
+route core would build for the configured proxy, checked against the same trust stores, with the
+same staging and size cap.
+
+## Your own module
+
+Your module crate depends only on `picket-provider-sdk` ([its README](../../crates/picket-provider-sdk/README.md)).
+To run it, add a binary crate that registers it, as a core build does, and calls
+`picket_provider_run::main_with_modules`:
+
+```rust
+use std::sync::Arc;
+fn main() -> Result<std::process::ExitCode, String> {
+    let mut modules = picket_core::modules::Catalogues::default();
+    Arc::make_mut(&mut modules.downloads).register(Arc::new(my_module::MyList))?;
+    Ok(picket_provider_run::main_with_modules(modules))
+}
+```
+
+with `picket-core` and `picket-provider-run` as dependencies from your Picket checkout (a Git
+submodule) or by Git at a pinned revision. `fixtures/provider-workspace/runner` is a complete
+example, with a lookup module too. The built-in modules stay registered.
+
+`picket-provider-run` alone (`cargo run -p picket-provider-run`) has the built-in modules.
+
+### An image with your module
+
+[`packaging/docker/provider-run/Dockerfile`](../../packaging/docker/provider-run/Dockerfile)
+builds the runner and puts it in a Debian image that runs as a non-root user (`picket`, UID 7444)
+with its data on the `/data` volume. From a Picket checkout:
+
+```sh
+docker build -f packaging/docker/provider-run/Dockerfile -t picket-provider-run .
+```
+
+For your runner, build from your repository's root (with Picket checked out in it) and name its
+manifest and binary:
+
+```sh
+docker build -f picket/packaging/docker/provider-run/Dockerfile \
+    --build-arg MANIFEST=runner/Cargo.toml --build-arg BIN=my-runner -t my-runner .
+```
+
+CI (`packages.yml`) builds the default image and keeps it as a workflow artifact
+(`docker load < picket-provider-run.tar.gz`). No image is pushed to a registry.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `check --module <id> --config cfg.json [--stage-dir <dir>]` | One download check. Prints the route, each file's outcome and version, and a changed file's staged path (left in `--stage-dir`, default the temporary directory), size and line count. Fails when a file's check failed. |
+| `collect --module <id> --config cfg.json --db x.sqlite [--every 1h]` | A check now, then one each `--every` after each check started (`90s`, `30m`, `1h`, `1d`; a server's cooldown or rate limit waits longer). Without `--every`, one check. Records every line in the database; prints each run. |
+| `import --db x.sqlite --file <name> --format <fmt> [--first-seen <date>] <path>` | Loads an existing list into the database. |
+| `export --db x.sqlite --file <name> [--since <date>] [--until <date>] [--seen-since <date>]` | Writes a file Picket's feed import takes, to standard output. |
+| `lookup --module <id> --config cfg.json [--timeout 10s] <name>...` | Looks each name up and prints its verdict, its detail and how long it took. Fails when a lookup failed. |
+| `selftest --module <id> --config cfg.json [--timeout 10s]` | Runs the module's self-test once. Fails on a wrong verdict or a failed call. |
+
+Dates are a day (`2021-06-01`, midnight UTC) or RFC 3339. Errors go to standard error and the
+exit status isn't zero. `collect` records a failed check in the `runs` table and carries on: its
+exit status says only whether it could run (the config, the secrets, the database), so a script
+reads the outcome from its output or the `runs` table. `PICKET_PROVIDER_RUN_LOG` sets the log filter (default `warn`).
+
+`SIGINT` and `SIGTERM` stop a check under way and `collect`'s schedule.
+
+## cfg.json
+
+```json
+{
+  "provider": "example",
+  "config": {"url": "https://lists.example/domains.txt", "headers": {"Authorization": "${secret:api_key}"}},
+  "files": [{"file": "response", "format": "plain"}],
+  "trust_store": "corp",
+  "proxy": {"id": "corp-proxy", "name": "Corp proxy", "protocol": "socks5", "address": "192.0.2.10:1080",
+            "authentication": {"username": "picket", "password_secret": "${secret:proxy_password}"}},
+  "trust_stores": [{"id": "corp", "name": "Corp CA", "pem": "-----BEGIN CERTIFICATE-----\n…", "mozilla_roots": true}],
+  "max_download_mib": 256
+}
+```
+
+- `config`: the module's config, as a provider's `config` in core.
+- `provider`: the provider's id; it names staged files. Default: the module's id.
+- `files` (download modules): the files to check, each with the feed format it is read as
+  (`adblock`, `hosts`, `plain`, `suricata`; default the module's default). Default: the module's
+  one file (`http`'s `response`), or its default files.
+- `trust_store`: a trust store the provider's servers are checked against, by id, as a provider's
+  `trust_store` in core. Default: Mozilla's roots.
+- `proxy`: a proxy as in core's configuration (`id`, `name`, `protocol`, a numeric `address`,
+  `tls_server_name`, `authentication`, and `trust_store` for an HTTPS proxy's own certificate).
+- `trust_stores`: trust stores as in core's configuration.
+- `max_download_mib`: the download size cap, as core's `feeds.max_download_mib`.
+
+## Proxies
+
+With a `proxy`, the module's requests go through it (SOCKS5, HTTP CONNECT, HTTPS or an mTLS
+relay) and nothing goes direct. A lookup module's DNS queries go through it too: `dot` and `doh`
+servers are reached through a tunnel to their address, and a plain `udp` or `tcp` server fails.
+
+A SOCKS5 or plain HTTP proxy gets its username and password in clear, before any TLS: use one
+with credentials only over a link you trust, or an `https` proxy (its own certificate checked
+against the proxy's `trust_store`), as in core (decision record 0210).
+
+`check`, `lookup` and `selftest` print the route first, and each `collect` run names it (the
+`runs` table keeps it too):
+
+```text
+route: direct
+route: socks5 192.0.2.10:1080 (proxy corp-proxy)
+```
+
+So a deployment behind a proxy can be checked from the output.
+
+### The Compose proxy test
+
+[`packaging/docker/provider-run/compose.proxy-test.yml`](../../packaging/docker/provider-run/compose.proxy-test.yml)
+puts the runner on a network with no way out but an HTTP CONNECT proxy and a SOCKS5 proxy, in
+front of an HTTPS list server. `proxy-test.sh <image>` runs `check` through each proxy, and once
+without one, which must fail; CI runs it on the image it builds.
+
+To try the image behind a real proxy, point a `cfg.json`'s `proxy` at it and run `check` where
+the runner can reach the proxy, then read the route in the output. The Compose file's `runner`
+is on the internal `inside` network only, so outside the test use a plain `docker run` on a
+network that reaches the proxy:
+
+```sh
+docker run --rm --network <proxy-network> -v "$PWD/cfg.json:/data/cfg.json:ro" \
+  picket-provider-run check --module http --config /data/cfg.json
+```
+
+## Secrets
+
+`cfg.json` holds only `${secret:name}` references, in the module's config and the proxy's
+`authentication`. The runner reads each value from the environment variable
+`PICKET_SECRET_<NAME>` (the name upper-cased, every character but a letter or a digit as `_`:
+`${secret:api_key}` is `PICKET_SECRET_API_KEY`), or from the file `PICKET_SECRET_<NAME>_FILE`
+names (one trailing line break dropped), for Docker or Compose secrets under `/run/secrets/`:
+
+```yaml
+services:
+  collect:
+    image: picket-provider-run
+    command: [collect, --module, http, --config, /data/cfg.json, --db, /data/example.sqlite, --every, 1h]
+    environment:
+      PICKET_SECRET_API_KEY_FILE: /run/secrets/api_key
+    secrets: [api_key]
+    volumes:
+      - provider-data:/data
+      - ./cfg.json:/data/cfg.json:ro
+secrets:
+  api_key:
+    file: ./api_key.txt
+volumes:
+  provider-data: {}
+```
+
+A reference without a value stops the runner at start-up with an error naming the reference,
+never a value. Values stay in memory: they are redacted from every message as core redacts them,
+and never written to the SQLite file, the output or an export.
+
+## The SQLite file
+
+Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (another is refused).
+
+- `records`: one row per distinct line per file: `file`, `line` (as listed, trimmed; blank and
+  comment lines aren't kept, nor an adblock list's rules inside `!#if` … `!#endif`, which
+  would lose their condition), `first_seen_at`, `last_seen_at`. A line keeps its first date across
+  restarts and across runs where it is missing and then comes back.
+- `runs`: one row per file per check: `started_at`, `finished_at`, `route`, `outcome`
+  (`changed`, `unchanged`, `missing`, `rate-limited`, `failed`), the source's `version`, `bytes`,
+  `lines` and the `error` text.
+- `files`: each file's `format`, the module's last run of it (`updated_at`, `version`, `state`),
+  so conditional requests carry on after a restart, and `seen_at`, when its current list was last
+  confirmed (its lines carry that `last_seen_at`; an import dates history and never changes it).
+- `provider`: the `module`, its `location` and its `state`. When the config points elsewhere (a
+  new location, as core starts a new epoch), the module's state and the files' last runs start
+  afresh; the records stay.
+
+Lines are kept raw: the runner doesn't parse rule types. Picket parses them when the export is
+imported, so there is one parser. A file's format only says which lines are comments, as Picket
+reads them (`!` for adblock; `#` for hosts and Suricata; `!`, `#` and `;` for plain).
+
+MISP warninglists aren't line-based: the runner refuses to collect, import or export them.
+
+## `import`
+
+Reads a plain list, a hosts file, an adblock list, or a Picket file export
+(`GET feeds/{id}/export?as=file`). A line takes the date of the `picket-first-seen` directive
+before it; a line without one takes `--first-seen`. There is no default date: a list with an
+undated line and no `--first-seen` is refused, and nothing is written, so history is never
+silently replaced with "today". The earliest date wins, so old snapshots load in any order.
+Future dates are clamped to now.
+
+## Importing the export into Picket
+
+`export` writes the lines in order of first sighting, each run of lines that share a date under a
+`<comment> picket-first-seen: <date>` directive, and `<comment> picket-first-seen: none` at the
+end. Send it to the feed's import (`POST feeds/{id}/import?mode=merge`, as `text/plain`). On a
+provider feed an import inserts or refreshes only the entries of the rule types the feed keeps
+in `aggregate` mode, the earliest first-seen date wins, and the other types are skipped and
+counted.
+
+- An import must fit the feed's download size cap: split a long history with `--since` and
+  `--until` (order doesn't matter, the earliest date wins).
+- An import closes nothing: an imported entry the feed's next download doesn't list stays open
+  for the feed's `expire_after`, counted from that download. `--seen-since` leaves out lines the
+  provider stopped listing long ago.

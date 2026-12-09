@@ -1,0 +1,6 @@
+# Build contexts at the repository root (packaging/docker/provider-run/Dockerfile): the sources,
+# without build output or dependencies.
+**/target
+**/node_modules
+ui/dist
+.git

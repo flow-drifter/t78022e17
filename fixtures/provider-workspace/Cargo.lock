@@ -841,6 +841,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "consumer-runner"
+version = "0.1.0"
+dependencies = [
+ "picket-core",
+ "picket-provider-run",
+ "reference-download",
+ "reference-lookup",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2458,6 +2468,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "picket-provider-run"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "futures-util",
+ "jiff",
+ "picket-api",
+ "picket-core",
+ "picket-download",
+ "picket-lookup",
+ "picket-provider-sdk",
+ "picket-proxy",
+ "picket-rules",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "picket-provider-sdk"
 version = "0.1.0"
 dependencies = [
@@ -2864,9 +2898,12 @@ dependencies = [
 name = "reference-lookup"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "http",
  "picket-provider-sdk",
  "schemars",
+ "serde",
  "serde_json",
  "tokio",
 ]

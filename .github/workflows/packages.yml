@@ -9,8 +9,9 @@ name: packages
 # patch version, with both edge releases signed by a key made for the run and compiled into every
 # binary: on a separate runner an enrolled edge filters DNS while core is updated with the edge
 # offline, through the operator's edge update, and while core is rolled back (E2). Every later job
-# checks the artifacts against A's manifest. A failure on main or on the weekly run opens an issue
-# (or comments on the open one), as fuzz.yml does.
+# checks the artifacts against A's manifest. The provider runner's image is built and tested behind
+# proxies on its own runner (#324). A failure on main or on the weekly run opens an issue (or
+# comments on the open one), as fuzz.yml does.
 on:
   push:
     branches:
@@ -312,9 +313,40 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
+  # #324: the provider runner's image, built from this commit with the built-in modules, and kept
+  # as an artifact (`docker save`; nothing is pushed). Its proxy test runs the image on a network
+  # whose only way out is a proxy container: `check` through an HTTP CONNECT and a SOCKS5 proxy,
+  # and without one, which must fail (packaging/docker/provider-run/proxy-test.sh).
+  provider-run:
+    name: Provider runner image and its proxy test
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker build -f packaging/docker/provider-run/Dockerfile -t picket-provider-run:ci .
+
+      - name: Proxy test (HTTP CONNECT, SOCKS5, and no proxy)
+        run: packaging/docker/provider-run/proxy-test.sh picket-provider-run:ci
+
+      - name: Save the image
+        run: docker save picket-provider-run:ci | gzip > "$RUNNER_TEMP/picket-provider-run.tar.gz"
+
+      - name: Upload the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: picket-provider-run-image
+          path: ${{ runner.temp }}/picket-provider-run.tar.gz
+          retention-days: 30
+          if-no-files-found: error
+
   report:
     name: Report a failure on main or the weekly run
-    needs: [assemble, core, edge, edge-arm64, transitions]
+    needs: [assemble, core, edge, edge-arm64, transitions, provider-run]
     if: failure() && (github.event_name == 'push' || github.event_name == 'schedule')
     runs-on: ubuntu-26.04
     timeout-minutes: 5
