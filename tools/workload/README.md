@@ -349,6 +349,22 @@ does not complete that deferred workload campaign.
 [Provisional standard comparison](results/8f60b8a/compare-78649da-8f60b8a.md) ·
 [Provisional fanout comparison](results/8f60b8a/fanout/compare-78649da-8f60b8a.md)
 
+### Post-restart core memory (#158)
+
+`measure-core-memory-158.yml` ran five standard and three fanout repeats per build, in ABBA
+order, on one GitHub-hosted `ubuntu-26.04` runner (4 × AMD EPYC 7763, 16 GiB, no cgroup
+limits), with a 30 s settled window after drain. From `e56249f` to `a31d8d9` the restarted
+core's `VmHWM` rose from 93.0 [92.6–94.6] to 118.2 [116.8–120.6] MiB (+27%), and its settled
+RSS rose by the same amount. RSS stays at the high-water mark through the window, so the
+increase persists. Of the +25.2 MiB of settled RSS, +21.0 MiB is anonymous (`anon_rw` +12.8,
+heap +9.9) and +3.6 MiB is `picket-core` text. The fanout profile, which doesn't restart core,
+rose by 7.3 MiB. Heaptrack shows the restarted core's heap steady at about 51 MiB through the
+window, but its allocation sites are hashed and only `a31d8d9` was profiled, so it doesn't
+name the code that holds the extra memory.
+[Report](results/core-memory-158/report.md) ·
+[Standard comparison](results/core-memory-158/standard/compare-e56249f-a31d8d9.md) ·
+[Fanout comparison](results/core-memory-158/fanout/compare-e56249f-a31d8d9.md)
+
 ## Budgets
 
 The budgets come from the five quiet `8559ef0` repeats. A build meets a budget when its median

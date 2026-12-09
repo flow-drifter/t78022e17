@@ -39,9 +39,6 @@ on:
         required: false
         default: "1"
         type: string
-  push:
-    branches:
-      - bench/core-post-restart-rss-158
 
 permissions:
   contents: read

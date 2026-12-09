@@ -1,0 +1,249 @@
+{
+  "meta": {
+    "harness": "picket-workload/5",
+    "harness_rev": "4b8114cb544a5a384ed077fb7ebc8244a9d85f91",
+    "generator": "picket-workload-feedgen/1",
+    "label": "e56249f",
+    "commit": "e56249f476dbdeef2f48ca0837654f18b6ca1645",
+    "build": "cargo build --release --locked",
+    "core": {
+      "path": "picket-core",
+      "sha256": "2b77ec9b1e2d60970554a98a7725af3ed32824da04daf301df28d742567d7c46",
+      "version": "picket-core 0.1.0",
+      "bytes": 291459168
+    },
+    "edge": {
+      "path": "picket-edge",
+      "sha256": "6c3b9a556b8e826be66b058dbb8a252cbfb97ceb6a1ae57f3c373cf0126cc8ea",
+      "version": "picket-edge 0.1.0",
+      "bytes": 123226728
+    },
+    "profile": {
+      "name": "fanout",
+      "hot_rules": 20000,
+      "cold_rules": 40000,
+      "allow_rules": 500,
+      "popular_names": 1000,
+      "churn_changes": 3,
+      "churn_rules": 200,
+      "clients": 16,
+      "rate_qps": 500.0,
+      "warmup_s": 2.0,
+      "steady_s": 8.0,
+      "restart": false,
+      "saturate_s": 5.0,
+      "saturate_concurrency": 32,
+      "upstream_ttl": 300,
+      "drain_quiet_s": 3.0,
+      "drain_max_s": 60.0,
+      "edges": 3,
+      "control_s": 3.0,
+      "tls_s": 0.0,
+      "tls_clients": 0,
+      "tls_rate_qps": 0.0,
+      "tls_reconnect_every": 0
+    },
+    "seed": 1,
+    "mix": {
+      "cold_block": 0.05,
+      "exception": 0.02,
+      "hot_block": 0.15,
+      "miss": 0.2,
+      "popular": 0.58,
+      "popular_zipf_s": 1.0,
+      "qtypes": [
+        [
+          1,
+          0.75
+        ],
+        [
+          28,
+          0.2
+        ],
+        [
+          65,
+          0.05
+        ]
+      ]
+    },
+    "inputs": [
+      {
+        "feed": "bench-hot",
+        "format": "adblock",
+        "rules": 20000,
+        "bytes": 357356,
+        "sha256": "1086c937c9ea75194701978548e05dfa0eb7831a806c93af488d456d0409e2b3"
+      },
+      {
+        "feed": "bench-cold",
+        "format": "plain",
+        "rules": 40000,
+        "bytes": 608369,
+        "sha256": "34c7be4fc3f4d2e9d8933d0d6f59492b24ecfdd5d8cec85469fd6131e814c9ed"
+      },
+      {
+        "feed": "bench-allow",
+        "format": "adblock",
+        "rules": 500,
+        "bytes": 10025,
+        "sha256": "3730959f61d4eaf46f54291153f3b83ce2395b5e38c55f1e45264b82098b9fe8"
+      }
+    ],
+    "machine": {
+      "arch": "x86_64",
+      "kernel": "7.0.0-1020-azure",
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpus": 4,
+      "mem_total_mib": 15983,
+      "cgroup_cpu_max": null,
+      "cgroup_memory_max": null
+    }
+  },
+  "runs": 3,
+  "contended": [],
+  "metrics": {
+    "run.core.hwm": {
+      "better": "lower",
+      "unit": "MiB",
+      "median": 97.367,
+      "min": 97.18,
+      "max": 98.531,
+      "spread_pct": 1.39,
+      "values": [
+        97.18,
+        98.531,
+        97.367
+      ]
+    },
+    "settle.core.hwm": {
+      "better": "lower",
+      "unit": "MiB",
+      "median": 97.367,
+      "min": 97.18,
+      "max": 98.531,
+      "spread_pct": 1.39,
+      "values": [
+        97.18,
+        98.531,
+        97.367
+      ]
+    },
+    "settle.core.rss_median": {
+      "better": "lower",
+      "unit": "MiB",
+      "median": 97.367,
+      "min": 97.168,
+      "max": 98.531,
+      "spread_pct": 1.4,
+      "values": [
+        97.168,
+        98.531,
+        97.367
+      ]
+    },
+    "settle.core.rss_min": {
+      "better": "info",
+      "unit": "MiB",
+      "median": 97.367,
+      "min": 97.168,
+      "max": 98.531,
+      "spread_pct": 1.4,
+      "values": [
+        97.168,
+        98.531,
+        97.367
+      ]
+    },
+    "settle.core.rss_max": {
+      "better": "info",
+      "unit": "MiB",
+      "median": 97.559,
+      "min": 97.289,
+      "max": 98.883,
+      "spread_pct": 1.63,
+      "values": [
+        97.289,
+        98.883,
+        97.559
+      ]
+    },
+    "settle.core.rss_start": {
+      "better": "lower",
+      "unit": "MiB",
+      "median": 97.559,
+      "min": 97.289,
+      "max": 98.883,
+      "spread_pct": 1.63,
+      "values": [
+        97.289,
+        98.883,
+        97.559
+      ]
+    },
+    "settle.core.rss_end": {
+      "better": "lower",
+      "unit": "MiB",
+      "median": 97.367,
+      "min": 97.18,
+      "max": 98.531,
+      "spread_pct": 1.39,
+      "values": [
+        97.18,
+        98.531,
+        97.367
+      ]
+    },
+    "settle.core.rss_anon_median": {
+      "better": "lower",
+      "unit": "MiB",
+      "median": 54.594,
+      "min": 54.438,
+      "max": 55.793,
+      "spread_pct": 2.48,
+      "values": [
+        54.438,
+        55.793,
+        54.594
+      ]
+    },
+    "settle.core.rss_file_median": {
+      "better": "lower",
+      "unit": "MiB",
+      "median": 42.738,
+      "min": 42.73,
+      "max": 42.773,
+      "spread_pct": 0.1,
+      "values": [
+        42.73,
+        42.738,
+        42.773
+      ]
+    },
+    "settle.core.duration": {
+      "better": "info",
+      "unit": "s",
+      "median": 29.75,
+      "min": 29.749,
+      "max": 30.0,
+      "spread_pct": 0.84,
+      "values": [
+        30.0,
+        29.75,
+        29.749
+      ]
+    },
+    "settle.core.samples": {
+      "better": "info",
+      "unit": "samples",
+      "median": 120.0,
+      "min": 120.0,
+      "max": 121.0,
+      "spread_pct": 0.83,
+      "values": [
+        121.0,
+        120.0,
+        120.0
+      ]
+    }
+  }
+}
