@@ -365,6 +365,40 @@ fn freeing_capacity_reports_the_feed_created_for_a_waiting_provider() {
     assert_created_feed_effects(&c, &deleted, &feed);
 }
 
+/// #354: an mTLS tunnel's client certificate pasted indented (which validation accepts) is
+/// stored as plain PEM, which the tunnel's PEM reader takes in full. Read as pasted, a fully
+/// indented block holds no certificate, and an indented END line is an error.
+#[test]
+fn an_mtls_tunnel_s_client_certificate_is_stored_normalized() {
+    use rustls_pki_types::{CertificateDer, pem::PemObject as _};
+    let key = rcgen::KeyPair::generate().unwrap();
+    let pem = rcgen::CertificateParams::new(vec!["picket.client".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap()
+        .pem();
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+    let read = |pem: &str| CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<Vec<_>, _>>();
+    let indented: String = pem.lines().map(|l| format!("    {l}\n")).collect();
+    let end_indented = pem.replace("-----END", "  -----END");
+    assert!(read(&indented).unwrap().is_empty());
+    assert!(read(&end_indented).is_err());
+    for pasted in [indented, end_indented] {
+        let mut m = Model::default();
+        let body = json!({"id": "relay", "name": "relay", "protocol": "mtls_tunnel", "address": "192.0.2.10:443",
+            "tls_server_name": "relay.example",
+            "authentication": {"client_certificate": pasted, "client_key_secret": "${secret:relay_key}"}});
+        saved::<proxy::Proxy>(&mut m, body, None).unwrap();
+        let Some(crate::config::model::ProxyAuth::ClientCertificate {
+            client_certificate, ..
+        }) = &m.proxies["relay"].authentication
+        else {
+            panic!("{:?}", m.proxies["relay"].authentication)
+        };
+        assert_eq!(read(client_certificate).unwrap(), std::slice::from_ref(&der));
+    }
+}
+
 #[test]
 fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
     let (_dir, mut c) = db();
