@@ -37,6 +37,14 @@ impl IpsetError {
     pub fn is_set_full(&self) -> bool {
         matches!(self, IpsetError::Kernel(proto::IPSET_ERR_HASH_FULL))
     }
+    /// The socket failed (send, receive, timeout or an unreadable reply), not the request: the
+    /// socket is reopened, and a request it left unanswered may succeed on the new one.
+    pub fn is_transport(&self) -> bool {
+        matches!(
+            self,
+            IpsetError::Io(_) | IpsetError::Timeout | IpsetError::Decode(_)
+        )
+    }
     /// No set with that name (`ENOENT`).
     pub fn is_no_set(&self) -> bool {
         matches!(self, IpsetError::Kernel(2))

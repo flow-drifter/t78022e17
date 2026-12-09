@@ -22,6 +22,10 @@
 //! restore runs: each batch is aged again, by the monotonic clock, just before it is added. An
 //! entry thus gets what is left of it when it is added, and one that ran out meanwhile is
 //! skipped (edge-firewall.md §4 "Restore").
+//!
+//! A netlink transport failure (send, receive or timeout) leaves the rest of a batch unsent. Those
+//! entries are tried once more, aged again, on the socket the backend reopens; entries that fail
+//! again are counted as failed, and later batches are then not retried.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -109,6 +113,9 @@ pub struct RestoreReport {
     pub clock_earlier: bool,
 }
 
+/// An entry to add: its set, its element and what it had left at stop (ms).
+type Pending = (&'static str, Elem, i64);
+
 struct Ctx<'a, B: Backend + ?Sized> {
     b: &'a B,
     targets: &'a [&'static str],
@@ -118,8 +125,11 @@ struct Ctx<'a, B: Backend + ?Sized> {
     elapsed_ms: Option<i64>,
     /// Monotonic time at the start of the restore.
     mono_start: Duration,
-    /// Entries waiting for the next batch, each with what it had left at stop (ms).
-    batch: Vec<(&'static str, Elem, i64)>,
+    /// Entries waiting for the next batch.
+    batch: Vec<Pending>,
+    /// Whether entries a transport failure left unsent are tried once more; off after a retry
+    /// failed too.
+    retry: bool,
     per_set: usize,
     report: RestoreReport,
 }
@@ -139,9 +149,33 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
             self.batch.clear();
             return;
         };
+        let mut batch = std::mem::take(&mut self.batch);
+        let unsent = self.add(start, batch.drain(..));
+        self.batch = batch;
+        if unsent.is_empty() {
+            return;
+        }
+        if !self.retry {
+            self.report.failed += unsent.len();
+            return;
+        }
+        // The backend reopens the socket after a transport failure: try those entries once more,
+        // aged again. If that fails too, later batches aren't retried (each would wait it out).
+        let lost = self.add(start, unsent.into_iter());
+        if !lost.is_empty() {
+            tracing::warn!(entries = lost.len(), "snapshot: netlink failed again on retry");
+            self.report.failed += lost.len();
+            self.retry = false;
+        }
+    }
+
+    /// Adds `entries`, each with what is left of it now; one under 1 s is skipped. Returns the
+    /// entries a transport failure left unsent; other failures are counted.
+    fn add(&mut self, start: i64, entries: impl Iterator<Item = Pending>) -> Vec<Pending> {
         let elapsed = self.elapsed_now(start);
-        let mut ops = Vec::with_capacity(self.batch.len());
-        for (set, elem, t_ms) in self.batch.drain(..) {
+        let mut sent = Vec::new();
+        let mut ops = Vec::new();
+        for (set, elem, t_ms) in entries {
             let left_ms = t_ms - elapsed;
             if left_ms < 1000 {
                 // Ran out while the restore was reading or adding earlier entries.
@@ -153,13 +187,20 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
                 elem,
                 timeout: Some(u32::try_from(left_ms / 1000).unwrap_or(MAX_TIMEOUT_S)),
             });
+            sent.push((set, elem, t_ms));
         }
-        for r in self.b.ipset_add_ctl(&ops) {
+        if ops.is_empty() {
+            return Vec::new();
+        }
+        let mut unsent = Vec::new();
+        for (r, p) in self.b.ipset_add_ctl(&ops).into_iter().zip(sent) {
             match r {
                 Ok(()) => self.report.restored += 1,
+                Err(e) if e.is_transport() => unsent.push(p),
                 Err(_) => self.report.failed += 1,
             }
         }
+        unsent
     }
 
     fn entry(&mut self, set: &'static str, src: Option<IpAddr>, dst: IpAddr, t: u64) {
@@ -345,6 +386,7 @@ pub fn restore<B: Backend + ?Sized>(b: &B, targets: &[&'static str]) -> io::Resu
         elapsed_ms: None,
         mono_start: b.mono(),
         batch: Vec::with_capacity(BATCH),
+        retry: true,
         per_set: 0,
         report: RestoreReport::default(),
     };
