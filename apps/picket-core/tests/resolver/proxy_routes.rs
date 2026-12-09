@@ -6,8 +6,12 @@
 //!   fails and nothing asks the member directly.
 //! - A `dns` lookup provider asks its group's member through the group's HTTPS proxy.
 //! - The DNSSEC audit asks through its group's proxy with the credentials as they are now.
+//! - A `dns` lookup provider and the cross-check ask a routed group's DoT member through the
+//!   group's proxy.
 //! - A feed or HTTP lookup provider whose own proxy can't be reached raises `proxy_unreachable`
 //!   (#303).
+//! - An HTTP lookup provider whose host names resolve through a routed `dns_group` fails with that
+//!   group's proxy offline.
 
 use crate::common;
 
@@ -23,28 +27,105 @@ use picket_lookup::{AsyncOptions, AsyncResult};
 use picket_provider_sdk::testkit::{Reply, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+
+/// The answer to `query`: 127.0.0.1 for an A query, no records otherwise.
+fn answer(query: &Message) -> Message {
+    let question = query.queries.first().unwrap();
+    let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
+    reply.metadata.recursion_desired = true;
+    reply.metadata.recursion_available = true;
+    reply.add_query(question.clone());
+    if question.query_type() == RecordType::A {
+        reply.add_answer(Record::from_rdata(
+            question.name().clone(),
+            30,
+            RData::A(A([127, 0, 0, 1].into())),
+        ));
+    }
+    reply
+}
 
 /// A DoH server for `tls_name` answering every A query with 127.0.0.1, its CA as PEM.
 async fn doh(tls_name: &str) -> (TestServer, String) {
     let srv = TestServer::start(&[tls_name], move |request| {
-        let query = Message::from_vec(&request.body).unwrap();
-        let question = query.queries.first().unwrap();
-        let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
-        reply.metadata.recursion_desired = true;
-        reply.metadata.recursion_available = true;
-        reply.add_query(question.clone());
-        if question.query_type() == RecordType::A {
-            reply.add_answer(Record::from_rdata(
-                question.name().clone(),
-                30,
-                RData::A(A([127, 0, 0, 1].into())),
-            ));
-        }
+        let reply = answer(&Message::from_vec(&request.body).unwrap());
         Reply::ok(reply.to_vec().unwrap()).header("content-type", "application/dns-message")
     })
     .await;
     let pem = pem_of(&srv.root_der);
     (srv, pem)
+}
+
+/// A DoT server on loopback for `tls_name`, answering like [`answer`].
+struct Dot {
+    addr: std::net::SocketAddr,
+    /// Its certificate as PEM.
+    pem: String,
+    /// The names it was asked.
+    asked: Arc<Mutex<Vec<String>>>,
+    /// The connections it accepted.
+    accepts: Arc<AtomicUsize>,
+}
+
+async fn dot(tls_name: &str) -> Dot {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec![tls_name.to_owned()])
+        .unwrap()
+        .self_signed(&kp)
+        .unwrap();
+    let key = rustls_pki_types::PrivateKeyDer::try_from(kp.serialize_der()).unwrap();
+    let mut cfg =
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+    cfg.alpn_protocols = vec![b"dot".to_vec()];
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (asked, accepts) = (
+        Arc::<Mutex<Vec<String>>>::default(),
+        Arc::<AtomicUsize>::default(),
+    );
+    let (log, counted) = (Arc::clone(&asked), Arc::clone(&accepts));
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            counted.fetch_add(1, SeqCst);
+            let (tls, log) = (tls.clone(), Arc::clone(&log));
+            tokio::spawn(async move {
+                let Ok(mut s) = tls.accept(tcp).await else { return };
+                while let Ok(len) = s.read_u16().await {
+                    let mut q = vec![0; usize::from(len)];
+                    if s.read_exact(&mut q).await.is_err() {
+                        return;
+                    }
+                    let query = Message::from_vec(&q).unwrap();
+                    if let Some(question) = query.queries.first() {
+                        log.lock()
+                            .unwrap()
+                            .push(question.name().to_string().trim_end_matches('.').to_owned());
+                    }
+                    let out = answer(&query).to_vec().unwrap();
+                    let mut framed = u16::try_from(out.len()).unwrap().to_be_bytes().to_vec();
+                    framed.extend_from_slice(&out);
+                    if s.write_all(&framed).await.is_err() || s.flush().await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Dot {
+        addr,
+        pem: cert.pem(),
+        asked,
+        accepts,
+    }
 }
 
 fn pem_of(der: &[u8]) -> String {
@@ -462,6 +543,120 @@ async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation()
     assert_eq!(relay.tunnels().len(), tunnels, "a direct server isn't routed");
 }
 
+/// #66 over DoT: a `dns` lookup provider asks its routed group's DoT member through the group's
+/// proxy, to the member's address; the cross-check, set to the same group, asks that member
+/// through the proxy too, with the client the DNSSEC audit shares. Every connection the member
+/// accepted came through the proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dns_provider_and_the_cross_check_ask_a_routed_dot_group_through_its_proxy() {
+    let member = dot("verdicts.example").await;
+    let relay = Proxy::start(Kind::Http).await;
+    let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), options()).await;
+    c.state.clock.pin(true);
+    send(
+        &c,
+        Method::POST,
+        "/trust-stores",
+        json!({"id": "member-ca", "name": "Member CA", "pem": member.pem, "mozilla_roots": false}),
+    )
+    .await;
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({"id": "relay", "name": "Relay", "protocol": "http", "address": relay.addr.to_string()}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "upstreams",
+        "t1",
+        json!({"id": "t1", "name": "t1", "protocol": "dot", "ip": member.addr.ip(),
+        "port": member.addr.port(), "tls_host": "verdicts.example", "trust_store": "member-ca",
+        "operator": "verdicts"}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "upstream-groups",
+        "verdicts",
+        json!({"id": "verdicts", "name": "Verdicts", "upstreams": ["t1"], "proxy": "relay"}),
+    )
+    .await;
+    let through_proxy = || {
+        let tunnels = relay.tunnels();
+        assert!(
+            tunnels.iter().all(|t| *t == member.addr.to_string()),
+            "to the member's address: {tunnels:?}"
+        );
+        assert_eq!(
+            member.accepts.load(SeqCst),
+            tunnels.len(),
+            "every connection the member accepted came through the proxy"
+        );
+    };
+
+    c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Create(json!({"id": "filter", "name": "Filter", "module": "dns",
+                "config": {"servers": {"group": "verdicts"}}, "recheck": {"enabled": false}})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
+    let filter = c.state.lookups.client("filter").expect("core runs the provider");
+    let a = filter
+        .lookup_async("routed.example", AsyncOptions::default())
+        .await;
+    assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+    assert!(member.asked.lock().unwrap().iter().any(|n| n == "routed.example"));
+    assert!(!relay.tunnels().is_empty());
+    through_proxy();
+
+    // The cross-check asks the same routed group.
+    send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"crosscheck": {"enabled": true, "group": "verdicts"}}),
+    )
+    .await;
+    let group = c
+        .state
+        .config
+        .refs()
+        .crosscheck
+        .clone()
+        .expect("the cross-check's group");
+    let m = group.members.first().expect("its member");
+    assert_eq!(m.route(), "relay");
+    let client = c.state.dnssec.group.client().expect("core's client");
+    let asked =
+        picket_core::dnssec::crosscheck::ask(client.as_ref(), &m.server, "checked.example", "A").await;
+    let picket_core::dnssec::crosscheck::Asked::Answer(answer) = asked else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(answer.addrs, ["127.0.0.1"]);
+    assert!(
+        member
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "checked.example")
+    );
+    through_proxy();
+}
+
 /// #66: an HTTP lookup provider tunnels through its own HTTP proxy by name, core never
 /// resolving the API's host, with the proxy's credentials as they are now: a rotated password
 /// gives it a new client, and its next request authenticates with the new one. With the proxy
@@ -708,10 +903,11 @@ async fn a_failed_proxy_unreachable_raise_is_retried_by_the_next_connection() {
 }
 
 /// #66: a direct HTTP provider with its own DNS group resolves the API's host through that
-/// group's member, dialed through the group's proxy; nothing else knows the host.
+/// group's member, dialed through the group's proxy; nothing else knows the host. With the
+/// group's proxy offline, a provider whose host only that group can resolve fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_direct_http_provider_resolves_through_its_dns_group() {
-    let api = TestServer::start(&["api.example"], |_| Reply::ok(r#"{"risk": 9}"#)).await;
+    let api = TestServer::start(&["api.example", "api2.example"], |_| Reply::ok(r#"{"risk": 9}"#)).await;
     let (member, member_ca) = doh("names.example").await;
     let socks = Proxy::start(Kind::Socks5).await;
     let mut feed_http = picket_download::testkit::http_options(&api);
@@ -780,6 +976,33 @@ async fn a_direct_http_provider_resolves_through_its_dns_group() {
         socks.tunnels()
     );
     assert_eq!(api.seen().len(), 1);
+
+    // The group's proxy goes offline: a provider whose host only that group can resolve fails,
+    // and nothing asks the member directly.
+    socks.offline().await;
+    let before = member.seen().len();
+    send(
+        &c,
+        Method::POST,
+        "/lookup-providers",
+        json!({"id": "api2", "name": "API 2", "module": "http_json",
+        "dns_group": "names",
+        "config": {"url": format!("https://api2.example:{}/{{domain}}", api.addr.port()),
+                   "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+        "recheck": {"enabled": false}}),
+    )
+    .await;
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await
+    );
+    let client = c.state.lookups.client("api2").expect("core runs the provider");
+    let a = client.lookup_async("bad.example", AsyncOptions::default()).await;
+    assert!(!matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+    assert_eq!(member.seen().len(), before, "nothing asked the member directly");
+    assert_eq!(api.seen().len(), 1, "nothing reached the API");
 }
 
 /// Saves trust store `id` holding `relay`'s own certificate, and mTLS tunnel `id` to it with the

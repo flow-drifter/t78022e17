@@ -1711,7 +1711,7 @@ async fn dot_fixture() -> (std::net::SocketAddr, String, Arc<std::sync::atomic::
 }
 
 /// An HTTP CONNECT proxy on loopback that admits only `require`'s current `Proxy-Authorization`
-/// and records each one it was sent.
+/// and records each one it was sent. A destination name is connected to at loopback.
 async fn auth_proxy(
     require: Arc<std::sync::Mutex<String>>,
 ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
@@ -1746,12 +1746,12 @@ async fn auth_proxy(
                         .await;
                     return;
                 }
-                let target = head
-                    .split(' ')
-                    .nth(1)
-                    .unwrap()
-                    .parse::<std::net::SocketAddr>()
-                    .unwrap();
+                // An address as is; a name (a provider's API, tunnelled by name) at loopback.
+                let (host, port) = head.split(' ').nth(1).unwrap().rsplit_once(':').unwrap();
+                let ip = host
+                    .parse::<std::net::IpAddr>()
+                    .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+                let target = std::net::SocketAddr::new(ip, port.parse().unwrap());
                 let Ok(mut up) = tokio::net::TcpStream::connect(target).await else {
                     return;
                 };
@@ -1880,6 +1880,193 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
         dot_accepts.load(Ordering::SeqCst),
         accepted,
         "nothing connected directly"
+    );
+    r.shutdown().await;
+}
+
+/// An HTTPS API on loopback for `api.example` answering every request with `{"risk": 9}`, with
+/// its certificate (PEM) and how many connections it accepted.
+async fn api_fixture() -> (std::net::SocketAddr, String, Arc<std::sync::atomic::AtomicUsize>) {
+    use http_body_util::Full;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["api.example".to_owned()])
+        .unwrap()
+        .self_signed(&kp)
+        .unwrap();
+    let key = rustls_pki_types::PrivateKeyDer::try_from(kp.serialize_der()).unwrap();
+    let mut cfg =
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&accepts);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = l.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let Ok(s) = tls.accept(tcp).await else { return };
+                let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                        bytes::Bytes::from_static(br#"{"risk": 9}"#),
+                    )))
+                });
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test server; the client may hang up"
+                )]
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, cert.pem(), accepts)
+}
+
+/// #66: an edge with an HTTP lookup provider routed through a proxy restarts without core, the
+/// provider's route rebuilt from the stored config and its credentials from the stored envelope,
+/// and still looks up through the proxy; a credential rotated in a new envelope reaches its next
+/// request, and nothing reaches the API directly when the proxy refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxied_lookup_provider_restarts_offline_and_follows_a_credential_rotation() {
+    use picket_lookup::{Source, SyncRequest, SyncResult};
+    let (dot, dot_pem, _) = dot_fixture().await;
+    let (api, api_pem, api_accepts) = api_fixture().await;
+    let require = Arc::new(std::sync::Mutex::new("Basic ZWRnZTpvbmU=".to_owned())); // edge:one
+    let (proxy, seen) = auth_proxy(Arc::clone(&require)).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let proxied = |secrets: Option<&str>| {
+        let mut extra = json!({
+            "profiles": {"default": {"upstream_group": "g",
+                "lookup_providers": [{"provider": "api", "timing": "before_answer"}]}},
+            "upstreams": {"dot": {"protocol": "dot", "ip": "127.0.0.1", "port": dot.port(),
+                                  "tls_host": "upstream.test", "trust_store": dot_pem}},
+            "upstream_groups": {"g": {"upstreams": ["dot"], "strategy": "failover"}},
+            "proxies": {"relay": {"protocol": "http", "address": proxy.to_string(),
+                                  "username": "edge", "password": "${secret:relay_pw}"}},
+            "lookup_providers": {"api": {"module": "http_json", "cache_generation": "0123456789abcdef",
+                "config": {"url": format!("https://api.example:{}/{{domain}}", api.port()),
+                           "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+                "proxy": "relay", "trust_store": api_pem, "retries": false,
+                "before_answer_timeout_ms": 3000}},
+        });
+        if let Some(s) = secrets {
+            extra["secrets"] = json!({"id": s});
+        }
+        config_doc(8, None, extra)
+    };
+    let look = |edge: &Edge, name: &'static str| {
+        let client = edge.dns.lookups.get("api").unwrap();
+        async move {
+            client
+                .lookup_sync(SyncRequest {
+                    name,
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                    call: true,
+                    tag: None,
+                })
+                .await
+                .result
+        }
+    };
+    let called = |r: &SyncResult| {
+        matches!(
+            r,
+            SyncResult::Verdict {
+                source: Source::Call,
+                ..
+            }
+        )
+    };
+    core.set_config(&proxied(None));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+    let key = core.edge_secrets_key().unwrap();
+    let env1 = core.seal_secrets(&key, &[("relay_pw", "r1", "one")]);
+    let m1 = core.set_config(&proxied(Some(&env1)));
+    core.changed(&m1);
+    let edge = Arc::clone(&r.edge);
+    assert!(wait_until(T, || edge.secrets.have() == [env1.as_str()]).await);
+    assert!(
+        wait_until(T, || edge.dns.lookups.get("api").is_some()).await,
+        "the provider runs"
+    );
+    let a = look(&edge, "one.example").await;
+    assert!(called(&a), "looked up through the proxy: {a:?}");
+    assert_eq!(*seen.lock().unwrap(), ["Basic ZWRnZTpvbmU="]);
+    r.shutdown().await;
+    drop(core);
+
+    // Core is gone: the stored config and envelope rebuild the provider's route at start.
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.dns.lookups.get("api").is_some()).await,
+        "the stored config runs"
+    );
+    assert_eq!(edge.secrets.have(), [env1.as_str()]);
+    assert!(
+        wait_until(T, || edge.dns.pool.routes.get("relay").is_some()).await,
+        "the stored config's proxy"
+    );
+    assert!(wait_until(T, || edge.secrets.held().envelope.is_some()).await);
+    let a = look(&edge, "two.example").await;
+    assert!(called(&a), "looked up through the proxy without core: {a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    r.shutdown().await;
+
+    // Core rotates the credential: a new envelope, the same config.
+    let core = MockCore::start().await;
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&proxied(Some(&env1)));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+    assert!(wait_until(T, || edge.dns.lookups.get("api").is_some()).await);
+    assert!(wait_until(T, || edge.secrets.held().envelope.is_some()).await);
+    assert!(called(&look(&edge, "three.example").await));
+    *require.lock().unwrap() = "Basic ZWRnZTp0d28=".to_owned(); // edge:two
+    let key = core.edge_secrets_key().unwrap();
+    let env2 = core.seal_secrets(&key, &[("relay_pw", "r2", "two")]);
+    let m2 = core.set_config(&proxied(Some(&env2)));
+    core.changed(&m2);
+    assert!(wait_until(T, || edge.secrets.have() == [env2.as_str()]).await);
+    // The connection opened with the old credential isn't reused.
+    let a = look(&edge, "four.example").await;
+    assert!(called(&a), "looked up with the rotated credential: {a:?}");
+    assert_eq!(
+        seen.lock().unwrap().last().map(String::as_str),
+        Some("Basic ZWRnZTp0d28=")
+    );
+
+    // The proxy refuses (a credential it no longer takes): the lookup fails and nothing reaches
+    // the API directly.
+    *require.lock().unwrap() = "Basic none".to_owned();
+    let accepted = api_accepts.load(Ordering::SeqCst);
+    edge.dns
+        .pool
+        .routes
+        .set_secrets(Arc::new([("relay_pw".to_owned(), "three".to_owned())].into()));
+    let a = look(&edge, "five.example").await;
+    assert!(
+        matches!(a, SyncResult::Error { .. }),
+        "refused by the proxy: {a:?}"
+    );
+    assert_eq!(
+        api_accepts.load(Ordering::SeqCst),
+        accepted,
+        "nothing reached the API directly"
     );
     r.shutdown().await;
 }

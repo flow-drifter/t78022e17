@@ -1,6 +1,8 @@
 //! A forwarding proxy on loopback for route tests (#66): SOCKS5, HTTP CONNECT or HTTPS CONNECT.
 //! It records each tunnel's destination as the client sent it (an address, or a name it
-//! resolves to loopback itself), and goes offline with every tunnel it holds.
+//! resolves to loopback itself), and goes offline with every tunnel it holds. One started with
+//! [`Proxy::forwarding`] connects every tunnel to one address instead, whatever the client named:
+//! a destination only it can reach.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -52,6 +54,15 @@ impl Proxy {
 
     /// At `addr` (a proxy brought back where it was).
     pub async fn start_at(kind: Kind, addr: SocketAddr) -> Self {
+        Self::start_with(kind, addr, None).await
+    }
+
+    /// Connecting every tunnel to `to`, whatever destination the client sent.
+    pub async fn forwarding(kind: Kind, to: SocketAddr) -> Self {
+        Self::start_with(kind, "127.0.0.1:0".parse().unwrap(), Some(to)).await
+    }
+
+    async fn start_with(kind: Kind, addr: SocketAddr, forward: Option<SocketAddr>) -> Self {
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = rcgen::CertificateParams::new(vec![PROXY_NAME.to_owned()])
             .unwrap()
@@ -102,21 +113,21 @@ impl Proxy {
                             let mut s = tcp;
                             if let Some((to, dest)) = socks5(&mut s, &auth_log, &req).await {
                                 log.lock().unwrap().push(dest);
-                                relay(s, to).await;
+                                relay(s, forward.unwrap_or(to)).await;
                             }
                         }
                         Kind::Http => {
                             let mut s = tcp;
                             if let Some((to, dest)) = connect(&mut s, &auth_log, &req).await {
                                 log.lock().unwrap().push(dest);
-                                relay(s, to).await;
+                                relay(s, forward.unwrap_or(to)).await;
                             }
                         }
                         Kind::Https => {
                             let Ok(mut s) = tls.accept(tcp).await else { return };
                             if let Some((to, dest)) = connect(&mut s, &auth_log, &req).await {
                                 log.lock().unwrap().push(dest);
-                                relay(s, to).await;
+                                relay(s, forward.unwrap_or(to)).await;
                             }
                         }
                     }

@@ -5,7 +5,9 @@
 use super::*;
 
 /// Core's configured resolver group (#11, one DoH member) supplies the queue address for the SDK
-/// operations.
+/// operations. The group routes through a SOCKS5 proxy (#66) and the queue is direct: the
+/// hostname resolves through the proxy, the only way to the member (its configured address
+/// answers nothing), and nothing asks the member directly.
 #[tokio::test(flavor = "multi_thread")]
 async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     use base64::Engine;
@@ -30,6 +32,7 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     .await;
     let ca = base64::engine::general_purpose::STANDARD.encode(&dns.root_der);
     let trust_store = format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----\n");
+    let relay = common::proxy::Proxy::forwarding(common::proxy::Kind::Socks5, dns.addr).await;
 
     let mut feed_http = picket_download::testkit::http_options(&queue);
     feed_http.resolve.retain(|(host, _)| host != SQS);
@@ -42,21 +45,26 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
         },
     )
     .await;
-    // #11: core's resolver is a shared upstream group; the DoH server is its only member.
+    // #11: core's resolver is a shared upstream group; the DoH server is its only member,
+    // reached through the group's proxy at an address nothing else answers on (#66).
     for (path, body) in [
         (
             "/trust-stores",
             json!({"id": "test-ca", "name": "Test CA", "pem": trust_store}),
         ),
         (
+            "/proxies",
+            json!({"id": "relay", "name": "Relay", "protocol": "socks5", "address": relay.addr.to_string()}),
+        ),
+        (
             "/upstreams",
-            json!({"id": "test-doh", "name": "Test DoH", "protocol": "doh", "ip": dns.addr.ip(),
-                   "port": dns.addr.port(), "tls_host": "resolver.example", "path": "/dns-query",
+            json!({"id": "test-doh", "name": "Test DoH", "protocol": "doh", "ip": "192.0.2.53",
+                   "port": 443, "tls_host": "resolver.example", "path": "/dns-query",
                    "trust_store": "test-ca", "operator": "test"}),
         ),
         (
             "/upstream-groups",
-            json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["test-doh"]}),
+            json!({"id": "core-dns", "name": "Core DNS", "upstreams": ["test-doh"], "proxy": "relay"}),
         ),
     ] {
         let r = ui(&c, Method::POST, path).json(&body).send().await.unwrap();
@@ -94,6 +102,10 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
                 .iter()
                 .any(|q| q.name() == &expected && q.query_type() == RecordType::A)
     }));
+    // Every tunnel went to the member's configured address; the queue itself is direct.
+    let tunnels = relay.tunnels();
+    assert!(!tunnels.is_empty());
+    assert!(tunnels.iter().all(|t| t == "192.0.2.53:443"), "{tunnels:?}");
     let requests = queue.seen();
     for operation in ["AmazonSQS.ReceiveMessage", "AmazonSQS.DeleteMessageBatch"] {
         assert!(

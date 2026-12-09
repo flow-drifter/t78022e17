@@ -1163,3 +1163,283 @@ async fn profile_and_edge_intents_survive_a_recovery() {
         "the row is brought in line at start: {rows}"
     );
 }
+
+/// The stored routes (#66): each group's and lookup provider's effective route columns and
+/// intent, and each proxy's definition.
+async fn route_rows(c: &Core) -> Vec<String> {
+    c.state
+        .db
+        .read(|db| {
+            let mut out = Vec::new();
+            for sql in [
+                "SELECT id || ' ' || coalesce(proxy_id, '-') || ' ' || coalesce(intent_json, '-')
+                   FROM upstream_groups ORDER BY id",
+                "SELECT id || ' ' || coalesce(proxy_id, '-') || ' ' || coalesce(dns_group_id, '-') || ' '
+                        || coalesce(intent_json, '-') FROM lookup_providers ORDER BY id",
+                "SELECT id || ' ' || body_json FROM proxies ORDER BY id",
+            ] {
+                let mut st = db.prepare(sql)?;
+                let rows = st
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                out.extend(rows);
+            }
+            Ok::<_, anyhow::Error>(out)
+        })
+        .await
+        .unwrap()
+}
+
+/// Each consumer's route as core reports it: (path, effective proxy, its source, effective
+/// `dns_group`).
+async fn route_choices(c: &Core) -> Vec<(String, Value, Value, Value)> {
+    let mut out = Vec::new();
+    for path in [
+        "/upstream-groups/g-inherit",
+        "/upstream-groups/g-direct",
+        "/upstream-groups/g-relay",
+        "/lookup-providers/lp-inherit",
+        "/lookup-providers/lp-direct",
+        "/lookup-providers/lp-relay",
+    ] {
+        let (st, v) = common::bundles::get(c, &format!("{path}/resolved")).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {v}");
+        out.push((
+            path.to_owned(),
+            v["effective"]["proxy"].clone(),
+            v["provenance"]["proxy"]["source"].clone(),
+            v["effective"]["dns_group"].clone(),
+        ));
+    }
+    out
+}
+
+/// #66 with #81 (decision record 0240): a same-schema backup recovers the proxies with their
+/// `reachable_from`, the references to them, and each consumer's stored route choice: a group's
+/// and a lookup provider's inherited route, explicit direct, and a named proxy
+/// (`upstream_groups.proxy_id`, `lookup_providers.proxy_id` and `dns_group_id`, and the intents).
+/// Edits made after the backup are undone, and a recovered lookup provider then looks up through
+/// its proxy with the recovered credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxies_and_route_choices_survive_a_recovery() {
+    use common::proxy::{Kind, Proxy, basic};
+    let srv = TestServer::start(&["lists.example", "api.example"], |_| Reply::ok(r#"{"risk": 9}"#)).await;
+    let relay = Proxy::start(Kind::Http).await;
+    let a = core_with(&srv).await;
+    let send = |c: &Core, method: Method, path: String, body: Value| {
+        let rq = ui(c, method, &path).json(&body);
+        async move {
+            let r = rq.send().await.unwrap();
+            assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
+        }
+    };
+    send(
+        &a,
+        Method::PUT,
+        "/secrets/relay_pw".into(),
+        json!({"value": "pw-1"}),
+    )
+    .await;
+    send(
+        &a,
+        Method::POST,
+        "/proxies".into(),
+        json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": relay.addr.to_string(),
+        "authentication": {"username": "core", "password_secret": "${secret:relay_pw}"},
+        "reachable_from": {"core": true, "edges": "all"}}),
+    )
+    .await;
+    send(
+        &a,
+        Method::POST,
+        "/proxies".into(),
+        json!({"id": "spare", "name": "Spare", "protocol": "socks5",
+        "address": "127.0.0.1:1", "reachable_from": {"core": true, "edges": []}}),
+    )
+    .await;
+    put_entity(
+        &a,
+        "upstreams",
+        "u1",
+        json!({"id": "u1", "name": "u1", "protocol": "doh", "ip": "192.0.2.53",
+        "port": 443, "tls_host": "resolver.example", "path": "/dns-query", "operator": "test"}),
+    )
+    .await;
+    let group = |id: &str, proxy: Option<Value>| {
+        let mut g = json!({"id": id, "name": id, "upstreams": ["u1"], "strategy": "failover"});
+        if let Some(p) = proxy {
+            g["proxy"] = p;
+        }
+        g
+    };
+    put_entity(&a, "upstream-groups", "g-inherit", group("g-inherit", None)).await;
+    put_entity(
+        &a,
+        "upstream-groups",
+        "g-direct",
+        group("g-direct", Some(Value::Null)),
+    )
+    .await;
+    put_entity(
+        &a,
+        "upstream-groups",
+        "g-relay",
+        group("g-relay", Some(json!("relay"))),
+    )
+    .await;
+    let provider = |id: &str, route: Value| {
+        let mut p = json!({"id": id, "name": id, "module": "http_json",
+            "config": {"url": format!("https://api.example:{}/{{domain}}", srv.addr.port()),
+                       "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+            "recheck": {"enabled": false}});
+        for (k, v) in route.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    send(
+        &a,
+        Method::POST,
+        "/lookup-providers".into(),
+        provider("lp-inherit", json!({})),
+    )
+    .await;
+    send(
+        &a,
+        Method::POST,
+        "/lookup-providers".into(),
+        provider("lp-direct", json!({"proxy": null, "dns_group": "g-relay"})),
+    )
+    .await;
+    send(
+        &a,
+        Method::POST,
+        "/lookup-providers".into(),
+        provider("lp-relay", json!({"proxy": "relay"})),
+    )
+    .await;
+
+    let rows = route_rows(&a).await;
+    let choices = route_choices(&a).await;
+    let by = |p: &str| choices.iter().find(|c| c.0 == p).unwrap().clone();
+    for (path, proxy, source) in [
+        ("/upstream-groups/g-inherit", Value::Null, "default"),
+        ("/upstream-groups/g-direct", Value::Null, "override"),
+        ("/upstream-groups/g-relay", json!("relay"), "override"),
+        ("/lookup-providers/lp-inherit", Value::Null, "default"),
+        ("/lookup-providers/lp-direct", Value::Null, "override"),
+        ("/lookup-providers/lp-relay", json!("relay"), "override"),
+    ] {
+        let c = by(path);
+        assert_eq!((&c.1, c.2.as_str()), (&proxy, Some(source)), "{c:?}");
+    }
+    assert_eq!(by("/lookup-providers/lp-direct").3, "g-relay");
+    assert!(rows.iter().any(|r| r.starts_with("g-relay relay ")), "{rows:?}");
+    assert!(
+        rows.iter().any(|r| r.starts_with("lp-direct - g-relay ")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.starts_with("lp-relay relay - ")),
+        "{rows:?}"
+    );
+    let bytes = backup_bytes(&a).await;
+
+    // After the backup: every choice changed, a proxy deleted, the credential rotated.
+    send(
+        &a,
+        Method::PUT,
+        "/upstream-groups/g-inherit".into(),
+        group("g-inherit", Some(json!("relay"))),
+    )
+    .await;
+    send(
+        &a,
+        Method::PUT,
+        "/upstream-groups/g-direct".into(),
+        group("g-direct", None),
+    )
+    .await;
+    send(
+        &a,
+        Method::PUT,
+        "/upstream-groups/g-relay".into(),
+        group("g-relay", Some(Value::Null)),
+    )
+    .await;
+    send(
+        &a,
+        Method::PUT,
+        "/lookup-providers/lp-inherit".into(),
+        provider("lp-inherit", json!({"proxy": "relay"})),
+    )
+    .await;
+    send(
+        &a,
+        Method::PUT,
+        "/lookup-providers/lp-direct".into(),
+        provider("lp-direct", json!({})),
+    )
+    .await;
+    send(
+        &a,
+        Method::PUT,
+        "/lookup-providers/lp-relay".into(),
+        provider("lp-relay", json!({"proxy": null})),
+    )
+    .await;
+    let r = ui(&a, Method::DELETE, "/proxies/spare").send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    send(
+        &a,
+        Method::PUT,
+        "/secrets/relay_pw".into(),
+        json!({"value": "pw-2"}),
+    )
+    .await;
+    assert_ne!(route_rows(&a).await, rows);
+
+    let r = upload(&a, bytes).await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED, "{}", r.text().await.unwrap());
+    let op: Value = r.json().await.unwrap();
+    let done = validated(&a, op["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "accepted", "{done}");
+    wait_until("the planned restart", || async {
+        a.state.recovery.restart.is_requested()
+    })
+    .await;
+    let b = restart(a, &srv).await;
+    assert_eq!(route_rows(&b).await, rows, "the stored routes as backed up");
+    assert_eq!(route_choices(&b).await, choices, "the route choices as backed up");
+
+    // The recovered provider looks up through its proxy, with the recovered credential.
+    relay.require_basic("core", "pw-1");
+    assert!(
+        b.state
+            .lookups
+            .reloaded(&b.state, std::time::Duration::from_secs(10))
+            .await
+    );
+    let client = b
+        .state
+        .lookups
+        .client("lp-relay")
+        .expect("core runs the provider");
+    let r = client
+        .lookup_async("bad.example", picket_lookup::AsyncOptions::default())
+        .await;
+    assert!(
+        matches!(r.result, picket_lookup::AsyncResult::Answer { .. }),
+        "{r:?}"
+    );
+    let tunnels = relay.tunnels();
+    assert!(!tunnels.is_empty());
+    assert!(
+        tunnels
+            .iter()
+            .all(|t| *t == format!("api.example:{}", srv.addr.port())),
+        "by name, through the proxy: {tunnels:?}"
+    );
+    assert_eq!(relay.auths().last(), Some(&basic("core", "pw-1")));
+}

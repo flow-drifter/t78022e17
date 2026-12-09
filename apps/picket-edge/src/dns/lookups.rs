@@ -672,4 +672,204 @@ mod tests {
             .expect("modules released");
         assert_eq!(lk.http_tls_builds("h1"), None);
     }
+
+    /// #66: two HTTP providers routed through one proxy keep their own verdict caches, token
+    /// buckets and breakers: one's cached verdict, empty bucket or open breaker never answers or
+    /// refuses the other's lookups.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn providers_sharing_a_proxy_keep_their_own_caches_quotas_and_breakers() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use picket_lookup::{Source, SyncRequest, SyncResult};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // The API: `/a/…` fails while `fail_a` is set; every other request is a Block.
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["api.example".to_owned()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        let key = rustls_pki_types::PrivateKeyDer::try_from(kp.serialize_der()).unwrap();
+        let mut sc = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+        sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api.local_addr().unwrap();
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fail_a = Arc::new(AtomicBool::new(false));
+        let (log, fail) = (Arc::clone(&paths), Arc::clone(&fail_a));
+        tokio::spawn(async move {
+            while let Ok((c, _)) = api.accept().await {
+                let Ok(tls) = acceptor.accept(c).await else {
+                    continue;
+                };
+                let (log, fail) = (Arc::clone(&log), Arc::clone(&fail));
+                let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let path = req.uri().path().to_owned();
+                    let failing = path.starts_with("/a/") && fail.load(SeqCst);
+                    log.lock().unwrap().push(path);
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(if failing { 500 } else { 200 })
+                                .body(Full::new(Bytes::from_static(br#"{"risk": 9}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                tokio::spawn(async move {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "test server; the client may hang up"
+                    )]
+                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        // One HTTP CONNECT proxy for both providers, resolving `api.example` itself.
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let tunnels = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&tunnels);
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = proxy.accept().await {
+                *counted.lock().unwrap() += 1;
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let Ok(b) = c.read_u8().await else { return };
+                        head.push(b);
+                    }
+                    let Ok(mut up) = tokio::net::TcpStream::connect(api_addr).await else {
+                        return;
+                    };
+                    if c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_err() {
+                        return;
+                    }
+                    #[expect(clippy::let_underscore_must_use, reason = "test relay")]
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+                });
+            }
+        });
+
+        let routed = |id: &str, extra: serde_json::Value| {
+            let mut p = provider(
+                "http_json",
+                serde_json::json!({"url": format!("https://api.example:{}/{id}/{{domain}}", api_addr.port()),
+                    "verdict": {"path": "$.risk", "block_if": ">= 7"}}),
+            );
+            p["proxy"] = "relay".into();
+            p["trust_store"] = cert.pem().into();
+            p["retries"] = false.into();
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        let mut c = cfg(
+            serde_json::json!({
+                // `a` opens its breaker after two failures; `b` has one token a second.
+                "a": routed("a", serde_json::json!({"breaker": {"failures": 2, "open_s": 300, "half_open": 1}})),
+                "b": routed("b", serde_json::json!({"limits": {"max_inflight": 64, "rps": 1, "burst": 1}})),
+            }),
+            &["a", "b"],
+        );
+        c.proxies = serde_json::from_value(
+            serde_json::json!({"relay": {"protocol": "http", "address": proxy_addr.to_string()}}),
+        )
+        .unwrap();
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let pool = super::super::upstream::UpstreamPool::new(
+            crate::metrics::Metrics::new(),
+            crate::conditions::Conditions::new(logs.clone()),
+        );
+        pool.configure(&c);
+        assert!(pool.routes.get("relay").is_some());
+        let resolver = Resolver::new(
+            super::super::cache::DnsCache::new(Default::default()),
+            Arc::clone(&pool),
+        );
+        let lk = Lookups::with_registry(
+            Arc::downgrade(&resolver),
+            logs,
+            Arc::new(crate::modules::builtin_lookups()),
+            None,
+        );
+        lk.configure(&c);
+        let sync = |id: &'static str, name: &str| {
+            let (client, name) = (lk.get(id).unwrap(), name.to_owned());
+            async move {
+                client
+                    .lookup_sync(SyncRequest {
+                        name: &name,
+                        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                        call: true,
+                        tag: None,
+                    })
+                    .await
+                    .result
+            }
+        };
+        let source = |r: &SyncResult| match r {
+            SyncResult::Verdict { source, .. } => Some(*source),
+            _ => None,
+        };
+        let asked = |path: &str| paths.lock().unwrap().iter().filter(|p| *p == path).count();
+
+        // Verdict caches: `b` calls for a name `a` has cached, and each answers its own again.
+        assert_eq!(source(&sync("a", "x.example").await), Some(Source::Call));
+        assert_eq!(
+            source(&sync("b", "x.example").await),
+            Some(Source::Call),
+            "not a's cache"
+        );
+        assert_eq!(source(&sync("a", "x.example").await), Some(Source::Ram));
+        assert_eq!(source(&sync("b", "x.example").await), Some(Source::Ram));
+        assert_eq!((asked("/a/x.example"), asked("/b/x.example")), (1, 1));
+        assert!(*tunnels.lock().unwrap() >= 2, "each through the proxy");
+
+        // Quotas: `b`'s one token is spent, so its next call is refused; `a`'s bucket is its own.
+        // A token comes back a second after it was taken: if the test stalled that long, `b`
+        // spends the refilled token and the check runs again.
+        let mut refused = None;
+        for i in 0..5 {
+            let name = format!("y{i}.example");
+            match sync("b", &name).await {
+                SyncResult::LimitsExhausted => {
+                    refused = Some(name);
+                    break;
+                }
+                r => assert_eq!(source(&r), Some(Source::Call), "a refilled token: {r:?}"),
+            }
+        }
+        let refused = refused.expect("b's empty bucket refuses its call");
+        assert_eq!(asked(&format!("/b/{refused}")), 0);
+        assert_eq!(source(&sync("a", &refused).await), Some(Source::Call));
+        assert_eq!(asked(&format!("/a/{refused}")), 1);
+
+        // Breakers: `a`'s opens after two failures; `b`'s stays closed.
+        fail_a.store(true, SeqCst);
+        for name in ["f1.example", "f2.example"] {
+            let r = sync("a", name).await;
+            assert!(matches!(r, SyncResult::Error { cached: false, .. }), "{r:?}");
+        }
+        assert_eq!(sync("a", "f3.example").await, SyncResult::BreakerOpen);
+        assert_eq!(asked("/a/f3.example"), 0);
+        // `b`'s next token.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(source(&sync("b", "f3.example").await), Some(Source::Call));
+        let m = lk.metrics();
+        assert_eq!((m["a"].breaker_open, m["b"].breaker_open), (1, 0));
+    }
 }
