@@ -133,9 +133,9 @@ pub trait SpoolEnv: Send + Sync {
     fn disk_delta(&self, _loc: Loc, _delta: i64) {}
     /// The spool is evicting at `loc` (true) or no longer is (false): `spool_evicting`.
     fn evicting(&self, _loc: Loc, _on: bool) {}
-    /// Why the last write went to `data_dir` although the SSD passes (`no_room`, `write_error`),
-    /// or `None` when it reached the SSD: `spool_off_ssd`.
-    fn spool_off_ssd(&self, _reason: Option<&'static str>) {}
+    /// Why `class`'s last write went to `data_dir` although the SSD passes (`no_room`,
+    /// `write_error`), or `None` when it reached the SSD or the SSD doesn't pass: `spool_off_ssd`.
+    fn spool_off_ssd(&self, _class: Class, _reason: Option<&'static str>) {}
 }
 
 /// The limits in force (from `EdgeConfig.logging`).
@@ -410,7 +410,7 @@ impl Spool {
                         done = Some(n);
                         // Only records that reached the SSD say it takes them again.
                         if wrote {
-                            env.spool_off_ssd(None);
+                            env.spool_off_ssd(class, None);
                         }
                     }
                     Ok(None) => off = Some("no_room"),
@@ -440,8 +440,9 @@ impl Spool {
                         .ok_or_else(|| {
                             io::Error::other("no room in the spool: data_dir is down to its free-space floor")
                         })?;
-                    if wrote && off.is_some() {
-                        env.spool_off_ssd(off);
+                    // With no SSD to prefer, `ssd_unavailable` says so instead.
+                    if wrote && (off.is_some() || dirs.ssd.is_none()) {
+                        env.spool_off_ssd(class, off);
                     }
                     n
                 }
@@ -1288,7 +1289,7 @@ pub(crate) mod tests {
         fn evicting(&self, loc: Loc, on: bool) {
             self.evicting.lock().unwrap().push((loc, on));
         }
-        fn spool_off_ssd(&self, reason: Option<&'static str>) {
+        fn spool_off_ssd(&self, _class: Class, reason: Option<&'static str>) {
             *self.off.lock().unwrap() = reason;
         }
     }
@@ -1605,6 +1606,12 @@ pub(crate) mod tests {
         assert!(*env.ssd_failures.lock().unwrap() >= 1);
         assert!(s.keys().iter().all(|k| k.loc == Loc::DataDir));
         assert_eq!(*env.off.lock().unwrap(), Some("write_error"));
+        // The SSD no longer passing: the next write clears it (`ssd_unavailable` says so).
+        *env.ssd.lock().unwrap() = None;
+        let e2 = entry(2, Class::Security, Timestamp::now(), None, 0);
+        s.append(Class::Security, &[&e2], &env, &limits(), &hdr())
+            .unwrap();
+        assert_eq!(*env.off.lock().unwrap(), None);
     }
 
     #[test]

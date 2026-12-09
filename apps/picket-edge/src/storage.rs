@@ -33,6 +33,7 @@ use picket_api::session::{Disk, DiskUse, SsdParts, condition_kind};
 use crate::clock::Clock;
 use crate::conditions::Conditions;
 use crate::fsutil;
+use crate::logs::Class;
 use crate::logs::spool::{Loc, SpoolDirs, SpoolEnv, SsdSpace};
 use crate::paths::{DataLayout, HostPlatform, SsdLayout};
 
@@ -752,7 +753,10 @@ impl Storage {
             match st {
                 SsdState::Failing(f) => {
                     // The spool's writes to `data_dir` are the SSD's failure now.
-                    self.conditions.clear(condition_kind::SPOOL_OFF_SSD, None);
+                    for c in Class::ALL {
+                        self.conditions
+                            .clear(condition_kind::SPOOL_OFF_SSD, Some(c.dir_name()));
+                    }
                     self.conditions
                         .set(condition_kind::SSD_UNAVAILABLE, None, Some(f.as_str().into()))
                 }
@@ -948,14 +952,15 @@ impl SpoolEnv for Storage {
         self.disk.add(at, delta);
     }
 
-    fn spool_off_ssd(&self, reason: Option<&'static str>) {
+    fn spool_off_ssd(&self, class: Class, reason: Option<&'static str>) {
+        let key = Some(class.dir_name());
         match reason.filter(|_| self.ssd_passing()) {
             Some(r) => self.conditions.set(
                 condition_kind::SPOOL_OFF_SSD,
-                None,
+                key,
                 Some(serde_json::json!({ "reason": r })),
             ),
-            None => self.conditions.clear(condition_kind::SPOOL_OFF_SSD, None),
+            None => self.conditions.clear(condition_kind::SPOOL_OFF_SSD, key),
         }
     }
 
@@ -1491,24 +1496,31 @@ mod tests {
             Arc::clone(&conds),
             Clock::fixed(true),
         );
-        let reason = |c: &Conditions| {
+        let reason = |c: &Conditions, class: Class| {
             c.snapshot()
                 .into_iter()
-                .find(|c| c.kind == condition_kind::SPOOL_OFF_SSD)
+                .find(|c| {
+                    c.kind == condition_kind::SPOOL_OFF_SSD && c.key.as_deref() == Some(class.dir_name())
+                })
                 .map(|c| c.detail.unwrap()["reason"].as_str().unwrap().to_owned())
         };
-        s.spool_off_ssd(Some("no_room"));
-        assert_eq!(reason(&conds), None, "not before the SSD passes");
+        let (bulk, sec) = (Class::Bulk, Class::Security);
+        s.spool_off_ssd(bulk, Some("no_room"));
+        assert_eq!(reason(&conds, bulk), None, "not before the SSD passes");
         s.apply(SsdState::Passing);
-        s.spool_off_ssd(Some("no_room"));
-        assert_eq!(reason(&conds).as_deref(), Some("no_room"));
-        s.spool_off_ssd(None);
-        assert_eq!(reason(&conds), None);
-        s.spool_off_ssd(Some("write_error"));
-        assert_eq!(reason(&conds).as_deref(), Some("write_error"));
-        // The SSD failing clears it: ssd_unavailable says so.
+        s.spool_off_ssd(bulk, Some("no_room"));
+        assert_eq!(reason(&conds, bulk).as_deref(), Some("no_room"));
+        // One class reaching the SSD says nothing of the other's writes.
+        s.spool_off_ssd(sec, None);
+        assert_eq!(reason(&conds, bulk).as_deref(), Some("no_room"));
+        s.spool_off_ssd(bulk, None);
+        assert_eq!(reason(&conds, bulk), None);
+        s.spool_off_ssd(bulk, Some("write_error"));
+        s.spool_off_ssd(sec, Some("no_room"));
+        assert_eq!(reason(&conds, bulk).as_deref(), Some("write_error"));
+        // The SSD failing clears both: ssd_unavailable says so.
         s.apply(SsdState::Failing(SsdFailure::Unmounted));
-        assert_eq!(reason(&conds), None);
+        assert_eq!((reason(&conds, bulk), reason(&conds, sec)), (None, None));
     }
 
     #[test]

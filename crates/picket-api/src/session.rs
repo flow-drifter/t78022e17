@@ -616,11 +616,11 @@ pub mod condition_kind {
     /// reach the proxy, and cleared by the next one that reached it (an answer, or a refusal of
     /// the credentials or the destination), or when the config no longer names the proxy.
     pub const PROXY_UNREACHABLE: &str = "proxy_unreachable";
-    /// The SSD passes its checks but the spool writes its segments to `data_dir` (the eMMC on
-    /// UniFi) instead (#248). Detail `{"reason": …}`: `no_room` (evicting can't make room for it
+    /// The SSD passes its checks but the spool writes a class's segments to `data_dir` (the eMMC
+    /// on UniFi) instead (#248): key the class (`security`, `bulk`). Detail `{"reason": …}`: `no_room` (evicting can't make room for it
     /// above the SSD's free-space floor or under the spool's SSD cap, or the free space can't be
-    /// read) or `write_error`. Set by a write that reached `data_dir`, cleared by the next one
-    /// that reaches the SSD, or when the SSD stops passing (`ssd_unavailable` says so).
+    /// read) or `write_error`. Set by the class's write that reached `data_dir`, cleared by its
+    /// next one that reaches the SSD, or when the SSD stops passing (`ssd_unavailable` says so).
     pub const SPOOL_OFF_SSD: &str = "spool_off_ssd";
 }
 
