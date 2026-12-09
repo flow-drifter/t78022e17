@@ -14,6 +14,8 @@ export const qk = {
   issues: ["config", "issues"] as const,
   /** A proposed write's impact (`POST /config/impact`): kept only while shown (useConfigImpact). */
   impact: (change: object | null) => ["config", "impact", change] as const,
+  /** Every shown impact preview: read again after any config or settings write (#301). */
+  impacts: ["config", "impact"] as const,
   changes: ["config", "changes"] as const,
   secrets: ["config", "secrets"] as const,
   edges: ["edges"] as const,

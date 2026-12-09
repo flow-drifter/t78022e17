@@ -192,6 +192,8 @@ export function invalidateProviders(qc: ReturnType<typeof useQueryClient>) {
 
 export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind) {
   void qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
+  // A shown preview may depend on what changed (a default profile's on the client order).
+  if (kind) void qc.invalidateQueries({ queryKey: qk.impacts });
   void qc.invalidateQueries({ queryKey: qk.issues });
   void qc.invalidateQueries({ queryKey: qk.changes });
   // Statuses derive from definitions.
