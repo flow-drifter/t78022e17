@@ -66,9 +66,9 @@ describe("a profile's values", () => {
 });
 
 describe("where a setting's value comes from", () => {
-  it("says a profile's forward zones in words, an empty list as none (#149)", () => {
+  it("says a profile's forward zones in words, an empty list in words no zone id can be (#149)", () => {
     expect(valueWords("forward_zones", base({ forward_zones: ["lan", "home"] }))).toBe("lan, home");
-    expect(valueWords("forward_zones", base())).toBe("none");
+    expect(valueWords("forward_zones", base())).toBe("no forward zone");
   });
 
   it("is Set here when the profile's intent sets it (#71), with what it inherits in words", () => {
