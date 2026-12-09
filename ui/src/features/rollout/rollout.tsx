@@ -120,6 +120,17 @@ function waitingReason(follow: Follow, status: EdgeStatusView, late: boolean): s
 }
 
 /**
+ * Why core can't render the followed save for an edge, from the save's `effects`: until the
+ * edge's status names a configuration core rendered at the save's revision or later.
+ */
+function renderFailure(follow: Follow | null | undefined, edge: string, status: EdgeStatusView | undefined): string | undefined {
+  const effects = follow?.effects;
+  if (!effects || !Object.hasOwn(effects.blocked, edge)) return undefined;
+  if (effects.revision != null && (status?.config_revision ?? -1) >= effects.revision) return undefined;
+  return effects.blocked[edge];
+}
+
+/**
  * Each edge's state for the configuration (profiles, clients, listeners, settings). With a
  * `follow` an edge counts only once core names a configuration newer than the save: the old one
  * says nothing about this change. When the save's `effects` are known, an edge they name blocked
@@ -133,14 +144,11 @@ export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = fa
     const id = e.id ?? "";
     const base = { edge: id, name: e.name || id, link: edgeLink(e) };
     const status = s.statuses.get(id);
-    const blocked = follow?.effects && Object.hasOwn(follow.effects.blocked, id) ? follow.effects.blocked[id] : undefined;
-    // Core rendered the edge at the save's revision or later: the failure no longer holds.
-    const revision = follow?.effects?.revision;
-    const rendered = revision != null && (status?.config_revision ?? -1) >= revision;
-    if (blocked !== undefined && !rendered) return { ...base, state: "unconfirmed", offline: status ? !status.online : undefined, reason: `Core can't render this change for it: ${escapeControl(blocked)}.` };
+    const failure = renderFailure(follow, id, status);
+    if (failure !== undefined) return { ...base, state: "unconfirmed", offline: status ? !status.online : undefined, reason: `Core can't render this change for it: ${escapeControl(failure)}.` };
     if (!status) return { ...base, state: "unconfirmed", reason: s.unread.includes(id) ? "Its status could not be read." : "Reading its status…" };
     const st = rolloutOfStatus(status);
-    if (follow?.effects && blocked === undefined && !follow.effects.edges.includes(id)) return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };
+    if (follow?.effects && !follow.effects.edges.includes(id) && !Object.hasOwn(follow.effects.blocked, id)) return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };
     const c = st.config;
     if (!c?.published) return { ...base, state: "unconfirmed", offline: !st.online, reason: status.config_held ? `${escapeControl(status.config_held.message)}.` : "Core has not published a configuration to this edge." };
     if (follow && !isNewConfig(follow, id, c, status)) {
