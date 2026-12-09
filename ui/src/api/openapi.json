@@ -824,7 +824,7 @@
               "$ref": "#/components/schemas/Duration"
             },
             "default": {},
-            "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and\n`lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+            "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
             "type": "object"
           },
           "evidence_per_alert": {
@@ -9951,6 +9951,9 @@
           "disk.data_dir.reserved",
           "disk.ssd_dir.size",
           "disk.ssd_dir.reserved",
+          "disk.data_dir.floor",
+          "disk.ssd_dir.floor",
+          "disk.ssd_dir.parts",
           "host_mem_size",
           "host_swap_size",
           "host_swap_used",
@@ -10431,6 +10434,13 @@
               "db"
             ]
           },
+          "disk.data_dir.floor": {
+            "family": "picket_disk_data_dir_floor",
+            "kind": "gauge",
+            "labels": [
+              "edge"
+            ]
+          },
           "disk.data_dir.free": {
             "family": "picket_disk_data_dir_free",
             "kind": "gauge",
@@ -10459,11 +10469,26 @@
               "edge"
             ]
           },
+          "disk.ssd_dir.floor": {
+            "family": "picket_disk_ssd_dir_floor",
+            "kind": "gauge",
+            "labels": [
+              "edge"
+            ]
+          },
           "disk.ssd_dir.free": {
             "family": "picket_disk_ssd_dir_free",
             "kind": "gauge",
             "labels": [
               "edge"
+            ]
+          },
+          "disk.ssd_dir.parts": {
+            "family": "picket_disk_ssd_dir_parts",
+            "kind": "gauge",
+            "labels": [
+              "edge",
+              "part"
             ]
           },
           "disk.ssd_dir.reserved": {
@@ -17023,14 +17048,14 @@
                       "$ref": "#/components/schemas/Duration"
                     },
                     "default": {},
-                    "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and\n`lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+                    "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
                     "type": "object"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd` and\n`lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
+                "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
               },
               "evidence_per_alert": {
                 "anyOf": [
@@ -20593,6 +20618,7 @@
                 "edge_helper_unreachable",
                 "edge_ssd_unavailable",
                 "edge_diag_off_ssd",
+                "edge_spool_off_ssd",
                 "edge_cold_unchecked",
                 "edge_crash_loop",
                 "edge_panic",

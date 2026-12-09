@@ -453,8 +453,8 @@ function Traffic({ edge }: { edge: EdgeView }) {
         <MetricPanel title="Age of the oldest waiting record" series={["spool.oldest_ts"]} investigation={inv} transform={spoolAge} format={(v) => formatSeconds(v)} specs={[{ match: () => true, label: "oldest record" }]} />
         <MetricPanel
           title="Disk"
-          description="Picket's files, the free space, the file system's size and the space it keeps for its own use, in the edge's data folder and on its SSD."
-          series={["disk.data_dir.used", "disk.data_dir.free", "disk.data_dir.size", "disk.data_dir.reserved", "disk.ssd_dir.used", "disk.ssd_dir.free", "disk.ssd_dir.size", "disk.ssd_dir.reserved"]}
+          description="Picket's files, the free space, the file system's size, the space it keeps for its own use and the free space Picket's log records and diagnostics leave, in the edge's data folder and on its SSD."
+          series={["disk.data_dir.used", "disk.data_dir.free", "disk.data_dir.size", "disk.data_dir.reserved", "disk.data_dir.floor", "disk.ssd_dir.used", "disk.ssd_dir.free", "disk.ssd_dir.size", "disk.ssd_dir.reserved", "disk.ssd_dir.floor"]}
           investigation={inv}
           format={formatBytes}
           specs={[
@@ -462,11 +462,21 @@ function Traffic({ edge }: { edge: EdgeView }) {
             { match: (l) => l.name === "disk.data_dir.free", label: "data folder free" },
             { match: (l) => l.name === "disk.data_dir.size", label: "data folder's file system" },
             { match: (l) => l.name === "disk.data_dir.reserved", label: "data folder reserved" },
+            { match: (l) => l.name === "disk.data_dir.floor", label: "data folder floor" },
             { match: (l) => l.name === "disk.ssd_dir.used", label: "SSD used" },
             { match: (l) => l.name === "disk.ssd_dir.free", label: "SSD free" },
             { match: (l) => l.name === "disk.ssd_dir.size", label: "SSD's file system" },
             { match: (l) => l.name === "disk.ssd_dir.reserved", label: "SSD reserved" },
+            { match: (l) => l.name === "disk.ssd_dir.floor", label: "SSD floor" },
           ]}
+        />
+        <MetricPanel
+          title="Picket's files on the SSD"
+          description="What Picket keeps on the edge's SSD: bundle files, log records waiting for core, verdict sets and the edge's diagnostics."
+          series={["disk.ssd_dir.parts"]}
+          investigation={inv}
+          format={formatBytes}
+          specs={[{ match: () => true, label: (l) => l.labels.part ?? "?" }]}
         />
         <MetricPanel
           title="Time to apply a version"

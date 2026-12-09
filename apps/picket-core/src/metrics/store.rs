@@ -302,12 +302,24 @@ pub fn flatten(edge: &str, hb: &Heartbeat) -> Vec<(String, Labels, Value)> {
         num("disk.data_dir.free", &base, d.free);
         num("disk.data_dir.size", &base, d.size);
         num("disk.data_dir.reserved", &base, d.reserved);
+        num("disk.data_dir.floor", &base, d.floor);
     }
     if let Some(d) = hb.disk.ssd_dir {
         num("disk.ssd_dir.used", &base, d.used);
         num("disk.ssd_dir.free", &base, d.free);
         num("disk.ssd_dir.size", &base, d.size);
         num("disk.ssd_dir.reserved", &base, d.reserved);
+        num("disk.ssd_dir.floor", &base, d.floor);
+    }
+    if let Some(p) = hb.disk.ssd_parts {
+        for (part, v) in [
+            ("bundles", p.bundles),
+            ("spool", p.spool),
+            ("verdicts", p.verdicts),
+            ("logs", p.logs),
+        ] {
+            num("disk.ssd_dir.parts", &labels(edge, &[("part", part)]), Some(v));
+        }
     }
     if let Some(h) = hb.host {
         num("host_mem_size", &base, h.mem_total);

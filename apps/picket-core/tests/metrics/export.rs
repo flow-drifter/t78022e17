@@ -269,8 +269,9 @@ fn full_heartbeat(ts: Timestamp) -> Value {
         "rss": next(), "bundle_mem": next(), "mem_available": next(),
         "cpu_ms": {"edge": next(), "helper": next()},
         "cgroup_mem": {"unit": next(), "helper_rss": next()},
-        "disk": {"data_dir": {"used": next(), "free": next(), "size": next(), "reserved": next()},
-                 "ssd_dir": {"used": next(), "free": next(), "size": next(), "reserved": next()}},
+        "disk": {"data_dir": {"used": next(), "free": next(), "size": next(), "reserved": next(), "floor": next()},
+                 "ssd_dir": {"used": next(), "free": next(), "size": next(), "reserved": next(), "floor": next()},
+                 "ssd_parts": {"bundles": next(), "spool": next(), "verdicts": next(), "logs": next()}},
         "host": {"mem_total": next(), "cpu_busy_ticks": 100, "cpu_total_ticks": 1_000, "cpu_count": next(),
                  "cgroup_mem_limit": next(), "cgroup_cpu_throttled_us": 5_000_000,
                  "swap_disk_size": next(), "swap_disk_used": next(),
@@ -313,6 +314,11 @@ const RENAMED: &[(&str, &str)] = &[
     ("host.cgroup_cpu_throttled_us", "cgroup_cpu_throttled_ms"),
     ("host.cpu_busy_ticks", "host_cpu_busy_ratio"),
     ("host.cpu_total_ticks", "host_cpu_busy_ratio"),
+    // #248: one series, labelled by part.
+    ("disk.ssd_parts.bundles", "disk.ssd_dir.parts"),
+    ("disk.ssd_parts.spool", "disk.ssd_dir.parts"),
+    ("disk.ssd_parts.verdicts", "disk.ssd_dir.parts"),
+    ("disk.ssd_parts.logs", "disk.ssd_dir.parts"),
 ];
 
 /// Series core works out from two heartbeats, so one heartbeat's flattening doesn't yield them.
@@ -793,6 +799,7 @@ async fn every_series_is_exported_with_its_type_and_labels() {
                     let v = match *k {
                         "edge" => edge.id.clone(),
                         "backing" => "disk".to_string(),
+                        "part" => "spool".to_string(),
                         _ => KEY.to_string(),
                     };
                     (k.to_string(), v)
@@ -870,6 +877,14 @@ async fn every_series_is_exported_with_its_type_and_labels() {
         scrape.value("picket_host_zram_mem_used", &[("edge", &edge.id)]),
         last["host"]["zram_mem_used"].as_f64()
     );
+    // Each part of the SSD's bytes under its own label (#248).
+    for part in ["bundles", "spool", "verdicts", "logs"] {
+        assert_eq!(
+            scrape.value("picket_disk_ssd_dir_parts", &[("edge", &edge.id), ("part", part)]),
+            last["disk"]["ssd_parts"][part].as_f64(),
+            "part={part}"
+        );
+    }
     // Core's histograms are totals since core started: a second sample adds to the first.
     st.metrics
         .histograms(

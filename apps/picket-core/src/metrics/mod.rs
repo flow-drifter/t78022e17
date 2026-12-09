@@ -104,6 +104,8 @@ const E_REASON: &[&str] = &["edge", "reason"];
 const E_CAUSE: &[&str] = &["edge", "cause"];
 const E_KIND: &[&str] = &["edge", "kind"];
 const E_BACKING: &[&str] = &["edge", "backing"];
+/// What holds Picket's bytes on an edge's SSD: `bundles`, `spool`, `verdicts`, `logs` (#248).
+const E_PART: &[&str] = &["edge", "part"];
 const BACKING: &[&str] = &["backing"];
 const PROVIDER: &[&str] = &["provider"];
 const PROVIDER_RESULT: &[&str] = &["provider", "result"];
@@ -176,6 +178,10 @@ pub const HEARTBEAT_SERIES: &[Series] = &[
     s("disk.data_dir.reserved", Gauge, E),
     s("disk.ssd_dir.size", Gauge, E),
     s("disk.ssd_dir.reserved", Gauge, E),
+    // #248: the free space the spool and diagnostic logs leave, and Picket's SSD bytes by part.
+    s("disk.data_dir.floor", Gauge, E),
+    s("disk.ssd_dir.floor", Gauge, E),
+    s("disk.ssd_dir.parts", Gauge, E_PART),
     s("host_mem_size", Gauge, E),
     s("host_swap_size", Gauge, E_BACKING),
     s("host_swap_used", Gauge, E_BACKING),
@@ -322,11 +328,12 @@ pub fn scope_of(name: &str) -> Option<&'static str> {
         | "disk.ssd_dir.size"
         | "disk.data_dir.reserved"
         | "disk.ssd_dir.reserved"
+        | "disk.data_dir.floor"
+        | "disk.ssd_dir.floor"
         | "core_disk_free"
         | "core_disk_size" => "filesystem",
-        "disk.data_dir.used" | "disk.ssd_dir.used" | "core_disk_used" | "db_bytes" | "store_bytes" => {
-            "directory"
-        }
+        "disk.data_dir.used" | "disk.ssd_dir.used" | "disk.ssd_dir.parts" | "core_disk_used" | "db_bytes"
+        | "store_bytes" => "directory",
         _ => return None,
     })
 }

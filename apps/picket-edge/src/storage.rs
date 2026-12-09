@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use tokio::sync::{Notify, watch};
 
-use picket_api::session::{Disk, DiskUse, condition_kind};
+use picket_api::session::{Disk, DiskUse, SsdParts, condition_kind};
 
 use crate::clock::Clock;
 use crate::conditions::Conditions;
@@ -418,7 +418,12 @@ pub fn ssd_space(path: &Path) -> Option<(u64, u64)> {
     let s = rustix::fs::statvfs(path).ok()?;
     let avail = s.f_bavail.saturating_mul(s.f_frsize);
     let total = s.f_blocks.saturating_mul(s.f_frsize);
-    Some((avail, GIB.max(total / 100)))
+    Some((avail, floor(total)))
+}
+
+/// The free space left on a file system of `total` bytes: max(1 GiB, 1 %).
+fn floor(total: u64) -> u64 {
+    GIB.max(total / 100)
 }
 
 /// `f_bavail × f_frsize` for `path` (heartbeat `disk.*.free`).
@@ -428,45 +433,90 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
         .map(|s| s.f_bavail.saturating_mul(s.f_frsize))
 }
 
-/// The file system holding `path`: free (`f_bavail`), total (`f_blocks`) and reserved
-/// (`f_bfree − f_bavail`) bytes, each `None` when `statvfs` fails (heartbeat `disk.*`, A-15).
-pub fn fs_bytes(path: &Path) -> (Option<u64>, Option<u64>, Option<u64>) {
+/// The file system holding `path` (heartbeat `disk.*`, A-15): free (`f_bavail`), size
+/// (`f_blocks`), reserved (`f_bfree − f_bavail`) and its [`floor`], all null when `statvfs` fails.
+fn fs_use(path: &Path) -> DiskUse {
     match rustix::fs::statvfs(path) {
-        Ok(s) => (
-            Some(s.f_bavail.saturating_mul(s.f_frsize)),
-            Some(s.f_blocks.saturating_mul(s.f_frsize)),
-            Some(s.f_bfree.saturating_sub(s.f_bavail).saturating_mul(s.f_frsize)),
-        ),
-        Err(_) => (None, None, None),
+        Ok(s) => {
+            let size = s.f_blocks.saturating_mul(s.f_frsize);
+            DiskUse {
+                free: Some(s.f_bavail.saturating_mul(s.f_frsize)),
+                size: Some(size),
+                reserved: Some(s.f_bfree.saturating_sub(s.f_bavail).saturating_mul(s.f_frsize)),
+                floor: Some(floor(size)),
+                ..DiskUse::default()
+            }
+        }
+        Err(_) => DiskUse::default(),
     }
+}
+
+/// What holds Picket's bytes on the SSD (heartbeat `disk.ssd_parts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SsdPart {
+    Bundles,
+    Spool,
+    Verdicts,
+    Logs,
+}
+
+/// Where a change in Picket's disk use is counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    DataDir,
+    Ssd(SsdPart),
 }
 
 /// Picket's disk use per location: running totals, recounted at start (api.md §3 `disk`).
 #[derive(Default)]
 pub struct DiskUsage {
-    pub data_dir: AtomicU64,
-    pub ssd_dir: AtomicU64,
+    data_dir: AtomicU64,
+    /// By [`SsdPart`], in its order.
+    ssd: [AtomicU64; 4],
     /// Set once the first recount finished (before it, `used` is null).
     pub counted: std::sync::atomic::AtomicBool,
 }
 
 impl DiskUsage {
-    pub fn add(&self, loc: Loc, delta: i64) {
-        let c = match loc {
-            Loc::DataDir => &self.data_dir,
-            Loc::Ssd => &self.ssd_dir,
-        };
+    fn counter(&self, at: Place) -> &AtomicU64 {
+        match at {
+            Place::DataDir => &self.data_dir,
+            Place::Ssd(p) => &self.ssd[p as usize],
+        }
+    }
+
+    pub fn add(&self, at: Place, delta: i64) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "closure always returns Some; try_update cannot fail"
         )]
-        let _ = c.try_update(Relaxed, Relaxed, |v| Some(v.saturating_add_signed(delta)));
+        let _ = self
+            .counter(at)
+            .try_update(Relaxed, Relaxed, |v| Some(v.saturating_add_signed(delta)));
     }
 
+    fn set(&self, at: Place, bytes: u64) {
+        self.counter(at).store(bytes, Relaxed);
+    }
+
+    /// The total at `loc` (on the SSD, all its parts).
     pub fn get(&self, loc: Loc) -> u64 {
         match loc {
             Loc::DataDir => self.data_dir.load(Relaxed),
-            Loc::Ssd => self.ssd_dir.load(Relaxed),
+            Loc::Ssd => self
+                .ssd
+                .iter()
+                .fold(0u64, |acc, c| acc.saturating_add(c.load(Relaxed))),
+        }
+    }
+
+    pub fn ssd_parts(&self) -> SsdParts {
+        let part = |p: SsdPart| self.ssd[p as usize].load(Relaxed);
+        SsdParts {
+            bundles: part(SsdPart::Bundles),
+            spool: part(SsdPart::Spool),
+            verdicts: part(SsdPart::Verdicts),
+            logs: part(SsdPart::Logs),
         }
     }
 }
@@ -701,6 +751,8 @@ impl Storage {
         if prev != st {
             match st {
                 SsdState::Failing(f) => {
+                    // The spool's writes to `data_dir` are the SSD's failure now.
+                    self.conditions.clear(condition_kind::SPOOL_OFF_SSD, None);
                     self.conditions
                         .set(condition_kind::SSD_UNAVAILABLE, None, Some(f.as_str().into()))
                 }
@@ -713,45 +765,49 @@ impl Storage {
     /// Recounts Picket's disk use (at start, then periodically to correct drift).
     pub fn recount(&self) {
         let data = count_bytes(std::slice::from_ref(&self.data.root));
-        self.disk.data_dir.store(data, Relaxed);
+        self.disk.set(Place::DataDir, data);
         self.recount_ssd();
         self.disk.counted.store(true, Relaxed);
     }
 
-    /// Recounts Picket's files on the SSD.
+    /// Recounts Picket's files on the SSD, each part on its own.
     fn recount_ssd(&self) {
         if let Some(s) = &self.ssd {
-            let roots = [s.bundles_dir(), s.spool_dir(), s.verdicts_dir(), s.marker()];
+            let count = |d: PathBuf| count_bytes(&[d]);
+            self.disk
+                .set(Place::Ssd(SsdPart::Bundles), count(s.bundles_dir()));
+            self.disk.set(Place::Ssd(SsdPart::Spool), count(s.spool_dir()));
+            self.disk
+                .set(Place::Ssd(SsdPart::Verdicts), count(s.verdicts_dir()));
             // Of `logs/`, only the service's own log files count: what its retention can free.
-            let ssd = count_bytes(&roots).saturating_add(crate::diag_log::own_bytes(&s.logs_dir()));
-            self.disk.ssd_dir.store(ssd, Relaxed);
+            self.disk.set(
+                Place::Ssd(SsdPart::Logs),
+                crate::diag_log::own_bytes(&s.logs_dir()),
+            );
         }
     }
 
     /// The heartbeat's `disk` block.
     pub fn disk_snapshot(&self) -> Disk {
         let counted = self.disk.counted.load(Relaxed);
-        let (free, size, reserved) = fs_bytes(&self.data.root);
         Disk {
             data_dir: Some(DiskUse {
                 used: counted.then(|| self.disk.get(Loc::DataDir)),
-                free,
-                size,
-                reserved,
+                ..fs_use(&self.data.root)
             }),
-            ssd_dir: self.ssd.as_ref().map(|s| {
-                let (free, size, reserved) = if self.ssd_passing() {
-                    fs_bytes(&s.root)
+            ssd_dir: self.ssd.as_ref().map(|s| DiskUse {
+                used: counted.then(|| self.disk.get(Loc::Ssd)),
+                ..if self.ssd_passing() {
+                    fs_use(&s.root)
                 } else {
-                    (None, None, None)
-                };
-                DiskUse {
-                    used: counted.then(|| self.disk.get(Loc::Ssd)),
-                    free,
-                    size,
-                    reserved,
+                    DiskUse::default()
                 }
             }),
+            ssd_parts: self
+                .ssd
+                .as_ref()
+                .filter(|_| counted)
+                .map(|_| self.disk.ssd_parts()),
         }
     }
 
@@ -829,6 +885,10 @@ impl crate::diag_log::Target for Storage {
         self.recheck();
     }
 
+    fn disk_delta(&self, delta: i64) {
+        self.disk.add(Place::Ssd(SsdPart::Logs), delta);
+    }
+
     fn off_ssd(&self, reason: Option<&'static str>) {
         let mut failure = self.diag_failure.lock().unwrap_or_else(|p| p.into_inner());
         *failure = reason;
@@ -874,7 +934,22 @@ impl SpoolEnv for Storage {
     }
 
     fn disk_delta(&self, loc: Loc, delta: i64) {
-        self.disk.add(loc, delta);
+        let at = match loc {
+            Loc::DataDir => Place::DataDir,
+            Loc::Ssd => Place::Ssd(SsdPart::Spool),
+        };
+        self.disk.add(at, delta);
+    }
+
+    fn spool_off_ssd(&self, reason: Option<&'static str>) {
+        match reason.filter(|_| self.ssd_passing()) {
+            Some(r) => self.conditions.set(
+                condition_kind::SPOOL_OFF_SSD,
+                None,
+                Some(serde_json::json!({ "reason": r })),
+            ),
+            None => self.conditions.clear(condition_kind::SPOOL_OFF_SSD, None),
+        }
     }
 
     fn evicting(&self, loc: Loc, on: bool) {
@@ -1382,6 +1457,51 @@ mod tests {
         s.apply(SsdState::Passing);
         assert_eq!(std::fs::read_dir(&seg_dir).unwrap().count(), 1);
         assert!(s.disk.get(Loc::Ssd) >= 20_000);
+        // The heartbeat splits the total by part and gives each file system's floor.
+        s.recount();
+        let disk = s.disk_snapshot();
+        let ssd = disk.ssd_dir.unwrap();
+        let parts = disk.ssd_parts.unwrap();
+        assert!(parts.spool >= 20_000);
+        assert_eq!((parts.bundles, parts.verdicts, parts.logs), (0, 0, 0));
+        assert_eq!(ssd.used, Some(parts.spool));
+        assert_eq!(ssd.floor, ssd.size.map(floor));
+        assert!(ssd.floor >= Some(GIB));
+        let data = disk.data_dir.unwrap();
+        assert_eq!(data.floor, data.size.map(floor));
+    }
+
+    #[test]
+    fn spool_off_ssd_holds_only_while_the_ssd_passes() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, _rx) = LogProducer::new("b".into(), Arc::default());
+        let conds = Conditions::new(p);
+        let s = Storage::new(
+            HostPlatform::Unifi,
+            DataLayout::new(d.path().join("var")),
+            Some(d.path().join("volume1/.picket")),
+            MountTables::default(),
+            Arc::clone(&conds),
+            Clock::fixed(true),
+        );
+        let reason = |c: &Conditions| {
+            c.snapshot()
+                .into_iter()
+                .find(|c| c.kind == condition_kind::SPOOL_OFF_SSD)
+                .map(|c| c.detail.unwrap()["reason"].as_str().unwrap().to_owned())
+        };
+        s.spool_off_ssd(Some("floor"));
+        assert_eq!(reason(&conds), None, "not before the SSD passes");
+        s.apply(SsdState::Passing);
+        s.spool_off_ssd(Some("floor"));
+        assert_eq!(reason(&conds).as_deref(), Some("floor"));
+        s.spool_off_ssd(None);
+        assert_eq!(reason(&conds), None);
+        s.spool_off_ssd(Some("write_error"));
+        assert_eq!(reason(&conds).as_deref(), Some("write_error"));
+        // The SSD failing clears it: ssd_unavailable says so.
+        s.apply(SsdState::Failing(SsdFailure::Unmounted));
+        assert_eq!(reason(&conds), None);
     }
 
     #[test]
@@ -1415,8 +1535,21 @@ mod tests {
         std::fs::write(d.path().join("sub/b"), vec![1u8; 10_000]).unwrap();
         assert!(count_bytes(&[d.path().to_path_buf()]) >= 20_000);
         let u = DiskUsage::default();
-        u.add(Loc::DataDir, 100);
-        u.add(Loc::DataDir, -300);
+        u.add(Place::DataDir, 100);
+        u.add(Place::DataDir, -300);
         assert_eq!(u.get(Loc::DataDir), 0);
+        // The SSD's total is its parts'.
+        u.add(Place::Ssd(SsdPart::Spool), 300);
+        u.add(Place::Ssd(SsdPart::Logs), 40);
+        u.add(Place::Ssd(SsdPart::Logs), -10);
+        assert_eq!(u.get(Loc::Ssd), 330);
+        assert_eq!(
+            u.ssd_parts(),
+            SsdParts {
+                spool: 300,
+                logs: 30,
+                ..SsdParts::default()
+            }
+        );
     }
 }

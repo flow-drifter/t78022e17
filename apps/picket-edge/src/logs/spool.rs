@@ -133,6 +133,9 @@ pub trait SpoolEnv: Send + Sync {
     fn disk_delta(&self, _loc: Loc, _delta: i64) {}
     /// The spool is evicting at `loc` (true) or no longer is (false): `spool_evicting`.
     fn evicting(&self, _loc: Loc, _on: bool) {}
+    /// Why the last write went to `data_dir` although the SSD passes (`floor`, `write_error`), or
+    /// `None` when it didn't: `spool_off_ssd`.
+    fn spool_off_ssd(&self, _reason: Option<&'static str>) {}
 }
 
 /// The limits in force (from `EdgeConfig.logging`).
@@ -400,19 +403,22 @@ impl Spool {
             // numbering a segment there, so the number follows its earlier segments.
             self.sync_ssd_to(dirs.ssd.clone());
             let mut done = None;
+            let mut off = None;
             if let Some(ssd) = dirs.ssd.as_ref() {
                 match self.append_member(Loc::Ssd, ssd, class, &entries[start..], env, limits, header) {
                     Ok(Some(n)) => done = Some(n),
-                    Ok(None) => {}
+                    Ok(None) => off = Some("floor"),
                     Err(e) => {
                         tracing::warn!(
                             "spool write on the SSD failed, using data_dir: {}",
                             crate::diag::cap(e)
                         );
                         env.ssd_failed();
+                        off = Some("write_error");
                     }
                 }
             }
+            env.spool_off_ssd(off);
             let n = match done {
                 Some(n) => n,
                 None => self
@@ -1224,6 +1230,8 @@ pub(crate) mod tests {
         pub synced: AtomicBool,
         pub ssd_failures: Mutex<u32>,
         pub evicting: Mutex<Vec<(Loc, bool)>>,
+        /// The last [`SpoolEnv::spool_off_ssd`] reason.
+        pub off: Mutex<Option<&'static str>>,
     }
 
     impl FakeEnv {
@@ -1237,6 +1245,7 @@ pub(crate) mod tests {
                 synced: AtomicBool::new(true),
                 ssd_failures: Mutex::new(0),
                 evicting: Mutex::new(vec![]),
+                off: Mutex::new(None),
             }
         }
     }
@@ -1265,6 +1274,9 @@ pub(crate) mod tests {
         }
         fn evicting(&self, loc: Loc, on: bool) {
             self.evicting.lock().unwrap().push((loc, on));
+        }
+        fn spool_off_ssd(&self, reason: Option<&'static str>) {
+            *self.off.lock().unwrap() = reason;
         }
     }
 
@@ -1542,6 +1554,7 @@ pub(crate) mod tests {
             avail: 0,
             floor: 1 << 30,
         });
+        assert_eq!(*env.off.lock().unwrap(), None);
         let more = entry(10_000, Class::Security, now, None, 0);
         s.append(Class::Security, &[&more], &env, &limits(), &hdr())
             .unwrap();
@@ -1550,6 +1563,16 @@ pub(crate) mod tests {
                 .iter()
                 .any(|k| k.loc == Loc::DataDir && k.class == Class::Security)
         );
+        assert_eq!(*env.off.lock().unwrap(), Some("floor"));
+        // Room again: the next write reaches the SSD and says so.
+        *env.space.lock().unwrap() = Some(SsdSpace {
+            avail: 100 << 30,
+            floor: 1 << 30,
+        });
+        let last = entry(10_001, Class::Security, now, None, 0);
+        s.append(Class::Security, &[&last], &env, &limits(), &hdr())
+            .unwrap();
+        assert_eq!(*env.off.lock().unwrap(), None);
     }
 
     #[test]
@@ -1568,6 +1591,7 @@ pub(crate) mod tests {
         s.append(Class::Security, &[&e], &env, &limits(), &hdr()).unwrap();
         assert!(*env.ssd_failures.lock().unwrap() >= 1);
         assert!(s.keys().iter().all(|k| k.loc == Loc::DataDir));
+        assert_eq!(*env.off.lock().unwrap(), Some("write_error"));
     }
 
     #[test]

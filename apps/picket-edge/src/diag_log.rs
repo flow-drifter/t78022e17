@@ -60,6 +60,9 @@ pub trait Target: Send + Sync {
     /// Lines meant for [`Target::log_dir`] go to stderr now, and why ([`off_reason`]), or no
     /// longer do (`None`: they reach it again, or there's no directory to reach). Said on change.
     fn off_ssd(&self, reason: Option<&'static str>);
+    /// The log files in [`Target::log_dir`] grew (appends) or shrank (deletions) by `delta`
+    /// allocated bytes: the SSD's running total between recounts ([`own_bytes`]).
+    fn disk_delta(&self, _delta: i64) {}
 }
 
 /// Why a line didn't reach the log directory, `diag_off_ssd`'s detail: `floor` (the SSD is down
@@ -304,7 +307,12 @@ impl Router {
         };
         {
             let mut file = lock(&self.file);
-            match file.write(&dir, line, Timestamp::now(), t.clock_synced()) {
+            let written = file.write(&dir, line, Timestamp::now(), t.clock_synced());
+            let delta = std::mem::take(&mut file.delta);
+            if delta != 0 {
+                t.disk_delta(delta);
+            }
+            match written {
                 Ok(()) => {
                     if file.failing.take().is_some() {
                         drop(file);
@@ -361,6 +369,9 @@ pub struct FileLog {
     pruned: bool,
     /// The last write failed, and why ([`off_reason`]).
     failing: Option<&'static str>,
+    /// Allocated bytes the files gained (appends) less what deletions freed, since the router
+    /// last took it ([`Target::disk_delta`]).
+    delta: i64,
 }
 
 impl FileLog {
@@ -375,6 +386,7 @@ impl FileLog {
             current: None,
             pruned: false,
             failing: None,
+            delta: 0,
         }
     }
 
@@ -434,24 +446,44 @@ impl FileLog {
                 .custom_flags(fsutil::o_nofollow())
                 .open(dir.join(UNDATED))?;
         }
-        f.write_all(&rec)
+        let before = fsutil::allocated_bytes(&f.metadata()?);
+        let written = f.write_all(&rec);
+        // Counted even when the append failed part-way: what it allocated stays.
+        if let Ok(m) = f.metadata() {
+            self.delta = self
+                .delta
+                .saturating_add(fsutil::byte_delta(fsutil::allocated_bytes(&m), before));
+        }
+        written
+    }
+
+    /// Deletes a rotated file, counting what it frees.
+    fn remove(&mut self, p: &Path, m: &fs::Metadata) -> bool {
+        let gone = fs::remove_file(p).is_ok();
+        if gone {
+            self.delta = self
+                .delta
+                .saturating_add(fsutil::byte_delta(0, fsutil::allocated_bytes(m)));
+        }
+        gone
     }
 
     /// Leaves the SSD's free-space floor free (the spool's rule, so diagnostics never push it
     /// into evicting records): the oldest rotated files go first; if that isn't enough, the line
     /// isn't written here. Space is measured again after each deletion, since a file a reader
     /// still holds open gives nothing back.
-    fn keep_floor(&self, dir: &Path, need: u64) -> io::Result<()> {
+    fn keep_floor(&mut self, dir: &Path, need: u64) -> io::Result<()> {
+        let space = self.space;
         let fits = || -> io::Result<bool> {
             let (avail, floor) =
-                (self.space)(dir).ok_or_else(|| io::Error::other("can't read the SSD's free space"))?;
+                space(dir).ok_or_else(|| io::Error::other("can't read the SSD's free space"))?;
             Ok(avail >= floor.saturating_add(need))
         };
         if fits()? {
             return Ok(());
         }
-        for (_, p, _) in rotated(dir).unwrap_or_default() {
-            if fs::remove_file(&p).is_ok() && fits()? {
+        for (_, p, m) in rotated(dir).unwrap_or_default() {
+            if self.remove(&p, &m) && fits()? {
                 return Ok(());
             }
         }
@@ -462,7 +494,7 @@ impl FileLog {
     }
 
     /// Deletes rotated files past the age, then the oldest past the total.
-    fn prune(&self, dir: &Path, now: Timestamp, synced: bool) {
+    fn prune(&mut self, dir: &Path, now: Timestamp, synced: bool) {
         let Ok(mut files) = rotated(dir) else {
             return;
         };
@@ -493,12 +525,13 @@ impl FileLog {
                 let _ = fs::remove_file(&flag);
             }
         } else if synced {
+            let keep_age = self.limits.keep_age;
             files.retain(|(_, p, m)| {
                 let mtime = m.modified().ok();
                 let old = mtime
                     .and_then(|t| Timestamp::try_from(t).ok())
-                    .is_some_and(|t| now.duration_since(t) >= self.limits.keep_age);
-                !(old && fs::remove_file(p).is_ok())
+                    .is_some_and(|t| now.duration_since(t) >= keep_age);
+                !(old && self.remove(p, m))
             });
         }
         let current = fs::symlink_metadata(dir.join(FILE)).map_or(0, |m| m.len());
@@ -509,7 +542,7 @@ impl FileLog {
             if total <= self.limits.max_total {
                 break;
             }
-            if fs::remove_file(p).is_ok() {
+            if self.remove(p, m) {
                 total = total.saturating_sub(m.len());
             }
         }
@@ -846,6 +879,26 @@ mod tests {
     }
 
     #[test]
+    fn counts_what_its_files_gain_and_free() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = &logs_in(&d);
+        let mut log = log_with(small());
+        let now = Timestamp::now();
+        // Enough to rotate (200 bytes) and prune by total (1000) many times over.
+        for i in 0..200 {
+            let line = format!("line {i} {}", "x".repeat(40));
+            log.write(dir, line.as_bytes(), now, true).unwrap();
+        }
+        assert!(names(dir).len() > 1, "rotated");
+        let own = |dir: &Path| i64::try_from(own_bytes(dir)).unwrap();
+        assert_eq!(log.delta, own(dir));
+        // Pruning by age frees what it deletes.
+        log.prune(dir, now + SignedDuration::from_hours(73), true);
+        assert_eq!(names(dir), ["edge.log"]);
+        assert_eq!(log.delta, own(dir));
+    }
+
+    #[test]
     fn keeps_the_free_space_floor() {
         // 10 bytes free above nothing, a floor of 100: the line needs ~30 more.
         fn tight(_: &Path) -> Option<(u64, u64)> {
@@ -889,10 +942,12 @@ mod tests {
             max_total: 1 << 20,
             ..small()
         };
-        FileLog::with_space(roomy_total, freed)
-            .write(dir, b"a", now, true)
-            .unwrap();
+        let before = i64::try_from(own_bytes(dir)).unwrap();
+        let mut log = FileLog::with_space(roomy_total, freed);
+        log.write(dir, b"a", now, true).unwrap();
         assert_eq!(names(dir), ["edge.log", "edge.log.4"]);
+        // The deleted files count as freed.
+        assert_eq!(before + log.delta, i64::try_from(own_bytes(dir)).unwrap());
     }
 
     #[test]
@@ -959,6 +1014,7 @@ mod tests {
         dir: Option<PathBuf>,
         failed: AtomicBool,
         off: Mutex<Vec<Option<&'static str>>>,
+        delta: Mutex<i64>,
     }
 
     fn fake(dir: Option<PathBuf>) -> Arc<Fake> {
@@ -966,6 +1022,7 @@ mod tests {
             dir,
             failed: AtomicBool::new(false),
             off: Mutex::default(),
+            delta: Mutex::default(),
         })
     }
 
@@ -981,6 +1038,9 @@ mod tests {
         }
         fn off_ssd(&self, reason: Option<&'static str>) {
             lock(&self.off).push(reason);
+        }
+        fn disk_delta(&self, delta: i64) {
+            *lock(&self.delta) += delta;
         }
     }
 
@@ -1032,6 +1092,10 @@ mod tests {
         router.write_line(b"six\n", &mut out);
         assert!(out.is_empty());
         assert_eq!(*lock(&ok.off), [None]);
+        // What its files took, as a recount finds it.
+        let own = i64::try_from(own_bytes(&d.path().join("logs"))).unwrap();
+        assert!(own > 0);
+        assert_eq!(*lock(&ok.delta), own);
     }
 
     #[test]

@@ -94,6 +94,10 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
     effect: "The edge's SSD works, but its diagnostics cannot be written there, so they go to the gateway's own storage instead.",
     next: "If the reason is the logs directory's owner or permissions, make it owned by the edge's service user and not open to others (mode 750, files 640).",
   },
+  edge_spool_off_ssd: {
+    effect: "The edge's SSD works, but the log records it holds for core go to the gateway's own storage instead, which wears it.",
+    next: "If the reason is the free-space floor, free space on the SSD or move other data off it.",
+  },
   edge_secrets_unavailable: {
     effect: "The edge cannot open the secrets core sent it. Its lookup providers keep the values they had; one that has none makes no calls.",
     next: "Core encrypts the secrets to the edge's key again as soon as the edge reports a new one.",

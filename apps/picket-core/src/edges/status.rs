@@ -104,6 +104,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::SECRETS_UNAVAILABLE => (delayed::EDGE_SECRETS_UNAVAILABLE, Severity::Warning),
         c::OOM_KILLED => (delayed::EDGE_OOM_KILLED, Severity::Warning),
         c::DIAG_OFF_SSD => (delayed::EDGE_DIAG_OFF_SSD, Severity::Warning),
+        c::SPOOL_OFF_SSD => (delayed::EDGE_SPOOL_OFF_SSD, Severity::Warning),
         c::PROXY_UNREACHABLE => (delayed::EDGE_PROXY_UNREACHABLE, Severity::Warning),
         _ => return None,
     })
@@ -176,6 +177,13 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 _ => "writes to the SSD fail",
             }
         ),
+        "spool_off_ssd" => format!(
+            "its log spool writes records to the gateway's own storage instead of its SSD ({})",
+            match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
+                Some("floor") => "the SSD is down to its free-space floor",
+                _ => "writes to the SSD fail",
+            }
+        ),
         other => other.to_string(),
     };
     format!("Edge {name}: {what}")
@@ -241,6 +249,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_secrets_unavailable",
     "edge_oom_killed",
     "edge_diag_off_ssd",
+    "edge_spool_off_ssd",
     "edge_proxy_unreachable",
 ];
 
@@ -2086,6 +2095,7 @@ mod tests {
             "secrets_unavailable",
             "oom_killed",
             "diag_off_ssd",
+            "spool_off_ssd",
             "proxy_unreachable",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
@@ -2094,6 +2104,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 19);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 20);
     }
 }
