@@ -103,7 +103,8 @@ configs=(
 )
 
 sectors_written() {
-  awk '{print $7}' "/sys/block/$1/stat"
+  local dev=$1
+  awk '{print $7}' "/sys/block/$dev/stat"
 }
 
 # One run: a fresh image, mounted; the harness (or, for `idle`, 30 s of nothing); unmounted.

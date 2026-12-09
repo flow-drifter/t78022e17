@@ -20,7 +20,11 @@ def main() -> None:
     os.makedirs(outdir, exist_ok=True)
 
     def get(row):
-        dst = os.path.join(outdir, row["file"])
+        name = row["file"]
+        # A manifest names plain files in out_dir, nothing else.
+        if os.path.basename(name) != name or name.startswith("."):
+            raise ValueError(f"bad file name in manifest: {name!r}")
+        dst = os.path.join(outdir, name)
         if os.path.exists(dst):
             with open(dst, "rb") as f:
                 data = f.read()
