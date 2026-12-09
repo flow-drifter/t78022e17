@@ -101,7 +101,7 @@ pub const MAX_WAITING: usize = 64;
 pub const MAX_WAITING_PER_DEVICE: usize = 4;
 /// Initial delay before retrying a connected-helper ack timeout during IP allow expansion.
 const TIMEOUT_RETRY_BASE: Duration = Duration::from_secs(2);
-/// Maximum delay between consecutive timeout-driven catch-up retries.
+/// Maximum delay between consecutive timeout-driven expansion retries.
 const TIMEOUT_RETRY_MAX: Duration = Duration::from_secs(30);
 /// Maximum consecutive timeout-driven catch-up retries without a real helper readiness transition.
 const MAX_TIMEOUT_RETRIES: u32 = 4;
@@ -2426,6 +2426,35 @@ impl Bypass {
         }
     }
 
+    /// Grants the IP allow `n` (to `ip`) on its device's `current` addresses it doesn't list yet,
+    /// and awaits the helper's acks. `None`: nothing to grant.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-source grants need the allow, device identity, destination and test hook"
+    )]
+    async fn grant_new_sources(
+        &self,
+        edge: &Edge,
+        n: &StoredAllow,
+        key: &DeviceKey,
+        mac: crate::neighbours::Mac,
+        src: Option<IpAddr>,
+        ip: IpAddr,
+        current: &[IpAddr],
+        cached: &CachedPolicy<'_>,
+        on_before_source_grant: &impl Fn(&str, IpAddr),
+    ) -> Option<ExpandOutcomes> {
+        let added = Self::expand_candidates(edge, n, current, ip);
+        if added.is_empty() || secs_left(n.expires_at, self.now()).is_none() {
+            return None;
+        }
+        let results = futures_util::future::join_all(added.iter().map(|&x| {
+            self.grant_single_expanded_source(edge, n, key, mac, src, ip, x, cached, on_before_source_grant)
+        }))
+        .await;
+        Some(Self::collect_source_outcomes(&n.allow_id, results))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "expands one IP allow to current device addresses with live grant-time and settlement checks"
@@ -2448,26 +2477,22 @@ impl Bypass {
         drop_others_addresses(edge, n, &mac, cached.snap);
         match expand_ip_allow_eligibility(&n.target, &edge.dns.interfaces) {
             ExpandEligibility::Allowed(ip) => {
-                let added = Self::expand_candidates(edge, n, current, ip);
-                if added.is_empty() || secs_left(n.expires_at, self.now()).is_none() {
-                    return SettlementAction::Continue(None);
-                }
-                let allow_ref = &*n;
-                let results = futures_util::future::join_all(added.iter().map(|&x| {
-                    self.grant_single_expanded_source(
+                let Some(outcomes) = self
+                    .grant_new_sources(
                         edge,
-                        allow_ref,
+                        n,
                         key,
                         mac,
                         src,
                         ip,
-                        x,
+                        current,
                         cached,
                         on_before_source_grant,
                     )
-                }))
-                .await;
-                let outcomes = Self::collect_source_outcomes(&n.allow_id, results);
+                    .await
+                else {
+                    return SettlementAction::Continue(None);
+                };
                 self.settle_expanded_allow(
                     edge,
                     n,
@@ -2745,6 +2770,19 @@ impl Bypass {
                 SettlementAction::Break => return false,
             }
         }
+        Self::stage_change(acc, &a, n, retained, shortened, expanded);
+        true
+    }
+
+    /// Stages the re-checked allow `n` (stored as `a`) for the commit, if it changed.
+    fn stage_change(
+        acc: &mut RecheckAcc,
+        a: &StoredAllow,
+        n: StoredAllow,
+        retained: Option<RetainedExpansion>,
+        shortened: bool,
+        expanded: bool,
+    ) {
         if let Some(r) = retained {
             acc.provisional.push(ProvisionalExpansion {
                 allow_id: n.allow_id.clone(),
@@ -2759,6 +2797,117 @@ impl Bypass {
         } else if expanded || n.addresses != a.addresses {
             acc.changes.push((n, None));
         }
+    }
+
+    /// Retries the IP allow expansions a connected helper's ack timeout deferred. Unlike a
+    /// catch-up, it holds `ops` only to settle and record each allow, never while it awaits the
+    /// helper's acks, so a slow helper doesn't hold up other changes (#225).
+    async fn retry_timed_out_expansions(&self, edge: &Edge) {
+        let mut any_timeout = false;
+        let ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
+        for id in &ids {
+            if !self.retry_allow_expansion(edge, id, &mut any_timeout).await {
+                return;
+            }
+        }
+        let mut g = self.deferred_timeout_retry();
+        // A re-check that ran meanwhile may have armed another retry: that one stays.
+        if !any_timeout && g.is_some_and(|r| !r.armed) {
+            *g = None;
+        }
+    }
+
+    /// One allow of [`Self::retry_timed_out_expansions`], as stored now: grants its new sources
+    /// without `ops`, then, holding `ops`, settles them against the allow as stored by then (a
+    /// change may have ended, shortened or expanded it meanwhile) and commits. `false` stops the
+    /// pass.
+    async fn retry_allow_expansion(&self, edge: &Edge, id: &str, any_timeout: &mut bool) -> bool {
+        let Some(a) = edge
+            .allows
+            .snapshot()
+            .allows
+            .iter()
+            .find(|x| x.allow_id == id)
+            .cloned()
+        else {
+            return true;
+        };
+        let mac = match crate::neighbours::parse_mac(&a.device) {
+            Some(m) if a.kind == AllowKind::Ip => m,
+            _ => return true,
+        };
+        if !self.ensure_clock_synced_or_mark_skipped(edge) {
+            return false;
+        }
+        let Some(rt) = edge.active().dns.clone() else {
+            self.record_deferred_expansion(edge);
+            return false;
+        };
+        let (key, _) = Self::device_key_and_mac(&a.device);
+        let src = a.source_addr.parse::<IpAddr>().ok();
+        let snap = edge.neighbours.snapshot();
+        // An allow the policy no longer permits is left to the re-check that follows the change.
+        let (current, Some(lim)) = evaluate_allow_policy(&rt, &a, &key, Some(mac), src, &snap) else {
+            return true;
+        };
+        let ip = match expand_ip_allow_eligibility(&a.target, &edge.dns.interfaces) {
+            ExpandEligibility::Allowed(ip) => ip,
+            ExpandEligibility::DeferredUncertain(_) => {
+                self.record_deferred_expansion(edge);
+                return true;
+            }
+            ExpandEligibility::Disallowed => return true,
+        };
+        let cached = CachedPolicy {
+            rt: &rt,
+            snap: &snap,
+            lim,
+        };
+        let Some(outcomes) = self
+            .grant_new_sources(edge, &a, &key, mac, src, ip, &current, &cached, &|_, _| {})
+            .await
+        else {
+            return true;
+        };
+        let _g = self.ops.lock().await;
+        let stored = edge.allows.snapshot();
+        let Some(stored_a) = stored.allows.iter().find(|x| x.allow_id == id).cloned() else {
+            // Ended meanwhile: the new entries go, except where another of the device's allows
+            // lists them now.
+            let listed: std::collections::HashSet<FwKey> = stored
+                .allows
+                .iter()
+                .filter(|x| x.device == a.device)
+                .flat_map(allow_keys)
+                .collect();
+            let mut keys = Self::device_keys_of(&a.device, &outcomes.newly_granted);
+            keys.retain(|(_, k)| !listed.contains(k));
+            revoke_each(edge, &keys);
+            return true;
+        };
+        let mut n = stored_a.clone();
+        let mut acc = RecheckAcc::default();
+        let (mut shortened, mut expanded) = (false, false);
+        match self.settle_expanded_allow(
+            edge,
+            &mut n,
+            &key,
+            mac,
+            src,
+            outcomes,
+            &mut shortened,
+            &mut expanded,
+            &mut acc.granted,
+            any_timeout,
+        ) {
+            SettlementAction::Continue(retained) => {
+                Self::stage_change(&mut acc, &stored_a, n, retained, shortened, expanded);
+            }
+            SettlementAction::Revoke => acc.revoke.push(stored_a),
+            SettlementAction::Break => return false,
+        }
+        self.commit_recheck_changes(edge, acc.revoke, acc.changes, acc.granted, acc.provisional)
+            .await;
         true
     }
 
@@ -2924,7 +3073,12 @@ impl Bypass {
             let timeout_deadline = self.next_timeout_retry_deadline(&edge);
             catch_up = tokio::select! {
                 () = Self::sleep_until_opt(timeout_deadline), if timeout_deadline.is_some() => {
-                    self.take_due_timeout_retry(&edge) || self.take_ready_catch_up(&edge)
+                    let due = self.take_due_timeout_retry(&edge);
+                    let ready = self.take_ready_catch_up(&edge);
+                    if due && !ready {
+                        self.retry_timed_out_expansions(&edge).await;
+                    }
+                    ready
                 }
                 r = rx.recv() => self.handle_recheck_neighbour_event(&edge, &mut rx, r).await,
                 r = clock.changed(), if clock_open => {
@@ -7983,7 +8137,7 @@ pub(crate) mod tests {
     }
 
     /// Connected-helper grant ack timeout (`AllowGrantError::TimedOut`, unchanged
-    /// `helper_ready_epoch`) schedules bounded exponential-backoff catch-up retries:
+    /// `helper_ready_epoch`) schedules bounded exponential-backoff expansion retries:
     /// 1) A transient timeout recovers on the backoff retry without any epoch bump.
     /// 2) Persistent timeouts stop after `MAX_TIMEOUT_RETRIES` (no busy loop).
     #[tokio::test]
@@ -8046,12 +8200,17 @@ pub(crate) mod tests {
             assert_eq!(edge.fw.helper_ready_epoch(), ep_before);
             op2.ack_ok();
 
+            let listed = || edge.allows.list()[0].addresses.contains(&src_new.to_string());
             let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline && bypass.catchups_completed_for_test() < 2 {
+            while Instant::now() < deadline && !listed() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            assert_eq!(bypass.catchups_completed_for_test(), 2);
-            assert!(edge.allows.list()[0].addresses.contains(&src_new.to_string()));
+            assert!(listed());
+            assert_eq!(
+                bypass.catchups_completed_for_test(),
+                1,
+                "the retry expands the allow without a catch-up"
+            );
             assert!(edge.fw.holds_allow(dev, &v4_pair_key(src_new, dst1)));
             assert!(bypass.deferred_timeout_retry().is_none());
             rechecks.abort();
@@ -8081,12 +8240,15 @@ pub(crate) mod tests {
             seed_initial_grants(&edge, &mut backend, dev, src1, &[(dst1, 1800)]).await;
 
             let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            let ensures = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let seen = Arc::clone(&ensures);
             let drain = tokio::spawn(async move {
                 let mut held = Vec::new();
                 while let Some(op) = backend.recv().await {
                     if op.is_delete() {
                         op.ack_ok();
                     } else {
+                        seen.fetch_add(1, Ordering::SeqCst);
                         held.push(op);
                     }
                 }
@@ -8094,21 +8256,113 @@ pub(crate) mod tests {
             });
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
 
+            // The startup catch-up's attempt, then one per retry.
             let expected = u64::from(1 + MAX_TIMEOUT_RETRIES);
             let deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < deadline && bypass.catchups_completed_for_test() < expected {
+            while Instant::now() < deadline && ensures.load(Ordering::SeqCst) < expected {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            assert_eq!(bypass.catchups_completed_for_test(), expected);
+            assert_eq!(ensures.load(Ordering::SeqCst), expected);
             tokio::time::sleep(Duration::from_millis(220)).await;
             assert_eq!(
-                bypass.catchups_completed_for_test(),
+                ensures.load(Ordering::SeqCst),
                 expected,
                 "retries must stop after MAX_TIMEOUT_RETRIES without a helper epoch change"
             );
+            assert_eq!(bypass.catchups_completed_for_test(), 1);
             rechecks.abort();
             drain.abort();
         }
+    }
+
+    /// A timeout-driven expansion retry doesn't hold `ops` while it awaits a slow helper's ack:
+    /// another device's revocation completes meanwhile, and the retried allow still gains its
+    /// new address once the ack comes (#225).
+    #[tokio::test]
+    async fn timeout_retry_awaits_slow_ack_without_holding_up_another_devices_revocation() {
+        let mac_a = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:75").unwrap();
+        let dev_a = "aa:bb:cc:dd:ee:75";
+        let mac_b = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:76").unwrap();
+        let dev_b = "aa:bb:cc:dd:ee:76";
+        let src_a: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.20".parse().unwrap();
+        let src_b: IpAddr = "192.168.1.30".parse().unwrap();
+        let dst_a: IpAddr = "93.184.216.180".parse().unwrap();
+        let dst_b: IpAddr = "93.184.216.181".parse().unwrap();
+
+        let cfg = test_bypass_cfg(true, true);
+        // An ack wait far longer than the revocation may take.
+        let (_dir, edge, bypass, rt_on) = build_offline_test_edge_with_fw_tuning(
+            &cfg,
+            crate::firewall::FwTuning {
+                allow_ack: Duration::from_secs(30),
+                ..crate::firewall::FwTuning::default()
+            },
+        );
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg)
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours
+            .replace(&[(src_a, mac_a), (src_new, mac_a), (src_b, mac_b)]);
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(test_ip_allow("a-slow", dev_a, src_a, dst_a, now, 1800))
+            .unwrap();
+        edge.allows
+            .upsert(test_ip_allow("b-other", dev_b, src_b, dst_b, now, 1800))
+            .unwrap();
+        seed_initial_grants(&edge, &mut backend, dev_a, src_a, &[(dst_a, 1800)]).await;
+        seed_initial_grants(&edge, &mut backend, dev_b, src_b, &[(dst_b, 1800)]).await;
+
+        let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+        let retry = tokio::spawn(async move { b.retry_timed_out_expansions(&e).await });
+        let slow = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("the retry's Ensure")
+            .unwrap();
+        assert!(slow.is_ensure() && slow.key() == v4_pair_key(src_new, dst_a));
+
+        // The slow ack is still outstanding: device B revokes its allow.
+        let revoked = tokio::time::timeout(
+            Duration::from_secs(2),
+            bypass.change(
+                &edge,
+                &rt_on,
+                &DeviceKey::Mac(mac_b),
+                src_b,
+                vec![],
+                true,
+                "extension",
+            ),
+        )
+        .await
+        .expect("another device's revocation must not wait for the retry's ack")
+        .expect("revocation succeeds");
+        assert!(revoked.is_empty());
+        assert!(edge.allows.list().iter().all(|a| a.allow_id != "b-other"));
+        let del = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("the revocation's Delete")
+            .unwrap();
+        assert!(del.is_delete() && del.key() == v4_pair_key(src_b, dst_b));
+        del.ack_ok();
+        assert!(!edge.fw.holds_allow(dev_b, &v4_pair_key(src_b, dst_b)));
+
+        slow.ack_ok();
+        tokio::time::timeout(Duration::from_secs(2), retry)
+            .await
+            .expect("the retry finishes once acked")
+            .unwrap();
+        let a = edge
+            .allows
+            .list()
+            .into_iter()
+            .find(|a| a.allow_id == "a-slow")
+            .unwrap();
+        assert!(a.addresses.contains(&src_new.to_string()));
+        assert!(edge.fw.holds_allow(dev_a, &v4_pair_key(src_new, dst_a)));
     }
 
     /// In a multi-allow re-check, an earlier allow provisionally settled into `changes` is
