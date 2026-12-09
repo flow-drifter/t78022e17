@@ -336,7 +336,7 @@ const RULES: &[Rule] = &[
     Rule {
         table: "crosscheck_seen",
         phase: "Expire cross-check history",
-        key: "(qname, qtype)",
+        key: "(qname, qtype, \"check\")",
         condition: "at < ?1",
         window: |s| s.crosscheck.dedupe_window.as_duration(),
     },
