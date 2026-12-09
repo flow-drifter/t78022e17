@@ -807,12 +807,12 @@ mod tests {
             None,
         );
         lk.configure(&c);
-        let sync = |id: &'static str, name: &'static str| {
-            let client = lk.get(id).unwrap();
+        let sync = |id: &'static str, name: &str| {
+            let (client, name) = (lk.get(id).unwrap(), name.to_owned());
             async move {
                 client
                     .lookup_sync(SyncRequest {
-                        name,
+                        name: &name,
                         deadline: tokio::time::Instant::now() + Duration::from_secs(5),
                         call: true,
                         tag: None,
@@ -839,10 +839,24 @@ mod tests {
         assert_eq!((asked("/a/x.example"), asked("/b/x.example")), (1, 1));
         assert!(*tunnels.lock().unwrap() >= 2, "each through the proxy");
 
-        // Quotas: `b`'s bucket is empty; `a`'s isn't.
-        assert_eq!(sync("b", "y.example").await, SyncResult::LimitsExhausted);
-        assert_eq!(source(&sync("a", "y.example").await), Some(Source::Call));
-        assert_eq!((asked("/a/y.example"), asked("/b/y.example")), (1, 0));
+        // Quotas: `b`'s one token is spent, so its next call is refused; `a`'s bucket is its own.
+        // A token comes back a second after it was taken: if the test stalled that long, `b`
+        // spends the refilled token and the check runs again.
+        let mut refused = None;
+        for i in 0..5 {
+            let name = format!("y{i}.example");
+            match sync("b", &name).await {
+                SyncResult::LimitsExhausted => {
+                    refused = Some(name);
+                    break;
+                }
+                r => assert_eq!(source(&r), Some(Source::Call), "a refilled token: {r:?}"),
+            }
+        }
+        let refused = refused.expect("b's empty bucket refuses its call");
+        assert_eq!(asked(&format!("/b/{refused}")), 0);
+        assert_eq!(source(&sync("a", &refused).await), Some(Source::Call));
+        assert_eq!(asked(&format!("/a/{refused}")), 1);
 
         // Breakers: `a`'s opens after two failures; `b`'s stays closed.
         fail_a.store(true, SeqCst);
