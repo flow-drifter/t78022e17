@@ -14,8 +14,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use serde_json::{Value, json};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::Core;
 use jiff::Timestamp;
@@ -332,32 +333,75 @@ pub async fn send(ws: &mut Ws, v: Value) {
     ws.send(Message::Text(v.to_string().into())).await.unwrap();
 }
 
+/// Why [`recv_type`] or [`recv_changed`] got no message.
+#[derive(Debug)]
+pub enum NoMessage {
+    /// Core closed the session (the close frame's code and reason, when it has them).
+    Closed(Option<(u16, String)>),
+    /// The stream ended without a close frame.
+    Ended,
+    Read(WsError),
+    /// A text message that isn't JSON.
+    NotJson(serde_json::Error, String),
+    /// A `changed` whose `etag` is missing or not a string (its data).
+    NoEtag(Value),
+    /// None of the kind within 10 s.
+    TimedOut,
+}
+
+impl NoMessage {
+    /// The code core closed the session with.
+    pub fn close_code(&self) -> Option<u16> {
+        match self {
+            Self::Closed(Some((code, _))) => Some(*code),
+            _ => None,
+        }
+    }
+}
+
 /// The next message of `kind` within 10 s (other messages are skipped).
-pub async fn recv_type(ws: &mut Ws, kind: &str) -> Option<Value> {
+pub async fn recv_type(ws: &mut Ws, kind: &str) -> Result<Value, NoMessage> {
     let end = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let m = tokio::time::timeout_at(end, ws.next()).await.ok()??;
+        let m = tokio::time::timeout_at(end, ws.next())
+            .await
+            .map_err(|_| NoMessage::TimedOut)?;
         match m {
-            Ok(Message::Text(t)) => {
-                let v: Value = serde_json::from_str(t.as_str()).ok()?;
+            Some(Ok(Message::Text(t))) => {
+                let v: Value = serde_json::from_str(t.as_str())
+                    .map_err(|e| NoMessage::NotJson(e, t.as_str().to_string()))?;
                 if v["type"] == kind {
-                    return Some(v["data"].clone());
+                    return Ok(v["data"].clone());
                 }
             }
-            Ok(Message::Close(_)) | Err(_) => return None,
-            Ok(_) => {}
+            Some(Ok(Message::Close(f))) => {
+                return Err(NoMessage::Closed(
+                    f.map(|f| (u16::from(f.code), f.reason.as_str().to_string())),
+                ));
+            }
+            None | Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {
+                return Err(NoMessage::Ended);
+            }
+            // Core dropped the connection: TLS reports the missing `close_notify`.
+            Some(Err(WsError::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(NoMessage::Ended);
+            }
+            Some(Err(e)) => return Err(NoMessage::Read(e)),
+            Some(Ok(_)) => {}
         }
     }
 }
 
 /// The next `changed` announcing an ETag other than `old` (an edge may be told about the object
 /// it already holds, e.g. the first publication of a new edge's config).
-pub async fn recv_changed(ws: &mut Ws, old: &str) -> Option<String> {
+pub async fn recv_changed(ws: &mut Ws, old: &str) -> Result<String, NoMessage> {
     loop {
         let v = recv_type(ws, "changed").await?;
-        let etag = v["etag"].as_str()?.to_string();
+        let Some(etag) = v["etag"].as_str() else {
+            return Err(NoMessage::NoEtag(v));
+        };
         if etag != old {
-            return Some(etag);
+            return Ok(etag.to_string());
         }
     }
 }

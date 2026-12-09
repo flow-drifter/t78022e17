@@ -723,15 +723,15 @@ async fn alert_effects_follow_their_reports_in_commit_order() {
         alert_open(&c, &key).await,
         "the stored failure's alert stays open"
     );
-    // The replacement session comes up once the writer is free (each wait is 10 s).
-    let mut welcome = None;
-    for _ in 0..6 {
-        welcome = recv_type(&mut ws2, "welcome").await;
-        if welcome.is_some() {
+    // The replacement session comes up once the writer is free (six waits of 10 s).
+    let mut welcome = recv_type(&mut ws2, "welcome").await;
+    for _ in 1..6 {
+        if !matches!(welcome, Err(common::edge::NoMessage::TimedOut)) {
             break;
         }
+        welcome = recv_type(&mut ws2, "welcome").await;
     }
-    assert!(welcome.is_some(), "the replacement session's welcome");
+    welcome.expect("the replacement session's welcome");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1086,7 +1086,7 @@ async fn the_watcher_never_resolves_a_crash_loop_raised_after_its_read() {
     queued(before, "the hello's write waits behind the second barrier").await;
     release2.send(()).unwrap();
     h2.await.unwrap().unwrap();
-    assert!(common::edge::recv_type(&mut ws, "welcome").await.is_some());
+    recv_type(&mut ws, "welcome").await.expect("welcome");
     watcher.await.unwrap().unwrap();
     assert!(alert_open(&c, &key).await, "the new boot's alert stays open");
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
