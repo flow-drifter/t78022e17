@@ -471,7 +471,8 @@ async fn deleted_feeds_retention_is_bounded_and_keeps_a_recorded_sweeps_format()
     exec(&c, &sql).await;
     let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
     let cx = picket_core::retention::RetentionCx::of(&c.state);
-    let all = || q_i64(&c, "SELECT count(*) FROM feed_runs WHERE feed_id <> ?1", "");
+    // Only the runs inserted here, all dated `at`: core records its system feeds' runs meanwhile.
+    let all = || q_i64(&c, "SELECT count(*) FROM feed_runs WHERE updated_at = ?1", at);
     assert_eq!(all().await, 16 + 3 + 6001);
     assert_eq!(hook.step(&cx).await.unwrap(), Step::More);
     assert_eq!(
@@ -485,7 +486,7 @@ async fn deleted_feeds_retention_is_bounded_and_keeps_a_recorded_sweeps_format()
         0
     );
     assert_eq!(
-        q_i64(&c, "SELECT count(*) FROM feed_runs WHERE feed_id <> ?1", "z#1").await,
+        all().await,
         18,
         "the recorded runs and the sweep's applied run stay"
     );
