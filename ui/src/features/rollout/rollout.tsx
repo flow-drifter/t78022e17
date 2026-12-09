@@ -16,7 +16,8 @@ import { FOLLOW_MAX_MS, endFollow, startFollow, useFollow, useFollowClock, type 
 // Where a change is on its way to the edges (DESIGN §6.4), as core states it (API-NEEDS A-3): each
 // edge's status carries its rollout items (published, applied, state and why not), the same items
 // as a bundle's `edges` and `GET /rollout`. A save's `effects` name the edges whose configuration
-// it changes, so an edge it does not concern is said to be unaffected.
+// it changes, and those core can't render it for (blocked), so an edge it does not concern is said
+// to be unaffected.
 
 type FleetEdge = components["schemas"]["EdgeRollout"];
 export type RolloutItem = components["schemas"]["RolloutItem"];
@@ -121,8 +122,9 @@ function waitingReason(follow: Follow, status: EdgeStatusView, late: boolean): s
 /**
  * Each edge's state for the configuration (profiles, clients, listeners, settings). With a
  * `follow` an edge counts only once core names a configuration newer than the save: the old one
- * says nothing about this change. When the save's `effects` are known, an edge they leave out is
- * unaffected, as core worked it out; without them, `late` (core had time to publish) says an
+ * says nothing about this change. When the save's `effects` are known, an edge they name blocked
+ * stays unconfirmed with the render failure, and an edge they leave out is unaffected, as core
+ * worked it out; without them, `late` (core had time to publish) says an
  * edge with nothing new is unaffected or unpublished, not "in progress".
  */
 export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = false): EdgeRollout[] {
@@ -130,6 +132,8 @@ export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = fa
     const id = e.id ?? "";
     const base = { edge: id, name: e.name || id, link: edgeLink(e) };
     const status = s.statuses.get(id);
+    const blocked = follow?.effects && Object.hasOwn(follow.effects.blocked, id) ? follow.effects.blocked[id] : undefined;
+    if (blocked !== undefined) return { ...base, state: "unconfirmed", offline: status ? !status.online : undefined, reason: `Core can't render this change for it: ${escapeControl(blocked)}.` };
     if (!status) return { ...base, state: "unconfirmed", reason: s.unread.includes(id) ? "Its status could not be read." : "Reading its status…" };
     const st = rolloutOfStatus(status);
     if (follow?.effects && !follow.effects.edges.includes(id)) return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };

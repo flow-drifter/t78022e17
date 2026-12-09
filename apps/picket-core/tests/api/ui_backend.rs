@@ -361,9 +361,87 @@ async fn a_change_says_what_it_sets_in_motion() {
     assert_eq!(st, StatusCode::OK, "{out}");
     assert_eq!(
         out["effects"],
-        json!({"builds": [], "edges": [], "edge_configs": {}, "revision": revision + 1, "none": true}),
+        json!({"builds": [], "edges": [], "edge_configs": {}, "blocked": {}, "revision": revision + 1, "none": true}),
         "the same body changes nothing, at a later revision"
     );
+}
+
+/// #265: an edge core can't render a configuration for from the changed model is reported
+/// blocked, with the render failure, apart from the edges the change reaches and those it leaves
+/// as they are; a change whose only edge is blocked still has something to deliver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_reports_an_edge_it_cannot_render_for_as_blocked() {
+    let c = core().await;
+    let changed = FakeEdge::registered(&c, "garage").await;
+    let unaffected = FakeEdge::registered(&c, "shed").await;
+    for e in [&changed, &unaffected] {
+        e.report_modules(&c).await;
+    }
+    // Reports no lookup module, so a synchronous provider can't be rendered for it.
+    let blocked = FakeEdge::registered(&c, "attic").await;
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/lookup-providers",
+        json!({"id": "q9", "name": "q9", "module": "http_json",
+               "config": {"url": "https://lookup.example/{domain}",
+                          "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+               "recheck": {"enabled": false}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{out}");
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "kids", "name": "Kids",
+               "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{out}");
+    let effects = &out["effects"];
+    let mut edges = vec![changed.id.clone(), unaffected.id.clone()];
+    edges.sort();
+    assert_eq!(effects["edges"], json!(edges), "{out}");
+    let why = effects["blocked"][&blocked.id]
+        .as_str()
+        .unwrap_or_else(|| panic!("the edge without the module is blocked: {out}"));
+    assert!(why.contains("http_json"), "{why}");
+    assert_eq!(effects["blocked"].as_object().map(|b| b.len()), Some(1), "{out}");
+
+    // Renaming one edge: that one changes, the blocked one stays blocked, the other is as it is.
+    let rename = |e: &FakeEdge, name: &str| json!({"id": e.id, "name": name, "key": e.fingerprint});
+    let (st, out) = send(
+        &c,
+        Method::PUT,
+        &format!("/edges/{}", changed.id),
+        rename(&changed, "garage 2"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(out["effects"]["edges"], json!([changed.id]), "{out}");
+    assert_eq!(
+        out["effects"]["blocked"]
+            .as_object()
+            .map(|b| b.keys().cloned().collect::<Vec<_>>()),
+        Some(vec![blocked.id.clone()]),
+        "{out}"
+    );
+    assert_eq!(out["effects"]["none"], false);
+
+    // Renaming only the blocked edge: no edge changes, and the save is not "no change".
+    let (st, out) = send(
+        &c,
+        Method::PUT,
+        &format!("/edges/{}", blocked.id),
+        rename(&blocked, "attic 2"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(out["effects"]["builds"], json!([]), "{out}");
+    assert_eq!(out["effects"]["edges"], json!([]), "{out}");
+    assert!(out["effects"]["blocked"][&blocked.id].is_string(), "{out}");
+    assert_eq!(out["effects"]["none"], false, "{out}");
 }
 
 /// A-4, A-28: a device's protection says what the configuration gives it now and why, and what

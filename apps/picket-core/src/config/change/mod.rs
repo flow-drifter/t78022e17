@@ -147,11 +147,15 @@ pub struct Effects {
     /// For each of `edges` whose configuration gets another id now, that id: the configuration
     /// that carries exactly this change.
     pub edge_configs: BTreeMap<String, String>,
+    /// Edges core can't render a configuration for from the changed model, with the render
+    /// failure (a synchronous lookup provider's module the edge doesn't report, say): the change
+    /// doesn't reach them until that is fixed. Not among `edges`.
+    pub blocked: BTreeMap<String, String>,
     /// The configuration revision the change was saved at (null for a preview): a configuration
     /// core rendered for an edge at this revision or later (`EdgeStatusView.config_revision`)
     /// holds the change, the id in `edge_configs` or a newer one.
     pub revision: Option<i64>,
-    /// Nothing to deliver: no build and no edge.
+    /// Nothing to deliver: no build, no edge and no blocked edge.
     pub none: bool,
 }
 
