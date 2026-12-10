@@ -179,51 +179,7 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
         let metrics = state.metrics.clone();
         state
             .metrics_db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                let done: i64 = tx.query_row(
-                    "SELECT coalesce((SELECT last_id FROM outbox_applied WHERE source = ?1), 0)",
-                    [SOURCE],
-                    |r| r.get(0),
-                )?;
-                let mut binned: std::collections::HashMap<(String, Labels, i64), f64> =
-                    std::collections::HashMap::new();
-                let mut applied = Vec::new();
-                for (id, j) in &rows {
-                    if *id <= done {
-                        continue;
-                    }
-                    let items: Vec<QueuedItem> = serde_json::from_str(j).unwrap_or_default();
-                    for (name, l, ts, v) in items {
-                        if let Some(ts) = ts {
-                            let bin = ts - ts.rem_euclid(super::store::CORE_BIN_MS);
-                            *binned.entry((name.clone(), l.clone(), bin)).or_insert(0.0) += v;
-                        }
-                        applied.push((name, l, v));
-                    }
-                }
-                let mut pending = super::store::Pending::default();
-                for ((name, l, ts), v) in &binned {
-                    if let Some(id) = metrics.series.resolve(&tx, name, l, false, &mut pending)? {
-                        tx.prepare_cached("INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)")?
-                            .execute(params![id, ts, v])?;
-                    }
-                }
-                tx.execute(
-                    "INSERT INTO outbox_applied(source, last_id) VALUES (?1, ?2)
-                     ON CONFLICT(source) DO UPDATE SET last_id = max(last_id, excluded.last_id)",
-                    params![SOURCE, last],
-                )?;
-                tx.commit()?;
-                metrics.series.publish(pending);
-                // The export's totals count what this process applied. Added before the writer
-                // takes its next job, so a concurrent flush that finds these rows applied
-                // returns only once their totals are visible.
-                for (name, l, v) in applied {
-                    metrics.counters.add(&name, l, v);
-                }
-                Ok::<_, anyhow::Error>(())
-            })
+            .write(move |c| apply(c, &rows, last, &metrics))
             .await?;
         if state
             .analysis
@@ -243,6 +199,59 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
             return Ok(moved);
         }
     }
+}
+
+/// Writes outbox `rows` (up to id `last`) to metrics.db in one transaction, skipping those
+/// already applied, then adds what it applied to the export's totals. Runs as one metrics.db
+/// writer job, so the totals are in place before any later flush can see these rows applied.
+fn apply(
+    c: &mut rusqlite::Connection,
+    rows: &[(i64, String)],
+    last: i64,
+    metrics: &super::Metrics,
+) -> anyhow::Result<()> {
+    let tx = c.transaction()?;
+    let done: i64 = tx.query_row(
+        "SELECT coalesce((SELECT last_id FROM outbox_applied WHERE source = ?1), 0)",
+        [SOURCE],
+        |r| r.get(0),
+    )?;
+    let mut binned: std::collections::HashMap<(String, Labels, i64), f64> = std::collections::HashMap::new();
+    let mut applied = Vec::new();
+    for (id, j) in rows {
+        if *id <= done {
+            continue;
+        }
+        let items: Vec<QueuedItem> = serde_json::from_str(j).unwrap_or_default();
+        for (name, l, ts, v) in items {
+            if let Some(ts) = ts {
+                let bin = ts - ts.rem_euclid(super::store::CORE_BIN_MS);
+                *binned.entry((name.clone(), l.clone(), bin)).or_insert(0.0) += v;
+            }
+            applied.push((name, l, v));
+        }
+    }
+    let mut pending = super::store::Pending::default();
+    for ((name, l, ts), v) in &binned {
+        if let Some(id) = metrics.series.resolve(&tx, name, l, false, &mut pending)? {
+            tx.prepare_cached("INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)")?
+                .execute(params![id, ts, v])?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO outbox_applied(source, last_id) VALUES (?1, ?2)
+     ON CONFLICT(source) DO UPDATE SET last_id = max(last_id, excluded.last_id)",
+        params![SOURCE, last],
+    )?;
+    tx.commit()?;
+    metrics.series.publish(pending);
+    // The export's totals count what this process applied. Added before the writer
+    // takes its next job, so a concurrent flush that finds these rows applied
+    // returns only once their totals are visible.
+    for (name, l, v) in applied {
+        metrics.counters.add(&name, l, v);
+    }
+    Ok(())
 }
 
 /// Expedite delivery after a queue transaction commits. Undelivered rows remain in the outbox.
