@@ -351,7 +351,7 @@ does not complete that deferred workload campaign.
 
 ### Post-restart core memory (#158)
 
-`measure-core-memory-158.yml` ran five standard and three fanout repeats per build, in ABBA
+A one-off hosted campaign ran five standard and three fanout repeats per build, in ABBA
 order, on one GitHub-hosted `ubuntu-26.04` runner (4 × AMD EPYC 7763, 16 GiB, no cgroup
 limits), with a 30 s settled window after drain. From `e56249f` to `a31d8d9` the restarted
 core's `VmHWM` rose from 93.0 [92.6–94.6] to 118.2 [116.8–120.6] MiB (+27%), and its settled
@@ -364,6 +364,11 @@ name the code that holds the extra memory.
 [Report](results/core-memory-158/report.md) ·
 [Standard comparison](results/core-memory-158/standard/compare-e56249f-a31d8d9.md) ·
 [Fanout comparison](results/core-memory-158/fanout/compare-e56249f-a31d8d9.md)
+
+The campaign's harness (`measure-core-memory-158.yml`, `measure-core-memory-158.sh`,
+`summarize-core-memory-158.py` and its tests) and its raw per-run, summary and Heaptrack output
+were removed once the investigation finished. They remain in git history at
+`74b420c6b8c44ae9017258711388487a8d8868bc` (#360).
 
 ## Budgets
 
