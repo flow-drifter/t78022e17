@@ -24,9 +24,10 @@
 //!   address, whichever side names them. Its protocol and ports aren't kept: a listed address is
 //!   blocked whole.
 //!
-//! Anything else (another buffer, other combinations of contents, `flowbits:isset`, a keyword
-//! this module doesn't know, header addresses together with a payload match, `pass` rules) isn't
-//! copied: blocking the whole name or address would block more than the rule does. Such a rule
+//! Anything else (another buffer, other combinations of contents, `flowbits:isset`,
+//! `flowbits:isnotset` without a `flowbits:set` of the same bit, a keyword this module doesn't
+//! know, header addresses together with a payload match, `pass` rules) isn't copied: blocking the
+//! whole name or address would block more than the rule does. Such a rule
 //! is a warning ([`WarnReason::Unconverted`]), never a parse error. Commented-out rules are
 //! comments.
 
@@ -201,6 +202,7 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
         bsize: None,
         dotprefix: false,
     };
+    let (mut sets, mut unless): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
     for (name, value) in options {
         let name = name.to_ascii_lowercase();
         let n = name.as_str();
@@ -209,9 +211,14 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
         }
         match n {
             "flowbits" => {
-                let verb = value.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
-                if !matches!(verb.as_str(), "set" | "unset" | "toggle") {
-                    return None;
+                let mut parts = value.split(',').map(str::trim);
+                let verb = parts.next().unwrap_or("").to_ascii_lowercase();
+                let bit = parts.next().unwrap_or("");
+                match verb.as_str() {
+                    "set" => sets.push(bit),
+                    "unset" | "toggle" => {}
+                    "isnotset" => unless.push(bit),
+                    _ => return None,
                 }
             }
             "dns.query" | "dns_query" | "tls.sni" | "tls_sni" | "http.host" => buf = Buffer::Name,
@@ -270,6 +277,11 @@ fn read_options(options: &[(String, String)]) -> Option<Options> {
             // …), `noalert`, or a keyword this module doesn't know.
             _ => return None,
         }
+    }
+    // `isnotset,X` with `set,X` only stops the rule firing twice on one flow (MISP's
+    // `outbound_ioc`); any other `isnotset` can carry an exception.
+    if !unless.iter().all(|b| !b.is_empty() && sets.contains(b)) {
+        return None;
     }
     Some(out)
 }
@@ -874,6 +886,14 @@ mod tests {
         let inbound = read(&rule("alert tcp 203.0.113.7 any -> $HOME_NET any", "")).unwrap();
         assert_eq!(inbound.len(), 1);
         assert_eq!(inbound[0].2, "203.0.113.7");
+        // MISP's outgoing IP rule: `isnotset` and `set` of one bit only stop a second alert.
+        let misp = read(&rule(
+            "alert ip $HOME_NET any -> 198.51.100.7 any",
+            "flow:not_established,to_server; flowbits:isnotset,outbound_ioc; flowbits:set,outbound_ioc;",
+        ))
+        .unwrap();
+        assert_eq!(misp.len(), 1);
+        assert_eq!(misp[0].2, "198.51.100.7");
     }
 
     #[test]
@@ -919,6 +939,15 @@ mod tests {
             (
                 DNS,
                 "flowbits:noalert; dns.query; content:\"bad.example\"; bsize:11;",
+            ),
+            // `isnotset` without a `set` of the same bit can be an exception.
+            (
+                "alert ip $HOME_NET any -> 198.51.100.7 any",
+                "flowbits:isnotset,ET.allowed;",
+            ),
+            (
+                "alert ip $HOME_NET any -> 198.51.100.7 any",
+                "flowbits:isnotset,ET.allowed; flowbits:set,ET.seen;",
             ),
             (
                 DNS,
