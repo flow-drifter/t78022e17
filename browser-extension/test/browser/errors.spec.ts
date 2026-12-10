@@ -14,7 +14,7 @@ import path from 'node:path';
 
 import { isBlockCandidate } from '../../src/shared/block-errors';
 import type { Host } from '../../src/shared/host';
-import type { BrowserKind, ExtGlobal } from './harness/browsers';
+import type { BrowserKind, ExtGlobal, RequestEvent } from './harness/browsers';
 import type { FakeEdge } from './harness/edge';
 import { expect, setUp, test, type Session, type Tab } from './harness/fixtures';
 import { startDroppers, type Targets } from './harness/targets';
@@ -197,14 +197,22 @@ test.describe('details.error per block type', () => {
     const src = (c: Case): string => `${c.url}pixel.png`;
     const tab = await ext.newTab();
     await tab.goto(targets.url('site.test', `/subresources?${list.map((c) => `src=${encodeURIComponent(src(c))}`).join('&')}`));
-    const errorsOf = (): Promise<{ url: string; error: string }[]> => ext.observer.run(() => (globalThis as unknown as ExtGlobal).picketRequestErrors ?? [], null);
-    await expect
-      .poll(async () => {
-        const got = await errorsOf();
-        return list.filter((c) => !got.some((e) => e.url === src(c))).map((c) => c.what);
-      }, { timeout: scaled(30_000), message: 'every sub-resource to fail' })
-      .toEqual([]);
-    const errors = await errorsOf();
+    const requests = (): Promise<RequestEvent[]> => ext.observer.run(() => (globalThis as unknown as ExtGlobal).picketRequests ?? [], null);
+    // What became of each sub-resource without an error: one never requested, one still pending
+    // and one that loaded all fail this test, for different reasons.
+    const notFailed = async (): Promise<string[]> => {
+      const seen = await requests();
+      const images = await tab.surface().run(
+        () => [...document.images].map((i) => ({ url: i.src, state: i.complete ? `complete, width ${String(i.naturalWidth)}` : 'loading' })),
+        null,
+      );
+      return list
+        .map((c) => ({ what: c.what, url: src(c), events: seen.filter((e) => e.url === src(c)).map((e) => e.event) }))
+        .filter((c) => !c.events.includes('onErrorOccurred'))
+        .map((c) => `${c.what}: ${c.url}, webRequest: ${c.events.join(', ') || 'nothing'}, <img>: ${images.find((i) => i.url === c.url)?.state ?? 'none'}`);
+    };
+    await expect.poll(notFailed, { timeout: scaled(30_000), message: 'every sub-resource to fail' }).toEqual([]);
+    const errors = (await requests()).filter((e) => e.event === 'onErrorOccurred');
     const rows = list.map((c): Observed => {
       const error = errors.find((e) => e.url === src(c))?.error ?? null;
       return { what: c.what, url: c.url, host: c.host, error, candidate: expected(c, ext.kind), probed: error === null ? null : isBlockCandidate(error, c.host) };

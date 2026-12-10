@@ -93,9 +93,14 @@ async function freePort(host: string): Promise<number> {
   return port;
 }
 
+const WORKER_PORTS = 8;
+
 /**
  * A free port below the kernel's ephemeral range, for a listener that closes and opens again:
  * a port from that range (`listen(0)`) can meanwhile become the source port of a connection.
+ * Above 10080, the last port browsers refuse to connect to: Firefox then reports no request at
+ * all. Each Playwright worker (up to `WORKER_PORTS`) draws from its own ports, so another
+ * worker's listener can't answer on this one while it is closed.
  */
 async function stablePort(host: string): Promise<number> {
   let low = 32768;
@@ -104,10 +109,11 @@ async function stablePort(host: string): Promise<number> {
   } catch {
     // Not Linux: the usual start of the range.
   }
-  const min = 10_000;
+  const min = 10_081;
   const span = Math.max(1000, low - min);
+  const worker = Number(process.env.TEST_PARALLEL_INDEX ?? '0') % WORKER_PORTS;
   for (let i = 0; i < 100; i++) {
-    const port = min + Math.floor(Math.random() * span);
+    const port = min + Math.floor(Math.random() * Math.floor(span / WORKER_PORTS)) * WORKER_PORTS + worker;
     const s = createTcp();
     const ok = await listen(s, host, port).then(
       () => true,
