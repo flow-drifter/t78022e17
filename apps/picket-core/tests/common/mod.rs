@@ -261,6 +261,37 @@ pub async fn start_core_at(patch: Option<serde_json::Value>, time: &picket_core:
     .await
 }
 
+/// Holds core.db's writer with a task of its own (once this returns, it holds it) until `go` is
+/// sent, 30 s at most: what is queued behind it waits. Queued when first polled.
+pub async fn hold_writer(
+    c: &Core,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    impl std::future::Future<Output = ()> + use<>,
+) {
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let db = c.state.db.clone();
+    let mut task = Box::pin(async move {
+        db.write(move |_| {
+            busy_tx.send(()).ok();
+            go_rx
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(anyhow::Error::from)
+        })
+        .await
+        .unwrap();
+    });
+    tokio::select! {
+        biased;
+        () = &mut task => unreachable!("held until `go` is sent"),
+        busy = tokio::time::timeout(Duration::from_secs(10), busy_rx) => {
+            busy.expect("the writer gets to it").expect("the writer is held");
+        }
+    }
+    (go_tx, task)
+}
+
 /// [`start_core`] with start options (a test release and its key). Every port binds 0 and
 /// [`Core::info`] holds what the system gave it.
 pub async fn start_core_with(patch: Option<serde_json::Value>, opts: picket_core::run::StartOptions) -> Core {

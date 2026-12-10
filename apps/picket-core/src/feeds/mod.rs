@@ -765,26 +765,6 @@ impl Feeds {
             .unwrap_or(false)
     }
 
-    /// True while an SQS long-poll task runs for the provider (tests).
-    #[doc(hidden)]
-    #[cfg(feature = "testkit")]
-    pub async fn sqs_running(&self, provider: &str) -> bool {
-        self.sqs.running(provider).await
-    }
-
-    /// Holds the SQS task machinery once at `point` (tests drive races with it).
-    #[doc(hidden)]
-    #[cfg(feature = "testkit")]
-    pub fn sqs_pause_once(
-        &self,
-        point: sqs::PausePoint,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        self.sqs.pause_once(point)
-    }
-
     /// True while a check of the provider is in progress.
     pub fn is_checking(&self, provider: &str) -> bool {
         self.with(|i| i.providers.get(provider).is_some_and(|p| p.checking))
@@ -2017,10 +1997,7 @@ impl Feeds {
     /// provider). A reload reads the model only once it holds the lock, so the last one applies
     /// the newest definitions.
     pub(crate) async fn reload(&self, state: &SharedState) {
-        let lock = self.reloading.clone().lock_owned();
-        #[cfg(feature = "testkit")]
-        let lock = self.sqs.observe_lock(lock, sqs::PausePoint::ReloadWaiting);
-        let serial = lock.await;
+        let serial = self.reloading.clone().lock_owned().await;
         // A lookup request can disappear while sync waits. Once admitted, the reload owns
         // the lock until it has applied every change derived from the previous definitions.
         let state = state.clone();
@@ -2047,8 +2024,6 @@ impl Feeds {
                 return;
             }
         };
-        #[cfg(feature = "testkit")]
-        self.sqs.checkpoint(sqs::PausePoint::ReloadRead).await;
         if let Ok(mut pool) = self.provider_pools.lock() {
             pool.retain(|id, _| model.feed_providers.get(id).is_some_and(|p| p.enabled));
         }

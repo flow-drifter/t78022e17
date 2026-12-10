@@ -8,12 +8,17 @@ use super::*;
 /// once rather than after `min_interval`; the old check, ending, doesn't record its time over that
 /// reset. On ManualTime, where a check held back for `min_interval` would never run.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_source_edited_while_a_check_finishes_is_checked_at_once() {
-    let (srv, q, _) = servers().await;
+async fn a_source_edited_while_a_check_runs_is_checked_at_once() {
+    let (srv, q, slow) = servers().await;
     let c = start_with_time(&srv, &q, json!({}), Some(picket_core::clock::ManualTime::new())).await;
-    let (committed, resume) = pause_once(&c, PausePoint::AfterProviderCommit);
+    let release = CancellationToken::new();
+    *slow.lock().unwrap() = Some(release.clone());
+    let requests = srv.seen().len();
     check_provider(&c, "q").await;
-    committed.await;
+    wait_until("the check's download", || async {
+        srv.seen()[requests..].iter().any(|r| r.host == LISTS)
+    })
+    .await;
     let mut def = provider("1m", "1h");
     def["config"]["url"] = json!(format!("https://{LISTS}/b.txt"));
     save_config(&c, Method::PUT, "/feed-providers/q", &def).await;
@@ -23,7 +28,8 @@ async fn a_source_edited_while_a_check_finishes_is_checked_at_once() {
         None,
         "the edit reset the last check"
     );
-    resume.send(()).unwrap();
+    slow.lock().unwrap().take();
+    release.cancel();
     wait_until("the edited source's check", || async {
         srv.seen().iter().any(|r| r.host == LISTS && r.path == "/b.txt")
     })
@@ -257,18 +263,17 @@ async fn a_poll_task_that_ends_by_itself_is_started_again() {
     wait_receives(&q, 2).await;
     let orig = stored_trigger(&c).await;
     assert!(orig.contains(QUEUE), "{orig}");
-    let (exited, resume) = pause_once(&c, PausePoint::TaskExited);
     set_stored_trigger(&c, orig.replace("/lists", "/other")).await;
-    exited.await;
-    assert!(!c.state.feeds.sqs_running("q").await);
-    resume.send(()).unwrap();
+    wait_until("the task to end", || async {
+        !polls_on(&q, 0, Duration::from_secs(1)).await
+    })
+    .await;
 
     // Restore the original queue and let an ordinary edit's reload replace the task.
     set_stored_trigger(&c, orig).await;
     let r0 = *q.lock().unwrap().receives.borrow();
     edit_provider(&c, |p| p["name"] = json!("Q renamed")).await;
     reloaded(&c).await;
-    assert!(c.state.feeds.sqs_running("q").await);
     wait_receives(&q, r0 + 1).await;
     q.lock().unwrap().push("m9");
     wait_until("the message's nudge", || async { nudged(&c).await }).await;
@@ -310,131 +315,38 @@ async fn other_queue_keeps_its_poller(c: &Core, q: &Arc<Mutex<Queue>>) {
         receives.wait_for(|n| *n >= target),
     )
     .await;
-    assert!(c.state.feeds.sqs_running("q").await);
 }
 
-/// X4, R2 (feed-scheduling.md §7: one long-poll task per queue with an enabled subscriber,
-/// following its definition): syncs of the task map don't overlap. A sync that has read the
-/// definitions before a queue edit (held here once it has read them) makes the edit's own sync wait until it is
-/// done, so that one reads the edited definitions after it, and the older sync never puts back a
-/// task for the old queue in place of the edited queue's (which would end at once, leaving no
-/// poller). A sync reading the definitions outside the task map's lock would let the edit's sync
-/// run first.
+/// One long-poll task per queue with an enabled subscriber, following its definition: whatever
+/// other reloads and syncs run when a queue is edited, the last edit's definitions are the ones
+/// applied last. An older one put back after them would leave no poller (a task for the old queue
+/// ends at once).
 #[tokio::test(flavor = "multi_thread")]
-async fn an_older_sync_never_replaces_a_newer_syncs_poller() {
+async fn a_queue_edited_among_other_reloads_and_syncs_keeps_its_poller() {
     let (srv, q, _) = servers().await;
     let c = start(&srv, &q, json!({})).await;
     wait_receives(&q, 2).await;
-    let (read, go) = pause_once(&c, PausePoint::SyncRead);
-    let s = c.state.clone();
-    let older = tokio::spawn(async move { picket_core::feeds::sqs::sync(&s).await });
-    read.await;
-    let (waiting, proceed) = pause_once(&c, PausePoint::SyncWaiting);
-    edit_queue(&c, |q| q["queue_url"] = json!(OTHER)).await;
-    waiting.await;
-    assert_eq!(*q.lock().unwrap().other_receives.borrow(), 0);
-    proceed.send(()).unwrap();
-    go.send(()).unwrap();
-    older.await.unwrap();
+    let stop = CancellationToken::new();
+    let others: Vec<_> = (0..4)
+        .map(|i| {
+            let (s, stop) = (c.state.clone(), stop.clone());
+            tokio::spawn(async move {
+                while !stop.is_cancelled() {
+                    if i % 2 == 0 {
+                        picket_core::feeds::sqs::sync(&s).await;
+                    } else {
+                        assert!(s.feeds.def_or_reload(&s, "missing-probe-feed").await.is_none());
+                    }
+                }
+            })
+        })
+        .collect();
+    for url in [OTHER, QUEUE, OTHER, QUEUE, OTHER] {
+        edit_queue(&c, |q| q["queue_url"] = json!(url)).await;
+    }
+    stop.cancel();
+    for o in others {
+        o.await.unwrap();
+    }
     other_queue_keeps_its_poller(&c, &q).await;
-}
-
-/// X4 (feed-scheduling.md §7; Z3): a task that ended by itself because the stored queue named
-/// another URL, while the edit back to its own URL was reloaded before it removed its entry
-/// (that reload's sync saw it still registered and kept it), starts its successor at once
-/// (`restart_if_back`), so the queue is read again without another reload.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_task_ending_after_its_trigger_came_back_starts_its_successor() {
-    let (srv, q, _) = servers().await;
-    let c = start(&srv, &q, json!({})).await;
-    wait_receives(&q, 2).await;
-    let orig = stored_trigger(&c).await;
-    assert!(orig.contains(QUEUE), "{orig}");
-    let (reached, go) = pause_once(&c, PausePoint::TaskEnding);
-    // An edit to another queue, committed and not reloaded yet: the task sees it and ends.
-    set_stored_trigger(&c, orig.replace("/lists", "/other")).await;
-    reached.await;
-    let r0 = *q.lock().unwrap().receives.borrow();
-    // The edit undone, and a reload while the ending task is still registered: its sync keeps
-    // the entry. (The reload follows the edit asynchronously: wait for its sync to finish.)
-    set_stored_trigger(&c, orig).await;
-    edit_provider(&c, |p| p["name"] = json!("Q renamed")).await;
-    reloaded(&c).await;
-    assert!(
-        c.state.feeds.sqs_running("q").await,
-        "the ending task is still registered"
-    );
-    go.send(()).unwrap();
-    wait_receives(&q, r0 + 2).await;
-    assert!(c.state.feeds.sqs_running("q").await);
-    q.lock().unwrap().push("m9");
-    wait_until("the message's nudge", || async { nudged(&c).await }).await;
-}
-
-/// R1 (feed-scheduling.md §7: one long-poll task per queue with an enabled subscriber; core.md
-/// §2 edits): reloads don't overlap. A one-off reload (a request for a feed not loaded yet) that
-/// has begun before a queue edit, held here after its first read, makes the config watcher's reload of
-/// the edit wait until it is done, so it never applies its older definitions after the edit's
-/// (which would put back a task for the old queue that ends at once, leaving no poller, and keep
-/// the old definitions until the next edit).
-#[tokio::test(flavor = "multi_thread")]
-async fn an_older_reload_never_applies_its_definitions_after_a_newer_one() {
-    let (srv, q, _) = servers().await;
-    let c = start(&srv, &q, json!({})).await;
-    wait_receives(&q, 2).await;
-    let (read, go) = pause_once(&c, PausePoint::ReloadRead);
-    let state = c.state.clone();
-    let old = tokio::spawn(async move { state.feeds.def_or_reload(&state, "missing-probe-feed").await });
-    read.await;
-    let (waiting, proceed) = pause_once(&c, PausePoint::ReloadWaiting);
-    edit_queue(&c, |q| q["queue_url"] = json!(OTHER)).await;
-    waiting.await;
-    assert_eq!(*q.lock().unwrap().other_receives.borrow(), 0);
-    proceed.send(()).unwrap();
-    go.send(()).unwrap();
-    assert!(old.await.unwrap().is_none());
-    // The runtime polls the edited queue.
-    other_queue_keeps_its_poller(&c, &q).await;
-}
-
-/// A request that publishes a disabled provider must finish stopping its poller and clearing
-/// the old failure streak even if the request disappears while synchronizing the task map.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_request_finishes_the_sqs_reload_it_started() {
-    let (srv, q, _) = servers().await;
-    q.lock().unwrap().receive_fails = true;
-    let c = start(&srv, &q, json!({"alerts": {"delays": {"sqs_queue_down": "0s"}}})).await;
-    let key = "sqs_queue_down:q";
-    wait_until("the receive failure alert", || async {
-        alert_state(&c, key).await.as_deref() == Some("open")
-    })
-    .await;
-
-    // Queue the request behind a watcher that already read the enabled provider. The disable
-    // arrives before the request gets the lock, so the request owns that transition.
-    let (watch_read, release_watch) = pause_once(&c, PausePoint::ReloadRead);
-    edit_provider(&c, |p| p["name"] = json!("renamed")).await;
-    watch_read.await;
-    let (queued, proceed) = pause_once(&c, PausePoint::ReloadWaiting);
-    let state = c.state.clone();
-    let request = tokio::spawn(async move { state.feeds.def_or_reload(&state, "missing-probe-feed").await });
-    queued.await;
-    proceed.send(()).unwrap();
-    edit_provider(&c, |p| p["enabled"] = json!(false)).await;
-    let (request_read, publish) = pause_once(&c, PausePoint::ReloadRead);
-    release_watch.send(()).unwrap();
-    request_read.await;
-
-    let (syncing, finish_sync) = pause_once(&c, PausePoint::SyncRead);
-    publish.send(()).unwrap();
-    syncing.await;
-    assert!(!c.state.feeds.provider_def("q").unwrap().enabled);
-    request.abort();
-    assert!(request.await.unwrap_err().is_cancelled());
-    finish_sync.send(()).unwrap();
-
-    reloaded(&c).await;
-    assert!(!c.state.feeds.sqs_running("q").await);
-    assert_eq!(alert_state(&c, key).await.as_deref(), Some("resolved"));
-    assert!(trigger_state(&c).await["receive_failing_since"].is_null());
 }

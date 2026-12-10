@@ -95,8 +95,6 @@ pub struct Tasks {
     /// The next task's generation: a task that ends by itself removes its own entry only while
     /// it still holds it ([`Tasks::ended`]).
     next_gen: std::sync::atomic::AtomicU64,
-    #[cfg(feature = "testkit")]
-    pauses: std::sync::Mutex<Vec<(PausePoint, Pause)>>,
 }
 
 #[derive(Default)]
@@ -109,40 +107,6 @@ struct Polls {
     /// no enabled subscriber ends it.
     started: bool,
 }
-
-/// Test-only interleavings of reloads, syncs and poll completions.
-#[cfg(feature = "testkit")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PausePoint {
-    SyncRead,
-    SyncWaiting,
-    ReloadRead,
-    ReloadWaiting,
-    TaskEnding,
-    TaskExited,
-    BeforeDelete,
-    BeforeCheckRoute,
-    /// A provider check has committed its provider-level result and not yet its feeds' or its
-    /// schedule's.
-    AfterProviderCommit,
-    BeforeGithubDiscoveryRoute,
-    /// An import into a new manual feed has created the feed and not yet stored its file.
-    ImportCreatedFeed,
-    /// A provider import passed its read-side checks and is about to compress its staged file.
-    ImportBeforeCompression,
-    /// The publication task owns the prepared upload and will schedule a committed import.
-    ImportPublishing,
-    DeleteComplete,
-    PollDecision,
-    ReceiveBackoff,
-    RedeliveryWait(Duration),
-}
-
-#[cfg(feature = "testkit")]
-type Pause = (
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-);
 
 /// The persisted queue a task polls: its definition and poll generation. The task owns the
 /// queue's requests and their results while the stored queue is this one and has an enabled
@@ -196,61 +160,6 @@ struct Task {
 }
 
 impl Tasks {
-    /// True while a task polls `queue`.
-    #[cfg(feature = "testkit")]
-    pub async fn running(&self, queue: &str) -> bool {
-        self.inner
-            .lock()
-            .await
-            .tasks
-            .get(queue)
-            .is_some_and(|t| !t.handle.is_finished())
-    }
-
-    #[cfg(feature = "testkit")]
-    pub(super) fn pause_once(
-        &self,
-        point: PausePoint,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (reached, at) = tokio::sync::oneshot::channel();
-        let (resume, go) = tokio::sync::oneshot::channel();
-        if let Ok(mut pauses) = self.pauses.lock() {
-            pauses.push((point, (reached, go)));
-        }
-        (at, resume)
-    }
-
-    #[cfg(feature = "testkit")]
-    pub(super) async fn checkpoint(&self, point: PausePoint) {
-        let pause = self.pauses.lock().ok().and_then(|mut pauses| {
-            let i = pauses.iter().position(|(p, _)| *p == point)?;
-            Some(pauses.remove(i).1)
-        });
-        if let Some((reached, resume)) = pause {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort channel send; receiver may have dropped"
-            )]
-            let _ = reached.send(());
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort shutdown/sync wait")]
-            let _ = resume.await;
-        }
-    }
-
-    /// Acknowledge contention only once the competing lock request has actually queued.
-    #[cfg(feature = "testkit")]
-    pub(super) async fn observe_lock<F: Future>(&self, lock: F, waiting: PausePoint) -> F::Output {
-        tokio::pin!(lock);
-        if let std::task::Poll::Ready(guard) = futures_util::poll!(&mut lock) {
-            return guard;
-        }
-        self.checkpoint(waiting).await;
-        lock.await
-    }
-
     /// A task that ended by itself (`poll` returned without being stopped) removes its entry if
     /// it is still the registered one, so the next [`sync`] starts another.
     async fn ended(&self, queue: &str, generation: u64) {
@@ -274,10 +183,7 @@ impl Tasks {
 /// ([`super::Feeds::reload`]).
 pub async fn sync(state: &SharedState) {
     let tasks = &state.feeds.sqs;
-    let lock = tasks.inner.lock();
-    #[cfg(feature = "testkit")]
-    let lock = tasks.observe_lock(lock, PausePoint::SyncWaiting);
-    let mut m = lock.await;
+    let mut m = tasks.inner.lock().await;
     // The feeds lock is taken inside the task map's; nothing takes them the other way round.
     let (wanted, defined): (HashMap<String, Arc<PollOwner>>, HashSet<String>) = state
         .feeds
@@ -304,8 +210,6 @@ pub async fn sync(state: &SharedState) {
             (wanted, i.sqs_queues.keys().cloned().collect())
         })
         .unwrap_or_default();
-    #[cfg(feature = "testkit")]
-    tasks.checkpoint(PausePoint::SyncRead).await;
     m.tasks.retain(|id, t| {
         // A task that ended by itself is started again below while it is wanted.
         if wanted.get(id).is_some_and(|next| *next == t.owner) && !t.handle.is_finished() {
@@ -388,15 +292,11 @@ fn spawn_poller(
     tokio::spawn(async move {
         let gone = poll(s.clone(), Arc::clone(&owner), cancel.clone()).await;
         if !cancel.is_cancelled() {
-            #[cfg(feature = "testkit")]
-            s.feeds.sqs.checkpoint(PausePoint::TaskEnding).await;
             s.feeds.sqs.ended(owner.id(), generation).await;
             if gone {
                 restart_if_back(&s, owner).await;
             }
         }
-        #[cfg(feature = "testkit")]
-        s.feeds.sqs.checkpoint(PausePoint::TaskExited).await;
     })
 }
 
@@ -775,16 +675,12 @@ async fn delete_messages(
     tried: &[MessageIds],
     client: &aws_sdk_sqs::Client,
 ) -> Recorded {
-    #[cfg(feature = "testkit")]
-    state.feeds.sqs.checkpoint(PausePoint::BeforeDelete).await;
     let Some(round) = cancel
         .run_until_cancelled(client::delete_all(client, &owner.queue.queue_url, tried))
         .await
     else {
         return Recorded::Gone;
     };
-    #[cfg(feature = "testkit")]
-    state.feeds.sqs.checkpoint(PausePoint::DeleteComplete).await;
     match pending.settle(tried, &round, state.clock.instant()) {
         Streak::Ended => record(state, owner, cancel, Event::DeleteDone).await,
         Streak::Failing(msg) => record(state, owner, cancel, Event::DeleteFailed(&msg)).await,
@@ -1187,8 +1083,6 @@ async fn poll(state: SharedState, owner: Arc<PollOwner>, cancel: CancellationTok
         }
         // Pacing: no poll while every subscriber has a nudge pending or a check running
         // (feed-scheduling.md §7).
-        #[cfg(feature = "testkit")]
-        state.feeds.sqs.checkpoint(PausePoint::PollDecision).await;
         let checked = state.feeds.checked.notified();
         tokio::pin!(checked);
         checked.as_mut().enable();
@@ -1258,8 +1152,6 @@ async fn poll(state: SharedState, owner: Arc<PollOwner>, cancel: CancellationTok
                 })
                 .min(Duration::from_secs(u64::from(WAIT_SECONDS)));
             let deadline = state.clock.instant() + wait;
-            #[cfg(feature = "testkit")]
-            state.feeds.sqs.checkpoint(PausePoint::RedeliveryWait(wait)).await;
             sleep_until(&state, &cancel, deadline).await;
         }
     }
@@ -1277,8 +1169,6 @@ async fn sleep_until(state: &SharedState, cancel: &CancellationToken, deadline: 
 
 async fn sleep_receive_backoff(state: &SharedState, cancel: &CancellationToken, d: Duration) {
     let deadline = state.clock.instant() + d;
-    #[cfg(feature = "testkit")]
-    state.feeds.sqs.checkpoint(PausePoint::ReceiveBackoff).await;
     sleep_until(state, cancel, deadline).await;
 }
 

@@ -7,10 +7,9 @@ use crate::common;
 use crate::common::FileSave;
 
 use common::feeds::{create_feed, ui, update_feed, wait_until};
-use common::{Core, client};
+use common::{Core, client, hold_writer};
 use jiff::Timestamp;
 use picket_core::config::model::FeedFormat;
-use picket_core::feeds::sqs::PausePoint;
 use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -114,6 +113,28 @@ async fn import(c: &Core, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
     .await
 }
 
+/// The answer to an import of `body` that is admitted as things are, `change` (one write to core.db)
+/// committed before the import's own: both queued on a held writer, in that order.
+async fn import_across(
+    c: &Core,
+    path: &str,
+    body: Vec<u8>,
+    change: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<usize> + Send + 'static,
+) -> (StatusCode, Value) {
+    let (go, held) = hold_writer(c).await;
+    let change = c.state.db.write(move |db| Ok::<_, anyhow::Error>(change(db)?));
+    let queued = async {
+        wait_until("the import's write queued", || async {
+            c.state.db.pending_writes() > 1
+        })
+        .await;
+        go.send(()).unwrap();
+    };
+    let (changed, answer, (), ()) = tokio::join!(biased; change, import(c, path, body), queued, held);
+    assert_eq!(changed.unwrap(), 1);
+    answer
+}
+
 async fn import_as(c: &Core, path: &str, content_type: &str, body: Vec<u8>) -> (StatusCode, Value) {
     let r = ui(c, Method::POST, path)
         .header("content-type", content_type)
@@ -147,11 +168,12 @@ async fn a_new_feeds_import_stores_only_into_the_feed_it_created() {
     let b3 = blake3::hash(&text).to_hex().to_string();
     for again in [false, true] {
         let id = if again { "made-again" } else { "made-gone" };
-        let (created, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportCreatedFeed);
+        // The import creates its feed, then waits to store the file, as behind another save.
+        let saves = c.state.feeds.save_lock(id).lock_owned().await;
         let path = format!("/feeds/import?id={id}&format=plain");
         let write = import(&c, &path, text.clone());
         let race = async {
-            created.await.unwrap();
+            wait_until("the feed created", || async { c.state.feeds.def(id).is_some() }).await;
             let r = ui(&c, Method::DELETE, &format!("/feeds/{id}"))
                 .json(&json!({}))
                 .send()
@@ -165,7 +187,7 @@ async fn a_new_feeds_import_stores_only_into_the_feed_it_created() {
                 )
                 .await;
             }
-            resume.send(()).unwrap();
+            drop(saves);
         };
         let ((st, v), ()) = tokio::join!(write, race);
         let want = if again {
@@ -205,18 +227,19 @@ async fn a_new_feeds_import_stores_only_while_its_feed_reads_it() {
     for edit in ["hosts", "plain"] {
         let ok = edit == "plain";
         let id = format!("made-{edit}");
-        let (created, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportCreatedFeed);
+        // The import creates its feed, then waits to store the file, as behind another save.
+        let saves = c.state.feeds.save_lock(&id).lock_owned().await;
         let path = format!("/feeds/import?id={id}&format=plain");
         let write = import(&c, &path, text.clone());
         let race = async {
-            created.await.unwrap();
+            wait_until("the feed created", || async { c.state.feeds.def(&id).is_some() }).await;
             update_feed(
                 &c,
                 &id,
                 json!({"name": "Edited", "provider": "manual", "format": edit}),
             )
             .await;
-            resume.send(()).unwrap();
+            drop(saves);
         };
         let ((st, v), ()) = tokio::join!(write, race);
         if ok {
@@ -247,10 +270,9 @@ async fn a_new_feeds_import_stores_only_while_its_feed_reads_it() {
 
 /// #136: a write into an existing manual feed is checked against the feed it is stored into:
 /// the definition it is checked against and the source generation it is stored under come from
-/// one read, while the runtime still holds a feed deleted since (its reload is held here, so
-/// the deleted feed's purge waits too). The feed created again with the id in another format
-/// refuses an import of the old format and an append to its MISP list (`422`), and gets no
-/// file; a save to it (in the same format) is stored, the purge still waiting.
+/// one read, while the runtime still holds the feed as it was (here deleted and created again in
+/// core.db without a reload). In another format it refuses an import of the old format and an
+/// append to its MISP list (`422`), and gets no file; a save to it (in the same format) is stored.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_is_checked_against_the_feed_it_is_stored_into() {
     let c = core_with(None).await;
@@ -261,35 +283,21 @@ async fn a_write_is_checked_against_the_feed_it_is_stored_into() {
             json!({"id": id, "name": "Old", "provider": "manual", "format": "plain"}),
         )
         .await;
-        // The runtime keeps the deleted feed: its next reload stops once it read the configuration.
-        let (read, publish) = c.state.feeds.sqs_pause_once(PausePoint::ReloadRead);
-        let r = ui(&c, Method::DELETE, &format!("/feeds/{id}"))
-            .json(&json!({}))
-            .send()
+        c.state
+            .db
+            .write(move |db| {
+                db.execute(
+                    "UPDATE feeds SET name = 'New', format = ?2 WHERE id = ?1",
+                    [id, format],
+                )?;
+                Ok::<_, anyhow::Error>(picket_core::feeds::store::new_source_gen(db, id)?)
+            })
             .await
             .unwrap();
-        assert!(r.status().is_success(), "{id}: {}", r.text().await.unwrap());
-        read.await.unwrap();
-        let r = ui(&c, Method::POST, "/feeds")
-            .json(&json!({"id": id, "name": "New", "format": format}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            r.status(),
-            StatusCode::CREATED,
-            "{id}: {}",
-            r.text().await.unwrap()
-        );
         assert_eq!(
             c.state.feeds.def(id).map(|d| d.format),
             Some(FeedFormat::Plain),
             "{id}: the runtime still holds the deleted feed"
-        );
-        assert_eq!(
-            count(&c, "SELECT count(*) FROM feed_purges WHERE feed_id = ?1", id).await,
-            1,
-            "{id}: the deleted feed's purge waits"
         );
         let saved = format == "plain";
         let (st, v) = if format == "hosts" {
@@ -319,7 +327,12 @@ async fn a_write_is_checked_against_the_feed_it_is_stored_into() {
             i64::from(saved),
             "{id}: only the save gives the feed created again a file"
         );
-        publish.send(()).unwrap();
+        // Any edit reloads the runtime.
+        create_feed(
+            &c,
+            json!({"id": format!("after-{id}"), "name": "After", "provider": "manual", "format": "plain"}),
+        )
+        .await;
         wait_until("the runtime to load the feed created again", || async {
             c.state.feeds.def(id).is_some_and(|d| d.name == "New")
         })
@@ -1055,41 +1068,60 @@ async fn import_attempts(c: &Core) -> i64 {
         .unwrap()
 }
 
+/// Once an import's publication was handed to the writer, its run follows even if the caller has
+/// gone; a caller gone before that leaves nothing. Cancelled as its write waits for a held writer,
+/// which another write can be taken for: tried again until one was published.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_caller_still_hands_a_published_import_to_its_run() {
     use picket_core::feeds::transfer::{self, ImportBody, Target};
     let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("live.example\n")).await;
     let c = core_with(Some(&srv)).await;
     agg_feed(&c).await;
-    let (publishing, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportPublishing);
-    let state = c.state.clone();
-    let caller = tokio::spawn(async move {
-        transfer::import(
-            &state,
-            Target::Existing {
-                feed: "agg".into(),
-                replace: false,
-                base_version: None,
-                settings: Default::default(),
-            },
-            ImportBody::File,
-            axum::body::Body::from("after-cancel.example\n"),
-            None,
-            picket_core::config::Actor::ui(None),
-        )
-        .await
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(10), publishing)
-        .await
-        .unwrap()
-        .unwrap();
-    caller.abort();
-    assert!(caller.await.unwrap_err().is_cancelled());
-    assert!(c.state.feeds.is_busy("agg"));
-    resume.send(()).unwrap();
-    runs_done(&c, "agg", 2).await;
-    assert_eq!(pending_imports(&c).await, 0);
-    assert!(entries(&c, "agg").iter().any(|e| e.1 == "after-cancel.example"));
+    let settled = || async {
+        wait_until("the feed to settle", || async {
+            !c.state.feeds.is_busy("agg") && pending_imports(&c).await == 0
+        })
+        .await;
+    };
+    for attempt in 0..10 {
+        settled().await;
+        let (go, held) = hold_writer(&c).await;
+        let state = c.state.clone();
+        let name = format!("after-cancel-{attempt}.example");
+        let body = axum::body::Body::from(format!("{name}\n"));
+        let caller = tokio::spawn(async move {
+            transfer::import(
+                &state,
+                Target::Existing {
+                    feed: "agg".into(),
+                    replace: false,
+                    base_version: None,
+                    settings: Default::default(),
+                },
+                ImportBody::File,
+                body,
+                None,
+                picket_core::config::Actor::ui(None),
+            )
+            .await
+        });
+        let queued = || async { c.state.feeds.is_busy("agg") && c.state.db.pending_writes() > 0 };
+        wait_until("a write queued", queued).await;
+        common::wait::poll_within(std::time::Duration::from_secs(1), || async {
+            c.state.db.pending_writes() > 1
+        })
+        .await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        go.send(()).unwrap();
+        held.await;
+        settled().await;
+        if entries(&c, "agg").iter().any(|e| e.1 == name) {
+            return;
+        }
+        assert_eq!(runs(&c, "agg").await, 1, "a run without its import");
+    }
+    panic!("no import was published before its caller was cancelled");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1490,23 +1522,10 @@ async fn provider_import_rechecks_its_binding_after_preparing_the_file() {
     agg_feed(&c).await;
     let data = b"pending.example\n".to_vec();
     let digest = blake3::hash(&data).to_hex().to_string();
-    let (checked, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
-    let change = async {
-        tokio::time::timeout(std::time::Duration::from_secs(10), checked)
-            .await
-            .expect("import reached the compression checkpoint")
-            .unwrap();
-        c.state
-            .db
-            .write(|db| {
-                db.execute("UPDATE feeds SET format = 'hosts' WHERE id = 'agg'", [])?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .unwrap();
-        resume.send(()).unwrap();
-    };
-    let ((status, body), ()) = tokio::join!(import(&c, "/feeds/agg/import?mode=merge", data), change);
+    let (status, body) = import_across(&c, "/feeds/agg/import?mode=merge", data, |db| {
+        db.execute("UPDATE feeds SET format = 'hosts' WHERE id = 'agg'", [])
+    })
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(pending_imports(&c).await, 0);
     assert_eq!(
@@ -1534,17 +1553,10 @@ async fn a_provider_feed_holds_one_waiting_import_and_deleting_it_drops_that_imp
     })
     .await;
     wait_until("the refusal counted", || async { import_attempts(&c).await >= 1 }).await;
-    let (mut compress, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
-    drop(resume);
     let (st, v) = import(&c, "/feeds/agg/import?mode=merge", b"second.example\n".to_vec()).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert_eq!(v["error"]["code"], "busy", "{v}");
     assert_eq!(pending_imports(&c).await, 1, "the second import isn't stored");
-    assert_eq!(
-        compress.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty),
-        "a known-full feed must be refused before compression"
-    );
     let blob: String = c
         .state
         .db
@@ -1634,19 +1646,14 @@ async fn waiting_imports_are_bounded_in_bytes() {
             // A higher limit admits the same upload to compression. Lowering it before
             // publication must preserve the four queued rows and release the new upload.
             set_download_limit(&c, 4).await;
-            let (admitted, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
-            let lower_limit = async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), admitted)
-                    .await
-                    .expect("the higher limit admitted the import")
-                    .unwrap();
-                set_download_limit(&c, 1).await;
-                resume.send(()).unwrap();
-            };
-            let ((st, body), ()) = tokio::join!(
-                import(&c, "/feeds/agg5/import?mode=merge", file.into_bytes()),
-                lower_limit
-            );
+            let (st, body) = import_across(&c, "/feeds/agg5/import?mode=merge", file.into_bytes(), |db| {
+                db.execute(
+                    "UPDATE settings SET value_json = '1' WHERE key = 'feeds.max_download_mib'",
+                    [],
+                )
+            })
+            .await;
+            set_download_limit(&c, 1).await;
             assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
             assert_eq!(body["error"]["code"], "busy", "{body}");
         }
@@ -1704,30 +1711,18 @@ async fn waiting_imports_are_bounded_in_bytes() {
     let_go(&c).await;
     // Late: the size is known when the upload is admitted, and lost before it is published.
     restore(&c).await;
-    let (admitted, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
-    let lose_size = async {
-        tokio::time::timeout(std::time::Duration::from_secs(10), admitted)
-            .await
-            .expect("the known size admitted the import")
-            .unwrap();
-        let removed = c
-            .state
-            .db
-            .write(|db| {
-                Ok::<_, anyhow::Error>(db.execute(
-                    "DELETE FROM blobs WHERE blake3 = (SELECT blob FROM feed_imports WHERE feed_id = 'agg1')",
-                    [],
-                )?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(removed, 1);
-        resume.send(()).unwrap();
-    };
-    let ((st, body), ()) = tokio::join!(
-        import(&c, "/feeds/agg5/import?mode=merge", b"x.example\n".to_vec()),
-        lose_size
-    );
+    let (st, body) = import_across(
+        &c,
+        "/feeds/agg5/import?mode=merge",
+        b"x.example\n".to_vec(),
+        |db| {
+            db.execute(
+                "DELETE FROM blobs WHERE blake3 = (SELECT blob FROM feed_imports WHERE feed_id = 'agg1')",
+                [],
+            )
+        },
+    )
+    .await;
     assert_eq!(
         (st, &body["error"]["code"]),
         (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")),

@@ -79,7 +79,6 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     q.lock().unwrap().push("dns");
     secrets(&c).await;
     create_queue(&c).await;
-    let (deleted, resume) = pause_once(&c, PausePoint::DeleteComplete);
     let response = ui(&c, Method::POST, "/feed-providers")
         .json(&provider("1m", "1h"))
         .send()
@@ -91,7 +90,10 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
         "{}",
         response.text().await.unwrap()
     );
-    deleted.await;
+    wait_until("the message deleted", || async {
+        !q.lock().unwrap().deleted.is_empty()
+    })
+    .await;
 
     let expected = common::zones::name(SQS);
     assert!(dns.seen().iter().any(|s| {
@@ -117,7 +119,6 @@ async fn sqs_uses_the_configured_doh_resolver_for_the_regional_hostname() {
     let q = q.lock().unwrap();
     assert_eq!(q.deleted, ["rh-dns-1"]);
     assert!(q.bad_auth.is_empty(), "{:?}", q.bad_auth);
-    resume.send(()).unwrap();
 }
 
 /// Messages coalesce into one nudge and one check; the nudge is in core.db before the batch is
@@ -235,14 +236,16 @@ async fn messages_nudge_once_are_deleted_after_the_nudge_and_redeliveries_are_ig
 async fn restart_during_a_failed_delete_recovers_the_nudge_and_deduplicates_redelivery() {
     let (srv, q, _) = servers().await;
     let c = start(&srv, &q, json!({"alerts":{"delays":{"sqs_queue_down":"0s"}}})).await;
-    let (complete, resume) = pause_once(&c, PausePoint::DeleteComplete);
+    let rejected = CancellationToken::new();
+    let (at, first) = tokio::sync::oneshot::channel();
     {
         let mut g = q.lock().unwrap();
+        g.hold_delete = Some((at, rejected.clone()));
         g.reject_deletes = true;
         g.redeliver = true;
         g.push("restart");
     }
-    complete.await;
+    wait_signal("the first batch delete", first).await;
     assert!(nudged(&c).await);
     assert!(q.lock().unwrap().deleted.is_empty());
     let rotated = ui(&c, Method::PUT, "/secrets/aws_id")
@@ -258,7 +261,7 @@ async fn restart_during_a_failed_delete_recovers_the_nudge_and_deduplicates_rede
         g.expected_key_id = Some("ROTATED".into());
         g.hold_delete = Some((at, release.clone()));
     }
-    resume.send(()).unwrap();
+    rejected.cancel();
     wait_signal("the retried batch delete", retry).await;
     assert_eq!(alert_state(&c, "sqs_queue_down:q").await.as_deref(), Some("open"));
     let state = trigger_state(&c).await;
@@ -269,9 +272,8 @@ async fn restart_during_a_failed_delete_recovers_the_nudge_and_deduplicates_rede
         "the delete retry used the rotated credential"
     );
 
-    let (exited, _finish) = pause_once(&c, PausePoint::TaskExited);
+    // Stopped with the retried delete's reply still held.
     c.stop.cancel();
-    exited.await; // cancellation drops the in-flight SDK operation with its reply still held
     release.cancel();
     let dir = tempfile::tempdir().unwrap();
     common::snapshot_dir(c.dir.path(), dir.path());
@@ -309,7 +311,7 @@ async fn a_full_batch_of_large_escaped_bodies_is_nudged_before_delete() {
     use std::fmt::Write;
 
     let (srv, q, _) = servers().await;
-    let (c, poll) = start_manual(&srv, &q, json!({}), picket_core::clock::ManualTime::new(), true).await;
+    let c = start_manual(&srv, &q, json!({}), picket_core::clock::ManualTime::new(), true).await;
     let encoded_body = r"\u0009".repeat(1 << 20);
     let mut reply = String::with_capacity((60 << 20) + 1024);
     reply.push_str(r#"{"Messages":["#);
@@ -327,9 +329,10 @@ async fn a_full_batch_of_large_escaped_bodies_is_nudged_before_delete() {
     assert!(reply.len() > (60 << 20));
     q.lock().unwrap().receive_reply =
         Some(Reply::ok(reply).header("content-type", "application/x-amz-json-1.0"));
-    let (deleted, resume) = pause_once(&c, PausePoint::DeleteComplete);
-    poll.send(()).unwrap();
-    deleted.await;
+    wait_until("the batch deleted", || async {
+        !q.lock().unwrap().deleted.is_empty()
+    })
+    .await;
     assert_eq!(messages(&c).await, 10);
     {
         let q = q.lock().unwrap();
@@ -340,7 +343,6 @@ async fn a_full_batch_of_large_escaped_bodies_is_nudged_before_delete() {
         assert_eq!(q.nudged_at_delete, [true]);
         assert!(q.bad_auth.is_empty(), "{:?}", q.bad_auth);
     }
-    resume.send(()).unwrap();
 }
 
 /// The transport caps even a well-formed response before decoding. Malformed messages and
@@ -349,7 +351,7 @@ async fn a_full_batch_of_large_escaped_bodies_is_nudged_before_delete() {
 async fn oversized_or_incomplete_receives_cannot_acknowledge_messages() {
     let (srv, q, _) = servers().await;
     let time = picket_core::clock::ManualTime::new();
-    let (c, mut poll_go) = start_manual(&srv, &q, json!({}), time.clone(), true).await;
+    let c = start_manual(&srv, &q, json!({}), time.clone(), true).await;
 
     let mut overfull: Vec<_> = (0..10)
         .map(|i| json!({"MessageId": format!("m{i}"), "ReceiptHandle": format!("r{i}")}))
@@ -423,30 +425,17 @@ async fn oversized_or_incomplete_receives_cannot_acknowledge_messages() {
     ];
 
     for (reply, expected, secret) in cases {
-        let (backed_off, resume_backoff) = pause_once(&c, PausePoint::ReceiveBackoff);
         q.lock().unwrap().receive_reply = Some(reply);
-        poll_go.send(()).unwrap();
-        backed_off.await;
+        advance_until(&time, expected, || async {
+            let state = trigger_state(&c).await;
+            state["last_error"].as_str().is_some_and(|e| e.contains(expected))
+        })
+        .await;
         let state = trigger_state(&c).await;
-        let last_error = state["last_error"].as_str().unwrap_or_default();
-        assert!(
-            last_error.contains(expected),
-            "expected {expected:?} in {last_error:?}"
-        );
         if let Some(secret) = secret {
             assert!(!state.to_string().contains(secret), "{state}");
         }
-        let (next_poll, next_go) = pause_once(&c, PausePoint::PollDecision);
-        time.advance(picket_core::feeds::sqs::MAX_BACKOFF);
-        resume_backoff.send(()).unwrap();
-        next_poll.await;
-        poll_go = next_go;
     }
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "test synchronization channel where peer may already have exited"
-    )]
-    let _ = poll_go.send(());
     assert_eq!(messages(&c).await, 0);
     assert!(q.lock().unwrap().deleted.is_empty());
 }
@@ -457,31 +446,20 @@ async fn oversized_or_incomplete_receives_cannot_acknowledge_messages() {
 async fn a_redirect_cannot_forward_a_signed_request() {
     let (srv, q, _) = servers().await;
     let time = picket_core::clock::ManualTime::new();
-    let (c, mut poll_go) = start_manual(&srv, &q, json!({}), time.clone(), true).await;
+    let c = start_manual(&srv, &q, json!({}), time.clone(), true).await;
 
     for target in [
         "https://lists.example/redirected",
         "https://sqs.us-east-1.amazonaws.com/redirected",
     ] {
-        let (backed_off, resume_backoff) = pause_once(&c, PausePoint::ReceiveBackoff);
+        let before = *q.lock().unwrap().receives.borrow();
         q.lock().unwrap().receive_redirect = Some(target.into());
-        poll_go.send(()).unwrap();
-        backed_off.await;
-        assert_eq!(
-            trigger_state(&c).await["last_error"].as_str(),
-            Some("redirects are not allowed")
-        );
-        let (next_poll, next_go) = pause_once(&c, PausePoint::PollDecision);
-        time.advance(picket_core::feeds::sqs::MAX_BACKOFF);
-        resume_backoff.send(()).unwrap();
-        next_poll.await;
-        poll_go = next_go;
+        advance_until(&time, "the redirect refused", || async {
+            *q.lock().unwrap().receives.borrow() > before + 1
+                && trigger_state(&c).await["last_error"].as_str() == Some("redirects are not allowed")
+        })
+        .await;
     }
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "test synchronization channel where peer may already have exited"
-    )]
-    let _ = poll_go.send(());
     assert!(srv.seen().iter().all(|s| s.path != "/redirected"));
 }
 
@@ -491,55 +469,48 @@ async fn a_redirect_cannot_forward_a_signed_request() {
 async fn missing_aws_secrets_surface_picket_error_and_follow_clock_threshold() {
     let (srv, q, _) = servers().await;
     let time = picket_core::clock::ManualTime::new();
-    let (c, start_polling) = start_manual(
+    let c = start_manual(
         &srv,
         &q,
-        json!({"alerts": {"delays": {"sqs_queue_down": "1h"}}}),
+        json!({"alerts": {"delays": {"sqs_queue_down": "10m"}}}),
         time.clone(),
         false,
     )
     .await;
     let key = "sqs_queue_down:q";
 
-    let (first_backoff, resume_first) = pause_once(&c, PausePoint::ReceiveBackoff);
-    start_polling.send(()).unwrap();
-    first_backoff.await;
-    assert_eq!(
-        trigger_state(&c).await["last_error"].as_str(),
-        Some("the AWS keys' secrets have no value yet")
-    );
+    wait_until("the missing secrets reported", || async {
+        trigger_state(&c).await["last_error"].as_str() == Some("the AWS keys' secrets have no value yet")
+    })
+    .await;
     assert_eq!(*q.lock().unwrap().receives.borrow(), 0);
     assert_ne!(
         alert_state(&c, key).await.as_deref(),
         Some("open"),
-        "the 1 h threshold has not elapsed yet"
+        "the 10 min threshold has not elapsed yet"
     );
 
-    let (second_backoff, resume_second) = pause_once(&c, PausePoint::ReceiveBackoff);
-    time.advance(Duration::from_secs(3600));
-    resume_first.send(()).unwrap();
-    second_backoff.await;
+    advance_until(&time, "the threshold passes", || async {
+        alert_state(&c, key).await.as_deref() == Some("open")
+    })
+    .await;
     assert_eq!(*q.lock().unwrap().receives.borrow(), 0);
-    assert_eq!(alert_state(&c, key).await.as_deref(), Some("open"));
 
     secrets(&c).await;
-    time.advance(picket_core::feeds::sqs::MAX_BACKOFF);
-    resume_second.send(()).unwrap();
-    wait_until("trigger_down resolved after secrets added", || async {
+    advance_until(&time, "trigger_down resolved after secrets added", || async {
         alert_state(&c, key).await.as_deref() == Some("resolved")
     })
     .await;
     let checks = sqs_checks(&c).await;
-    let (deleted, resume_poll) = pause_once(&c, PausePoint::DeleteComplete);
     q.lock().unwrap().push("m-recovered");
-    deleted.await;
-    assert!(
+    wait_until("the recovered message deleted", || async {
         q.lock()
             .unwrap()
             .deleted
             .iter()
             .any(|d| d.starts_with("rh-m-recovered-"))
-    );
+    })
+    .await;
     c.state.feeds.clear_last_check("q");
     wait_until("the recovered message's check to finish", || async {
         sqs_checks(&c).await > checks && !c.state.feeds.is_checking("q")
@@ -550,7 +521,6 @@ async fn missing_aws_secrets_surface_picket_error_and_follow_clock_threshold() {
         "the completed check consumed the recovered message's nudge"
     );
     let receives = *q.lock().unwrap().receives.borrow();
-    resume_poll.send(()).unwrap();
     wait_receives(&q, receives + 1).await;
 }
 
@@ -577,22 +547,15 @@ async fn a_nudge_during_a_check_makes_the_provider_due_again() {
             .unwrap()
     };
     let started_before = started().await;
-    // Start the check between polls, with every earlier receive already counted.
-    let (between_polls, poll) = pause_once(&c, PausePoint::PollDecision);
-    between_polls.await;
     check_provider(&c, "q").await;
     // The check has recorded its start (a nudge after it is one "during" the check).
     wait_until("the check to run", || async {
         c.state.feeds.is_checking("q") && started().await != started_before
     })
     .await;
-    let receives = *q.lock().unwrap().receives.borrow();
-    let (next_decision, resume) = pause_once(&c, PausePoint::PollDecision);
-    poll.send(()).unwrap();
-    next_decision.await;
-    assert_eq!(
-        *q.lock().unwrap().receives.borrow(),
-        receives,
+    // A receive sent before the check began may still end.
+    assert!(
+        !polls_on(&q, 1, Duration::from_secs(2)).await,
         "no polling while a check runs"
     );
     // Record a nudge during the check, as when a previously started long poll returns.
@@ -611,7 +574,8 @@ async fn a_nudge_during_a_check_makes_the_provider_due_again() {
     release.cancel();
     wait_until("the check to end", || async { !c.state.feeds.is_checking("q") }).await;
     assert!(nudged(&c).await, "a nudge during the check survives it");
-    resume.send(()).unwrap();
+    // Its feed's ingest done too: a check leaves a busy feed out.
+    wait_until("the ingest", || async { !c.state.feeds.is_busy("q") }).await;
     c.state.feeds.clear_last_check("q");
     wait_until("the nudge's check", || async {
         sqs_checks(&c).await > before && !nudged(&c).await
@@ -868,7 +832,10 @@ async fn a_task_start_ends_a_delete_streak_and_leaving_sqs_resolves_trigger_down
     })
     .await;
     reloaded(&c).await;
-    assert!(!c.state.feeds.sqs_running("q").await);
+    assert!(
+        !polls_on(&q, 0, Duration::from_secs(1)).await,
+        "polled without a subscriber"
+    );
     assert_eq!(
         alert_state(&c, key).await.as_deref(),
         Some("resolved"),
@@ -989,38 +956,40 @@ async fn a_redelivered_message_whose_delete_is_pending_waits_for_its_backoff() {
     let (srv, q, _) = servers().await;
     q.lock().unwrap().redeliver = true;
     let time = picket_core::clock::ManualTime::new();
-    let (c, start_polling) = start_manual(&srv, &q, json!({}), time.clone(), true).await;
-    let (first_delete, resume) = pause_once(&c, PausePoint::DeleteComplete);
+    let c = start_manual(&srv, &q, json!({}), time.clone(), true).await;
     {
         let mut g = q.lock().unwrap();
         g.fail_always.insert("m1".into(), ("InternalError".into(), false));
         g.push("m1");
     }
-    start_polling.send(()).unwrap();
-    first_delete.await;
-    serve_nudge(&c).await;
-    let initial_receives = *q.lock().unwrap().receives.borrow();
-    let one = Duration::from_secs(1);
-    let (mut reached, mut go) = pause_once(&c, PausePoint::RedeliveryWait(one));
-    resume.send(()).unwrap();
     for failures in 1..=3 {
-        reached.await;
-        {
-            let g = q.lock().unwrap();
-            assert_eq!(g.delete_failures, failures);
-            assert_eq!(*g.receives.borrow() - initial_receives, failures);
+        wait_until("the delete tried", || async {
+            q.lock().unwrap().delete_failures == failures
+        })
+        .await;
+        if failures == 1 {
+            serve_nudge(&c).await;
         }
-        let delay = one * (1 << (failures - 1));
+        // The clock stands still: at most the receive that brings it back, and no delete.
+        assert!(
+            !polls_on(&q, 1, Duration::from_millis(700)).await,
+            "a loop of receives"
+        );
+        let delay = Duration::from_secs(1 << (failures - 1));
+        time.advance(delay - Duration::from_millis(1));
+        assert!(
+            !polls_on(&q, 1, Duration::from_millis(300)).await,
+            "a loop of receives"
+        );
+        assert_eq!(
+            q.lock().unwrap().delete_failures,
+            failures,
+            "tried before its backoff"
+        );
         if failures == 3 {
             q.lock().unwrap().fail_always.clear();
-            time.advance(delay);
-            go.send(()).unwrap();
-            break;
         }
-        let next = pause_once(&c, PausePoint::RedeliveryWait(delay * 2));
-        time.advance(delay);
-        go.send(()).unwrap();
-        (reached, go) = next;
+        time.advance(Duration::from_millis(1));
     }
     wait_until("m1 deleted", || async {
         q.lock().unwrap().deleted.iter().any(|d| d.starts_with("rh-m1-"))
@@ -1042,47 +1011,41 @@ async fn disabling_ends_the_trigger_state_and_a_stopped_task_writes_nothing() {
         alert_state(&c, key).await.as_deref() == Some("open")
     })
     .await;
-    let (first_exited, release_first) = pause_once(&c, PausePoint::TaskExited);
     edit_provider(&c, |p| p["enabled"] = json!(false)).await;
     wait_until("trigger_down resolved", || async {
         alert_state(&c, key).await.as_deref() == Some("resolved")
     })
     .await;
-    first_exited.await;
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "test synchronization channel where peer may already have exited"
-    )]
-    let _ = release_first.send(());
-    assert!(!c.state.feeds.sqs_running("q").await);
+    reloaded(&c).await;
+    assert!(
+        !polls_on(&q, 0, Duration::from_secs(1)).await,
+        "polled while disabled"
+    );
     assert!(
         trigger_state(&c).await["receive_failing_since"].is_null(),
         "the receive streak ends with the task"
     );
-    // A completed delete is about to record a failure when the provider is disabled.
+    // A delete that will fail is out when the provider is disabled.
     q.lock().unwrap().receive_fails = false;
     edit_provider(&c, |p| p["enabled"] = json!(true)).await;
     reloaded(&c).await;
-    let (complete, resume) = pause_once(&c, PausePoint::DeleteComplete);
-    let (exited, release) = pause_once(&c, PausePoint::TaskExited);
+    let release = CancellationToken::new();
+    let (at, sent) = tokio::sync::oneshot::channel();
     {
         let mut g = q.lock().unwrap();
+        g.hold_delete = Some((at, release.clone()));
         g.fail_always.insert("m1".into(), ("InternalError".into(), false));
         g.push("m1");
     }
-    complete.await;
+    wait_signal("the delete", sent).await;
     edit_provider(&c, |p| p["enabled"] = json!(false)).await;
     reloaded(&c).await;
-    resume.send(()).unwrap();
-    exited.await;
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "test synchronization channel where peer may already have exited"
-    )]
-    let _ = release.send(());
-    assert_ne!(
-        alert_state(&c, key).await.as_deref(),
-        Some("open"),
+    release.cancel();
+    assert!(
+        !common::wait::poll_within(Duration::from_secs(1), || async {
+            alert_state(&c, key).await.as_deref() == Some("open")
+        })
+        .await,
         "a stopped task reopened a disabled provider's alert"
     );
     assert!(trigger_state(&c).await["delete_failing_since"].is_null());

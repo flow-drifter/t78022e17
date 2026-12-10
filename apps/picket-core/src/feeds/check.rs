@@ -534,12 +534,6 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .is_some_and(|s| s.provider == f.provider && s.file == f.file)
     });
     let started = tokio::time::Instant::now();
-    #[cfg(feature = "testkit")]
-    state
-        .feeds
-        .sqs
-        .checkpoint(super::sqs::PausePoint::BeforeCheckRoute)
-        .await;
     let prepared = prepare(state, &pdef, &pstate, generations.route).await;
     let (ctx, cfg, redactor) = match prepared {
         Ok(p) => p,
@@ -1084,12 +1078,6 @@ async fn finish_feeds(
         return Ok(());
     };
     state.alerts.announce(ch);
-    #[cfg(feature = "testkit")]
-    state
-        .feeds
-        .sqs
-        .checkpoint(super::sqs::PausePoint::AfterProviderCommit)
-        .await;
     if let Some(applied) = applied.filter(|a| !a.created.is_empty()) {
         tracing::info!(provider = %provider, feeds = ?applied.created, bundled = ?applied.bundled, "the provider's listing added feeds");
         // Queue the first download while this check owns the provider, before any per-file write can fail.

@@ -1376,12 +1376,6 @@ pub async fn import(
                     crate::error::CoreError::Validation(v) => SaveError::Issues(v),
                     e => SaveError::Other(anyhow::anyhow!("{e}")),
                 })?;
-            #[cfg(feature = "testkit")]
-            state
-                .feeds
-                .sqs
-                .checkpoint(super::sqs::PausePoint::ImportCreatedFeed)
-                .await;
             // Created without a file: one saved meanwhile refuses the import too.
             let base = manual::Base {
                 source_gen,
@@ -1617,24 +1611,12 @@ async fn merge_provider(
     if let Some(why) = refused {
         return Err(why);
     }
-    #[cfg(feature = "testkit")]
-    state
-        .feeds
-        .sqs
-        .checkpoint(super::sqs::PausePoint::ImportBeforeCompression)
-        .await;
     let (file, upload) = upload.compress(made.file).await?;
     // From here publication and submission belong to the same task. Once the writer
     // takes a job it will finish even if the HTTP caller disconnects.
     let state = state.clone();
     tokio::spawn(async move {
         let mut hold = hold;
-        #[cfg(feature = "testkit")]
-        state
-            .feeds
-            .sqs
-            .checkpoint(super::sqs::PausePoint::ImportPublishing)
-            .await;
         let adopted_at = state.clock.now_ts();
         let import = state
             .db

@@ -16,7 +16,6 @@ use std::time::Duration;
 use common::feeds::{check_provider, ui, wait_until};
 use common::{Core, client};
 use jiff::Timestamp;
-use picket_core::feeds::sqs::PausePoint;
 use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -96,14 +95,6 @@ async fn wait_signal<T, E: Display>(event: impl Display, signal: impl Future<Out
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {event}"))
         .unwrap_or_else(|e| panic!("failed waiting for {event}: {e}"));
-}
-
-fn pause_once(
-    c: &Core,
-    point: PausePoint,
-) -> (impl Future<Output = ()> + use<>, tokio::sync::oneshot::Sender<()>) {
-    let (reached, resume) = c.state.feeds.sqs_pause_once(point);
-    (wait_signal(format!("SQS checkpoint {point:?}"), reached), resume)
 }
 
 async fn wait_receives(q: &Mutex<Queue>, count: usize) {
@@ -539,17 +530,16 @@ async fn start_with_time(
     c
 }
 
-/// Starts core on `ManualTime` and parks the poller at its first `PollDecision` once the initial
-/// provider check has completed, so tests can arm checkpoints before the first poll runs.
+/// Starts core on `ManualTime`, its AWS secrets set only if `configure_secrets`, and waits for the
+/// provider's first check.
 async fn start_manual(
     srv: &TestServer,
     q: &Arc<Mutex<Queue>>,
     patch: Value,
     time: picket_core::clock::ManualTime,
     configure_secrets: bool,
-) -> (Core, tokio::sync::oneshot::Sender<()>) {
+) -> Core {
     let c = core_with(srv, patch, Some(time)).await;
-    let (reached, resume) = pause_once(&c, PausePoint::PollDecision);
     q.lock().unwrap().db = Some(c.dir.path().join("core.db"));
     if configure_secrets {
         secrets(&c).await;
@@ -574,8 +564,32 @@ async fn start_manual(
     })
     .await;
     reloaded(&c).await;
-    reached.await;
-    (c, resume)
+    c
+}
+
+/// Moves the clock on until `done`: past any backoff the poller is in, or enters meanwhile.
+async fn advance_until<F: Future<Output = bool>>(
+    time: &picket_core::clock::ManualTime,
+    what: &str,
+    mut done: impl FnMut() -> F,
+) {
+    // Far fewer than the 12 steps that would end the UI's session (an hour idle).
+    for _ in 0..8 {
+        time.advance(picket_core::feeds::sqs::MAX_BACKOFF);
+        if common::wait::poll_within(Duration::from_secs(3), &mut done).await {
+            return;
+        }
+    }
+    panic!("not reached: {what}");
+}
+
+/// Whether a receive of `q` beyond the `allowed` next ones starts within `time`.
+async fn polls_on(q: &Mutex<Queue>, allowed: usize, time: Duration) -> bool {
+    let from = *q.lock().unwrap().receives.borrow();
+    common::wait::poll_within(time, || async {
+        *q.lock().unwrap().receives.borrow() > from + allowed
+    })
+    .await
 }
 
 async fn edit_provider(c: &Core, f: impl FnOnce(&mut Value)) {
