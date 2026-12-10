@@ -422,7 +422,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
   // Core checks the draft on its edges once the address, the interfaces and the edges have
   // stood for a moment: not once per keystroke. The edited listener's id keeps core from finding
   // it in its own way; a new one has none saved.
-  const wanted = JSON.stringify({ id: saved?.id ?? "", bind, interfaces: v.interfaces, edges: [...v.edges].sort() });
+  const wanted = JSON.stringify({ id: saved?.id ?? "", bind, interfaces: v.interfaces, edges: [...v.edges].sort((a, b) => a.localeCompare(b)) });
   const askedText = useSettled(wanted, 300);
   const asked = React.useMemo(() => {
     const raw: unknown = JSON.parse(askedText);

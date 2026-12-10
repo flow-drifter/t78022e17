@@ -60,6 +60,22 @@ export function releaseState(running: string | null, offered: string | null, nex
   return { core_version: offered ?? "0.1.0", offered, running, relation, next };
 }
 
+interface Inventory {
+  state?: string;
+  truncated?: boolean;
+  items?: { name: string; addresses?: string[] }[];
+}
+
+/** What a draft needs that a current report does not list. */
+function absentFrom(inv: Inventory, bind: string, interfaces: string[]): { code: string; detail: string }[] {
+  const items = inv.items ?? [];
+  const absent = interfaces.filter((name) => !items.some((i) => i.name === name)).map((detail) => ({ code: "interface_missing", detail }));
+  const ip = /^\[?([^\]]+)\]?:\d+$/.exec(bind)?.[1] ?? "";
+  const needsAddress = ip !== "" && !/^(0\.0\.0\.0|[0:]+|127\.\d+\.\d+\.\d+|::1)$/.test(ip);
+  const held = items.some((i) => (i.addresses ?? []).some((a) => a.split("/")[0] === ip));
+  return needsAddress && !held ? [...absent, { code: "address_missing", detail: ip }] : absent;
+}
+
 /**
  * Core's check of a listener draft on one edge (edges/interfaces.rs `check_listener`), from the
  * edge's status as a test holds it: the bind against the hello's `allowed_binds`, and, only with
@@ -69,27 +85,15 @@ export function releaseState(running: string | null, offered: string | null, nex
  */
 export function listenerFit(draft: { bind?: string; interfaces?: string[] }, status: Rec | undefined, taken?: string) {
   const hello = status?.hello as { allowed_binds?: string[] } | null | undefined;
-  const inv = (status?.interfaces as { state?: string; truncated?: boolean; items?: { name: string; addresses?: string[] }[] } | undefined) ?? { state: "never", items: [] };
+  const inv = (status?.interfaces as Inventory | undefined) ?? { state: "never", items: [] };
   const bind = draft.bind ?? "";
   const problems: { code: string; detail: string }[] = [];
   if (hello && !(hello.allowed_binds ?? []).some((b) => b === "*" || b === bind)) problems.push({ code: "bind_not_permitted", detail: bind });
-  let unseen = false;
-  if (inv.state === "ok") {
-    for (const name of draft.interfaces ?? []) {
-      if ((inv.items ?? []).some((i) => i.name === name)) continue;
-      if (inv.truncated) unseen = true;
-      else problems.push({ code: "interface_missing", detail: name });
-    }
-    const m = /^\[?([^\]]+)\]?:\d+$/.exec(bind);
-    const ip = m?.[1] ?? "";
-    const needsAddress = ip !== "" && !/^(0\.0\.0\.0|[0:]+|127\.\d+\.\d+\.\d+|::1)$/.test(ip);
-    if (needsAddress && !(inv.items ?? []).some((i) => (i.addresses ?? []).some((a) => a.split("/")[0] === ip))) {
-      if (inv.truncated) unseen = true;
-      else problems.push({ code: "address_missing", detail: ip });
-    }
-  }
+  const absent = inv.state === "ok" ? absentFrom(inv, bind, draft.interfaces ?? []) : [];
+  if (!inv.truncated) problems.push(...absent);
   if (taken !== undefined) problems.push({ code: "bind_conflict", detail: taken });
-  return { state: problems.length > 0 ? "problem" : inv.state === "ok" && !unseen ? "ok" : "unknown", inventory: inv.state ?? "never", problems };
+  const known = inv.state === "ok" && absent.length === 0 ? "ok" : "unknown";
+  return { state: problems.length > 0 ? "problem" : known, inventory: inv.state ?? "never", problems };
 }
 
 /** A second edge, on Debian. */
