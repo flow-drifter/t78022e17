@@ -10,14 +10,16 @@ import { SettingField, type Provenance } from "@/components/patterns/setting-fie
 import { TagInput } from "@/components/patterns/tag-input";
 import { Input } from "@/components/ui/input";
 import { NetworkPicker } from "@/features/networks/network-picker";
-import { APPLIES_TEXT, RESET, SETTING, changedKeys, changesOf, defaultOf, defaultWords, isDefault, patchOf, resetKeys, sameValue, settingsRefusal, validate, valueWords, valuesOf, type Control, type Settings, type Values } from "./model";
+import { APPLIES_TEXT, RESET, SETTING, SETTINGS, changedKeys, changesOf, defaultOf, defaultWords, movedKeys, patchOf, pinMoves, resetKeys, sameValue, settingsRefusal, storedOf, undoesPins, validate, valueWords, valuesOf, type Control, type Settings, type Values } from "./model";
 
-/** A setting another tab or admin changed since the draft was started. */
+/** A setting another tab or admin changed, pinned or unpinned since the draft was started. */
 export interface MovedSetting {
   key: string;
   /** Its value now, in words where it has plain ones. */
   now: string | undefined;
-  /** Whether the draft holds another value for it: saving the draft over the change replaces the value it has now. */
+  /** Its value is the same, but it was set here (pinned) or reset to follow the default elsewhere; `both` for fields of one setting. */
+  pin: "set" | "reset" | "both" | null;
+  /** Whether saving the draft over the change replaces what it has now: the value, or whether it is set here. */
   clash: boolean;
 }
 
@@ -37,7 +39,7 @@ export interface SettingsFormApi {
   fieldProv: (key: string, field: string, inherited: string) => Provenance;
   resetField: (key: string, field: string) => void;
   field: (key: string) => { id: string; error: string | null };
-  /** The keys the draft changes, in the order of the page. */
+  /** The keys the draft's save sends, in the order of the page. */
   changed: string[];
   /** While the draft holds changes: the settings that were changed elsewhere since it was started, in the order of the page. */
   moved: MovedSetting[];
@@ -53,12 +55,13 @@ const FOLLOWS = 3;
 /** The draft over the settings core answered; until they are read, over core's defaults (nothing is editable then). */
 export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi {
   const settings = view?.settings ?? NOTHING;
-  const saved = React.useMemo(() => valuesOf(settings), [settings]);
+  const stored = view?.stored;
+  const saved = React.useMemo(() => valuesOf(settings, stored), [settings, stored]);
   const save = useSaveSettings();
-  // What the draft was edited from: the values as they were while the form was last clean, and
-  // the version core gave them (A-50). A save names the keys that differ from those values and
-  // the version, so core refuses it when the settings moved since; "Save mine over it" sends the
-  // same keys without the version, which keeps what changed elsewhere in the other settings.
+  // What the draft was edited from: the values, with the keys core stored, as they were while the
+  // form was last clean, and the version core gave them (A-50). A save names the keys that differ
+  // from those and the version, so core refuses it when the settings moved since; "Save mine over
+  // it" sends the same keys without the version, which keeps what changed elsewhere in the others.
   const [base, setBase] = React.useState(saved);
   const [baseVersion, setBaseVersion] = React.useState(view?.version);
   const [movedUnread, setMovedUnread] = React.useState(false);
@@ -67,7 +70,7 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
     validate,
     save: async (values, { overwrite }) => {
       setMovedUnread(false);
-      const changes = changesOf(base, values, view?.stored);
+      const changes = changesOf(base, values);
       if (Object.keys(changes).length === 0) return;
       let version = overwrite ? undefined : baseVersion;
       for (let attempt = 1; ; attempt++) {
@@ -80,7 +83,7 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
           // moved (the default profile or the LAN CA's zones did, or a change was undone), the
           // draft still stands on what it was edited from: the save is sent again on the
           // version the settings have now.
-          const heldMoved = e.current ? changedKeys(base, valuesOf(e.current.settings)).length > 0 : true;
+          const heldMoved = e.current ? movedKeys(base, valuesOf(e.current.settings, e.current.stored)).length > 0 : true;
           if (e.current && !heldMoved && attempt < FOLLOWS) {
             version = e.current.version;
             continue;
@@ -96,7 +99,7 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
     },
   });
   const v = form.values;
-  const elsewhere = React.useMemo(() => changedKeys(base, saved), [base, saved]);
+  const elsewhere = React.useMemo(() => movedKeys(base, saved), [base, saved]);
   if (!form.dirty) {
     if (base !== v) setBase(v);
     if (view && baseVersion !== view.version) setBaseVersion(view.version);
@@ -112,7 +115,20 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
     const edited = (r: string) => r === key || (r.startsWith(`${key}.`) && JSON.stringify((value as Record<string, unknown> | null)?.[r.slice(key.length + 1)]) !== JSON.stringify(was?.[r.slice(key.length + 1)]));
     if (resetKeys(v).some(edited)) form.set(RESET, resetKeys(v).filter((k) => !edited(k)));
   };
-  const changed = form.dirty ? changedKeys(base, v) : [];
+  const edited = form.dirty ? changedKeys(base, v) : [];
+  const changes = form.dirty ? changesOf(base, v) : {};
+  const changed = SETTINGS.map((s) => s.key).filter((k) => Object.hasOwn(changes, k));
+  const movedOf = (key: string): MovedSetting => {
+    const pins = pinMoves(key, base, saved);
+    const valueMoved = !sameValue(key, base[key], saved[key]);
+    const pin = pins.set.length === 0 ? "reset" : pins.reset.length === 0 ? "set" : "both";
+    return {
+      key,
+      now: valueWords(key, saved[key]),
+      pin: valueMoved ? null : pin,
+      clash: (valueMoved && changed.includes(key) && !sameValue(key, v[key], saved[key])) || undoesPins(key, changes[key], pins),
+    };
+  };
   return {
     form,
     v,
@@ -125,21 +141,15 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
     // Real provenance (#71): a setting core stores (`SettingsView.stored`; for the cross-check, any
     // of its fields), or one this draft changes, is set here, even to its default; a Reset one
     // follows the default again.
-    // Without core's list (an answer that leaves it out), "Default" means equal to the default.
     prov: (key) => {
-      const list = view?.stored;
-      const set =
-        list === undefined ? !isDefault(key, v[key]) : !resetKeys(v).includes(key) && (list.some((s) => s === key || s.startsWith(`${key}.`)) || changed.includes(key));
+      const set = !resetKeys(v).includes(key) && (storedOf(v, key).length > 0 || edited.includes(key));
       return set ? { source: "override", inherited: defaultWords(key) } : { source: "default" };
     },
     fieldProv: (key, field, inherited) => {
       const full = `${key}.${field}`;
-      const list = view?.stored;
       const now = (v[key] as Record<string, unknown> | undefined)?.[field];
       const was = (base[key] as Record<string, unknown> | undefined)?.[field];
-      const def = (defaultOf(key) as Record<string, unknown> | undefined)?.[field];
-      const set =
-        list === undefined ? JSON.stringify(now) !== JSON.stringify(def) : !resetKeys(v).includes(full) && (list.includes(full) || JSON.stringify(now) !== JSON.stringify(was));
+      const set = !resetKeys(v).includes(full) && (storedOf(v, key).includes(full) || JSON.stringify(now) !== JSON.stringify(was));
       return set ? { source: "override", inherited } : { source: "default" };
     },
     resetField: (key, field) => {
@@ -149,7 +159,7 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
     },
     field: form.field,
     changed,
-    moved: form.dirty ? elsewhere.map((key) => ({ key, now: valueWords(key, saved[key]), clash: changed.includes(key) && !sameValue(key, v[key], saved[key]) })) : [],
+    moved: form.dirty ? elsewhere.map(movedOf) : [],
     movedUnread: form.dirty && movedUnread,
   };
 }

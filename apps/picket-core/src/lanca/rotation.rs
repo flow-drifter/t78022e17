@@ -74,7 +74,7 @@ use crate::config::model::{EntityKind, Model};
 use crate::config::{Actor, journal, store};
 use crate::db::Db;
 use crate::error::{CoreError, CoreResult};
-use crate::settings::Settings;
+use crate::settings::{Settings, Snapshot};
 use crate::state::{AppState, SharedState};
 
 /// A rotation stages its new root in `lanca/` under this prefix and the hex of the root's
@@ -423,7 +423,9 @@ fn precheck(
 ) -> CoreResult<()> {
     let before = store::load_selected(conn, None, modules)?;
     store::check_settings_base(&before.settings, base)?;
-    let (new, _) = crate::settings::apply_patch(&before.settings, patch, true)
+    let (new, _) = before
+        .settings
+        .patched(patch, true)
         .map_err(|e| CoreError::Invalid(format!("{e:#}")))?;
     let lost = orphans(&before, &new);
     if !lost.is_empty() {
@@ -572,7 +574,7 @@ pub async fn rotate(
     patch: Value,
     from: String,
     actor: Actor,
-) -> CoreResult<Settings> {
+) -> CoreResult<Snapshot> {
     rotate_from_base(state, zones, patch, from, actor, None).await
 }
 
@@ -586,7 +588,7 @@ pub async fn rotate_from_base(
     from: String,
     actor: Actor,
     base: Option<String>,
-) -> CoreResult<Settings> {
+) -> CoreResult<Snapshot> {
     let st = state.clone();
     tokio::spawn(async move { rotate_owned(&st, zones, patch, from, actor, base).await })
         .await
@@ -601,7 +603,7 @@ async fn rotate_owned(
     from: String,
     actor: Actor,
     base: Option<String>,
-) -> CoreResult<Settings> {
+) -> CoreResult<Snapshot> {
     let rt = &state.lanca_rt;
     let _serial = rt.lock.lock().await;
     let old = state.lanca.load_full();

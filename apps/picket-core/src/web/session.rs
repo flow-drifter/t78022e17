@@ -194,16 +194,16 @@ pub struct PolicySnapshot {
 
 #[derive(Clone, Debug)]
 enum PolicyIdentity {
-    /// Holds the live `Arc<Settings>` across the second load so its allocation cannot be reused
+    /// Holds the live `Arc<Snapshot>` across the second load so its allocation cannot be reused
     /// before comparison (`Arc::ptr_eq` is immune to ABA).
-    Settings(Arc<crate::settings::Settings>),
+    Settings(Arc<crate::settings::Snapshot>),
     /// Explicit publication version for fixed limits or unit-test fixtures.
     Version(u64),
 }
 
 impl PolicySnapshot {
-    /// Snapshot backed by a live `ConfigStore` `Arc<Settings>` publication.
-    pub fn from_settings(settings: Arc<crate::settings::Settings>) -> Self {
+    /// Snapshot backed by a live `ConfigStore` `Arc<Snapshot>` publication.
+    pub fn from_settings(settings: Arc<crate::settings::Snapshot>) -> Self {
         let limits = Limits::of(&settings);
         Self {
             limits,
@@ -1484,11 +1484,11 @@ mod tests {
             Check::Ended
         );
 
-        // 3. Value-equal ABA detection with real `ArcSwap<Settings>`: publishing a fresh
-        //    `Arc<Settings>` with identical `Limits` (5m -> 10m -> 5m) between `before` and
+        // 3. Value-equal ABA detection with real `ArcSwap<Snapshot>`: publishing a fresh
+        //    `Arc<Snapshot>` with identical `Limits` (5m -> 10m -> 5m) between `before` and
         //    `after` is caught by `Arc::ptr_eq` because `before` stays alive across `after`.
         let make_settings = |idle_mins: u64| {
-            let mut st = crate::settings::Settings::default();
+            let mut st = crate::settings::Snapshot::default();
             st.web.session_idle = picket_api::DurationStr::minutes(idle_mins);
             st.web.session_lifetime = picket_api::DurationStr::hours(12);
             Arc::new(st)
@@ -1950,11 +1950,11 @@ mod tests {
             "straddled 5m -> 30m extension must retry and keep unrelated session alive"
         );
 
-        // 3. Value-equal ABA (`5m -> 30m -> 5m` with live `ArcSwap<Settings>`) + clock advancing
+        // 3. Value-equal ABA (`5m -> 30m -> 5m` with live `ArcSwap<Snapshot>`) + clock advancing
         //    past 5m between `before` and `after`: detected by `Arc::ptr_eq`, retried coherently,
         //    and prunes the genuinely expired session.
         let make_settings = |idle_mins: u64| {
-            let mut st = crate::settings::Settings::default();
+            let mut st = crate::settings::Snapshot::default();
             st.web.session_idle = picket_api::DurationStr::minutes(idle_mins);
             st.web.session_lifetime = picket_api::DurationStr::hours(12);
             Arc::new(st)

@@ -759,23 +759,46 @@ async fn a_refused_rotation_changes_nothing() {
     // A rotation from a stale read (`base_version`) is refused before a root is made: with the
     // rotation set to stop once its key is staged, it is refused with 409 all the same and
     // nothing was staged.
-    let old_version = s_version(&c).await;
-    let (status, body) = put_settings(&c, json!({"dnssec": {"max_per_minute": 80}})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    c.state
-        .lanca_rt
-        .fail_at(Some(picket_core::lanca::rotation::Step::KeyStaged));
-    let r = ui(&c, Method::PUT, &format!("/settings?base_version={old_version}"))
-        .json(&json!({"lanca": {"zones": ["home.arpa", "lan.example"], "rotate_from": fp}}))
-        .send()
-        .await
-        .unwrap();
-    c.state.lanca_rt.fail_at(None);
-    assert_eq!(r.status(), StatusCode::CONFLICT);
-    let body: Value = r.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "settings_changed", "{body}");
-    assert!(staging_dirs(c.dir.path()).is_empty());
-    assert_eq!(c.state.lanca.load().fingerprint(), fp);
+    // Another write that only pins a setting at its default (#249) makes the read stale too.
+    for change in [
+        json!({"dnssec": {"max_per_minute": 80}}),
+        json!({"crosscheck": {"max_per_minute": 60}}),
+    ] {
+        let old_version = s_version(&c).await;
+        let (status, body) = put_settings(&c, change.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{change}: {body}");
+        c.state
+            .lanca_rt
+            .fail_at(Some(picket_core::lanca::rotation::Step::KeyStaged));
+        let r = ui(&c, Method::PUT, &format!("/settings?base_version={old_version}"))
+            .json(&json!({"lanca": {"zones": ["home.arpa", "lan.example"], "rotate_from": fp}}))
+            .send()
+            .await
+            .unwrap();
+        c.state.lanca_rt.fail_at(None);
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{change}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "settings_changed", "{change}: {body}");
+        assert!(staging_dirs(c.dir.path()).is_empty(), "{change}");
+        assert_eq!(c.state.lanca.load().fingerprint(), fp, "{change}");
+        // So is a rotation to the zones the root already has, with nothing else to save.
+        let same = picket_core::lanca::rotation::rotate_from_base(
+            &c.state,
+            vec!["home.arpa".into()],
+            json!({}),
+            fp.clone(),
+            Actor::cli(),
+            Some(old_version),
+        )
+        .await;
+        assert!(
+            matches!(
+                same,
+                Err(picket_core::error::CoreError::ConflictCode("settings_changed", _))
+            ),
+            "{change}: {same:?}"
+        );
+    }
 }
 
 /// The settings' `version` (`GET settings`).

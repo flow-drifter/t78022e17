@@ -1042,8 +1042,9 @@ keeps `useWindowState` for the old pages that still import it).
   started from (`base_version`, API-NEEDS A-50), and core refuses it when the settings moved
   since, whichever setting moved. The page then reads them again, keeps the draft and lists under
   the form's "changed elsewhere" choice what changed elsewhere, what each setting holds now and
-  which of them the draft changes too; "Save mine over it" sends only the draft's keys, without a
-  base, and "Load the latest" drops the draft. When nothing the form holds moved (the default
+  which of them the draft changes too. A setting set here at the value it already had, or reset to
+  a default that is the same value, counts as changed and is said in those words (#249). "Save
+  mine over it" sends only the draft's keys, without a base, and "Load the latest" drops the draft. When nothing the form holds moved (the default
   profile, the LAN CA's zones), the save is sent again on the new version without asking.
   `lanca.zones` is not in the form (it is a new root: the LAN CA page), nor is the default
   profile (an assignment: Devices). Core's own resolver and the cross-check name a shared

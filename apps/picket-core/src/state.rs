@@ -17,7 +17,7 @@ use crate::identity::Identity;
 use crate::instance::Marker;
 use crate::lanca::LanCa;
 use crate::scheduler::Scheduler;
-use crate::settings::Settings;
+use crate::settings::Snapshot;
 
 /// One message on the UI WebSocket (api.md §7): `{type, data}`.
 #[derive(Clone, Debug, Serialize)]
@@ -170,7 +170,7 @@ pub struct AppState {
 
 impl AppState {
     /// The current settings snapshot.
-    pub fn settings(&self) -> Arc<Settings> {
+    pub fn settings(&self) -> Arc<Snapshot> {
         self.config.settings()
     }
 

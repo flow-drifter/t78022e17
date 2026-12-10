@@ -11,7 +11,7 @@
 //! the cross-check resolver's independence from the upstreams) are checked with the whole model
 //! in `config::validate`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -618,13 +618,64 @@ mod fail_closed_tests {
     }
 }
 
-/// Reads every setting row over the defaults.
-pub fn load(conn: &Connection) -> Result<Settings> {
+/// The settings in effect with the names of the keys stored in core.db, as one read or write saw
+/// them: a key not in `stored` follows its default, even where another value would look the same.
+/// Reads as the [`Settings`] it holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub settings: Settings,
+    /// The keys of [`KEYS`] with a stored value that loaded.
+    pub stored: BTreeSet<String>,
+}
+
+impl std::ops::Deref for Snapshot {
+    type Target = Settings;
+
+    fn deref(&self) -> &Settings {
+        &self.settings
+    }
+}
+
+impl std::ops::DerefMut for Snapshot {
+    fn deref_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+}
+
+impl Snapshot {
+    /// The settings' version (`SettingsView.version`, `PUT settings?base_version=…`; ui/API-NEEDS
+    /// A-50): a hash of the stored keys' names and every key's effective value. It changes with
+    /// every write that changes a value (a LAN CA rotation included) or pins or unpins a key at
+    /// its default (#249), and stays with one that changes nothing. The names only, not the
+    /// stored values: one keeps the spelling it was saved with (`72h`, `3d`).
+    pub fn version(&self) -> String {
+        let bytes = serde_json::to_vec(&(&self.stored, flat(&self.settings))).unwrap_or_default();
+        blake3::hash(&bytes).to_hex()[..16].to_string()
+    }
+
+    /// [`apply_patch`] on this snapshot: the one after the patch, and the rows to write.
+    pub fn patched(&self, patch: &Value, allow_read_only: bool) -> Result<(Self, Vec<RowChange>)> {
+        let (settings, rows) = apply_patch(&self.settings, patch, allow_read_only)?;
+        let mut stored = self.stored.clone();
+        for (key, v) in &rows {
+            if v.is_some() {
+                stored.insert(key.clone());
+            } else {
+                stored.remove(key);
+            }
+        }
+        Ok((Self { settings, stored }, rows))
+    }
+}
+
+/// Reads every setting row over the defaults, with the keys whose row loaded.
+pub fn load(conn: &Connection) -> Result<Snapshot> {
     let mut st = conn.prepare("SELECT key, value_json FROM settings")?;
     let rows = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut tree = serde_json::to_value(Settings::default())?;
+    let mut stored = BTreeSet::new();
     for (key, value) in rows {
         if !KEYS.contains(&key.as_str()) {
             continue; // a newer release's key: kept in the table, ignored here
@@ -637,13 +688,15 @@ pub fn load(conn: &Connection) -> Result<Settings> {
             }
         };
         set_path(&mut tree, &key, v);
+        stored.insert(key);
     }
     match serde_json::from_value::<Settings>(tree.clone()) {
-        Ok(s) => Ok(s),
+        Ok(settings) => Ok(Snapshot { settings, stored }),
         Err(e) => {
             // One bad row must not stop core: fall back per key.
             tracing::warn!(error = %e, "stored settings don't parse together; dropping bad keys");
             let mut tree = serde_json::to_value(Settings::default())?;
+            let mut stored = BTreeSet::new();
             let mut st = conn.prepare("SELECT key, value_json FROM settings")?;
             let rows = st
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -659,9 +712,13 @@ pub fn load(conn: &Connection) -> Result<Settings> {
                 set_path(&mut trial, &key, v);
                 if serde_json::from_value::<Settings>(trial.clone()).is_ok() {
                     tree = trial;
+                    stored.insert(key);
                 }
             }
-            Ok(serde_json::from_value(tree)?)
+            Ok(Snapshot {
+                settings: serde_json::from_value(tree)?,
+                stored,
+            })
         }
     }
 }
@@ -747,14 +804,6 @@ pub fn write_rows(tx: &rusqlite::Transaction<'_>, rows: &[RowChange]) -> Result<
         }
     }
     Ok(())
-}
-
-/// The settings' version (`SettingsView.version`, `PUT settings?base_version=…`; ui/API-NEEDS
-/// A-50): a hash of every key's effective value, so it changes with every write that changes a
-/// value (a LAN CA rotation included) and stays with one that changes nothing.
-pub fn version(settings: &Settings) -> String {
-    let bytes = serde_json::to_vec(&flat(settings)).unwrap_or_default();
-    blake3::hash(&bytes).to_hex()[..16].to_string()
 }
 
 /// The effective value of every key, flat (used for config-change diffs).
@@ -1286,16 +1335,16 @@ mod tests {
         c.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
             .unwrap();
         let mut c = c;
-        let (s, rows) = apply_patch(
-            &Settings::default(),
-            &serde_json::json!({"retention": {"query_logs": "48h"}, "default_profile": "kids"}),
-            false,
-        )
-        .unwrap();
+        let (s, rows) = Snapshot::default()
+            .patched(
+                &serde_json::json!({"retention": {"query_logs": "48h"}, "default_profile": "kids"}),
+                false,
+            )
+            .unwrap();
         let tx = c.transaction().unwrap();
         write_rows(&tx, &rows).unwrap();
         tx.commit().unwrap();
-        // A newer release's key and a bad row don't break loading.
+        // A newer release's key and a bad row don't break loading, and aren't listed as stored.
         c.execute("INSERT INTO settings VALUES ('future.key', '1')", [])
             .unwrap();
         let loaded = load(&c).unwrap();
@@ -1308,6 +1357,24 @@ mod tests {
         let loaded = load(&c).unwrap();
         assert_eq!(loaded.retention.query_logs.as_secs(), 72 * 3600);
         assert_eq!(loaded.default_profile.as_deref(), Some("kids"));
+        assert_eq!(loaded.stored, BTreeSet::from(["default_profile".to_string()]));
+    }
+
+    /// The version follows the values and the stored keys' names, not a stored value's spelling.
+    #[test]
+    fn the_version_changes_with_a_pin_and_its_removal() {
+        let patch = |s: &Snapshot, p: Value| s.patched(&p, false).unwrap().0;
+        let inherited = Snapshot::default();
+        let pinned = patch(
+            &inherited,
+            serde_json::json!({"retention": {"query_logs": "72h"}}),
+        );
+        assert_eq!(pinned.settings, inherited.settings);
+        assert_ne!(pinned.version(), inherited.version());
+        let respelled = patch(&pinned, serde_json::json!({"retention": {"query_logs": "3d"}}));
+        assert_eq!(respelled.version(), pinned.version());
+        let unpinned = patch(&pinned, serde_json::json!({"retention": {"query_logs": null}}));
+        assert_eq!(unpinned.version(), inherited.version());
     }
 
     #[test]

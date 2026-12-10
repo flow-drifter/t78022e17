@@ -218,7 +218,7 @@ fn size_rules(m: &Model, o: &mut Out) {
         .map(|(id, f)| (id, super::feed_live::stored_of_feed(f)))
         .collect();
     let parts: [&dyn erased::Json; 20] = [
-        &m.settings,
+        &m.settings.settings,
         &m.edges,
         &m.listeners,
         &m.clients,

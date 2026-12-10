@@ -1520,11 +1520,12 @@ reads the settings again, keeps the draft and says what changed (DESIGN §11, Se
 default profile (Devices) is one key saved for its own sake and goes without a base; a LAN CA
 rotation has its own precondition (`lanca.rotate_from`).
 
-**Served** (`apps/picket-core/src/settings.rs` `version`, `config::store::check_settings_base`):
+**Served** (`apps/picket-core/src/settings.rs` `Snapshot::version`, `config::store::check_settings_base`):
 
 - `SettingsView` (the answer of `GET` and `PUT /settings`) has `version`: a hash of every key's
-  effective value. It changes with every write that changes a value, a restore and a LAN CA
-  rotation included, and stays with a write that changes nothing.
+  effective value and of which keys are stored (`stored`). It changes with every write that
+  changes a value, a restore and a LAN CA rotation included, or that pins a setting at its default
+  or removes such a pin (#249), and stays with a write that changes nothing.
 - `PUT /settings?base_version=<version>` refuses the write (`409`, `error.code`
   `settings_changed`, nothing changes) when the settings' version is no longer `base_version`,
   checked in the write's own transaction (a rotation's too). Without it the write is

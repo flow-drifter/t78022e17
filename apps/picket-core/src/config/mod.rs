@@ -32,7 +32,7 @@ use tokio::sync::watch;
 
 use crate::db::Db;
 use crate::error::{CoreError, CoreResult};
-use crate::settings::Settings;
+use crate::settings::Snapshot;
 pub use model::{EntityKind, Model};
 pub use secrets::SecretsKey;
 pub use store::{Actor, Op, Outcome, SaveOpts};
@@ -100,7 +100,7 @@ pub struct ConfigStore {
     secrets_key: Option<Arc<SecretsKey>>,
     /// Where secret values come from, core's own store first (#122).
     sources: Arc<sources::Sources>,
-    settings: Arc<ArcSwap<Settings>>,
+    settings: Arc<ArcSwap<Snapshot>>,
     /// The shared references as they run (core's resolver, the cross-check's group, the web
     /// port's allow lists), published with the settings after each commit (#11, [`shared`]).
     refs: Arc<ArcSwap<shared::Refs>>,
@@ -129,7 +129,7 @@ struct RefsRetry {
     running: std::sync::atomic::AtomicBool,
     /// The running settings: a successful read stores them with the references, so the runtime
     /// never combines a commit's references with an older policy.
-    settings: Arc<ArcSwap<Settings>>,
+    settings: Arc<ArcSwap<Snapshot>>,
 }
 
 impl RefsRetry {
@@ -172,7 +172,7 @@ impl RefsRetry {
     async fn read_until_loaded(
         db: &Db,
         refs: &Arc<ArcSwap<shared::Refs>>,
-        settings: &Arc<ArcSwap<Settings>>,
+        settings: &Arc<ArcSwap<Snapshot>>,
         generation: &Arc<watch::Sender<u64>>,
     ) {
         let mut wait = std::time::Duration::from_secs(1);
@@ -213,14 +213,14 @@ impl RefsRetry {
 }
 
 impl ConfigStore {
-    pub fn new(db: Db, secrets_key: Option<Arc<SecretsKey>>, settings: Settings) -> Self {
+    pub fn new(db: Db, secrets_key: Option<Arc<SecretsKey>>, settings: Snapshot) -> Self {
         Self::with_modules(db, secrets_key, settings, Default::default())
     }
 
     pub fn with_modules(
         db: Db,
         secrets_key: Option<Arc<SecretsKey>>,
-        settings: Settings,
+        settings: Snapshot,
         modules: crate::modules::Catalogues,
     ) -> Self {
         let (tx, _) = watch::channel(0);
@@ -319,7 +319,7 @@ impl ConfigStore {
     }
 
     /// The current settings snapshot (cheap).
-    pub fn settings(&self) -> Arc<Settings> {
+    pub fn settings(&self) -> Arc<Snapshot> {
         self.settings.load_full()
     }
 
@@ -591,7 +591,7 @@ impl ConfigStore {
     }
 
     /// Applies a settings patch.
-    pub async fn patch_settings(&self, patch: Value, actor: Actor) -> CoreResult<Settings> {
+    pub async fn patch_settings(&self, patch: Value, actor: Actor) -> CoreResult<Snapshot> {
         self.patch_settings_from(patch, actor, None).await
     }
 
@@ -602,7 +602,7 @@ impl ConfigStore {
         patch: Value,
         actor: Actor,
         base: Option<String>,
-    ) -> CoreResult<Settings> {
+    ) -> CoreResult<Snapshot> {
         let modules = self.modules.clone();
         let p = self.publisher();
         self.db
@@ -699,7 +699,7 @@ impl ConfigStore {
 /// Publishes a commit to the running process: the new settings snapshot (when settings changed)
 /// and a generation bump. Called on the writer thread, right after the commit.
 struct Publisher {
-    settings: Arc<ArcSwap<Settings>>,
+    settings: Arc<ArcSwap<Snapshot>>,
     refs: Arc<ArcSwap<shared::Refs>>,
     generation: Arc<watch::Sender<u64>>,
     db: Db,
@@ -711,14 +711,14 @@ impl Publisher {
     /// Publishes a commit: the new settings (when they changed), the shared references read
     /// again from `c` (an edit to an upstream or a group changes what a reference resolves to,
     /// whatever entity the commit touched), then the next generation.
-    fn publish(&self, c: &rusqlite::Connection, settings: Option<Settings>) {
+    fn publish(&self, c: &rusqlite::Connection, settings: Option<Snapshot>) {
         self.publish_read(c, settings.map(Ok));
     }
 
     /// [`Publisher::publish`] with the settings as read after the commit: one that can't be read
     /// fails closed with the references, so the runtime never pairs the commit's references with
     /// the settings from before it; both are read again in the background ([`RefsRetry`]).
-    fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
+    fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Snapshot>>) {
         self.run_hook(c);
         self.publish_after_hook(c, settings);
     }
@@ -733,7 +733,7 @@ impl Publisher {
     }
 
     /// [`Publisher::publish_read`] once [`Publisher::run_hook`] has run.
-    fn publish_after_hook(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
+    fn publish_after_hook(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Snapshot>>) {
         // Unread references mean an earlier publication failed to read them or its settings: the
         // settings running may be older than what is committed, so this one reads them too
         // rather than pairing the committed references with them.
@@ -782,7 +782,7 @@ mod tests {
         let opts = crate::db::DbOptions::core(d.path());
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let db = Db::open(opts).unwrap();
-        (d, ConfigStore::new(db, None, Settings::default()))
+        (d, ConfigStore::new(db, None, Snapshot::default()))
     }
 
     /// Polls `f` once (queueing its write), then drops it: a client that disconnects.
@@ -792,7 +792,7 @@ mod tests {
         assert!(f.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
     }
 
-    async fn stored(c: &ConfigStore) -> Settings {
+    async fn stored(c: &ConfigStore) -> Snapshot {
         c.db().read(crate::settings::load).await.unwrap()
     }
 

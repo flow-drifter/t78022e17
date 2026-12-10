@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::settings::Settings;
+use crate::settings::Snapshot;
 
 /// The whole configuration, loaded at once for validation and rendering.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,7 +28,8 @@ pub struct Model {
     pub modules: crate::modules::Catalogues,
     /// Providers whose last successful check exposed a file listing.
     pub listed_providers: std::collections::BTreeSet<String>,
-    pub settings: Settings,
+    /// The settings in effect with the keys stored.
+    pub settings: Snapshot,
     pub edges: BTreeMap<String, EdgeDef>,
     pub listeners: BTreeMap<String, ListenerDef>,
     /// In `position` order (edge.md §5: ties go to the first listed).

@@ -1277,11 +1277,11 @@ pub const SETTINGS_CHANGED: &str = "settings_changed";
 
 /// Refuses a settings write whose `base` isn't `current`'s version (`409`,
 /// [`SETTINGS_CHANGED`]); a write without one is unconditional.
-pub fn check_settings_base(current: &crate::settings::Settings, base: Option<&str>) -> CoreResult<()> {
+pub fn check_settings_base(current: &settings::Snapshot, base: Option<&str>) -> CoreResult<()> {
     let Some(base) = base else {
         return Ok(());
     };
-    let now = settings::version(current);
+    let now = current.version();
     if now == base {
         return Ok(());
     }
@@ -1300,7 +1300,7 @@ pub fn apply_settings(
     patch: &Value,
     actor: &Actor,
     allow_read_only: bool,
-) -> CoreResult<crate::settings::Settings> {
+) -> CoreResult<settings::Snapshot> {
     apply_settings_from(tx, patch, actor, allow_read_only, None, &Default::default())
 }
 
@@ -1313,10 +1313,12 @@ pub fn apply_settings_from(
     allow_read_only: bool,
     base: Option<&str>,
     modules: &crate::modules::Catalogues,
-) -> CoreResult<crate::settings::Settings> {
+) -> CoreResult<settings::Snapshot> {
     let before = load_selected(tx, None, modules)?;
     check_settings_base(&before.settings, base)?;
-    let (new, rows) = settings::apply_patch(&before.settings, patch, allow_read_only)
+    let (new, rows) = before
+        .settings
+        .patched(patch, allow_read_only)
         .map_err(|e| invalid(format!("{e:#}")))?;
     let mut after = before.clone();
     after.settings = new.clone();

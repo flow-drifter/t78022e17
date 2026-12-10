@@ -15,9 +15,9 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Skeleton } from "@/components/ui/skeleton";
 import { ObjectTabs } from "@/components/patterns/tabs";
 import { BackupTab } from "./backup";
-import { APPLIES_TEXT, FORM_TABS, LABELS, OLD_TABS, SETTING, SETTINGS_TABS, appliesLater, validate, type SettingsTab } from "./model";
+import { APPLIES_TEXT, FIELD_KEYS, FORM_TABS, LABELS, OLD_TABS, SETTING, SETTINGS_TABS, appliesLater, validate, type SettingsTab } from "./model";
 import { PasswordTab } from "./password";
-import { useSettingsForm, type SettingsFormApi } from "./settings-form";
+import { useSettingsForm, type MovedSetting, type SettingsFormApi } from "./settings-form";
 import { AUDIT_KEYS, AccessTab, AlertsTab, AuditsTab, DownloadsTab, EdgesTab, RetentionTab } from "./settings-tabs";
 
 /** Where the old page's other tabs went. */
@@ -125,6 +125,16 @@ function ChangeList({ api }: { api: SettingsFormApi }) {
   );
 }
 
+/** What a setting holds now, after it moved elsewhere. A pin or unpin leaves the value as it was (#249). */
+function movedWords(m: MovedSetting): string {
+  if (m.pin === null) return m.now === undefined ? ", changed" : `, now ${m.now}`;
+  if (FIELD_KEYS.includes(m.key)) {
+    if (m.pin === "both") return ", the same values, but which of them are set here changed";
+    return m.pin === "set" ? ", the same values, but more of them are now set here and no longer follow the default" : ", the same values, but fewer of them are now set here: the others follow the default";
+  }
+  return m.pin === "set" ? ", the same value, but now set here: it no longer follows the default" : ", the same value, but no longer set here: it follows the default";
+}
+
 /**
  * What changed elsewhere under the draft (A-50): core refuses a save based on settings that have
  * moved since, so the page reads them again, keeps the draft and says which settings moved, what
@@ -150,13 +160,13 @@ function MovedNote({ api }: { api: SettingsFormApi }) {
                 <span className="font-medium">
                   {tabLabel(tabOf(m.key))}: {LABELS[m.key]}
                 </span>
-                {m.now !== undefined ? `, now ${m.now}` : ", changed"}
-                {m.clash && ". You changed it too: saving yours replaces this value"}
+                {movedWords(m)}
+                {m.clash && `. You changed it too: saving yours replaces this${m.pin === null ? " value" : ""}`}
               </li>
             ))}
           </ul>
           <p>
-            {clashes.length === 0 ? "None of these is a setting you changed. " : ""}
+            {api.moved.some((m) => api.changed.includes(m.key)) ? "" : "None of these is a setting you changed. "}
             Save mine over it sends only what you changed ({mine}){clashes.length === 0 ? " and keeps these as they are now" : `: ${clashes.map((m) => LABELS[m.key]).join(", ")} ${clashes.length === 1 ? "gets" : "get"} your value${clashes.length < api.moved.length ? ", the others listed here stay as they are now" : ""}`}. Load the latest shows the settings as they are now and drops your changes.
           </p>
         </>

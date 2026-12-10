@@ -67,3 +67,62 @@ async fn a_settings_write_from_a_stale_read_is_refused() {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(c.state.settings().alerts.feed_stale_days, 12);
 }
+
+/// #249: pinning a setting at its current default, or removing that pin, changes what core stores
+/// but no value. Either gives a new version, so a save from a read made before it is refused and
+/// doesn't undo it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_or_unpin_at_the_default_makes_an_older_read_stale() {
+    const KEY: &str = "crosscheck.max_per_minute";
+    let c = core().await;
+    let read = || async {
+        let (_, v) = get(&c, "/settings").await;
+        assert_eq!(v["settings"]["crosscheck"]["max_per_minute"], 60, "{v}");
+        let pinned = v["stored"].as_array().unwrap().contains(&json!(KEY));
+        (v["version"].as_str().unwrap().to_string(), pinned)
+    };
+    let put = |base: &str, body: Value| {
+        let path = format!("/settings?base_version={base}");
+        let send = ui(&c, Method::PUT, &path).json(&body).send();
+        async move {
+            let r = send.await.unwrap();
+            (r.status(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let pin = json!({"crosscheck": {"max_per_minute": 60}});
+    let unpin = json!({"crosscheck": {"max_per_minute": null}});
+    let (inherited, stored) = read().await;
+    assert!(!stored);
+
+    // Another write pins it: the save's answer and the next read agree on the new version.
+    let (st, body) = put(&inherited, pin.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body["stored"].as_array().unwrap().contains(&json!(KEY)), "{body}");
+    let (pinned, stored) = read().await;
+    assert!(stored);
+    assert_ne!(pinned, inherited);
+    assert_eq!(body["version"], pinned.as_str());
+    // A reset of the section from the first read is refused, and the pin stays.
+    let (st, body) = put(&inherited, json!({"crosscheck": null})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "settings_changed", "{body}");
+    assert_eq!(read().await, (pinned.clone(), true));
+
+    // The same pin again and an empty patch change nothing, the version included.
+    for same in [pin.clone(), json!({})] {
+        let (st, body) = put(&pinned, same).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["version"], pinned.as_str(), "{body}");
+    }
+
+    // The reverse: the pin is removed, and a save from the read that had it is refused.
+    let (st, body) = put(&pinned, unpin).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(read().await, (inherited, false));
+    for stale in [pin, json!({})] {
+        let (st, body) = put(&pinned, stale).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "settings_changed", "{body}");
+    }
+    assert!(!read().await.1);
+}
