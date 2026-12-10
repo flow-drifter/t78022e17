@@ -134,15 +134,6 @@ pub trait PublicationObserver: std::fmt::Debug + Send + Sync {
     /// may read pages here, or run queries through the DNS pipeline on `edge` (the state just
     /// stored is the one they load; the object-level gate of #153 §3.11 does this).
     fn published(&self, edge: &Edge, state: &ActiveState);
-
-    /// Runs synchronously when preflight produces an [`plan::object::ObjectPlan`] for `object_id`
-    /// under `attempt_id`.
-    ///
-    /// Return `true` when the observer consumes the plan itself so `BundleManager` skips the
-    /// testkit-only `self.last_plan` clone on the tracked heap.
-    fn planned(&self, _object_id: &str, _attempt_id: Option<&str>, _plan: &plan::object::ObjectPlan) -> bool {
-        false
-    }
 }
 
 /// Knobs tests shorten.
@@ -159,6 +150,9 @@ pub struct BundleTuning {
     pub refetch_backoff: (Duration, Duration),
     /// The compressed deltas fetched and applied together.
     pub chain_run: usize,
+    /// Most bytes of head files the parsed heads in the cache stand for: past it the cache starts
+    /// again.
+    pub head_cache_bytes: usize,
     /// A failed attempt goes back to the state it started from (#153 §3.7, [`BundleManager::
     /// revert`]). Off, a failed attempt stays part-way and is retried from there, as before
     /// step 6.
@@ -200,6 +194,7 @@ impl Default for BundleTuning {
             start_retry: Duration::from_secs(5),
             refetch_backoff: (Duration::from_secs(5), Duration::from_secs(300)),
             chain_run: load::CHAIN_RUN,
+            head_cache_bytes: MAX_HEAD_CACHE_BYTES,
             revert: true,
             #[cfg(feature = "testkit")]
             observe: None,
@@ -241,8 +236,8 @@ struct HeadCache {
     bytes: usize,
 }
 
-/// Most bytes of head files the parsed heads in the cache stand for (README §2 Bounded). Heads
-/// are kilobytes; one head may be up to [`store::MAX_HEAD`] and is still held alone.
+/// Most bytes of head files the parsed heads in the cache stand for. Heads are kilobytes; one head
+/// may be up to [`store::MAX_HEAD`] and is still held alone.
 const MAX_HEAD_CACHE_BYTES: usize = 32 * MIB;
 
 /// Most entries of `have.activation.not_loaded` (README §2 Bounded).
@@ -332,9 +327,6 @@ pub struct BundleManager {
     /// The follower or a placement left a bundle alone while a journal was pending (#153 §3.7):
     /// it is woken once the journal drops.
     follow_deferred: AtomicBool,
-    /// When the revert's pin wait under way began (testkit: tests wait for it).
-    #[cfg(feature = "testkit")]
-    pin_wait_since: Mutex<Option<std::time::Instant>>,
     /// The heads each published bundle holds ([`serving_heads`]), as of the last publication:
     /// `have` reports them (#153 §5.4).
     serving: ArcSwap<BTreeMap<String, Vec<String>>>,
@@ -349,12 +341,6 @@ pub struct BundleManager {
     /// The verdict directories the attempt under way moves to, by provider (its plan): the
     /// steady state the per-step checks count in place of the running directories.
     target_dirs: Mutex<HashMap<String, usize>>,
-    /// The verdict sets whose heads the last plan was given (testkit).
-    #[cfg(feature = "testkit")]
-    planned_sets: Mutex<Vec<String>>,
-    /// The object plan the last attempt's preflight produced, with its target object id (testkit).
-    #[cfg(feature = "testkit")]
-    last_plan: Mutex<Option<(String, plan::object::ObjectPlan)>>,
     /// Running verdict sets detached by a degraded replacement during the attempt under way: while
     /// non-empty, revert keeps `ActiveState.attempt_id` set and defers `activation_reverted` until
     /// the follower loads the running config's sets again.
@@ -1104,17 +1090,11 @@ impl BundleManager {
             failed_at: Mutex::new(None),
             follow_now: tokio::sync::Notify::new(),
             follow_deferred: AtomicBool::new(false),
-            #[cfg(feature = "testkit")]
-            pin_wait_since: Mutex::new(None),
             serving: ArcSwap::from_pointee(BTreeMap::new()),
             follow_failed: Mutex::new(BTreeMap::new()),
             not_loaded: ArcSwap::from_pointee(Vec::new()),
             lingering: Mutex::new(Vec::new()),
             target_dirs: Mutex::new(HashMap::new()),
-            #[cfg(feature = "testkit")]
-            planned_sets: Mutex::new(Vec::new()),
-            #[cfg(feature = "testkit")]
-            last_plan: Mutex::new(None),
             attempt: Mutex::new(None),
             recent_attempts: Mutex::new(VecDeque::new()),
             staged: Mutex::new(Vec::new()),
@@ -1807,16 +1787,6 @@ impl BundleManager {
             .push(why);
     }
 
-    /// The verdict sets whose heads the last plan was given, by provider (testkit).
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn planned_sets(&self) -> Vec<String> {
-        self.planned_sets
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-
     /// What the last attempt's preflight approved and what it did.
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
@@ -1824,47 +1794,11 @@ impl BundleManager {
         self.executed.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Returns `Some(ran.len())` when the last attempt's target object equals `target`, without
-    /// cloning the record (testkit).
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn executed_ran_len(&self, target: &str) -> Option<usize> {
-        let g = self.executed.lock().unwrap_or_else(|p| p.into_inner());
-        (g.object == target).then_some(g.ran.len())
-    }
-
-    /// Returns `Some((attempt_id, ran.len()))` when the last attempt's target object equals `target`,
-    /// binding publication counts to a single activation attempt without cloning `ran` (testkit).
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn executed_attempt_len(&self, target: &str) -> Option<(Option<String>, usize)> {
-        let g = self.executed.lock().unwrap_or_else(|p| p.into_inner());
-        (g.object == target).then(|| (g.attempt_id.clone(), g.ran.len()))
-    }
-
-    /// The object plan the last attempt's preflight produced, with its target object id (testkit).
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn last_plan(&self) -> Option<(String, plan::object::ObjectPlan)> {
-        self.last_plan.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
     /// The memory the bundle budget holds now, and of it the replaced parts held past their
     /// deadline: what the next step is planned from (#153 §5.2, §3.5 "Freeing"), and what
     /// `status` and heartbeats show beside the process's RSS (#56).
     pub fn accounted(&self, edge: &Edge) -> (usize, usize) {
         (self.resident(edge), self.lingering_bytes(edge))
-    }
-
-    /// Holds `provider`'s running verdict set as a lookup reading it does, until the returned
-    /// value drops: a reader an activation has to wait for.
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn hold_set(&self, provider: &str) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        self.sets
-            .load()
-            .get(provider)
-            .map(|s| Arc::clone(s) as Arc<dyn std::any::Any + Send + Sync>)
     }
 
     fn running_directory_bytes(&self) -> usize {
@@ -2060,7 +1994,9 @@ impl BundleManager {
         }
         let h = Arc::new(load::fetch_head(edge, bundle, id).await?);
         let mut g = self.heads.lock().unwrap_or_else(|p| p.into_inner());
-        if g.map.len() > 4 * record::MAX_ENTRIES || g.bytes.saturating_add(h.bytes) > MAX_HEAD_CACHE_BYTES {
+        if g.map.len() > 4 * record::MAX_ENTRIES
+            || g.bytes.saturating_add(h.bytes) > self.tuning.head_cache_bytes
+        {
             g.map.clear();
             g.bytes = 0;
         }
@@ -2068,15 +2004,6 @@ impl BundleManager {
             g.bytes = g.bytes.saturating_add(h.bytes);
         }
         Ok(h)
-    }
-
-    /// Drops every parsed head, as the cache does when it outgrows its bounds ([`Self::head_info`]).
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn forget_heads(&self) {
-        let mut g = self.heads.lock().unwrap_or_else(|p| p.into_inner());
-        g.map.clear();
-        g.bytes = 0;
     }
 
     fn cached_head(&self, id: &str) -> Option<Arc<HeadInfo>> {
@@ -2973,12 +2900,6 @@ impl BundleManager {
                 Err(a) => return a,
             }
         };
-        #[cfg(feature = "testkit")]
-        {
-            let mut sets: Vec<String> = vheads.keys().cloned().collect();
-            sets.sort();
-            *self.planned_sets.lock().unwrap_or_else(|p| p.into_inner()) = sets;
-        }
         // Phase 0 (#153 §5.2, §5.3): the whole object planned from its heads before any payload
         // is fetched, and admitted by that plan alone. One that waits is retried and one that
         // refuses is refused, nothing changed; one it admits runs its steps in phase order, batch
@@ -3023,23 +2944,11 @@ impl BundleManager {
             } else {
                 Some(t.attempt_id.clone().unwrap_or_else(picket_api::ids::new_id64))
             };
-            #[cfg(feature = "testkit")]
-            {
-                let consumed = self.tuning.observe.as_ref().is_some_and(|observer| {
-                    observer.planned(&t.object_id, current_attempt_id.as_deref(), &object)
-                });
-                let fallback = (!consumed).then(|| (t.object_id.clone(), object.clone()));
-                *self
-                    .last_plan
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = fallback;
-            }
-            let mut exec_rec = executed::Executed::of(&t.object_id, &object);
-            exec_rec.attempt_id = current_attempt_id.clone();
             *self
                 .executed
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = exec_rec;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                executed::Executed::of(&t.object_id, &object);
             self.degraded.store(
                 matches!(object.outcome, plan::object::Outcome::Degraded(_)),
                 Relaxed,
@@ -3855,46 +3764,16 @@ impl BundleManager {
     /// fitting (#153 §3.7's pin wait): one more `wait_freed` deadline at most. True when they
     /// were freed.
     async fn wait_lingering(&self, edge: &Edge) -> bool {
-        #[cfg(feature = "testkit")]
-        {
-            *self
-                .pin_wait_since
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
-        }
         let start = tokio::time::Instant::now();
-        let freed = loop {
+        loop {
             if self.lingering_bytes(edge) == 0 {
-                break true;
+                return true;
             }
             if start.elapsed() >= self.tuning.wait_freed {
-                break false;
+                return false;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        #[cfg(feature = "testkit")]
-        {
-            *self
-                .pin_wait_since
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
-        freed
-    }
-
-    /// When the revert's pin wait under way began, if one is (testkit).
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn pin_wait_since(&self) -> Option<std::time::Instant> {
-        *self.pin_wait_since.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// The follower left a bundle alone for a pending journal since the journal last dropped
-    /// (testkit).
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn follow_deferred(&self) -> bool {
-        self.follow_deferred.load(Relaxed)
     }
 
     /// Goes back to `before` (#153 §3.7), the running config unchanged: the journal's

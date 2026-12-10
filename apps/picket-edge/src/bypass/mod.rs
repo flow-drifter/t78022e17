@@ -153,11 +153,6 @@ pub struct Bypass {
     /// Wakes `run_rechecks` when policy activates or readiness recovers while a catch-up or held
     /// replay is pending.
     deferred_retry: tokio::sync::Notify,
-    /// Neighbour events the event re-checks have finished with, the re-check each started
-    /// included: a test's checkpoint that none it caused is still to come.
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub events_handled: std::sync::atomic::AtomicU64,
     /// Count of `Scope::CatchUp` re-checks completed by `run_rechecks` (unit tests).
     #[cfg(test)]
     catchups_completed: std::sync::atomic::AtomicU64,
@@ -664,8 +659,6 @@ impl Bypass {
             deferred_helper_epoch: Mutex::new(None),
             deferred_timeout_retry: Mutex::new(None),
             deferred_retry: tokio::sync::Notify::new(),
-            #[cfg(feature = "testkit")]
-            events_handled: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             catchups_completed: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2042,12 +2035,6 @@ impl Bypass {
     }
 
     /// Checks one device's allows (it gained an address), and expands its IP allows to it.
-    /// Counts a neighbour event the event re-checks have finished with (tests).
-    fn event_handled(&self) {
-        #[cfg(feature = "testkit")]
-        self.events_handled.fetch_add(1, Ordering::SeqCst);
-    }
-
     fn record_deferred_expansion(&self, edge: &Edge) {
         self.deferred_expansion.store(true, Ordering::SeqCst);
         // If clock, policy, and a fresh, complete inventory became ready between observing
@@ -2986,7 +2973,7 @@ impl Bypass {
     ) -> bool {
         use tokio::sync::broadcast::error::RecvError;
 
-        let catch_up = match r {
+        match r {
             Ok(crate::neighbours::NeighbourEvent::Gained { mac, .. }) => {
                 let text = crate::neighbours::format_mac(&mac);
                 if edge.allows.list().iter().any(|a| a.device == text) {
@@ -3003,9 +2990,7 @@ impl Bypass {
                 *rx = edge.neighbours.subscribe();
                 false
             }
-        };
-        self.event_handled();
-        catch_up
+        }
     }
 
     async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {

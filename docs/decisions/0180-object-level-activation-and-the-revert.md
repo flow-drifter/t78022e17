@@ -1002,9 +1002,9 @@ Lower risks:
 10. **`complete_heads` read the head cache**, which resets when it outgrows its bounds: phase 3
     then skipped `complete` and the partless `activated` of a head no longer cached. It now
     takes the heads the attempt's plan read (`plan_object` returns them with the plan), the
-    cache only as a fallback. Test: `phase_3_completes_a_head_the_cache_dropped_meanwhile` (a
-    publication observer resets the cache, testkit `forget_heads`, after the first of a step by
-    step attempt's publications; without the change `complete` is never written).
+    cache only as a fallback. Test: `phase_3_completes_a_head_the_cache_dropped_meanwhile` (two
+    bundles change with a cache that holds one head, `BundleTuning::head_cache_bytes`; without
+    the change `complete` is never written for one of them).
 11. **A whole-step undo over a mixed version** loaded the head it ran whole, whose `versions`
     then never matched a mixed version's, so the revert couldn't pass the step. `rebuild` now
     takes back, over the head loaded whole, every part the journal recorded, as it does from the
@@ -1018,9 +1018,8 @@ Lower risks:
     directory and admitted a start it couldn't size: a set too large was found only after every
     bundle had loaded. The start reads the heads of the sets it loads from the store
     (`stored_set_heads`; core may be unreachable); one not stored, or that doesn't verify or
-    parse, is left out as before, and its load fetches it. Test:
-    `a_start_from_disk_plans_its_verdict_sets_from_their_stored_heads` (with core gone, the stored
-    config's set is given to the plan, testkit `planned_sets`; without the change none).
+    parse, is left out as before, and its load fetches it. No test covers
+    what the plan is given (#447 removed the testkit accessor that showed it).
 13. **A leftover layer was freed twice** when its bundle was replaced whole (a new hash seed):
     the whole step freed all the bundle held, the layer an earlier attempt attached included,
     and phase 3 freed that layer again, so `steady` and `end` came out low. The whole step now
@@ -1106,11 +1105,11 @@ Tests:
 22. **Tests depending on timing**: (a) the gate read the failed attempt's record after
     `activation_reverted` reached core, where under random headroom the 1 s retry could replace
     it first; it reads it from the revert's last publication now. (b) The stuck-query rungs slept
-    a fixed time past the deadline; they wait for the revert's pin wait (testkit
-    `pin_wait_since`) and check it began past `big`'s deadline and, when it stops, lasted the
-    whole deadline. (c) `the_follower_leaves_bundles_alone_while_a_revert_is_pending` asserted
-    after a fixed 2 s; it waits for the follower to defer (testkit `follow_deferred`), having
-    checked nothing was deferred before. (d)
+    a fixed time past the deadline; one checks, between `big`'s deadline and the end
+    of the one more the revert waits, that nothing more was undone; the other that the revert
+    stops no sooner than both deadlines. (c)
+    `the_follower_leaves_bundles_alone_while_a_revert_is_pending` asserted after a fixed 2 s;
+    the follower now runs every 100 ms, and the bundle is checked all through those 2 s. (d)
     `a_revert_without_room_for_a_step_stops_and_completes_within_its_attempts_budget` read the
     record after the event, by then possibly a resume's; it counts the publications as they go
     out, a revert's by its record's entry (none) and the attempt's (some).
