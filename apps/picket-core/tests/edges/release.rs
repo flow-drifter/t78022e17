@@ -392,8 +392,8 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
         .write(move |conn| {
             let tx = conn.transaction()?;
             let kind = picket_core::blobs::kind::RELEASE;
-            let old = picket_core::blobs::put(&tx, &dir, kind, b"an older edge release")?;
-            let orphan = picket_core::blobs::put(&tx, &dir, kind, b"a replaced edge release")?;
+            let old = picket_core::blobs::put(&tx, jiff::Timestamp::now(), &dir, kind, b"an older edge release")?;
+            let orphan = picket_core::blobs::put(&tx, jiff::Timestamp::now(), &dir, kind, b"a replaced edge release")?;
             for (version, blob) in [("0.0.1", &old), ("0.0.2", &b3_core)] {
                 tx.execute(
                     "INSERT INTO edge_releases(version, arch, blob, minisig, added_at) VALUES (?1, 'x86_64', ?2, 'sig', ?3)",
@@ -715,7 +715,13 @@ async fn release_bytes_a_feed_run_also_names_are_served_and_kept() {
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
-            let b3 = picket_core::blobs::put(&tx, &dir, picket_core::blobs::kind::DOWNLOAD, &tar)?;
+            let b3 = picket_core::blobs::put(
+                &tx,
+                jiff::Timestamp::now(),
+                &dir,
+                picket_core::blobs::kind::DOWNLOAD,
+                &tar,
+            )?;
             tx.execute(
                 "INSERT INTO feed_runs(feed_id, downloaded_at, status, blob, error)
                  VALUES ('manual-block', ?2, 'rejected', ?1, 'not a list')",

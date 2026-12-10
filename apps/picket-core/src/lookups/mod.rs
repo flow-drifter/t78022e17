@@ -598,6 +598,7 @@ pub async fn flush(
     let id = provider.to_string();
     let generation = picket_api::ids::new_id64();
     let g2 = generation.clone();
+    let clock = state.clock.clone();
     state
         .config
         .change(move |tx| {
@@ -620,6 +621,7 @@ pub async fn flush(
             store::discard_generation(tx, &id)?;
             crate::config::journal::record(
                 tx,
+                clock.now(),
                 actor.ip.as_deref(),
                 &actor.source,
                 crate::config::EntityKind::LookupProvider,

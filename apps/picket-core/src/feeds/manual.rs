@@ -722,7 +722,11 @@ pub async fn append(
 /// The `saved_at` for a new file of `feed`: now, but always after the stored one, so a feed's
 /// save times strictly increase even when the wall clock steps back (the UI matches a save to
 /// its run by this time, core.md §12; a run carries it as `updated_at`).
-pub(crate) fn next_saved_at(tx: &rusqlite::Transaction<'_>, feed: &str) -> rusqlite::Result<String> {
+pub(crate) fn next_saved_at(
+    tx: &rusqlite::Transaction<'_>,
+    now: jiff::Timestamp,
+    feed: &str,
+) -> rusqlite::Result<String> {
     use rusqlite::OptionalExtension;
     let prev: Option<String> = tx
         .query_row(
@@ -733,16 +737,19 @@ pub(crate) fn next_saved_at(tx: &rusqlite::Transaction<'_>, feed: &str) -> rusql
         .optional()?;
     Ok(crate::util::ts(&after(
         prev.as_deref().and_then(crate::util::parse_ts),
-        Timestamp::now(),
+        now,
     )))
 }
 
-/// `now`, or one microsecond after `prev` when the clock hasn't passed it.
+/// `now`, or one microsecond after `prev` when the clock hasn't passed that: times are stored in
+/// whole microseconds, so a smaller step would store `prev` again.
 fn after(prev: Option<Timestamp>, now: Timestamp) -> Timestamp {
-    match prev {
-        Some(p) if now <= p => picket_api::time::saturating_add(p, jiff::SignedDuration::from_micros(1)),
-        _ => now,
-    }
+    prev.map_or(now, |p| {
+        now.max(picket_api::time::saturating_add(
+            p,
+            jiff::SignedDuration::from_micros(1),
+        ))
+    })
 }
 
 /// Whether `feed` is still the manual feed of the source generation a write was accepted for
@@ -879,7 +886,7 @@ pub(crate) async fn store_and_check(
     let version = picket_api::ids::short_id(&b3).to_string();
     let data_dir = state.data_dir.clone();
     let (f, v) = (feed.to_string(), version.clone());
-    let registered_at = state.clock.now_ts();
+    let clock = state.clock.clone();
     // Stored and returned as one string, so the run's `updated_at` equals it.
     let saved_at = state
         .db
@@ -888,16 +895,17 @@ pub(crate) async fn store_and_check(
             if let Err(e) = still_current(&tx, &f, &base)? {
                 return Ok(Err(e));
             }
+            let now = clock.now();
             crate::blobs::store_staged(&data_dir, &mut file)?;
-            crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size, &registered_at)?;
-            let at = next_saved_at(&tx, &f)?;
+            crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size, &crate::util::ts(&now))?;
+            let at = next_saved_at(&tx, now, &f)?;
             tx.execute(
                 "INSERT INTO manual_files(feed_id, blob, version, saved_at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(feed_id) DO UPDATE SET blob = excluded.blob, version = excluded.version, saved_at = excluded.saved_at",
                 rusqlite::params![f, b3, v, at],
             )?;
             crate::config::journal::record(
-                &tx,
+                &tx, now,
                 actor.ip.as_deref(),
                 &actor.source,
                 crate::config::EntityKind::Feed,
@@ -980,7 +988,7 @@ mod publish_tests {
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
-        crate::config::system::ensure(&tx, d.path()).unwrap();
+        crate::config::system::ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
         let feed = "canaries";
         crate::feeds::store::new_source_gen(&tx, feed).unwrap();
         let read = |tx: &rusqlite::Transaction<'_>, needs: Needs| Base {
@@ -996,7 +1004,14 @@ mod publish_tests {
         assert!(matches!(check(&tx, &base), Ok(())));
 
         // Another file meanwhile: 409 naming its version; a first save finds one too.
-        let version = crate::config::store::write_manual_file(&tx, d.path(), feed, b"x.example\n").unwrap();
+        let version = crate::config::store::write_manual_file(
+            &tx,
+            jiff::Timestamp::now(),
+            d.path(),
+            feed,
+            b"x.example\n",
+        )
+        .unwrap();
         match check(&tx, &base) {
             Err(SaveError::Conflict { current }) => assert_eq!(current, version),
             other => panic!("{other:?}"),
@@ -1043,7 +1058,7 @@ mod publish_tests {
 
         // Deleted and created again, the deleted feed's purge still waiting: a write accepted
         // for the feed created again is stored.
-        crate::feeds::purge::schedule_in(&tx, feed).unwrap();
+        crate::feeds::purge::schedule_in(&tx, jiff::Timestamp::now(), feed).unwrap();
         crate::feeds::store::new_source_gen(&tx, feed).unwrap();
         let base = read(&tx, Needs::File);
         assert!(matches!(check(&tx, &base), Ok(())));
@@ -1069,7 +1084,7 @@ mod publish_tests {
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
-        crate::config::system::ensure(&tx, d.path()).unwrap();
+        crate::config::system::ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
         let modules = crate::modules::Catalogues::default();
         let all = crate::config::store::load_selected(&tx, Some(crate::config::EntityKind::Feed), &modules)
             .unwrap();
@@ -1100,6 +1115,11 @@ mod saved_at_tests {
         assert_eq!(super::after(Some(t), t), t + jiff::SignedDuration::from_micros(1));
         assert_eq!(
             super::after(Some(t), t - jiff::SignedDuration::from_hours(1)),
+            t + jiff::SignedDuration::from_micros(1)
+        );
+        // Within the stored microsecond: also just after it.
+        assert_eq!(
+            super::after(Some(t), t + jiff::SignedDuration::from_nanos(789)),
             t + jiff::SignedDuration::from_micros(1)
         );
         assert_eq!(super::after(None, t), t);

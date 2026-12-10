@@ -185,6 +185,7 @@ pub(super) async fn add(
         .filter(|p| p.proxy.is_none() && default.is_some())
         .map(|_| resolved.clone());
     let modules = s.config.modules.clone();
+    let clock = s.clock.clone();
     let mut added = s
         .config
         .change_when(
@@ -221,6 +222,7 @@ pub(super) async fn add(
                 };
                 let mut outcome = store::apply_selected(
                     tx,
+                    clock.now(),
                     EntityKind::FeedProvider,
                     op,
                     &actor,

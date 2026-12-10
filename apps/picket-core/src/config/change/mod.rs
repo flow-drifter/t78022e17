@@ -203,6 +203,8 @@ pub(crate) struct Decode {
     /// The replaced entity's id (the path's); none for a create.
     pub path_id: Option<String>,
     pub opts: SaveOpts,
+    /// When the change is made.
+    pub now: jiff::Timestamp,
     /// What the save converted on the way in, reported to the UI as warnings.
     pub notes: Vec<String>,
 }
@@ -290,6 +292,7 @@ pub(crate) trait Handler {
     /// Writes a saved entity's rows and resets the run state the save changes.
     fn persist(
         tx: &Transaction<'_>,
+        _now: jiff::Timestamp,
         _before: &Model,
         after: &Model,
         id: &str,
@@ -299,10 +302,15 @@ pub(crate) trait Handler {
     }
 
     /// Deletes the entity's rows and the state kept for it.
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()>;
+    fn delete_rows(tx: &Transaction<'_>, now: jiff::Timestamp, id: &str) -> Result<()>;
 
     /// Runs on a save after it is journaled: a feed provider's selected feeds.
-    fn after_journal(_tx: &Transaction<'_>, _m: &mut Model, _id: &str) -> CoreResult<Selected> {
+    fn after_journal(
+        _tx: &Transaction<'_>,
+        _now: jiff::Timestamp,
+        _m: &mut Model,
+        _id: &str,
+    ) -> CoreResult<Selected> {
         Ok(Selected::default())
     }
 }
@@ -377,8 +385,13 @@ macro_rules! by_kind {
 }
 
 /// Deletes the rows of an entity of `kind` and the state kept for it (secrets included).
-pub(crate) fn delete_rows(tx: &Transaction<'_>, kind: EntityKind, id: &str) -> Result<()> {
-    by_kind!(kind, H => H::delete_rows(tx, id), {
+pub(crate) fn delete_rows(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    kind: EntityKind,
+    id: &str,
+) -> Result<()> {
+    by_kind!(kind, H => H::delete_rows(tx, now, id), {
         if kind == EntityKind::Secret {
             tx.execute("DELETE FROM secrets WHERE name = ?1", [id])?;
         }
@@ -390,12 +403,13 @@ pub(crate) fn delete_rows(tx: &Transaction<'_>, kind: EntityKind, id: &str) -> R
 /// what a save of it resets ([`feed_provider::FeedProvider::persist`]).
 pub(crate) fn persist_feed_provider(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     before: &Model,
     after: &Model,
     id: &str,
 ) -> Result<Vec<SetOff>> {
     let mut set_off = Vec::new();
-    feed_provider::FeedProvider::persist(tx, before, after, id, &mut set_off)?;
+    feed_provider::FeedProvider::persist(tx, now, before, after, id, &mut set_off)?;
     Ok(set_off)
 }
 
@@ -493,6 +507,7 @@ fn check_delete<H: Handler>(before: &Model, id: &str) -> CoreResult<()> {
 /// Applies a change in `tx` and returns its outcome; the caller commits.
 pub fn apply(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     kind: EntityKind,
     op: Op,
     actor: &Actor,
@@ -500,6 +515,7 @@ pub fn apply(
 ) -> CoreResult<Outcome> {
     apply_with(
         tx,
+        now,
         kind,
         op,
         actor,
@@ -513,17 +529,19 @@ pub fn apply(
 /// [`apply`] with every save option.
 pub fn apply_with(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     kind: EntityKind,
     op: Op,
     actor: &Actor,
     opts: SaveOpts,
 ) -> CoreResult<Outcome> {
-    apply_selected(tx, kind, op, actor, opts, &Default::default())
+    apply_selected(tx, now, kind, op, actor, opts, &Default::default())
 }
 
 /// [`apply_with`] with the module catalogues core runs.
 pub fn apply_selected(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     kind: EntityKind,
     op: Op,
     actor: &Actor,
@@ -532,17 +550,25 @@ pub fn apply_selected(
 ) -> CoreResult<Outcome> {
     by_kind!(
         kind,
-        H => apply_kind::<H>(tx, op, actor, opts, modules),
+        H => apply_kind::<H>(tx, now, op, actor, opts, modules),
         Err(invalid("use the secrets or settings endpoints"))
     )
 }
 
-fn journal(tx: &Transaction<'_>, actor: &Actor, kind: EntityKind, id: &str, diff: &Value) -> Result<()> {
-    journal::record(tx, actor.ip.as_deref(), &actor.source, kind, id, diff)
+fn journal(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    actor: &Actor,
+    kind: EntityKind,
+    id: &str,
+    diff: &Value,
+) -> Result<()> {
+    journal::record(tx, now, actor.ip.as_deref(), &actor.source, kind, id, diff)
 }
 
 fn journal_diff(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     actor: &Actor,
     before: &Model,
     after: &Model,
@@ -553,7 +579,7 @@ fn journal_diff(
         journal_value(before, kind, id).as_ref(),
         journal_value(after, kind, id).as_ref(),
     );
-    journal(tx, actor, kind, id, &diff)
+    journal(tx, now, actor, kind, id, &diff)
 }
 
 /// What the change journal records of one entity: its serialised form and, for a kind that
@@ -575,12 +601,13 @@ fn journal_value(m: &Model, kind: EntityKind, id: &str) -> Option<Value> {
 /// Checks model-wide errors and any additional validation required by this kind of change.
 fn validate_change<H: Handler>(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     before: &Model,
     after: &Model,
     id: &str,
     saves: bool,
 ) -> CoreResult<()> {
-    let mut errors = validate::change_errors(before, after);
+    let mut errors = validate::change_errors(before, after, now);
     if H::EDGE_MODULES {
         errors.extend(validate::new_errors(
             &edge_module_issues(tx, before)?,
@@ -611,6 +638,7 @@ fn validate_change<H: Handler>(
 
 fn apply_kind<H: Handler>(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     op: Op,
     actor: &Actor,
     opts: SaveOpts,
@@ -628,6 +656,7 @@ fn apply_kind<H: Handler>(
     let mut cx = Decode {
         path_id: None,
         opts,
+        now,
         notes: Vec::new(),
     };
     let id = match op {
@@ -660,45 +689,47 @@ fn apply_kind<H: Handler>(
         H::after_save(&mut after, &id, opts, &mut cascade)?;
     }
 
-    validate_change::<H>(tx, &before, &after, &id, saves)?;
+    validate_change::<H>(tx, now, &before, &after, &id, saves)?;
 
     // Storage, and what it sets off.
     let mut set_off = Vec::new();
     if after.entity_value(kind, &id).is_none() {
-        H::delete_rows(tx, &id)?;
+        H::delete_rows(tx, now, &id)?;
     } else {
-        H::persist(tx, &before, &after, &id, &mut set_off)?;
+        H::persist(tx, now, &before, &after, &id, &mut set_off)?;
     }
     for (k, other) in &cascade.rewritten {
         write(tx, *k, &after, other)?;
-        journal_diff(tx, actor, &before, &after, *k, other)?;
+        journal_diff(tx, now, actor, &before, &after, *k, other)?;
     }
     for f in &cascade.unselected {
-        delete_rows(tx, EntityKind::Feed, f)?;
+        delete_rows(tx, now, EntityKind::Feed, f)?;
         journal(
             tx,
+            now,
             actor,
             EntityKind::Feed,
             f,
             &serde_json::json!({"op": "delete", "by": "provider files no longer select it", "provider": id}),
         )?;
     }
-    journal_diff(tx, actor, &before, &after, kind, &id)?;
+    journal_diff(tx, now, actor, &before, &after, kind, &id)?;
     let entity = after.entity_value(kind, &id);
     let selected = if saves {
-        H::after_journal(tx, &mut after, &id)?
+        H::after_journal(tx, now, &mut after, &id)?
     } else {
         Selected::default()
     };
     // A change that left fewer feeds makes room for files skipped for lack of it (feeds.md §1).
-    let retried = crate::feeds::select::retry_capacity_in(tx, &mut after, before.count(EntityKind::Feed))
-        .map_err(CoreError::Other)?;
+    let retried =
+        crate::feeds::select::retry_capacity_in(tx, now, &mut after, before.count(EntityKind::Feed))
+            .map_err(CoreError::Other)?;
     for feed in selected.added.iter().chain(&retried) {
         set_off.push(SetOff::FeedSource(feed.clone()));
         set_off.push(SetOff::FeedEpoch(feed.clone()));
     }
 
-    let mut warnings = warnings_for(&after, kind, &id);
+    let mut warnings = warnings_for(&after, kind, &id, now);
     warnings.extend(cx.notes.into_iter().map(|n| Issue {
         severity: Severity::Warning,
         entity: kind.as_str().into(),
@@ -768,8 +799,8 @@ pub fn revision(c: &rusqlite::Connection) -> rusqlite::Result<i64> {
     )
 }
 
-fn warnings_for(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
-    validate::model_issues(m)
+fn warnings_for(m: &Model, kind: EntityKind, id: &str, now: jiff::Timestamp) -> Vec<Issue> {
+    validate::model_issues(m, now)
         .into_iter()
         .filter(|i| i.severity == Severity::Warning && i.entity == kind.as_str() && i.id == id)
         .collect()

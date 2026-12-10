@@ -445,6 +445,7 @@ pub fn stored_listing(tx: &rusqlite::Connection, provider: &str) -> rusqlite::Re
 /// validator: a later conditional response may have no listing to replay.
 pub(super) fn record_listing(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     modules: &crate::modules::Catalogues,
     provider: &str,
     listing: Option<Listing>,
@@ -478,7 +479,7 @@ pub(super) fn record_listing(
     });
     let Some(listing) = listing else { return Ok(None) };
     let mut model = crate::config::store::load_selected(tx, Some(EntityKind::Feed), modules)?;
-    apply_in(tx, &mut model, provider, Some(&listing)).map(Some)
+    apply_in(tx, now, &mut model, provider, Some(&listing)).map(Some)
 }
 
 /// Creates a feed for each selected file of `provider` that has none (feeds.md §1), within the
@@ -489,12 +490,13 @@ pub(super) fn record_listing(
 /// transaction ([`super::presets::complete_in`]). Returns what it created, skipped and bundled.
 pub fn apply_in(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     model: &mut Model,
     provider: &str,
     listing: Option<&Listing>,
 ) -> Result<Applied> {
-    let mut out = apply_selection(tx, model, provider, listing)?;
-    out.bundled = super::presets::complete_in(tx, provider, &model.modules)?;
+    let mut out = apply_selection(tx, now, model, provider, listing)?;
+    out.bundled = super::presets::complete_in(tx, now, provider, &model.modules)?;
     if !out.bundled.is_empty() && !model.bundles.is_empty() {
         // A whole model (a save's) sees the bundle as stored; a partial one holds no bundles.
         if let Ok(b) = crate::config::store::load_kind(tx, EntityKind::Bundle) {
@@ -506,6 +508,7 @@ pub fn apply_in(
 
 fn apply_selection(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     model: &mut Model,
     provider: &str,
     listing: Option<&Listing>,
@@ -539,7 +542,6 @@ fn apply_selection(
     // counted in this transaction.
     let limit = validate::max_entities(EntityKind::Feed);
     let mut out = Applied::default();
-    let now = crate::util::now_ts();
     for s in sel {
         if have.contains(&s.file) {
             continue;
@@ -570,10 +572,11 @@ fn apply_selection(
         crate::feeds::store::new_source_gen(tx, &id)?;
         tx.execute(
             "UPDATE feed_state SET epoch_at = ?2, added_pending = 1, discovered_at = ?2 WHERE feed_id = ?1",
-            params![id, now],
+            params![id, crate::util::ts(&now)],
         )?;
         crate::config::journal::record(
             tx,
+            now,
             None,
             "system",
             crate::config::EntityKind::Feed,
@@ -622,7 +625,12 @@ fn capacity_skipped_providers(tx: &rusqlite::Connection) -> rusqlite::Result<Vec
 /// again ([`apply_in`]) with `model`, the configuration after the change, so the room goes to
 /// them first come first served and the `feed_limit_reached` warning follows (resolved, or
 /// updated, by the next [`announce`]). Returns the feeds it created.
-pub fn retry_capacity_in(tx: &Transaction<'_>, model: &mut Model, before: usize) -> Result<Vec<String>> {
+pub fn retry_capacity_in(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    model: &mut Model,
+    before: usize,
+) -> Result<Vec<String>> {
     if model.count(EntityKind::Feed) >= before {
         return Ok(Vec::new());
     }
@@ -631,7 +639,7 @@ pub fn retry_capacity_in(tx: &Transaction<'_>, model: &mut Model, before: usize)
         if model.count(EntityKind::Feed) >= validate::max_entities(EntityKind::Feed) {
             break;
         }
-        created.extend(apply_in(tx, model, &p, None)?.created);
+        created.extend(apply_in(tx, now, model, &p, None)?.created);
     }
     Ok(created)
 }

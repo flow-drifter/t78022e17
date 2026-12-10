@@ -315,6 +315,7 @@ async fn persisted_work_resumes_after_a_restart() {
         let tx = db.transaction().unwrap();
         picket_core::config::store::apply(
             &tx,
+            jiff::Timestamp::now(),
             EntityKind::LookupProvider,
             Op::Create(http_json(json!({}))),
             &Actor::cli(),
@@ -322,7 +323,7 @@ async fn persisted_work_resumes_after_a_restart() {
         )
         .unwrap();
         picket_core::config::store::apply(
-            &tx,
+            &tx, jiff::Timestamp::now(),
             EntityKind::Profile,
             Op::Create(
                 json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),

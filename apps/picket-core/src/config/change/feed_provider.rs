@@ -141,6 +141,7 @@ impl Handler for FeedProvider {
     /// ([`crate::modules::download::DownloadModule::state_for_selection_edit`]).
     fn persist(
         tx: &Transaction<'_>,
+        now: jiff::Timestamp,
         before: &Model,
         after: &Model,
         id: &str,
@@ -180,7 +181,7 @@ impl Handler for FeedProvider {
             for f in after.feeds.values().filter(|f| f.provider.as_deref() == Some(id)) {
                 invalidate_feed_source(tx, &f.id, set_off)?;
                 if elsewhere {
-                    new_model_epoch(tx, &f.id, set_off)?;
+                    new_model_epoch(tx, now, &f.id, set_off)?;
                 }
             }
         }
@@ -255,7 +256,7 @@ impl Handler for FeedProvider {
         Ok(())
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM feed_providers WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM feed_provider_state WHERE provider_id = ?1", [id])?;
         // A preset install waiting for the provider's feeds goes with it.
@@ -264,8 +265,13 @@ impl Handler for FeedProvider {
     }
 
     /// A save creates the feeds its `files` now select (feeds.md §1), journaled each.
-    fn after_journal(tx: &Transaction<'_>, m: &mut Model, id: &str) -> CoreResult<Selected> {
-        let applied = crate::feeds::select::apply_in(tx, m, id, None).map_err(CoreError::Other)?;
+    fn after_journal(
+        tx: &Transaction<'_>,
+        now: jiff::Timestamp,
+        m: &mut Model,
+        id: &str,
+    ) -> CoreResult<Selected> {
+        let applied = crate::feeds::select::apply_in(tx, now, m, id, None).map_err(CoreError::Other)?;
         Ok(Selected {
             added: applied.created,
             skipped: applied.skipped,
@@ -342,13 +348,18 @@ fn invalidate_feed_source(tx: &Transaction<'_>, id: &str, set_off: &mut Vec<SetO
 /// A new model epoch for a feed whose provider points elsewhere now (feed-scheduling.md §4): a
 /// fresh model, warm start and seen_blake3; the staleness reference is dropped (§8), and so is
 /// the old source's `! Expires:` floor (a new source's list says its own).
-fn new_model_epoch(tx: &Transaction<'_>, feed: &str, set_off: &mut Vec<SetOff>) -> Result<()> {
+fn new_model_epoch(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    feed: &str,
+    set_off: &mut Vec<SetOff>,
+) -> Result<()> {
     tx.execute(
         "UPDATE feed_state SET epoch_at = ?2, seen_blake3 = NULL, stale_ref_json = NULL,
             warm_started_at = NULL, warm_span_at = NULL, learner_json = NULL, next_ask_at = NULL,
             expires_s = NULL
          WHERE feed_id = ?1",
-        params![feed, crate::util::now_ts()],
+        params![feed, crate::util::ts(&now)],
     )?;
     set_off.push(SetOff::FeedEpoch(feed.into()));
     Ok(())

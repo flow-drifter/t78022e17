@@ -338,7 +338,13 @@ pub fn place_text(data_dir: &Path, b3: &str, gz: &Path) -> Result<()> {
 }
 
 /// Stores `bytes` (if new), registers it and adds one reference. Returns its BLAKE3.
-pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> Result<String> {
+pub fn put(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    data_dir: &Path,
+    kind: &str,
+    bytes: &[u8],
+) -> Result<String> {
     let b3 = picket_api::ids::object_id(bytes);
     let text = is_text_kind(kind);
     let have = if text {
@@ -368,7 +374,7 @@ pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> R
     tx.execute(
         "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, ?2, ?3, ?4, 1)
          ON CONFLICT(blake3) DO UPDATE SET refcount = refcount + 1",
-        rusqlite::params![b3, kind, bytes.len(), crate::util::now_ts()],
+        rusqlite::params![b3, kind, bytes.len(), crate::util::ts(&now)],
     )?;
     Ok(b3)
 }
@@ -977,13 +983,13 @@ mod tests {
         std::fs::write(&src, plain).unwrap();
         copy_in(d.path(), &src, &id, 1 << 20).unwrap();
         assert_eq!(fsync_hook::take(), expect(&id), "copy_in");
-        put(&tx, d.path(), kind::BUNDLE, plain).unwrap();
+        put(&tx, jiff::Timestamp::now(), d.path(), kind::BUNDLE, plain).unwrap();
         assert_eq!(fsync_hook::take(), expect(&id), "put");
         // A feed file whose gzip form is there.
         let text = b"||a.example^\n";
-        let t3 = put(&tx, d.path(), kind::DOWNLOAD, text).unwrap();
+        let t3 = put(&tx, jiff::Timestamp::now(), d.path(), kind::DOWNLOAD, text).unwrap();
         assert_eq!(fsync_hook::take(), expect(&t3), "put, new");
-        put(&tx, d.path(), kind::DOWNLOAD, text).unwrap();
+        put(&tx, jiff::Timestamp::now(), d.path(), kind::DOWNLOAD, text).unwrap();
         assert_eq!(fsync_hook::take(), expect(&t3), "put, reused");
         std::fs::write(&src, text).unwrap();
         copy_in_text(d.path(), &src, &t3, 1 << 20).unwrap();
@@ -1098,7 +1104,16 @@ mod tests {
             let mut c = crate::db::open_connection(&opts, 1024).unwrap();
             let tx = c.transaction().unwrap();
             for i in 0..9u32 {
-                named.push(put(&tx, d.path(), kind::BUNDLE, format!("named {i}").as_bytes()).unwrap());
+                named.push(
+                    put(
+                        &tx,
+                        jiff::Timestamp::now(),
+                        d.path(),
+                        kind::BUNDLE,
+                        format!("named {i}").as_bytes(),
+                    )
+                    .unwrap(),
+                );
             }
             tx.commit().unwrap();
         }
@@ -1211,9 +1226,23 @@ mod tests {
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
-        let b3 = put(&tx, d.path(), kind::MANUAL_FILE, b"||a.example^\n").unwrap();
+        let b3 = put(
+            &tx,
+            jiff::Timestamp::now(),
+            d.path(),
+            kind::MANUAL_FILE,
+            b"||a.example^\n",
+        )
+        .unwrap();
         assert_eq!(
-            put(&tx, d.path(), kind::MANUAL_FILE, b"||a.example^\n").unwrap(),
+            put(
+                &tx,
+                jiff::Timestamp::now(),
+                d.path(),
+                kind::MANUAL_FILE,
+                b"||a.example^\n"
+            )
+            .unwrap(),
             b3
         );
         assert_eq!(read(&tx, d.path(), &b3).unwrap().unwrap(), b"||a.example^\n");
@@ -1233,7 +1262,14 @@ mod tests {
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
         let text = "||a.example^\n".repeat(500);
-        let b3 = put(&tx, d.path(), kind::DOWNLOAD, text.as_bytes()).unwrap();
+        let b3 = put(
+            &tx,
+            jiff::Timestamp::now(),
+            d.path(),
+            kind::DOWNLOAD,
+            text.as_bytes(),
+        )
+        .unwrap();
         assert_eq!(b3, picket_api::ids::object_id(text.as_bytes()));
         assert!(!path(d.path(), &b3).unwrap().exists());
         let stored = std::fs::metadata(gz_path(d.path(), &b3).unwrap()).unwrap().len();
@@ -1303,8 +1339,18 @@ mod tests {
         assert_eq!(std::fs::read_dir(d.path().join("staging")).unwrap().count(), 0);
 
         // The same bytes under another kind first: the plain file serves both.
-        let plain = put(&tx, d.path(), kind::BUNDLE, b"same bytes").unwrap();
-        assert_eq!(put(&tx, d.path(), kind::DOWNLOAD, b"same bytes").unwrap(), plain);
+        let plain = put(&tx, jiff::Timestamp::now(), d.path(), kind::BUNDLE, b"same bytes").unwrap();
+        assert_eq!(
+            put(
+                &tx,
+                jiff::Timestamp::now(),
+                d.path(),
+                kind::DOWNLOAD,
+                b"same bytes"
+            )
+            .unwrap(),
+            plain
+        );
         assert!(path(d.path(), &plain).unwrap().exists());
         assert!(!gz_path(d.path(), &plain).unwrap().exists());
         let mut back = Vec::new();

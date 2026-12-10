@@ -62,6 +62,7 @@ impl Handler for SqsQueue {
 
     fn persist(
         tx: &Transaction<'_>,
+        _now: jiff::Timestamp,
         before: &Model,
         after: &Model,
         id: &str,
@@ -84,7 +85,7 @@ impl Handler for SqsQueue {
         Ok(())
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM sqs_queues WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM sqs_queue_state WHERE queue_id = ?1", [id])?;
         Ok(())

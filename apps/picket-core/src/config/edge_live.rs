@@ -154,7 +154,8 @@ fn new_problem(old: &EdgeDef, new: &EdgeDef) -> Option<String> {
     let errors = |e: &EdgeDef| -> Vec<super::validate::Issue> {
         let mut m = super::model::Model::default();
         m.edges.insert(e.id.clone(), e.clone());
-        super::validate::validate(&m)
+        // No rule of this model reads the time.
+        super::validate::validate(&m, jiff::Timestamp::UNIX_EPOCH)
             .into_iter()
             .filter(|i| i.severity == super::validate::Severity::Error && i.entity == "edge" && i.id == e.id)
             .collect()

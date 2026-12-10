@@ -170,7 +170,8 @@ fn new_problem(old: &ProfileDef, new: &ProfileDef) -> Option<String> {
     let errors = |p: &ProfileDef| -> Vec<super::validate::Issue> {
         let mut m = super::model::Model::default();
         m.profiles.insert(p.id.clone(), p.clone());
-        super::validate::validate(&m)
+        // No rule of this model reads the time.
+        super::validate::validate(&m, jiff::Timestamp::UNIX_EPOCH)
             .into_iter()
             .filter(|i| {
                 i.severity == super::validate::Severity::Error && i.entity == "profile" && i.id == p.id

@@ -227,9 +227,10 @@ async fn open_after_recovery(
         SecretsKey::load(data_dir).map_err(|e| failed(format!("cannot read secrets.key: {e:#}")))?;
 
     let modules = opts.modules.clone();
+    let now = clock.now();
     db.read(move |c| {
         let model = crate::config::store::load_selected(c, None, &modules)?;
-        for issue in crate::config::validate::model_issues(&model) {
+        for issue in crate::config::validate::model_issues(&model, now) {
             if issue.severity == crate::config::validate::Severity::Error
                 && matches!(issue.entity.as_str(), "feed_provider" | "lookup_provider")
                 && matches!(issue.code.as_str(), "unknown_module" | "bad_config")
@@ -243,10 +244,11 @@ async fn open_after_recovery(
     .map_err(|e| ExitError::config(format!("provider configuration: {e}")))?;
     // System objects at every start (core.md §2).
     let dd = data_dir.to_path_buf();
+    let clock2 = clock.clone();
     let created = db
         .write(move |c| {
             let tx = c.transaction()?;
-            let created = crate::config::system::ensure(&tx, &dd)?;
+            let created = crate::config::system::ensure(&tx, clock2.now(), &dd)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(created)
         })
@@ -314,6 +316,7 @@ async fn open_after_recovery(
                 secrets_key.map(Arc::new),
                 settings,
                 opts.modules.clone(),
+                clock.clone(),
             ),
             auth: crate::web::auth::AuthState::new(db.clone(), Some(alerts.clone()), clock.clone()),
             alerts,
@@ -416,11 +419,12 @@ async fn start_opened(
     // Feed providers and feeds (#70) the same way, with an edit's effects, before the feeds
     // runtime reads them.
     let modules = state.config.modules.clone();
+    let clock = state.clock.clone();
     let refreshed = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let changed = crate::config::store::refresh_feeds_effective(&tx, &modules)?;
+            let changed = crate::config::store::refresh_feeds_effective(&tx, clock.now(), &modules)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(changed)
         })

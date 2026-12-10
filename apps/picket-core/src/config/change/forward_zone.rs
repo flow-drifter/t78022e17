@@ -43,7 +43,7 @@ impl Handler for ForwardZone {
         write_zone(tx, &m.forward_zones[id])
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM forward_zones WHERE id = ?1", [id])?;
         Ok(())
     }

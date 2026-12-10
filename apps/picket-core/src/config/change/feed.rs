@@ -115,6 +115,7 @@ impl Handler for Feed {
 
     fn persist(
         tx: &Transaction<'_>,
+        now: jiff::Timestamp,
         before: &Model,
         after: &Model,
         id: &str,
@@ -132,7 +133,7 @@ impl Handler for Feed {
             crate::feeds::store::new_source_gen(tx, id)?;
             tx.execute(
                 "UPDATE feed_state SET epoch_at = ?2 WHERE feed_id = ?1",
-                params![id, crate::util::now_ts()],
+                params![id, crate::util::ts(&now)],
             )?;
             set_off.push(SetOff::FeedSource(id.into()));
             set_off.push(SetOff::FeedEpoch(id.into()));
@@ -140,7 +141,7 @@ impl Handler for Feed {
         Ok(())
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM feeds WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM manual_files WHERE feed_id = ?1", [id])?;
         tx.execute("DELETE FROM feed_state WHERE feed_id = ?1", [id])?;
@@ -149,7 +150,7 @@ impl Handler for Feed {
         tx.execute("DELETE FROM feed_imports WHERE feed_id = ?1", [id])?;
         // Its entries and runs are retired by a purge recorded with the deletion, so a feed
         // created again with this id starts clean (storage.md §4; `feeds::purge`).
-        crate::feeds::purge::schedule_in(tx, id)?;
+        crate::feeds::purge::schedule_in(tx, now, id)?;
         Ok(())
     }
 }

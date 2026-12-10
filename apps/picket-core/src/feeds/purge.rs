@@ -47,8 +47,8 @@ pub async fn pending(db: &crate::db::Db) -> Result<Vec<(String, i64)>> {
 
 /// Records, in the transaction that deletes `feed`, that its data must be retired, and closes
 /// its store: nothing of it is live from the deletion on.
-pub fn schedule_in(tx: &rusqlite::Transaction<'_>, feed: &str) -> Result<()> {
-    let now = crate::util::now_ts();
+pub fn schedule_in(tx: &rusqlite::Transaction<'_>, now: jiff::Timestamp, feed: &str) -> Result<()> {
+    let now = crate::util::ts(&now);
     tx.execute(
         "INSERT INTO feed_run_ids(feed_id, at) VALUES (?1, ?2)",
         params![feed, now],

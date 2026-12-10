@@ -210,7 +210,7 @@ fn validate_in(
     // 5. The configuration.
     let model = crate::config::store::load_selected(&c, None, modules)
         .map_err(|e| invalid(format!("the backup's configuration doesn't load: {e:#}")))?;
-    let problems: Vec<String> = crate::config::validate::model_issues(&model)
+    let problems: Vec<String> = crate::config::validate::model_issues(&model, crate::clock::host_now())
         .into_iter()
         .filter(|i| {
             i.severity == crate::config::validate::Severity::Error

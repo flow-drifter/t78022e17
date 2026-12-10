@@ -30,6 +30,7 @@ use arc_swap::ArcSwap;
 use serde_json::Value;
 use tokio::sync::watch;
 
+use crate::clock::Clock;
 use crate::db::Db;
 use crate::error::{CoreError, CoreResult};
 use crate::settings::Snapshot;
@@ -98,6 +99,8 @@ pub struct ConfigStore {
     pub modules: crate::modules::Catalogues,
     db: Db,
     secrets_key: Option<Arc<SecretsKey>>,
+    /// Dates every change.
+    clock: Arc<Clock>,
     /// Where secret values come from, core's own store first (#122).
     sources: Arc<sources::Sources>,
     settings: Arc<ArcSwap<Snapshot>>,
@@ -214,7 +217,7 @@ impl RefsRetry {
 
 impl ConfigStore {
     pub fn new(db: Db, secrets_key: Option<Arc<SecretsKey>>, settings: Snapshot) -> Self {
-        Self::with_modules(db, secrets_key, settings, Default::default())
+        Self::with_modules(db, secrets_key, settings, Default::default(), Arc::default())
     }
 
     pub fn with_modules(
@@ -222,6 +225,7 @@ impl ConfigStore {
         secrets_key: Option<Arc<SecretsKey>>,
         settings: Snapshot,
         modules: crate::modules::Catalogues,
+        clock: Arc<Clock>,
     ) -> Self {
         let (tx, _) = watch::channel(0);
         let sources = Arc::new(sources::Sources::new(sources::LocalSource::new(
@@ -235,6 +239,7 @@ impl ConfigStore {
             modules,
             db,
             secrets_key,
+            clock,
             sources,
             settings: settings.clone(),
             refs,
@@ -373,7 +378,7 @@ impl ConfigStore {
     /// Current configuration problems (errors and warnings).
     pub async fn issues(&self) -> CoreResult<Vec<Issue>> {
         let m = self.model().await?;
-        let mut issues = validate::validate(&m);
+        let mut issues = validate::validate(&m, self.clock.now());
         // Binds the edges' last hellos don't allow (core.md §4).
         let reported = self
             .db
@@ -462,6 +467,7 @@ impl ConfigStore {
     ) -> CoreResult<(Outcome, T)> {
         let p = self.publisher();
         let modules = self.modules.clone();
+        let clock = self.clock.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
@@ -469,7 +475,7 @@ impl ConfigStore {
                 // (`edges::effects`).
                 let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let op = edit(&before)?;
-                let mut out = store::apply_selected(&tx, kind, op, &actor, opts, &modules)?;
+                let mut out = store::apply_selected(&tx, clock.now(), kind, op, &actor, opts, &modules)?;
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let read = read(&tx, &out)?;
                 tx.commit()?;
@@ -487,6 +493,7 @@ impl ConfigStore {
     /// them.
     pub async fn preview(&self, proposed: Proposed) -> CoreResult<Preview> {
         let modules = self.modules.clone();
+        let clock = self.clock.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
@@ -498,10 +505,11 @@ impl ConfigStore {
                             delete_unselected: true,
                             ..Default::default()
                         };
-                        store::apply_selected(&tx, kind, op, &actor, opts, &modules).map(Some)
+                        store::apply_selected(&tx, clock.now(), kind, op, &actor, opts, &modules).map(Some)
                     }
                     Proposed::Settings(patch) => {
-                        store::apply_settings_from(&tx, &patch, &actor, false, None, &modules).map(|_| None)
+                        store::apply_settings_from(&tx, clock.now(), &patch, &actor, false, None, &modules)
+                            .map(|_| None)
                     }
                 };
                 let result = match result {
@@ -606,11 +614,20 @@ impl ConfigStore {
     ) -> CoreResult<(Snapshot, store::Committed)> {
         let modules = self.modules.clone();
         let p = self.publisher();
+        let clock = self.clock.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
                 let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
-                let s = store::apply_settings_from(&tx, &patch, &actor, false, base.as_deref(), &modules)?;
+                let s = store::apply_settings_from(
+                    &tx,
+                    clock.now(),
+                    &patch,
+                    &actor,
+                    false,
+                    base.as_deref(),
+                    &modules,
+                )?;
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let revision = change::bump_revision(&tx)?;
                 tx.commit()?;
@@ -625,11 +642,12 @@ impl ConfigStore {
     pub async fn reorder_clients(&self, names: Vec<String>, actor: Actor) -> CoreResult<store::Committed> {
         let modules = self.modules.clone();
         let p = self.publisher();
+        let clock = self.clock.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
                 let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
-                store::reorder_clients(&tx, &names, &actor)?;
+                store::reorder_clients(&tx, clock.now(), &names, &actor)?;
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let revision = change::bump_revision(&tx)?;
                 tx.commit()?;
@@ -663,10 +681,11 @@ impl ConfigStore {
         self.writable_here(&name).await?;
         let key = self.secrets_key.clone();
         let p = self.publisher();
+        let clock = self.clock.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
-                store::set_secret(&tx, key.as_deref(), &name, &value, &actor)?;
+                store::set_secret(&tx, clock.now(), key.as_deref(), &name, &value, &actor)?;
                 tx.commit()?;
                 p.publish(c, None);
                 Ok::<_, CoreError>(())
@@ -677,10 +696,11 @@ impl ConfigStore {
     pub async fn delete_secret(&self, name: String, actor: Actor) -> CoreResult<()> {
         self.writable_here(&name).await?;
         let p = self.publisher();
+        let clock = self.clock.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
-                store::delete_secret(&tx, &name, &actor)?;
+                store::delete_secret(&tx, clock.now(), &name, &actor)?;
                 tx.commit()?;
                 p.publish(c, None);
                 Ok::<_, CoreError>(())

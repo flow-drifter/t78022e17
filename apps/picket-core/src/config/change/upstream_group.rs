@@ -61,7 +61,7 @@ impl Handler for UpstreamGroup {
         write_group(tx, &m.upstream_groups[id])
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM upstream_groups WHERE id = ?1", [id])?;
         Ok(())
     }

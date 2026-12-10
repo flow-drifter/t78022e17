@@ -75,6 +75,7 @@ impl Handler for LookupProvider {
 
     fn persist(
         tx: &Transaction<'_>,
+        _now: jiff::Timestamp,
         before: &Model,
         after: &Model,
         id: &str,
@@ -94,7 +95,7 @@ impl Handler for LookupProvider {
         Ok(())
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         // providers.md §4: deleting a provider deletes its queue items and verdicts.
         tx.execute("DELETE FROM lookup_providers WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM lookup_queue WHERE provider_id = ?1", [id])?;

@@ -418,6 +418,7 @@ fn orphans(m: &Model, new: &Settings) -> Vec<String> {
 /// checks it again).
 fn precheck(
     conn: &Connection,
+    now: jiff::Timestamp,
     patch: &Value,
     base: Option<&str>,
     modules: &crate::modules::Catalogues,
@@ -440,7 +441,7 @@ fn precheck(
     }
     let mut after = before.clone();
     after.settings = new;
-    store::check(&before, &after)
+    store::check(&before, &after, now)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -649,9 +650,10 @@ async fn rotate_owned(
     // 1. Checks, before anything changes.
     let (p, b) = (patch.clone(), base.clone());
     let modules = state.config.modules.clone();
+    let clock = state.clock.clone();
     state
         .db
-        .read(move |c| precheck(c, &p, b.as_deref(), &modules))
+        .read(move |c| precheck(c, clock.now(), &p, b.as_deref(), &modules))
         .await?;
 
     // 2. The new root, staged in a directory of its own. The clock is checked again right before
@@ -703,19 +705,19 @@ async fn rotate_owned(
             .config
             .change_settings(
                 move |tx| {
+                    let now = clock.now();
                     if current_fingerprint(tx)?.as_deref() != Some(old_fp.as_str()) {
                         return Err(CoreError::ConflictCode(
                             ROOT_CHANGED,
                             "the LAN CA root changed during the rotation; reload the settings".into(),
                         ));
                     }
-                    let new = store::apply_settings_from(tx, &patch, &actor, true, base.as_deref(), &modules)?;
+                    let new = store::apply_settings_from(tx, now, &patch, &actor, true, base.as_deref(), &modules)?;
                     if !same_zones(&new.lanca.zones, &new_zones) {
                         return Err(CoreError::Invalid("lanca.zones changed during the rotation".into()));
                     }
                     // The old root goes: no previous root is kept (module docs, Listener
                     // certificates); the journal names it.
-                    let now = clock.now_ts();
                     tx.execute("DELETE FROM lanca_roots", [])?;
                     tx.execute(
                         "INSERT INTO lanca_roots (fingerprint, cert_pem, zones_json, created_at)
@@ -724,11 +726,11 @@ async fn rotate_owned(
                             new_fp,
                             new_pem,
                             serde_json::to_string(&new_zones).map_err(anyhow::Error::from)?,
-                            now
+                            crate::util::ts(&now)
                         ],
                     )?;
                     journal::record(
-                        tx,
+                        tx, now,
                         actor.ip.as_deref(),
                         &actor.source,
                         EntityKind::Settings,

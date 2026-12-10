@@ -168,19 +168,24 @@ pub fn cloudflare_upstreams() -> Vec<UpstreamDef> {
 /// Creates every missing system object inside `tx`. Returns what it created as
 /// `(entity, id)` pairs. Manual files of new system feeds go to the blob store under
 /// `data_dir`.
-pub fn ensure(tx: &Transaction<'_>, data_dir: &Path) -> Result<Vec<(EntityKind, String)>> {
+pub fn ensure(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    data_dir: &Path,
+) -> Result<Vec<(EntityKind, String)>> {
     let model = store::load_model(tx)?;
     let mut created = Vec::new();
     for (feed, file) in system_feeds() {
         if !model.feeds.contains_key(&feed.id) {
             store::write_feed(tx, &feed)?;
-            store::write_manual_file(tx, data_dir, &feed.id, file.as_bytes())?;
+            store::write_manual_file(tx, now, data_dir, &feed.id, file.as_bytes())?;
             created.push((EntityKind::Feed, feed.id.clone()));
         } else if !store::has_manual_file(tx, &feed.id)? {
             // The pre-loaded file is part of the system object: it comes back too.
-            store::write_manual_file(tx, data_dir, &feed.id, file.as_bytes())?;
+            store::write_manual_file(tx, now, data_dir, &feed.id, file.as_bytes())?;
             super::journal::record(
                 tx,
+                now,
                 None,
                 "system",
                 EntityKind::Feed,
@@ -202,6 +207,7 @@ pub fn ensure(tx: &Transaction<'_>, data_dir: &Path) -> Result<Vec<(EntityKind, 
     for (kind, id) in &created {
         super::journal::record(
             tx,
+            now,
             None,
             "system",
             *kind,
@@ -224,12 +230,12 @@ mod tests {
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
-        let created = ensure(&tx, d.path()).unwrap();
+        let created = ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
         assert!(created.len() > 5 + 4);
         // Idempotent.
-        assert!(ensure(&tx, d.path()).unwrap().is_empty());
+        assert!(ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap().is_empty());
         let m = store::load_model(&tx).unwrap();
-        let errors: Vec<_> = validate(&m)
+        let errors: Vec<_> = validate(&m, jiff::Timestamp::now())
             .into_iter()
             .filter(|i| i.severity == Severity::Error)
             .collect();
@@ -272,13 +278,13 @@ mod tests {
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
-        ensure(&tx, d.path()).unwrap();
+        ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
         tx.execute(
             "DELETE FROM manual_files WHERE feed_id IN ('lookup-exclude', 'canaries')",
             [],
         )
         .unwrap();
-        ensure(&tx, d.path()).unwrap();
+        ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
         assert_eq!(
             store::read_manual_file(&tx, d.path(), "lookup-exclude")
                 .unwrap()
@@ -292,8 +298,15 @@ mod tests {
             CANARIES_FILE.as_bytes()
         );
         // A file the admin edited is kept.
-        store::write_manual_file(&tx, d.path(), "canaries", b"||x.example^\n").unwrap();
-        ensure(&tx, d.path()).unwrap();
+        store::write_manual_file(
+            &tx,
+            jiff::Timestamp::now(),
+            d.path(),
+            "canaries",
+            b"||x.example^\n",
+        )
+        .unwrap();
+        ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
         assert_eq!(
             store::read_manual_file(&tx, d.path(), "canaries")
                 .unwrap()

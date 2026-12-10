@@ -967,6 +967,7 @@ async fn finish_feeds(
     let scope2 = scope.clone();
     let incomplete2 = incomplete.clone();
     let modules = state.config.modules.clone();
+    let clock = state.clock.clone();
     let commit_alerts = alerts.clone();
     let stored = state.config.change_when(
         move |tx| {
@@ -995,7 +996,16 @@ async fn finish_feeds(
                 )?;
             }
             let applied = if selection_ok {
-                super::select::record_listing(tx, &modules, &p, listing, retain_listing, singleton)?
+                // Not `now`, the check's start: configuration changes are dated when they are made.
+                super::select::record_listing(
+                    tx,
+                    clock.now(),
+                    &modules,
+                    &p,
+                    listing,
+                    retain_listing,
+                    singleton,
+                )?
             } else {
                 None
             };

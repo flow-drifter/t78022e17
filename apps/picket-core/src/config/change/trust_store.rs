@@ -66,6 +66,7 @@ impl Handler for TrustStore {
 
     fn persist(
         tx: &Transaction<'_>,
+        _now: jiff::Timestamp,
         before: &Model,
         after: &Model,
         id: &str,
@@ -96,7 +97,7 @@ impl Handler for TrustStore {
         Ok(())
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM trust_stores WHERE id = ?1", [id])?;
         Ok(())
     }

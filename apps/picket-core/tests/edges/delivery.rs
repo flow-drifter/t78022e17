@@ -945,7 +945,8 @@ async fn unpublished_edge(c: &common::Core) {
         .write(|db| {
             let tx = db.transaction()?;
             let edge = serde_json::from_value(json!({"id": "new-edge", "name": "New edge",
-            "platform": "debian", "key": format!("SHA256:{}", "A".repeat(43))}))?;
+            "platform": "debian", "key": format!("SHA256:{}", "A".repeat(43)),
+            "created_at": picket_core::util::now_ts()}))?;
             picket_core::config::store::write_edge(&tx, &edge)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
@@ -995,7 +996,8 @@ async fn an_edges_render_failure_does_not_block_healthy_edges() {
             let tx = db.transaction()?;
             for id in ["a-edge", "bad-edge"] {
                 let edge = serde_json::from_value(json!({"id": id, "name": id,
-                "platform": "debian", "key": picket_api::ids::fingerprint_spki(id.as_bytes())}))?;
+                "platform": "debian", "key": picket_api::ids::fingerprint_spki(id.as_bytes()),
+                "created_at": picket_core::util::now_ts()}))?;
                 picket_core::config::store::write_edge(&tx, &edge)?;
             }
             // Inject a read failure for just this edge: SQLite accepts the TEXT, but it isn't UTF-8.
