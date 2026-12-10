@@ -4259,6 +4259,11 @@ export interface components {
         DiagSource: {
             /** @description Whether its lines can be read now: core's always; an edge's while it has a session. */
             available: boolean;
+            /**
+             * @description Where an edge's lines go, why not its SSD, and how many were lost, as its last heartbeat
+             *     says (#248); null for core and before a heartbeat that says.
+             */
+            diag_log?: components["schemas"]["DiagLog"] | null;
             /** @description `core`, or the edge's id. */
             id: string;
             kind: components["schemas"]["SourceKind"];

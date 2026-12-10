@@ -75,7 +75,7 @@ async fn sources_list_core_then_edges_with_their_connectivity() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let on = FakeEdge::registered(&c, "on").await;
     let _off = FakeEdge::registered(&c, "off").await;
-    let (_ws, _) = on.session(hello("b1")).await;
+    let (mut ws, _) = on.session(hello("b1")).await;
     let online = |v: &Value| {
         v.as_array().is_some_and(|a| {
             a.iter()
@@ -97,6 +97,24 @@ async fn sources_list_core_then_edges_with_their_connectivity() {
     let off = a.iter().find(|s| s["name"] == json!("off")).unwrap();
     assert_eq!((&off["online"], &off["last_seen"]), (&json!(false), &Value::Null));
     assert_eq!(off["available"], json!(false));
+    assert_eq!(
+        (&a[0]["diag_log"], &off["diag_log"]),
+        (&Value::Null, &Value::Null)
+    );
+
+    // Where an edge's lines go, as its heartbeat says.
+    let mut hb = common::edge::heartbeat("b1", jiff::Timestamp::now(), 1000, 1);
+    hb["diag_log"] = json!({"destination": "journal", "reason": "unmounted", "lost": 2});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let reported = |v: &Value| {
+        v.as_array().is_some_and(|a| {
+            a.iter().any(|s| {
+                s["name"] == json!("on")
+                    && s["diag_log"] == json!({"destination": "journal", "reason": "unmounted", "lost": 2})
+            })
+        })
+    };
+    assert!(eventually(|| async { reported(&get(&c, "/diagnostics/sources").await.1) }).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

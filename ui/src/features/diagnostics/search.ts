@@ -1,6 +1,8 @@
 import type { components } from "@/api/schema";
 
 export type Severity = components["schemas"]["DiagSeverity"];
+export type EdgeProcess = components["schemas"]["EdgeProcess"];
+export const PROCESSES: EdgeProcess[] = ["edge", "helper", "updater"];
 export const SEVERITIES: Severity[] = ["error", "warn", "info", "debug", "trace"];
 export const WINDOWS = ["15m", "1h", "6h", "24h"] as const;
 export type DiagWindow = (typeof WINDOWS)[number];
@@ -11,9 +13,10 @@ export const WINDOW_SECONDS: Record<DiagWindow, number> = {
   "24h": 86400,
 };
 
-/** The Diagnostics page's URL state: core's lines, or with `edge` that edge's. Follow is on unless `follow` is false. */
+/** The Diagnostics page's URL state: core's lines, or with `edge` that edge's (its `process`'s, picket-edge by default). Follow is on unless `follow` is false. */
 export interface DiagnosticsSearch {
   edge?: string;
+  process?: EdgeProcess;
   severity?: Severity;
   window?: DiagWindow;
   q?: string;
@@ -24,6 +27,7 @@ export function parseDiagnosticsSearch(s: Record<string, unknown>): DiagnosticsS
   const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
   return {
     edge: str(s.edge),
+    process: PROCESSES.find((v) => v === s.process),
     severity: SEVERITIES.find((v) => v === s.severity),
     window: WINDOWS.find((v) => v === s.window),
     q: str(s.q),
