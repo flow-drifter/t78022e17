@@ -388,7 +388,7 @@ impl Router {
                             crate::diag::cap(&e)
                         );
                         // Kept for the viewer as well, as any line that goes to stderr.
-                        to(fallback, note.as_bytes());
+                        to(fallback, &redacted(note.as_bytes()));
                         t.write_failed();
                     }
                 }

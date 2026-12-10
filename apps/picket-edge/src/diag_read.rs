@@ -10,8 +10,8 @@
 //!   isn't taking them) are also kept in memory, newest [`BUFFER_BYTES`] ([`BUFFER`]). A page
 //!   merges them with the files' lines by time.
 //! - **Order.** Each source gives its lines in the order they were written, newest first, and a
-//!   page merges the two by time. A clock stepped back (before it is synchronised) can put an
-//!   older time after a newer one within a source; the order written is kept.
+//!   page merges the two by time. A clock stepped back (before it is synchronised) can show a
+//!   line written later, with an older time, above an earlier one; the order written is kept.
 //! - **Cursors** hold a position in each: a sequence number in this run's buffer, and a file by
 //!   device and inode (rotation renames a file and keeps its inode) with a byte offset. A cursor
 //!   from an earlier run, or into a file retention deleted, says so ([`Gap`]).
