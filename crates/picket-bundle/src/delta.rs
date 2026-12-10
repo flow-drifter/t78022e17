@@ -1,13 +1,6 @@
 //! Codec 2 binary key and IP range deltas.
 
-#[cfg(feature = "delta-bench")]
-pub mod candidate;
 pub(crate) mod codec;
-
-#[cfg(feature = "delta-bench")]
-use std::io::{BufRead, BufReader, Read, Write};
-#[cfg(feature = "delta-bench")]
-use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,9 +11,6 @@ use crate::value::Value;
 /// Largest decompressed delta the reader accepts: room for [`MAX_OPS`] ops of ~100 bytes
 /// (README §2 "Bounded"; review round 1, B8).
 pub const MAX_DELTA_BYTES: u64 = 64 * 1024 * 1024;
-/// Longest line for historical JSON-lines controls.
-#[cfg(feature = "delta-bench")]
-pub const MAX_LINE: usize = 64 * 1024;
 /// Most ops in one delta: 512 Ki, the entries of a 16 MiB overlay at ~30 B each (the largest
 /// default `overlay_budget_mib`, edge.md §17). Core compacts before a delta would push an edge's
 /// overlays past its budget (bundles.md §5), so a longer delta is never needed; parsed, it costs at
@@ -38,12 +28,6 @@ pub enum DeltaError {
     OverAllowance(u64),
     #[error("delta is larger than {MAX_DELTA_BYTES} bytes decompressed")]
     TooLarge,
-    #[cfg(feature = "delta-bench")]
-    #[error("delta line {0} is too long")]
-    LineTooLong(usize),
-    #[cfg(feature = "delta-bench")]
-    #[error("delta line {line}: {source}")]
-    Json { line: usize, source: serde_json::Error },
     #[error("delta has no header")]
     NoHeader,
     #[error("delta op {0}: {1}")]
@@ -245,7 +229,7 @@ impl KeyOps {
         self.arena.len()
     }
 
-    #[cfg(any(test, feature = "delta-bench"))]
+    #[cfg(test)]
     pub(crate) fn push(&mut self, op: &KeyOp) -> Option<()> {
         let key = KeySpan::append(&mut self.arena, op.key())?;
         self.ops.push(match op {
@@ -275,77 +259,9 @@ pub fn valid_key(k: &[u8]) -> bool {
     !k.is_empty() && k.len() <= 253 && k.iter().all(|&b| (0x21..=0x7e).contains(&b))
 }
 
-#[cfg(feature = "delta-bench")]
-pub(crate) fn gzip(lines: &[Vec<u8>]) -> Vec<u8> {
-    let mut enc = flate2::GzBuilder::new().write(Vec::new(), flate2::Compression::default());
-    for l in lines {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "writing to in-memory Vec GzEncoder is infallible"
-        )]
-        let _ = enc.write_all(l);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "writing to in-memory Vec GzEncoder is infallible"
-        )]
-        let _ = enc.write_all(b"\n");
-    }
-    enc.finish().unwrap_or_default()
-}
-
-/// Reads the lines of a gzip JSON-lines file within the limits, calling `f(line_no, line)` (1-based)
-/// for each non-empty line.
-#[cfg(feature = "delta-bench")]
-pub(crate) fn read_lines(
-    input: DeltaInput<'_>,
-    mut f: impl FnMut(usize, &[u8]) -> Result<(), DeltaError>,
-) -> Result<(), DeltaError> {
-    let raw = input.raw()?;
-    let dec = flate2::bufread::GzDecoder::new(input.data);
-    let mut r = BufReader::new(dec.take(raw.saturating_add(1)));
-    let mut total = 0u64;
-    let mut line = Vec::new();
-    let mut n = 0usize;
-    loop {
-        line.clear();
-        let got = (&mut r)
-            .take(u64::try_from(MAX_LINE).unwrap_or(u64::MAX).saturating_add(1))
-            .read_until(b'\n', &mut line)?;
-        if got == 0 {
-            break;
-        }
-        n = n.saturating_add(1);
-        total = total.saturating_add(got as u64);
-        if total > raw {
-            return Err(DeltaError::TooLarge);
-        }
-        if line.last() == Some(&b'\n') {
-            line.pop();
-        } else if got > MAX_LINE {
-            return Err(DeltaError::LineTooLong(n));
-        }
-        if line.len() > MAX_LINE {
-            return Err(DeltaError::LineTooLong(n));
-        }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        f(n, &line)?;
-    }
-    if total != raw || !r.into_inner().into_inner().into_inner().is_empty() {
-        return Err(DeltaError::Header("gzip length"));
-    }
-    Ok(())
-}
-
-#[cfg(feature = "delta-bench")]
-fn json<'a, T: Deserialize<'a>>(line: usize, b: &'a [u8]) -> Result<T, DeltaError> {
-    serde_json::from_slice(b).map_err(|source| DeltaError::Json { line, source })
-}
-
 /// Writes a hot or cold delta as codec 2 and returns the exact decompressed length.
 pub fn write_key_delta(header: &DeltaHeader, ops: &[KeyOp]) -> Result<(Vec<u8>, u64), DeltaError> {
-    codec::write(header, ops, codec::Encoding::Front)
+    codec::write(header, ops)
 }
 
 /// Decodes a hot or cold delta and enforces any bounds supplied by its head.
@@ -357,21 +273,7 @@ pub fn read_key_delta(data: &[u8]) -> Result<KeyDelta, DeltaError> {
 /// ([`DeltaInput::within`]).
 pub fn read_key_input(input: DeltaInput<'_>) -> Result<KeyDelta, DeltaError> {
     let raw = input.raw()?;
-    codec::decode(input, raw, codec::Encoding::Front)
-}
-
-/// An address (IPv4 in the low 32 bits) as an `IpAddr`.
-#[cfg(feature = "delta-bench")]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "an IPv4 address is the low 32 bits"
-)]
-pub fn addr_ip(v4: bool, a: u128) -> IpAddr {
-    if v4 {
-        IpAddr::V4(std::net::Ipv4Addr::from(a as u32))
-    } else {
-        IpAddr::V6(std::net::Ipv6Addr::from(a))
-    }
+    codec::decode(input, raw)
 }
 
 /// Writes an IP delta as codec 2 (`PKTD\x02\x03`): upserts then deletes, each sorted and disjoint

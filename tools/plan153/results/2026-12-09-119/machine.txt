@@ -1,3 +1,0 @@
-harness_sha=f0f5d661a358939449b10ab466932c9f17f8ef32
-rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)
-uname=Linux 7.0.0-1020-azure x86_64

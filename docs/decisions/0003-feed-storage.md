@@ -135,8 +135,10 @@ what they leave open (last section).
 ## Results
 
 Every cell is the median of the workload's repeats. The tables with ranges are in
-`tools/storage-bench/results/<workload>.md`, every cross-workload table in
-`results/summary.md`, the raw runs in `results/<workload>/<layout>-<n>.json`. Runs per cell,
+`tools/storage-bench/results/<workload>.md` and the raw runs in
+`results/<workload>/<layout>-<n>.json`, both in git history at
+`15fde24e4ca3fa240399a6d4ca4b426e0e4cbd16`
+([summary](../benchmarks/storage-bench.md)). Runs per cell,
 and the workloads:
 
 | layout | `hagezi` | `scale-10` | `scale-50` | `scale-150` |

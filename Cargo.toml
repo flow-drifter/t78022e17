@@ -21,14 +21,9 @@ members = [
     "apps/picket-core",
     "apps/picket-provider-run",
 ]
-# Standalone measurement helpers used only as dev-dependencies by tools/plan153 harnesses.
-# Excluded explicitly so path dev-dependencies never pull them into default workspace membership
-# or root workspace lint checks.
 exclude = [
     # A downstream workspace of its own; picket-provider-run's tests run its reference modules.
     "fixtures/provider-workspace",
-    "tools/plan153/peak-alloc",
-    "tools/plan153/proc-cpu",
 ]
 
 [workspace.package]

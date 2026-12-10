@@ -11,4 +11,4 @@ made.
 | `rules/` | Filter lists, the AdGuard parity corpus and baseline, and recorded oracle tables | `picket-rules`'s parity and fixture tests, `picket-bundle`'s parity test, core's bundle tests and browser lists (see `rules/README.md`) |
 | `unifi/` | Synthetic and reconstructed UniFi iptables/ip6tables layouts and `ip -j addr` output | `picket-edge-helper`'s layout tests (`tests/fixtures.rs`, `src/iptables/layout.rs`) and `picket-edge`'s `tests/helperkit` |
 | `wire/` | Recorded DNS exchanges and client queries | `picket-wire`'s pipeline tests (`src/tests/fixtures.rs`) and allocation budgets (`tests/alloc_budget.rs`) |
-| `mountinfo-visibility.txt` | `/proc/<pid>/mountinfo` visibility vectors, so both readers of the mount tree agree on overmounts | `picket-edge-update`'s `hostinfo`, `picket-edge`'s `storage`, and `tools/plan153`'s bundle measurement |
+| `mountinfo-visibility.txt` | `/proc/<pid>/mountinfo` visibility vectors, so both readers of the mount tree agree on overmounts | `picket-edge-update`'s `hostinfo` and `picket-edge`'s `storage` |

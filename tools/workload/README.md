@@ -266,7 +266,7 @@ Skipped here, each for a reason outside this harness:
 
 ## Machine limits
 
-The committed runs used one Codex Cloud machine with Linux 6.18.57, four effective x86_64 CPUs
+The budget runs (`8559ef0`) used one Codex Cloud machine with Linux 6.18.57, four effective x86_64 CPUs
 (Intel Xeon Platinum 8573C) and 18,007 MiB RAM. Its cgroup v2 limits were
 `cpu.max = 400000 100000` and `memory.max = 17179869184` (16 GiB).
 
@@ -280,90 +280,16 @@ The committed runs used one Codex Cloud machine with Linux 6.18.57, four effecti
 - Under saturation the edge's 10,000-record log buffer can fill. `drain.edge_logs_dropped` and
   `drain.logged_ratio` record the resulting drops and logged fraction.
 
-## Committed baselines
+## Past baselines
 
-- [`4b93300` results](results/4b93300/) for the commit before the rework.
-- [`8559ef0` results](results/8559ef0/) for the rework's base.
-- [`78649da` results](results/78649da/) for the commit named in issue #203.
+[`docs/benchmarks/workload-baselines.md`](../../docs/benchmarks/workload-baselines.md) has the
+conclusions of past comparisons, and
+[`docs/benchmarks/core-memory-158.md`](../../docs/benchmarks/core-memory-158.md) those of the
+post-restart core memory campaign (#158). Their raw runs and the retired #158 harness are in git
+history at `15fde24e4ca3fa240399a6d4ca4b426e0e4cbd16`.
 
-Each directory contains five standard-profile repeats with zero contended phases, measured on
-the same machine. The harness was `picket-workload/2` at `005bad1`. Every build
-used rustc 1.100.0 with an empty `RUSTFLAGS`. The harness signed in using the UI API supported
-by each build and sent feeds through that build's manual file endpoint.
-
-The phase-boundary one-minute load averages across the retained runs ranged from 0.64 to 5.88.
-The highest phase-average foreign CPU rounded to 0.250 cores and met the 0.25-core limit.
-
-The initial batch ran `4b93300 → 8559ef0 → 78649da` in odd rounds and reversed the order in even
-rounds. Flagged repeats were rerun on the same machine with the same binaries and inputs.
-The accepted repeats started in the following order.
-
-```text
-8559ef0  4b93300  8559ef0  8559ef0  4b93300
-4b93300  8559ef0  78649da  78649da  4b93300
-78649da  78649da  4b93300  78649da  8559ef0
-```
-
-- Every judged metric for `4b93300` → `8559ef0` stayed within noise.
-  [Comparison](results/compare-4b93300-8559ef0.md)
-- `8559ef0` → `78649da` had 10 regressions and 14 improvements beyond noise.
-  [Comparison](results/compare-8559ef0-78649da.md)
-- In the move from `8559ef0` to `78649da`, effective import took 53.2 → 259 s,
-  incremental build took 296 → 3,140 ms, and ingest took 3,091 → 1,292 ms.
-  Core wrote 3,595 → 2,102 MiB and ended at 454 → 179 MiB on disk.
-  [Runner comparison](results/compare-codex-cloud-github-actions.md)
-
-To refresh the baselines, run `baseline.sh --repeat 5 4b93300 8559ef0 78649da` on a quiet
-machine and rerun any contended repeats. Use `picket-workload compare` for each adjacent pair.
-
-### Bundle publication after the feed-store rework (#210)
-
-Five quiet standard runs per build on a four-CPU AMD EPYC 9V45 runner measured effective
-import at 130.2 s on `78649da` and 31.6 s on `90a9a83`. Median churn build time fell from
-1,437 ms to 355 ms. Core wrote 137 and 136 MiB respectively during import.
-[Comparison](results/publication-210/compare-78649da-90a9a83.md) ·
-[Baseline runs](results/publication-210/78649da/) · [Fixed runs](results/publication-210/90a9a83/)
-
-### Provisional rework checkpoint and deferred campaign (#272)
-
-The recorded five standard and three fanout repeats per build at `78649da` and `8f60b8a9`
-used harness version 3. They are retained as a **provisional checkpoint**, with a known
-publication-attribution flaw: reading latest delivery status after all edges answered can
-associate an earlier answer with a later publication. The config/apply timings and derived
-comparisons are not accepted harness-v4 baseline evidence. The checkpoint reports and raw
-JSON retain their actual v3 identity; their numerical conclusions remain provisional.
-
-Harness `picket-workload/4` fixes that attribution, records evidence, rejects ambiguous or
-negative intervals, and leaves aggregate slowest-edge timing unavailable if an edge lacks
-attribution. It passed 27 unit tests, Clippy with warnings denied, a release build, baseline
-and current quick smokes, and a current three-edge fanout smoke with attribution/DNS audits.
-
-At the user's direction, the v4 workload campaign was stopped and deferred until the P1
-incremental-build fix #275 merges,
-because that fix will change build and churn times. **#272 remains open** for fresh standard
-(5 per build) and fanout (3 per build) runs with harness v4 after that fix lands. PR #274
-contains the harness changes, limited storage campaign and provisional v3 checkpoint; it
-does not complete that deferred workload campaign.
-
-[Provisional reports and limitations](results/8f60b8a/README.md) ·
-[Provisional standard comparison](results/8f60b8a/compare-78649da-8f60b8a.md) ·
-[Provisional fanout comparison](results/8f60b8a/fanout/compare-78649da-8f60b8a.md)
-
-### Post-restart core memory (#158)
-
-`measure-core-memory-158.yml` ran five standard and three fanout repeats per build, in ABBA
-order, on one GitHub-hosted `ubuntu-26.04` runner (4 × AMD EPYC 7763, 16 GiB, no cgroup
-limits), with a 30 s settled window after drain. From `e56249f` to `a31d8d9` the restarted
-core's `VmHWM` rose from 93.0 [92.6–94.6] to 118.2 [116.8–120.6] MiB (+27%), and its settled
-RSS rose by the same amount. RSS stays at the high-water mark through the window, so the
-increase persists. Of the +25.2 MiB of settled RSS, +21.0 MiB is anonymous (`anon_rw` +12.8,
-heap +9.9) and +3.6 MiB is `picket-core` text. The fanout profile, which doesn't restart core,
-rose by 7.3 MiB. Heaptrack shows the restarted core's heap steady at about 51 MiB through the
-window, but its allocation sites are hashed and only `a31d8d9` was profiled, so it doesn't
-name the code that holds the extra memory.
-[Report](results/core-memory-158/report.md) ·
-[Standard comparison](results/core-memory-158/standard/compare-e56249f-a31d8d9.md) ·
-[Fanout comparison](results/core-memory-158/fanout/compare-e56249f-a31d8d9.md)
+`results/` is ignored by git. Record a new campaign's conclusions in `docs/benchmarks/` and attach
+its raw output to the issue or CI run.
 
 ## Budgets
 

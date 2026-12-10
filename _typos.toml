@@ -17,8 +17,6 @@ extend-ignore-re = [
   "[A-Za-z0-9+/_-]{32,}={0,2}",
   # "ANDed" (cron day fields).
   "ANDed",
-  # Pinned feed revisions' file names: index and short commit SHA (tools/plan153).
-  "[0-9]{3}_[0-9a-f]{12}\\.txt",
   # e2fsprogs' mke2fs (machine metadata).
   "mke2fs",
 ]

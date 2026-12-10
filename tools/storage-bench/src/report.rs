@@ -808,16 +808,17 @@ mod tests {
         });
         assert_eq!(incomplete_reports(&[&prod_a, &prod_b]).len(), 2);
 
-        // Rejects committed legacy first-build-only report (no `status`, stopped at `settle`).
-        let legacy_partial_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("results/first-build-only/scale-150/sql-current-1.json");
-        assert!(
-            legacy_partial_path.is_file(),
-            "expected committed legacy first-build-only fixture at {}",
-            legacy_partial_path.display()
-        );
-        let legacy_partial: Value =
-            serde_json::from_slice(&std::fs::read(&legacy_partial_path).unwrap()).unwrap();
+        // Rejects a legacy first-build-only report (no `status`, stopped at `settle`).
+        let legacy_partial = json!({
+            "layout": "sql-current",
+            "revisions": ["small edit", "large churn", "small edit"],
+            "phases": [
+                {"name": "import", "elapsed_ms": 10},
+                {"name": "build-fresh", "elapsed_ms": 12},
+                {"name": "settle", "elapsed_ms": 5}
+            ],
+            "extra": {"feeds_after_import": {}}
+        });
         assert_eq!(
             incomplete_reports(&[&legacy_partial]).len(),
             1,

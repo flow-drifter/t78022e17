@@ -26,11 +26,6 @@ path = "tests/peak.rs"
 [features]
 # Test-only deterministic hash overrides.
 testkit = []
-delta-bench = []
-
-[[example]]
-name = "plan153_formats"
-test = true
 
 [dependencies]
 # rule semantics the compiled form must reproduce (rules.md §3–§6) and the compiler helpers
@@ -53,15 +48,10 @@ thiserror.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
-# Exercise collision hooks and the measurement decoder in ordinary bundle tests.
-picket-bundle = { path = ".", features = ["testkit", "delta-bench"] }
+# Exercise collision hooks in ordinary bundle tests.
+picket-bundle = { path = ".", features = ["testkit"] }
 allocation-counter.workspace = true
 # build-and-test.md §4: filter evaluation makes zero heap allocations (counting global allocator)
 stats_alloc.workspace = true
 # the golden timestamp tables of the chrono → jiff compatibility tests (README §2)
 picket-api = { workspace = true, features = ["testkit"] }
-
-# Linux clocks, page-cache advice, and Btrfs fd identity for the standalone measurement harness.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { workspace = true, features = ["param", "time"] }
-plan153-proc-cpu = { path = "../../tools/plan153/proc-cpu" }
