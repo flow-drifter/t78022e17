@@ -80,6 +80,7 @@ fn upsert(
     provider: &str,
     version: Option<&str>,
     blake3: Option<&str>,
+    now: &str,
 ) -> rusqlite::Result<String> {
     let id = picket_api::ids::new_id64();
     tx.execute(
@@ -88,7 +89,7 @@ fn upsert(
          ON CONFLICT(edge_id, kind, provider) DO UPDATE SET request_id = excluded.request_id,
             version = excluded.version, blake3 = excluded.blake3, requested_at = excluded.requested_at,
             downgrade_from = NULL, retired_at = NULL, retired_reason = NULL",
-        params![edge, kind, provider, id, version, blake3, crate::util::now_ts()],
+        params![edge, kind, provider, id, version, blake3, now],
     )?;
     Ok(id)
 }
@@ -119,6 +120,7 @@ pub async fn flush(state: &AppState, edge: &str, provider: Option<String>) -> Co
         }
     }
     let edge_s = edge.to_string();
+    let clock = state.clock.clone();
     let id = state
         .db
         .write(move |c| {
@@ -127,8 +129,8 @@ pub async fn flush(state: &AppState, edge: &str, provider: Option<String>) -> Co
                 return Err(CoreError::NotFound(format!("no edge {edge_s:?}")));
             }
             let id = match provider.as_deref() {
-                None => upsert(&tx, &edge_s, kind::FLUSH_DNS, "", None, None)?,
-                Some(p) => upsert(&tx, &edge_s, kind::FLUSH_LOOKUPS, p, None, None)?,
+                None => upsert(&tx, &edge_s, kind::FLUSH_DNS, "", None, None, &clock.now_ts())?,
+                Some(p) => upsert(&tx, &edge_s, kind::FLUSH_LOOKUPS, p, None, None, &clock.now_ts())?,
             };
             tx.commit()?;
             Ok::<_, CoreError>(id)
@@ -189,6 +191,7 @@ pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreR
         .ok_or_else(|| CoreError::Conflict(format!("core has no {arch} release to offer")))?;
     let edge_s = edge.to_string();
     let version = offer.version.clone();
+    let clock = state.clock.clone();
     let id = state
         .db
         .write(move |c| {
@@ -196,7 +199,7 @@ pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreR
             if !edge_exists(&tx, &edge_s)? {
                 return Err(CoreError::NotFound(format!("no edge {edge_s:?}")));
             }
-            let id = upsert(&tx, &edge_s, kind::INSTALL_NOW, "", Some(&version), Some(&blake3))?;
+            let id = upsert(&tx, &edge_s, kind::INSTALL_NOW, "", Some(&version), Some(&blake3), &clock.now_ts())?;
             tx.execute(
                 "UPDATE edge_requests SET downgrade_from = ?3 WHERE edge_id = ?1 AND kind = ?2 AND provider = ''",
                 params![edge_s, kind::INSTALL_NOW, downgrade_from],
@@ -220,7 +223,7 @@ pub(crate) fn revoke_list(c: &rusqlite::Connection, edge: &str) -> rusqlite::Res
 
 /// Gives the revoke list a new id when the allows it holds changed (api.md §4: a new id
 /// whenever it changes). Call inside the transaction that changed `temp_allows`.
-pub fn refresh_revoke_list(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<bool> {
+pub fn refresh_revoke_list(tx: &Transaction<'_>, edge: &str, now: &str) -> rusqlite::Result<bool> {
     let listed = revoke_list(tx, edge)?;
     let fingerprint = picket_api::ids::object_id(listed.join("\n").as_bytes());
     // `blake3` of the row keeps the list's content hash, so an unchanged list keeps its id.
@@ -235,7 +238,7 @@ pub fn refresh_revoke_list(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result
         Some(Some(h)) if h == fingerprint => Ok(false),
         None if listed.is_empty() => Ok(false),
         _ => {
-            upsert(tx, edge, kind::REVOKED_ALLOWS, "", None, Some(&fingerprint))?;
+            upsert(tx, edge, kind::REVOKED_ALLOWS, "", None, Some(&fingerprint), now)?;
             Ok(true)
         }
     }
@@ -250,6 +253,7 @@ pub async fn revoke_allow(state: &AppState, edge: &str, allow_id: &str) -> CoreR
     }
     let (edge_s, allow) = (edge.to_string(), allow_id.to_string());
     let coalesced = state.events.coalesced().clone();
+    let clock = state.clock.clone();
     let id = state
         .db
         .write(move |c| {
@@ -267,7 +271,7 @@ pub async fn revoke_allow(state: &AppState, edge: &str, allow_id: &str) -> CoreR
             if let Some(Some(_)) = ended {
                 return Err(CoreError::Conflict("that allow has already ended".into()));
             }
-            let now = crate::util::now_ts();
+            let now = clock.now_ts();
             tx.execute(
                 "INSERT INTO temp_allows(edge_id, allow_id, revoke_requested_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(edge_id, allow_id) DO UPDATE SET revoke_requested_at = excluded.revoke_requested_at,
@@ -276,7 +280,7 @@ pub async fn revoke_allow(state: &AppState, edge: &str, allow_id: &str) -> CoreR
             )?;
             // A grant of that id (A-26) keeps the revoke itself: this row goes with retention.
             crate::edges::grants::revoked(&tx, &edge_s, &allow, &now)?;
-            refresh_revoke_list(&tx, &edge_s)?;
+            refresh_revoke_list(&tx, &edge_s, &now)?;
             let count: usize = tx.query_row(
                 "SELECT count(*) FROM temp_allows WHERE edge_id = ?1
                    AND revoke_requested_at IS NOT NULL AND ended_at IS NULL AND revoke_acked_at IS NULL",
@@ -313,7 +317,12 @@ pub struct Acked {
 /// Acknowledgements in a hello or heartbeat (`applied.revoked_allows`): when the edge applied
 /// the current revoke list's id, every allow on it is acknowledged and leaves the list, which
 /// then gets a new id.
-pub fn ack_revoke_list(tx: &Transaction<'_>, edge: &str, applied: Option<&str>) -> rusqlite::Result<Acked> {
+pub fn ack_revoke_list(
+    tx: &Transaction<'_>,
+    edge: &str,
+    applied: Option<&str>,
+    now: &str,
+) -> rusqlite::Result<Acked> {
     let Some(applied) = applied else {
         return Ok(Acked::default());
     };
@@ -331,13 +340,13 @@ pub fn ack_revoke_list(tx: &Transaction<'_>, edge: &str, applied: Option<&str>) 
     let n = tx.execute(
         "UPDATE temp_allows SET revoke_acked_at = ?2 WHERE edge_id = ?1 AND revoke_requested_at IS NOT NULL
            AND ended_at IS NULL AND revoke_acked_at IS NULL",
-        params![edge, crate::util::now_ts()],
+        params![edge, now],
     )?;
     if n == 0 {
         return Ok(Acked::default());
     }
     Ok(Acked {
-        changed: refresh_revoke_list(tx, edge)?,
+        changed: refresh_revoke_list(tx, edge, now)?,
         allows: n,
     })
 }

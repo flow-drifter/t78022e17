@@ -169,7 +169,14 @@ async fn run(state: SharedState, peer: EdgePeer, socket: WebSocket) -> anyhow::R
     // its hello gets no session (and so can't replace the edge's real one). README §2, Bounded:
     // each hello starts a session (a boot, a transaction); the edge's registered key gets a
     // capped rate of them (taken only once the key is checked), and retries with its backoff.
-    let mut handle = match hub.register(&reg.id, &reg.fingerprint, confirmed.as_ref(), peer.addr, &boot) {
+    let mut handle = match hub.register(
+        &reg.id,
+        &reg.fingerprint,
+        confirmed.as_ref(),
+        peer.addr,
+        &boot,
+        state.clock.now(),
+    ) {
         Ok(h) => h,
         Err(Refused::NotRegistered) => {
             close(&mut sink, 1008, "this key is no longer registered").await;
@@ -235,7 +242,7 @@ async fn session(
         core_version: picket_api::release_version().to_string(),
         edge_id: reg.id.clone(),
         edge_name: reg.name.clone(),
-        server_time: jiff::Timestamp::now(),
+        server_time: state.clock.now(),
     });
     send_json(sink, &welcome).await?;
     tracing::info!(edge = %reg.id, addr = %peer.addr, "edge session up");

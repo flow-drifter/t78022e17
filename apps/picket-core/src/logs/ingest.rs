@@ -72,6 +72,7 @@ use tokio::sync::{Semaphore, watch};
 use super::decode::{self, Batch, BatchError, DropReason, Record};
 use super::writer::{EventRow, LogWriter, StoreError, StoreJob};
 use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
+use crate::clock::Clock;
 use crate::edges::hub::{Hub, UpdateRecord};
 use crate::state::AppState;
 
@@ -1214,6 +1215,7 @@ pub struct OthersCtx {
     key: String,
     name: String,
     alerts: Alerts,
+    clock: Arc<Clock>,
     hub: Arc<Hub>,
     /// Where the UI's coalesced notes wait (`web::events`).
     coalesced: Arc<crate::web::events::Coalesced>,
@@ -1266,6 +1268,7 @@ impl OthersCtx {
             key: key.to_string(),
             name: state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_string()),
             alerts: state.alerts.clone(),
+            clock: state.clock.clone(),
             hub: state.edges.hub.clone(),
             coalesced: state.events.coalesced().clone(),
             listeners,
@@ -1660,7 +1663,7 @@ fn store_one(
                     )?;
                     // A grant core asked for (A-26): made, so its edge's object stops listing it.
                     if a.action == AllowAction::Created
-                        && crate::edges::grants::logged(tx, edge, &a.allow_id)?
+                        && crate::edges::grants::logged(tx, edge, &a.allow_id, &ctx.clock.now_ts())?
                     {
                         fx.revoke_list_changed = true;
                     }
@@ -1674,7 +1677,7 @@ fn store_one(
                         params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, expires, ts],
                     )?;
                     // The edge's log shows the allow ended: it leaves the revoke list (api.md §4).
-                    if crate::edges::requests::refresh_revoke_list(tx, edge)? {
+                    if crate::edges::requests::refresh_revoke_list(tx, edge, &ctx.clock.now_ts())? {
                         fx.revoke_list_changed = true;
                     }
                 }
@@ -1726,7 +1729,7 @@ fn repair_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) ->
     if fx.repairs == 0 {
         return Ok(());
     }
-    let now = Timestamp::now();
+    let now = ctx.clock.now();
     let hour_ago = crate::util::ts(&(now - jiff::SignedDuration::from_hours(1)));
     let n: i64 = tx.query_row(
         "SELECT count(*) FROM edge_events WHERE edge_id = ?1 AND kind = 'rules_repaired' AND at >= ?2",

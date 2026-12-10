@@ -173,6 +173,7 @@ async fn shared_matcher_and_compiled_edge_policy_agree() {
             None,
             "127.0.0.1:12345".parse().unwrap(),
             "preview-test",
+            c.state.clock.now(),
         )
         .unwrap();
     c.state.edges.hub.update_live(&edge.id, |live| {

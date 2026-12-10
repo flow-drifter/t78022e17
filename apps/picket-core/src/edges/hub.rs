@@ -785,6 +785,7 @@ impl Hub {
         confirmed: Option<&RegistryGeneration>,
         addr: SocketAddr,
         boot: &str,
+        now: Timestamp,
     ) -> Result<SessionHandle, Refused> {
         let mut sessions = self.sessions.lock().map_err(|_| Refused::NotRegistered)?;
         {
@@ -812,7 +813,7 @@ impl Hub {
             id,
             fingerprint: fingerprint.to_string(),
             addr,
-            since: Timestamp::now(),
+            since: now,
             boot: boot.to_string(),
             changed: tx,
             close: close.clone(),
@@ -1136,10 +1137,18 @@ mod tests {
             ("e4", "SHA256:e4"),
         ]))
         .unwrap();
-        let rotated = hub.register("e1", "SHA256:e1", None, addr(), "b1").unwrap();
-        let unread = hub.register("e2", "SHA256:e2", None, addr(), "b1").unwrap();
-        let deleted = hub.register("e3", "SHA256:e3", None, addr(), "b1").unwrap();
-        let unread_rotated = hub.register("e4", "SHA256:e4", None, addr(), "b1").unwrap();
+        let rotated = hub
+            .register("e1", "SHA256:e1", None, addr(), "b1", Timestamp::now())
+            .unwrap();
+        let unread = hub
+            .register("e2", "SHA256:e2", None, addr(), "b1", Timestamp::now())
+            .unwrap();
+        let deleted = hub
+            .register("e3", "SHA256:e3", None, addr(), "b1", Timestamp::now())
+            .unwrap();
+        let unread_rotated = hub
+            .register("e4", "SHA256:e4", None, addr(), "b1", Timestamp::now())
+            .unwrap();
         let c = edges(&[("e1", "SHA256:e1-new")]);
         c.execute("INSERT INTO edges VALUES ('e2', NULL, 'SHA256:e2')", [])
             .unwrap();
@@ -1197,18 +1206,19 @@ mod tests {
         // registers after it, before it takes a token; only a key the database confirmed since
         // registers.
         assert_eq!(
-            hub.register("e1", "SHA256:old", None, addr(), "b1").err(),
+            hub.register("e1", "SHA256:old", None, addr(), "b1", Timestamp::now())
+                .err(),
             Some(Refused::NotRegistered)
         );
         assert_eq!(
-            hub.register("e1", "SHA256:old", Some(&before), addr(), "b1")
+            hub.register("e1", "SHA256:old", Some(&before), addr(), "b1", Timestamp::now())
                 .err(),
             Some(Refused::NotRegistered),
             "confirmed by a read from before the mark"
         );
         let since = hub.registry_generation();
         assert!(
-            hub.register("e1", "SHA256:old", Some(&since), addr(), "b2")
+            hub.register("e1", "SHA256:old", Some(&since), addr(), "b2", Timestamp::now())
                 .is_ok()
         );
         hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
@@ -1223,19 +1233,26 @@ mod tests {
         let hub = Hub::new();
         hub.refresh_registry(&edges(&[("e1", "SHA256:old"), ("e2", "SHA256:e2")]))
             .unwrap();
-        let before = hub.register("e1", "SHA256:old", None, addr(), "b1").unwrap();
+        let before = hub
+            .register("e1", "SHA256:old", None, addr(), "b1", Timestamp::now())
+            .unwrap();
         hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
         assert!(before.close.is_cancelled());
         assert_eq!(
-            hub.register("e1", "SHA256:old", None, addr(), "b1").err(),
+            hub.register("e1", "SHA256:old", None, addr(), "b1", Timestamp::now())
+                .err(),
             Some(Refused::NotRegistered)
         );
         assert_eq!(
-            hub.register("e2", "SHA256:e2", None, addr(), "b1").err(),
+            hub.register("e2", "SHA256:e2", None, addr(), "b1", Timestamp::now())
+                .err(),
             Some(Refused::NotRegistered),
             "deleted"
         );
-        assert!(hub.register("e1", "SHA256:new", None, addr(), "b2").is_ok());
+        assert!(
+            hub.register("e1", "SHA256:new", None, addr(), "b2", Timestamp::now())
+                .is_ok()
+        );
     }
 
     #[test]

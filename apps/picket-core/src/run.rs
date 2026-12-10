@@ -285,7 +285,7 @@ async fn open_after_recovery(
     }
 
     let events = UiEvents::new();
-    let alerts = Alerts::new(db.clone(), events.clone());
+    let alerts = Alerts::new(db.clone(), events.clone(), clock.clone());
     let log_writer = crate::logs::writer::LogWriter::start(crate::logs::LogStore::new(data_dir))
         .map_err(|e| failed(format!("cannot start the log writer: {e:#}")))?;
     // The feed stores (docs/decisions/0003-feed-storage.md, Start-up): a view per store from its
@@ -344,7 +344,7 @@ async fn open_after_recovery(
                     failed("the data directory's lock went before the state was built".into())
                 })?,
             ),
-            edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone()),
+            edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone(), &clock),
             logs: Arc::new(crate::logs::Ingest::new(log_writer)),
             analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
             metrics: Arc::new(crate::metrics::Metrics::default()),
