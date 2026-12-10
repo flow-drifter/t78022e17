@@ -258,6 +258,26 @@ describe("what a refresh reads (usePagedList)", () => {
     await waitFor(() => expect(rows(list.result.current.data)).toEqual(["5", "4"]), T);
   });
 
+  it("with one page loaded, reads past pages without a row to the newest rows, and keeps the loaded ones still in the window when it finds none", async () => {
+    const core = coreList([]);
+    let pages: Record<string, P> = { top: page(["2", "1"], "after-1") };
+    let min = 1;
+    const fetchPage = (cursor = "top") => Promise.resolve(pages[cursor] ?? page([], `${cursor}+`));
+    const list = core.mount({ fetchPage, keep: () => (r) => Number(r.id) >= min });
+    const refresh = async () => (await act(() => list.result.current.refetch())).data?.pages;
+    await waitFor(() => expect(rows(list.result.current.data)).toEqual(["2", "1"]), T);
+    pages = {};
+    expect(await refresh()).toEqual([page(["2", "1"], "after-1")]);
+    min = 2;
+    expect(await refresh()).toEqual([page(["2"], null)]);
+    pages = { "top+": page(["4", "3"], "after-3") };
+    expect(await refresh()).toEqual([page(["4", "3"], "after-3")]);
+    // None of the loaded rows is left in the window: there is nothing to keep, or to read on for.
+    pages = {};
+    min = 9;
+    expect(await refresh()).toEqual([page([], "top+")]);
+  });
+
   it.each([
     ["a reconnect", (c: ReturnType<typeof coreList>) => act(() => resync(c.qc))],
     [

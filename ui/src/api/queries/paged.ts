@@ -94,6 +94,29 @@ async function readNewest<P extends ListPage>(
   return newest;
 }
 
+/**
+ * Reads a list's one loaded page (`loaded`) again. A sparse search of an edge's log can answer
+ * without any row but with more after it: the pages after it are then read too, up to
+ * NEWEST_PAGES_MAX in all, and the first with rows is the list's page. If none has any, `loaded`
+ * stays, with what they say of missing lines.
+ */
+async function readOnlyPage<P extends ListPage>(
+  loaded: P | undefined,
+  fetchPage: (cursor: string | undefined, signal: AbortSignal) => Promise<P>,
+  signal: AbortSignal,
+): Promise<P> {
+  let page = await fetchPage(undefined, signal);
+  if (!loaded?.items.length) return page;
+  let gap = page.gap;
+  const moreAfterNone = () => page.items.length === 0 && page.next_cursor != null;
+  for (let read = 1; read < NEWEST_PAGES_MAX && moreAfterNone(); read++) {
+    page = await fetchPage(page.next_cursor ?? undefined, signal);
+    gap ??= page.gap;
+  }
+  const only = moreAfterNone() ? loaded : page;
+  return gap == null ? only : { ...only, gap: only.gap ?? gap };
+}
+
 /** The paged lists on screen, and how each is told that rows were added. */
 const mounted = new Set<{ qc: QueryClient; hash: string; onRowsAdded: () => void }>();
 
@@ -122,11 +145,11 @@ export const isPagedList = (q: { meta?: Record<string, unknown> }) => q.meta?.pa
 /**
  * A list read a page at a time with "Load more", newest rows first, that refreshes by itself: on
  * focus while stale, with `interval` by polling, and on events that add rows (`refreshPagedLists`).
- * With one page loaded that is TanStack's refetch. With more, only the newest rows are read and
- * joined to the loaded ones (`withNewest`), since a refetch reads every loaded page, one request
- * each; a reconnect, a return to the page once stale, and Retry do refetch them all, so changes
- * missed anywhere in the list show. The newest rows read join only the data they were read for: if
- * the list changed or another read started meanwhile, they are dropped.
+ * With one page loaded that is TanStack's refetch (`readOnlyPage`). With more, only the newest rows
+ * are read and joined to the loaded ones (`withNewest`), since a refetch reads every loaded page,
+ * one request each; a reconnect, a return to the page once stale, and Retry do refetch them all, so
+ * changes missed anywhere in the list show. The newest rows read join only the data they were read
+ * for: if the list changed or another read started meanwhile, they are dropped.
  */
 export function usePagedList<P extends ListPage>({
   queryKey,
@@ -147,7 +170,13 @@ export function usePagedList<P extends ListPage>({
   const prunes = keep !== undefined;
   const q = useInfiniteQuery({
     queryKey,
-    queryFn: ({ pageParam, signal }) => fetchPage(pageParam, signal),
+    queryFn: ({ pageParam, signal }) => {
+      const data = qc.getQueryData<ListData<P>>(queryKey);
+      if (pageParam !== undefined || data?.pages.length !== 1) return fetchPage(pageParam, signal);
+      const inWindow = keep?.();
+      const [loaded] = (inWindow ? pruned(data, inWindow) : data).pages;
+      return readOnlyPage(loaded, fetchPage, signal);
+    },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (p) => p.next_cursor ?? undefined,
     refetchOnWindowFocus: (query) => !hasOlderRows(query, prunes),

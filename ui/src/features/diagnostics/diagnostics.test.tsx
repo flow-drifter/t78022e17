@@ -299,3 +299,34 @@ it("keeps a sparse search's match while Follow reads only empty pages, and clear
   expect(await screen.findByText("No lines match")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Load older" })).toBeNull();
 });
+
+it.each(["", "&window=1h"])("with one page loaded (%s), keeps a sparse search's match while Follow reads only empty pages, and clears it once the log ends without one", async (filter) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  // The match is on the first page until `far`, then further back than Follow reads.
+  let state: "near" | "far" | "gone" = "near";
+  const { calls } = mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    {
+      path: "/diagnostics/edges/e2",
+      body: (c: Call) => {
+        const n = Number(c.query.get("cursor")?.slice(1) ?? 0);
+        if (state === "near") return { items: [{ ...edgeLine(1), at: new Date().toISOString() }], next_cursor: "e90", gap: null };
+        return { items: [], next_cursor: state === "gone" ? null : `e${n + 1}`, gap: state === "far" && n === 0 ? "dropped" : null };
+      },
+    },
+  ]);
+  const reads = () => calls.filter((c) => c.path === "/diagnostics/edges/e2").map((c) => c.query.get("cursor"));
+  renderApp(`/system/diagnostics?edge=e2&q=rare${filter}`);
+  expect(await screen.findByRole("list", { name: "Diagnostic lines" })).toBeInTheDocument();
+  state = "far";
+  const before = reads().length;
+  await followRefresh();
+  // The edge's buffer overflowed since the match was loaded: that shows beside it.
+  expect(await screen.findByText(/Older lines were dropped: the edge keeps/)).toBeInTheDocument();
+  expect(reads().slice(before, before + NEWEST_PAGES_MAX)).toEqual([null, "e1", "e2", "e3", "e4"]);
+  expect(edgeLines()).toHaveLength(1);
+  state = "gone";
+  await followRefresh();
+  expect(await screen.findByText("No lines match")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Load older" })).toBeNull();
+});
