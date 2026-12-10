@@ -11537,6 +11537,42 @@
         },
         "type": "object"
       },
+      "MispFeedExport": {
+        "description": "A MISP warninglist feed's file export: the warninglist (name, type, list), the feed's settings as picket_feed, and each entry's first-seen date in picket_first_seen.",
+        "properties": {
+          "list": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "picket_feed": {
+            "$ref": "#/components/schemas/ExportSettings"
+          },
+          "picket_first_seen": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Each entry of list to the time it was first seen.",
+            "type": "object"
+          },
+          "type": {
+            "description": "The feed's MISP type (hostname when it has none).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type",
+          "picket_feed",
+          "list",
+          "picket_first_seen"
+        ],
+        "type": "object"
+      },
       "Mode": {
         "oneOf": [
           {
@@ -27668,7 +27704,23 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/FeedExport"
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/FeedExport"
+                        },
+                        {
+                          "required": [
+                            "picket_feed_export"
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "$ref": "#/components/schemas/MispFeedExport"
+                    }
+                  ]
                 }
               },
               "text/plain": {
