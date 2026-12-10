@@ -66,7 +66,7 @@ const MAX_BACKFILL_HOURS: usize = 24 * 90;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EvidenceRule {
     /// Records whose query name is this name or under it (the registrable domain, or the full
-    /// name for a name with none).
+    /// name for a name with none). The root, `.`, means its own records only.
     pub domain: String,
     /// Only this device (`category_blocked` keys on (device, domain)): the record's `device`,
     /// else its client address.
@@ -88,9 +88,13 @@ pub struct EvidenceRule {
     pub ips: Vec<String>,
 }
 
-/// True when log-text `name` is `domain` or under it.
+/// True when log-text `name` is `domain` or under it. The root, `.`, holds only its own name
+/// (spelled `.` or empty), and an empty `domain` none.
 pub fn under(name: &str, domain: &str) -> bool {
     let n = name.trim_end_matches('.');
+    if domain == "." {
+        return n.is_empty();
+    }
     let d = domain.trim_end_matches('.');
     !d.is_empty()
         && (n.eq_ignore_ascii_case(d)
@@ -110,8 +114,12 @@ fn ip_text(ip: &std::net::IpAddr) -> String {
 }
 
 impl EvidenceRule {
-    /// The rule's lookup domain (`alert_evidence_rules.domain`): lowercase, without a final dot.
+    /// The rule's lookup domain (`alert_evidence_rules.domain`): lowercase, without a final dot,
+    /// the root as `.`.
     pub fn lookup_domain(&self) -> String {
+        if self.domain == "." {
+            return self.domain.clone();
+        }
         self.domain.trim_end_matches('.').to_ascii_lowercase()
     }
 
@@ -773,15 +781,18 @@ pub async fn backfill_step(state: &AppState, alert_id: i64) -> anyhow::Result<St
                 } else {
                     // The name filter first, then the page: every matching record is read.
                     let d = r2.lookup_domain();
-                    let like = format!(
-                        "%.{}",
-                        d.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-                    );
+                    let (name, like) = if d == "." {
+                        // The root's two spellings.
+                        (String::new(), d)
+                    } else {
+                        let under = d.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+                        (d, format!("%.{under}"))
+                    };
                     let recs = super::record::load(
                         &p,
                         "WHERE e.rowid > ?1 AND e.rowid <= ?2 AND (e.qname = ?3 OR e.qname LIKE ?4 ESCAPE '\\')
                          ORDER BY e.rowid LIMIT ?5",
-                        &[&done, &last, &d, &like, &BACKFILL_STEP],
+                        &[&done, &last, &name, &like, &BACKFILL_STEP],
                     )?;
                     let next = if crate::util::sat_i64(recs.len()) >= BACKFILL_STEP {
                         recs.last().map_or(last, |r| r.rowid)
@@ -994,9 +1005,13 @@ fn hook_deletes(state: &AppState) {
         .on_evidence_deleted(Arc::new(move || an.capture.forget_count()));
 }
 
-/// The suffixes of log-text `name` at label boundaries, the name first (lowercase).
+/// The suffixes of log-text `name` at label boundaries, the name first (lowercase): `.` for the
+/// root itself, which no other name lists.
 fn suffixes(name: &str) -> Vec<String> {
     let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty() {
+        return vec![".".into()];
+    }
     let mut out = Vec::new();
     let mut s = name.as_str();
     loop {
@@ -1241,6 +1256,14 @@ mod tests {
         assert!(!under("badexample.com", "example.com"));
         assert!(!under("example.com.evil", "example.com"));
         assert!(!under("x", ""));
+        assert!(!under("", ""));
+        // The root: both its spellings, and no other name.
+        assert!(under("", "."));
+        assert!(under(".", "."));
+        assert!(!under("example.com", "."));
+        assert!(!under("", "example.com"));
+        assert_eq!(suffixes("."), vec!["."]);
+        assert_eq!(suffixes(""), vec!["."]);
     }
 
     #[test]

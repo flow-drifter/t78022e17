@@ -5036,7 +5036,7 @@ export interface components {
             device?: string | null;
             /**
              * @description Records whose query name is this name or under it (the registrable domain, or the full
-             *     name for a name with none).
+             *     name for a name with none). The root, `.`, means its own records only.
              */
             domain: string;
             /** @description Also records whose answer holds one of these addresses. */
