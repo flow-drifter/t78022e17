@@ -154,7 +154,14 @@ fn iptables_text_and_everything_on_it() {
                 let _ = layout::place(&t, platform, "br0");
             }
             for f in [Family::V4, Family::V6] {
-                let _ = redirect_present(&t, f, &["br0".to_string(), "br10".to_string()], 5335, &addrs);
+                let _ = redirect_present(
+                    &t,
+                    f,
+                    &["br0".to_string(), "br10".to_string()],
+                    5335,
+                    None,
+                    &addrs,
+                );
             }
         }
     }

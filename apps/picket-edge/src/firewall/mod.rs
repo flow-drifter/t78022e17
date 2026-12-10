@@ -223,17 +223,20 @@ fn parse_nets(v: &[String]) -> Vec<IpNet> {
 impl View {
     pub fn of(cfg: &EdgeConfig) -> View {
         let redirect = cfg.unifi.redirect.as_ref().map(|r| {
-            // The `dns` listener covering the redirect interfaces gives the port (edge-firewall.md §4).
-            let port = cfg
+            // The `dns` listener covering the redirect interfaces gives the port, and the address
+            // when it binds a specific one.
+            let bind = cfg
                 .listeners
                 .iter()
                 .filter(|l| l.proto == ListenerProto::Dns)
                 .filter(|l| l.interfaces.is_empty() || r.interfaces.iter().all(|i| l.interfaces.contains(i)))
-                .find_map(|l| l.bind.parse::<std::net::SocketAddr>().ok().map(|a| a.port()))
-                .unwrap_or(53);
+                .find_map(|l| l.bind.parse::<std::net::SocketAddr>().ok());
             RedirectCheck {
                 interfaces: r.interfaces.clone(),
-                port,
+                port: bind.map_or(53, |a| a.port()),
+                addr: bind
+                    .map(|a| a.ip().to_canonical())
+                    .filter(|ip| !picket_api::is_unspecified(*ip)),
                 ipv6: r.ipv6,
             }
         });
@@ -4979,6 +4982,23 @@ mod tests {
             "firewall": {"interfaces": [{"name": "br0", "mode": "enforce"}], "ack_wait_ms": ack_wait_ms},
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn redirect_check_names_a_specific_listener_address() {
+        let view = |bind: &str| {
+            let c: EdgeConfig = serde_json::from_value(serde_json::json!({
+                "listeners": [{"id": "d", "proto": "dns", "bind": bind, "interfaces": ["br0"]}],
+                "unifi": {"redirect": {"interfaces": ["br0"]}},
+            }))
+            .unwrap();
+            View::of(&c).apply.redirect.unwrap()
+        };
+        let r = view("10.20.1.1:5335");
+        assert_eq!((r.port, r.addr), (5335, Some("10.20.1.1".parse().unwrap())));
+        let r = view("[::]:5335");
+        assert_eq!((r.port, r.addr), (5335, None));
+        assert_eq!(view("0.0.0.0:53").addr, None);
     }
 
     async fn ensure(c: &FwClient, fw: &ProfileFirewall, dst: &str, ttl: u32) -> FwOutcome {

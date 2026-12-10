@@ -125,6 +125,10 @@ pub struct RedirectCheck {
     pub interfaces: Vec<String>,
     /// The `dns` listener's port the redirect must target.
     pub port: u16,
+    /// The listener's address when it binds a specific one: the only address the redirect may
+    /// target. `None` for a wildcard bind (any of the gateway's own addresses).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addr: Option<IpAddr>,
     pub ipv6: bool,
 }
 

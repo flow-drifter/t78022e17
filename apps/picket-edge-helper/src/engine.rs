@@ -679,7 +679,7 @@ impl<B: Backend> Engine<B> {
         tables
             .iter()
             .filter(|(f, _)| *f == Family::V4 || r.ipv6)
-            .map(|(f, t)| (*f, !redirect_present(t, *f, &r.interfaces, r.port, addrs)))
+            .map(|(f, t)| (*f, !redirect_present(t, *f, &r.interfaces, r.port, r.addr, addrs)))
             .collect()
     }
 
