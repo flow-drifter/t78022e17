@@ -11,6 +11,8 @@
 //!   on the SSD, so UniFi can unmount it. A write that fails goes to stderr, says once why, and asks
 //!   for an SSD re-check; the file is tried again with the next line. While lines that should
 //!   reach the SSD go to stderr, the target holds `diag_off_ssd` ([`Target::off_ssd`]).
+//! - An append that fails part-way can leave the start of a line at the end of `edge.log`. The next
+//!   line written there starts on a line of its own, so it's never read as part of that one.
 //! - `logs/` must be a real directory (not a symlink, which could lead off the SSD) owned by the
 //!   service's user. A line that would take the SSD below its free-space floor (the spool's rule,
 //!   [`crate::storage::ssd_space`]) deletes the oldest rotated files first, else goes to stderr.
@@ -484,6 +486,9 @@ impl FileLog {
             self.pruned = true;
             self.prune(dir, now, synced);
         }
+        if ends_mid_line(&f)? {
+            rec.insert(0, b'\n');
+        }
         // What the append can allocate: its bytes in whole blocks, plus the block it may start in.
         let need = u64::try_from(rec.len())
             .unwrap_or(u64::MAX)
@@ -689,6 +694,16 @@ fn check_owner_mode(m: &fs::Metadata, what: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether the file's last line has no newline: an append that failed part-way left it.
+fn ends_mid_line(f: &File) -> io::Result<bool> {
+    let Some(last) = f.metadata()?.len().checked_sub(1) else {
+        return Ok(false);
+    };
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, last)?;
+    Ok(b != *b"\n")
+}
+
 /// The time stamped on the file's first line.
 fn first_stamp(f: &File) -> Option<Timestamp> {
     let mut b = [0u8; 40];
@@ -724,8 +739,17 @@ pub(crate) fn rotated(dir: &Path) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)
 /// The `edge.log.<n>` files, lowest first; with `own_only`, just the service's own. Any listing
 /// error fails it: a partial list could pick a rotation number that's taken.
 fn numbered(dir: &Path, own_only: bool) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)>> {
+    numbered_in(fs::read_dir(dir)?, own_only)
+}
+
+/// [`numbered`], from a directory's entries. One deleted since it was listed is left out: a reader
+/// lists the files while the writer's retention deletes them.
+fn numbered_in(
+    entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
+    own_only: bool,
+) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)>> {
     let mut out = Vec::new();
-    for e in fs::read_dir(dir)? {
+    for e in entries {
         let e = e?;
         let name = e.file_name();
         let Some(n) = name
@@ -734,7 +758,10 @@ fn numbered(dir: &Path, own_only: bool) -> io::Result<Vec<(u64, PathBuf, fs::Met
         else {
             continue;
         };
-        let m = fs::symlink_metadata(e.path())?;
+        let m = match fs::symlink_metadata(e.path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            m => m?,
+        };
         // Only the service's own files: the directory's approval says nothing about its contents.
         // Any entry takes its number; only the service's own regular files may be deleted.
         if !own_only || (m.is_file() && m.uid() == rustix::process::geteuid().as_raw()) {
@@ -924,6 +951,23 @@ mod tests {
         }
         assert_eq!(names(dir), ["edge.log", "edge.log.1", "edge.log.2"]);
         assert!(dir.join("edge.log.1").is_dir(), "not ours to delete");
+    }
+
+    #[test]
+    fn lists_the_other_files_when_one_goes_after_the_listing() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = &logs_in(&d);
+        for n in 1..=3 {
+            fs::write(dir.join(format!("edge.log.{n}")), b"x").unwrap();
+        }
+        let entries: Vec<_> = fs::read_dir(dir).unwrap().collect();
+        fs::remove_file(dir.join("edge.log.1")).unwrap();
+        let left: Vec<u64> = numbered_in(entries, true)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
+        assert_eq!(left, [2, 3]);
     }
 
     #[test]
