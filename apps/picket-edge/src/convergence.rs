@@ -656,11 +656,18 @@ pub async fn secrets_from_disk(edge: &Edge) {
     }
 }
 
-/// Runs the newest stored config the activator accepts, while no config runs. Returns the id of
+/// How long a start from disk waits for the SSD's first check. It takes well under a second on
+/// a mounted drive, and DNS and the core session wait with it.
+const FIRST_SSD_CHECK: Duration = Duration::from_secs(2);
+
+/// Runs the newest stored config the activator accepts, while no config runs. Waits first, for
+/// at most [`FIRST_SSD_CHECK`], until the SSD's state is known, so that a passing drive's cold
+/// parts and verdict sets load with the config rather than just after it. Returns the id of
 /// the config that runs: another's when one went live first (startup and
 /// [`crate::bundles::BundleManager::run_follow`] both call this, and core's config can arrive
 /// meanwhile).
 pub async fn start_from_disk(edge: &Edge) -> Option<String> {
+    edge.storage.first_check(FIRST_SSD_CHECK).await;
     secrets_from_disk(edge).await;
     let layout = edge.layout.clone();
     let state = edge.state.get();
