@@ -172,14 +172,13 @@ export function SignInDialog() {
  * another session now (superseded). A pending or unconfirmed one belongs to the cookie its DELETE
  * was sent with (`mark`, api/session.ts `isCurrent`): once a later request is known to carry another
  * (a sign-in or password change here, another tab's replacement that core showed) or the page
- * stopped being signed in, it is over. `sessionId` is the session the page knew its DELETE was for
- * (`SessionView.id`), when it knew one: only then can Try again name it to core. `named`: the
- * DELETE named it (a retry), so a retry of it names that one, whatever the page sees since.
+ * stopped being signed in, it is over. `sessionId` is the session the page took its DELETE to be for
+ * (`SessionView.id`), when it knew one: only then can Try again name it to core.
  */
 type SignOut =
   | { state: "idle" }
   | { state: "pending"; mark: SessionMark }
-  | { state: "unconfirmed"; mark: SessionMark; sessionId: string | null; named: boolean; reason: string }
+  | { state: "unconfirmed"; mark: SessionMark; sessionId: string | null; reason: string }
   | { state: "superseded"; mark: SessionMark };
 
 /** Core's answer to a retried sign-out: the browser holds another session than the one it names, which core left alone. */
@@ -261,18 +260,18 @@ function useSessionChanges(): number {
   return React.useSyncExternalStore((l) => session.subscribe(l), () => session.generation(), () => session.generation());
 }
 
-/** What Try again sends again: the failed DELETE's cookie (`mark`), and the session it named, if it named one. */
+/** What Try again sends again: the failed DELETE's cookie (`mark`), and the session it was for. */
 interface Retry {
   mark: SessionMark;
-  named: string | null;
+  sessionId: string;
 }
 
 /** What a sign-out's failure becomes: core said the browser holds another session, or the sign-out is unconfirmed. */
-function failedSignOut(e: unknown, mark: SessionMark, sessionId: string | null, named: boolean): SignOut {
+function failedSignOut(e: unknown, mark: SessionMark, sessionId: string | null): SignOut {
   if (e instanceof SignOutSuperseded) return { state: "superseded", mark };
   // Core's 503 says when to try again.
   const after = e instanceof ApiError && e.status === 503 && e.retryAfter !== null ? ` Try again in ${e.retryAfter} s.` : "";
-  return { state: "unconfirmed", mark, sessionId, named, reason: `${errorMessage(e)}${after}` };
+  return { state: "unconfirmed", mark, sessionId, reason: `${errorMessage(e)}${after}` };
 }
 
 /**
@@ -312,16 +311,8 @@ export function SignOutButton() {
    * tab replaced the cookie unseen, core refuses it and ends nothing.
    */
   const send = (retryOf?: Retry) => {
-    // A retry needs the cookie its DELETE carried to be the one the page knows now (`isCurrent`).
-    // After an unnamed DELETE, that cookie's session is the page's view of it now; after a named
-    // one, the session it named, and only while the view is of that one: the target never moves.
-    const named = (): string | null => {
-      if (retryOf === undefined || !session.isCurrent(retryOf.mark)) return null;
-      const seen = session.view()?.id ?? null;
-      if (retryOf.named === null) return seen;
-      return seen === retryOf.named ? retryOf.named : null;
-    };
-    if (retryOf !== undefined && named() === null) return;
+    const wanted = () => retryOf === undefined || (session.isCurrent(retryOf.mark) && session.view()?.id === retryOf.sessionId);
+    if (!wanted()) return;
     const attempt = ++attempts.current;
     const latest = () => attempt === attempts.current;
     // What the DELETE goes with: marked again as it is sent, after any change queued before it,
@@ -332,19 +323,17 @@ export function SignOutButton() {
     session
       .changeCookie(
         () => {
-          const id = retryOf === undefined ? undefined : (named() ?? undefined);
           sentWith = session.mark();
-          // A retry's is the one it names; a fresh sign-out's, the one the page knows as it goes.
-          sentFor = id ?? session.view()?.id ?? null;
+          sentFor = session.view()?.id ?? null;
           if (latest()) setSignOut({ state: "pending", mark: sentWith });
-          return signOutConfirmed(id);
+          return signOutConfirmed(retryOf?.sessionId);
         },
         () => {
           // What was read belongs to the session that ended.
           queryClient.clear();
           session.set("signed_out");
         },
-        retryOf === undefined ? undefined : () => named() !== null,
+        wanted,
       )
       .then(
         () => {
@@ -354,15 +343,15 @@ export function SignOutButton() {
         (e: unknown) => {
           // Another session holds the cookie now: which one, the page asks core.
           if (e instanceof SignOutSuperseded) void session.confirm();
-          if (latest()) setSignOut(failedSignOut(e, sentWith, sentFor, retryOf !== undefined));
+          if (latest()) setSignOut(failedSignOut(e, sentWith, sentFor));
         },
       );
   };
   const pending = signOut.state === "pending";
-  // Offered while the page knows the session the failed DELETE's cookie names (for a named one, while its view is of that one).
+  // Offered while the session the failed DELETE was for is the one the page holds.
   const retryable: Retry | null =
-    stored.state === "unconfirmed" && stored.sessionId !== null && (!stored.named || session.view()?.id === stored.sessionId)
-      ? { mark: stored.mark, named: stored.named ? stored.sessionId : null }
+    stored.state === "unconfirmed" && stored.sessionId !== null && session.view()?.id === stored.sessionId
+      ? { mark: stored.mark, sessionId: stored.sessionId }
       : null;
   return (
     <>
@@ -395,7 +384,7 @@ export function SignOutButton() {
           }}
         >
           {/* What the attempt said, kept as it was while the popover closes; Try again acts only while it is current. */}
-          <SignOutNote signOut={stored} />
+          <SignOutNote signOut={stored} retryable={retryable !== null} />
           <div className="flex justify-end gap-2">
             <Button
               size="sm"
@@ -421,7 +410,7 @@ export function SignOutButton() {
 }
 
 /** What the sign-out popover says. */
-function SignOutNote({ signOut }: Readonly<{ signOut: SignOut }>) {
+function SignOutNote({ signOut, retryable }: Readonly<{ signOut: SignOut; retryable: boolean }>) {
   if (signOut.state === "superseded")
     return (
       <div role="alert" className="space-y-1">
@@ -431,13 +420,12 @@ function SignOutNote({ signOut }: Readonly<{ signOut: SignOut }>) {
         </p>
       </div>
     );
-  const known = signOut.state === "unconfirmed" && signOut.sessionId !== null;
   return (
     <div role="alert" className="space-y-1">
       <p className="text-body font-medium">Sign-out not confirmed</p>
       <p className="text-small text-muted-foreground">
         {signOut.state === "unconfirmed" ? `${signOut.reason} ` : ""}
-        {known
+        {retryable
           ? "Core did not confirm that this browser's session ended, so it may still be signed in. Try again, or close this browser before leaving it."
           : "Core did not confirm that this browser's session ended, so it may still be signed in. Sign out again, or close this browser before leaving it."}
       </p>

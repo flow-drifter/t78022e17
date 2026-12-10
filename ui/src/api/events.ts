@@ -562,10 +562,9 @@ export function useEventStream(enabled = true): ConnectionState {
 
   // How the page asks core about its session when an answer leaves it unclear (api/session.ts
   // `confirm`), and where a view it gets goes: the session query, so a startup read that got no
-  // answer doesn't keep the sign-out hidden. Later reads still out land after it with their own.
+  // answer doesn't keep the sign-out hidden.
   React.useEffect(() => {
-    // This shell's own: a check it started reports to it only, and nothing once it unmounted.
-    const detach = session.setConfirmer(confirmSession);
+    const detach = session.setConfirmer(() => confirmSession());
     const off = session.onConfirmedView((view) => qc.setQueryData(qk.session, view));
     return () => {
       off();
