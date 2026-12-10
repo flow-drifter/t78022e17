@@ -123,13 +123,14 @@ fn config(up: &FakeUpstream, bundles: Value) -> Value {
 
 /// True when `name` is blocked: NXDOMAIN with EDE 15.
 async fn blocked(r: &Running, name: &str) -> bool {
-    let addr = *r
-        .edge
-        .dns
-        .listeners
-        .local_addrs("lan-dns")
-        .first()
-        .expect("listener bound");
+    // The listener task binds after each activation, so a restarted edge can be live from disk
+    // before its listener is bound.
+    let listeners = &r.edge.dns.listeners;
+    assert!(
+        wait_until(T, || !listeners.local_addrs("lan-dns").is_empty()).await,
+        "listener bound"
+    );
+    let addr = listeners.local_addrs("lan-dns")[0];
     let m = udp_q(addr, &Q::new(name, 1)).await;
     m.rcode == 3 && m.ede_codes().contains(&15)
 }
