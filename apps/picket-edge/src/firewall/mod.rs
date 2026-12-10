@@ -3949,7 +3949,7 @@ impl FwClient {
                     continue;
                 }
             };
-            match self.session(&mut c, &mut rx).await {
+            match self.session(&mut c, &mut rx, &mut backoff).await {
                 Ok(()) => {}
                 Err(e) if self.mismatch.load(Relaxed) => {
                     // edge-firewall.md §4: a version mismatch → the edge refuses to start (a
@@ -3972,9 +3972,6 @@ impl FwClient {
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(self.tuning.reconnect.1);
-            if self.state.load().connected {
-                backoff = self.tuning.reconnect.0;
-            }
         }
     }
 
@@ -3990,10 +3987,13 @@ impl FwClient {
         }
     }
 
+    /// One control session, until it ends. A compatible `hello` resets `backoff`, the wait
+    /// before the next connection.
     async fn session(
         self: &Arc<Self>,
         c: &mut Conn,
         rx: &mut mpsc::Receiver<CtlReq>,
+        backoff: &mut Duration,
     ) -> Result<(), ConnError> {
         let me = Arc::clone(self);
         let mut on_event = move |f: Frame| me.handle_event(f);
@@ -4015,6 +4015,7 @@ impl FwClient {
             // edge runs; until then core sees only silence, see `logs::ingest`).
             return Err(ConnError::Invalid(self.note_mismatch(&hello, "control")));
         }
+        *backoff = self.tuning.reconnect.0;
         self.state.store(Arc::new(HelperState {
             connected: true,
             rules_ok: hello.rules_ok,
@@ -8136,6 +8137,58 @@ mod tests {
             until(Duration::from_secs(5), || f.st().dumps >= dumps + 4).await,
             "a reconcile after the reconnect"
         );
+    }
+
+    /// Each disconnect of an established control session is retried after the initial delay,
+    /// however many came before it.
+    #[tokio::test]
+    async fn the_control_connection_returns_at_once_after_every_helper_restart() {
+        let f = fake(Duration::ZERO);
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.reconnect = (Duration::from_millis(100), Duration::from_secs(60));
+        });
+        ready(&c).await;
+        assert!(until(Duration::from_secs(5), || !f.st().applies.is_empty()).await);
+        // A delay carried over and doubled each time would reach 3.2 s by the sixth restart.
+        for n in 1..=6 {
+            let applies = f.st().applies.len();
+            f.restart();
+            assert!(
+                until(Duration::from_secs(2), || f.st().applies.len() > applies).await,
+                "no `apply` soon after restart {n}"
+            );
+        }
+    }
+
+    /// Connections that end before the control `hello` is answered keep doubling the delay.
+    #[tokio::test]
+    async fn failed_control_handshakes_back_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.sock");
+        let l = UnixListener::bind(&path).unwrap();
+        let (c, _ctl) = client_t(&path, |t| {
+            t.reconnect = (Duration::from_millis(20), Duration::from_secs(10));
+        });
+        c.config_active(&cfg(50));
+        let mut hellos = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while hellos.len() < 6 {
+                let (s, _) = l.accept().await.unwrap();
+                let mut io = Framed::new(s, LengthDelimitedCodec::new());
+                let Some(Ok(b)) = io.next().await else { continue };
+                let f: Frame = serde_json::from_slice(&b).unwrap();
+                // The fast connection asks for no events.
+                if f.parse_data::<HelloRequest>().unwrap().events {
+                    hellos.push(Instant::now());
+                }
+            }
+        })
+        .await
+        .unwrap();
+        for (n, w) in hellos.windows(2).enumerate() {
+            let (gap, least) = (w[1] - w[0], Duration::from_millis(20 << n));
+            assert!(gap >= least, "retry {n} after {gap:?}, not {least:?}");
+        }
     }
 
     fn ip4(n: u32) -> IpAddr {
