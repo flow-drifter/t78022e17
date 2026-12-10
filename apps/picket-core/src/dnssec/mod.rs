@@ -372,6 +372,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
     let synced = state.clock.synced();
     let window = settings.dnssec.dedupe_window.as_duration();
     let dedupe_from = synced.then(|| crate::util::ts(&crate::util::window_start(now, window)));
+    let servfail_from = crate::util::ts(&crate::util::window_start(now, queue::SERVFAIL_RECHECK));
     let cc_window = settings.crosscheck.dedupe_window.as_duration();
     let cc_from = synced.then(|| crate::util::ts(&crate::util::window_start(now, cc_window)));
     let cc_negative =
@@ -395,6 +396,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
                 now,
                 now_s: &now_s,
                 dedupe_from: dedupe_from.as_deref(),
+                servfail_from: &servfail_from,
                 cc_from: cc_from.as_deref(),
                 cc_negative,
             };
@@ -445,6 +447,7 @@ struct AdmitCtx<'a> {
     now: Timestamp,
     now_s: &'a str,
     dedupe_from: Option<&'a str>,
+    servfail_from: &'a str,
     cc_from: Option<&'a str>,
     /// The negative cross-check is on (`crosscheck.enabled`, `.negative` and a group).
     cc_negative: bool,
@@ -542,7 +545,7 @@ fn admit_validation(
         rec: rec.clone(),
         ts_ms,
     };
-    match queue::admit_in(tx, &a, cx.now_s, cx.dedupe_from, &mut acc.sizes)? {
+    match queue::admit_in(tx, &a, cx.now_s, cx.dedupe_from, cx.servfail_from, &mut acc.sizes)? {
         Admitted::Queued => {
             acc.queued = true;
             acc.newly.validation += 1;
