@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::compiler::spec::Spec;
 use crate::config::Model;
-use crate::config::store::{Effects, Outcome};
+use crate::config::store::{Committed, Effects, Outcome};
 use crate::error::CoreResult;
 use crate::state::SharedState;
 
@@ -87,17 +87,23 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
 /// they can't be worked out (the change itself is committed either way).
 pub async fn fill(state: &SharedState, mut out: Outcome) -> Outcome {
     if let Some(m) = out.models.take() {
-        match of(state, &m.0, &m.1).await {
-            Ok(e) => {
-                out.effects = Some(Effects {
-                    revision: out.revision,
-                    ..e
-                })
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot work out what a configuration change sets in motion")
-            }
-        }
+        out.effects = worked_out(state, &m, out.revision).await;
     }
     out
+}
+
+/// The effects of a [`Committed`] change; null when they can't be worked out (the change itself
+/// is committed either way).
+pub async fn committed(state: &SharedState, c: &Committed) -> Option<Effects> {
+    worked_out(state, &c.models, Some(c.revision)).await
+}
+
+async fn worked_out(state: &SharedState, models: &(Model, Model), revision: Option<i64>) -> Option<Effects> {
+    match of(state, &models.0, &models.1).await {
+        Ok(e) => Some(Effects { revision, ..e }),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot work out what a configuration change sets in motion");
+            None
+        }
+    }
 }

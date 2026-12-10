@@ -463,13 +463,22 @@ pub struct ClientOrder {
     pub names: Vec<String>,
 }
 
+/// What a change without an entity of its own (the clients' order) sets in motion.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ChangeEffects {
+    /// As a configuration write's `Outcome.effects`: null where core could not
+    /// work them out (the change is committed either way).
+    pub effects: Option<crate::config::store::Effects>,
+}
+
 async fn reorder_clients(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
     ApiJson(body): ApiJson<ClientOrder>,
-) -> ApiResult<StatusCode> {
-    s.config.reorder_clients(body.names, actor(peer)).await?;
-    Ok(StatusCode::NO_CONTENT)
+) -> ApiResult<Json<ChangeEffects>> {
+    let done = s.config.reorder_clients(body.names, actor(peer)).await?;
+    let effects = crate::edges::effects::committed(&s, &done).await;
+    Ok(Json(ChangeEffects { effects }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1130,10 +1139,15 @@ pub struct SettingsView {
     /// Each schema property says when a change takes effect: `x-picket.applies` `restart`
     /// (when picket-core restarts); a property without it applies at once.
     pub stored: Vec<String>,
+    /// `PUT settings`: what the change sets in motion, as a configuration write's
+    /// `Outcome.effects`. Null on a read, for an empty patch or a LAN CA
+    /// rotation, and where core could not work them out.
+    pub effects: Option<crate::config::store::Effects>,
 }
 
 async fn settings_view(state: &SharedState, s: crate::settings::Snapshot) -> ApiResult<SettingsView> {
     Ok(SettingsView {
+        effects: None,
         version: s.version(),
         stored: s.stored.into_iter().collect(),
         settings: s.settings,
@@ -1223,15 +1237,18 @@ async fn put_settings(
             return Ok(Json(settings_view(&s, new).await?));
         }
     }
-    let new = if patch.as_object().is_some_and(|p| p.is_empty()) {
+    if patch.as_object().is_some_and(|p| p.is_empty()) {
         // Nothing to write, but a stale base is refused all the same, as any write from it.
         let current = s.config.settings().as_ref().clone();
         crate::config::store::check_settings_base(&current, base.as_deref())?;
-        current
-    } else {
-        s.config.patch_settings_from(patch, actor(peer), base).await?
-    };
-    Ok(Json(settings_view(&s, new).await?))
+        return Ok(Json(settings_view(&s, current).await?));
+    }
+    let (new, done) = s.config.patch_settings_from(patch, actor(peer), base).await?;
+    let effects = crate::edges::effects::committed(&s, &done).await;
+    Ok(Json(SettingsView {
+        effects,
+        ..settings_view(&s, new).await?
+    }))
 }
 
 /// A backup file's schema (`instance/backup`, `instance/recovery`).
@@ -1903,7 +1920,7 @@ pub fn routes() -> Routes {
         .route(
             Op::put("/clients/order", "reorderClients", "Put the clients in a new order", "clients")
                 .body::<ClientOrder>()
-                .no_content(),
+                .ok::<ChangeEffects>(),
             reorder_clients,
         )
         .route(

@@ -17,9 +17,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { qk, useConfigImpact, useEntities, useSaveSettings, useSettings } from "@/api/queries";
 import { client, request, unwrap } from "@/api/http";
-import type { ClientDef, SeenDevice } from "@/api/types";
+import type { ChangeEffects, ClientDef, SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
-import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { followEffects, followStarts, type Follow } from "@/features/rollout/follow";
+import { ConfigRollout, followConfigChange, useEdgeStatuses, type EdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
 import { devicesUsingProfile, impactLine, protectionFor, type Protection } from "./protection";
 
@@ -165,6 +166,16 @@ function SeenDevices() {
   );
 }
 
+/**
+ * Follows a write that succeeded (#148), with its answer's `effects`: unless another save started
+ * following under `key` while it was sent (`sent`: `followStarts(key)` then). That save's follow is
+ * its own, and stays (a client deleted while the order was being saved, #251).
+ */
+function followAnswered(key: string, sent: number, what: string, edges: EdgeStatuses, since: number, effects: Follow["effects"] | null | undefined) {
+  if (followStarts(key) !== sent) return;
+  followEffects(key, effects, followConfigChange(key, what, edges, { since }));
+}
+
 /** The key the default profile's change is followed under. */
 const DEFAULT_PROFILE_FOLLOW = "settings:default-profile";
 /** The key a change to the client list as a whole (its order, a deleted entry) is followed under. */
@@ -204,9 +215,10 @@ function DefaultProfile() {
     void action
       .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, async () => {
         const since = Date.now();
+        const sent = followStarts(DEFAULT_PROFILE_FOLLOW);
         const saved = await save.mutateAsync({ patch: { default_profile: next } });
         // Followed once the write succeeded, from the edges as read before it and when it was sent.
-        followConfigChange(DEFAULT_PROFILE_FOLLOW, "Default profile saved", edges, { since });
+        followAnswered(DEFAULT_PROFILE_FOLLOW, sent, "Default profile saved", edges, since, saved?.effects);
         return saved;
       })
       .then((ok) => ok !== undefined && setChoice(undefined));
@@ -275,9 +287,10 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
     void action.run({ doing: "Saving the order…", done: `Order saved: ${x.name} is now number ${to + 1}`, failed: "The order was not saved, and is shown as it was" }, async () => {
       try {
         const since = Date.now();
-        await request("PUT", "/clients/order", { body: { names: next.map((c) => c.name) } });
+        const sent = followStarts(CLIENTS_FOLLOW);
+        const answer = await request<ChangeEffects>("PUT", "/clients/order", { body: { names: next.map((c) => c.name) } });
         // Followed once the write succeeded, from the edges as read before it and when it was sent.
-        followConfigChange(CLIENTS_FOLLOW, "Order saved", edges, { since });
+        followAnswered(CLIENTS_FOLLOW, sent, "Order saved", edges, since, answer.effects);
       } catch (e) {
         qc.setQueryData(key, previous);
         throw e;

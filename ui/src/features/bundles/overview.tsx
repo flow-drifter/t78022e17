@@ -21,7 +21,7 @@ import { BROWSER_LIST_NOTE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "@/features/profiles/copy";
 import { profileFollowKey } from "@/features/profiles/data";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { stat, type BuildProgress, type useBundleBuild } from "./data";
 import { profilesUsing } from "./delivery";
@@ -235,16 +235,18 @@ export function TryOnProfile({ bundle }: { bundle: BundleDef }) {
             disabled={!picked || purpose.busy}
             onClick={() => {
               const profile = picked ?? "";
-              followConfigChange(profileFollowKey(profile), `Trial of ${id} started`, edges);
+              const key = profileFollowKey(profile);
+              const follow = followConfigChange(key, `Trial of ${id} started`, edges);
               void purpose
                 .run({ doing: `Starting the trial on ${profile}…`, done: `Trial started on ${profile}. It counts once the profile's edges apply the change.`, failed: `The trial was not started on ${profile}` }, () =>
                   modify.mutateAsync({ id: profile, change: (p) => ((p.trial_bundles ?? []).includes(id) ? null : { ...p, trial_bundles: [...(p.trial_bundles ?? []), id] }) }),
                 )
                 .then((ok) => {
                   if (ok === undefined) {
-                    endFollow(profileFollowKey(profile));
+                    endFollow(key, follow);
                     return;
                   }
+                  followEffects(key, ok?.effects, follow);
                   setStarted(profile);
                   setPicked(null);
                 });

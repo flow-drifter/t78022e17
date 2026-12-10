@@ -19,7 +19,7 @@ import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { useDeleteEntity, useEntity } from "@/api/queries";
 import type { ProfileDef, ResolvedView } from "@/api/types";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { profileFollowKey, useProfileCopySource, useProfileResolved, useReach } from "./data";
 import { ProfileHistory } from "./history";
@@ -117,12 +117,13 @@ function DeleteProfile({ profile, allowNext }: { profile: ProfileDef; allowNext:
         confirmLabel="Delete profile"
         destructive
         onConfirm={() => {
-          followConfigChange(PROFILES_FOLLOW, `Profile ${id} deleted`, edges);
+          const follow = followConfigChange(PROFILES_FOLLOW, `Profile ${id} deleted`, edges);
           void removal.run({ doing: "Deleting the profile…", done: "Profile deleted", failed: "The profile was not deleted" }, () => remove.mutateAsync(id)).then((ok) => {
             if (ok === undefined) {
-              endFollow(PROFILES_FOLLOW);
+              endFollow(PROFILES_FOLLOW, follow);
               return;
             }
+            followEffects(PROFILES_FOLLOW, ok.effects, follow);
             allowNext();
             void navigate({ to: "/profiles" });
           });

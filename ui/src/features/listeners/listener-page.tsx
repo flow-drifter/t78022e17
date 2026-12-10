@@ -20,7 +20,7 @@ import { useDeleteEntity, useEdges, useEntities, useEntity, useListenerCheck, us
 import type { EdgeView, ListenerDef } from "@/api/types";
 import { schemaProvenance } from "@/lib/provenance";
 import { LISTENER_PROTO, label, options } from "@/lib/terms";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { canonicalIp, isDnsName, isIpAddress, isUnspecified, isZoneItself, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
@@ -396,12 +396,12 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
     save: async (v, { overwrite, base }) => {
       const body = bodyOf(v, saved);
       const key = listenerFollowKey(body.id ?? "");
-      followConfigChange(key, saved ? "Listener saved" : "Listener created", statuses);
+      const follow = followConfigChange(key, saved ? "Listener saved" : "Listener created", statuses);
       try {
         const outcome = await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+        followEffects(key, (outcome as { effects?: NonNullable<Follow["effects"]> }).effects, follow);
       } catch (e) {
-        endFollow(key);
+        endFollow(key, follow);
         throw e;
       }
       guard.allowNext();
@@ -460,11 +460,17 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
         : "No edge runs it, so no device loses its answers.",
     none: "Nothing in the configuration depends on this listener.",
     run: () => {
-      followConfigChange(LISTENERS_FOLLOW, `Listener ${saved?.name || saved?.id} deleted`, statuses);
-      return remove.mutateAsync(saved?.id ?? "").catch((e: unknown) => {
-        endFollow(LISTENERS_FOLLOW);
-        throw e;
-      });
+      const follow = followConfigChange(LISTENERS_FOLLOW, `Listener ${saved?.name || saved?.id} deleted`, statuses);
+      return remove.mutateAsync(saved?.id ?? "").then(
+        (outcome) => {
+          followEffects(LISTENERS_FOLLOW, outcome.effects, follow);
+          return outcome;
+        },
+        (e: unknown) => {
+          endFollow(LISTENERS_FOLLOW, follow);
+          throw e;
+        },
+      );
     },
     onDeleted: () => {
       guard.allowNext();

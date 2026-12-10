@@ -366,6 +366,62 @@ async fn a_change_says_what_it_sets_in_motion() {
     );
 }
 
+/// #251: the default profile's save (`PUT settings`) and the clients' order (`PUT
+/// clients/order`) move the configuration revision on and say what they set in motion, as other
+/// configuration writes do, so the UI can tell their configuration from an earlier one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_and_client_order_say_what_they_set_in_motion() {
+    let c = core().await;
+    let edge = FakeEdge::registered(&c, "garage").await;
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "kids", "name": "Kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{out}");
+    let mut revision = out["effects"]["revision"].as_i64().expect("a revision");
+    for (name, mac) in [("lan", "02:00:00:00:00:01"), ("tablet", "02:00:00:00:00:02")] {
+        let (st, out) = send(
+            &c,
+            Method::POST,
+            "/clients",
+            json!({"name": name, "macs": [mac], "profile": "kids"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{out}");
+        revision = out["effects"]["revision"].as_i64().expect("a revision");
+    }
+    let path = format!("/edges/{}/status", edge.id);
+    for (m, p, body) in [
+        (Method::PUT, "/settings", json!({"default_profile": "kids"})),
+        (Method::PUT, "/clients/order", json!({"names": ["tablet", "lan"]})),
+    ] {
+        let (st, out) = send(&c, m, p, body).await;
+        assert_eq!(st, StatusCode::OK, "{p}: {out}");
+        let effects = &out["effects"];
+        assert_eq!(effects["revision"], revision + 1, "{p}: a later revision: {out}");
+        revision += 1;
+        assert_eq!(effects["edges"], json!([edge.id]), "{p}: {out}");
+        let target = effects["edge_configs"][&edge.id]
+            .as_str()
+            .unwrap_or_else(|| panic!("{p}: the edge's new configuration: {out}"))
+            .to_string();
+        common::bundles::wait("the edge's status to name the write's configuration", || async {
+            let (_, st) = get(&c, &path).await;
+            st["config"] == target.as_str() && st["config_revision"].as_i64().is_some_and(|r| r >= revision)
+        })
+        .await;
+    }
+    let (_, read) = get(&c, "/settings").await;
+    assert_eq!(
+        read["effects"],
+        Value::Null,
+        "a read sets nothing in motion: {read}"
+    );
+}
+
 /// #265: an edge core can't render a configuration for from the changed model is reported
 /// blocked, with the render failure, apart from the edges the change reaches and those it leaves
 /// as they are; a change whose only edge is blocked still has something to deliver.

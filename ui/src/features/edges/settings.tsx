@@ -26,7 +26,7 @@ import { QueryView } from "@/components/patterns/states";
 import { useQuery } from "@tanstack/react-query";
 import { schemaDefault } from "@/lib/provenance";
 import { FW_MODE, PLATFORM, label, options } from "@/lib/terms";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Choice } from "@/features/network/choice";
 import { inventorySignature } from "@/features/network/freshness";
@@ -561,8 +561,9 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
       // Each write, a retried one included (core refused one on an older read), starts the
       // rollout from the edges' statuses as they are then: a configuration published before it
       // is not taken for this one.
+      let follow: Follow | undefined;
       const sending = (c: Composed<EdgeDef>): Composed<EdgeDef> => {
-        followConfigChange(key, "Edge settings saved", latestStatuses.current);
+        follow = followConfigChange(key, "Edge settings saved", latestStatuses.current);
         return c;
       };
       const compose = async (): Promise<Composed<EdgeDef>> => {
@@ -589,9 +590,9 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
       const attempt = async (): Promise<void> => {
         try {
           const outcome = await save.mutateAsync({ compose });
-          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+          if (follow) followEffects(key, (outcome as { effects?: NonNullable<Follow["effects"]> }).effects, follow);
         } catch (e) {
-          endFollow(key);
+          if (follow) endFollow(key, follow);
           if (!(e instanceof NeedsConfirmation)) throw e;
           // Nothing is written and the edge's write queue is free while the reader decides; a yes
           // reads the edge again and saves on what it holds then.

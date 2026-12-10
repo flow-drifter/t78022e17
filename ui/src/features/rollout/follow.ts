@@ -33,23 +33,39 @@ export const SETTLE_MS = 45_000;
 export const FOLLOW_POLL_MS = 3_000;
 
 const follows = new Map<string, Follow>();
+/** How many changes were followed under each key: a save started is counted, its effects or its dismissal are not. */
+const starts = new Map<string, number>();
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((fn) => fn());
 
-export function startFollow(key: string, follow: Omit<Follow, "since"> & { since?: number }) {
-  follows.set(key, { ...follow, since: follow.since ?? Date.now() });
+/** Follows a change under `key`, in place of any other; answers the follow, for `followEffects` and `endFollow`. */
+export function startFollow(key: string, follow: Omit<Follow, "since"> & { since?: number }): Follow {
+  const started = { ...follow, since: follow.since ?? Date.now() };
+  follows.set(key, started);
+  starts.set(key, (starts.get(key) ?? 0) + 1);
+  emit();
+  return started;
+}
+
+/**
+ * Adds what core said the followed save `of` sets in motion: the edges it changes, the bundles it
+ * builds. A save another one replaced under `key` meanwhile is no longer followed: its answer
+ * leaves the other save's follow as it is.
+ */
+export function followEffects(key: string, effects: Follow["effects"] | null | undefined, of: Follow) {
+  if (!effects || follows.get(key) !== of) return;
+  follows.set(key, { ...of, effects });
   emit();
 }
 
-/** Adds what core said the followed save sets in motion: the edges it changes, the bundles it builds. */
-export function followEffects(key: string, effects: Follow["effects"] | null | undefined) {
-  const f = follows.get(key);
-  if (!f || !effects) return;
-  follows.set(key, { ...f, effects });
-  emit();
+/** How many changes were followed under `key` so far: one more once another save starts following there. */
+export function followStarts(key: string): number {
+  return starts.get(key) ?? 0;
 }
 
-export function endFollow(key: string) {
+/** Stops following under `key`; with `of`, only while `of` is the change followed there. */
+export function endFollow(key: string, of?: Follow) {
+  if (of !== undefined && follows.get(key) !== of) return;
   if (follows.delete(key)) emit();
 }
 

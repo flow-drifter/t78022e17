@@ -161,6 +161,15 @@ pub struct Effects {
     pub none: bool,
 }
 
+/// A committed change without an [`Outcome`] (a settings write, the clients' order): the
+/// revision it was saved at ([`bump_revision`]) and the configuration on both sides of it, for
+/// its effects ([`crate::edges::effects::committed`]).
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub revision: i64,
+    pub models: std::sync::Arc<(Model, Model)>,
+}
+
 /// Run state a change resets in core.db, in its own transaction, so work started under the
 /// old configuration stores nothing and the new one starts as the change asks. Each names the
 /// entity whose state it reset.
@@ -741,7 +750,7 @@ fn apply_kind<H: Handler>(
 
 /// Moves the configuration revision on (`config_revision`), in the change's transaction; returns
 /// the new one.
-fn bump_revision(tx: &Transaction<'_>) -> Result<i64> {
+pub(crate) fn bump_revision(tx: &Transaction<'_>) -> Result<i64> {
     Ok(tx.query_row(
         "INSERT INTO config_revision(id, revision) VALUES (1, 1)
          ON CONFLICT(id) DO UPDATE SET revision = revision + 1 RETURNING revision",
