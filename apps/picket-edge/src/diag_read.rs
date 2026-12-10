@@ -737,6 +737,42 @@ mod tests {
     }
 
     #[test]
+    fn a_line_after_an_incomplete_append_is_its_own() {
+        let d = log_dir();
+        let mut log =
+            crate::diag_log::FileLog::with_space(crate::diag_log::Limits::default(), |_| Some((u64::MAX, 0)));
+        let first = ts("2026-12-10T10:00:00Z");
+        log.write(d.path(), b"picket-edge-helper: ERROR cut short\n", first, true)
+            .unwrap();
+        // What an append that fails part-way leaves: the line's start, with no newline.
+        let f = OpenOptions::new().write(true).open(d.path().join(FILE)).unwrap();
+        f.set_len(f.metadata().unwrap().len() - 4).unwrap();
+        let next = ts("2026-12-10T10:00:01Z");
+        log.write(d.path(), b" WARN whole\n", next, true).unwrap();
+        log.write(d.path(), b" WARN after\n", next, true).unwrap();
+
+        let b = Buffer::new(BUFFER_BYTES);
+        let read = |source| {
+            let p = page_from(&b, Some(d.path()), &q(source, 0, None), SCAN_BYTES).unwrap();
+            p.items
+                .into_iter()
+                .map(|l| (l.at, l.severity, l.text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read(Source::Edge),
+            [
+                (next, Severity::Warn, "after".to_owned()),
+                (next, Severity::Warn, "whole".to_owned())
+            ]
+        );
+        assert_eq!(
+            read(Source::Helper),
+            [(first, Severity::Error, "cut sh".to_owned())]
+        );
+    }
+
+    #[test]
     fn the_buffer_pages_by_cursor_and_filter_and_says_when_it_dropped_lines() {
         let b = Buffer::new(BUFFER_BYTES);
         let at = ts("2026-12-10T10:00:00Z");
