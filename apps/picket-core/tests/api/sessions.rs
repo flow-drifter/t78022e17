@@ -960,6 +960,48 @@ async fn a_restart_ends_every_session_and_an_offline_reset_applies_at_it() {
     assert_eq!(sign_in(&base, &reset).await.status(), StatusCode::OK);
 }
 
+/// #256: a retried sign-out that names its session and presents more than `MAX_PRESENTED` matching
+/// cookies is refused for the overflow (`400`) before the named-session check, even when another
+/// live session is among them: nothing is ended and no cookie is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_sign_out_with_too_many_cookies_ends_nothing() {
+    use picket_core::web::session::{MAX_PRESENTED, PLAIN_COOKIE};
+
+    let c = start_core(plain()).await;
+    let base = c.base("http");
+    let tok_a = set_session(&sign_in(&base, &c.init.password).await).unwrap();
+    let tok_b = set_session(&sign_in(&base, &c.init.password).await).unwrap();
+    let cookie_a = format!("{PLAIN_COOKIE}={tok_a}");
+    let cookie_b = format!("{PLAIN_COOKIE}={tok_b}");
+    let v: Value = get_session(&base, &cookie_a).await.json().await.unwrap();
+    let id_a = v["id"].as_str().unwrap().to_string();
+
+    // A and B within the first 32 matching cookies, 33 in all.
+    let bogus = (0..(MAX_PRESENTED - 1))
+        .map(|i| format!("{PLAIN_COOKIE}=bogus{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let r = client()
+        .delete(format!("{base}/api/ui/v1/session?session={id_a}"))
+        .header("X-Picket-UI", "1")
+        .header("cookie", format!("{cookie_a}; {cookie_b}; {bogus}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(set_cookie(&r), "", "a refused named sign-out sets no cookie");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "bad_request");
+    assert_eq!(
+        v["error"]["message"],
+        format!(
+            "too many session cookies (more than {MAX_PRESENTED} matching cookies were presented); nothing was signed out"
+        )
+    );
+    assert_eq!(get_session(&base, &cookie_a).await.status(), StatusCode::OK);
+    assert_eq!(get_session(&base, &cookie_b).await.status(), StatusCode::OK);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sign_out_and_sign_in_handle_cookie_overflow_with_bounded_revocation() {
     use picket_core::web::session::{MAX_PRESENTED, PLAIN_COOKIE, TLS_COOKIE};

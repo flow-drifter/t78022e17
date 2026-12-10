@@ -861,6 +861,15 @@ pub fn too_many_session_cookies() -> Response {
     .into_response()
 }
 
+/// Refusal (`400 bad_request`) when a `DELETE session` that names its session carries more than
+/// [`MAX_PRESENTED`] matching session cookies: core ends nothing and sets no cookie.
+pub fn too_many_session_cookies_for_named_logout() -> Response {
+    ApiError::bad_request(format!(
+        "too many session cookies (more than {MAX_PRESENTED} matching cookies were presented); nothing was signed out"
+    ))
+    .into_response()
+}
+
 /// Refusal (`400 bad_request`) when `POST session` carries more than [`MAX_PRESENTED`] matching
 /// session cookies, so core cannot guarantee replacing every presented session. Never verifies
 /// credentials, creates/ends a session, or sets cookies.
@@ -1114,9 +1123,10 @@ pub struct SignOutQuery {
 /// one: `409 session_mismatch` ends nothing and sets no cookie, and `503` (when the session policy
 /// keeps changing, so whether one is current can't be told) asks for a retry.
 ///
-/// When more than [`MAX_PRESENTED`] matching cookies are sent, revokes all known keys within the
-/// first [`MAX_PRESENTED`] cookies (covering every session authentication inspects) and refuses
-/// with `400 bad_request` without clearing cookies or confirming complete sign-out.
+/// When more than [`MAX_PRESENTED`] matching cookies are sent, refuses with `400 bad_request`
+/// without clearing cookies or confirming complete sign-out. Without `session`, it first revokes
+/// all known keys within the first [`MAX_PRESENTED`] cookies (covering every session
+/// authentication inspects); with `session`, it ends nothing, before the check above.
 pub async fn logout(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
@@ -1127,6 +1137,9 @@ pub async fn logout(
     let tls = conn_tls(&s, conn.as_ref().map(|c| &c.0));
     let (keys, complete) = match presented_for_logout(&headers, tls) {
         PresentedKeys::Complete(keys) => (keys, true),
+        PresentedKeys::TooManyCookies(_) if q.session.is_some() => {
+            return too_many_session_cookies_for_named_logout();
+        }
         PresentedKeys::TooManyCookies(bounded) => (bounded, false),
     };
     if let Some(id) = q.session.as_deref() {
