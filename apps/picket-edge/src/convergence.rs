@@ -656,8 +656,10 @@ pub async fn secrets_from_disk(edge: &Edge) {
     }
 }
 
-/// Runs the newest stored config the activator accepts, at start (edge.md §3 step 5). Returns
-/// the id it runs.
+/// Runs the newest stored config the activator accepts, while no config runs. Returns the id of
+/// the config that runs: another's when one went live first (startup and
+/// [`crate::bundles::BundleManager::run_follow`] both call this, and core's config can arrive
+/// meanwhile).
 pub async fn start_from_disk(edge: &Edge) -> Option<String> {
     secrets_from_disk(edge).await;
     let layout = edge.layout.clone();
@@ -688,6 +690,12 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
                 return Some(sc.hash);
             }
             Activation::Retry { reason, .. } | Activation::Failed { reason, .. } => {
+                // Refused because a config already runs: nothing is wrong with this one, and
+                // there is nothing left to start.
+                let active = edge.active();
+                if active.config.is_some() {
+                    return active.config_hash.clone();
+                }
                 tracing::warn!(
                     "stored config {} can't run: {reason}",
                     picket_api::ids::short_id(&sc.object)

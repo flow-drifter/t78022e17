@@ -17,7 +17,7 @@ use picket_api::edge_config::RevokedAllows;
 use picket_api::logs::Decision;
 use picket_api::time::Timestamp;
 use picket_edge::edge::{CoreState, Edge};
-use picket_edge::hooks::{RequestHandler, SelfCheck};
+use picket_edge::hooks::{Activation, ActivationTarget, Activator, Component, RequestHandler, SelfCheck};
 use picket_edge::service::{self, Options, Running, Tuning};
 
 const T: Duration = Duration::from_secs(10);
@@ -505,6 +505,142 @@ async fn starts_from_state_json_while_core_is_down() {
         r.edge.state.get().starts,
         2,
         "starts since the last session keep counting"
+    );
+    r.shutdown().await;
+}
+
+/// The edge's own activator, recording each stored config a start from disk tries.
+#[derive(Clone)]
+struct DiskStarts {
+    tried: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Holds the first two tries until both callers are there.
+    meet: Option<Arc<tokio::sync::Barrier>>,
+    /// A stored config that can't run.
+    broken: Option<String>,
+}
+
+#[async_trait]
+impl Activator for DiskStarts {
+    async fn activate(&self, edge: &Edge, t: &ActivationTarget) -> Activation {
+        let n = {
+            let mut tried = self.tried.lock().unwrap();
+            tried.push(t.config_hash.clone());
+            tried.len()
+        };
+        if let Some(b) = self.meet.as_ref().filter(|_| n <= 2) {
+            b.wait().await;
+        }
+        if self.broken.as_ref() == Some(&t.config_hash) {
+            return Activation::Failed {
+                at: Box::new(Component::config()),
+                stage: "build".into(),
+                reason: "broken for the test".into(),
+            };
+        }
+        picket_edge::bundles::EdgeActivator.activate(edge, t).await
+    }
+}
+
+/// What the edge logs on this thread.
+#[derive(Clone, Default)]
+struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Lines {
+    fn cant_run(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains("can't run"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// #468: startup and the bundle follower both start from disk while no config runs. The one that
+/// comes second finds a config running: it warns of no stored config and tries no other. A
+/// stored config that really can't run is still warned of, and the older one runs.
+///
+/// On one thread, so the log lines of the edge's tasks reach this test's subscriber.
+#[tokio::test]
+async fn a_second_start_from_disk_ends_quietly_once_a_config_runs() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let mut hashes = Vec::new();
+    for mib in [12, 13] {
+        let id = core.set_config(&config_doc(mib, None, json!({})));
+        core.changed(&id);
+        let hash = core.config_id();
+        assert!(
+            wait_until(T, || r
+                .edge
+                .state
+                .get()
+                .configs
+                .first()
+                .is_some_and(|c| c.hash == hash))
+            .await,
+            "the config is stored"
+        );
+        hashes.push(hash);
+    }
+    r.shutdown().await;
+    drop(core);
+    let [older, newest] = [&hashes[0], &hashes[1]];
+
+    let lines = Lines::default();
+    let l = lines.clone();
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || l.clone())
+            .finish(),
+    );
+    let disk = DiskStarts {
+        tried: Arc::default(),
+        meet: Some(Arc::new(tokio::sync::Barrier::new(2))),
+        broken: None,
+    };
+    let mut t = tuning(&d);
+    t.bundles.start_retry = Duration::from_millis(1);
+    let a = disk.clone();
+    let r = start(&d, t, move |h| h.set_activator(Box::new(a))).await;
+    assert_eq!(r.edge.active().config_hash.as_ref(), Some(newest));
+    // Time for the second caller to go on to the older config, if it were to.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(*disk.tried.lock().unwrap(), [newest.clone(), newest.clone()]);
+    assert_eq!(lines.cant_run(), [""; 0]);
+    assert_eq!(
+        picket_edge::convergence::start_from_disk(&r.edge).await.as_ref(),
+        Some(newest),
+        "the config that runs"
+    );
+    assert_eq!(lines.cant_run(), [""; 0]);
+    r.shutdown().await;
+
+    let disk = DiskStarts {
+        tried: Arc::default(),
+        meet: None,
+        broken: Some(newest.clone()),
+    };
+    let a = disk.clone();
+    let r = start(&d, tuning(&d), move |h| h.set_activator(Box::new(a))).await;
+    assert_eq!(r.edge.active().config_hash.as_ref(), Some(older));
+    assert_eq!(*disk.tried.lock().unwrap(), [newest.clone(), older.clone()]);
+    let warned = lines.cant_run();
+    assert!(
+        warned.iter().any(|l| l.contains("broken for the test")),
+        "{warned:#?}"
     );
     r.shutdown().await;
 }
