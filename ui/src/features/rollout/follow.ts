@@ -33,18 +33,18 @@ export const SETTLE_MS = 45_000;
 export const FOLLOW_POLL_MS = 3_000;
 
 const follows = new Map<string, Follow>();
-/** How many changes were followed under each key: a save started is counted, its effects or its dismissal are not. */
-const starts = new Map<string, number>();
+/** The follow under each key as `startFollow` answered it, while it is followed: adding its effects keeps it. */
+const started = new Map<string, Follow>();
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((fn) => fn());
 
 /** Follows a change under `key`, in place of any other; answers the follow, for `followEffects` and `endFollow`. */
 export function startFollow(key: string, follow: Omit<Follow, "since"> & { since?: number }): Follow {
-  const started = { ...follow, since: follow.since ?? Date.now() };
-  follows.set(key, started);
-  starts.set(key, (starts.get(key) ?? 0) + 1);
+  const begun = { ...follow, since: follow.since ?? Date.now() };
+  follows.set(key, begun);
+  started.set(key, begun);
   emit();
-  return started;
+  return begun;
 }
 
 /**
@@ -58,20 +58,25 @@ export function followEffects(key: string, effects: Follow["effects"] | null | u
   emit();
 }
 
-/** How many changes were followed under `key` so far: one more once another save starts following there. */
-export function followStarts(key: string): number {
-  return starts.get(key) ?? 0;
+/**
+ * The change followed under `key` now, as `startFollow` answered it, if any: for a save to tell
+ * later whether another one started following there. Its effects arriving don't make it another.
+ */
+export function followed(key: string): Follow | null {
+  return started.get(key) ?? null;
 }
 
 /** Stops following under `key`; with `of`, only while `of` is the change followed there. */
 export function endFollow(key: string, of?: Follow) {
   if (of !== undefined && follows.get(key) !== of) return;
+  started.delete(key);
   if (follows.delete(key)) emit();
 }
 
 /** For tests: nothing is followed. */
 export function clearFollows() {
   follows.clear();
+  started.clear();
   emit();
 }
 
