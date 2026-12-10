@@ -1396,7 +1396,7 @@ pub fn routes() -> Routes {
                 "feeds",
             )
             .query::<ExportQuery>()
-            .ok_with(feed_export_schema)
+            .ok_with(export_response_schema)
             .ok_raw(&["text/plain"], file_export_schema),
             export,
         )
@@ -1549,6 +1549,34 @@ fn feed_export_schema(c: &mut Components) -> Value {
     })
 }
 
+/// What `GET feeds/{id}/export` answers as `application/json`: a [`FeedExport`](feed_export_schema),
+/// or with `as=file` for a MISP warninglist feed the list with `picket_feed` and
+/// `picket_first_seen` ([`super::transfer::export`]). Each branch requires its own fields, so an
+/// answer matches exactly one; the imports keep `FeedExport` as it is.
+fn export_response_schema(c: &mut Components) -> Value {
+    let export = feed_export_schema(c);
+    let settings = c.schema::<super::transfer::ExportSettings>();
+    let misp = c.define("MispFeedExport", |_| {
+        serde_json::json!({
+            "type": "object",
+            "description": "A MISP warninglist feed's file export: the warninglist (name, type, list), the feed's settings as picket_feed, and each entry's first-seen date in picket_first_seen.",
+            "properties": {
+                "name": {"type": "string"},
+                "type": {"type": "string", "description": "The feed's MISP type (hostname when it has none)."},
+                "picket_feed": settings,
+                "list": {"type": "array", "items": {"type": "string"}},
+                "picket_first_seen": {
+                    "type": "object",
+                    "description": "Each entry of list to the time it was first seen.",
+                    "additionalProperties": {"type": "string"}
+                }
+            },
+            "required": ["name", "type", "picket_feed", "list", "picket_first_seen"]
+        })
+    });
+    serde_json::json!({"oneOf": [{"allOf": [export, {"required": ["picket_feed_export"]}]}, misp]})
+}
+
 /// What `GET feeds/{id}/export?as=file` streams for a feed whose format is a text list
 /// (`text/plain; charset=utf-8`; a MISP warninglist's is JSON).
 fn file_export_schema(_: &mut Components) -> Value {
@@ -1684,6 +1712,43 @@ mod tests {
         assert_eq!((h.decisive, h.also_matched), (5.0, 0.0));
         let h = hits_in(&c, "none", since).unwrap();
         assert_eq!((h.decisive, h.also_matched), (0.0, 0.0));
+    }
+
+    /// The export's JSON answer is a feed export or a MISP file export, each branch requiring its
+    /// own fields; the imports still read `FeedExport` alone.
+    #[test]
+    fn export_response_describes_both_json_shapes() {
+        let d = crate::web::openapi::document();
+        let op =
+            |path: &str, method: &str| &d["paths"][format!("{}{path}", crate::web::openapi::PREFIX)][method];
+        let json = |at: &serde_json::Value| at["content"]["application/json"]["schema"].clone();
+        let export = json(&op("/feeds/{id}/export", "get")["responses"]["200"]);
+        let branches = export["oneOf"].as_array().expect("oneOf");
+        assert_eq!(branches.len(), 2, "{export}");
+        assert_eq!(branches[0]["allOf"][0]["$ref"], "#/components/schemas/FeedExport");
+        assert_eq!(
+            branches[0]["allOf"][1]["required"],
+            serde_json::json!(["picket_feed_export"])
+        );
+        assert_eq!(branches[1]["$ref"], "#/components/schemas/MispFeedExport");
+        let misp = &d["components"]["schemas"]["MispFeedExport"];
+        for f in ["name", "type", "picket_feed", "list", "picket_first_seen"] {
+            assert!(misp["properties"][f].is_object(), "{f}");
+            assert!(
+                misp["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(f)),
+                "{f}"
+            );
+        }
+        let feed_export = serde_json::json!({"$ref": "#/components/schemas/FeedExport"});
+        assert_eq!(json(&op("/feeds/import", "post")["requestBody"]), feed_export);
+        assert_eq!(
+            json(&op("/feeds/{id}/import", "post")["requestBody"]),
+            feed_export
+        );
+        assert!(d["components"]["schemas"]["FeedExport"].get("required").is_none());
     }
 }
 

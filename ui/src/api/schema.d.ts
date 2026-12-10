@@ -7292,6 +7292,18 @@ export interface components {
              */
             allow_networks?: components["schemas"]["NetworkRef"][];
         };
+        /** @description A MISP warninglist feed's file export: the warninglist (name, type, list), the feed's settings as picket_feed, and each entry's first-seen date in picket_first_seen. */
+        MispFeedExport: {
+            list: string[];
+            name: string;
+            picket_feed: components["schemas"]["ExportSettings"];
+            /** @description Each entry of list to the time it was first seen. */
+            picket_first_seen: {
+                [key: string]: string;
+            };
+            /** @description The feed's MISP type (hostname when it has none). */
+            type: string;
+        };
         Mode: "replace" | "aggregate" | "drop";
         ModeSpec: {
             /** @description `aggregate` only: close an entry this long after the first applied run without it. */
@@ -15064,7 +15076,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["FeedExport"];
+                    "application/json": (components["schemas"]["FeedExport"] & unknown) | components["schemas"]["MispFeedExport"];
                     "text/plain": string;
                 };
             };
