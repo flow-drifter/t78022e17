@@ -32,6 +32,8 @@ use picket_bundle::verdict::VerdictKind;
 use picket_edge::service::{self, Options, Running, Tuning};
 use support::{MockCore, wait_until, write_edge_json};
 
+/// How long a wait lasts. A busy machine can keep these tests short of CPU, but not of disk
+/// ([`dirs`]): under the load of `scripts/activation-under-load.py` the slowest wait took 8.5 s.
 const T: Duration = Duration::from_secs(30);
 
 struct Dirs {
@@ -41,8 +43,11 @@ struct Dirs {
     run: PathBuf,
 }
 
+/// The edge's directories, in memory: it fsyncs its state at every activation step (an object
+/// gate makes over 5,000), so on a disk the waits measure how busy the machine's other writers
+/// keep it, and ran out of [`T`] with every state on its way (#209).
 fn dirs() -> Dirs {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
     let root = tmp.path().to_path_buf();
     Dirs {
         config: root.join("dev/edge.json"),
