@@ -1947,25 +1947,19 @@ where
     }
 }
 
+/// Gives up after `timeout`. A syscall that blocks the thread past it can still end in a dump:
+/// [`Interfaces::publish`] refuses one that comes after the refresh's deadline.
 async fn dump_with_timeout<S, F>(timeout: Duration, open_socket: F) -> anyhow::Result<Dump>
 where
     S: AsyncSocket,
     F: FnOnce() -> io::Result<S>,
 {
-    let started = Instant::now();
-    let dump = tokio::time::timeout(timeout, async move {
+    tokio::time::timeout(timeout, async move {
         let socket = open_socket()?;
         dump_on_socket(socket).await
     })
     .await
-    .map_err(|_| anyhow::anyhow!("interface dump timed out"))??;
-    // `tokio::time::timeout` polls the inner future before checking its timer, so a blocked RTNL
-    // syscall that outlasted `timeout` and returned `Ok(dump)` on that poll could still win the
-    // race. Reject any dump whose monotonic elapsed duration exceeded `timeout`.
-    if started.elapsed() > timeout {
-        anyhow::bail!("interface dump exceeded deadline");
-    }
-    Ok(dump)
+    .map_err(|_| anyhow::anyhow!("interface dump timed out"))?
 }
 
 async fn dump_kernel() -> anyhow::Result<Dump> {
@@ -3233,24 +3227,6 @@ mod tests {
             Err(io::ErrorKind::PermissionDenied.into())
         });
         assert!(refused.await.is_err());
-    }
-
-    /// A syscall that blocks the thread past the limit and then succeeds is late as well.
-    #[test]
-    fn a_refresh_whose_syscall_blocked_past_its_limit_is_late() {
-        let limit = Duration::from_millis(25);
-        let complete = vec![links(), dumped(v4_msgs()), dumped(vec![])];
-        let (sock, probe) = FakeNetlinkSocket::new(complete, vec![]);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let late = runtime.block_on(dump_with_timeout(limit, move || {
-            std::thread::sleep(limit * 2);
-            Ok(sock)
-        }));
-        assert!(late.is_err());
-        assert!(probe.dropped.load(Acquire));
     }
 
     #[tokio::test]
