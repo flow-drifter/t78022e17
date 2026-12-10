@@ -25524,6 +25524,21 @@
             },
             "description": "`forbidden: bad Origin`: the Origin isn't the page's own (`https://` and the Host; `http://` with web.tls off)."
           },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "`too many event streams` (`text/plain`): core already serves as many UI WebSockets as it allows. `unavailable` (`application/json`): the session policy is updating; try again after `Retry-After`."
+          },
           "default": {
             "content": {
               "application/json": {

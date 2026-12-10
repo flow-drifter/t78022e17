@@ -1757,7 +1757,9 @@ pub fn routes() -> Routes {
             .status_desc("Switching Protocols: the connection is a WebSocket of UiEventFrame text frames")
             .ok_with(super::events::frame_schema)
             .err_plain("400", "The request isn't a WebSocket upgrade (the `Connection`, `Upgrade`, `Sec-WebSocket-Version` or `Sec-WebSocket-Key` header is missing or wrong).")
-            .err_plain("403", "`forbidden: bad Origin`: the Origin isn't the page's own (`https://` and the Host; `http://` with web.tls off)."),
+            .err_plain("403", "`forbidden: bad Origin`: the Origin isn't the page's own (`https://` and the Host; `http://` with web.tls off).")
+            .err_plain("503", "`too many event streams` (`text/plain`): core already serves as many UI WebSockets as it allows.")
+            .err("503", "`unavailable` (`application/json`): the session policy is updating; try again after `Retry-After`."),
             super::events::upgrade,
         )
         .route(
