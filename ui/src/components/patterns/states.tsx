@@ -70,13 +70,13 @@ export function ErrorState({ error, onRetry, className }: { error: unknown; onRe
 /**
  * A refetch of data still shown failed: the data stays, and with it any draft a form or editor
  * built on it (core.md §12: an edit is never lost to a failed read); this says what failed, with
- * Retry.
+ * Retry. `what` names the data when a panel also shows other data that did not fail.
  */
-export function RefetchError({ error, onRetry, className }: { error: unknown; onRetry?: () => void; className?: string }) {
+export function RefetchError({ error, onRetry, className, what }: { error: unknown; onRetry?: () => void; className?: string; what?: string }) {
   return (
     <div role="alert" data-testid="refetch-error" className={cn("flex flex-wrap items-center gap-2 rounded-lg border border-critical/40 bg-critical-surface px-3 py-2 text-body", className)}>
       <AlertTriangleIcon className="size-4 shrink-0 text-critical-foreground" aria-hidden />
-      <span className="text-critical-foreground">Couldn't refresh: {errorMessage(error)}. What's shown may be out of date.</span>
+      <span className="text-critical-foreground">Couldn't refresh{what ? " " + what : ""}: {errorMessage(error)}. What's shown may be out of date.</span>
       {onRetry && (
         <Button variant="outline" size="sm" className="ml-auto" onClick={onRetry}>
           <RefreshCwIcon /> Retry
