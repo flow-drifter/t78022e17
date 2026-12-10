@@ -92,7 +92,13 @@ describe("a 401", () => {
 
 describe("a check", () => {
   it("covers what is asked before it is sent; what is asked after needs one more", async () => {
+    const change = held<undefined>();
+    const changed = session.changeCookie(() => change.promise);
     const asked = [session.confirm(), session.confirm()];
+    await tick();
+    expect(checks).toHaveLength(0);
+    change.resolve(undefined);
+    await changed;
     await tick();
     expect(checks).toHaveLength(1);
     asked.push(session.confirm(), session.confirm());
@@ -222,6 +228,19 @@ describe("a page a 401 signed out", () => {
     expect(checks).toHaveLength(1);
   });
 
+  it("is let back in by a check asked for while an earlier one, answered 401, was out", async () => {
+    const read = session.mark();
+    void session.confirm();
+    await tick();
+    noteUnauthenticated("session_expired", session.mark());
+    // Another tab's sign-in, seen by a read sent before the 401 came.
+    noteSessionView(B, read);
+    await answer(0, ENDED);
+    expect(session.get()).toBe("expired");
+    await answer(1, { view: B });
+    expect(session.get()).toBe("ok");
+  });
+
   it("has a newer 401 count from when it arrives, and asks nothing for an unclear one", async () => {
     const early = session.mark();
     noteSessionView(A, session.mark());
@@ -251,12 +270,11 @@ it("a deadline covers the whole answer: past it the request is aborted and a lat
   vi.useFakeTimers();
   try {
     const late = held<string>();
-    const abort = vi.fn();
+    const abort = vi.fn(() => late.reject(new Error("aborted")));
     const waiting = expect(withDeadline(late.promise, 1000, () => new OutcomeUnknown("too late"), abort)).rejects.toThrow("too late");
     await vi.advanceTimersByTimeAsync(1000);
     await waiting;
     expect(abort).toHaveBeenCalledOnce();
-    late.resolve("x");
     expect(await withDeadline(Promise.resolve("in time"), 1000, () => new Error("no"), abort)).toBe("in time");
     await expect(withDeadline(Promise.reject(new Error("refused")), 1000, () => new Error("no"), abort)).rejects.toThrow("refused");
     expect(abort).toHaveBeenCalledOnce();

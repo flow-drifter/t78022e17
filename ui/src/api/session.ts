@@ -148,8 +148,9 @@ export function withDeadline<T>(p: Promise<T>, ms: number, onLate: () => Error, 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      abort?.();
+      // First, or the request's own failure on abort would be the outcome.
       reject(onLate());
+      abort?.();
     }, ms);
   });
   return Promise.race([p, late]).finally(() => clearTimeout(timer));
@@ -185,8 +186,7 @@ async function runChecks(mine: Check, from: () => Promise<Confirmation>): Promis
       if (check !== mine) return "unknown";
       outcome = judge(mark, answer);
     }
-    // A check that signed the page out settles whatever was asked meanwhile.
-    if (outcome === "ended" || (outcome !== null && mine.asks === covered)) {
+    if (outcome !== null && mine.asks === covered) {
       check = null;
       return outcome;
     }
@@ -253,7 +253,7 @@ export const session = {
     mine.out++;
     const run = mine.last.then(async () => {
       try {
-        if (when && !when()) return SKIPPED;
+        if (changes !== mine || (when && !when())) return SKIPPED;
         const out = await send();
         if (changes !== mine) return SKIPPED;
         cookieReplacedHere();
