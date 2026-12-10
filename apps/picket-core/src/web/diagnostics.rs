@@ -330,6 +330,21 @@ impl Drop for ExportingEdge {
     }
 }
 
+/// Bytes an edge export keeps free for its truncation line.
+const TRUNCATED_ROOM: usize = 128;
+
+/// An edge export's text with the slot it holds ([`ExportingEdge`]).
+struct EdgeExportBody {
+    text: String,
+    _slot: ExportingEdge,
+}
+
+impl AsRef<[u8]> for EdgeExportBody {
+    fn as_ref(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+}
+
 /// How long an edge export may take in all: what it read by then is exported, marked.
 const EDGE_EXPORT_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long an edge export waits for the edge's slot (a viewer's read in flight) before a page.
@@ -349,7 +364,7 @@ pub async fn edge_export(
         return Err(ApiError::not_found("no such edge"));
     }
     let unavailable = |code, m: &str| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code, m.to_owned());
-    let _exporting = ExportingEdge::start(&edge).ok_or_else(|| {
+    let exporting = ExportingEdge::start(&edge).ok_or_else(|| {
         unavailable(
             "busy",
             "another export of this edge's diagnostics is being made; try again in a moment",
@@ -381,9 +396,16 @@ pub async fn edge_export(
             cut = Some("the edge took too long to read them all");
             break;
         }
-        let busy_until = tokio::time::Instant::now() + EDGE_EXPORT_BUSY_WAIT;
+        let busy_until = (tokio::time::Instant::now() + EDGE_EXPORT_BUSY_WAIT).min(deadline);
         let page = loop {
-            match s.edges.hub.diag_page(&edge, query.clone()).await {
+            // The whole export's deadline bounds each page read too.
+            let Ok(read) =
+                tokio::time::timeout_at(deadline, s.edges.hub.diag_page(&edge, query.clone())).await
+            else {
+                cut = Some("the edge took too long to read them all");
+                break 'pages;
+            };
+            match read {
                 Err(DiagFailure::Busy) if tokio::time::Instant::now() < busy_until => {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
@@ -416,14 +438,30 @@ pub async fn edge_export(
                 }
             }
         };
-        for l in page.items {
-            let line = format!(
+        // Lines the edge says are missing: between the last page and this one, or (dropped) older
+        // than this page's buffered lines. Marked where they are, so the file isn't taken as whole.
+        let gap = page.gap.map(|g| match g {
+            picket_api::diag::Gap::Restarted => {
+                (true, "the edge restarted: lines it kept in memory are gone")
+            }
+            picket_api::diag::Gap::Removed => (true, "a log file was deleted by the edge's retention"),
+            picket_api::diag::Gap::Dropped => (false, "the edge's in-memory buffer dropped older lines"),
+        });
+        let marks = |before: bool| {
+            gap.filter(|(b, _)| *b == before)
+                .map(|(_, why)| format!("[gap: lines are missing here: {why}]\n"))
+        };
+        let page_lines = page.items.into_iter().map(|l| {
+            format!(
                 "{} {:<5} {name}: {}\n",
                 crate::util::ts(&l.at),
                 format!("{:?}", crate::diag::Severity::from(l.severity)).to_uppercase(),
                 l.text
-            );
-            if bytes + line.len() > EXPORT_BYTES {
+            )
+        });
+        for line in marks(true).into_iter().chain(page_lines).chain(marks(false)) {
+            // Room is kept for the truncation line.
+            if bytes + line.len() > EXPORT_BYTES - TRUNCATED_ROOM {
                 cut = Some("to keep this export within 10 MiB");
                 break 'pages;
             }
@@ -443,6 +481,11 @@ pub async fn edge_export(
         text.push_str(line);
     }
     let file = format!("{name}-diagnostics-{edge}-{}.txt", now.strftime("%Y%m%dT%H%M%SZ"));
+    // The bytes hold the edge's export slot until the transport frees them, as core's export does.
+    let body = axum::body::Body::from(bytes::Bytes::from_owner(EdgeExportBody {
+        text,
+        _slot: exporting,
+    }));
     Ok((
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
@@ -451,7 +494,7 @@ pub async fn edge_export(
                 format!("attachment; filename=\"{file}\""),
             ),
         ],
-        text,
+        body,
     )
         .into_response())
 }

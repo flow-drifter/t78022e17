@@ -350,16 +350,13 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
 
     send(
         &mut ws,
-        reply(
-            &req["id"],
-            json!([line(3, "error"), line(2, "info")]),
-            json!("c2"),
-        ),
+        json!({"type": "diag_reply", "data": {"id": req["id"],
+               "page": {"items": [line(3, "error"), line(2, "info")], "next_cursor": "c2"}}}),
     )
     .await;
     let req = recv_type(&mut ws, "diag_request").await.unwrap();
     assert_eq!(req["query"]["cursor"], json!("c2"));
-    send(&mut ws, json!({"type": "diag_reply", "data": {"id": req["id"], "page": {"items": [line(1, "warn")], "next_cursor": null}}})).await;
+    send(&mut ws, json!({"type": "diag_reply", "data": {"id": req["id"], "page": {"items": [line(1, "warn")], "next_cursor": null, "gap": "restarted"}}})).await;
     let (st, cd, body) = export.await.unwrap();
     assert_eq!(st, StatusCode::OK, "{body}");
     assert!(
@@ -371,6 +368,7 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
         lines,
         [
             "2026-12-10T10:00:01.000000Z WARN  picket-edge-update: lock 1",
+            "[gap: lines are missing here: the edge restarted: lines it kept in memory are gone]",
             "2026-12-10T10:00:02.000000Z INFO  picket-edge-update: lock 2",
             "2026-12-10T10:00:03.000000Z ERROR picket-edge-update: lock 3",
         ]
