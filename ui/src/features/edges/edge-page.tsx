@@ -195,7 +195,7 @@ function listenersReadNote(listeners: ListenersQuery): React.ReactNode {
 }
 
 /** The listeners assigned to this edge, each with what the edge reports about it. */
-function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeStatusView | undefined; listeners: ListenersQuery }) {
+function Listeners({ edge, status, listeners }: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; listeners: ListenersQuery }>) {
   const id = edge.id ?? "";
   const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
   const rollout = configRollout({ edges: [edge], statuses: new Map(status ? [[id, status]] : []), loading: false, unread: [], error: null })[0];
@@ -245,41 +245,48 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
   );
 }
 
+/** Whether core hears from the edge now, since when, and from where. */
+function ConnectionNow({ status: s }: Readonly<{ status: EdgeStatusView }>) {
+  const c = connectionWords(s.online, s.last_seen);
+  return (
+    <Panel title="Connection now">
+      <Facts
+        items={[
+          [
+            "State",
+            <StatusText tone={c.tone}>
+              {c.word}
+              {!s.online && s.last_seen ? " (no word from it for 90 seconds or more)" : ""}
+            </StatusText>,
+          ],
+          ["Last heard from", s.last_seen ? <TimeAgo value={s.last_seen} /> : "Never"],
+          [
+            "Connected",
+            s.session ? (
+              <span>
+                from <SafeText mono>{s.session.addr}</SafeText> since {formatTime(s.session.since)}
+              </span>
+            ) : (
+              "Not connected"
+            ),
+          ],
+          ["Starts since it last connected", s.hello ? String(s.hello.starts ?? 0) : "Not reported"],
+        ]}
+      />
+    </Panel>
+  );
+}
+
 function Overview({ edge, status: s, listeners }: Readonly<{ edge: EdgeView; status: EdgeStatusView; listeners: ListenersQuery }>) {
   const release = releaseOf(s);
   const { offered, running } = release;
   const releaseNext = releaseNextWords(release);
-  const c = connectionWords(s.online, s.last_seen);
   const versions = edgeVersions(s);
   const diag = diagLogWords(s.diag_log);
   return (
     <div className="space-y-4">
       <div className="grid gap-4 lg:grid-cols-2">
-        <Panel title="Connection now">
-          <Facts
-            items={[
-              [
-                "State",
-                <StatusText tone={c.tone}>
-                  {c.word}
-                  {!s.online && s.last_seen ? " (no word from it for 90 seconds or more)" : ""}
-                </StatusText>,
-              ],
-              ["Last heard from", s.last_seen ? <TimeAgo value={s.last_seen} /> : "Never"],
-              [
-                "Connected",
-                s.session ? (
-                  <span>
-                    from <SafeText mono>{s.session.addr}</SafeText> since {formatTime(s.session.since)}
-                  </span>
-                ) : (
-                  "Not connected"
-                ),
-              ],
-              ["Starts since it last connected", s.hello ? String(s.hello.starts ?? 0) : "Not reported"],
-            ]}
-          />
-        </Panel>
+        <ConnectionNow status={s} />
         <Panel title="Software and machine">
           <Facts
             items={[
