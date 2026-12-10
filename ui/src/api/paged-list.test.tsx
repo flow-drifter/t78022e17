@@ -70,6 +70,23 @@ describe("joining the newest pages to the loaded ones (withNewest)", () => {
     const d = withNewest(data(page(["4", "3"], "c1"), page(["2", "1"], null)), data(page(["9", "8"], "after-8")), byId);
     expect(d).toEqual(data(page(["9", "8"], "after-8")));
   });
+
+  it("keeps what the joined page says of missing lines, or else what the fresh one says", () => {
+    const loaded = (gap: string | null) => data({ ...page(["4", "3"], "c1"), gap } as P, page(["2"], null));
+    const fresh = (gap: string | null) => data({ ...page(["5", "4"], "x"), gap } as P);
+    const gaps = (d: List) => d.pages.map((p) => (p as { gap?: string | null }).gap ?? null);
+    expect(gaps(withNewest(loaded("dropped"), fresh(null), byId))).toEqual(["dropped", null]);
+    expect(gaps(withNewest(loaded(null), fresh("dropped"), byId))).toEqual(["dropped", null]);
+    expect(gaps(withNewest(loaded(null), fresh(null), byId))).toEqual([null, null]);
+  });
+
+  it("keeps the loaded pages when the fresh ones hold no row but have more after them, and clears them at the list's end", () => {
+    const loaded = data(page([], "c1"), page(["1"], "c2"));
+    expect(withNewest(loaded, data(page([], "x"), page([], "y")), byId)).toBe(loaded);
+    const lossy = withNewest(loaded, data({ ...page([], "x"), gap: "dropped" } as P, page([], "y")), byId);
+    expect(lossy).toEqual({ ...loaded, pages: [{ ...page([], "c1"), gap: "dropped" }, page(["1"], "c2")] });
+    expect(withNewest(loaded, data(page([], "x"), page([], null)), byId).pages).toEqual([page([], "x"), page([], null)]);
+  });
 });
 
 describe("rows that left a moving window (pruned)", () => {
