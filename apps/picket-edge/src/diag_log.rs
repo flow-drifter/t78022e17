@@ -30,6 +30,8 @@
 //! - A line whose stderr write fails too is lost: [`lost`] counts them for the heartbeat.
 //! - Every line is redacted before it goes anywhere ([`redacted`]): resolved secret values become
 //!   their references and credentials of known shapes are scrubbed, as core does (#418).
+//! - While the service routes, the lines that go to stderr are also kept in memory for the
+//!   viewer, which reads them back with the files' ([`crate::diag_read`], #418).
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, IsTerminal as _, Write};
@@ -399,8 +401,12 @@ impl Router {
     }
 }
 
-/// Writes `line` to the fallback, counting it lost if that fails too.
+/// Writes `line` to the fallback, counting it lost if that fails too. While the service routes
+/// its lines, it's kept in [`crate::diag_read::BUFFER`] as well, for the viewer.
 fn to(fallback: &mut dyn Write, line: &[u8]) {
+    if routed() {
+        crate::diag_read::BUFFER.push(Timestamp::now(), line);
+    }
     if fallback.write_all(line).is_err() {
         LOST.fetch_add(1, Ordering::Relaxed);
     }
@@ -714,7 +720,7 @@ fn rotate(dir: &Path, path: &Path) -> io::Result<PathBuf> {
 }
 
 /// The service's own rotated files (the ones it may delete), oldest (lowest number) first.
-fn rotated(dir: &Path) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)>> {
+pub(crate) fn rotated(dir: &Path) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)>> {
     numbered(dir, true)
 }
 
