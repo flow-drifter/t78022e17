@@ -1990,6 +1990,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_drain_while_the_ssd_is_below_its_floor_sees_only_segments_with_records() {
+        let d = tempfile::tempdir().unwrap();
+        let ssd = d.path().join("ssd/spool");
+        let space = |avail| {
+            Some(spool::SsdSpace {
+                avail,
+                floor: 1 << 30,
+            })
+        };
+        let sink = Arc::new(ScriptSink::default());
+        let (mut s, p, env, _d, _c) = shipper(d.path(), sink.clone());
+        *env.ssd.lock().unwrap() = Some(ssd);
+        // Below the floor twice, then with room again: each round spools and drains.
+        for (round, avail, loc) in [
+            (1, 0, spool::Loc::DataDir),
+            (2, 0, spool::Loc::DataDir),
+            (3, 100 << 30, spool::Loc::Ssd),
+        ] {
+            *env.space.lock().unwrap() = space(avail);
+            *sink.default.lock().unwrap() = Some(PostOutcome::Unreachable("down".into()));
+            for part in ["a", "b"] {
+                assert!(p.event(&format!("{part}{round}"), fields(&[])));
+                s.collect();
+                s.retry_at = None;
+                s.step().await;
+            }
+            let keys = s.spool.keys();
+            assert_eq!(keys.len(), 1, "round {round}: {keys:?}");
+            assert_eq!(keys[0].loc, loc);
+            *sink.default.lock().unwrap() = Some(PostOutcome::Acked);
+            s.retry_at = None;
+            s.step().await;
+            assert!(s.spool.is_empty());
+            assert_eq!(s.mode, Mode::Memory);
+        }
+        let lines: Vec<String> = sink.batches.lock().unwrap().iter().flatten().cloned().collect();
+        assert_eq!(names(&lines), vec!["a1", "b1", "a2", "b2", "a3", "b3"]);
+    }
+
+    #[tokio::test]
     async fn a_failed_spool_write_keeps_its_records_and_every_one_arrives() {
         // edge.md §11, edge-unifi.md §1 (no spool record is lost): a record whose append failed
         // part-way stays buffered, and nothing spooled after it is hidden behind the damage.
