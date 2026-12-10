@@ -590,7 +590,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
       const attempt = async (): Promise<void> => {
         try {
           const outcome = await save.mutateAsync({ compose });
-          if (follow) followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, follow);
+          if (follow) followEffects(key, (outcome as { effects?: NonNullable<Follow["effects"]> }).effects, follow);
         } catch (e) {
           if (follow) endFollow(key, follow);
           if (!(e instanceof NeedsConfirmation)) throw e;

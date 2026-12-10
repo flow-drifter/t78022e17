@@ -16,7 +16,7 @@ import type { Composed } from "@/api/queries/entities";
 import type { Issue, ProfileDef, ResolvedView } from "@/api/types";
 import { COUPLED_FIELDS, deepEqual } from "@/lib/merge";
 import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { getProfileResolved, profileFollowKey } from "./data";
 import { FIELDS, PROFILE_LAYERS, bodyOf, soundValues, changeLines, replacedLine, withoutSystem, changedFields, defaultOf, fieldOf, hiddenWhy, inheritedValues, overrideKey, overridesOf, provenanceOf, validateProfile, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
@@ -190,7 +190,7 @@ export function useProfileForm({
           : args;
         try {
           const outcome = await save.mutateAsync(sent);
-          if (follow) followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, follow);
+          if (follow) followEffects(key, (outcome as { effects?: NonNullable<Follow["effects"]> }).effects, follow);
           setWarnings(((outcome as { warnings?: Issue[] }).warnings ?? []).filter((w) => w.severity !== "error"));
         } catch (e) {
           if (follow) endFollow(key, follow);

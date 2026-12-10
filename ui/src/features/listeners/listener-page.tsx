@@ -20,7 +20,7 @@ import { useDeleteEntity, useEdges, useEntities, useEntity, useListenerCheck, us
 import type { EdgeView, ListenerDef } from "@/api/types";
 import { schemaProvenance } from "@/lib/provenance";
 import { LISTENER_PROTO, label, options } from "@/lib/terms";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { canonicalIp, isDnsName, isIpAddress, isUnspecified, isZoneItself, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
@@ -399,7 +399,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
       const follow = followConfigChange(key, saved ? "Listener saved" : "Listener created", statuses);
       try {
         const outcome = await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, follow);
+        followEffects(key, (outcome as { effects?: NonNullable<Follow["effects"]> }).effects, follow);
       } catch (e) {
         endFollow(key, follow);
         throw e;

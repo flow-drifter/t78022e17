@@ -22,7 +22,7 @@ import { StaleEntity } from "@/api/errors";
 import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/queries";
 import type { ResolvedView, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { UPSTREAM_LAYERS, isPlain, mergeIntents, presetRefOf, sameJson, storedIntent, type PresetRef } from "@/features/lists/inherit";
 import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
@@ -474,7 +474,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
       const follow = followConfigChange(key, saved ? "Upstream saved" : "Upstream created", edges);
       try {
         const outcome = saved ? await updateUpstream(save.mutateAsync, v.id, body, base ?? view, overwrite) : await save.mutateAsync({ body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, follow);
+        followEffects(key, (outcome as { effects?: NonNullable<Follow["effects"]> }).effects, follow);
       } catch (e) {
         endFollow(key, follow);
         throw e;

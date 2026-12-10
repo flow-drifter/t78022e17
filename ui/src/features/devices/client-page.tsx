@@ -19,7 +19,7 @@ import { useConfigImpact, useDeleteEntity, useEntities, useEntity, useSaveEntity
 import type { components } from "@/api/schema";
 import type { ClientDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { CLIENTS_FOLLOW, useDeviceLabel, useSeenDevices } from "./devices-page";
 import { PRIVATE_MAC_TEXT, deviceLabel, isHyperVMac, isPrivateMac, newClientOf, normalizeMac } from "./mac";
@@ -132,7 +132,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
       const follow = followConfigChange(key, saved ? "Client entry saved" : "Client entry created", edges);
       try {
         const outcome = await save.mutateAsync(saved ? { id: saved.name ?? "", body, base: overwrite ? undefined : base } : { body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, follow);
+        followEffects(key, (outcome as { effects?: NonNullable<Follow["effects"]> }).effects, follow);
       } catch (e) {
         endFollow(key, follow);
         throw e;

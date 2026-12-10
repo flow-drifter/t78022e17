@@ -317,7 +317,7 @@ export function useListsForm<K extends ListsKind>({
         try {
           const write = (a: WriteArgs<K>) => mutation.mutateAsync(a);
           const outcome = saveOver ? await saveOver(args, write) : await write(args);
-          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, follow);
+          followEffects(key, (outcome as { effects?: NonNullable<Follow["effects"]> }).effects, follow);
           setWarnings(outcome.warnings.filter((w) => w.severity !== "error"));
           // A save that made or deleted feeds changed more than this entity: core also takes a
           // deleted feed out of its bundles, and no event says so. Everything configured is read again.
