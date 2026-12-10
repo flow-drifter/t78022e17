@@ -478,6 +478,27 @@ describe("clients and the default profile", () => {
     expect(previews(calls).at(-1)?.body).toMatchObject({ kind: "client", op: "delete", id: "tablet" });
   });
 
+  it("saves a client entry conditional on the revision it was edited from, and offers the changed-elsewhere choice once core refuses it (#459)", async () => {
+    const user = userEvent.setup();
+    const { calls, edit } = core();
+    renderApp("/clients/tablet");
+    const form = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.type(within(form).getByRole("textbox", { name: "Name" }), "-2");
+    // Another writer changes the entry after the form loaded it.
+    edit("tablet", { source_ips: ["192.0.2.0/24"] });
+    await user.click(within(form).getByRole("button", { name: "Save client" }));
+    const conflict = await within(form).findByRole("alert", undefined, T);
+    expect(conflict).toHaveTextContent("Not saved: this was changed elsewhere after you opened it.");
+    expect(mutations(calls)).toHaveLength(1);
+    expect(mutations(calls)[0]).toMatchObject({ method: "PUT", path: "/clients/tablet", body: { name: "tablet-2" } });
+    expect(Object.fromEntries(mutations(calls)[0]!.query)).toEqual({ base_revision: "r1" });
+    // Saving over it is unconditional.
+    await user.click(within(conflict).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]).toMatchObject({ method: "PUT", path: "/clients/tablet", body: { name: "tablet-2" } });
+    expect(Object.fromEntries(mutations(calls)[1]!.query)).toEqual({});
+  });
+
   it("reorders the list, which decides which entry wins", async () => {
     const user = userEvent.setup();
     const { calls } = core();

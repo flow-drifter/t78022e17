@@ -131,7 +131,10 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
       // What each edge is served now, to tell the configuration this save produces from it.
       const follow = followConfigChange(key, saved ? "Client entry saved" : "Client entry created", edges);
       try {
-        const outcome = await save.mutateAsync(saved ? { id: saved.name ?? "", body, base: overwrite ? undefined : base } : { body });
+        // Conditional on the entry the draft started from: core refuses it (`409 intent_changed`,
+        // the form's changed-elsewhere choice) once the entry changed since. An overwrite is not.
+        const flags = overwrite ? undefined : { base_revision: base?.revision ?? undefined };
+        const outcome = await save.mutateAsync(saved ? { id: saved.name ?? "", body, flags } : { body });
         followEffects(key, (outcome as { effects?: NonNullable<Follow["effects"]> }).effects, follow);
       } catch (e) {
         endFollow(key, follow);
