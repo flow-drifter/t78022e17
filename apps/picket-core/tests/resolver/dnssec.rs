@@ -3270,43 +3270,125 @@ async fn nsec_records_at_a_delegation_stay_with_their_zones() {
     }
 }
 
-/// Issue #138 item 95: an inconclusive fallback or SERVFAIL result isn't reused within the
-/// dedupe window. A SERVFAIL item is never retried, so the next record checks the name again.
+/// Issues #138 (item 95) and #207: an Indeterminate SERVFAIL result isn't kept for the dedupe
+/// window. A SERVFAIL item is never retried, so a later record checks the name again, once per
+/// `SERVFAIL_RECHECK` while the upstream and core's own query keep failing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_indeterminate_servfail_result_is_checked_again() {
-    let s = Setup::new(None).await;
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(None, Some(&time)).await;
     s.world
         .servfail
         .lock()
         .unwrap()
         .insert("www.expired.test.".into());
-    let servfail = || {
-        s.q(
-            "www.expired.test",
-            "A",
-            "SERVFAIL",
-            "servfail",
-            None,
-            &[],
-            json!({}),
-        )
-    };
-    s.post(vec![servfail()]).await;
-    s.run().await;
-    assert_eq!(s.results("www.expired.test").await[0].0, "indeterminate");
-    // The core resolver's SERVFAIL was transient; the name is checked again for the next record.
+    for _ in 0..3 {
+        s.post(vec![servfail(&s, "www.expired.test")]).await;
+        s.run().await;
+    }
+    assert_eq!(s.outcome("www.expired.test").await, "indeterminate");
+    assert_eq!(s.world.asked("www.expired.test.", "A"), 1, "once per interval");
+    // The core resolver's SERVFAIL was transient; the name is checked again after the interval.
     s.world.servfail.lock().unwrap().clear();
-    s.post(vec![servfail()]).await;
+    step_past_recheck(&time);
+    s.post(vec![servfail(&s, "www.expired.test")]).await;
     s.run().await;
     let r = s.results("www.expired.test").await;
     assert_eq!(r.len(), 2, "{r:?}");
     assert_eq!(r[1].0, "bogus", "{r:?}");
-    assert_eq!(s.world.asked("www.expired.test.", "A"), 2);
-    // A conclusive result is reused within the window (equivalent work).
-    s.post(vec![servfail()]).await;
+    // A Bogus result is reused for the whole window: its alert is raised already.
+    step_past_recheck(&time);
+    s.post(vec![servfail(&s, "www.expired.test")]).await;
     s.run().await;
     assert_eq!(s.results("www.expired.test").await.len(), 2);
     assert_eq!(s.world.asked("www.expired.test.", "A"), 2);
+}
+
+/// A record of an upstream's SERVFAIL for `qname`.
+fn servfail(s: &Setup, qname: &str) -> Value {
+    s.q(qname, "A", "SERVFAIL", "servfail", None, &[], json!({}))
+}
+
+/// Steps the wall clock to when a SERVFAIL record no longer takes an earlier result.
+fn step_past_recheck(time: &picket_core::clock::ManualTime) {
+    let by = picket_core::dnssec::queue::SERVFAIL_RECHECK + Duration::from_secs(1);
+    time.step_wall(jiff::SignedDuration::try_from(by).unwrap());
+}
+
+/// Issue #207: a zone that breaks after a fallback query judged it Secure raises `dnssec_bogus`
+/// at the upstream's SERVFAIL, inside the dedupe window; a NOERROR record still takes the result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_servfail_rechecks_a_name_judged_secure() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(None, Some(&time)).await;
+    let t = u32::try_from(time.now().as_second()).unwrap();
+    // `test.`'s signatures end in an hour, the root's hold for a month.
+    let w = two_zones(
+        &Key::generate(),
+        &Key::generate(),
+        (t - 86_400, t + 3600),
+        (t - 86_400, t + 30 * 86_400),
+    );
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+    let fallback = || {
+        s.q(
+            "www.test",
+            "A",
+            "NOERROR",
+            "allow",
+            None,
+            &["192.0.2.1"],
+            json!({"truncated": true}),
+        )
+    };
+    let alerts = || s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'");
+    s.post(vec![fallback()]).await;
+    s.run().await;
+    assert_eq!(s.outcome("www.test").await, "secure");
+    // The zone's signatures expire. A NOERROR record is equivalent work.
+    time.step_wall(jiff::SignedDuration::from_hours(2));
+    s.post(vec![fallback()]).await;
+    s.run().await;
+    assert_eq!(w.asked("www.test.", "A"), 1, "the Secure result is reused");
+    assert_eq!(alerts().await, 0);
+    s.post(vec![servfail(&s, "www.test")]).await;
+    s.run().await;
+    let r = s.results("www.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[1].0, "bogus", "{r:?}");
+    assert_eq!(r[1].1["kind"], json!("servfail"));
+    assert_eq!(alerts().await, 1);
+    // Later NOERROR records take the Bogus result.
+    s.post(vec![fallback()]).await;
+    s.run().await;
+    assert_eq!(w.asked("www.test.", "A"), 2);
+}
+
+/// Issue #207: an upstream that keeps failing for a name core judges Secure causes one check per
+/// `SERVFAIL_RECHECK`, however many records it fails. An Insecure result holds for the whole
+/// dedupe window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persistent_upstream_servfail_is_checked_once_per_interval() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(None, Some(&time)).await;
+    for checks in 1..=3 {
+        for _ in 0..3 {
+            s.post(vec![servfail(&s, "www.test")]).await;
+            s.run().await;
+        }
+        let r = s.results("www.test").await;
+        assert_eq!(r.len(), checks, "{r:?}");
+        assert!(r.iter().all(|r| r.0 == "secure"), "{r:?}");
+        assert_eq!(s.world.asked("www.test.", "A"), checks);
+        step_past_recheck(&time);
+    }
+    for _ in 0..2 {
+        s.post(vec![servfail(&s, "www.unsigned.test")]).await;
+        s.run().await;
+        step_past_recheck(&time);
+    }
+    assert_eq!(s.outcome("www.unsigned.test").await, "insecure");
 }
 
 /// Issue #138 item 95: a record that takes a known Insecure result is still offered to the

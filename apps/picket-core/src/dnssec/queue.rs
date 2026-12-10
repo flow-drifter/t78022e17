@@ -7,11 +7,14 @@
 //!   record whose check already has a result takes it at once; one whose check is queued joins
 //!   the item, which gathers its edge, client and upstream group and the record's coverage count
 //!   ([`Context`]). A new item beyond the queue's cap, or its edge's share of it, is dropped.
-//!   An Indeterminate fallback or SERVFAIL result isn't reused: the next record checks again. A
+//!   A fallback record doesn't reuse an Indeterminate result: it checks again. A SERVFAIL record
+//!   may mean the zone broke since, so it reuses a Secure or Indeterminate result only for
+//!   [`SERVFAIL_RECHECK`]: a name whose upstream keeps failing is checked once per interval. A
 //!   fallback record that joins a SERVFAIL item makes it a fallback item (retried).
 //! - **Work:** due items by `next_at`; a result row replaces the item when its check ends.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -29,6 +32,10 @@ pub const MAX_RECORDS: usize = 20;
 pub const MAX_BINS: usize = 512;
 /// The coverage bin width: core's sampling step, the smallest chart step (core.md §10).
 pub const BIN_MS: i64 = 30_000;
+
+/// How long a SERVFAIL record takes its name's Secure or Indeterminate result (module docs),
+/// within `dnssec.dedupe_window`.
+pub const SERVFAIL_RECHECK: Duration = Duration::from_secs(10 * 60);
 
 /// What kind of check an item is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -307,12 +314,13 @@ impl Sizes {
 /// Admits one record (module docs). `dedupe_from` is now less `dnssec.dedupe_window`; `None`
 /// while the wall clock isn't synchronised (README §2 Clocks): then no result is reused by its
 /// time, and a new item is stored unstamped, its `first_seen` and `next_at` set when the clock
-/// is synchronised ([`restamp_in`]).
+/// is synchronised ([`restamp_in`]). `servfail_from` is now less [`SERVFAIL_RECHECK`].
 pub fn admit_in(
     tx: &Transaction<'_>,
     a: &Admit<'_>,
     now: &str,
     dedupe_from: Option<&str>,
+    servfail_from: &str,
     sizes: &mut Sizes,
 ) -> rusqlite::Result<Admitted> {
     let queued: Option<(i64, Option<String>, String)> = match a.kind {
@@ -347,19 +355,24 @@ pub fn admit_in(
             if q.is_none()
                 && let Some(dedupe_from) = dedupe_from
             {
-                let known: Option<(i64, String)> = tx
+                let known: Option<(i64, String, String)> = tx
                     .query_row(
-                        "SELECT id, outcome FROM dnssec_results WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2 AND at >= ?3
+                        "SELECT id, outcome, at FROM dnssec_results WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2 AND at >= ?3
                          ORDER BY at DESC LIMIT 1",
                         params![a.qname, a.qtype, dedupe_from],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                // An inconclusive result isn't reused (issue #138): the check runs again, as a
-                // retry would (a SERVFAIL item is never retried).
-                if let Some((id, o)) = known
+                // A fallback record checks again after an inconclusive result (issue #138), a
+                // SERVFAIL record after a Secure or inconclusive one that isn't recent (issue
+                // #207).
+                if let Some((id, o, at)) = known
                     && let Some(o) = Outcome::parse(&o)
-                    && o != Outcome::Indeterminate
+                    && match o {
+                        Outcome::Insecure | Outcome::Bogus => true,
+                        Outcome::Secure => a.kind != Kind::Servfail || at.as_str() >= servfail_from,
+                        Outcome::Indeterminate => a.kind == Kind::Servfail && at.as_str() >= servfail_from,
+                    }
                 {
                     return Ok(Admitted::Known(o, true, id));
                 }
