@@ -1543,6 +1543,14 @@ async fn after_a_reboot_with_core_down_the_edge_starts_once_the_ssd_mounts() {
     r.shutdown().await;
 }
 
+/// `check`, taking a moment, as on a real drive. The edge runs it on a blocking thread.
+fn slow_check(check: picket_edge::storage::SsdCheckFn) -> picket_edge::storage::SsdCheckFn {
+    Arc::new(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        check()
+    })
+}
+
 /// #525: a start from disk waits for the SSD's first check, so the first activation has the cold
 /// parts and verdict sets and no `cold_unchecked` comes and goes. A check that hangs holds the
 /// start up only so long: it runs without them, says so, and loads them once the SSD passes.
@@ -1599,11 +1607,7 @@ async fn a_start_from_disk_waits_a_bounded_time_for_the_first_ssd_check() {
 
     // A check that takes a moment.
     let mut t = tuned();
-    let check = t.storage.ssd_check.take().unwrap();
-    t.storage.ssd_check = Some(Arc::new(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        check()
-    }));
+    t.storage.ssd_check = t.storage.ssd_check.map(slow_check);
     let r = start(&d, t).await;
     assert!(r.edge.active().config.is_some(), "runs once started");
     assert_eq!(cold_reason(&r, "b"), None);
