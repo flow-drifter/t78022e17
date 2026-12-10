@@ -10,11 +10,12 @@ disk, not under the CPU load alone. Their directories are in memory since.
 It leaves the machine unusable for anything else: run it through the `load` input of the
 `activation-gates` workflow, not on a shared machine.
 
-    scripts/activation-under-load.py <out-dir> <activation test binary>
+    scripts/activation-under-load.py <out-dir>
 """
 
 import argparse
 import csv
+import json
 import multiprocessing
 import os
 import pathlib
@@ -26,7 +27,13 @@ import tempfile
 import threading
 import time
 
+EDGE = pathlib.Path(__file__).resolve().parent.parent / "apps/picket-edge"
 COPIES = 3
+# 4 on 16 cores, as in the issue.
+TEST_THREADS = max(1, os.cpu_count() // 4)
+WRITE_MIB = 8
+# Seconds of load before the tests start: the load average is a one-minute mean.
+SETTLE = 60
 AFFECTED = [
     "a_batch_short_at_a_steps_allowance_runs_the_rest_as_single_steps",
     "a_degraded_transition_allows_by_both_allow_lists_until_the_swap",
@@ -38,13 +45,24 @@ AFFECTED = [
 ]
 
 
+def build():
+    """The activation test binary, in the dev profile as a plain `cargo test` builds it."""
+    args = ["cargo", "test", "--no-run", "--locked", "--features", "testkit", "--test", "activation"]
+    out = subprocess.run([*args, "--message-format", "json"], cwd=EDGE, check=True, stdout=subprocess.PIPE)
+    for m in map(json.loads, out.stdout.splitlines()):
+        if m.get("executable") and m["target"]["name"] == "activation":
+            return m["executable"]
+    sys.exit("cargo named no activation test binary")
+
+
 def spin():
+    n = 0
     while True:
-        pass
+        n += 1
 
 
-def write_and_sync(path, size):
-    block = os.urandom(size)
+def write_and_sync(path):
+    block = os.urandom(WRITE_MIB << 20)
     with open(path, "wb", buffering=0) as f:
         while True:
             f.seek(0)
@@ -80,14 +98,14 @@ def record(out, disk, stop, samples):
             stop.wait(5)
 
 
-def run_copies(out, binary, tests, threads, round_no, env):
+def run_copies(out, binary, round_no):
     """One round: COPIES of the binary at once. Returns [(copy, test, result)] and the exit codes."""
     running = []
     for copy in range(1, COPIES + 1):
         log = out / f"round{round_no}-copy{copy}.log"
-        args = [binary, f"--test-threads={threads}", *(["--exact", *tests] if tests else [])]
+        args = [binary, f"--test-threads={TEST_THREADS}", "--exact", *AFFECTED]
         with open(log, "wb") as f:
-            running.append((copy, log, subprocess.Popen(args, stdout=f, stderr=subprocess.STDOUT, env=env)))
+            running.append((copy, log, subprocess.Popen(args, cwd=EDGE, stdout=f, stderr=subprocess.STDOUT)))
     rows, codes = [], []
     for copy, log, p in running:
         codes.append(p.wait())
@@ -100,23 +118,19 @@ def main():
     cores = os.cpu_count()
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("out", type=pathlib.Path)
-    a.add_argument("binary", type=pathlib.Path)
     a.add_argument("--load-per-core", type=float, default=3.5)
     a.add_argument("--disk-writers", type=int, default=2 * cores, help="processes that write and fsync")
-    a.add_argument("--write-mib", type=int, default=8, help="what each disk writer writes per fsync")
-    a.add_argument("--test-threads", type=int, default=max(1, cores // 4), help="of each copy (4 on 16 cores)")
     a.add_argument("--rounds", type=int, default=1)
-    a.add_argument("--settle", type=int, default=60, help="seconds of load before the tests start")
-    a.add_argument("--tests", nargs="*", default=AFFECTED, help="exact names; none runs the whole binary")
     o = a.parse_args()
     o.out.mkdir(parents=True, exist_ok=True)
+    binary = build()
 
     with tempfile.TemporaryDirectory(prefix="load") as d:
         disk = pathlib.Path(d)
-        spinners = max(0, round(cores * o.load_per_core) - COPIES * o.test_threads)
+        spinners = max(0, round(cores * o.load_per_core) - COPIES * TEST_THREADS)
         load = [multiprocessing.Process(target=spin, daemon=True) for _ in range(spinners)]
         load += [
-            multiprocessing.Process(target=write_and_sync, args=(disk / str(i), o.write_mib << 20), daemon=True)
+            multiprocessing.Process(target=write_and_sync, args=(disk / str(i),), daemon=True)
             for i in range(o.disk_writers)
         ]
         for p in load:
@@ -126,11 +140,11 @@ def main():
         recorder.start()
         rows, crashed = [], False
         try:
-            time.sleep(o.settle)
+            time.sleep(SETTLE)
             settled = len(samples)
             for n in range(1, o.rounds + 1):
                 began = time.monotonic()
-                got, codes = run_copies(o.out, o.binary, o.tests, o.test_threads, n, os.environ)
+                got, codes = run_copies(o.out, binary, n)
                 crashed |= any(codes)
                 rows += [(n, *r) for r in got]
                 print(f"round {n}: exit codes {codes}, {time.monotonic() - began:.0f} s", flush=True)
@@ -147,8 +161,8 @@ def main():
     loads, syncs = zip(*samples[settled:])
     failed = [r for r in rows if r[3] == "FAILED"]
     summary = [
-        f"{platform.machine()}, {cores} cores: {COPIES} copies at --test-threads={o.test_threads}, "
-        f"{spinners} busy loops, {o.disk_writers} disk writers of {o.write_mib} MiB, {o.rounds} rounds",
+        f"{platform.machine()}, {cores} cores: {COPIES} copies at --test-threads={TEST_THREADS}, "
+        f"{spinners} busy loops, {o.disk_writers} disk writers of {WRITE_MIB} MiB, {o.rounds} rounds",
         f"load average: mean {sum(loads) / len(loads):.1f}, max {max(loads):.1f} "
         f"({sum(loads) / len(loads) / cores:.1f} per core)",
         f"4 KiB fsync: median {sorted(syncs)[len(syncs) // 2]:.1f} ms, max {max(syncs):.1f} ms",

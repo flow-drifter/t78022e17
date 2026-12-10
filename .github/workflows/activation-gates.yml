@@ -105,19 +105,8 @@ jobs:
           command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
           rustup show active-toolchain || rustup toolchain install --no-self-update
 
-      # The dev profile, as a plain `cargo test` builds it.
-      - name: Build the activation tests
-        run: |
-          cargo test --no-run --locked -p picket-edge --features picket-edge/testkit --test activation \
-            --message-format json > "$RUNNER_TEMP/build.json"
-          echo "ACTIVATION=$(jq -r 'select(.executable and .target.name == "activation") | .executable' \
-            "$RUNNER_TEMP/build.json")" >> "$GITHUB_ENV"
-
-      - name: Run them under load
-        working-directory: apps/picket-edge
-        run: |
-          export TMPDIR="$RUNNER_TEMP"
-          ../../scripts/activation-under-load.py "$GITHUB_WORKSPACE/target/load" "$ACTIVATION" --rounds 3
+      - name: Build and run them under load
+        run: TMPDIR="$RUNNER_TEMP" scripts/activation-under-load.py target/load --rounds 3
 
       - name: Upload the recorded load and results
         if: always()
