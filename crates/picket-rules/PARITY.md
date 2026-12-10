@@ -143,8 +143,10 @@ fetches the AdGuard DNS filter, EasyList, HaGeZi Pro and TIF (adblock syntax) an
 one complete snapshot under `$PICKET_TOP_LISTS_DIR` (default `~/.cache/picket/top-lists`), never into
 the repository:
 
-- the snapshot is staged and becomes `current` only when every list arrived, so a failed fetch
-  leaves the previous one in place;
+- each snapshot is an immutable directory, `snapshots/<id>/`. It is built and verified in a work
+  directory, moved into place only when every list arrived, and never changed, repaired or deleted
+  by the script afterwards. The `current` link then names it, so a failed fetch leaves the previous
+  one current. Delete old or damaged snapshot directories by hand;
 - its `MANIFEST.tsv` records per list the size, SHA-256, source URL and upstream revision (the
   GitHub-hosted lists are fetched from a pinned commit; the others carry their `! Version:` or
   `! Last modified:` header), and the snapshot id is derived from the SHA-256s;
@@ -152,10 +154,12 @@ the repository:
   `fetch-top-lists.sh reproduce <MANIFEST.tsv>` fetches the same sources again and fails if any
   bytes differ (the pinned lists always come back; the others only until upstream moves on).
 
-The test checks the manifest first and reports the snapshot id with its results; a cache without a
-manifest is reported as unverified. It runs each present list as one bundle against names sampled from its own rules (each key and a name
+The test resolves `current` once (`PICKET_TOP_LISTS_DIR` may also name a snapshot directory itself),
+checks the manifest before it reads a list, and checks each list's size and SHA-256 on the very bytes
+it compares. It reports the snapshot id with its results; a damaged or incomplete snapshot fails the
+test. It runs each list as one bundle against names sampled from its own rules (each key and a name
 below it, names around pattern literals), the corpus names and answer addresses, with §1's
-exclusions; skipped without the oracle or the lists. FireHOL is read as an `adblock` list there
+exclusions; skipped without the oracle or a snapshot. FireHOL is read as an `adblock` list there
 (AdGuard parity of that reading); Picket's preset reads it as `plain`, whose indicators aren't
 AdGuard rules.
 
@@ -198,10 +202,10 @@ the same version lines with `urlfilter-oracle -version`.
   or a regenerated table therefore fails until the baseline is renewed in the same change.
 - **A live run**, `tools/urlfilter-oracle/live-parity.sh`, sets `PICKET_PARITY_LIVE=1`. Every
   oracle test then fails instead of falling back or skipping when the oracle is missing or prints
-  other versions than the baseline, and the top-list test fails when the snapshot has no manifest,
-  a list is missing, or a file differs from the manifest. It fetches nothing: fetch or reproduce a
-  snapshot first. Pull requests and `main` pushes stay offline, on the recorded tables and the
-  corpus.
+  other versions than the baseline, and the top-list test fails when there is no snapshot. The
+  script verifies the snapshot first and hands that one directory to the test. It fetches nothing:
+  fetch or reproduce a snapshot first. Pull requests and `main` pushes stay offline, on the recorded
+  tables and the corpus.
 - **The daily live run**, `.github/workflows/live-parity.yml`, fetches a fresh snapshot and runs
   `live-parity.sh` on it, so a top list that starts to decide differently shows within a day. A
   failed comparison opens an issue, or comments on the open one; a failure before it (a list host

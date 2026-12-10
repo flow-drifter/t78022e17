@@ -2833,7 +2833,6 @@ dependencies = [
  "picket-api",
  "regex-automata",
  "regex-syntax",
- "rustix",
  "schemars",
  "serde",
  "serde_json",
