@@ -2237,10 +2237,16 @@ async fn a_csr_dropped_while_its_release_waits_gives_the_last_allowance_back() {
     let ia = at_the_last_allowance(&c, &a).await;
     let (go, held) = hold_writer(&c).await;
     let body = csr_body("lan-dot").to_string().into_bytes();
+    let queued = c.state.db.pending_writes();
     let asked = tokio::time::Instant::now();
     let headers = "Content-Type: application/json\r\n";
     let post = partial_post(&a, "/v1/csr", headers, &body, body.len()).await;
     taken(csr, &a.id, ia, 1).await;
+    let release_queued = || async { c.state.db.pending_writes() > queued };
+    assert!(
+        common::wait::poll_within(Duration::from_secs(15), release_queued).await,
+        "its release waits for the writer"
+    );
     drop(post);
     let given_back = || async { csr.remaining(&a.id, ia) != 0 };
     // Before the release deadline, which would give it back as well.
@@ -2326,7 +2332,7 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
     hub.mark_registry_stale();
     let asked = tokio::time::Instant::now();
     let stalled = async {
-        tokio::time::sleep(stall).await;
+        common::wait::poll("the stall passes", || async { asked.elapsed() >= stall }).await;
         assert_eq!(csr.remaining(&a.id, ia), 1, "still at its pin check");
         drop(readers);
         taken(csr, &a.id, ia, 1).await;
