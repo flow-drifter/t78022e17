@@ -7,7 +7,7 @@
 import * as React from "react";
 import { useQueryClient, type Query, type QueryClient, type QueryFilters } from "@tanstack/react-query";
 import { API_BASE, ApiError, request } from "./http";
-import { pagesLoaded, qk, refreshPagedLists, resyncPagedLists } from "./queries";
+import { isPagedList, pagesLoaded, qk, refreshPagedLists, resetPagedLists } from "./queries";
 import { nextOrder } from "./order";
 import { WS_SESSION_ENDED, session, withDeadline, type Confirmation, type SessionView } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
@@ -95,13 +95,13 @@ export function parseEvent(raw: unknown): UiEvent | null {
  * TanStack's refetch replaces a read only for a query that already has data, and an inactive
  * query's read clears its invalidation when it lands. The cancel is silent and the refetch comes
  * at once, so whoever awaits a cancelled read of an active query gets the new one; an inactive
- * one keeps its earlier state, marked stale.
+ * one keeps its earlier state, marked stale. With core's data `replaced`, paged lists also forget
+ * their rows first (`resetPagedLists`).
  */
 export function invalidateAll(qc: QueryClient, replaced = false) {
   advanceJobsResyncFence(qc);
-  const handled = resyncPagedLists(qc, replaced);
-  const target = (q: { queryKey: readonly unknown[]; queryHash: string }) =>
-    q.queryKey[0] !== qk.manualFile("")[0] && !handled.has(q.queryHash);
+  if (replaced) resetPagedLists(qc);
+  const target = (q: Query) => q.queryKey[0] !== qk.manualFile("")[0] && !(replaced && isPagedList(q));
   void qc.cancelQueries({ predicate: target }, { silent: true });
   void qc.invalidateQueries({ predicate: target });
   markClosedFilesStale(qc);
