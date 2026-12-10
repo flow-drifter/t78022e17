@@ -275,7 +275,7 @@ it("keeps a sparse search's match while Follow reads only empty pages, and clear
       body: (c: Call) => {
         const n = Number(c.query.get("cursor")?.slice(1) ?? 0);
         if (state === "near" && n === 1) return { items: [edgeLine(1)], next_cursor: "e90", gap: null };
-        return { items: [], next_cursor: state === "gone" ? null : `e${n + 1}`, gap: null };
+        return { items: [], next_cursor: state === "gone" ? null : `e${n + 1}`, gap: state === "far" && n === 0 ? "dropped" : null };
       },
     },
   ]);
@@ -288,6 +288,8 @@ it("keeps a sparse search's match while Follow reads only empty pages, and clear
   await followRefresh();
   await waitFor(() => expect(reads().length - before).toBeGreaterThanOrEqual(NEWEST_PAGES_MAX));
   expect(reads().slice(before, before + NEWEST_PAGES_MAX)).toEqual([null, "e1", "e2", "e3", "e4"]);
+  // The edge's buffer overflowed since the match was loaded: that shows beside it.
+  expect(await screen.findByText(/Older lines were dropped: the edge keeps/)).toBeInTheDocument();
   expect(edgeLines()).toHaveLength(1);
   await user.click(screen.getByRole("button", { name: "Load older" }));
   await waitFor(() => expect(reads()).toContain("e90"));

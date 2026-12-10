@@ -83,6 +83,8 @@ describe("joining the newest pages to the loaded ones (withNewest)", () => {
   it("keeps the loaded pages when the fresh ones hold no row but have more after them, and clears them at the list's end", () => {
     const loaded = data(page([], "c1"), page(["1"], "c2"));
     expect(withNewest(loaded, data(page([], "x"), page([], "y")), byId)).toBe(loaded);
+    const lossy = withNewest(loaded, data({ ...page([], "x"), gap: "dropped" } as P, page([], "y")), byId);
+    expect(lossy).toEqual({ ...loaded, pages: [{ ...page([], "c1"), gap: "dropped" }, page(["1"], "c2")] });
     expect(withNewest(loaded, data(page([], "x"), page([], null)), byId).pages).toEqual([page([], "x"), page([], null)]);
   });
 });

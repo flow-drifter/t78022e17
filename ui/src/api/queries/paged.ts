@@ -38,13 +38,18 @@ export const NEWEST_PAGES_MAX = 5;
  * rows after that one stay, with the pages after them and what their page says of missing lines.
  * Newest pages with nothing after them are the whole list, and ones sharing no row with the loaded
  * pages can't be joined to them: the list is then what was read. Ones without any row but with more
- * after them (a sparse search of an edge's log) say nothing of the loaded pages, which stay.
+ * after them (a sparse search of an edge's log) say nothing of the loaded rows, which stay; what
+ * they say of missing lines goes on the first page.
  */
 export function withNewest<P extends ListPage>(data: ListData<P>, newest: ListData<P>, rowKey: (row: Row<NoInfer<P>>) => string): ListData<P> {
   const fresh = new Set(newest.pages.flatMap((p) => p.items.map(rowKey)));
   const shared = (r: Row<P>) => fresh.has(rowKey(r));
   const last = newest.pages.at(-1);
-  if (fresh.size === 0 && last?.next_cursor != null) return data;
+  if (fresh.size === 0 && last?.next_cursor != null) {
+    const gap = newest.pages.find((p) => p.gap != null)?.gap;
+    const [first, ...others] = data.pages;
+    return first && gap != null ? { ...data, pages: [{ ...first, gap: first.gap ?? gap }, ...others] } : data;
+  }
   const i = data.pages.findLastIndex((p) => p.items.some(shared));
   const page = data.pages[i];
   if (!page || last?.next_cursor == null) return newest;
