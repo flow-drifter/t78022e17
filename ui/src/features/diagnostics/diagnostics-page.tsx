@@ -40,12 +40,13 @@ const WINDOW_WORD = {
   "24h": "Last 24 hours",
 } as const;
 
-function SeverityBadge({ severity }: { severity: Severity }) {
-  const variant = severity === "error" ? "destructive" : severity === "warn" ? "warning" : "outline";
-  return <Badge variant={variant}>{SEVERITY_WORD[severity]}</Badge>;
+const SEVERITY_BADGE = { error: "destructive", warn: "warning", info: "outline", debug: "outline", trace: "outline" } as const satisfies Record<Severity, string>;
+
+function SeverityBadge({ severity }: Readonly<{ severity: Severity }>) {
+  return <Badge variant={SEVERITY_BADGE[severity]}>{SEVERITY_WORD[severity]}</Badge>;
 }
 
-function Lines({ lines }: { lines: Line[] }) {
+function Lines({ lines }: Readonly<{ lines: Line[] }>) {
   return (
     <ol aria-label="Diagnostic lines" className="divide-y rounded-md border">
       {lines.map((l) => (
@@ -70,13 +71,13 @@ function Lines({ lines }: { lines: Line[] }) {
   );
 }
 
-function Gap({ gap }: { gap: Page["gap"] }) {
+function Gap({ gap }: Readonly<{ gap: Page["gap"] }>) {
   if (gap === "dropped") return <Explain>Older lines were dropped: core keeps only its newest 8 MiB of diagnostics, and none from before it last started.</Explain>;
   if (gap === "restarted") return <Explain>Core restarted since these lines were read: the lines from before the restart are gone.</Explain>;
   return null;
 }
 
-function CoreLines({ search }: { search: DiagnosticsSearch }) {
+function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
   const following = search.follow !== false;
   const query = { severity: search.severity, q: search.q };
   const q = usePagedList({
@@ -113,7 +114,7 @@ function CoreLines({ search }: { search: DiagnosticsSearch }) {
   );
 }
 
-function EdgeSource({ source }: { source: Source }) {
+function EdgeSource({ source }: Readonly<{ source: Source }>) {
   const c = connectionWords(source.online, source.last_seen);
   return (
     <Panel title={source.name} description="Diagnostics from edges aren't available here yet.">
@@ -129,7 +130,14 @@ function EdgeSource({ source }: { source: Source }) {
   );
 }
 
-function TextFilter({ value, apply }: { value: string | undefined; apply: (q: string | undefined) => void }) {
+/** The chosen source's lines, or why there are none. */
+function SourceLines({ source, search }: Readonly<{ source: Source | undefined; search: DiagnosticsSearch }>) {
+  if (!source) return <Empty title="No such source">It may be an edge that was deleted.</Empty>;
+  if (source.kind === "edge") return <EdgeSource source={source} />;
+  return <CoreLines search={search} />;
+}
+
+function TextFilter({ value, apply }: Readonly<{ value: string | undefined; apply: (q: string | undefined) => void }>) {
   const [text, setText] = React.useState(value ?? "");
   return (
     <form
@@ -238,7 +246,7 @@ export function DiagnosticsPage() {
                   </>
                 )}
               </div>
-              {!source ? <Empty title="No such source">It may be an edge that was deleted.</Empty> : source.kind === "edge" ? <EdgeSource source={source} /> : <CoreLines search={search} />}
+              <SourceLines source={source} search={search} />
             </div>
           );
         }}
