@@ -225,8 +225,15 @@ async fn open_after_recovery(
         .map_err(|e| failed(format!("cannot open metrics.db: {e:#}")))?;
     let identity = Identity::load(&identity::identity_dir(data_dir))
         .map_err(|e| failed(format!("cannot load core's identity: {e:#}")))?;
+    let clock = Arc::new({
+        let clock = crate::clock::Clock::with_time(opts.time.clone());
+        if let Some(synced) = opts.clock_synced {
+            clock.pin(synced);
+        }
+        clock
+    });
     // An interrupted LAN CA rotation is finished or discarded first (core.md §11).
-    let lanca = lanca::rotation::open(data_dir, &db)
+    let lanca = lanca::rotation::open(data_dir, &db, &clock)
         .await
         .map_err(|e| failed(format!("cannot load the LAN CA: {e:#}")))?;
     let secrets_key =
@@ -281,13 +288,6 @@ async fn open_after_recovery(
     let alerts = Alerts::new(db.clone(), events.clone());
     let log_writer = crate::logs::writer::LogWriter::start(crate::logs::LogStore::new(data_dir))
         .map_err(|e| failed(format!("cannot start the log writer: {e:#}")))?;
-    let clock = Arc::new({
-        let clock = crate::clock::Clock::with_time(opts.time.clone());
-        if let Some(synced) = opts.clock_synced {
-            clock.pin(synced);
-        }
-        clock
-    });
     // The feed stores (docs/decisions/0003-feed-storage.md, Start-up): a view per store from its
     // rows, and no file under `feeds/` that no row names. `staging/` was emptied above.
     let (store_fs, store_root): (crate::store::fs::FsRef, PathBuf) = match &opts.feed_stores {

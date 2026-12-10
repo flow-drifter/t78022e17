@@ -989,7 +989,7 @@ async fn a_rotation_outlives_its_caller_and_installs_only_its_own_root() {
     assert_eq!(c.state.settings().lanca.zones, ["home.arpa", "a.example"]);
     assert!(staging_dirs(c.dir.path()).is_empty());
     // A start recovers the same root, matching the settings.
-    let recovered = picket_core::lanca::rotation::open(c.dir.path(), &c.state.db)
+    let recovered = picket_core::lanca::rotation::open(c.dir.path(), &c.state.db, &c.state.clock)
         .await
         .unwrap();
     assert_eq!(recovered.fingerprint(), first_fp);
@@ -1391,7 +1391,12 @@ async fn a_mismatched_web_pair_on_disk_is_reissued() {
         .state
         .lanca
         .load()
-        .issue_with_new_key(&names, &ips, picket_core::lanca::LEAF_VALIDITY)
+        .issue_with_new_key(
+            &names,
+            &ips,
+            picket_core::lanca::LEAF_VALIDITY,
+            jiff::Timestamp::now(),
+        )
         .unwrap();
     std::fs::write(c.dir.path().join("lanca/web.key"), other_key).unwrap();
     assert!(!web_pair_matches(c.dir.path()));

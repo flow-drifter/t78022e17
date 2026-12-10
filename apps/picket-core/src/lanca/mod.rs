@@ -59,8 +59,8 @@ pub enum RootDates {
     /// by a rotation. Synchronising the clock never regenerates it.
     Bootstrap,
     /// A rotated root, dated by the synchronised clock (callers check it): from a day before
-    /// now, for [`ROOT_VALIDITY_DAYS`].
-    Clock,
+    /// this time, for [`ROOT_VALIDITY_DAYS`].
+    Clock(Timestamp),
 }
 pub fn lanca_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(LANCA_DIR)
@@ -145,10 +145,10 @@ impl LanCa {
         Ok(ca)
     }
 
-    /// A new root for `zones` named `common_name`, dated by the clock (the caller checked it is
+    /// A new root for `zones` named `common_name`, dated `now` (the caller checked the clock is
     /// synchronised), in memory only (a rotation writes it itself, [`rotation`]).
-    pub fn generate(zones: &[String], common_name: &str) -> Result<Self> {
-        Self::generate_with(zones, common_name, RootDates::Clock)
+    pub fn generate(zones: &[String], common_name: &str, now: Timestamp) -> Result<Self> {
+        Self::generate_with(zones, common_name, RootDates::Clock(now))
     }
 
     /// A new root for `zones` named `common_name` with `dates`, in memory only.
@@ -172,8 +172,8 @@ impl LanCa {
                 params.not_before = rcgen::date_time_ymd(y, m, d);
                 params.not_after = rcgen::date_time_ymd(9999, 12, 31) + Duration::from_secs(86_400 - 1);
             }
-            RootDates::Clock => {
-                let now = rcgen::date_time_ymd(1970, 1, 1) + since_epoch();
+            RootDates::Clock(now) => {
+                let now = rcgen::date_time_ymd(1970, 1, 1) + since_epoch(now);
                 params.not_before = now - Duration::from_secs(86_400);
                 params.not_after = now + Duration::from_secs(ROOT_VALIDITY_DAYS * 86_400);
             }
@@ -291,13 +291,14 @@ impl LanCa {
         names: &[String],
         ips: &[IpAddr],
         validity: Duration,
+        now: Timestamp,
     ) -> Result<IssuedCert, SignError> {
         if csr_pem.len() > 64 * 1024 {
             return Err(SignError::BadCsr);
         }
         let der = pem_to_der(csr_pem, "CERTIFICATE REQUEST").map_err(|_| SignError::BadCsr)?;
         let spki = csr_public_key(&der)?;
-        self.issue(&spki, names, ips, validity)
+        self.issue(&spki, names, ips, validity, now)
     }
 
     /// Issues a leaf for a key core holds itself (the web certificate in `managed` mode).
@@ -307,13 +308,14 @@ impl LanCa {
         names: &[String],
         ips: &[IpAddr],
         validity: Duration,
+        now: Timestamp,
     ) -> Result<(IssuedCert, String), SignError> {
         let key =
             KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| SignError::Signing(e.to_string()))?;
         let spki =
             rcgen::SubjectPublicKeyInfo::from_der(&rcgen::PublicKeyData::subject_public_key_info(&key))
                 .map_err(|e| SignError::Signing(e.to_string()))?;
-        let cert = self.issue(&spki, names, ips, validity)?;
+        let cert = self.issue(&spki, names, ips, validity, now)?;
         Ok((cert, key.serialize_pem()))
     }
 
@@ -323,6 +325,7 @@ impl LanCa {
         names: &[String],
         ips: &[IpAddr],
         validity: Duration,
+        now: Timestamp,
     ) -> Result<IssuedCert, SignError> {
         self.check_sans(names, ips)?;
         if !(MIN_LEAF_VALIDITY..=MAX_LEAF_VALIDITY).contains(&validity) {
@@ -349,17 +352,16 @@ impl LanCa {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
         params.serial_number = Some(random_serial());
-        let now = rcgen::date_time_ymd(1970, 1, 1) + since_epoch();
-        params.not_before = now - Duration::from_secs(3600);
-        params.not_after = now + validity;
+        let from = rcgen::date_time_ymd(1970, 1, 1) + since_epoch(now);
+        params.not_before = from - Duration::from_secs(3600);
+        params.not_after = from + validity;
         let ca_der = rustls_pki_types::CertificateDer::from(self.cert_der.as_slice());
         let issuer = Issuer::from_ca_cert_der(&ca_der, self.key.as_ref())
             .map_err(|e| SignError::Signing(e.to_string()))?;
         let cert = params
             .signed_by(public_key, &issuer)
             .map_err(|e| SignError::Signing(e.to_string()))?;
-        let not_after =
-            Timestamp::from_second(params.not_after.unix_timestamp()).unwrap_or_else(|_| Timestamp::now());
+        let not_after = Timestamp::from_second(params.not_after.unix_timestamp()).unwrap_or(now);
         Ok(IssuedCert {
             cert_pem: cert.pem(),
             chain_pem: self.cert_pem.clone(),
@@ -502,11 +504,10 @@ fn random_serial() -> SerialNumber {
     SerialNumber::from_slice(&b)
 }
 
-/// Time since the Unix epoch. Certificate dates are `rcgen::date_time_ymd(1970, 1, 1)` plus
+/// `now` since the Unix epoch. Certificate dates are `rcgen::date_time_ymd(1970, 1, 1)` plus
 /// this, so core needs no date crate of its own besides jiff.
-fn since_epoch() -> Duration {
-    jiff::Timestamp::now()
-        .duration_since(jiff::Timestamp::UNIX_EPOCH)
+fn since_epoch(now: Timestamp) -> Duration {
+    now.duration_since(Timestamp::UNIX_EPOCH)
         .try_into()
         .unwrap_or_default()
 }
@@ -543,7 +544,7 @@ mod tests {
         assert_eq!(c2.validity().not_after, v.not_after);
         assert_ne!(other.fingerprint(), ca.fingerprint());
         // A rotated root: a day back from now, 20 years on.
-        let rotated = LanCa::generate(&["home.arpa".into()], "r").unwrap();
+        let rotated = LanCa::generate(&["home.arpa".into()], "r", Timestamp::now()).unwrap();
         let (_, c3) = x509_parser::parse_x509_certificate(&rotated.cert_der).unwrap();
         let now = Timestamp::now().as_second();
         assert!((now - 86_400 - 5..=now - 86_400 + 5).contains(&c3.validity().not_before.timestamp()));
@@ -558,7 +559,7 @@ mod tests {
     fn a_bootstrap_roots_leaves_are_dated_by_the_signing_clock() {
         let (_d, ca) = ca();
         let (issued, _) = ca
-            .issue_with_new_key(&["core.home.arpa".into()], &[], LEAF_VALIDITY)
+            .issue_with_new_key(&["core.home.arpa".into()], &[], LEAF_VALIDITY, Timestamp::now())
             .unwrap();
         let der = crate::identity::pem_to_der(&issued.cert_pem, "CERTIFICATE").unwrap();
         let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
@@ -592,6 +593,7 @@ mod tests {
                 &["dns.home.arpa".into(), "*.dns.home.arpa".into()],
                 &["192.168.1.1".parse().unwrap()],
                 LEAF_VALIDITY,
+                Timestamp::now(),
             )
             .unwrap();
         let der = pem_to_der(&issued.cert_pem, "CERTIFICATE").unwrap();
@@ -611,15 +613,33 @@ mod tests {
         let (_d, ca) = ca();
         let csr = csr_for(&["x"]);
         assert!(matches!(
-            ca.sign_leaf(&csr, &["dns.example.com".into()], &[], LEAF_VALIDITY),
+            ca.sign_leaf(
+                &csr,
+                &["dns.example.com".into()],
+                &[],
+                LEAF_VALIDITY,
+                Timestamp::now()
+            ),
             Err(SignError::NameOutsideZones(..))
         ));
         assert!(matches!(
-            ca.sign_leaf(&csr, &["home.arpa.evil.com".into()], &[], LEAF_VALIDITY),
+            ca.sign_leaf(
+                &csr,
+                &["home.arpa.evil.com".into()],
+                &[],
+                LEAF_VALIDITY,
+                Timestamp::now()
+            ),
             Err(SignError::NameOutsideZones(..))
         ));
         assert!(matches!(
-            ca.sign_leaf(&csr, &["evilhome.arpa".into()], &[], LEAF_VALIDITY),
+            ca.sign_leaf(
+                &csr,
+                &["evilhome.arpa".into()],
+                &[],
+                LEAF_VALIDITY,
+                Timestamp::now()
+            ),
             Err(SignError::NameOutsideZones(..))
         ));
         assert!(matches!(
@@ -627,16 +647,23 @@ mod tests {
                 &csr,
                 &["dns.home.arpa".into()],
                 &["8.8.8.8".parse().unwrap()],
-                LEAF_VALIDITY
+                LEAF_VALIDITY,
+                Timestamp::now()
             ),
             Err(SignError::IpOutsideLan(_))
         ));
         assert!(matches!(
-            ca.sign_leaf(&csr, &[], &["2001:db8::1".parse().unwrap()], LEAF_VALIDITY),
+            ca.sign_leaf(
+                &csr,
+                &[],
+                &["2001:db8::1".parse().unwrap()],
+                LEAF_VALIDITY,
+                Timestamp::now()
+            ),
             Err(SignError::IpOutsideLan(_))
         ));
         assert!(matches!(
-            ca.sign_leaf(&csr, &[], &[], LEAF_VALIDITY),
+            ca.sign_leaf(&csr, &[], &[], LEAF_VALIDITY, Timestamp::now()),
             Err(SignError::Empty)
         ));
     }
@@ -649,28 +676,37 @@ mod tests {
         for v in [0, 3600, 399 * 86_400, u64::MAX] {
             assert!(
                 matches!(
-                    ca.sign_leaf(&csr, &names, &[], Duration::from_secs(v)),
+                    ca.sign_leaf(&csr, &names, &[], Duration::from_secs(v), Timestamp::now()),
                     Err(SignError::BadValidity)
                 ),
                 "{v}"
             );
             assert!(matches!(
-                ca.issue_with_new_key(&names, &[], Duration::from_secs(v)),
+                ca.issue_with_new_key(&names, &[], Duration::from_secs(v), Timestamp::now()),
                 Err(SignError::BadValidity)
             ));
         }
         assert!(
-            ca.sign_leaf(&csr, &names, &[], Duration::from_secs(86_400))
+            ca.sign_leaf(&csr, &names, &[], Duration::from_secs(86_400), Timestamp::now())
                 .is_ok()
         );
-        assert!(ca.sign_leaf(&csr, &names, &[], LEAF_VALIDITY).is_ok());
+        assert!(
+            ca.sign_leaf(&csr, &names, &[], LEAF_VALIDITY, Timestamp::now())
+                .is_ok()
+        );
     }
 
     #[test]
     fn refuses_bad_csr() {
         let (_d, ca) = ca();
         assert!(matches!(
-            ca.sign_leaf("garbage", &["a.home.arpa".into()], &[], LEAF_VALIDITY),
+            ca.sign_leaf(
+                "garbage",
+                &["a.home.arpa".into()],
+                &[],
+                LEAF_VALIDITY,
+                Timestamp::now()
+            ),
             Err(SignError::BadCsr)
         ));
         // Flip a byte in the signature: the CSR must not verify.
@@ -684,7 +720,13 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&der)
         );
         assert!(matches!(
-            ca.sign_leaf(&pem, &["a.home.arpa".into()], &[], LEAF_VALIDITY),
+            ca.sign_leaf(
+                &pem,
+                &["a.home.arpa".into()],
+                &[],
+                LEAF_VALIDITY,
+                Timestamp::now()
+            ),
             Err(SignError::BadSignature) | Err(SignError::BadCsr)
         ));
     }

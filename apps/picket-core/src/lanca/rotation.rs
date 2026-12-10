@@ -70,6 +70,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{CA_CERT, CA_KEY, LanCa, lanca_dir, name_under_zones, same_zones};
+use crate::clock::Clock;
 use crate::config::model::{EntityKind, Model};
 use crate::config::{Actor, journal, store};
 use crate::db::Db;
@@ -308,7 +309,7 @@ pub async fn other_root_tick(
         .settings()
         .alerts
         .threshold(crate::alerts::delayed::LANCA_LISTENER_OTHER_ROOT);
-    let now = crate::util::now();
+    let now = state.clock.now();
     let mono = tokio::time::Instant::now();
     let overdue = overdue_listeners(
         &mut state
@@ -535,8 +536,9 @@ fn recover(dir: &Path, committed: Option<&str>) -> Result<()> {
 
 /// Opens the LAN CA at start: recovers an interrupted rotation, loads the current root and records
 /// it in `lanca_roots` (module docs).
-pub async fn open(data_dir: &Path, db: &Db) -> Result<LanCa> {
+pub async fn open(data_dir: &Path, db: &Db, clock: &Arc<Clock>) -> Result<LanCa> {
     let dir = lanca_dir(data_dir);
+    let clock = clock.clone();
     db.write(move |c| -> Result<LanCa> {
         let committed = current_fingerprint(c)?;
         recover(&dir, committed.as_deref())?;
@@ -552,7 +554,7 @@ pub async fn open(data_dir: &Path, db: &Db) -> Result<LanCa> {
             tx.execute("DELETE FROM lanca_roots", [])?;
             tx.execute(
                 "INSERT INTO lanca_roots (fingerprint, cert_pem, zones_json, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![fp, ca.cert_pem, serde_json::to_string(ca.zones())?, crate::util::now_ts()],
+                params![fp, ca.cert_pem, serde_json::to_string(ca.zones())?, clock.now_ts()],
             )?;
             tx.commit()?;
         }
@@ -664,12 +666,13 @@ async fn rotate_owned(
             if !st.clock.synced() {
                 return Err(unsynchronised());
             }
+            let now = st.clock.now();
             let name = format!(
                 "Picket LAN CA {} {}",
                 picket_api::ids::short_id(&st.marker.instance_id),
-                crate::util::utc_minute(&jiff::Timestamp::now())
+                crate::util::utc_minute(&now)
             );
-            let ca = LanCa::generate(&zones, &name)?;
+            let ca = LanCa::generate(&zones, &name, now)?;
             let staged = stage(&dir, &ca, &st.lanca_rt)?;
             Ok((ca, staged))
         })
@@ -693,6 +696,7 @@ async fn rotate_owned(
         let staged_dir = staged_dir.clone();
         let (new_fp, old_fp) = (new_fp.clone(), old_fp.clone());
         let modules = state.config.modules.clone();
+        let clock = state.clock.clone();
         let new_pem = ca.cert_pem.clone();
         let new_zones = ca.zones().to_vec();
         state
@@ -711,7 +715,7 @@ async fn rotate_owned(
                     }
                     // The old root goes: no previous root is kept (module docs, Listener
                     // certificates); the journal names it.
-                    let now = crate::util::now_ts();
+                    let now = clock.now_ts();
                     tx.execute("DELETE FROM lanca_roots", [])?;
                     tx.execute(
                         "INSERT INTO lanca_roots (fingerprint, cert_pem, zones_json, created_at)
@@ -958,7 +962,12 @@ mod tests {
     }
 
     fn ca(zones: &[&str]) -> LanCa {
-        LanCa::generate(&zones.iter().map(|z| z.to_string()).collect::<Vec<_>>(), "t").unwrap()
+        LanCa::generate(
+            &zones.iter().map(|z| z.to_string()).collect::<Vec<_>>(),
+            "t",
+            jiff::Timestamp::now(),
+        )
+        .unwrap()
     }
 
     fn write(dir: &Path, ca: &LanCa) {
@@ -1074,7 +1083,12 @@ mod tests {
         let pem = c.trust_pem();
         assert_eq!(pem.matches("BEGIN CERTIFICATE").count(), 1);
         let (leaf, _) = old
-            .issue_with_new_key(&["dns.lan".into()], &[], crate::lanca::LEAF_VALIDITY)
+            .issue_with_new_key(
+                &["dns.lan".into()],
+                &[],
+                crate::lanca::LEAF_VALIDITY,
+                jiff::Timestamp::now(),
+            )
             .unwrap();
         let der = crate::identity::pem_to_der(&leaf.cert_pem, "CERTIFICATE").unwrap();
         assert!(old.signed(&der));
