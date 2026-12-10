@@ -533,7 +533,9 @@ fn export_body<S: Send + 'static>(text: String, slot: S, idle: std::time::Durati
     let whole = std::sync::Arc::new(AtomicBool::new(false));
     let sent = whole.clone();
     tokio::spawn(async move {
+        // Bound after the slot, so the text drops first: the slot frees only once it's gone.
         let _slot = slot;
+        let text = text;
         for chunk in text.as_bytes().chunks(EXPORT_CHUNK) {
             let chunk = bytes::Bytes::copy_from_slice(chunk);
             match tokio::time::timeout(idle, tx.send(chunk)).await {
