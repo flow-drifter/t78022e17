@@ -387,8 +387,6 @@ async fn pinned(state: &SharedState, peer: &EdgePeer, csr: bool) -> Pin {
             let before = state.edges.hub.incarnations().generation();
             match crate::edges::row_key_read(&state.db, &peer.edge_id).await {
                 Ok(row) => {
-                    #[cfg(feature = "testkit")]
-                    state.edges.csr.paused_at(api::CsrPoint::RowRead).await;
                     let now = state.edges.hub.incarnations();
                     if row == crate::edges::RowKey::NoRow && now.generation() != before {
                         return Pin::Unknown;

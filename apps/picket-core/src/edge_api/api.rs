@@ -189,12 +189,8 @@ async fn release_check(
     state: &SharedState,
     peer: &EdgePeer,
     incarnation: u64,
-    deadline: Deadline<'_>,
+    deadline: Deadline,
 ) -> Release {
-    // On the writer's clock (it runs off the runtime): when the request arrived.
-    let arrived = std::time::Instant::now()
-        .checked_sub(deadline.arrived.elapsed())
-        .unwrap_or_else(std::time::Instant::now);
     // Held while this request waits for the answer; gone once it has stopped waiting.
     let waiting = Arc::new(());
     let waiter = Arc::downgrade(&waiting);
@@ -202,20 +198,11 @@ async fn release_check(
     let submit = state.db.enqueue_write(move |c| {
         use crate::edges::RowCheck;
         use crate::edges::hub::Registration;
-        let csr = &st.edges.csr;
-        let passed = || std::time::Instant::now() >= arrived + csr.release_within();
-        if waiter.strong_count() == 0 || passed() {
+        if waiter.strong_count() == 0 || deadline.passed() {
             return Ok(Release::Unknown);
         }
-        #[cfg(feature = "testkit")]
-        csr.release_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let row = crate::edges::row_key(c, &edge)?;
         let now = st.edges.hub.incarnations();
-        #[cfg(feature = "testkit")]
-        if let Some(f) = csr.after_release_read.lock().ok().and_then(|mut g| g.take()) {
-            f();
-        }
         let decided = match crate::edges::check_row(&row, &edge, &key, &now) {
             RowCheck::Gone => Release::Ended,
             RowCheck::Unknown => Release::Unknown,
@@ -227,19 +214,15 @@ async fn release_check(
         };
         // A grant decided once the deadline has passed (the read took that long) is no grant.
         Ok::<_, crate::error::CoreError>(match decided {
-            Release::Granted if passed() => Release::Unknown,
+            Release::Granted if deadline.passed() => Release::Unknown,
             decided => decided,
         })
     });
-    #[cfg(feature = "testkit")]
-    let submit = state.edges.csr.watched_submission(submit);
     let reply = match deadline.within(submit).await {
         Some(Ok(reply)) => reply,
         Some(Err(e)) => return unread(peer, &e),
         None => return late(peer),
     };
-    #[cfg(feature = "testkit")]
-    state.edges.csr.paused_at(CsrPoint::ReleaseQueued).await;
     let decided = deadline.within(reply).await;
     drop(waiting);
     match decided {
@@ -253,48 +236,21 @@ async fn release_check(
 /// ([`super::PinnedRegistration::arrived`], before its pin check), so the answer reaches the edge
 /// within its wait for one. Every wait on the CSR's way ends by it ([`Deadline::within`]).
 #[derive(Clone, Copy)]
-pub(crate) struct Deadline<'a> {
-    arrived: tokio::time::Instant,
-    limiter: &'a CsrLimiter,
-}
+pub(crate) struct Deadline(tokio::time::Instant);
 
-impl<'a> Deadline<'a> {
-    pub(crate) fn new(arrived: tokio::time::Instant, limiter: &'a CsrLimiter) -> Self {
-        Self { arrived, limiter }
-    }
-
-    fn at(&self) -> tokio::time::Instant {
-        self.arrived + self.limiter.release_within()
+impl Deadline {
+    pub(crate) fn new(arrived: tokio::time::Instant, limiter: &CsrLimiter) -> Self {
+        Self(arrived + limiter.release_within())
     }
 
     fn passed(&self) -> bool {
-        tokio::time::Instant::now() >= self.at()
+        tokio::time::Instant::now() >= self.0
     }
 
     /// `f`'s output, or `None` when the deadline passes first (`f` dropped). `f` is polled first,
     /// so one ready as the deadline passes still counts.
-    #[cfg(not(feature = "testkit"))]
     pub(crate) async fn within<F: Future>(&self, f: F) -> Option<F::Output> {
-        tokio::time::timeout_at(self.at(), f).await.ok()
-    }
-
-    /// `f`'s output, or `None` when the deadline passes first (`f` dropped). `f` is polled first,
-    /// so one ready as the deadline passes still counts. Tests: a budget changed while this waits
-    /// ([`CsrLimiter::set_release_within`]) moves the deadline it waits for.
-    #[cfg(feature = "testkit")]
-    pub(crate) async fn within<F: Future>(&self, f: F) -> Option<F::Output> {
-        let mut f = std::pin::pin!(f);
-        loop {
-            let changed = self.limiter.budget_changed.notified();
-            let mut changed = std::pin::pin!(changed);
-            changed.as_mut().enable();
-            tokio::select! {
-                biased;
-                out = f.as_mut() => return Some(out),
-                () = tokio::time::sleep_until(self.at()) => return None,
-                () = changed => {}
-            }
-        }
+        tokio::time::timeout_at(self.0, f).await.ok()
     }
 }
 
@@ -423,26 +379,6 @@ pub struct CsrLimiter {
     /// [`CSR_RELEASE_WITHIN`], shorter in tests.
     release_within_ms: std::sync::atomic::AtomicU64,
     windows: Mutex<CsrWindows>,
-    body_read: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    pauses: Mutex<HashMap<CsrPoint, Arc<crate::logs::analysis::Pause>>>,
-    /// Tests: told when a release check first waits for a place in the writer's queue.
-    #[cfg(feature = "testkit")]
-    queue_wait: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    /// Tests: release checks that read core.db on the writer ([`release_check`]).
-    #[cfg(feature = "testkit")]
-    release_reads: std::sync::atomic::AtomicU64,
-    /// Tests: run by the next release check once it has read core.db, before it decides.
-    #[cfg(feature = "testkit")]
-    after_release_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Tests: run by the next admission under the windows lock, before it checks the deadline.
-    #[cfg(feature = "testkit")]
-    admitting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Tests: told when [`CsrLimiter::release_within`] changes, so waits follow it.
-    #[cfg(feature = "testkit")]
-    budget_changed: tokio::sync::Notify,
-    /// Tests: the next signing says it began, then waits until let go.
-    #[cfg(feature = "testkit")]
-    signing_held: Mutex<Option<(Arc<tokio::sync::Notify>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 /// What [`CsrLimiter::admit`] says of one CSR.
@@ -460,27 +396,6 @@ pub enum CsrAdmission {
     Late,
 }
 
-/// Tests: the places a CSR can be held ([`CsrLimiter::pause_at`]).
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CsrPoint {
-    /// Once the request is pinned ([`super::still_pinned`]), as the handler begins.
-    Entered,
-    /// Once the registry has been asked again, before the allowance is taken from.
-    BeforeAdmission,
-    /// Once signed, before the registration is read for the last time.
-    AfterSigning,
-    /// Once the final registration check has been accepted by the database writer queue, before
-    /// the CSR waits for the writer's answer (outside its deadline: a CSR held here doesn't see the
-    /// deadline pass until it goes on).
-    #[cfg(feature = "testkit")]
-    ReleaseQueued,
-    /// Once a CSR's row has been read for its pin check (the registry not vouching), before the
-    /// registrations are read to judge it.
-    #[cfg(feature = "testkit")]
-    RowRead,
-}
-
 /// The edges' CSR windows ([`CsrLimiter`]).
 #[derive(Default)]
 struct CsrWindows {
@@ -489,8 +404,6 @@ struct CsrWindows {
     serials: u64,
     /// When ended windows were last dropped.
     dropped_at: Option<tokio::time::Instant>,
-    /// Passes made to drop them (tests).
-    passes: u64,
 }
 
 /// One edge's CSR window: the incarnation it counts, its serial (which accounting window it is:
@@ -577,20 +490,6 @@ impl CsrLimiter {
         Self {
             hub,
             windows: Default::default(),
-            body_read: Default::default(),
-            pauses: Default::default(),
-            #[cfg(feature = "testkit")]
-            queue_wait: Default::default(),
-            #[cfg(feature = "testkit")]
-            release_reads: Default::default(),
-            #[cfg(feature = "testkit")]
-            after_release_read: Default::default(),
-            #[cfg(feature = "testkit")]
-            admitting: Default::default(),
-            #[cfg(feature = "testkit")]
-            budget_changed: Default::default(),
-            #[cfg(feature = "testkit")]
-            signing_held: Default::default(),
             release_within_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
                 CSR_RELEASE_WITHIN,
             )),
@@ -620,17 +519,13 @@ impl CsrLimiter {
         edge: &str,
         key: &str,
         incarnation: u64,
-        deadline: Option<Deadline<'_>>,
+        deadline: Option<Deadline>,
     ) -> Result<CsrTicket, CsrAdmission> {
         use crate::edges::hub::Registration;
         let t = tokio::time::Instant::now();
         let Ok(mut g) = self.windows.lock() else {
             return Err(CsrAdmission::Unsettled);
         };
-        #[cfg(feature = "testkit")]
-        if let Some(f) = self.admitting.lock().ok().and_then(|mut h| h.take()) {
-            f();
-        }
         if deadline.is_some_and(|d| d.passed()) {
             return Err(CsrAdmission::Late);
         }
@@ -644,7 +539,6 @@ impl CsrLimiter {
         if w.dropped_at.is_none_or(|d| t.duration_since(d) >= CSR_WINDOW) {
             w.by_edge.retain(|_, e| t.duration_since(e.start) < CSR_WINDOW);
             w.dropped_at = Some(t);
-            w.passes += 1;
         }
         let CsrWindows { by_edge, serials, .. } = w;
         let serial = match by_edge.get_mut(edge) {
@@ -738,13 +632,10 @@ impl CsrLimiter {
         }
     }
 
-    /// Tests: the windows held, and the passes made over them to drop ended ones.
+    /// Tests: the windows held.
     #[doc(hidden)]
-    pub fn held(&self) -> (usize, u64) {
-        self.windows
-            .lock()
-            .map(|g| (g.by_edge.len(), g.passes))
-            .unwrap_or_default()
+    pub fn held(&self) -> usize {
+        self.windows.lock().map(|g| g.by_edge.len()).unwrap_or_default()
     }
 
     /// How long after a CSR arrives its release may still be decided ([`CSR_RELEASE_WITHIN`]).
@@ -752,156 +643,13 @@ impl CsrLimiter {
         Duration::from_millis(self.release_within_ms.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Tests: sets [`CsrLimiter::release_within`], for CSRs on their way too: a CSR's deadline
-    /// counts its budget from its arrival whenever it is read ([`Deadline`]).
+    /// Tests: sets [`CsrLimiter::release_within`] for the CSRs that arrive from now on.
     #[doc(hidden)]
     pub fn set_release_within(&self, within: Duration) {
         self.release_within_ms.store(
             picket_api::duration::as_millis_u64(within),
             std::sync::atomic::Ordering::Relaxed,
         );
-        #[cfg(feature = "testkit")]
-        self.budget_changed.notify_waiters();
-    }
-
-    /// Tests: how many CSRs `edge`'s window has given back ([`CsrLimiter::give_back`]).
-    #[doc(hidden)]
-    pub fn given_back(&self, edge: &str) -> u32 {
-        self.windows
-            .lock()
-            .ok()
-            .and_then(|g| g.by_edge.get(edge).map(|w| w.given_back))
-            .unwrap_or_default()
-    }
-
-    /// Tests: the next CSR notifies the returned `Notify` once [`csr`] has read the first bytes
-    /// of its body.
-    #[doc(hidden)]
-    pub fn notify_body_read(&self) -> Arc<tokio::sync::Notify> {
-        let n = Arc::new(tokio::sync::Notify::new());
-        if let Ok(mut g) = self.body_read.lock() {
-            *g = Some(n.clone());
-        }
-        n
-    }
-
-    /// The body [`csr`] reads: as it came, or, when a test waits for it
-    /// ([`CsrLimiter::notify_body_read`]), saying when its first bytes are read.
-    fn watched(&self, body: Body) -> Body {
-        let Some(n) = self.body_read.lock().ok().and_then(|mut g| g.take()) else {
-            return body;
-        };
-        let mut first = Some(n);
-        Body::new(http_body_util::BodyExt::map_frame(body, move |f| {
-            if f.is_data()
-                && let Some(n) = first.take()
-            {
-                n.notify_one();
-            }
-            f
-        }))
-    }
-
-    /// Tests: the next CSR to reach `point` signals `reached` and waits for `resume` ([`csr`]).
-    #[doc(hidden)]
-    pub fn pause_at(&self, point: CsrPoint) -> Arc<crate::logs::analysis::Pause> {
-        let p = Arc::new(crate::logs::analysis::Pause::default());
-        if let Ok(mut m) = self.pauses.lock() {
-            m.insert(point, p.clone());
-        }
-        p
-    }
-
-    pub(crate) async fn paused_at(&self, point: CsrPoint) {
-        let p = self.pauses.lock().ok().and_then(|mut m| m.remove(&point));
-        if let Some(p) = p {
-            p.reached.notify_one();
-            p.resume.notified().await;
-        }
-    }
-
-    /// Tests: the next release check notifies the returned `Notify` once it waits for a place
-    /// in the database writer's queue (its submission pending: the queue is full).
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn notify_queue_wait(&self) -> Arc<tokio::sync::Notify> {
-        let n = Arc::new(tokio::sync::Notify::new());
-        if let Ok(mut g) = self.queue_wait.lock() {
-            *g = Some(n.clone());
-        }
-        n
-    }
-
-    /// A release check's submission to the writer's queue, telling a test waiting for it
-    /// ([`CsrLimiter::notify_queue_wait`]) when it first has to wait.
-    #[cfg(feature = "testkit")]
-    fn watched_submission<F: Future>(&self, submit: F) -> impl Future<Output = F::Output> {
-        let mut submit = Box::pin(submit);
-        let mut told = false;
-        std::future::poll_fn(move |cx| {
-            let p = submit.as_mut().poll(cx);
-            if p.is_pending() && !told {
-                told = true;
-                if let Some(n) = self.queue_wait.lock().ok().and_then(|mut g| g.take()) {
-                    n.notify_one();
-                }
-            }
-            p
-        })
-    }
-
-    /// Tests: the next release check runs `f` on the database writer once it has read core.db,
-    /// before it decides.
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn on_release_read(&self, f: impl FnOnce() + Send + 'static) {
-        if let Ok(mut g) = self.after_release_read.lock() {
-            *g = Some(Box::new(f));
-        }
-    }
-
-    /// Tests: the next CSR's admission runs `f` under the windows lock, before it checks the
-    /// CSR's deadline.
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn on_admission(&self, f: impl FnOnce() + Send + 'static) {
-        if let Ok(mut g) = self.admitting.lock() {
-            *g = Some(Box::new(f));
-        }
-    }
-
-    /// Tests: the next CSR's signing notifies the returned `Notify` as it begins, then waits
-    /// until the returned sender sends (or is dropped).
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn hold_signing(&self) -> (Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>) {
-        let (go, wait) = std::sync::mpsc::channel();
-        let began = Arc::new(tokio::sync::Notify::new());
-        if let Ok(mut g) = self.signing_held.lock() {
-            *g = Some((began.clone(), wait));
-        }
-        (began, go)
-    }
-
-    /// The signing held for a test ([`CsrLimiter::hold_signing`]), on the signing's thread.
-    #[cfg(feature = "testkit")]
-    fn signing(&self) {
-        if let Some((began, wait)) = self.signing_held.lock().ok().and_then(|mut g| g.take()) {
-            began.notify_one();
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a test that lets go by dropping the sender lets go as well"
-            )]
-            let _ = wait.recv_timeout(Duration::from_secs(30));
-        }
-    }
-
-    /// Tests: release checks that have read core.db on the writer, those skipped (their request
-    /// gone, or their deadline passed) not counted.
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn release_reads(&self) -> u64 {
-        self.release_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -953,7 +701,6 @@ pub async fn csr(
     // Leave time to send a retry response within the edge's 30-second wait for one
     // ([`CSR_RELEASE_WITHIN`]), counted from the request's arrival, its pin check included.
     let deadline = Deadline::new(pinned.arrived(), &state.edges.csr);
-    state.edges.csr.paused_at(CsrPoint::Entered).await;
     // The registration this CSR is for: the one its request was pinned to, read before the pin
     // check could wait. Everything below needs it still to be the edge's, so a CSR begun under a
     // registration since deleted, replaced, or re-created with the same id and key gets nothing
@@ -962,7 +709,6 @@ pub async fn csr(
     let Some(incarnation) = pinned.incarnation() else {
         return unsettled();
     };
-    let body = state.edges.csr.watched(body);
     // The edge's wait for an answer includes sending the body: one still arriving when the
     // budget ends is asked to retry.
     let bytes = match deadline.within(axum::body::to_bytes(body, MAX_CSR_BODY)).await {
@@ -1006,7 +752,6 @@ pub async fn csr(
     if !state.clock.synced() {
         return clock_refusal();
     }
-    state.edges.csr.paused_at(CsrPoint::BeforeAdmission).await;
     // Nothing is taken from the allowance for a CSR that can no longer be answered in time:
     // checked here, and again under the allowance's lock.
     if deadline.passed() {
@@ -1054,7 +799,7 @@ async fn admitted(
     peer: &EdgePeer,
     req: CsrRequest,
     incarnation: u64,
-    deadline: Deadline<'_>,
+    deadline: Deadline,
     reservation: &mut Option<Reservation>,
 ) -> Response {
     // Every wait below ends by `deadline`, so the edge is answered within its wait.
@@ -1098,11 +843,7 @@ async fn admitted(
     // or the edge gave up) gives it back only once it has finished, so no other CSR takes it
     // while this one still holds a blocking thread.
     let unit = reservation.take();
-    #[cfg(feature = "testkit")]
-    let limiter = state.edges.csr.clone();
     let signing = tokio::task::spawn_blocking(move || {
-        #[cfg(feature = "testkit")]
-        limiter.signing();
         // Again right before the certificate is dated: the clock may have stopped being
         // synchronised while the listener was looked up.
         let signed = clock
@@ -1127,7 +868,6 @@ async fn admitted(
             // Within the edge's wait for an answer: a release check still waiting for the database
             // writer (for a place in its queue, or for its turn) at the deadline is answered 503,
             // and nothing is released.
-            state.edges.csr.paused_at(CsrPoint::AfterSigning).await;
             match release_check(state, peer, incarnation, deadline).await {
                 Release::Granted => {}
                 Release::Ended => {
