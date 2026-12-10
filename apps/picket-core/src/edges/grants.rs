@@ -109,6 +109,7 @@ pub struct GrantQuery {
     /// Only grants in this state.
     pub state: Option<GrantState>,
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]

@@ -192,6 +192,7 @@ pub struct LogQuery {
     /// profile's trial): the queries behind a trial's figures (A-31).
     pub would_block: Option<String>,
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = MAX_LIMIT))]
@@ -216,16 +217,18 @@ struct Filters {
 impl Filters {
     fn of(q: &LogQuery, retention: std::time::Duration, now: Timestamp) -> Result<Self> {
         let oldest = crate::util::window_start(now, retention);
-        let mode = short("match", &q.match_, 16)?.unwrap_or_else(|| "suffix".into());
-        if !matches!(mode.as_str(), "exact" | "suffix" | "substring") {
-            return Err(bad("match: exact, suffix or substring"));
+        // Left out: the default; present: one of the values, never empty (#413).
+        let mode = match q.match_.as_deref() {
+            None => "suffix",
+            Some(m @ ("exact" | "suffix" | "substring")) => m,
+            Some(_) => return Err(bad("match: exact, suffix or substring")),
         }
-        let decision = short("decision", &q.decision, 16)?;
-        if let Some(d) = &decision
-            && !matches!(d.as_str(), "allow" | "block" | "rewrite" | "refused" | "servfail")
-        {
-            return Err(bad("decision: allow, block, rewrite, refused or servfail"));
-        }
+        .to_string();
+        let decision = match q.decision.as_deref() {
+            None => None,
+            Some(d @ ("allow" | "block" | "rewrite" | "refused" | "servfail")) => Some(d.to_string()),
+            Some(_) => return Err(bad("decision: allow, block, rewrite, refused or servfail")),
+        };
         Ok(Self {
             from: time("from", &q.from)?.unwrap_or(oldest).max(oldest),
             to: time("to", &q.to)?.unwrap_or(now),
@@ -502,7 +505,7 @@ pub fn search(
     };
     let f = Filters::of(q, retention, now)?;
     let (from, to) = (f.from, f.to);
-    let cursor: Option<Cursor> = match q.cursor.as_deref().filter(|c| !c.is_empty()) {
+    let cursor: Option<Cursor> = match q.cursor.as_deref() {
         None => None,
         Some(c) => Some(
             crate::web::api::decode_cursor(c)

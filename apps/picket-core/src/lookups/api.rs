@@ -617,6 +617,7 @@ pub const ALLOW_SINCE_SQL: &str = "(coalesce(ended_at, CASE WHEN revoke_acked_at
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct TempAllowQuery {
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]

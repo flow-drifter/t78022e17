@@ -142,6 +142,7 @@ pub struct ResultQuery {
     #[schemars(extend("enum" = ["secure", "insecure", "bogus", "indeterminate"]))]
     pub outcome: Option<String>,
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = MAX_LIST))]

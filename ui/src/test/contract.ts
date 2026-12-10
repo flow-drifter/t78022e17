@@ -149,6 +149,8 @@ function paramViolations(method: string, template: string, param: Schema, value:
   const outside = (n: number) => (typeof s.minimum === "number" && n < s.minimum) || (typeof s.maximum === "number" && n > s.maximum);
   const range = `${method} ${template}: 400 ${name}: ${typeof s.minimum === "number" ? s.minimum : ""} to ${typeof s.maximum === "number" ? s.maximum : ""}`;
   if (allowed && !allowed.includes(value)) return [`${method} ${template}: ${name}=${value} isn't one of ${allowed.join(", ")}`];
+  // A cursor's `minLength: 1` (#413): `cursor=` is refused, not read as the first page.
+  if (typeof s.minLength === "number" && Array.from(value).length < s.minLength) return [`${method} ${template}: 400 ${name}: at least ${s.minLength} characters`];
   if (s.type === "integer") {
     if (!/^\d+$/.test(value)) return [`${method} ${template}: 400 ${name}: a whole number`];
     if (outside(Number(value))) return [range];
@@ -333,11 +335,11 @@ function warnOnRefused(query: URLSearchParams, lookup?: Lookup): string[] {
 
 
 /**
- * web/api.rs `decode_cursor`: a cursor is unpadded URL-safe base64 (the base64 crate's
+ * web/api.rs `decode_cursor`: a cursor is non-empty unpadded URL-safe base64 (the base64 crate's
  * URL_SAFE_NO_PAD, which also refuses non-zero trailing bits) of UTF-8 text; else `400 bad cursor`.
  */
 export function isCoreCursor(c: string): boolean {
-  if (!/^[A-Za-z0-9_-]*$/.test(c) || c.length % 4 === 1) return false;
+  if (!/^[A-Za-z0-9_-]+$/.test(c) || c.length % 4 === 1) return false;
   const digit = (ch: string) => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".indexOf(ch);
   const extra = c.length % 4;
   if (extra && digit(c[c.length - 1]!) & (extra === 2 ? 0b1111 : 0b11)) return false;

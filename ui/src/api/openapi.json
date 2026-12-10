@@ -20565,6 +20565,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -20979,6 +20980,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -21144,6 +21146,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -21370,6 +21373,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -21820,6 +21824,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -21893,6 +21898,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -21975,6 +21981,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -22105,6 +22112,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -22161,6 +22169,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -22490,6 +22499,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -22717,6 +22727,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -22995,6 +23006,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -23288,6 +23300,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -23401,6 +23414,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -24530,6 +24544,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -24586,6 +24601,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -25168,6 +25184,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -25428,6 +25445,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -25567,6 +25585,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -25667,6 +25686,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -25723,6 +25743,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -26215,6 +26236,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -26279,6 +26301,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -26916,6 +26939,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -27024,6 +27048,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -27408,6 +27433,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -28017,6 +28043,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -28303,6 +28330,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -28828,6 +28856,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -29423,6 +29452,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -29903,6 +29933,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -30383,6 +30414,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -31009,6 +31041,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -31525,6 +31558,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -31846,6 +31880,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -32151,6 +32186,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -32583,6 +32619,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -32941,6 +32978,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
