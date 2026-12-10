@@ -357,7 +357,8 @@ pub fn write_setup(path: &Path, pin: Option<(&CoreUrl, &str)>, ssd: Option<&SsdS
     text.push(b'\n');
     // Validate what we're about to write, so setup can't leave a file the edge refuses.
     parse(&text)?;
-    // Only root may hand a file to another owner; a developer rewriting their own file keeps it.
+    // Only root may hand a file to another owner. A developer rewriting their own file keeps its
+    // group when it is one they may give a file: their effective or a supplementary group.
     let opts = if users::is_root() {
         opts
     } else {
@@ -365,16 +366,19 @@ pub fn write_setup(path: &Path, pin: Option<(&CoreUrl, &str)>, ssd: Option<&SsdS
             mode: opts.mode,
             owner: Owner {
                 uid: None,
-                gid: opts
-                    .owner
-                    .gid
-                    .filter(|g| *g == rustix::process::getegid().as_raw()),
+                gid: opts.owner.gid.filter(|g| in_group(*g)),
             },
         }
     };
     fsutil::atomic_write_at(&dirfd, name, &text, opts)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+/// Whether this process may give a file group `gid`: it is the effective or a supplementary group.
+fn in_group(gid: u32) -> bool {
+    use rustix::process::{getegid, getgroups};
+    getegid().as_raw() == gid || getgroups().is_ok_and(|gs| gs.iter().any(|g| g.as_raw() == gid))
 }
 
 #[cfg(test)]
@@ -500,6 +504,28 @@ mod tests {
         assert_eq!(v["core_key"], key.as_str());
         let c = load(&p).unwrap();
         assert_eq!(c.core_url.unwrap().addr, url.addr);
+    }
+
+    /// A user rewriting their own file keeps its group when it is one of their supplementary
+    /// groups, not only their effective one.
+    #[test]
+    fn setup_rewrite_keeps_a_supplementary_group() {
+        let egid = rustix::process::getegid();
+        let Some(gid) = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .find(|g| *g != egid)
+        else {
+            eprintln!("skipped: this user has no supplementary group");
+            return;
+        };
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("etc/edge.json");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"{}").unwrap();
+        rustix::fs::chown(&p, None, Some(gid)).unwrap();
+        write_setup(&p, None, Some(&SsdSetting::Off)).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().gid(), gid.as_raw());
     }
 
     /// `--ssd-dir` refuses exactly the paths `picket-edge-update install` would.
