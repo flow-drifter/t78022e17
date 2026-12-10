@@ -168,6 +168,18 @@ impl Drop for Exporting {
     }
 }
 
+/// An export's text with the slot it holds ([`Exporting`]).
+struct ExportBody {
+    text: String,
+    _slot: Exporting,
+}
+
+impl AsRef<[u8]> for ExportBody {
+    fn as_ref(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+}
+
 /// `GET diagnostics/core/export`: the lines a filter matches from the last 72 hours, oldest
 /// first, as a text file of at most 10 MiB (the newest lines, after a line saying older ones
 /// were left out).
@@ -182,15 +194,12 @@ pub async fn core_export(ApiQuery(q): ApiQuery<DiagExportQuery>) -> ApiResult<Re
     })?;
     let now = crate::util::now();
     let text = BUFFER.export(&filter, now, EXPORT_BYTES);
-    // The body holds the slot until it is dropped, once sent or its connection gone: an export
-    // is in progress while its bytes are still held to be sent.
-    let body = axum::body::Body::from_stream(futures_util::StreamExt::map(
-        futures_util::stream::iter([Ok::<_, std::convert::Infallible>(bytes::Bytes::from(text))]),
-        move |chunk| {
-            let _ = &exporting;
-            chunk
-        },
-    ));
+    // The bytes hold the slot until the transport frees them, once sent or the connection gone:
+    // an export is in progress while its bytes are still held.
+    let body = axum::body::Body::from(bytes::Bytes::from_owner(ExportBody {
+        text,
+        _slot: exporting,
+    }));
     let name = format!("picket-core-diagnostics-{}.txt", now.strftime("%Y%m%dT%H%M%SZ"));
     Ok((
         [
