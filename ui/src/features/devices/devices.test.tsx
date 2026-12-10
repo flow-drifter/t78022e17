@@ -354,7 +354,10 @@ describe("a device", () => {
     renderApp("/devices/tablet");
     await user.click(await screen.findByLabelText("Profile assigned by the client entry tablet", undefined, T));
     await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+    // Nothing to confirm until the change is previewed.
+    expect(screen.getByRole("button", { name: "Save change" })).toBeDisabled();
     await waitFor(() => expect(previews(calls).at(-1)?.body).toMatchObject({ body: { name: "tablet", source_ips: [], profile: "default" } }), T);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save change" })).toBeEnabled(), T);
     // Another writer widens the entry's selectors after the preview.
     edit("tablet", { source_ips: ["192.0.2.0/24"] });
     await user.click(screen.getByRole("button", { name: "Save change" }));
@@ -366,9 +369,9 @@ describe("a device", () => {
     expect(outcome).toHaveTextContent("The client entry changed since this preview.");
     // The entry is read again and previewed as it is now; the change is still pending.
     await waitFor(() => expect(previews(calls).at(-1)?.body).toMatchObject({ body: { name: "tablet", source_ips: ["192.0.2.0/24"], profile: "default" } }), T);
-    expect(screen.getByRole("button", { name: "Save change" })).toBeVisible();
     expect(mutations(calls)).toHaveLength(1);
-    // Confirmed again, it saves on the entry as previewed now.
+    // Confirmed again once that preview is shown, it saves on the entry as previewed now.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save change" })).toBeEnabled(), T);
     await user.click(screen.getByRole("button", { name: "Save change" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
     expect(mutations(calls)[1]).toMatchObject({ method: "PUT", path: "/clients/tablet", body: { source_ips: ["192.0.2.0/24"], profile: "default" } });

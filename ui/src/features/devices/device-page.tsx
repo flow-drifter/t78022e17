@@ -198,6 +198,9 @@ function ChangeProfile({ device, p, profiles }: { device: SeenDevice; p: Protect
   const proposed = entry && ({ kind: "client", op: "put", id: entry.name ?? "", body: { ...entry, profile: next } } as const);
   // The other seen devices the change moves, as core works it out.
   const impact = useConfigImpact(changed && proposed ? proposed : null);
+  // Save confirms what is shown: not while the preview of this body is still being read (#266:
+  // after a refusal the entry is read again and previewed anew).
+  const previewing = impact.isFetching || (impact.data === undefined && !impact.error);
   // The other devices' names are read only once there is a change to preview.
   const label = useDeviceLabel(changed);
   if (!entry || !proposed) {
@@ -263,7 +266,7 @@ function ChangeProfile({ device, p, profiles }: { device: SeenDevice; p: Protect
             action={<QueryPreviewTrigger key={device.key} device={device.key} edge={device.edge ?? undefined} proposedChange={proposed} />}
           />
           <div className="flex flex-wrap gap-2">
-            <Button disabled={action.busy} onClick={submit}>
+            <Button disabled={action.busy || previewing} onClick={submit}>
               {action.busy ? "Saving…" : "Save change"}
             </Button>
             <Button variant="ghost" onClick={() => setChoice(undefined)} disabled={action.busy}>
