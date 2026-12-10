@@ -10802,6 +10802,24 @@ export interface components {
         ZoneFallback: "none" | "default";
     };
     responses: {
+        /** @description `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
+        DatasetReplaced: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment. */
+        Starting: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`). */
         Unauthenticated: {
             headers: {
@@ -10813,6 +10831,8 @@ export interface components {
         };
     };
     parameters: {
+        /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+        DatasetHeader: string;
         UiMutationHeader: "1";
     };
     requestBodies: never;
@@ -10826,6 +10846,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -10853,7 +10875,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `conflict`: another change replaced the password after the current one was checked. Nothing changed; every session has ended with that change. */
+            /** @description `conflict`: another change replaced the password after the current one was checked. Nothing changed; every session has ended with that change. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -10889,7 +10911,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`. */
+            /** @description Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`. `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -11006,6 +11028,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -11026,6 +11050,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -11075,6 +11101,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -11095,6 +11123,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -11143,6 +11173,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: number;
@@ -11159,6 +11191,8 @@ export interface operations {
                 content?: never;
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -11245,6 +11279,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: number;
@@ -11263,6 +11299,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -11475,6 +11513,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -11495,6 +11535,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -11543,6 +11585,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -11565,6 +11609,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -11581,6 +11627,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -11599,6 +11647,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -11615,6 +11665,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -11633,6 +11685,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -11936,6 +11990,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -11956,6 +12012,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -11972,6 +12030,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -11992,6 +12052,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12048,6 +12110,8 @@ export interface operations {
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -12070,7 +12134,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description `intent_changed`: base_revision no longer matches the client entry; read it again. Nothing changed. */
+            /** @description `intent_changed`: base_revision no longer matches the client entry; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12079,6 +12143,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12095,6 +12160,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -12113,6 +12180,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12181,6 +12250,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -12201,6 +12272,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12623,6 +12696,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 module: string;
@@ -12645,6 +12720,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12661,6 +12738,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -12681,6 +12760,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12732,6 +12813,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -12752,6 +12835,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12803,6 +12888,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 fp: string;
@@ -12819,6 +12906,8 @@ export interface operations {
                 content?: never;
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12835,6 +12924,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 fp: string;
@@ -12857,6 +12948,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12913,6 +13006,8 @@ export interface operations {
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -12935,7 +13030,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description `intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed. */
+            /** @description `intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12944,6 +13039,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12960,6 +13056,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -12978,6 +13076,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -12994,6 +13094,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -13025,7 +13127,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for. */
+            /** @description `not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13034,6 +13136,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13050,6 +13153,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -13073,7 +13178,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description `revoke_list_full`: this edge already has 1,024 pending revokes; retry after acknowledgement or a logged end. `conflict`: the allow has already ended. */
+            /** @description `revoke_list_full`: this edge already has 1,024 pending revokes; retry after acknowledgement or a logged end. `conflict`: the allow has already ended. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13082,6 +13187,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13130,6 +13236,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -13152,6 +13260,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13168,6 +13278,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -13208,6 +13320,8 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13297,6 +13411,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -13319,7 +13435,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description `would_downgrade`: the edge runs a newer release than core offers and `downgrade` wasn't true; `conflict`: core offers no release, or none for the edge's architecture, or the edge's architecture isn't known yet. Nothing was requested. */
+            /** @description `would_downgrade`: the edge runs a newer release than core offers and `downgrade` wasn't true; `conflict`: core offers no release, or none for the edge's architecture, or the edge's architecture isn't known yet. Nothing was requested. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13328,6 +13444,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13357,14 +13474,32 @@ export interface operations {
                     "application/json": components["schemas"]["UiEventFrame"];
                 };
             };
+            /** @description The request isn't a WebSocket upgrade (the `Connection`, `Upgrade`, `Sec-WebSocket-Version` or `Sec-WebSocket-Key` header is missing or wrong). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
             401: components["responses"]["Unauthenticated"];
-            /** @description The Origin isn't the page's own (`https://` and the Host; `http://` with web.tls off). */
+            /** @description `forbidden: bad Origin`: the Origin isn't the page's own (`https://` and the Host; `http://` with web.tls off). */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Error"];
+                    "text/plain": string;
+                };
+            };
+            /** @description `too many event streams`: core already serves as many UI WebSockets as it allows; try again later. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
                 };
             };
             /** @description Error */
@@ -13383,6 +13518,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -13403,6 +13540,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13479,6 +13618,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -13497,6 +13638,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13583,6 +13726,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -13603,6 +13748,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13619,6 +13766,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -13639,6 +13788,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13723,6 +13874,8 @@ export interface operations {
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -13745,7 +13898,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description `conflict`: the edit stops selecting feeds (the message names them) and delete_unselected wasn't true. Nothing changed. */
+            /** @description `conflict`: the edit stops selecting feeds (the message names them) and delete_unselected wasn't true. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13754,6 +13907,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13770,6 +13924,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -13788,6 +13944,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13884,6 +14042,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -13902,6 +14062,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -13997,6 +14159,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -14019,6 +14183,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -14035,6 +14201,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -14057,6 +14225,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -14293,6 +14463,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -14313,6 +14485,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -14372,6 +14546,8 @@ export interface operations {
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -14403,7 +14579,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. The imported file is refused. If the import already created the feed, that creation remains committed. */
+            /** @description `conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. The imported file is refused. If the import already created the feed, that creation remains committed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14412,6 +14588,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -14460,6 +14637,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -14482,6 +14661,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -14498,6 +14679,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -14516,6 +14699,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -14626,6 +14811,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FeedExport"];
+                    "text/plain": string;
                 };
             };
             401: components["responses"]["Unauthenticated"];
@@ -14715,6 +14901,8 @@ export interface operations {
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -14747,7 +14935,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). Nothing is stored. */
+            /** @description `conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). Nothing is stored. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14756,6 +14944,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -14772,6 +14961,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -14803,7 +14994,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `conflict`: the feed was deleted and created again with its id, or edited into a misp-warninglist feed, else its file changed, before the lines were stored. Nothing is stored. */
+            /** @description `conflict`: the feed was deleted and created again with its id, or edited into a misp-warninglist feed, else its file changed, before the lines were stored. Nothing is stored. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14812,6 +15003,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -14871,6 +15063,8 @@ export interface operations {
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -14904,7 +15098,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored. */
+            /** @description `conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14913,6 +15107,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -15078,6 +15273,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -15101,7 +15298,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description superseded or not_waiting */
+            /** @description superseded or not_waiting `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -15119,6 +15316,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -15135,6 +15333,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -15154,7 +15354,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description busy (before the discard commits, once it no longer stands, or when it can't be confirmed), superseded or not_waiting */
+            /** @description busy (before the discard commits, once it no longer stands, or when it can't be confirmed), superseded or not_waiting `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -15163,6 +15363,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -15278,6 +15479,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -15298,6 +15501,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -15346,6 +15551,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -15368,6 +15575,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -15384,6 +15593,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -15402,6 +15613,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -15527,6 +15740,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -15557,7 +15772,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description Another upload or recovery runs (`busy`, `recovery_running`). */
+            /** @description Another upload or recovery runs (`busy`, `recovery_running`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -15584,6 +15799,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description The data disk has too little free space for the file. */
             507: {
                 headers: {
@@ -15639,6 +15855,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -15659,6 +15877,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -15710,6 +15930,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -15730,6 +15952,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -15778,6 +16002,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -15800,6 +16026,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -15816,6 +16044,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -15834,6 +16064,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16032,6 +16264,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 module: string;
@@ -16055,6 +16289,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16071,6 +16307,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 module: string;
@@ -16093,6 +16331,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16144,6 +16384,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -16164,6 +16406,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16219,6 +16463,8 @@ export interface operations {
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -16241,6 +16487,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16257,6 +16505,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -16275,6 +16525,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16291,6 +16543,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -16313,6 +16567,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16393,6 +16649,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -16415,6 +16673,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16516,6 +16776,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -16536,6 +16798,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16584,6 +16848,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -16606,6 +16872,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16622,6 +16890,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -16640,6 +16910,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16686,6 +16958,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -16724,7 +16998,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description policy_not_ready: no published edge configuration */
+            /** @description policy_not_ready: no published edge configuration `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -16751,6 +17025,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16767,6 +17042,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -16787,6 +17064,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16838,6 +17117,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -16858,6 +17139,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16914,6 +17197,8 @@ export interface operations {
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -16936,7 +17221,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description `intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. */
+            /** @description `intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -16945,6 +17230,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -16961,6 +17247,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -16979,6 +17267,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -17150,6 +17440,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -17170,6 +17462,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -17218,6 +17512,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -17240,6 +17536,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -17256,6 +17554,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -17274,6 +17574,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -17542,6 +17844,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 name: string;
@@ -17564,6 +17868,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -17580,6 +17886,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 name: string;
@@ -17596,6 +17904,8 @@ export interface operations {
                 content?: never;
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -17833,6 +18143,8 @@ export interface operations {
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -17853,7 +18165,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description Refused, by `error.code`: `settings_changed`: base_version is no longer the settings' version (another write changed them since they were read): load GET settings again and make the change on the current values. A LAN CA rotation was refused: `lanca_root_changed`: lanca.rotate_from no longer names the current root (another change replaced it): reload GET settings and decide again. What listeners serve never holds a rotation up (lanca.listeners shows it). Nothing changed. */
+            /** @description Refused, by `error.code`: `settings_changed`: base_version is no longer the settings' version (another write changed them since they were read): load GET settings again and make the change on the current values. A LAN CA rotation was refused: `lanca_root_changed`: lanca.rotate_from no longer names the current root (another change replaced it): reload GET settings and decide again. What listeners serve never holds a rotation up (lanca.listeners shows it). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -17871,7 +18183,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `unavailable`: core's wall clock isn't synchronised, so no new LAN CA root is made (lanca.clock_synced). Nothing changed. */
+            /** @description `unavailable`: core's wall clock isn't synchronised, so no new LAN CA root is made (lanca.clock_synced). Nothing changed. `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -17931,6 +18243,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -17951,6 +18265,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -17999,6 +18315,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -18021,6 +18339,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18037,6 +18357,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -18055,6 +18377,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18293,6 +18617,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -18313,6 +18639,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18361,6 +18689,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -18383,6 +18713,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18399,6 +18731,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -18417,6 +18751,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18433,6 +18769,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -18453,6 +18791,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18469,6 +18809,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -18489,6 +18831,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18570,6 +18914,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -18590,6 +18936,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18638,6 +18986,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -18660,6 +19010,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18676,6 +19028,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -18694,6 +19048,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18807,6 +19163,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path?: never;
             cookie?: never;
@@ -18827,6 +19185,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18875,6 +19235,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -18897,6 +19259,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
@@ -18913,6 +19277,8 @@ export interface operations {
             query?: never;
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+                /** @description The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked. */
+                "X-Picket-Dataset"?: components["parameters"]["DatasetHeader"];
             };
             path: {
                 id: string;
@@ -18931,6 +19297,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["DatasetReplaced"];
+            503: components["responses"]["Starting"];
             /** @description Error */
             default: {
                 headers: {
