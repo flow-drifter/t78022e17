@@ -162,7 +162,7 @@ export function AlertsPage() {
         for (const [i, id] of ids.entries()) {
           setProgress(`${i + 1} of ${ids.length}`);
           try {
-            await unwrap(client.POST("/api/ui/v1/alerts/{id}/resolve", { params: { path: { id: String(id) } } }));
+            await unwrap(client.POST("/api/ui/v1/alerts/{id}/resolve", { params: { path: { id } } }));
           } catch (e) {
             failed++;
             last = e;

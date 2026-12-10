@@ -181,7 +181,7 @@ export function AlertDetailPage() {
   const navigate = useNavigate();
   const q = useQuery({
     queryKey: qk.alert(id),
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/alerts/{id}", { params: { path: { id: String(id) } }, signal })),
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/alerts/{id}", { params: { path: { id } }, signal })),
     enabled: Number.isFinite(id),
   });
   const kind = q.data?.alert.kind;
@@ -192,8 +192,8 @@ export function AlertDetailPage() {
   const keeps = !!q.data && !kinds.pending && keepsEvidence(kindView);
   const evidence = useEvidence(alertId, keeps);
   const { outcome, run, clear, busy } = useOutcome();
-  const resolve = useAlertMutation(() => unwrap(client.POST("/api/ui/v1/alerts/{id}/resolve", { params: { path: { id: String(id) } } })));
-  const del = useAlertMutation(() => unwrap(client.DELETE("/api/ui/v1/alerts/{id}", { params: { path: { id: String(id) } } })));
+  const resolve = useAlertMutation(() => unwrap(client.POST("/api/ui/v1/alerts/{id}/resolve", { params: { path: { id } } })));
+  const del = useAlertMutation(() => unwrap(client.DELETE("/api/ui/v1/alerts/{id}", { params: { path: { id } } })));
   const [note, setNoteState] = React.useState<{ text: string; at: number } | null>(null);
   const setNote = (text: string | null) => setNoteState(text === null ? null : { text, at: Date.now() });
   if (q.data === undefined || kind === undefined) return q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : <LoadingState rows={8} />;

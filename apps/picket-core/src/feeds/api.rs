@@ -1324,6 +1324,7 @@ pub fn routes() -> Routes {
                 "One run with the rules rule_policy dropped",
                 "feeds",
             )
+            .int_param("run")
             .ok::<RunDetail>(),
             run_detail,
         )
@@ -1334,6 +1335,7 @@ pub fn routes() -> Routes {
                 "Accept a held update (#126): exactly the content reviewed (blob) is applied without the change-ratio gate, judged by every other gate, as a job; answers where it stands (queued, running, or for a retried request applied or rejected with the gate). 409 superseded when a newer download replaced it or the content differs, 409 not_waiting for a run that does not wait (a discarded one, or an outcome no gate judged), 422 not_overridable for an update a gate rejected",
                 "feeds",
             )
+            .int_param("run")
             .body::<super::pending::AcceptBody>()
             .ok::<super::pending::AcceptOutcome>()
             .err("409", "superseded or not_waiting")
@@ -1347,6 +1349,7 @@ pub fn routes() -> Routes {
                 "Discard the held or rejected update. The feed keeps its current content and resolves feed_held. Once the discard commits, a retry returns the saved run even while the feed is busy, for as long as that discard stands: a later re-judgement of the run (an update_gates edit) or the feed's deletion ends it. An overlapping request before commit, or one whose saved run can't be confirmed, can return 409 busy. A newer download can return superseded, and a run that is no longer waiting can return not_waiting.",
                 "feeds",
             )
+            .int_param("run")
             .ok::<RunRow>()
             .err(
                 "409",

@@ -78,11 +78,11 @@ function PendingActions({ feedId, pending }: { feedId: string; pending: PendingU
   };
   const accept = useMutation({
     mutationFn: () =>
-      unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/accept", { params: { path: { id: feedId, run: String(pending.run) } }, body: { blob: pending.blob ?? "" } })),
+      unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/accept", { params: { path: { id: feedId, run: pending.run } }, body: { blob: pending.blob ?? "" } })),
     onSuccess: done,
   });
   const discard = useMutation({
-    mutationFn: () => unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/discard", { params: { path: { id: feedId, run: String(pending.run) } } })),
+    mutationFn: () => unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/discard", { params: { path: { id: feedId, run: pending.run } } })),
     onSuccess: done,
   });
   const canAccept = pending.actions.includes("accept") && !!pending.blob;
@@ -433,7 +433,7 @@ export function UpdateResult({ run, slow, retryAt, running, feed }: { run: RunRo
 function PolicyDrops({ feedId, run }: { feedId: string; run: RunRow }) {
   const q = useQuery({
     queryKey: qk.feed(feedId, `run:${run.id}`),
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/runs/{run}", { params: { path: { id: feedId, run: String(run.id) } }, signal })),
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/runs/{run}", { params: { path: { id: feedId, run: run.id } }, signal })),
   });
   if (q.isPending) return <LoadingState rows={2} />;
   if (q.error) return <ErrorState error={q.error} onRetry={() => void q.refetch()} />;
@@ -457,7 +457,7 @@ function useNamedUpdate(feedId: string, id: number | undefined, loaded: RunRow[]
   const found = id === undefined ? null : resolveUpdate(loaded, id);
   const direct = useQuery({
     queryKey: qk.feed(feedId, `run:${id}`),
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/runs/{run}", { params: { path: { id: feedId, run: String(id) } }, signal })),
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/runs/{run}", { params: { path: { id: feedId, run: Number(id) } }, signal })),
     enabled: id !== undefined && !found,
     retry: false,
   });

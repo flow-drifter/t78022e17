@@ -615,6 +615,7 @@ pub fn routes() -> Routes {
                 "An alert's evidence, a page of copied records at a time, newest stored first (the order core stored them, not their event times; next_cursor leads to the copies stored before, and copies stored meanwhile come on a fresh first page), with the answers they reference and the exact total as the page was read; the first page also holds the counts per client and name, the wire_mismatch examples (each wire is a fuzz case) and the answers no copy references",
                 "alerts",
             )
+            .int_param("id")
             .query::<EvidenceQuery>()
             .ok::<query::EvidenceView>(),
             evidence,
@@ -626,6 +627,7 @@ pub fn routes() -> Routes {
                 "One evidence copy of an alert, by the copy's record id, with the upstream answer it references (A-61)",
                 "alerts",
             )
+            .int_param("id")
             .ok::<query::EvidenceCopy>(),
             evidence_copy,
         )

@@ -11019,7 +11019,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                id: string;
+                id: number;
             };
             cookie?: never;
         };
@@ -11053,7 +11053,7 @@ export interface operations {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
             path: {
-                id: string;
+                id: number;
             };
             cookie?: never;
         };
@@ -11088,7 +11088,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                id: string;
+                id: number;
             };
             cookie?: never;
         };
@@ -11120,7 +11120,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                id: string;
+                id: number;
                 record: string;
             };
             cookie?: never;
@@ -11155,7 +11155,7 @@ export interface operations {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
             path: {
-                id: string;
+                id: number;
             };
             cookie?: never;
         };
@@ -12394,7 +12394,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                id: string;
+                id: number;
             };
             cookie?: never;
         };
@@ -14879,7 +14879,7 @@ export interface operations {
             header?: never;
             path: {
                 id: string;
-                run: string;
+                run: number;
             };
             cookie?: never;
         };
@@ -14914,7 +14914,7 @@ export interface operations {
             };
             path: {
                 id: string;
-                run: string;
+                run: number;
             };
             cookie?: never;
         };
@@ -14971,7 +14971,7 @@ export interface operations {
             };
             path: {
                 id: string;
-                run: string;
+                run: number;
             };
             cookie?: never;
         };
