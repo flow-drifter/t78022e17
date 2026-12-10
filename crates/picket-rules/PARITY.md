@@ -200,7 +200,13 @@ the same version lines with `urlfilter-oracle -version`.
   oracle test then fails instead of falling back or skipping when the oracle is missing or prints
   other versions than the baseline, and the top-list test fails when the snapshot has no manifest,
   a list is missing, or a file differs from the manifest. It fetches nothing: fetch or reproduce a
-  snapshot first. Ordinary CI stays on the recorded tables and the corpus.
+  snapshot first. Pull requests and `main` pushes stay offline, on the recorded tables and the
+  corpus.
+- **The daily live run**, `.github/workflows/live-parity.yml`, fetches a fresh snapshot and runs
+  `live-parity.sh` on it, so a top list that starts to decide differently shows within a day. A
+  failed comparison opens an issue, or comments on the open one; a failure before it (a list host
+  that stays down, a failed build) only fails the run. The log prints the snapshot's manifest, for
+  `fetch-top-lists.sh reproduce`. Start it by hand with `gh workflow run live-parity.yml`.
 - **A new baseline** (oracle modules, Go release, or AdGuard Home release):
   1. build the new oracle and run the live run against it, with the old tables, on a fixed snapshot;
   2. review every difference it reports, and every row the regenerated tables change (§3), as a

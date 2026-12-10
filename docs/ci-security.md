@@ -53,8 +53,8 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   (`contents: read`, `security-events: write`).
 - `issues: write`: only the failure-reporting jobs — `rustsec-advisories.yml` `advisories`
   (`contents: read`, `issues: write`), `fuzz.yml` `report` (`contents: read`, `actions: read`,
-  `issues: write`), `packages.yml` `report` (`issues: write` only), and `activation-gates.yml`
-  `report` (`issues: write` only).
+  `issues: write`), `packages.yml` `report` (`issues: write` only), `activation-gates.yml`
+  `report` (`issues: write` only), and `live-parity.yml` `report` (`issues: write` only).
 - `actions: read`: the CodeQL jobs and `fuzz.yml` `report` above, the artifact-downloading jobs in
   `packages.yml` (`core`, `edge` and `transitions`: `contents: read`, `actions: read`), and the
   `CI` gate job (`actions: read` only, to list jobs with a failed step).
@@ -67,8 +67,8 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   only their last step uses it, yet any earlier step or action in the job can reach `github.token`,
   and the token can act on other runs in the repository too.
 - `contents: read` only: all remaining jobs (`ci.yml` `changes`, `packages.yml` `assemble` and
-  `edge-arm64`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`, and
-  `sonar-sarif.yml` `test`).
+  `edge-arm64`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`,
+  `live-parity.yml` `parity`, and `sonar-sarif.yml` `test`).
 
 When pull-request triggers are enabled (automatic PR runs are temporarily paused),
 that last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run
