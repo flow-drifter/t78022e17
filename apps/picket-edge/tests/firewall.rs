@@ -4,19 +4,7 @@
 //! reconcile, a recreated set refilled, a config without the helper replacing one with it, an
 //! unreachable helper, and restarts with a healthy and an incompatible helper (#69).
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod dnsh;
-mod helperkit;
-mod support;
+use crate::helperkit;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -25,11 +13,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use dnsh::*;
+use crate::dnsh::*;
+use crate::support::{MockCore, wait_until, write_edge_json};
 use picket_api::helper::{EnsureRequest, EnsureResponse, SetEntry, kind};
 use picket_edge::firewall::shadow::{FwKey, SetId};
 use picket_edge::service::{self, Options, Running, Tuning};
-use support::{MockCore, wait_until, write_edge_json};
 
 const T: Duration = Duration::from_secs(30);
 const WAN: &str = "UBIOS_LAN_WAN_USER";

@@ -13,24 +13,12 @@
 //!
 //! Regenerate with `PICKET_WRITE_GOLDEN_BUNDLES=1 cargo test -p picket-bundle --test golden golden_files_read_identically`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod common;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use common::*;
+use crate::common::*;
 use picket_bundle::FORMAT;
 use picket_bundle::compile::{
     BuildOptions, BuiltBundle, CompileOptions, Compiled, build, compile_rules, load_bundle,

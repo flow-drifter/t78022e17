@@ -11,8 +11,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# `testkit`: the stores' in-memory file system (`segment_reader`, `key_set_reader`).
-picket-core = { path = "../../apps/picket-core", features = ["testkit"] }
+# `memfs`: the stores' in-memory file system (`segment_reader`, `key_set_reader`).
+picket-core = { path = "../../apps/picket-core", features = ["memfs"] }
 serde_json = "1.0"
 serde = "1.0"
 tempfile = "3"

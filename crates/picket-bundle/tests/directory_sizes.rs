@@ -1,13 +1,7 @@
 //! Deterministic production-writer measurements for #241. Run with
-//! `cargo test -p picket-bundle --test directory_sizes -- --nocapture`.
+//! `cargo test -p picket-bundle --test integration directory_sizes -- --nocapture`.
 //! Each row uses 100,000 records and scales bytes to one million. The old directory size is
 //! recovered from the unchanged record pages, rather than a model of their packing.
-#![allow(
-    clippy::unwrap_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "deterministic integration-test data and measurement output"
-)]
 
 use picket_api::time::Timestamp;
 use picket_bundle::page::front::{Directory, Writer};

@@ -2,22 +2,10 @@
 //! merges keep every key in exactly one shard, new shards take numbers never used before, and a
 //! split swapped into a loaded bundle keeps every key matching.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod common;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use common::*;
+use crate::common::*;
 use picket_bundle::hash::{KeyHash, bundle_hash_seed};
 use picket_bundle::reader::{HotBaseBlobs, HotShard};
 use picket_bundle::rich::RichSegment;

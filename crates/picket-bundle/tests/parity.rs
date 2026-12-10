@@ -6,22 +6,10 @@
 //! and again with plain blocks spread over hot and cold parts in many small shards, so the cold
 //! stage, sharding and pruning across parts are exercised too.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod common;
-
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use common::*;
+use crate::common::*;
 use picket_rules::matcher::BundlePurpose;
 
 fn corpus_tokens(s: &str) -> Vec<String> {

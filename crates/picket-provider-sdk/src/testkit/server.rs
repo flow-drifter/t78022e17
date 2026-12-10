@@ -118,12 +118,15 @@ impl Drop for TestServer {
 impl TestServer {
     /// Starts a server for `hosts`, answering every request with `handler`.
     pub async fn start(hosts: &[&str], handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Self {
+        Self::start_inner(hosts, Arc::new(handler)).await
+    }
+
+    async fn start_inner(hosts: &[&str], handler: Handler) -> Self {
         let (root_der, acceptor) = tls_server(hosts);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let stop = CancellationToken::new();
-        let handler: Handler = Arc::new(handler);
         {
             let seen = seen.clone();
             let stop = stop.clone();

@@ -100,7 +100,7 @@ hyper = { version = "1.12", features = ["full"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "http1", "http2"] }
 http-body-util = "0.1.5"
 http = "1.5"
-axum = { version = "0.8.9", features = ["ws", "macros"] }
+axum = { version = "0.8.9", features = ["ws"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "brotli", "json", "stream", "http2"] }
 tokio-util = { version = "0.7.20", features = ["codec", "io", "rt"] }

@@ -4,9 +4,24 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+# Ordinary integration tests build as one binary (`tests/main.rs`); custom-allocator tests stay
+# standalone binaries below.
+autotests = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[[test]]
+name = "alloc"
+path = "tests/alloc.rs"
+
+[[test]]
+name = "peak"
+path = "tests/peak.rs"
 
 [features]
 # Test-only deterministic hash overrides.
