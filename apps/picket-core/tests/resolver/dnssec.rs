@@ -2943,6 +2943,79 @@ async fn signed_answers_through_aliases_are_judged_part_by_part() {
             "bits.test",
             "secure",
         ),
+        // Issue #270: a DNAME's synthesised CNAME is unsigned and stands on the DNAME.
+        (
+            "a DNAME to an NXDOMAIN in another zone",
+            "gone.dn.test",
+            "A",
+            "NXDOMAIN",
+            1,
+            "gone.other.test",
+            "secure",
+        ),
+        (
+            "a DNAME to data in another zone",
+            "www.dn.test",
+            "A",
+            "data",
+            1,
+            "www.other.test",
+            "secure",
+        ),
+        (
+            "a DNAME to a CNAME",
+            "alias.dn.test",
+            "A",
+            "NXDOMAIN",
+            2,
+            "gone.test",
+            "secure",
+        ),
+        (
+            "a CNAME question a DNAME answers (its CNAME synthesised)",
+            "x.dn.test",
+            "CNAME",
+            "data",
+            0,
+            "x.dn.test",
+            "secure",
+        ),
+        (
+            "a signed DNAME to data in an unsigned zone",
+            "www.dn-unsigned.test",
+            "A",
+            "data",
+            1,
+            "www.unsigned.test",
+            "insecure",
+        ),
+        (
+            "a signed DNAME to a denial in an unsigned zone",
+            "gone.dn-unsigned.test",
+            "A",
+            "NXDOMAIN",
+            1,
+            "gone.unsigned.test",
+            "insecure",
+        ),
+        (
+            "a DNAME to a wildcard-expanded CNAME",
+            "x.dn-wild.test",
+            "A",
+            "NXDOMAIN",
+            2,
+            "gone.test",
+            "secure",
+        ),
+        (
+            "a DNAME to wildcard-expanded data",
+            "x.dn-data.test",
+            "A",
+            "data",
+            1,
+            "x.wdata.test",
+            "secure",
+        ),
     ];
     let mut lines = Vec::new();
     let mut ids = Vec::new();
@@ -3077,6 +3150,176 @@ async fn tampered_denials_behind_a_cname_are_never_secure() {
     }
 }
 
+/// Issue #270: an answer through a DNAME stands on the DNAME's signature and on its end's own
+/// proof, and every answer RRset off an alias chain counts in the verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dnames_and_rrsets_off_the_chain_are_judged() {
+    use hickory_proto::dnssec::rdata::DNSSECRData;
+    let s = Setup::new(None).await;
+    let w = s.world.clone();
+    let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let covers = |r: &Record, t: RecordType| matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == t);
+    let data = || w.answer_message(&name("www.dn.test."), RecordType::A);
+    let nx = || w.answer_message(&name("alias-nx.test."), RecordType::A);
+    let www = || w.answer_message(&name("www.test."), RecordType::A).answers;
+    let with = |mut m: Message, extra: Vec<Record>| {
+        m.answers.extend(extra);
+        m
+    };
+    let set = |mut m: Message, t: RecordType, data: RData| {
+        let r = m.answers.iter_mut().find(|r| r.record_type() == t).unwrap();
+        assert_ne!(r.data, data);
+        r.data = data;
+        m
+    };
+    let mut unsigned_dname = data();
+    unsigned_dname.answers.retain(|r| !covers(r, RecordType::DNAME));
+    let mut unsigned_end = data();
+    unsigned_end.answers.retain(|r| !covers(r, RecordType::A));
+    let mut no_wildcard_proof = w.answer_message(&name("x.dn-data.test."), RecordType::A);
+    no_wildcard_proof.authorities.clear();
+    let wildcard = w.answer_message(&name("x.wdata.test."), RecordType::A);
+    let mut stray_wildcard = with(nx(), wildcard.answers.clone());
+    stray_wildcard.authorities.extend(wildcard.authorities);
+    let cases: Vec<(&str, &str, Message, &str)> = vec![
+        // The signature covers the target in lowercase (RFC 4034 §6.2).
+        (
+            "the DNAME's target in capitals",
+            "www.dn.test",
+            set(
+                data(),
+                RecordType::DNAME,
+                common::zones::dname(&name("OTHER.Test.")),
+            ),
+            "secure",
+        ),
+        (
+            "the DNAME's signature taken out",
+            "www.dn.test",
+            unsigned_dname,
+            "bogus",
+        ),
+        (
+            "the DNAME's target changed",
+            "www.dn.test",
+            set(data(), RecordType::DNAME, common::zones::dname(&name("test."))),
+            "bogus",
+        ),
+        (
+            "a CNAME the DNAME doesn't synthesise",
+            "www.dn.test",
+            with(
+                set(
+                    data(),
+                    RecordType::CNAME,
+                    RData::CNAME(hickory_proto::rr::rdata::CNAME(name("www.test."))),
+                ),
+                www(),
+            ),
+            "bogus",
+        ),
+        (
+            "the data's signature behind the DNAME taken out",
+            "www.dn.test",
+            unsigned_end,
+            "bogus",
+        ),
+        (
+            "the NSEC of wildcard data behind the DNAME taken out",
+            "x.dn-data.test",
+            no_wildcard_proof,
+            "bogus",
+        ),
+        (
+            "a signed RRset off the chain",
+            "alias-nx.test",
+            with(nx(), www()),
+            "secure",
+        ),
+        (
+            "an RRset off the chain without its signature",
+            "alias-nx.test",
+            with(nx(), www()[..1].to_vec()),
+            "bogus",
+        ),
+        (
+            "an unsigned zone's RRset off the chain",
+            "alias-nx.test",
+            with(
+                nx(),
+                w.answer_message(&name("www.unsigned.test."), RecordType::A)
+                    .answers,
+            ),
+            "insecure",
+        ),
+        (
+            "a wildcard-expanded RRset off the chain",
+            "alias-nx.test",
+            stray_wildcard,
+            "secure",
+        ),
+        (
+            "a wildcard-expanded RRset off the chain without its proof",
+            "alias-nx.test",
+            with(nx(), wildcard.answers),
+            "bogus",
+        ),
+    ];
+    let mut lines = Vec::new();
+    let mut ids = Vec::new();
+    for (_, qname, m, _) in &cases {
+        let rcode = picket_wire::types::rcode_mnemonic(u16::from(m.metadata.response_code)).unwrap();
+        let (a, id) = s.answer(&m.to_vec().unwrap());
+        lines.push(a);
+        lines.push(s.q(qname, "A", rcode, "allow", Some((&id, at)), &[], json!({})));
+        ids.push(id);
+    }
+    s.post(lines).await;
+    s.run().await;
+    let mut wrong = Vec::new();
+    for ((what, _, _, want), id) in cases.iter().zip(&ids) {
+        let (got, detail) = s.result_of(id).await;
+        if got != *want {
+            wrong.push(format!("{what}: {got} (want {want}) {detail}"));
+        }
+    }
+    assert!(wrong.is_empty(), "verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Issue #270: a part judged as of the response's time never takes a proof judged as of now.
+/// Through `dn-late.test.` (a DNAME to `late.test.`) the answer holds `kid.late.test.`'s DS
+/// RRset, which `late.test.` signed half an hour ago; beside it, a record `kid.late.test.`
+/// signed, whose validation checks that DS RRset as of now. Received two hours ago, the DS
+/// RRset's signature wasn't valid yet (EDE 8); received ten minutes ago, it is Secure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parts_never_take_proofs_judged_at_another_time() {
+    let s = Setup::new(None).await;
+    let mut m = s.world.answer_message(&name("kid.dn-late.test."), RecordType::DS);
+    // The stray comes first, so its DS lookup's proof is there to be taken.
+    let www = s.world.answer_message(&name("www.kid.late.test."), RecordType::A);
+    m.answers.splice(0..0, www.answers);
+    let (a, id) = s.answer(&m.to_vec().unwrap());
+    let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
+    let q = |at: Timestamp| {
+        s.q(
+            "kid.dn-late.test",
+            "DS",
+            "NOERROR",
+            "allow",
+            Some((&id, at)),
+            &[],
+            json!({}),
+        )
+    };
+    s.post(vec![a, q(ago(120)), q(ago(10))]).await;
+    s.run().await;
+    let r = s.results("kid.dn-late.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    let by = |o: &str| r.iter().find(|(x, _)| x == o).unwrap_or_else(|| panic!("{r:?}"));
+    assert_eq!(by("bogus").1["ede"], json!(8), "Signature Not Yet Valid: {r:?}");
+    assert_eq!(by("secure").1["ede"], json!(null), "{r:?}");
+}
+
 /// Issue #138 item 76: core's own query takes the same path, every part checked as of when the
 /// answer came.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3088,6 +3331,7 @@ async fn fallback_answers_through_aliases_are_judged_part_by_part() {
         "alias-unsigned.test",
         "a.b.wild.test",
         "x.wild.test",
+        "gone.dn.test",
     ] {
         lines.push(s.q(
             qname,
@@ -3106,6 +3350,7 @@ async fn fallback_answers_through_aliases_are_judged_part_by_part() {
         ("alias-unsigned.test", "insecure"),
         ("a.b.wild.test", "secure"),
         ("x.wild.test", "secure"),
+        ("gone.dn.test", "secure"),
     ] {
         let r = s.results(qname).await;
         assert_eq!(r.len(), 1, "{qname}: {r:?}");
@@ -3154,37 +3399,34 @@ async fn aliased_denials_are_judged_as_of_their_receive_time() {
 /// Issue #138 item 76: the verdict's details are those of the part that decided it.
 /// `alias-past.test.` (in `test.`, signed throughout) CNAMEs to `gone.past.test.`, whose data
 /// signatures expired an hour ago: received after that it is Bogus for the target's expired
-/// denial (EDE 7, `past.test`), not for the CNAME.
+/// denial (EDE 7, `past.test`), not for the CNAME. The same through `dn-past.test.`, a DNAME
+/// (issue #270), not for its unsigned synthesised CNAME, which the whole response's judgement
+/// also flags.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_deciding_part_names_the_failure() {
     let s = Setup::new(None).await;
-    let wire = s.world.answer(&name("alias-past.test."), RecordType::A);
-    let (a, id) = s.answer(&wire);
     let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
-    let q = |at: Timestamp| {
-        s.q(
-            "alias-past.test",
-            "A",
-            "NXDOMAIN",
-            "allow",
-            Some((&id, at)),
-            &[],
-            json!({}),
-        )
-    };
-    s.post(vec![a, q(ago(120)), q(ago(1))]).await;
+    let names = ["alias-past.test", "gone.dn-past.test"];
+    for qname in names {
+        let wire = s.world.answer(&name(&format!("{qname}.")), RecordType::A);
+        let (a, id) = s.answer(&wire);
+        let q = |at: Timestamp| s.q(qname, "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+        s.post(vec![a, q(ago(120)), q(ago(1))]).await;
+    }
     s.run().await;
-    let r = s.results("alias-past.test").await;
-    assert_eq!(r.len(), 2, "{r:?}");
-    let by = |o: &str| r.iter().find(|(x, _)| x == o).unwrap_or_else(|| panic!("{r:?}"));
-    assert_eq!(by("secure").1["ede"], json!(null), "before the expiry: {r:?}");
-    let bogus = &by("bogus").1;
-    assert_eq!(
-        bogus["ede"],
-        json!(7),
-        "Signature Expired, from the target's denial: {r:?}"
-    );
-    assert_eq!(bogus["zone"], json!("past.test"), "{r:?}");
+    for qname in names {
+        let r = s.results(qname).await;
+        assert_eq!(r.len(), 2, "{r:?}");
+        let by = |o: &str| r.iter().find(|(x, _)| x == o).unwrap_or_else(|| panic!("{r:?}"));
+        assert_eq!(by("secure").1["ede"], json!(null), "before the expiry: {r:?}");
+        let bogus = &by("bogus").1;
+        assert_eq!(
+            bogus["ede"],
+            json!(7),
+            "Signature Expired, from the target's denial: {r:?}"
+        );
+        assert_eq!(bogus["zone"], json!("past.test"), "{r:?}");
+    }
 }
 
 /// Issue #138 item 76: an EDE's timing comes from the deciding part's signatures only.

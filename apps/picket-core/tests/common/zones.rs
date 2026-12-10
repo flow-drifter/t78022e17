@@ -22,6 +22,7 @@ use hickory_proto::dnssec::{Algorithm, DigestType, PublicKey, PublicKeyBuf, Sign
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, CNAME, MX, NS, NULL, SOA};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
+use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use jiff::Timestamp;
 use picket_core::dnssec::validator::{ChainResolver, ResolveError};
 
@@ -99,6 +100,26 @@ fn rec(n: &Name, data: RData) -> Record {
     Record::from_rdata(n.clone(), TTL, data)
 }
 
+/// A DNAME record's data (hickory reads DNAME as an unknown type; RFC 6672 §2.5: the target is
+/// never compressed).
+pub fn dname(target: &Name) -> RData {
+    RData::Unknown {
+        code: RecordType::DNAME,
+        rdata: NULL::with(target.to_bytes().unwrap()),
+    }
+}
+
+fn dname_target(r: &Record) -> Option<Name> {
+    match &r.data {
+        RData::Unknown { code, rdata } if *code == RecordType::DNAME => {
+            let mut n = Name::from_bytes(&rdata.anything).unwrap();
+            n.set_fqdn(true);
+            Some(n)
+        }
+        _ => None,
+    }
+}
+
 /// One question being answered ([`World::answer_message`]): the zone that holds its name, that
 /// zone's records, and the aliases still followed.
 struct Asked<'a> {
@@ -148,6 +169,11 @@ impl World {
     ///   `bits.test.`, `alias-ent` CNAME `ent.test.` (an empty non-terminal: `x.ent.test.` A);
     ///   in `other.test.` (signed), `www` A and `alias` CNAME `gone.test.`; in `past.test.`,
     ///   `alias` CNAME `gone.past.test.`;
+    /// - DNAMEs (issue #270), in `test.`: `dn` to `other.test.`, `dn-past` to `past.test.`,
+    ///   `dn-unsigned` to `unsigned.test.`, `dn-wild` to `wild.test.`, `dn-data` to
+    ///   `wdata.test.` (where `*.wdata` is A), `dn-late` to `late.test.`;
+    /// - `late.test.`, signed with signatures that start half an hour ago, and its signed child
+    ///   `kid.late.test.` with `www` A;
     /// - `pz.test.` (signed) with `*.pz` CNAME `gone.cz.pz.test.`, and its signed child
     ///   `cz.pz.test.` with `www` A;
     /// - `bits.test.`: A, MX, TYPE1234 and TYPE65280, so its NSEC bitmap spans windows 0, 4
@@ -200,6 +226,13 @@ impl World {
                 rec(&name("alias-bits.test."), RData::CNAME(CNAME(name("bits.test.")))),
                 rec(&name("x.ent.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 10)))),
                 rec(&name("alias-ent.test."), RData::CNAME(CNAME(name("ent.test.")))),
+                rec(&name("dn.test."), dname(&name("other.test."))),
+                rec(&name("dn-past.test."), dname(&name("past.test."))),
+                rec(&name("dn-unsigned.test."), dname(&name("unsigned.test."))),
+                rec(&name("dn-wild.test."), dname(&name("wild.test."))),
+                rec(&name("dn-data.test."), dname(&name("wdata.test."))),
+                rec(&name("*.wdata.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 12)))),
+                rec(&name("dn-late.test."), dname(&name("late.test."))),
             ],
         };
         zones.push(test);
@@ -302,6 +335,29 @@ impl World {
                     RData::CNAME(CNAME(name("alias-nx.test."))),
                 ),
             ],
+        });
+        // A zone re-signed half an hour ago: its signatures (its child's DS among them) start
+        // then.
+        zones.push(Zone {
+            apex: name("late.test."),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: (t - 1800, t + 30 * 86_400),
+            data_window: None,
+            records: vec![],
+        });
+        zones.push(Zone {
+            apex: name("kid.late.test."),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: good,
+            data_window: None,
+            records: vec![rec(
+                &name("www.kid.late.test."),
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 13))),
+            )],
         });
         zones.push(Zone {
             apex: name("nozone.test."),
@@ -526,11 +582,13 @@ impl World {
         }
         // The name, or an empty non-terminal above names that exist.
         let exists = all.iter().any(|r| qname.zone_of(&r.name));
-        if hops > 0
-            && !exists
-            && let Some(m) = self.wildcard_answer(&q, &mut m)
-        {
-            return m;
+        if hops > 0 && !exists {
+            if let Some(m) = self.dname_answer(&q, &m) {
+                return m;
+            }
+            if let Some(m) = self.wildcard_answer(&q, &mut m) {
+                return m;
+            }
         }
         Self::deny(&q, &mut m, exists);
         m
@@ -549,6 +607,29 @@ impl World {
         edns.set_max_payload(4096);
         m.edns = Some(edns);
         m
+    }
+
+    /// The answer through a DNAME above the name (RFC 6672): its signed RRset and the unsigned
+    /// CNAME synthesised from it, followed unless the question is that CNAME. `None` without one.
+    fn dname_answer(&self, q: &Asked<'_>, m: &Message) -> Option<Message> {
+        let (owner, target) = q
+            .all
+            .iter()
+            .filter(|r| r.name != *q.qname && r.name.zone_of(q.qname))
+            .find_map(|r| Some((r.name.clone(), dname_target(r)?)))?;
+        let keep = q.qname.iter().count() - owner.iter().count();
+        let to = Name::from_labels(q.qname.iter().take(keep))
+            .unwrap()
+            .append_domain(&target)
+            .unwrap();
+        let mut answers = Self::rrset(q.z, q.all, &owner, RecordType::DNAME);
+        answers.push(rec(q.qname, RData::CNAME(CNAME(to.clone()))));
+        let mut m = m.clone();
+        if !q.follows() {
+            m.answers = answers;
+            return Some(m);
+        }
+        Some(self.chained(m, answers, vec![], &to, q.qtype, q.hops))
     }
 
     /// The answer from a wildcard at the closest encloser (RFC 4592), expanded with its
