@@ -35,7 +35,6 @@ use super::codec::{Reader, put_bytes, put_var, unzigzag, zigzag};
 use super::filter::{self, Filter};
 use super::fs::FsRef;
 use super::kv::{KvCursor, KvExpect, KvFile, KvKind, KvMeta};
-use super::stats;
 use super::{Result, StoreError, corrupt};
 
 /// The rich bit of a compiled value (`picket_bundle::Value`).
@@ -510,7 +509,6 @@ impl KeySetView {
 
     /// A key's record; `None` for a key the head doesn't have.
     pub fn get(&self, key: &str) -> Result<Option<KeyRec>> {
-        stats::inc_kv_get_call();
         if self.keys.is_empty() {
             return Ok(None);
         }
@@ -622,7 +620,6 @@ impl LookupFile {
         if self.file.meta().records == 0 {
             return Ok(ProbeHit::Miss);
         }
-        stats::inc_filter_probe();
         let f = match &self.filter {
             Some(f) => f,
             None => self.filter.insert(self.file.key_filter()?),
@@ -630,7 +627,6 @@ impl LookupFile {
         if !f.may_contain(hash) {
             return Ok(ProbeHit::Miss);
         }
-        stats::inc_filter_hit();
         if self.started && kb < self.min_seek.as_slice() {
             // Out-of-order probe (e.g. ancestor lookup): filter already passed above, leave the
             // ascending cursor in place and read the target block directly.
@@ -678,7 +674,6 @@ impl KeyLookup {
 
     /// A key's record; `None` for a key the head doesn't have (or whose newest record is a tombstone).
     pub fn get(&mut self, key: &str) -> Result<Option<KeyRec>> {
-        stats::inc_kv_get_call();
         if self.files.is_empty() {
             return Ok(None);
         }

@@ -18,7 +18,6 @@ use super::filter::{self, Filter};
 use super::fs::FsRef;
 use super::record::{Rec, Sect};
 use super::segment::{Cursor, SeekCache, SegMeta, SegWriter, Segment};
-use super::stats;
 
 /// One section of several segments as one stream, newest record of each entry.
 pub struct Merge {
@@ -290,24 +289,18 @@ fn probe_segment_key(
         return Ok(());
     }
     let f = load_segment_filter(seg, filters, idx)?;
-    if keyed {
-        stats::inc_filter_probe();
-        if f.may_contain(probe.hash) {
-            stats::inc_filter_hit();
-            if plain {
-                collect_at(cache, seg, Sect::Plain, probe.key, None, found)?;
-            }
-            if other {
-                collect_at(cache, seg, Sect::Other, probe.key, None, found)?;
-            }
+    if keyed && f.may_contain(probe.hash) {
+        if plain {
+            collect_at(cache, seg, Sect::Plain, probe.key, None, found)?;
+        }
+        if other {
+            collect_at(cache, seg, Sect::Other, probe.key, None, found)?;
         }
     }
-    if let Some((first, first_hash)) = addressed {
-        stats::inc_filter_probe();
-        if f.may_contain(first_hash) {
-            stats::inc_filter_hit();
-            collect_at(cache, seg, Sect::Addr, &first, Some(probe.key), found)?;
-        }
+    if let Some((first, first_hash)) = addressed
+        && f.may_contain(first_hash)
+    {
+        collect_at(cache, seg, Sect::Addr, &first, Some(probe.key), found)?;
     }
     Ok(())
 }

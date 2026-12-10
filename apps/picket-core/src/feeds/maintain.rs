@@ -141,8 +141,7 @@ struct Work {
 
 /// The oldest run a reader may still ask store `v` about (module docs). `cut` is the start of
 /// the `retention.feed_entries` window, in microseconds.
-#[doc(hidden)]
-pub fn floor_of(v: &FeedView, recorded: &Recorded, pinned: Option<u64>, cut: i64) -> u64 {
+fn floor_of(v: &FeedView, recorded: &Recorded, pinned: Option<u64>, cut: i64) -> u64 {
     // Of the runs the store's entries name, those inside the window stay above the floor: the
     // state before the first of them is the oldest that can be asked about, and an entry is
     // kept for the window after the run that closed it (0060 §6). With none inside, the floor
