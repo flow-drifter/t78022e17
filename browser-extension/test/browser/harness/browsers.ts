@@ -51,7 +51,7 @@ export interface ExtApi {
   };
   storage: { local: { get(k: null): Promise<Record<string, unknown>> } };
   webNavigation: Record<string, { addListener(fn: (d: NavEvent) => void): void }>;
-  webRequest?: { onErrorOccurred: { addListener(fn: (d: RequestError) => void, filter: { urls: string[] }): void } };
+  webRequest?: Record<RequestEvent['event'], { addListener(fn: (d: Omit<RequestEvent, 'event'>) => void, filter: { urls: string[] }): void }>;
 }
 
 export interface NavEvent {
@@ -63,18 +63,17 @@ export interface NavEvent {
   at: number;
 }
 
-export interface RequestError {
-  tabId: number;
+export interface RequestEvent {
+  event: 'onBeforeRequest' | 'onCompleted' | 'onErrorOccurred';
   url: string;
-  error: string;
-  type?: string;
+  error?: string;
 }
 
 /** `globalThis` inside an extension page. */
 export interface ExtGlobal {
   chrome: ExtApi;
   picketNav?: NavEvent[];
-  picketRequestErrors?: RequestError[];
+  picketRequests?: RequestEvent[];
 }
 
 /** An extension page or web page shown in a tab, driven by the browser's own input. */
@@ -203,14 +202,16 @@ function observe(): boolean {
       nav.push({ event, tabId: d.tabId, frameId: d.frameId, url: d.url, at: Date.now(), ...(d.error === undefined ? {} : { error: d.error }) });
     });
   }
-  const errors: RequestError[] = [];
-  g.picketRequestErrors = errors;
-  g.chrome.webRequest?.onErrorOccurred.addListener(
-    (d) => {
-      errors.push({ tabId: d.tabId, url: d.url, error: d.error, ...(d.type === undefined ? {} : { type: d.type }) });
-    },
-    { urls: ['<all_urls>'] },
-  );
+  const requests: RequestEvent[] = [];
+  g.picketRequests = requests;
+  for (const event of ['onBeforeRequest', 'onCompleted', 'onErrorOccurred'] as const) {
+    g.chrome.webRequest?.[event].addListener(
+      (d) => {
+        requests.push({ event, url: d.url, ...(d.error === undefined ? {} : { error: d.error }) });
+      },
+      { urls: ['<all_urls>'] },
+    );
+  }
   return true;
 }
 
