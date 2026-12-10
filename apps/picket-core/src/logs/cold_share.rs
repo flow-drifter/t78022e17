@@ -181,7 +181,7 @@ impl ColdShareJob {
             .filter(|(_, d)| d.cold_capable())
             .map(|(id, _)| id.clone())
             .collect();
-        let now = Timestamp::now();
+        let now = self.state.clock.now();
         let from_at = now - WINDOW;
         let first = super::partition::hour_start(&from_at);
         let store = self.state.logs.writer().store().clone();

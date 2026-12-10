@@ -2103,7 +2103,7 @@ async fn check_window_records(state: &AppState, model: Model, w: WindowRow, page
         .unwrap_or_else(|| w.edge_id.clone());
     let alerts = state.alerts.clone();
     let an = state.analysis.clone();
-    let now_s = crate::util::now_ts();
+    let now_s = state.clock.now_ts();
     let per_alert = settings.alerts.evidence_per_alert;
     let total_bytes = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
 
@@ -2750,7 +2750,7 @@ async fn reclassify_window_records(
         .name_of(&w.edge_id)
         .unwrap_or_else(|| w.edge_id.clone());
     let alerts = state.alerts.clone();
-    let now_s = crate::util::now_ts();
+    let now_s = state.clock.now_ts();
 
     let ch = state
         .db
@@ -3808,7 +3808,7 @@ fn replay_endpoint(
     // of step 4; otherwise the endpoint remains IndeterminateLate.
     let mut step4_indet: Option<&'static str> = None;
     if !allowed {
-        let q_ts = r.time().unwrap_or_else(Timestamp::now);
+        let q_ts = r.time().unwrap_or_default();
         let logged_lookups: Vec<LookupItem> = r
             .lookups_json
             .as_deref()

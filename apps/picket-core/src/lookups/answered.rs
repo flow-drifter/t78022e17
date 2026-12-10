@@ -187,7 +187,12 @@ pub fn raise_in(
     }
     let raised = me.raise_in(tx, &spec, ch)?;
     let Some(a) = raised else { return Ok(None) };
-    Ok(Some(crate::logs::evidence::insert_rule_in(tx, a.id, &rule)?))
+    Ok(Some(crate::logs::evidence::insert_rule_in(
+        tx,
+        a.id,
+        &rule,
+        &a.last_seen,
+    )?))
 }
 
 /// Notes a real answer no query record holds (a `check` record's) of `name` in `profile` on

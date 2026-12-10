@@ -632,7 +632,12 @@ fn backfill_now(c: &Connection) -> rusqlite::Result<Backfill> {
 
 /// Stores alert `alert_id`'s rule with its backfill (see the module docs), in `c`'s
 /// transaction, when the alert exists and has no rule yet; true when it made one.
-pub(crate) fn insert_rule_in(c: &Connection, alert_id: i64, rule: &EvidenceRule) -> rusqlite::Result<bool> {
+pub(crate) fn insert_rule_in(
+    c: &Connection,
+    alert_id: i64,
+    rule: &EvidenceRule,
+    now: &str,
+) -> rusqlite::Result<bool> {
     let have = c
         .prepare_cached("SELECT 1 FROM alert_evidence_rules WHERE alert_id = ?1")?
         .exists([alert_id])?;
@@ -650,7 +655,7 @@ pub(crate) fn insert_rule_in(c: &Connection, alert_id: i64, rule: &EvidenceRule)
         .execute(params![
             alert_id,
             j,
-            crate::util::now_ts(),
+            now,
             rule.lookup_domain(),
             rule.answers,
             !rule.ips.is_empty(),
@@ -697,7 +702,7 @@ pub fn raise_security_with_rule_in(
     let Some(a) = alerts.raise_in(tx, spec, ch)? else {
         return Ok(None);
     };
-    Ok(insert_rule_in(tx, a.id, rule)?.then_some(a.id))
+    Ok(insert_rule_in(tx, a.id, rule, &a.last_seen)?.then_some(a.id))
 }
 
 /// Starts evidence capture for alert `alert_id` (a security alert just raised, new or reopened
@@ -705,9 +710,10 @@ pub fn raise_security_with_rule_in(
 /// backfill, then wakes the backfill worker (or, when none runs, backfills here). Idempotent;
 /// a rule stored earlier only has its backfill resumed.
 pub async fn start(state: &AppState, alert_id: i64, rule: EvidenceRule) -> anyhow::Result<()> {
+    let clock = state.clock.clone();
     state
         .db
-        .write(move |c| insert_rule_in(c, alert_id, &rule).map_err(anyhow::Error::from))
+        .write(move |c| insert_rule_in(c, alert_id, &rule, &clock.now_ts()).map_err(anyhow::Error::from))
         .await?;
     if state.analysis.capture.worker.load(Ordering::SeqCst) {
         wake_backfills(state);

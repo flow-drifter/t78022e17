@@ -55,6 +55,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let now = cx.clock.now_ts();
     let b = bundle.to_string();
     let alerts = cx.alerts.clone();
+    let clock = cx.clock.clone();
     let entries = cx.entries.clone();
     let members = ctx.spec.members.clone();
     // The feeds and rule types whose rules this bundle compiles as blocks: the only ones a
@@ -364,6 +365,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 &psl_members,
                 &runs,
                 &findings,
+                &clock.now_ts(),
                 &mut ch,
             )?;
             alerts.resolve_in(

@@ -40,7 +40,7 @@ async fn retro_steps_count_every_pattern_probe_in_both_phases() {
     common::bundles::save(&s.c, "f-sec", &text).await;
     s.c.state
         .db
-        .write(|c| Ok::<_, anyhow::Error>(picket_core::logs::retro::record_new_runs(c)?))
+        .write(|c| Ok::<_, anyhow::Error>(picket_core::logs::retro::record_new_runs(c, &Default::default())?))
         .await
         .unwrap();
     s.c.state.analysis.set_retro_work(50);

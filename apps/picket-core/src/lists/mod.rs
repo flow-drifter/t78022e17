@@ -885,7 +885,7 @@ async fn write_lists(
     warning_scope: String,
     removed: Vec<String>,
 ) -> Result<()> {
-    let at = jiff::Timestamp::now();
+    let at = state.clock.now();
     let dd = state.data_dir.clone();
     let mut rows = Vec::new();
     for l in lists {
