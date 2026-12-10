@@ -176,8 +176,8 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
             return Ok(moved);
         };
         let n = rows.len();
-        let cache = state.metrics.series.clone();
-        let applied = state
+        let metrics = state.metrics.clone();
+        state
             .metrics_db
             .write(move |c| {
                 let tx = c.transaction()?;
@@ -204,7 +204,7 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
                 }
                 let mut pending = super::store::Pending::default();
                 for ((name, l, ts), v) in &binned {
-                    if let Some(id) = cache.resolve(&tx, name, l, false, &mut pending)? {
+                    if let Some(id) = metrics.series.resolve(&tx, name, l, false, &mut pending)? {
                         tx.prepare_cached("INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)")?
                             .execute(params![id, ts, v])?;
                     }
@@ -215,14 +215,16 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
                     params![SOURCE, last],
                 )?;
                 tx.commit()?;
-                cache.publish(pending);
-                Ok::<_, anyhow::Error>(applied)
+                metrics.series.publish(pending);
+                // The export's totals count what this process applied. Added before the writer
+                // takes its next job, so a concurrent flush that finds these rows applied
+                // returns only once their totals are visible.
+                for (name, l, v) in applied {
+                    metrics.counters.add(&name, l, v);
+                }
+                Ok::<_, anyhow::Error>(())
             })
             .await?;
-        // The export's totals (core.md §10) count what this process applied.
-        for (name, l, v) in applied {
-            state.metrics.counters.add(&name, l, v);
-        }
         if state
             .analysis
             .failing(crate::logs::analysis::FailPoint::OutboxAfterMetrics)
