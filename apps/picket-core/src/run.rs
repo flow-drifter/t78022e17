@@ -261,8 +261,9 @@ async fn open_after_recovery(
         .read(crate::settings::load)
         .await
         .map_err(|e| failed(format!("cannot read settings: {e:#}")))?;
+    let dated_by = clock.clone();
     let dataset = db
-        .write(|c| crate::recovery::dataset(c))
+        .write(move |c| crate::recovery::dataset(c, &dated_by.now_ts()))
         .await
         .map_err(|e| failed(format!("cannot read the dataset id: {e:#}")))?;
     if lanca.zones()

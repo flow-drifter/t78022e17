@@ -8,20 +8,10 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use picket_api::time::Timestamp;
 
-/// Now, in UTC.
-pub fn now() -> Timestamp {
-    Timestamp::now()
-}
-
 /// The storage form of a timestamp: RFC 3339 with microseconds and `Z` (api.md §5). Strings in
 /// this form sort in time order, so SQL compares them directly.
 pub fn ts(t: &Timestamp) -> String {
     picket_api::time::format_micros(t)
-}
-
-/// [`ts`] of now.
-pub fn now_ts() -> String {
-    ts(&now())
 }
 
 /// Parses a stored timestamp (RFC 3339, any offset).

@@ -77,7 +77,7 @@ pub async fn get_backup(
     let name = format!(
         "picket-backup-{}-{}.tar.zst",
         picket_api::ids::short_id(&s.marker.instance_id),
-        jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")
+        s.clock.now().strftime("%Y%m%d-%H%M%S")
     );
     let body = stream(snap, slot, s.recovery.stream_idle());
     Ok((
@@ -523,7 +523,7 @@ async fn finish_validation(
                     files: m.entries,
                     bytes: m.bytes,
                 });
-                op.accepted_at = Some(crate::util::now_ts());
+                op.accepted_at = Some(crate::clock::host_now_ts());
                 op.set(Phase::Accepted);
                 true
             }

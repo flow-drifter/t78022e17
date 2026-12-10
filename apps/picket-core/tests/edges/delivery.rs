@@ -946,7 +946,7 @@ async fn unpublished_edge(c: &common::Core) {
             let tx = db.transaction()?;
             let edge = serde_json::from_value(json!({"id": "new-edge", "name": "New edge",
             "platform": "debian", "key": format!("SHA256:{}", "A".repeat(43)),
-            "created_at": picket_core::util::now_ts()}))?;
+            "created_at": picket_core::clock::host_now_ts()}))?;
             picket_core::config::store::write_edge(&tx, &edge)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
@@ -997,14 +997,14 @@ async fn an_edges_render_failure_does_not_block_healthy_edges() {
             for id in ["a-edge", "bad-edge"] {
                 let edge = serde_json::from_value(json!({"id": id, "name": id,
                 "platform": "debian", "key": picket_api::ids::fingerprint_spki(id.as_bytes()),
-                "created_at": picket_core::util::now_ts()}))?;
+                "created_at": picket_core::clock::host_now_ts()}))?;
                 picket_core::config::store::write_edge(&tx, &edge)?;
             }
             // Inject a read failure for just this edge: SQLite accepts the TEXT, but it isn't UTF-8.
             tx.execute(
                 "INSERT INTO edge_requests(edge_id, kind, request_id, requested_at)
             VALUES ('bad-edge', 'flush_dns', CAST(x'ff' AS TEXT), ?1)",
-                [picket_core::util::now_ts()],
+                [picket_core::clock::host_now_ts()],
             )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
@@ -1066,10 +1066,10 @@ async fn revoke_capacity_is_atomic_and_a_full_list_fits_the_manifest() {
                 tx.execute(
                     "INSERT INTO temp_allows(edge_id, allow_id, revoke_requested_at)
                 VALUES ('new-edge', ?1, ?2)",
-                    rusqlite::params![format!("a-{n:04}"), picket_core::util::now_ts()],
+                    rusqlite::params![format!("a-{n:04}"), picket_core::clock::host_now_ts()],
                 )?;
             }
-            refresh_revoke_list(&tx, "new-edge", &picket_core::util::now_ts())?;
+            refresh_revoke_list(&tx, "new-edge", &picket_core::clock::host_now_ts())?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })
@@ -1157,7 +1157,7 @@ async fn revoke_capacity_is_atomic_and_a_full_list_fits_the_manifest() {
                 &tx,
                 "new-edge",
                 Some(&repeat),
-                &picket_core::util::now_ts(),
+                &picket_core::clock::host_now_ts(),
             )?;
             assert_eq!(ack.allows, MAX_REVOKED_ALLOWS);
             assert!(ack.changed);
@@ -1183,7 +1183,7 @@ async fn revoking_a_logged_allow_preserves_its_history() {
     c.state.db.write(|db| {
         db.execute("INSERT INTO temp_allows(edge_id, allow_id, revoke_requested_at, created_at,
             updated_at, client, target) VALUES ('new-edge', 'logged-allow', NULL, ?1, ?1, '192.0.2.1', 'example.com')",
-            [picket_core::util::now_ts()])?;
+            [picket_core::clock::host_now_ts()])?;
         Ok::<_, anyhow::Error>(())
     }).await.unwrap();
     let id = picket_core::edges::requests::revoke_allow(&c.state, "new-edge", "logged-allow")
@@ -1204,7 +1204,7 @@ async fn revoking_a_logged_allow_preserves_its_history() {
                 &tx,
                 "new-edge",
                 Some(&id),
-                &picket_core::util::now_ts(),
+                &picket_core::clock::host_now_ts(),
             )?;
             assert_eq!(ack.allows, 1);
             let history: (String, String, bool) = tx.query_row(

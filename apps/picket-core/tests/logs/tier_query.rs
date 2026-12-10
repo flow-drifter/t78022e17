@@ -382,7 +382,7 @@ async fn a_split_waits_at_most_the_hold() {
         .await;
     assert_eq!(released.as_deref(), Some(proposed.as_str()));
     // Seen just now: held.
-    let now = picket_core::util::now_ts();
+    let now = picket_core::clock::host_now_ts();
     s.c.state
         .db
         .write(move |c| {

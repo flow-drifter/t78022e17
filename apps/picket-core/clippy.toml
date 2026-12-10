@@ -1,0 +1,16 @@
+# clippy settings for core. Clippy reads this file instead of the workspace's clippy.toml, so it
+# repeats every setting there and adds core's own (`clock::tests::clippy_settings_follow_the_workspace`
+# fails when one is missing).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-methods = [
+    { path = "std::path::Path::exists", reason = "swallows EACCES/EIO as false; use try_exists() or fs::symlink_metadata()" },
+    { path = "std::path::Path::is_file", reason = "swallows metadata errors as false; inspect fs::metadata() or fs::symlink_metadata() explicitly" },
+    { path = "std::path::Path::is_dir", reason = "swallows metadata errors as false; inspect fs::metadata() or fs::symlink_metadata() explicitly" },
+    { path = "std::env::args", reason = "panics on non-UTF-8 arguments; use std::env::args_os()" },
+    { path = "std::time::SystemTime::now", reason = "use core's Clock (`Clock::now`); #[expect] only at explicit wire/FS/FFI boundaries" },
+    { path = "std::net::IpAddr::is_unspecified", reason = "canonicalise IPv4-mapped IPv6 first; use picket_api::is_unspecified(ip)" },
+    # Core's own.
+    { path = "jiff::Timestamp::now", reason = "use core's Clock (`Clock::now`), so a test that moves the time moves this too; code no Clock reaches uses clock::host_now" },
+]

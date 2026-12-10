@@ -111,3 +111,11 @@ Option 3, and explicit signals.
   bounded polling helpers in `tests/common/wait.rs` (`poll`, `poll_within`, `poll_blocking`,
   `Retry`) sleep. `scripts/check-core-test-sleeps.py` fails CI on any other direct sleep under
   `apps/picket-core/tests/`, including one reached through a `use`.
+
+## Update (#366): every wall-clock read is on the clock
+
+The wall-clock half of the migration is finished: core reads the time only through `Clock`, or
+through `clock::host_now()` where no `Clock` reaches (the offline commands, `init`, and recovery,
+whose operations outlive the core that runs them). `apps/picket-core/clippy.toml` bans
+`jiff::Timestamp::now` elsewhere. Monotonic time isn't banned: `Clock::instant()` is for deadlines
+a test must drive, and timeouts, debounces and periodic tasks may stay on tokio's clock.

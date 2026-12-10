@@ -1299,7 +1299,7 @@ async fn healthz_with_edges() {
         .unwrap();
     let id = out["items"][0]["id"].as_str().unwrap().to_string();
     // Online with no condition: healthy; with a condition: not.
-    let now = picket_core::util::now_ts();
+    let now = picket_core::clock::host_now_ts();
     let (db, id2, now2) = (c.state.db.clone(), id.clone(), now.clone());
     db.write(move |conn| {
         conn.execute(

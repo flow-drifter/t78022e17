@@ -370,7 +370,7 @@ pub async fn edge_export(
             "another export of this edge's diagnostics is being made; try again in a moment",
         )
     })?;
-    let now = crate::util::now();
+    let now = s.clock.now();
     let floor = now - crate::diag::EXPORT_SPAN;
     let process = q.process.unwrap_or_default();
     let mut query = picket_api::diag::Query {
@@ -561,7 +561,8 @@ pub async fn core_export(ApiQuery(q): ApiQuery<DiagExportQuery>) -> ApiResult<Re
             "another export of core's diagnostics is being made; try again in a moment",
         )
     })?;
-    let now = crate::util::now();
+    // The buffer dates its lines by the host clock, so the window does too.
+    let now = crate::clock::host_now();
     let text = BUFFER.export(&filter, now, EXPORT_BYTES);
     // The bytes hold the slot until the transport frees them, once sent or the connection gone:
     // an export is in progress while its bytes are still held.

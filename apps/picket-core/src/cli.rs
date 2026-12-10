@@ -261,7 +261,7 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             strict_hostnames,
         } => {
             use picket_rules::formats::{DomainsAs, ParseConfig, parse_feed};
-            let mut cfg = ParseConfig::new(format, DomainsAs::Exact, jiff::Timestamp::now());
+            let mut cfg = ParseConfig::new(format, DomainsAs::Exact, crate::clock::host_now());
             cfg.strict_hostnames = strict_hostnames;
             let mut notices = picket_rules::formats::ParseStats::default();
             let mut stats = parse_feed(
@@ -399,12 +399,12 @@ fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
     conn.execute(
         "INSERT INTO ui_account(name, password_argon2id, changed_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(name) DO UPDATE SET password_argon2id = excluded.password_argon2id, changed_at = excluded.changed_at",
-        rusqlite::params![crate::instance::ADMIN, hash, crate::util::now_ts()],
+        rusqlite::params![crate::instance::ADMIN, hash, crate::clock::host_now_ts()],
     )
     .map_err(|e| ExitError::new(1, format!("cannot store the password: {e}")))?;
     if let Err(e) = conn.execute(
         "INSERT INTO config_changes(at, source_ip, entity, entity_id, diff_json) VALUES (?1, NULL, 'account', ?2, ?3)",
-        rusqlite::params![crate::util::now_ts(), crate::instance::ADMIN, r#"{"op":"update","password":"<redacted>","source":"cli"}"#],
+        rusqlite::params![crate::clock::host_now_ts(), crate::instance::ADMIN, r#"{"op":"update","password":"<redacted>","source":"cli"}"#],
     ) {
         eprintln!("warning: cannot record password change in config_changes: {e}");
     }
@@ -517,14 +517,14 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
                 files: m.entries,
                 bytes: m.bytes,
             });
-            op.accepted_at = Some(crate::util::now_ts());
+            op.accepted_at = Some(crate::clock::host_now_ts());
             op.phase = crate::recovery::Phase::Accepted;
             true
         }
         Err(e) => {
             op.error = Some(e.to_string());
             op.phase = crate::recovery::Phase::Rejected;
-            op.finished_at = Some(crate::util::now_ts());
+            op.finished_at = Some(crate::clock::host_now_ts());
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort removal of a refused candidate"
@@ -533,7 +533,7 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
             false
         }
     };
-    op.updated_at = crate::util::now_ts();
+    op.updated_at = crate::clock::host_now_ts();
     st.settle();
     st.current = Some(op.clone());
     st.settle();

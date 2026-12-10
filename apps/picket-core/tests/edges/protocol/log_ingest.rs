@@ -360,7 +360,7 @@ async fn temporary_allows_stay_within_the_edges_share() {
             for i in 0..cap - 1 {
                 tx.execute(
                     "INSERT INTO temp_allows(edge_id, allow_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-                    rusqlite::params![edge, format!("pre-{i}"), picket_core::util::now_ts()],
+                    rusqlite::params![edge, format!("pre-{i}"), picket_core::clock::host_now_ts()],
                 )?;
             }
             tx.commit()?;
