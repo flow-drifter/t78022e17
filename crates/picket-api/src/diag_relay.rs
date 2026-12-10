@@ -9,8 +9,8 @@
 //! helper reaches it through its supplementary group `picket`, the updater as root. Each sender
 //! starts its lines with its own name; the service only makes them one-line-safe.
 //!
-//! picket-edge-update doesn't depend on this crate: it mirrors [`DEFAULT_SOCKET`] and
-//! [`MAX_DATAGRAM`] (a test there checks they match).
+//! picket-edge-update doesn't depend on this crate: it mirrors [`DEFAULT_SOCKET`],
+//! [`MAX_DATAGRAM`] and [`LOOSE_BITS`] (a test there checks they match).
 
 use std::io::{self, IsTerminal as _, Write as _};
 use std::os::unix::net::UnixDatagram;
@@ -22,6 +22,9 @@ pub const SOCKET_NAME: &str = "diag.sock";
 pub const DEFAULT_SOCKET: &str = "/run/picket/diag.sock";
 /// The longest datagram: a sender cuts longer text, the service reads no more.
 pub const MAX_DATAGRAM: usize = 16 << 10;
+/// Mode bits the service refuses on `<ssd_dir>/logs` and its `edge.log`: group and others may at
+/// most read the logs (`0750` / `0640`, as created).
+pub const LOOSE_BITS: u32 = 0o027;
 
 /// One process's way to the edge's relay socket.
 pub struct Relay {

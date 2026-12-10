@@ -51,6 +51,8 @@ pub struct UpdateResult {
 pub const DIAG_SOCKET: &str = "/run/picket/diag.sock";
 /// The longest datagram it reads (`picket_api::diag_relay::MAX_DATAGRAM`).
 pub const MAX_DIAG_DATAGRAM: usize = 16 << 10;
+/// Mode bits it refuses on `<ssd_dir>/logs` (`picket_api::diag_relay::LOOSE_BITS`).
+pub const DIAG_LOOSE_BITS: u32 = 0o027;
 
 /// Update failure stages (`picket_api::update::stage`).
 pub mod stage {
@@ -219,6 +221,7 @@ mod tests {
         fn diag_relay_matches_picket_api() {
             assert_eq!(DIAG_SOCKET, picket_api::diag_relay::DEFAULT_SOCKET);
             assert_eq!(MAX_DIAG_DATAGRAM, picket_api::diag_relay::MAX_DATAGRAM);
+            assert_eq!(DIAG_LOOSE_BITS, picket_api::diag_relay::LOOSE_BITS);
         }
 
         /// The release-name checks agree with picket-api's, which picket-edge uses on the same
