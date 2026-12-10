@@ -212,6 +212,35 @@ describe("what a refresh reads (usePagedList)", () => {
     expect(list.result.current.hasNextPage).toBe(false);
   });
 
+  it("keeps the rows still in the window when pruning leaves one page of them", async () => {
+    const core = coreList(down(6, 1));
+    let min = 1;
+    const list = await core.mountPages(2, { keep: () => (r) => Number(r.id) >= min });
+    core.s.rows = down(7, 1);
+    min = 6;
+    core.stale();
+    refocus();
+    await waitFor(() => expect(rows(list.result.current.data)).toEqual(["7", "6"]), T);
+    expect(list.result.current.data?.pages).toHaveLength(1);
+    core.s.rows = down(8, 1);
+    core.stale();
+    refocus();
+    await waitFor(() => expect(rows(list.result.current.data)).toEqual(["8", "7", "6"]), T);
+  });
+
+  it("without a window, reads one page left of several again whole: rows removed from its older end go", async () => {
+    const core = coreList(down(4, 1));
+    const list = await core.mountPages(2);
+    core.s.rows = [4, 2, 1];
+    core.stale();
+    refocus();
+    await waitFor(() => expect(list.result.current.data?.pages).toHaveLength(1), T);
+    core.s.rows = [5, 4];
+    core.stale();
+    refocus();
+    await waitFor(() => expect(rows(list.result.current.data)).toEqual(["5", "4"]), T);
+  });
+
   it.each([
     ["a reconnect", (c: ReturnType<typeof coreList>) => act(() => resync(c.qc))],
     [
@@ -283,6 +312,21 @@ describe("a refresh that fails or is overtaken (usePagedList)", () => {
     await act(() => list.result.current.refetch());
     await waitFor(() => expect(list.result.current.error).toBeNull(), T);
     expect(core.s.reads).toEqual([undefined, "5"]);
+  });
+
+  it("reads every page again after a reconnect's read of them failed, not the newest alone", async () => {
+    const core = coreList([8, 7, 6, 4, 3, 2, 1]);
+    const list = await core.mountPages(2);
+    core.s.rows = down(8, 1);
+    core.s.failing = true;
+    act(() => resync(core.qc));
+    await waitFor(() => expect(list.result.current.error?.message).toBe("core unreachable"), T);
+    expect(rows(list.result.current.data)).toEqual(["8", "7", "6", "4"]);
+    core.s.failing = false;
+    core.stale();
+    refocus();
+    await waitFor(() => expect(rows(list.result.current.data)).toEqual(["8", "7", "6", "5"]), T);
+    expect(list.result.current.error).toBeNull();
   });
 
   it("keeps a failed Load more's error when the newest page read before it lands after", async () => {

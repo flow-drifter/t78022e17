@@ -6,6 +6,8 @@ import { focusManager, hashKey, useInfiniteQuery, useQueryClient, type InfiniteD
 export interface ListPage {
   items: unknown[];
   next_cursor?: string | null;
+  /** Set here, not by core: the page also holds older loaded rows (`withNewest`). */
+  joined?: boolean;
 }
 
 type ListData<P> = InfiniteData<P, string | undefined>;
@@ -13,6 +15,14 @@ type Row<P extends ListPage> = P["items"][number];
 
 /** How many pages a paged list's query has loaded. */
 export const pagesLoaded = (q: { state: { data: unknown } }) => (q.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.length ?? 0;
+
+/**
+ * Whether a list holds more than the page core sends first: more pages, or, for one that prunes the
+ * rows that left its window, what is left of them in one page. Without `prunes` such a page is read
+ * again whole, so that rows removed from its older end go.
+ */
+const hasOlderRows = (q: { state: { data: unknown } }, prunes: boolean) =>
+  pagesLoaded(q) > 1 || (prunes && (q.state.data as InfiniteData<ListPage> | undefined)?.pages[0]?.joined === true);
 
 /** The shortest time between two reads of a mounted paged list that its events cause (`refreshPagedLists`). */
 export const PAGED_EVENT_GAP_MS = 2_000;
@@ -39,7 +49,7 @@ export function withNewest<P extends ListPage>(data: ListData<P>, newest: ListDa
   // They reach the last loaded row: Load more goes on from there.
   if (rest.length === 0 && older.length === 0) return newest;
   return {
-    pages: [...newest.pages.slice(0, -1), { ...last, items: [...last.items, ...rest], next_cursor: page.next_cursor }, ...older],
+    pages: [...newest.pages.slice(0, -1), { ...last, items: [...last.items, ...rest], next_cursor: page.next_cursor, joined: true }, ...older],
     pageParams: [...newest.pageParams, ...data.pageParams.slice(i + 1)],
   };
 }
@@ -125,13 +135,14 @@ export function usePagedList<P extends ListPage>({
 }) {
   const qc = useQueryClient();
   const hash = hashKey(queryKey);
+  const prunes = keep !== undefined;
   const q = useInfiniteQuery({
     queryKey,
     queryFn: ({ pageParam, signal }) => fetchPage(pageParam, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (p) => p.next_cursor ?? undefined,
-    refetchOnWindowFocus: (query) => pagesLoaded(query) <= 1,
-    refetchInterval: (query) => (pagesLoaded(query) <= 1 && interval) || false,
+    refetchOnWindowFocus: (query) => !hasOlderRows(query, prunes),
+    refetchInterval: (query) => (!hasOlderRows(query, prunes) && interval) || false,
     meta: { pagedList: true },
   });
   const latest = React.useRef({ fetchPage, rowKey, keep });
@@ -154,7 +165,9 @@ export function usePagedList<P extends ListPage>({
       if (!query) return true;
       if (reading || query.state.fetchStatus !== "idle") return false;
       readAt = Date.now();
-      if (!query.state.data || pagesLoaded(query) <= 1) {
+      // A failed read of every page is made again: the newest rows alone would clear its error with older ones still unread.
+      const failedWhole = query.state.status === "error" && !query.state.fetchMeta?.fetchMore;
+      if (!query.state.data || failedWhole || !hasOlderRows(query, prunes)) {
         void qc.refetchQueries({ queryKey: query.queryKey, exact: true });
         return true;
       }
@@ -187,10 +200,10 @@ export function usePagedList<P extends ListPage>({
     const entry = { qc, hash, onRowsAdded: () => refreshIn(Math.max(0, readAt + PAGED_EVENT_GAP_MS - Date.now())) };
     mounted.add(entry);
 
-    // TanStack's own focus refetch and polling, for a list with more than one page.
+    // TanStack's own focus refetch and polling, for a list with older rows loaded.
     const refreshPages = () => {
       const query = find();
-      if (query && pagesLoaded(query) > 1) void refresh();
+      if (query && hasOlderRows(query, prunes)) void refresh();
     };
     const poll = interval ? setInterval(() => focusManager.isFocused() && refreshPages(), interval) : undefined;
     const unsubscribe = focusManager.subscribe((focused) => {
@@ -203,7 +216,7 @@ export function usePagedList<P extends ListPage>({
       clearInterval(poll);
       unsubscribe();
     };
-  }, [qc, hash, interval]);
+  }, [qc, hash, interval, prunes]);
 
   const refreshError = failed && failed.data === q.data && failed.at === q.dataUpdatedAt ? failed.error : null;
   return {

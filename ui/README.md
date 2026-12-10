@@ -113,7 +113,7 @@ shows up in the UI after this step without UI code.
   result); when the event lists only some (`runs_truncated`), every feed's views, every closed
   editor's file stale, and an open editor reads its runs;
   `temp_allow` re-reads the allows lists of the edges it names and the device and profile views; `dnssec` the queue and the results lists of the
-  outcomes it counts (or every outcome's), the newest page alone past one page, at most one read
+  outcomes it counts (or every outcome's), the newest rows alone past one page, at most one read
   every 2 s (`refreshPagedLists`: stored results never change); `dnssec_queued` (every other
   change to the queue: checks queued, joined, retried, waiting, ended, dropped, stamped) the DNSSEC
   queue;
@@ -134,7 +134,8 @@ shows up in the UI after this step without UI code.
   refresh shows above them, a failed "Load more" below, with Retry for that page. Polling and the
   focus refetch read the loaded page while one is loaded; past that (a refetch would read every
   loaded page again), they read the newest rows alone, a page or more until they meet the loaded
-  ones, and join them, so new rows show and older pages stay. A reconnect, a return to a stale
+  ones, and join them, so new rows show and older pages stay. Five pages that meet none replace the
+  list, and "Load older" reads on from them. A reconnect, a return to a stale
   list and Retry read every loaded page again; after an instance recovery the list starts empty
   (`usePagedList`, `withNewest` in `api/queries/paged.ts`).
 - The LAN CA page shows the current root (fingerprint, zones, when it was made, DER and PEM),
