@@ -1837,7 +1837,7 @@ pub fn routes() -> Routes {
             .no_content()
             .err(
                 "400",
-                "`bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed.",
+                "`bad_request`: the request carried more than 32 matching session cookies, and no cookie was set. Without `session`, sessions within the first 32 were ended, but complete sign-out could not be confirmed; with `session`, nothing was signed out.",
             )
             .err("409", "`session_mismatch`: the request presents a current session other than the one `session` names (another tab signed in since, replacing or beside it); nothing was signed out and no cookie was set.")
             .err(

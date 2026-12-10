@@ -17585,7 +17585,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed. */
+            /** @description `bad_request`: the request carried more than 32 matching session cookies, and no cookie was set. Without `session`, sessions within the first 32 were ended, but complete sign-out could not be confirmed; with `session`, nothing was signed out. */
             400: {
                 headers: {
                     [name: string]: unknown;
