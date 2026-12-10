@@ -360,6 +360,7 @@ async fn oversized_or_incomplete_receives_cannot_acknowledge_messages() {
     // Valid JSON with enough trailing whitespace to exceed the success response limit by one byte.
     let mut oversized = br#"{"Messages":[]}"#.to_vec();
     oversized.resize((61 << 20) + 1, b' ');
+    // Each case's error differs from the one before it, so it can't pass on that one's.
     let cases: Vec<(Reply, &str, Option<&str>)> = vec![
         (
             Reply::ok(json!({"Messages": overfull}).to_string())
@@ -400,6 +401,11 @@ async fn oversized_or_incomplete_receives_cannot_acknowledge_messages() {
             None,
         ),
         (
+            Reply::ok("<html>SECRET-200-BODY</html>").header("content-type", "text/html"),
+            "unreadable SQS response (HTTP 200)",
+            Some("SECRET-200-BODY"),
+        ),
+        (
             Reply::ok(
                 json!({"Messages":[{"MessageId":"valid","ReceiptHandle":"r"},{"MessageId":"m2","ReceiptHandle":"x".repeat(8193)}]})
                     .to_string(),
@@ -407,11 +413,6 @@ async fn oversized_or_incomplete_receives_cannot_acknowledge_messages() {
             .header("content-type", "application/x-amz-json-1.0"),
             "invalid",
             None,
-        ),
-        (
-            Reply::ok("<html>SECRET-200-BODY</html>").header("content-type", "text/html"),
-            "unreadable SQS response (HTTP 200)",
-            Some("SECRET-200-BODY"),
         ),
         (
             {
