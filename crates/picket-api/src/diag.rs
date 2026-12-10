@@ -83,8 +83,9 @@ pub enum Gap {
     Dropped,
     /// The edge restarted since the cursor was given: the lines its buffer held then are gone.
     Restarted,
-    /// The log file the cursor was in was deleted by retention, and the older files with it
-    /// (they go oldest first): only the buffer's lines are left to page through.
+    /// The log file the cursor was in was deleted by retention. Retention deletes the oldest
+    /// first, so older files are taken to be gone and paging goes on through the buffer only; an
+    /// older file a failed deletion left behind is read again from the newest page.
     Removed,
 }
 

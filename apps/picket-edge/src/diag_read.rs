@@ -149,8 +149,6 @@ struct Snapshot {
     lines: Vec<(u64, Timestamp, Severity, String)>,
     /// The bound the lines are older than: never past the newest line held then.
     bound: u64,
-    /// The oldest sequence number held, if any line is.
-    oldest: Option<u64>,
     dropped: bool,
 }
 
@@ -213,7 +211,6 @@ impl Buffer {
         Snapshot {
             lines,
             bound,
-            oldest: ring.lines.front().map(|h| h.seq),
             dropped: ring.dropped,
         }
     }
@@ -644,18 +641,16 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
     }
     // Said on the page that reaches the buffer's oldest line held (its next cursor holds none of
     // the buffer's, so it's said once), and only when the dropped lines were the cursor's to read.
-    if held.peek().is_none() && gap.is_none() && snap.dropped && snap.bound > 0 {
+    let held_left = held.peek().is_some();
+    if !held_left && gap.is_none() && snap.dropped && snap.bound > 0 {
         gap = Some(Gap::Dropped);
     }
     let next_cursor = more.then(|| {
         Cursor {
             run: buffer.run,
-            // 0 when the buffer holds nothing older: no gap to report after a restart.
-            mem: if snap.oldest.is_some_and(|o| o < mem) {
-                mem
-            } else {
-                0
-            },
+            // 0 once the buffer holds no older line this query matches: nothing left to read
+            // there, so no drop or restart to report again.
+            mem: if held_left { mem } else { 0 },
             file: files.position(),
         }
         .encode()
@@ -1052,6 +1047,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!((texts(&p), p.gap), (vec!["file"], None));
+
+        // A held line of another source left over: said once all the same.
+        append(&dir.join(FILE), &[(2, " INFO file 2")]);
+        let b = Buffer::new(2 * (" INFO memory".len() + LINE_OVERHEAD) + 64);
+        b.push_with(|| ts("2026-12-10T10:00:05Z"), b" INFO memory");
+        b.push_with(|| ts("2026-12-10T10:00:06Z"), b"picket-edge-helper: INFO memory");
+        b.push_with(|| ts("2026-12-10T10:00:07Z"), b" INFO memory");
+        let p = page_from(&b, Some(dir), &q(Source::Edge, 1, None), SCAN_BYTES).unwrap();
+        assert_eq!((texts(&p), p.gap), (vec!["memory"], Some(Gap::Dropped)));
+        let p = page_from(
+            &b,
+            Some(dir),
+            &q(Source::Edge, 1, p.next_cursor.as_deref()),
+            SCAN_BYTES,
+        )
+        .unwrap();
+        assert_eq!((texts(&p), p.gap), (vec!["file 2"], None));
     }
 
     #[test]
