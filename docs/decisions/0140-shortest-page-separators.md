@@ -30,7 +30,7 @@ reasons. The production separator directory below measures 0.047–1.037 MiB per
 for the random-label and shared-parent cases, with the required random-name verdict rows
 well below 4.8 MiB.
 
-Run `cargo test -p picket-bundle --test directory_sizes -- --nocapture` to reproduce.
+Run `cargo test -p picket-bundle --test integration directory_sizes -- --nocapture` to reproduce.
 Each case has 100,000 distinct names from the same fixed xorshift seed and `[a-z0-9]`
 alphabet, sorted in the file's byte order. Byte counts are exact for that sample; MiB/1M
 normalizes those bytes to one million records (1 MiB = 1,048,576 bytes). This is a sample,
