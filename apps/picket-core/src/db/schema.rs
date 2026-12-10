@@ -101,9 +101,10 @@ pub struct Schema {
 /// Version 34: SQS queues are objects of their own (`sqs_queues`, `sqs_queue_state`) that feed
 /// providers subscribe to (#322); a provider keeps its last nudge (`last_nudge_at`,
 /// `last_nudge_message`), and `trigger_state_json` is gone.
+/// Version 35: `crosscheck_queue` and `crosscheck_seen` are keyed by check too (#273).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 34,
+    version: 35,
     sql: CORE_SQL,
 };
 
@@ -1554,15 +1555,16 @@ CREATE TABLE crosscheck_queue (
     context_json TEXT,
     edge_id TEXT NOT NULL DEFAULT '',
     stamped INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (qname, qtype)
+    PRIMARY KEY (qname, qtype, "check")
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX crosscheck_queue_next ON crosscheck_queue(next_at);
 
 CREATE TABLE crosscheck_seen (
     qname TEXT NOT NULL,
     qtype TEXT NOT NULL,
+    "check" TEXT NOT NULL,
     at TEXT NOT NULL,
-    PRIMARY KEY (qname, qtype)
+    PRIMARY KEY (qname, qtype, "check")
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX crosscheck_seen_at ON crosscheck_seen(at);
 
@@ -2076,7 +2078,7 @@ CREATE TABLE dnssec_admitted (
     PRIMARY KEY (edge_id, boot, seq)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX dnssec_queue_unstamped ON dnssec_queue(id) WHERE stamped = 0;
-CREATE INDEX crosscheck_queue_unstamped ON crosscheck_queue(qname, qtype) WHERE stamped = 0;
+CREATE INDEX crosscheck_queue_unstamped ON crosscheck_queue(qname, qtype, "check") WHERE stamped = 0;
 
 -- The LAN CA's root (core.md §11, security.md §2; lanca::rotation): one row, the current root
 -- (its key and certificate are lanca/ca.{key,crt}). A rotation replaces the row and keeps no

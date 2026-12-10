@@ -42,10 +42,15 @@ async fn hourly_job_ages_out_foundation_data() {
                     rusqlite::params![id, at],
                 )?;
                 conn.execute(
-                    "INSERT INTO crosscheck_seen(qname, qtype, at) VALUES (?1, 1, ?2)",
+                    "INSERT INTO crosscheck_seen(qname, qtype, \"check\", at) VALUES (?1, 'A', 'sinkhole', ?2)",
                     rusqlite::params![format!("{id}.example"), at],
                 )?;
             }
+            // #273: one check's row expiring leaves the other check's row for the name.
+            conn.execute(
+                "INSERT INTO crosscheck_seen(qname, qtype, \"check\", at) VALUES ('old.example', 'A', 'negative', ?1)",
+                [&r],
+            )?;
             // Pending edge keys not seen for 30 days are forgotten.
             let stale = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 31)));
             for (key, seen) in [("SHA256:stale", &stale), ("SHA256:fresh", &o)] {
@@ -169,7 +174,7 @@ async fn hourly_job_ages_out_foundation_data() {
         .db
         .read(|conn| {
             let mut a = conn.prepare("SELECT allow_id FROM temp_allows")?;
-            let mut x = conn.prepare("SELECT qname FROM crosscheck_seen")?;
+            let mut x = conn.prepare("SELECT qname || ' ' || \"check\" FROM crosscheck_seen ORDER BY 1")?;
             Ok::<_, anyhow::Error>((
                 a.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?,
                 x.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?,
@@ -180,8 +185,8 @@ async fn hourly_job_ages_out_foundation_data() {
     assert_eq!(left.0, vec!["new"], "temporary-allow history: 72 h");
     assert_eq!(
         left.1,
-        vec!["new.example"],
-        "cross-check admissions: dedupe window"
+        vec!["new.example sinkhole", "old.example negative"],
+        "cross-check admissions: dedupe window, per check"
     );
 }
 

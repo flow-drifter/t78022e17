@@ -1114,7 +1114,7 @@ async fn a_false_nxdomain_for_an_unsigned_name_raises_upstream_disagrees() {
     .unwrap_or_else(|_| panic!("dnssec_queued: validation {validation}, crosscheck {crosscheck}"));
     assert_eq!((validation, crosscheck), (1, 1));
     assert_eq!(f.asked.lock().unwrap().as_slice(), ["blocked.unsigned.test"]);
-    let key = "upstream_disagrees:unsigned.test:cloudflare";
+    let key = "upstream_disagrees:negative:unsigned.test:cloudflare";
     let details: String = s
         .sql(&format!(
             "SELECT details_json FROM alerts WHERE dedupe_key = '{key}'"
@@ -1385,7 +1385,7 @@ async fn sinkhole_answers_are_checked_and_filtering_answers_never_disagree() {
     };
     assert_eq!(
         keys,
-        vec!["upstream_disagrees:example.com:cloudflare".to_string()],
+        vec!["upstream_disagrees:sinkhole:example.com:cloudflare".to_string()],
         "only the contradicted sinkhole"
     );
 }
@@ -3544,5 +3544,152 @@ async fn the_root_is_cross_checked() {
         s.metric("crosscheck", &[("check", "negative"), ("result", "disagree")])
             .await,
         1.0
+    );
+}
+
+/// Admits one flagged record for `check` straight into the cross-check queue, with the dedupe
+/// window starting an hour ago.
+async fn flag(
+    s: &Setup,
+    qname: &str,
+    check: picket_core::dnssec::crosscheck::Check,
+    seq: i64,
+) -> picket_core::dnssec::crosscheck::Admitted {
+    use picket_core::dnssec::crosscheck::{self, Check};
+    let (edge, qname) = (s.edge.id.clone(), qname.to_string());
+    s.c.state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let mut sizes = crosscheck::Sizes::load(&tx)?;
+            let now = Timestamp::now();
+            let seen_from = picket_api::time::format_micros(&(now - jiff::SignedDuration::from_hours(1)));
+            let rec = picket_core::dnssec::queue::RecRef {
+                edge,
+                boot: BOOT.into(),
+                seq,
+                client: "tablet".into(),
+                group: Some("cloudflare".into()),
+                answered: Some(picket_core::config::shared::Identity::logged(
+                    "cf-dot-1",
+                    "1.1.1.1".parse().unwrap(),
+                    Some("one.one.one.one"),
+                    Some("cloudflare"),
+                )),
+                ..Default::default()
+            };
+            let (rcode, addrs) = match check {
+                Check::Negative => ("NXDOMAIN", vec![]),
+                Check::Sinkhole => ("NOERROR", vec!["0.0.0.0".parse().unwrap()]),
+            };
+            let f = crosscheck::Flag {
+                check,
+                qname: &qname,
+                qtype: "A",
+                rcode,
+                addrs,
+                rec,
+                carried: None,
+            };
+            let r = crosscheck::admit_in(
+                &tx,
+                &f,
+                &picket_api::time::format_micros(&now),
+                Some(&seen_from),
+                &mut sizes,
+            )?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(r)
+        })
+        .await
+        .unwrap()
+}
+
+/// #273: the negative and sinkhole checks of one name each run, in either order, and each
+/// disagreement raises its own alert; a recent check of one kind doesn't hold back the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_check_of_a_name_runs_and_raises_its_own_alert() {
+    use picket_core::dnssec::crosscheck::{Admitted, Check};
+    let (s, f) = crosscheck_setup(true).await;
+    let names = ["www.example.org", "www.example.net", "www.example.com"];
+    for n in names {
+        f.answers
+            .lock()
+            .unwrap()
+            .insert(n.into(), (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None));
+    }
+    // A sinkhole flag then a negative one, and the reverse: neither joins the other's item.
+    let mut seq = 0;
+    for (n, order) in [
+        (names[0], [Check::Sinkhole, Check::Negative]),
+        (names[1], [Check::Negative, Check::Sinkhole]),
+    ] {
+        for c in order {
+            seq += 1;
+            assert_eq!(flag(&s, n, c, seq).await, Admitted::Queued, "{n} {c:?}");
+        }
+    }
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 4);
+    picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+    let mut asked = f.asked.lock().unwrap().clone();
+    asked.sort();
+    assert_eq!(asked, [names[1], names[1], names[0], names[0]]);
+    for c in ["negative", "sinkhole"] {
+        assert_eq!(
+            s.metric("crosscheck", &[("check", c), ("result", "disagree")])
+                .await,
+            2.0,
+            "{c}"
+        );
+    }
+    // Two alerts per group and domain, one per check, each with its own details.
+    for domain in ["example.org", "example.net"] {
+        for c in ["negative", "sinkhole"] {
+            let key = format!("upstream_disagrees:{c}:{domain}:cloudflare");
+            let details: String = s
+                .sql(&format!(
+                    "SELECT details_json FROM alerts WHERE dedupe_key = '{key}'"
+                ))
+                .await;
+            let d: Value = serde_json::from_str(&details).unwrap();
+            assert_eq!(d["check"], json!(c), "{key}");
+            let rcode = if c == "negative" { "NXDOMAIN" } else { "NOERROR" };
+            assert_eq!(d["upstream"]["rcode"], json!(rcode), "{key}");
+        }
+    }
+    // Resolving one leaves the other open.
+    let id: i64 = s
+        .sql("SELECT id FROM alerts WHERE dedupe_key = 'upstream_disagrees:negative:example.org:cloudflare'")
+        .await;
+    let r = ui(&s.c, Method::POST, &format!("/alerts/{id}/resolve"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let states: String = s
+        .sql(
+            "SELECT group_concat(state, ' ') FROM (SELECT state FROM alerts
+             WHERE dedupe_key LIKE 'upstream_disagrees:%:example.org:cloudflare' ORDER BY dedupe_key)",
+        )
+        .await;
+    assert_eq!(states, "resolved open");
+    // Each check is seen once per dedupe window, apart: a recent sinkhole check doesn't hold back
+    // the negative one.
+    for c in [Check::Negative, Check::Sinkhole] {
+        seq += 1;
+        assert_eq!(flag(&s, names[0], c, seq).await, Admitted::Seen, "{c:?}");
+    }
+    seq += 1;
+    assert_eq!(flag(&s, names[2], Check::Sinkhole, seq).await, Admitted::Queued);
+    picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+    seq += 1;
+    assert_eq!(flag(&s, names[2], Check::Negative, seq).await, Admitted::Queued);
+    seq += 1;
+    assert_eq!(flag(&s, names[2], Check::Sinkhole, seq).await, Admitted::Seen);
+    picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+    assert_eq!(
+        f.asked.lock().unwrap().iter().filter(|n| *n == names[2]).count(),
+        2
     );
 }

@@ -13,9 +13,10 @@
 //!   flagged locally after ingest ([`sinkhole_candidate`]). The resolver disagrees when it returns
 //!   addresses, none of them sinkhole addresses.
 //! - **Skipped:** names in the record's profile's forward zones, and records the profile blocked
-//!   or rewrote. Each (qname, qtype) is checked once per `crosscheck.dedupe_window`
-//!   (`crosscheck_seen`), whichever check flags it; a queued item gathers the edges, clients and
-//!   upstream groups of later flagged records.
+//!   or rewrote. Each (qname, qtype, check) is checked once per `crosscheck.dedupe_window`
+//!   (`crosscheck_seen`): a name both checks flag is asked about once for each, as they flag it at
+//!   different times and each needs a member independent of its own records' upstreams. A queued
+//!   item gathers the edges, clients and upstream groups of later records the same check flags.
 //! - **Resolver** (`crosscheck.group`): a shared upstream group whose members are all DoT or DoH
 //!   (#11, `config::shared::crosscheck`), queried directly from core with the `dns` lookup
 //!   module's client path (core's `DnsServerClient`, picket-wire's query writer and lookup-answer
@@ -35,8 +36,8 @@
 //!   once the wall clock is synchronised, README §2 Clocks), and an item admitted before then
 //!   is checked only once stamped ([`restamp_in`]). A turn takes about a minute of queries
 //!   ([`turn_items`]) and stores each result as its check ends. A result needs its queue item.
-//! - **Disagreement → `upstream_disagrees`**, one per registrable domain and upstream group,
-//!   naming the check, the name and qtype, the upstream's rcode and addresses, the resolver's
+//! - **Disagreement → `upstream_disagrees`**, one per check, registrable domain and upstream
+//!   group, naming the check, the name and qtype, the upstream's rcode and addresses, the resolver's
 //!   rcode, addresses and EDE, and the edges and clients; its evidence keeps the resolver's answer
 //!   (source `crosscheck`, charged to the shared evidence budget) next to the copied records and
 //!   their upstream answers.
@@ -104,7 +105,7 @@ pub fn backoff(attempts: i64) -> Duration {
 }
 
 /// Which check flagged a name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Check {
     Negative,
@@ -116,6 +117,14 @@ impl Check {
         match self {
             Self::Negative => "negative",
             Self::Sinkhole => "sinkhole",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        if s == "negative" {
+            Self::Negative
+        } else {
+            Self::Sinkhole
         }
     }
 }
@@ -135,7 +144,7 @@ pub fn count(check: &str, result: &str) -> (String, crate::metrics::Labels, i64,
 pub struct Runtime {
     pub limiter: Arc<Limiter>,
     turn: tokio::sync::Mutex<()>,
-    pub(crate) claims: Arc<Claims<(String, String)>>,
+    pub(crate) claims: Arc<Claims<(String, String, Check)>>,
 }
 
 impl Default for Runtime {
@@ -294,8 +303,8 @@ pub fn admit_in(
 ) -> rusqlite::Result<Admitted> {
     let queued: Option<Option<String>> = tx
         .query_row(
-            "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
-            params![f.qname, f.qtype],
+            "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+            params![f.qname, f.qtype, f.check.as_str()],
             |r| r.get(0),
         )
         .optional()?;
@@ -306,16 +315,16 @@ pub fn admit_in(
             c.carry(d);
         }
         tx.execute(
-            "UPDATE crosscheck_queue SET context_json = ?3 WHERE qname = ?1 AND qtype = ?2",
-            params![f.qname, f.qtype, serde_json::to_string(&c).unwrap_or_default()],
+            "UPDATE crosscheck_queue SET context_json = ?4 WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+            params![f.qname, f.qtype, f.check.as_str(), serde_json::to_string(&c).unwrap_or_default()],
         )?;
         return Ok(Admitted::Joined);
     }
     if let Some(seen_from) = seen_from {
         let seen: Option<String> = tx
             .query_row(
-                "SELECT at FROM crosscheck_seen WHERE qname = ?1 AND qtype = ?2",
-                params![f.qname, f.qtype],
+                "SELECT at FROM crosscheck_seen WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                params![f.qname, f.qtype, f.check.as_str()],
                 |r| r.get(0),
             )
             .optional()?;
@@ -350,9 +359,9 @@ pub fn admit_in(
     )?;
     if seen_from.is_some() {
         tx.execute(
-            "INSERT INTO crosscheck_seen(qname, qtype, at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(qname, qtype) DO UPDATE SET at = excluded.at",
-            params![f.qname, f.qtype, now],
+            "INSERT INTO crosscheck_seen(qname, qtype, \"check\", at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(qname, qtype, \"check\") DO UPDATE SET at = excluded.at",
+            params![f.qname, f.qtype, f.check.as_str(), now],
         )?;
     }
     Ok(Admitted::Queued)
@@ -362,8 +371,9 @@ pub fn admit_in(
 /// them as checked now for the dedupe window (README §2 Clocks). Returns how many.
 pub fn restamp_in(tx: &Transaction<'_>, now: &str) -> rusqlite::Result<usize> {
     tx.execute(
-        "INSERT INTO crosscheck_seen(qname, qtype, at) SELECT qname, qtype, ?1 FROM crosscheck_queue WHERE stamped = 0
-         ON CONFLICT(qname, qtype) DO UPDATE SET at = excluded.at",
+        "INSERT INTO crosscheck_seen(qname, qtype, \"check\", at)
+         SELECT qname, qtype, \"check\", ?1 FROM crosscheck_queue WHERE stamped = 0
+         ON CONFLICT(qname, qtype, \"check\") DO UPDATE SET at = excluded.at",
         [now],
     )?;
     tx.execute(
@@ -636,10 +646,10 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
                 st.query_map([&cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()?
             };
-            for (n, t, _) in &rows {
+            for (n, t, k) in &rows {
                 tx.execute(
-                    "DELETE FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
-                    params![n, t],
+                    "DELETE FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                    params![n, t, k],
                 )?;
             }
             // The counts commit with the drop (README §2 Restarts).
@@ -690,11 +700,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
                 Ok(Item {
                     qname: r.get(0)?,
                     qtype: r.get(1)?,
-                    check: if r.get::<_, String>(2)? == "negative" {
-                        Check::Negative
-                    } else {
-                        Check::Sinkhole
-                    },
+                    check: Check::parse(&r.get::<_, String>(2)?),
                     attempts: r.get(3)?,
                 })
             })?;
@@ -717,7 +723,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
             _ = rt.limiter.acquire() => {}
         }
         let (st, client, group) = (state.clone(), client.clone(), group.clone());
-        let Ok(claim) = rt.claims.claim((it.qname.clone(), it.qtype.clone()), 1) else {
+        let Ok(claim) = rt.claims.claim((it.qname.clone(), it.qtype.clone(), it.check), 1) else {
             break;
         };
         let job = claim.spawn(&state.scheduler.light, &["crosscheck"], move |_| {
@@ -781,13 +787,13 @@ async fn check_item(
 
 /// The item's gathered context as queued now (empty when it is no longer queued).
 async fn queued_context(st: &SharedState, it: &Item) -> anyhow::Result<Context> {
-    let (q, t) = (it.qname.clone(), it.qtype.clone());
+    let (q, t, k) = (it.qname.clone(), it.qtype.clone(), it.check.as_str());
     st.db
         .read(move |c| {
             Ok::<_, anyhow::Error>(
                 c.query_row(
-                    "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
-                    params![q, t],
+                    "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                    params![q, t, k],
                     |r| r.get::<_, Option<String>>(0),
                 )
                 .optional()?
@@ -854,8 +860,8 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                 {
                     let next = crate::util::ts(&(now + jiff::SignedDuration::try_from(backoff(attempt)).unwrap_or_default()));
                     tx.execute(
-                        "UPDATE crosscheck_queue SET attempts = ?3, next_at = ?4 WHERE qname = ?1 AND qtype = ?2",
-                        params![it.qname, it.qtype, attempt, next],
+                        "UPDATE crosscheck_queue SET attempts = ?4, next_at = ?5 WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                        params![it.qname, it.qtype, it.check.as_str(), attempt, next],
                     )?;
                     changed.crosscheck_retried += 1;
                     continue;
@@ -864,8 +870,8 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                 // nothing.
                 let Some(ctx) = tx
                     .query_row(
-                        "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
-                        params![it.qname, it.qtype],
+                        "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                        params![it.qname, it.qtype, it.check.as_str()],
                         |r| r.get::<_, Option<String>>(0),
                     )
                     .optional()?
@@ -877,8 +883,8 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                 let asked = match next_step(by, &ctx, &refs) {
                     Next::Retry(after) => {
                         tx.execute(
-                            "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
-                            params![it.qname, it.qtype, crate::util::ts(&(now + after))],
+                            "UPDATE crosscheck_queue SET next_at = ?4 WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                            params![it.qname, it.qtype, it.check.as_str(), crate::util::ts(&(now + after))],
                         )?;
                         changed.crosscheck_retried += 1;
                         continue;
@@ -887,8 +893,8 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                     Next::End { unknown: false } => asked,
                 };
                 tx.execute(
-                    "DELETE FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
-                    params![it.qname, it.qtype],
+                    "DELETE FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                    params![it.qname, it.qtype, it.check.as_str()],
                 )?;
                 changed.crosscheck_ended += 1;
                 if matches!(asked, Asked::Retry(..)) { counts.push(DropReason::Attempts.metric("crosscheck", now, 1.0)); }
@@ -973,7 +979,8 @@ struct Disagreement<'a> {
     ctx: &'a Context,
 }
 
-/// Raises `upstream_disagrees` for a disagreement, one per registrable domain and upstream group,
+/// Raises `upstream_disagrees` for a disagreement, one per check, registrable domain and upstream
+/// group,
 /// with the resolver's answer as evidence (charged to the shared budget, `total`). Returns the
 /// new alerts, with the domain their evidence capture follows.
 fn raise_disagreement(
@@ -1003,7 +1010,7 @@ fn raise_disagreement(
     // records ([`apply`] checks it again as the result is stored), so each group's alert stands.
     let mut new = Vec::new();
     for g in groups {
-        let key = format!("upstream_disagrees:{domain}:{g}");
+        let key = format!("upstream_disagrees:{}:{domain}:{g}", it.check.as_str());
         let clients: Vec<String> = ctx
             .records
             .iter()
@@ -1037,7 +1044,7 @@ fn raise_disagreement(
                 a.addrs.join(", ")
             }
         );
-        // Keyed on (domain, group): the edge is where it was seen (none once several edges'
+        // Keyed on (check, domain, group): the edge is where it was seen (none once several edges'
         // records raised it), no per-edge share.
         let spec = RaiseSpec::new(
             "upstream_disagrees",
@@ -1073,7 +1080,7 @@ fn raise_disagreement(
 
 /// One queued cross-check of an unsigned answer (core.md §8 Cross-check; the DNSSEC page's
 /// cross-check queue, `GET dnssec/queue`'s `crosscheck_items`, earliest due first). Each (qname,
-/// qtype) is queued once, whichever check flagged it first; later flagged records join it.
+/// qtype, check) is queued once; later records the same check flags join it.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct CrosscheckQueueItem {
     /// The name the resolver is asked about.
