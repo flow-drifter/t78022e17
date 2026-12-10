@@ -3610,7 +3610,7 @@
         "description": "A source of diagnostic lines.",
         "properties": {
           "available": {
-            "description": "Whether its lines can be read now: core's always; an edge's while it is connected.",
+            "description": "Whether its lines can be read now: core's always; an edge's while it has a session.",
             "type": "boolean"
           },
           "id": {

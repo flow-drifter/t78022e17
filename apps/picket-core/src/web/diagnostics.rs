@@ -31,7 +31,7 @@ pub struct DiagSource {
     /// `core`, or the edge's id.
     pub id: String,
     pub name: String,
-    /// Whether its lines can be read now: core's always; an edge's while it is connected.
+    /// Whether its lines can be read now: core's always; an edge's while it has a session.
     pub available: bool,
     /// Whether it is connected: core always is; an edge while its session is.
     pub online: bool,
@@ -57,13 +57,13 @@ pub async fn sources(State(s): State<SharedState>) -> ApiResult<Json<Vec<DiagSou
     };
     let edges = m.edges.values().map(|e| {
         let st = statuses.get(&e.id);
-        let online = st.is_some_and(|st| st.online);
         DiagSource {
             kind: SourceKind::Edge,
             id: e.id.clone(),
             name: e.name.clone(),
-            available: online,
-            online,
+            // Its lines are read over its session: there while it is.
+            available: s.edges.hub.connected(&e.id),
+            online: st.is_some_and(|st| st.online),
             last_seen: st.and_then(|st| st.last_seen.clone()),
         }
     });

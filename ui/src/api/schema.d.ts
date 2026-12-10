@@ -4257,7 +4257,7 @@ export interface components {
         DiagSeverity: "trace" | "debug" | "info" | "warn" | "error";
         /** @description A source of diagnostic lines. */
         DiagSource: {
-            /** @description Whether its lines can be read now: core's always; an edge's while it is connected. */
+            /** @description Whether its lines can be read now: core's always; an edge's while it has a session. */
             available: boolean;
             /** @description `core`, or the edge's id. */
             id: string;

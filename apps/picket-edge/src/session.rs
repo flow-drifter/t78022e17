@@ -7,7 +7,8 @@
 //! - `changed` triggers a fetch; a heartbeat goes every 30 s with running totals.
 //! - `diag_request` reads a page of the edge's diagnostic lines ([`crate::diag_read`], #418) on a
 //!   blocking thread and answers `diag_reply` when it's done, so the read never holds up
-//!   `changed`, heartbeats or pings. One read at a time: a request during one is answered `busy`.
+//!   `changed`, heartbeats or pings. One read at a time, across sessions: a request during one is
+//!   answered `busy`.
 //! - Core presenting another key than the pinned one refuses the connection and is logged.
 
 use std::sync::Arc;
@@ -223,7 +224,6 @@ async fn session(
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + t.ping, t.ping);
     let mut last_rx = Instant::now();
     let (diag_tx, mut diag_rx) = tokio::sync::mpsc::channel::<Reply>(1);
-    let mut reading = false;
     loop {
         tokio::select! {
             msg = stream.next() => {
@@ -231,13 +231,10 @@ async fn session(
                 match msg {
                     Some(Ok(Message::Text(text))) => match serde_json::from_str::<SessionMessage>(&text) {
                         Ok(SessionMessage::Changed(_)) => edge.fetch_now.notify_one(),
-                        Ok(SessionMessage::DiagRequest(req)) if reading => {
-                            let busy = Reply { id: req.id, page: None, error: Some(ReplyError::Busy) };
-                            send(&mut sink, &SessionMessage::DiagReply(Box::new(busy)), t.write).await?;
-                        }
                         Ok(SessionMessage::DiagRequest(req)) => {
-                            reading = true;
-                            read_diag(edge, req, diag_tx.clone());
+                            if let Some(busy) = read_diag(edge, req, diag_tx.clone()) {
+                                send(&mut sink, &SessionMessage::DiagReply(Box::new(busy)), t.write).await?;
+                            }
                         }
                         Ok(_) => {}
                         Err(e) => tracing::debug!("ignoring a bad session message: {}", crate::diag::cap(e)),
@@ -254,7 +251,6 @@ async fn session(
                 }
             }
             Some(reply) = diag_rx.recv() => {
-                reading = false;
                 send(&mut sink, &SessionMessage::DiagReply(Box::new(reply)), t.write).await?;
             }
             _ = hb.tick() => {
@@ -277,12 +273,35 @@ async fn session(
     }
 }
 
+/// Whether a page is being read ([`read_diag`]): one at a time per process, across sessions, until
+/// the read itself ends.
+static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Clears [`READING`] when dropped.
+struct Reading;
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Reads the page `req` asks for on a blocking thread (file I/O on the SSD), from the directory
 /// the diagnostics go to now ([`crate::diag_log::Target::log_dir`]), and sends the reply to `tx`.
-fn read_diag(edge: &Edge, req: Request, tx: tokio::sync::mpsc::Sender<Reply>) {
+/// While another read runs, even one a closed session asked for, answers `busy` instead.
+fn read_diag(edge: &Edge, req: Request, tx: tokio::sync::mpsc::Sender<Reply>) -> Option<Reply> {
     use crate::diag_log::Target as _;
+    if READING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Some(Reply {
+            id: req.id,
+            page: None,
+            error: Some(ReplyError::Busy),
+        });
+    }
+    let held = Reading;
     let storage = Arc::clone(&edge.storage);
     tokio::task::spawn_blocking(move || {
+        let _held = held;
         let dir = storage.log_dir();
         let reply = match crate::diag_read::page(dir.as_deref(), &req.query) {
             Ok(page) => Reply {
@@ -299,6 +318,7 @@ fn read_diag(edge: &Edge, req: Request, tx: tokio::sync::mpsc::Sender<Reply>) {
         #[expect(clippy::let_underscore_must_use, reason = "the session may have ended")]
         let _ = tx.blocking_send(reply);
     });
+    None
 }
 
 /// What a session last sent of the interface report: its generation + effective availability
