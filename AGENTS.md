@@ -12,6 +12,22 @@ There are no users and no deployed databases.
 - Do not keep fallbacks for old API shapes or old test mocks. Core, edge, helper and UI ship
   together; change both sides in the same pull request.
 
+## Sources of truth
+
+- What Picket must do is set by the implementation and its tests, the OpenAPI schema
+  (`ui/src/api/openapi.json`, generated from core) and the documents tracked here, above all
+  `docs/decisions/`. A decision's number is not its date: where two decisions, or a decision and
+  the code, disagree, see in `git log` which changed last and why.
+- About 5,000 comments cite sections of a specification that is not in this repository:
+  `core.md §9`, `edge.md §5`, `README §2` and the like. These citations are historical. Don't look
+  for the files, and don't take a citation alone as proof that something is required. The reason
+  a comment gives still counts, and so do the tests. `docs/clocks-and-lan-ca.md` replaces
+  "README §2 Clocks" and `core.md §11` on the LAN CA.
+- Don't add such citations to comments, test names, messages or documents. Cite a document
+  tracked here by its path (`crates/picket-rules/PARITY.md` §8), or state the reason itself.
+- When you edit a comment or message that has one, drop the citation and keep the reason, or
+  write it out. Leave the others alone: a sweep belongs in its own comment-only pull request.
+
 ## Keep a pull request to its issue
 
 - Fix what the issue asks for, with the smallest correct change. Check each item against
