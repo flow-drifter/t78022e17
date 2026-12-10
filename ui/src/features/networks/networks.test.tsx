@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
-import { T, entityStore, page, type Rec } from "@/test/helpers";
+import { T, entityStore, page, type EntityStore, type Rec } from "@/test/helpers";
 import { mockApi, mutations } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
@@ -29,6 +29,31 @@ function core(profiles: Rec[] = [DEFAULT, KIDS]) {
   const store = entityStore("profiles", profiles);
   const api = mockApi([...networks.routes, ...store.routes, { method: "GET", path: "/clients", body: page(CLIENTS) }]);
   return { ...api, networks, profiles: store };
+}
+
+/**
+ * `core()` with one read held back after the first save until `release`, and Home LAN's form
+ * opened with its name changed to `name` and saved.
+ */
+async function saveWithLateRead(user: ReturnType<typeof userEvent.setup>, path: string, read: (n: EntityStore) => unknown, name: string) {
+  const networks = entityStore("networks", [...BUILT_IN, HOME, IOT]);
+  const store = entityStore("profiles", [DEFAULT, KIDS]);
+  let release: () => void = () => undefined;
+  const late = new Promise<void>((r) => (release = r));
+  const api = mockApi([
+    { method: "GET", path, pure: true, body: async () => (mutations(api.calls).length === 1 ? late.then(() => read(networks)) : read(networks)) },
+    ...networks.routes,
+    ...store.routes,
+    { method: "GET", path: "/clients", body: page(CLIENTS) },
+  ]);
+  renderApp("/networks/home-lan");
+  const form = await screen.findByRole("form", { name: "Edit network" }, T);
+  const input = within(form).getByLabelText("Name");
+  await user.clear(input);
+  await user.type(input, name);
+  await user.click(within(form).getByRole("button", { name: "Save network" }));
+  await waitFor(() => expect(mutations(api.calls)).toHaveLength(1), T);
+  return { api, form, input, release };
 }
 
 describe("networks (unit)", () => {
@@ -114,25 +139,8 @@ describe("the Networks page", () => {
 
   it("keeps a saved network on screen while its read is late, and a second edit is not taken for a change made elsewhere (#146)", async () => {
     const user = userEvent.setup();
-    const networks = entityStore("networks", [...BUILT_IN, HOME, IOT]);
-    const store = entityStore("profiles", [DEFAULT, KIDS]);
     // After the save, the network's read is held back until the test lets it through.
-    let release: () => void = () => undefined;
-    const late = new Promise<void>((r) => (release = r));
-    const saved = () => mutations(api.calls).length > 0;
-    const api = mockApi([
-      { method: "GET", path: "/networks/home-lan", pure: true, body: async () => (saved() ? late.then(() => networks.get("home-lan")) : networks.get("home-lan")) },
-      ...networks.routes,
-      ...store.routes,
-      { method: "GET", path: "/clients", body: page(CLIENTS) },
-    ]);
-    renderApp("/networks/home-lan");
-    const form = await screen.findByRole("form", { name: "Edit network" }, T);
-    const name = within(form).getByLabelText("Name");
-    await user.clear(name);
-    await user.type(name, "Home");
-    await user.click(within(form).getByRole("button", { name: "Save network" }));
-    await waitFor(() => expect(mutations(api.calls)).toHaveLength(1), T);
+    const { api, form, input: name, release } = await saveWithLateRead(user, "/networks/home-lan", (n) => n.get("home-lan"), "Home");
     expect(name).toHaveValue("Home");
     // The save ends once the network is read again: a save of a second edit is checked against what this one saved.
     expect(within(form).getByRole("button", { name: "Saving…" })).toBeDisabled();
@@ -149,24 +157,8 @@ describe("the Networks page", () => {
 
   it("takes the saved network as core stores it when its read arrives during the save, so the next save is not refused (#146)", async () => {
     const user = userEvent.setup();
-    const networks = entityStore("networks", [...BUILT_IN, HOME, IOT]);
-    const store = entityStore("profiles", [DEFAULT, KIDS]);
     // After the save, the list of networks is held back; the network's own read is not.
-    let release: () => void = () => undefined;
-    const late = new Promise<void>((r) => (release = r));
-    const api = mockApi([
-      { method: "GET", path: "/networks", pure: true, body: async () => (mutations(api.calls).length === 1 ? late.then(() => page(networks.list())) : page(networks.list())) },
-      ...networks.routes,
-      ...store.routes,
-      { method: "GET", path: "/clients", body: page(CLIENTS) },
-    ]);
-    renderApp("/networks/home-lan");
-    const form = await screen.findByRole("form", { name: "Edit network" }, T);
-    const name = within(form).getByLabelText("Name");
-    await user.clear(name);
-    await user.type(name, "Home ");
-    await user.click(within(form).getByRole("button", { name: "Save network" }));
-    await waitFor(() => expect(mutations(api.calls)).toHaveLength(1), T);
+    const { api, form, input: name, release } = await saveWithLateRead(user, "/networks", (n) => page(n.list()), "Home ");
     await waitFor(() => expect(api.calls.filter((c) => c.method === "GET" && c.path === "/networks/home-lan").length).toBeGreaterThan(2), T);
     await new Promise((r) => setTimeout(r, 50));
     release();
