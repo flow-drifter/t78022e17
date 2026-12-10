@@ -89,7 +89,8 @@ export function useFormState<T extends object, S = undefined>({ initial, source,
   // The saved value changed (a refetch, another tab's save): take it while nothing is unsaved,
   // otherwise keep the edit and say that it now sits on something that moved. One equal to what
   // the edit is measured from (the read of the form's own save, #146) moved nothing under it.
-  const [seen, setSeen] = React.useState(initial);
+  // Undefined: the saved value is to be taken again as if it were new (after a save, below).
+  const [seen, setSeen] = React.useState<T | undefined>(initial);
   if (!same(seen, initial)) {
     setSeen(initial);
     if (!dirty || same(values, initial)) {
@@ -140,12 +141,16 @@ export function useFormState<T extends object, S = undefined>({ initial, source,
       return false;
     }
     setSubmitting(true);
+    const before = seen;
     try {
       await save(values, { overwrite: opts.overwrite ?? false, base: origin as S });
       // What was saved is what changes are measured from now. The saved value the page passes
       // in may still be the one from before until its read arrives: the form keeps showing what
       // was saved meanwhile, rather than taking that for a change.
       setBase(values);
+      // A read that arrived during the save is taken again now, as core stores the save (a name
+      // trimmed), with the object it came from.
+      setSeen((s) => (s === before ? s : undefined));
       setServer({});
       setConflict(null);
       return true;

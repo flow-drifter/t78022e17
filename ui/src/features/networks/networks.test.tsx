@@ -147,6 +147,38 @@ describe("the Networks page", () => {
     expect(within(form).queryByText(/changed elsewhere/)).toBeNull();
   });
 
+  it("takes the saved network as core stores it when its read arrives during the save, so the next save is not refused (#146)", async () => {
+    const user = userEvent.setup();
+    const networks = entityStore("networks", [...BUILT_IN, HOME, IOT]);
+    const store = entityStore("profiles", [DEFAULT, KIDS]);
+    // After the save, the list of networks is held back; the network's own read is not.
+    let release: () => void = () => undefined;
+    const late = new Promise<void>((r) => (release = r));
+    const api = mockApi([
+      { method: "GET", path: "/networks", pure: true, body: async () => (mutations(api.calls).length === 1 ? late.then(() => page(networks.list())) : page(networks.list())) },
+      ...networks.routes,
+      ...store.routes,
+      { method: "GET", path: "/clients", body: page(CLIENTS) },
+    ]);
+    renderApp("/networks/home-lan");
+    const form = await screen.findByRole("form", { name: "Edit network" }, T);
+    const name = within(form).getByLabelText("Name");
+    await user.clear(name);
+    await user.type(name, "Home ");
+    await user.click(within(form).getByRole("button", { name: "Save network" }));
+    await waitFor(() => expect(mutations(api.calls)).toHaveLength(1), T);
+    await waitFor(() => expect(api.calls.filter((c) => c.method === "GET" && c.path === "/networks/home-lan").length).toBeGreaterThan(2), T);
+    await new Promise((r) => setTimeout(r, 50));
+    release();
+    await waitFor(() => expect(within(form).getByRole("button", { name: "Save network" })).toBeEnabled(), T);
+    await waitFor(() => expect(name).toHaveValue("Home"), T);
+    await user.type(name, " net");
+    await user.click(within(form).getByRole("button", { name: "Save network" }));
+    await waitFor(() => expect(mutations(api.calls)).toHaveLength(2), T);
+    expect(mutations(api.calls)[1]).toMatchObject({ method: "PUT", body: { name: "Home net" } });
+    expect(within(form).queryByText(/changed elsewhere/)).toBeNull();
+  });
+
   it("a network in use says what uses it and is not deleted", async () => {
     const user = userEvent.setup();
     const { calls } = core();
