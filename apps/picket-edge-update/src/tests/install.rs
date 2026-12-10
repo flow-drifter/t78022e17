@@ -1369,7 +1369,7 @@ fn an_existing_logs_dir_the_edge_would_refuse_is_warned_about() {
             for part in [
                 format!("/volume1/.picket/logs has mode {bits:04o}"),
                 "owned by picket with no group-write or other bits".into(),
-                "chmod 0750 /volume1/.picket/logs".into(),
+                "runuser -u picket -- chmod 0750 /volume1/.picket/logs".into(),
             ] {
                 assert!(warning.contains(&part), "{bits:o}: {warning}");
             }

@@ -718,14 +718,15 @@ fn ensure_own_dir(
 }
 
 /// Warns if picket's existing `<ssd>/logs` has a mode picket-edge refuses to log to. Install keeps
-/// the mode, so only the operator can restore SSD logging.
+/// the mode, so only the operator can restore SSD logging. The command runs as picket, who can
+/// replace `logs` with a link: root's chmod would follow it to a file picket doesn't own.
 fn warn_loose_logs(logs: &Dir, ssd: &str, rep: &mut InstallReport) {
     match logs.metadata() {
         Ok(m) if m.mode() & DIAG_LOOSE_BITS != 0 => rep.warnings.push(format!(
             "SSD: {ssd}/logs has mode {:04o}; left alone, but picket-edge won't write its diagnostics \
              there and uses the journal instead. The directory must be owned by picket with no \
              group-write or other bits, for example 0750. To restore SSD logging, run: \
-             chmod 0750 {ssd}/logs",
+             runuser -u picket -- chmod 0750 {ssd}/logs",
             m.mode() & 0o7777
         )),
         Ok(_) => {}
