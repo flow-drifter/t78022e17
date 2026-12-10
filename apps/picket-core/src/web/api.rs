@@ -2277,6 +2277,12 @@ pub fn routes() -> Routes {
                 .ok::<crate::diag::DiagPage>(),
             super::diagnostics::core,
         )
+        .route(
+            Op::get("/diagnostics/core/export", "exportCoreDiagnostics", "Core's diagnostic lines from the last 72 hours as a text file of at most 10 MiB, oldest first", "system")
+                .query::<super::diagnostics::DiagExportQuery>()
+                .ok_raw(&["text/plain"], super::diagnostics::export_schema),
+            super::diagnostics::core_export,
+        )
         .route(Op::get("/queues","listQueues","Background queues and windowed drops","system").query::<super::queues::QueueQuery>().ok::<Vec<crate::queues::report::QueueRow>>(),super::queues::list)
         .route(Op::get("/queues/{id}","getQueue","Queue retries, timing and heavy job progress","system").query::<super::queues::QueueQuery>().ok::<super::queues::QueueDetail>(),super::queues::detail)
         .route(

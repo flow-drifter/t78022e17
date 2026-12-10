@@ -130,3 +130,20 @@ it("Load older after core restarted adds no lines and says the older ones are go
   expect(within(list).getAllByRole("listitem")).toHaveLength(2);
   expect(screen.queryByRole("button", { name: "Load older" })).toBeNull();
 });
+
+it("exports core's lines with the page's filters and says to review the file before sharing it", async () => {
+  const user = userEvent.setup();
+  const { calls } = mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    { path: "/diagnostics/core", body: { items: [line(1)], next_cursor: null, gap: null } },
+    { path: "/diagnostics/core/export", body: "2026-01-01T08:00:01Z INFO  picket_core::web: line 1\n", headers: { "content-type": "text/plain; charset=utf-8" } },
+  ]);
+  renderApp("/system/diagnostics?follow=false&severity=warn&q=timeout&window=6h");
+  expect(await screen.findByText(/review the file before sharing it/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Export" }));
+  expect(await screen.findByText("The export was downloaded")).toBeInTheDocument();
+  const exp = calls.find((c) => c.path === "/diagnostics/core/export");
+  expect(exp?.query.get("severity")).toBe("warn");
+  expect(exp?.query.get("q")).toBe("timeout");
+  expect(Math.abs(Date.now() - 6 * 3_600_000 - Date.parse(exp?.query.get("from") ?? ""))).toBeLessThan(60_000);
+});

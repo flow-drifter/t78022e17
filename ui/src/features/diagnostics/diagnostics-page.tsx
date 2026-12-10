@@ -1,10 +1,11 @@
 import * as React from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { SearchIcon } from "lucide-react";
-import { client, unwrap } from "@/api/http";
+import { DownloadIcon, SearchIcon } from "lucide-react";
+import { client, download, unwrap } from "@/api/http";
 import type { components } from "@/api/schema";
 import { usePagedList } from "@/api/queries/paged";
+import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { Empty, Explain, Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { ErrorState, LoadingState, PagedListError, QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
@@ -77,6 +78,34 @@ function Gap({ gap }: Readonly<{ gap: Page["gap"] }>) {
   return null;
 }
 
+/** The start of the chosen time window, now; none for all kept lines. */
+function windowStart(search: DiagnosticsSearch): string | undefined {
+  return search.window ? new Date(Date.now() - WINDOW_SECONDS[search.window] * 1000).toISOString() : undefined;
+}
+
+/** Export of core's lines with the page's filters, and what to check before sharing it. */
+function CoreExport({ search }: Readonly<{ search: DiagnosticsSearch }>) {
+  const action = useOutcome();
+  const run = () =>
+    void action.run({ doing: "Preparing the export…", done: "The export was downloaded", failed: "The export was not downloaded" }, () =>
+      download("/diagnostics/core/export", { severity: search.severity, q: search.q, from: windowStart(search) }, "picket-core-diagnostics.txt"),
+    );
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="button" variant="outline" onClick={run} disabled={action.busy}>
+          <DownloadIcon /> Export
+        </Button>
+        <Explain>
+          The lines these filters match from the last 72 hours, oldest first, as a text file of at most 10 MiB. Secrets and credentials are redacted, but LAN addresses, names and paths are not: review
+          the file before sharing it.
+        </Explain>
+      </div>
+      <OutcomeNote outcome={action.outcome} onDismiss={action.clear} />
+    </div>
+  );
+}
+
 function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
   const following = search.follow !== false;
   const win = search.window;
@@ -85,7 +114,7 @@ function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
     queryKey: ["diagnostics", "core", query, search.window ?? null],
     fetchPage: (cursor, signal) => {
       // A window ends now, so each read, Follow's included, moves its start on.
-      const from = search.window ? new Date(Date.now() - WINDOW_SECONDS[search.window] * 1000).toISOString() : undefined;
+      const from = windowStart(search);
       return unwrap(
         client.GET("/api/ui/v1/diagnostics/core", {
           params: { query: { ...query, from, cursor } },
@@ -108,6 +137,7 @@ function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
   const last = q.data.pages.at(-1);
   return (
     <div className="space-y-3">
+      <CoreExport search={search} />
       <PagedListError query={q} placement="top" what="older lines" />
       {lines.length ? <Lines lines={lines} /> : <Empty title="No lines match">Core keeps the lines it wrote since it last started. Change the filters to see more.</Empty>}
       <PagedListError query={q} placement="bottom" what="older lines" />
