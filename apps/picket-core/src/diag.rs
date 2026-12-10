@@ -175,8 +175,8 @@ pub enum Gap {
     /// The buffer was full and dropped lines older than those it holds (some may fall outside
     /// the page's filter).
     Dropped,
-    /// The cursor came from an earlier run of core, whose lines are gone: the page is the
-    /// newest instead.
+    /// The cursor came from an earlier run of core, whose older lines are gone: the page is
+    /// empty, and the newest page holds this run's lines.
     Restarted,
 }
 
@@ -277,12 +277,19 @@ impl Buffer {
     /// The newest lines `filter` matches, older than `cursor` when one is given: at most `limit`
     /// and [`PAGE_BYTES`].
     pub fn page(&self, filter: &Filter, cursor: Option<Cursor>, limit: usize) -> DiagPage {
-        let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        let (before, restarted) = match cursor {
-            Some(c) if c.run == self.run => (c.seq, false),
-            Some(_) => (u64::MAX, true),
-            None => (u64::MAX, false),
+        let before = match cursor {
+            Some(c) if c.run == self.run => c.seq,
+            // Nothing older than an earlier run's line is held: its lines went with it.
+            Some(_) => {
+                return DiagPage {
+                    items: Vec::new(),
+                    next_cursor: None,
+                    gap: Some(Gap::Restarted),
+                };
+            }
+            None => u64::MAX,
         };
+        let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
         let mut items = Vec::new();
         let (mut bytes, mut last, mut more) = (0usize, None, false);
         for r in ring
@@ -313,13 +320,7 @@ impl Buffer {
             .then_some(last)
             .flatten()
             .map(|seq| Cursor { run: self.run, seq }.encode());
-        let gap = if restarted {
-            Some(Gap::Restarted)
-        } else if !more && ring.dropped {
-            Some(Gap::Dropped)
-        } else {
-            None
-        };
+        let gap = (!more && ring.dropped).then_some(Gap::Dropped);
         DiagPage {
             items,
             next_cursor,
@@ -587,13 +588,14 @@ mod tests {
         // Not while older lines are still to come.
         let p = b.page(&Filter::default(), None, 2);
         assert_eq!(p.gap, None);
-        // A cursor from another run of core: the newest page, said to be so.
+        // A cursor from another run of core: nothing older, said to be so.
         let other = Buffer::new(BUFFER_BYTES);
         other.push(Severity::Info, "t", "a");
         other.push(Severity::Info, "t", "b");
         let c = other.page(&Filter::default(), None, 1).next_cursor.unwrap();
         let p = b.page(&Filter::default(), Cursor::decode(&c), 1);
-        assert_eq!((texts(&p), p.gap), (vec!["line 4"], Some(Gap::Restarted)));
+        assert!(p.items.is_empty() && p.next_cursor.is_none(), "{p:?}");
+        assert_eq!(p.gap, Some(Gap::Restarted));
     }
 
     #[test]

@@ -6886,7 +6886,7 @@
           },
           {
             "const": "restarted",
-            "description": "The cursor came from an earlier run of core, whose lines are gone: the page is the\nnewest instead.",
+            "description": "The cursor came from an earlier run of core, whose older lines are gone: the page is\nempty, and the newest page holds this run's lines.",
             "type": "string"
           }
         ]

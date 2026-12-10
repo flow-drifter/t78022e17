@@ -116,3 +116,17 @@ it("an edge whose id is core is still the edge, not core", async () => {
   expect(await screen.findByText("An edge called core")).toBeInTheDocument();
   expect(screen.getByText("Diagnostics from edges aren't available here yet.")).toBeInTheDocument();
 });
+
+it("Load older after core restarted adds no lines and says the older ones are gone", async () => {
+  const user = userEvent.setup();
+  mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    { path: "/diagnostics/core", body: (c: Call) => (c.query.get("cursor") ? { items: [], next_cursor: null, gap: "restarted" } : { items: [line(3), line(2)], next_cursor: "r.2", gap: null }) },
+  ]);
+  renderApp("/system/diagnostics?follow=false");
+  const list = await screen.findByRole("list", { name: "Diagnostic lines" });
+  await user.click(screen.getByRole("button", { name: "Load older" }));
+  expect(await screen.findByText(/Core restarted since these lines were read/)).toBeInTheDocument();
+  expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+  expect(screen.queryByRole("button", { name: "Load older" })).toBeNull();
+});
