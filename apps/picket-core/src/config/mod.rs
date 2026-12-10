@@ -819,7 +819,9 @@ mod tests {
             Actor::cli(),
         ));
         resume.send(()).unwrap();
-        assert!(c.db().ping(std::time::Duration::from_secs(5)).await);
+        // The point is that the queued save commits at all, not how fast: a loaded CI runner
+        // can take tens of seconds to drain it (#506).
+        assert!(c.db().ping(std::time::Duration::from_secs(120)).await);
         let private = vec![model::NetworkRef::new("private")];
         assert_eq!(stored(&c).await.web.allow_networks, private);
         assert_eq!(c.settings().web.allow_networks, private);
