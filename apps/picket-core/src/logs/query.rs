@@ -1865,8 +1865,7 @@ const PAIR_SEP: char = '\u{1f}';
 
 /// Reads the allows of `devices` (each matched against an allow's `device` and `client`, on its
 /// edge or on any edge) in force since `from`.
-fn allows_of(core: &Connection, devices: &[EdgeDevice], from: &str) -> Result<Vec<AllowView>> {
-    let now = crate::util::now_ts();
+fn allows_of(core: &Connection, devices: &[EdgeDevice], from: &str, now: &str) -> Result<Vec<AllowView>> {
     let mut on_edge: Vec<String> = Vec::new();
     let mut anywhere: Vec<&str> = Vec::new();
     for (edge, key) in devices {
@@ -1907,7 +1906,7 @@ fn allows_of(core: &Connection, devices: &[EdgeDevice], from: &str) -> Result<Ve
                     expires.as_deref(),
                     requested.as_deref(),
                     acked.as_deref(),
-                    &now,
+                    now,
                 );
                 Ok(AllowView {
                     allow_id: r.get(0)?,
@@ -1972,12 +1971,18 @@ const _: () = assert!(SUMMARY_MAX_PARTITIONS == 74);
 /// from the partition scan (so no core.db reader waits on log files); a profile's come after the
 /// scan from [`profile_allows`], once its devices are known. A device view counts the device's
 /// records on every edge, or on the scope's edge: its allows are those of the same edges.
-pub fn summary_allows(core: &Connection, subject: &Subject, scope: &Scope) -> Result<Vec<AllowView>> {
+pub fn summary_allows(
+    core: &Connection,
+    subject: &Subject,
+    scope: &Scope,
+    now: &str,
+) -> Result<Vec<AllowView>> {
     match subject {
         Subject::Device(d) => allows_of(
             core,
             &[(scope.edge.clone(), d.clone())],
             &crate::util::ts(&scope.from),
+            now,
         ),
         Subject::Profile(_) => Ok(Vec::new()),
     }
@@ -1987,11 +1992,16 @@ pub fn summary_allows(core: &Connection, subject: &Subject, scope: &Scope) -> Re
 /// temporary allows"): those of the devices its records in the window name (by their device
 /// key, `device` else `client`, as the summary counts them), each on the edge whose records name
 /// it, from core.db after the partition scan ([`summary`] returns the devices).
-pub fn profile_allows(core: &Connection, devices: &[EdgeDevice], scope: &Scope) -> Result<Vec<AllowView>> {
+pub fn profile_allows(
+    core: &Connection,
+    devices: &[EdgeDevice],
+    scope: &Scope,
+    now: &str,
+) -> Result<Vec<AllowView>> {
     if devices.is_empty() {
         return Ok(Vec::new());
     }
-    allows_of(core, devices, &crate::util::ts(&scope.from))
+    allows_of(core, devices, &crate::util::ts(&scope.from), now)
 }
 
 /// `GET query-summary` over the log partitions (no core.db connection: the temporary allows come

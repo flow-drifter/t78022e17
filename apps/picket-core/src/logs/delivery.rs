@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use super::partition::Partition;
 use super::writer::LogWriter;
+use crate::clock::Clock;
 use crate::state::AppState;
 
 // Up to four waiting batches plus the one worker's current batch. Each wire batch
@@ -32,6 +33,7 @@ struct Batch {
     hours: Hours,
     metrics: Arc<crate::metrics::Metrics>,
     metrics_db: crate::db::Db,
+    clock: Arc<Clock>,
 }
 
 pub(super) struct Deliveries(mpsc::Sender<Batch>);
@@ -65,6 +67,7 @@ impl Deliveries {
             hours,
             metrics: state.metrics.clone(),
             metrics_db: state.metrics_db.clone(),
+            clock: state.clock.clone(),
         });
         dropped
     }
@@ -143,7 +146,7 @@ impl Batch {
             let items = vec![(
                 "log_dropped".to_string(),
                 labels,
-                Timestamp::now().as_millisecond(),
+                self.clock.now().as_millisecond(),
                 dropped as f64,
             )];
             self.metrics.count(&self.metrics_db, items).await;

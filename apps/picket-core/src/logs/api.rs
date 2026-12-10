@@ -364,8 +364,8 @@ async fn summary(
     // core.db first, its reader released before the partitions are read (README §2 Bounded: the
     // read pool is small and shared).
     let allows = {
-        let (subject, sc) = (subject.clone(), sc.clone());
-        s.db.read(move |c| query::summary_allows(c, &subject, &sc))
+        let (subject, sc, clock) = (subject.clone(), sc.clone(), s.clock.clone());
+        s.db.read(move |c| query::summary_allows(c, &subject, &sc, &clock.now_ts()))
             .await
             .map_err(map_err)?
     };
@@ -378,8 +378,9 @@ async fn summary(
     // A profile's devices are known once the partitions are read: their allows come after, in a
     // read of their own (core.md §12 per-profile view).
     if matches!(subject, Subject::Profile(_)) {
+        let clock = s.clock.clone();
         out.temporary_allows =
-            s.db.read(move |c| query::profile_allows(c, &devices, &sc))
+            s.db.read(move |c| query::profile_allows(c, &devices, &sc, &clock.now_ts()))
                 .await
                 .map_err(map_err)?;
     }

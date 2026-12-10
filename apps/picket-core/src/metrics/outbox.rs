@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::Labels;
+use crate::clock::Clock;
 use crate::state::AppState;
 
 /// One increment: (series, labels, event time in Unix ms, n).
@@ -48,7 +49,7 @@ pub const MAX_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
 /// Queues `items` in core.db transaction `tx`, with the effects that produced them: summed per
 /// series and `metrics.db` bin (as the flush bins them), then the outbox's bounds kept (the age
 /// bound only once `clock` is synchronised, module docs).
-pub fn queue_in(tx: &Transaction<'_>, items: &[Item], clock: &crate::clock::Clock) -> rusqlite::Result<()> {
+pub fn queue_in(tx: &Transaction<'_>, items: &[Item], clock: &Clock) -> rusqlite::Result<()> {
     if items.is_empty() {
         return Ok(());
     }
@@ -70,7 +71,7 @@ pub fn queue_in(tx: &Transaction<'_>, items: &[Item], clock: &crate::clock::Cloc
     let j = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
     tx.prepare_cached("INSERT INTO metric_outbox(bytes, queued_at, items_json) VALUES (?1, ?2, ?3)")?
         .execute(params![j.len(), now.unwrap_or(0), j])?;
-    bound_in(tx, now)
+    bound_in(tx, now, clock)
 }
 
 /// Keeps the outbox within [`MAX_ROWS`], [`MAX_BYTES`] and [`MAX_AGE_MS`], dropping the oldest
@@ -79,7 +80,7 @@ pub fn queue_in(tx: &Transaction<'_>, items: &[Item], clock: &crate::clock::Cloc
 /// single row while `metrics.db` takes the increments); rows go only when one is passed. `now`:
 /// the wall-clock time once synchronised (README §2 Clocks), else none: then rows have no age, and
 /// the first call with a time stamps the rows queued without one.
-fn bound_in(tx: &Transaction<'_>, now: Option<i64>) -> rusqlite::Result<()> {
+fn bound_in(tx: &Transaction<'_>, now: Option<i64>, clock: &Clock) -> rusqlite::Result<()> {
     let (n, bytes, lo, oldest_at, unstamped): (i64, i64, Option<i64>, Option<i64>, i64) = tx
         .prepare_cached(
             "SELECT count(*), coalesce(sum(bytes), 0), min(id), min(CASE WHEN queued_at > 0 THEN queued_at END),
@@ -104,7 +105,7 @@ fn bound_in(tx: &Transaction<'_>, now: Option<i64>) -> rusqlite::Result<()> {
     }
     // Rows go: the newest that fit every bound stay, leaving room for the row that counts them.
     let counted = |dropped: usize| {
-        let item = crate::logs::analysis::skipped_item("metric_outbox", dropped);
+        let item = crate::logs::analysis::skipped_item("metric_outbox", dropped, clock.now());
         serde_json::to_string(&[item]).unwrap_or_else(|_| "[]".into())
     };
     let reserve = crate::util::sat_i64(counted(usize::MAX).len());

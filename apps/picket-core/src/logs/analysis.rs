@@ -1189,7 +1189,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     }
     let upto = recs.last().map(|r| r.rowid).unwrap_or(after);
     // 1. The partition: results and markers, idempotent.
-    let now = crate::util::now_ts();
+    let now = state.clock.now_ts();
     let rows: Arc<Vec<(Rec, RecResult)>> = Arc::new(recs.into_iter().zip(results).collect());
     {
         let rows = rows.clone();
@@ -1320,7 +1320,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                     }
                 }
                 if skipped > 0 {
-                    metrics.push(skipped_item("analysis", skipped));
+                    metrics.push(skipped_item("analysis", skipped, clock.now()));
                     metrics.push(crate::queues::DropReason::Attempts.metric(
                         "attribution",
                         clock.now(),
@@ -1368,7 +1368,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                     }
                 }
                 if uncaptured > 0 {
-                    metrics.push(skipped_item("evidence", uncaptured));
+                    metrics.push(skipped_item("evidence", uncaptured, clock.now()));
                 }
                 outbox::queue_in(&tx, &metrics, &clock)?;
                 progress_set(&tx, &hk, PROGRESS, upto)?;
@@ -1560,11 +1560,11 @@ fn record_items(r: &Rec, res: &RecResult) -> Vec<Item> {
 pub(crate) use crate::queues::scan::isolated;
 
 /// `analysis_skipped{work}`: items a pass gave up on (README §2: dropped and counted).
-pub(crate) fn skipped_item(work: &str, n: usize) -> Item {
+pub(crate) fn skipped_item(work: &str, n: usize, at: Timestamp) -> Item {
     (
         "analysis_skipped".into(),
         crate::metrics::labels("", &[("work", work)]),
-        Timestamp::now().as_millisecond(),
+        at.as_millisecond(),
         n as f64,
     )
 }
@@ -1941,7 +1941,7 @@ fn wire_mismatch_in(
             rj,
             wire,
             dj,
-            crate::util::now_ts()
+            a.last_seen
         ],
     )?;
     Ok(())
@@ -1951,9 +1951,10 @@ fn wire_mismatch_in(
 /// returns (hits, more work left). A partition whose step fails backs off and the others go on
 /// (README §2); `strict` (tests) ignores back-offs and returns the first failure.
 async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize, bool)> {
+    let clock = state.clock.clone();
     state
         .db
-        .write(|c| Ok::<_, anyhow::Error>(super::retro::record_new_runs(c)?))
+        .write(move |c| Ok::<_, anyhow::Error>(super::retro::record_new_runs(c, &clock)?))
         .await?;
     let store = state.logs.writer().store().clone();
     let list = tokio::task::spawn_blocking(move || store.list()).await??;

@@ -982,7 +982,7 @@ async fn record_checks(cx: &BuildCx, rows: Vec<(String, String, Checked)>) -> Re
     if rows.is_empty() {
         return Ok(());
     }
-    let at = crate::util::now_ts();
+    let at = cx.clock.now_ts();
     cx.db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -1022,13 +1022,13 @@ async fn apply_ops(cx: &BuildCx, ops: Vec<WarnOp>) -> Result<()> {
     if ops.is_empty() {
         return Ok(());
     }
-    let alerts = cx.alerts.clone();
+    let (alerts, clock) = (cx.alerts.clone(), cx.clock.clone());
     let ch = cx
         .db
         .write(move |c| {
             let tx = c.transaction()?;
             let mut ch = Changes::default();
-            apply(&tx, &alerts, &ops, &mut ch)?;
+            apply(&tx, &alerts, &ops, &clock.now_ts(), &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
             Ok::<_, anyhow::Error>(ch)
@@ -1240,9 +1240,9 @@ pub fn apply(
     tx: &rusqlite::Transaction<'_>,
     alerts: &crate::alerts::Alerts,
     ops: &[WarnOp],
+    now: &str,
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
-    let now = crate::util::now_ts();
     // New warnings per alert pair.
     let mut new: BTreeMap<(String, &'static str, String), Vec<String>> = BTreeMap::new();
     let mut touched: BTreeSet<(String, &'static str, String)> = BTreeSet::new();

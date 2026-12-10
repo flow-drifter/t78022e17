@@ -1400,6 +1400,7 @@ pub fn apply(
     psl_members: &[(String, Vec<String>)],
     runs: &Runs,
     findings: &Findings,
+    now: &str,
     ch: &mut Changes,
 ) -> Result<()> {
     let src = entries.open(tx);
@@ -1443,7 +1444,7 @@ pub fn apply(
                 }
             }
             None => {
-                alerts.resolve_in(tx, key, Some(&json!({"cleared": crate::util::now_ts()})), ch)?;
+                alerts.resolve_in(tx, key, Some(&json!({"cleared": now})), ch)?;
             }
         }
     }

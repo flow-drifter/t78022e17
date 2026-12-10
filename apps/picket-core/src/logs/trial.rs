@@ -454,7 +454,11 @@ pub fn pend_in(
 ) -> rusqlite::Result<bool> {
     let need = i64::try_from(bundles.len()).unwrap_or(i64::MAX);
     if need > *room {
-        crate::metrics::outbox::queue_in(tx, &[super::analysis::skipped_item("trial_pending", 1)], clock)?;
+        crate::metrics::outbox::queue_in(
+            tx,
+            &[super::analysis::skipped_item("trial_pending", 1, clock.now())],
+            clock,
+        )?;
         return Ok(false);
     }
     for b in bundles {
@@ -671,7 +675,7 @@ async fn retry_hour(
             Ok::<_, anyhow::Error>(out)
         })
         .await?;
-    let now = crate::util::now_ts();
+    let now = state.clock.now_ts();
     let results: Vec<(Rec, TrialOutcome)> = checked
         .iter()
         .filter_map(|(_, _, f)| match f {
@@ -766,7 +770,11 @@ async fn retry_hour(
             }
             drop(del);
             if given_up > 0 {
-                items.push(super::analysis::skipped_item("trial_pending", given_up));
+                items.push(super::analysis::skipped_item(
+                    "trial_pending",
+                    given_up,
+                    clock.now(),
+                ));
             }
             crate::metrics::outbox::queue_in(&tx, &items, &clock)?;
             tx.commit()?;

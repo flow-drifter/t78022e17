@@ -70,6 +70,7 @@ use super::partition::{Partition, hour_key};
 use super::record::Rec;
 use super::replay::{ClientCtx, ReplayCaches, Value};
 use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
+use crate::clock::Clock;
 use crate::compiler::source::OrderKey;
 use crate::config::model::Model;
 use crate::entries::{Added as AddedBy, Entries, Entry, EntrySource};
@@ -205,10 +206,10 @@ impl Tally {
 /// first start of this release) existing runs are recorded at their own download or source time,
 /// so entries that predate the window's answers aren't matched as new. A `rebuild` run is never
 /// recorded: the entries it gave back are not new (docs/decisions/0003-feed-storage.md, Rebuild).
-pub fn record_new_runs(c: &mut Connection) -> rusqlite::Result<usize> {
+pub fn record_new_runs(c: &mut Connection, clock: &Clock) -> rusqlite::Result<usize> {
     let tx = c.transaction()?;
     let newest: Option<i64> = tx.query_row("SELECT max(run_id) FROM retro_runs", [], |r| r.get(0))?;
-    let now = crate::util::now_ts();
+    let now = clock.now_ts();
     let n = match newest {
         Some(newest) => tx.execute(
             "INSERT OR IGNORE INTO retro_runs(run_id, feed_id, at)
@@ -1056,7 +1057,7 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
             if skipped > 0 {
                 commit
                     .skipped
-                    .push(super::analysis::skipped_item("retro", skipped));
+                    .push(super::analysis::skipped_item("retro", skipped, state.clock.now()));
             }
             stopped_at = stopped;
         }
@@ -1114,7 +1115,11 @@ async fn commit_step(
             }
             let mut ch = Changes::default();
             let mut new: Vec<(i64, EvidenceRule)> = Vec::new();
-            let mut items = apply_hits_in(&an, hour, &alerts, &tx, &commit.tally, &mut ch, &mut new)?;
+            let (mut items, skipped) =
+                apply_hits_in(&an, hour, &alerts, &tx, &commit.tally, &mut ch, &mut new)?;
+            if skipped > 0 {
+                items.push(super::analysis::skipped_item("retro", skipped, clock.now()));
+            }
             items.extend(commit.skipped.iter().cloned());
             let discarded = items
                 .iter()
@@ -1158,7 +1163,7 @@ async fn commit_step(
 /// matches' count. Each key is raised on its own (a savepoint): one that keeps failing is skipped
 /// and counted after [`super::analysis::MAX_ATTEMPTS`] steps (`analysis_skipped{work="retro"}`),
 /// while it has attempts left the step fails and is retried (README §2). Returns the metric
-/// increments.
+/// increments and how many keys were skipped.
 fn apply_hits_in(
     an: &super::analysis::Analysis,
     hour: Timestamp,
@@ -1167,8 +1172,8 @@ fn apply_hits_in(
     tally: &Tally,
     ch: &mut Changes,
     new: &mut Vec<(i64, EvidenceRule)>,
-) -> anyhow::Result<Vec<Item>> {
-    let mut items: Vec<Item> = tally
+) -> anyhow::Result<(Vec<Item>, usize)> {
+    let items: Vec<Item> = tally
         .per_run
         .iter()
         .map(|((feed, at), n)| {
@@ -1237,10 +1242,7 @@ fn apply_hits_in(
             skipped += 1;
         }
     }
-    if skipped > 0 {
-        items.push(super::analysis::skipped_item("retro", skipped));
-    }
-    Ok(items)
+    Ok((items, skipped))
 }
 
 /// One step of matching the next run after `prog.run` against closed partition `hour`.
@@ -1298,6 +1300,7 @@ async fn run_step(
         commit.skipped.push(super::analysis::skipped_item(
             "retro_patterns",
             matcher.patterns_left_out,
+            state.clock.now(),
         ));
     }
     match phase.as_str() {
@@ -1490,7 +1493,7 @@ async fn run_step(
             if skipped > 0 {
                 commit
                     .skipped
-                    .push(super::analysis::skipped_item("retro", skipped));
+                    .push(super::analysis::skipped_item("retro", skipped, state.clock.now()));
             }
             if full || stopped.is_some() {
                 // More records, or the step's work cap stopped it after `stopped`.

@@ -305,9 +305,10 @@ impl Ingest {
             .map(|r| r.header().boot.clone())
             .collect();
         let (edge_s, key_s) = (edge.to_string(), key.to_string());
+        let clock = state.clock.clone();
         let unregistered = state
             .db
-            .write(move |c| register_boots(c, &edge_s, &key_s, &boots))
+            .write(move |c| register_boots(c, &edge_s, &key_s, &boots, &clock))
             .await
             .map_err(|e| unavailable(&e))?
             .ok_or(IngestError::KeyGone)?;
@@ -403,7 +404,15 @@ impl Ingest {
         }
 
         // Metrics (core.md §10): at each record's event time.
-        let items = batch_metrics(edge, &report, &effects, check_count, &batch.dropped, transports);
+        let items = batch_metrics(
+            edge,
+            &report,
+            &effects,
+            check_count,
+            &batch.dropped,
+            transports,
+            state.clock.now(),
+        );
         state.metrics.count(&state.metrics_db, items).await;
         report.dropped = batch
             .dropped
@@ -539,12 +548,13 @@ fn register_boots(
     edge: &str,
     key: &str,
     boots: &BTreeSet<String>,
+    clock: &Clock,
 ) -> anyhow::Result<Option<usize>> {
     let tx = c.transaction()?;
     if !crate::edges::status::key_holds(&tx, edge, key)? {
         return Ok(None);
     }
-    let now = crate::util::now_ts();
+    let now = clock.now_ts();
     let mut unknown: i64 = tx.query_row(
         "SELECT count(*) FROM edge_boots WHERE edge_id = ?1 AND edge_version IS NULL",
         [edge],
@@ -1054,8 +1064,9 @@ fn batch_metrics(
     check_count: usize,
     dropped: &BTreeMap<DropReason, u64>,
     transports: BTreeMap<(String, i64), u64>,
+    now: Timestamp,
 ) -> Vec<(String, crate::metrics::Labels, i64, f64)> {
-    let now_ms = Timestamp::now().as_millisecond();
+    let now_ms = now.as_millisecond();
     // A count at the batch's time, when there is one.
     let now = |name: &str, n: usize| {
         (n > 0).then(|| {
