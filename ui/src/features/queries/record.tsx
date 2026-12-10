@@ -155,7 +155,7 @@ function AnswerSource({ r }: { readonly r: LogDetail }) {
     const source = <UpstreamText u={upstream} receivedAt={r.received_at} ageS={r.age_s} />;
     if (firewallOf(r.fw)?.servfail) return <>Local SERVFAIL · Withheld answer · {source}</>;
     if (r.decision === "servfail" && upstream.cached === false && upstream.upstream == null) {
-      return <>Local SERVFAIL · Resolution failed{upstream.group && <> in group <SafeText mono>{upstream.group}</SafeText></>}</>;
+      return <>Local SERVFAIL · Resolution failed{upstream.group && <> in group <SafeText mono>{upstream.group}</SafeText></>}{upstream.cause ? ` (${escapeControl(upstream.cause)})` : ""}</>;
     }
     if (r.decision === "rewrite") return <>Local rewrite · Target answer · {source}</>;
     return source;

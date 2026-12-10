@@ -1186,14 +1186,23 @@ describe("a record (GET logs/{id})", () => {
   it("shows a local resolution failure even when the stored trace has a broken parent", async () => {
     const d = detailOf(3);
     d.decision = "servfail";
-    d.upstream = { cached: false, group: "g", upstream: null };
+    d.upstream = { cached: false, group: "g", upstream: null, cause: "timeout" };
     d.trace = { truncated: false, spans: [
       { id: 0, parent: 0, operation: "resolution", start_us: 0, duration_us: 20, outcome: "timeout" },
     ] };
     mockApi([{ method: "GET", path: `/logs/${recordId(3)}`, body: d }]);
     renderApp(`/queries/${recordId(3)}`);
     expect(await screen.findByText("Timing trace unavailable for this query.", undefined, T)).toBeInTheDocument();
-    expect(screen.getByText("Answer source").nextElementSibling).toHaveTextContent("Local SERVFAIL · Resolution failed in group g");
+    expect(screen.getByText("Answer source").nextElementSibling).toHaveTextContent("Local SERVFAIL · Resolution failed in group g (timeout)");
+  });
+
+  it("shows the cause of an upstream's stale answer passed on fresh", async () => {
+    const d = detailOf(3);
+    d.upstream = { cached: false, stale: true, group: "g", upstream: "u1", ms: 12, cause: "stale" };
+    mockApi([{ method: "GET", path: `/logs/${recordId(3)}`, body: d }]);
+    renderApp(`/queries/${recordId(3)}`);
+    expect(await screen.findByText("Answer source", undefined, T)).toBeInTheDocument();
+    expect(screen.getByText("Answer source").nextElementSibling).toHaveTextContent("u1, group g answered in 12 ms (stale)");
   });
 
   it("opens and copies the selected overlapping operation with the keyboard", async () => {
