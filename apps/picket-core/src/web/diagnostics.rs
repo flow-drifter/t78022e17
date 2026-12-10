@@ -2,14 +2,17 @@
 //! and the edges with their connectivity. Edges' own lines are not available yet (#418).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::{Json, extract::State};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::api::limit_param;
 use super::error::{ApiError, ApiQuery, ApiResult};
-use crate::diag::{BUFFER, Cursor, DiagPage, Filter, PAGE_RECORDS, Severity};
+use crate::diag::{BUFFER, Cursor, DiagPage, EXPORT_BYTES, Filter, PAGE_RECORDS, Severity};
 use crate::state::SharedState;
 
 /// Where diagnostic lines come from.
@@ -95,6 +98,26 @@ fn time_param(name: &str, v: Option<&str>) -> ApiResult<Option<jiff::Timestamp>>
     .transpose()
 }
 
+/// The filter of a page or an export, checked.
+fn filter(
+    severity: Option<Severity>,
+    from: Option<&str>,
+    to: Option<&str>,
+    q: Option<String>,
+) -> ApiResult<Filter> {
+    let text = q.filter(|t| !t.is_empty());
+    // Characters, as the schema's `maxLength` counts them.
+    if text.as_ref().is_some_and(|t| t.chars().count() > 256) {
+        return Err(ApiError::bad_request("q: at most 256 characters"));
+    }
+    Ok(Filter {
+        severity,
+        from: time_param("from", from)?,
+        to: time_param("to", to)?,
+        text,
+    })
+}
+
 /// `GET diagnostics/core`: core's lines, newest first.
 pub async fn core(ApiQuery(q): ApiQuery<DiagQuery>) -> ApiResult<Json<DiagPage>> {
     let limit = limit_param(q.limit, PAGE_RECORDS, PAGE_RECORDS)?;
@@ -103,16 +126,74 @@ pub async fn core(ApiQuery(q): ApiQuery<DiagQuery>) -> ApiResult<Json<DiagPage>>
         .as_deref()
         .map(|c| Cursor::decode(c).ok_or_else(|| ApiError::bad_request("bad cursor")))
         .transpose()?;
-    let text = q.q.filter(|t| !t.is_empty());
-    // Characters, as the schema's `maxLength` counts them.
-    if text.as_ref().is_some_and(|t| t.chars().count() > 256) {
-        return Err(ApiError::bad_request("q: at most 256 characters"));
-    }
-    let filter = Filter {
-        severity: q.severity,
-        from: time_param("from", q.from.as_deref())?,
-        to: time_param("to", q.to.as_deref())?,
-        text,
-    };
+    let filter = filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?;
     Ok(Json(BUFFER.page(&filter, cursor, limit)))
+}
+
+/// `?severity=…&from=…&to=…&q=…`
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct DiagExportQuery {
+    /// Lines of this severity or a worse one.
+    pub severity: Option<Severity>,
+    /// Oldest line time (RFC 3339); at most 72 hours back, which is also the default.
+    pub from: Option<String>,
+    /// End of the range, exclusive (RFC 3339).
+    pub to: Option<String>,
+    /// Text the line or its module holds, ignoring case.
+    #[schemars(length(min = 1, max = 256))]
+    pub q: Option<String>,
+}
+
+/// Whether an export of core's lines is being made: one at a time.
+static EXPORTING: AtomicBool = AtomicBool::new(false);
+
+/// Holds [`EXPORTING`] until dropped.
+struct Exporting;
+
+impl Exporting {
+    fn start() -> Option<Self> {
+        (!EXPORTING.swap(true, Ordering::AcqRel)).then_some(Self)
+    }
+}
+
+impl Drop for Exporting {
+    fn drop(&mut self) {
+        EXPORTING.store(false, Ordering::Release);
+    }
+}
+
+/// `GET diagnostics/core/export`: the lines a filter matches from the last 72 hours, oldest
+/// first, as a text file of at most 10 MiB (the newest lines, after a line saying older ones
+/// were left out).
+pub async fn core_export(ApiQuery(q): ApiQuery<DiagExportQuery>) -> ApiResult<Response> {
+    let filter = filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?;
+    let _exporting = Exporting::start().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "another export of core's diagnostics is being made; try again in a moment",
+        )
+    })?;
+    let now = crate::util::now();
+    let body = BUFFER.export(&filter, now, EXPORT_BYTES);
+    let name = format!("picket-core-diagnostics-{}.txt", now.strftime("%Y%m%dT%H%M%SZ"));
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// The export's body, for the document.
+pub fn export_schema(_: &mut super::openapi::Components) -> serde_json::Value {
+    serde_json::json!({
+        "type": "string",
+        "description": "Core's lines, oldest first, one per line: time, severity, module and text."
+    })
 }

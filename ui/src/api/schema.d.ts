@@ -590,6 +590,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/diagnostics/core/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Core's diagnostic lines from the last 72 hours as a text file of at most 10 MiB, oldest first */
+        get: operations["exportCoreDiagnostics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/diagnostics/sources": {
         parameters: {
             query?: never;
@@ -12507,6 +12524,45 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DiagPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    exportCoreDiagnostics: {
+        parameters: {
+            query?: {
+                /** @description Oldest line time (RFC 3339); at most 72 hours back, which is also the default. */
+                from?: string;
+                /** @description Text the line or its module holds, ignoring case. */
+                q?: string;
+                /** @description Lines of this severity or a worse one. */
+                severity?: "trace" | "debug" | "info" | "warn" | "error";
+                /** @description End of the range, exclusive (RFC 3339). */
+                to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
                 };
             };
             401: components["responses"]["Unauthenticated"];

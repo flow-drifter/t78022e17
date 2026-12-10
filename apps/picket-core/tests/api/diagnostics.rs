@@ -97,3 +97,52 @@ async fn sources_list_core_then_edges_with_their_connectivity() {
     let off = a.iter().find(|s| s["name"] == json!("off")).unwrap();
     assert_eq!((&off["online"], &off["last_seen"]), (&json!(false), &Value::Null));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn core_lines_export_as_an_uncached_text_file() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let url = format!("{}/api/ui/v1/diagnostics/core/export", c.base("http"));
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    BUFFER.push(Severity::Info, "picket_core::it", "export-8c2 first n=1");
+    BUFFER.push(Severity::Error, "picket_core::it", "export-8c2 second");
+    let r = common::bundles::ui(&c, reqwest::Method::GET, "/diagnostics/core/export?q=export-8c2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let h = r.headers().clone();
+    assert_eq!(h["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(h["cache-control"], "no-store");
+    let cd = h["content-disposition"].to_str().unwrap();
+    assert!(
+        cd.starts_with("attachment; filename=\"picket-core-diagnostics-") && cd.ends_with(".txt\""),
+        "{cd}"
+    );
+    let body = r.text().await.unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "{body}");
+    assert!(
+        lines[0].ends_with(" INFO  picket_core::it: export-8c2 first n=1"),
+        "{body}"
+    );
+    assert!(
+        lines[1].ends_with(" ERROR picket_core::it: export-8c2 second"),
+        "{body}"
+    );
+
+    let r = common::bundles::ui(
+        &c,
+        reqwest::Method::GET,
+        "/diagnostics/core/export?q=export-8c2&severity=error",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.text().await.unwrap().lines().count(), 1);
+    let (st, v) = get(&c, "/diagnostics/core/export?from=soon").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+}

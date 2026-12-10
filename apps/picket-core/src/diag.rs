@@ -30,6 +30,11 @@ pub const PAGE_RECORDS: usize = 200;
 /// The most bytes of records a page holds (at least one record).
 pub const PAGE_BYTES: usize = 256 << 10;
 
+/// The most bytes an export holds: its newest lines are kept.
+pub const EXPORT_BYTES: usize = 10 << 20;
+/// How far back an export reaches.
+pub const EXPORT_SPAN: jiff::SignedDuration = jiff::SignedDuration::from_hours(72);
+
 /// The writer [`init`] gives stderr's formatter: one [`Line`] per event.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Redacting;
@@ -329,6 +334,49 @@ impl Buffer {
     }
 }
 
+impl Buffer {
+    /// The lines `filter` matches from the last [`EXPORT_SPAN`] before `now`, oldest first, one
+    /// per line as text: at most `cap` bytes of the newest of them, after a line saying older
+    /// ones were left out when some were.
+    pub fn export(&self, filter: &Filter, now: Timestamp, cap: usize) -> String {
+        let floor = now - EXPORT_SPAN;
+        let filter = Filter {
+            from: Some(filter.from.map_or(floor, |f| f.max(floor))),
+            ..filter.clone()
+        };
+        let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lines = Vec::new();
+        let (mut bytes, mut truncated) = (0usize, false);
+        for r in ring.records.iter().rev().filter(|r| filter.matches(r)) {
+            let line = format!(
+                "{} {:<5} {}: {}\n",
+                crate::util::ts(&r.at),
+                format!("{:?}", r.severity).to_uppercase(),
+                r.target,
+                r.text
+            );
+            if bytes + line.len() > cap {
+                truncated = true;
+                break;
+            }
+            bytes += line.len();
+            lines.push(line);
+        }
+        drop(ring);
+        let mut out = String::with_capacity(bytes + 128);
+        if truncated {
+            out.push_str(&format!(
+                "[truncated: older lines were left out to keep this export within {} MiB]\n",
+                cap >> 20
+            ));
+        }
+        for line in lines.iter().rev() {
+            out.push_str(line);
+        }
+        out
+    }
+}
+
 /// `text` as plain text: ANSI escape sequences and control characters other than newlines and
 /// tabs removed, trailing whitespace trimmed.
 fn plain(text: &str) -> String {
@@ -611,5 +659,37 @@ mod tests {
         let huge = "y".repeat(PAGE_BYTES * 2);
         b.push(Severity::Info, "t", &huge);
         assert_eq!(b.page(&Filter::default(), None, PAGE_RECORDS).items.len(), 1);
+    }
+
+    #[test]
+    fn an_export_is_oldest_first_within_its_span_and_cap() {
+        let b = Buffer::new(BUFFER_BYTES);
+        b.push(Severity::Info, "picket_core::a", "first");
+        b.push(Severity::Warn, "picket_core::b", "second");
+        b.push(Severity::Error, "picket_core::c", "third");
+        let now = Timestamp::now();
+        let all = b.export(&Filter::default(), now, EXPORT_BYTES);
+        let lines: Vec<&str> = all.lines().collect();
+        assert_eq!(lines.len(), 3, "{all}");
+        assert!(lines[0].ends_with(" INFO  picket_core::a: first"), "{all}");
+        assert!(lines[2].ends_with(" ERROR picket_core::c: third"), "{all}");
+        // The filter applies, and nothing from before the span is exported.
+        let warn = Filter {
+            severity: Some(Severity::Warn),
+            ..Filter::default()
+        };
+        assert_eq!(b.export(&warn, now, EXPORT_BYTES).lines().count(), 2);
+        let later = now + EXPORT_SPAN + jiff::SignedDuration::from_secs(1);
+        assert_eq!(b.export(&Filter::default(), later, EXPORT_BYTES), "");
+        // Capped: the newest lines, after a marker.
+        let two = lines[1].len() + lines[2].len() + 2;
+        let capped = b.export(&Filter::default(), now, two);
+        let capped: Vec<&str> = capped.lines().collect();
+        assert_eq!(capped.len(), 3, "{capped:?}");
+        assert!(capped[0].starts_with("[truncated:"), "{capped:?}");
+        assert!(
+            capped[1].ends_with("second") && capped[2].ends_with("third"),
+            "{capped:?}"
+        );
     }
 }
