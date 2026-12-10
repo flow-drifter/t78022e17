@@ -3859,7 +3859,7 @@ export interface components {
         /**
          * @description One queued cross-check of an unsigned answer (core.md §8 Cross-check; the DNSSEC page's
          *     cross-check queue, `GET dnssec/queue`'s `crosscheck_items`, earliest due first). Each (qname,
-         *     qtype) is queued once, whichever check flagged it first; later flagged records join it.
+         *     qtype, check) is queued once; later records the same check flags join it.
          */
         CrosscheckQueueItem: {
             /**
