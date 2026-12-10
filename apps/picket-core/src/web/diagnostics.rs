@@ -173,7 +173,7 @@ impl Drop for Exporting {
 /// were left out).
 pub async fn core_export(ApiQuery(q): ApiQuery<DiagExportQuery>) -> ApiResult<Response> {
     let filter = filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?;
-    let _exporting = Exporting::start().ok_or_else(|| {
+    let exporting = Exporting::start().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",
@@ -181,7 +181,16 @@ pub async fn core_export(ApiQuery(q): ApiQuery<DiagExportQuery>) -> ApiResult<Re
         )
     })?;
     let now = crate::util::now();
-    let body = BUFFER.export(&filter, now, EXPORT_BYTES);
+    let text = BUFFER.export(&filter, now, EXPORT_BYTES);
+    // The body holds the slot until it is dropped, once sent or its connection gone: an export
+    // is in progress while its bytes are still held to be sent.
+    let body = axum::body::Body::from_stream(futures_util::StreamExt::map(
+        futures_util::stream::iter([Ok::<_, std::convert::Infallible>(bytes::Bytes::from(text))]),
+        move |chunk| {
+            let _ = &exporting;
+            chunk
+        },
+    ));
     let name = format!("picket-core-diagnostics-{}.txt", now.strftime("%Y%m%dT%H%M%SZ"));
     Ok((
         [
