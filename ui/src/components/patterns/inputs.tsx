@@ -93,11 +93,17 @@ const DURATION_UNITS = [
 ] as const;
 type DurationUnit = (typeof DURATION_UNITS)[number]["unit"];
 
-/** A duration as core writes it (`90s`, `15m`, `2h`, `7d`) split into its number and the largest unit that divides it. */
+/**
+ * A duration as core writes it (`90s`, `15m`, `2h`, `7d`) split into its number and the largest of
+ * `units` that divides it; when none does (`90s` in minutes), the largest unit of all that does, so
+ * the number stays whole.
+ */
 export function splitDuration(text: string | null | undefined, units: readonly DurationUnit[] = ["s", "m", "h", "d"]): { n: number; unit: DurationUnit } | null {
   const s = parseDuration(text);
   if (s === null) return null;
-  const fit = [...DURATION_UNITS].reverse().find((u) => units.includes(u.unit) && s % u.seconds === 0 && s >= u.seconds);
+  const divides = (u: (typeof DURATION_UNITS)[number]) => s % u.seconds === 0 && s >= u.seconds;
+  const down = [...DURATION_UNITS].reverse();
+  const fit = down.find((u) => units.includes(u.unit) && divides(u)) ?? down.find(divides);
   const u = fit ?? DURATION_UNITS.find((x) => x.unit === units[0]) ?? DURATION_UNITS[0];
   return { n: s / u.seconds, unit: u.unit };
 }
@@ -160,7 +166,8 @@ export function DurationInput({
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          {DURATION_UNITS.filter((u) => units.includes(u.unit)).map((u) => (
+          {/* The unit a saved value is shown in is offered too, when only it keeps the number whole. */}
+          {DURATION_UNITS.filter((u) => units.includes(u.unit) || u.unit === unit).map((u) => (
             <SelectItem key={u.unit} value={u.unit}>
               {u.label}
             </SelectItem>

@@ -34,6 +34,13 @@ export interface FormOptions<T, S = undefined> {
    * second. `base` is the `source` the draft was started from.
    */
   save: (values: T, opts: { overwrite: boolean; base: S }) => Promise<void>;
+  /**
+   * Fields the form keeps under another name than core's path for them, or as a part of one:
+   * field → core's path (`ip` → `bind`, `managed` → `tls`). A change to the field clears core's
+   * problems at that path and inside it, as it does at the field's own name. Pass a constant: `set`
+   * changes with it.
+   */
+  paths?: Partial<Record<keyof T, string>>;
 }
 
 export interface FormApi<T> {
@@ -67,7 +74,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
  * own checks and from core (`ApiError.fieldErrors()`), a save in progress, and what to do when
  * the object changed under the edit.
  */
-export function useFormState<T extends object, S = undefined>({ initial, source, validate, save, purpose = "save" }: FormOptions<T, S>): FormApi<T> {
+export function useFormState<T extends object, S = undefined>({ initial, source, validate, save, paths, purpose = "save" }: FormOptions<T, S>): FormApi<T> {
   const id = React.useId();
   const [values, setValues] = React.useState(initial);
   const [base, setBase] = React.useState(initial);
@@ -80,7 +87,8 @@ export function useFormState<T extends object, S = undefined>({ initial, source,
   const dirty = !same(values, base);
 
   // The saved value changed (a refetch, another tab's save): take it while nothing is unsaved,
-  // otherwise keep the edit and say that it now sits on something that moved.
+  // otherwise keep the edit and say that it now sits on something that moved. One equal to what
+  // the edit is measured from (the read of the form's own save, #146) moved nothing under it.
   const [seen, setSeen] = React.useState(initial);
   if (!same(seen, initial)) {
     setSeen(initial);
@@ -88,7 +96,7 @@ export function useFormState<T extends object, S = undefined>({ initial, source,
       setValues(initial);
       setBase(initial);
       setConflict(null);
-    } else if (purpose === "save" && !submitting) {
+    } else if (purpose === "save" && !submitting && !same(initial, base)) {
       // A save that was refused for this very change already said "Not saved": the refetch that
       // follows it brings the changed value and must not take that message back.
       setConflict((c) => c ?? "while-editing");
@@ -105,17 +113,20 @@ export function useFormState<T extends object, S = undefined>({ initial, source,
   const client = tried && validate ? validate(values) : {};
   const errors = { ...server, ...client };
 
-  const set = React.useCallback(<K extends keyof T>(field: K, value: T[K]) => {
-    setValues((v) => ({ ...v, [field]: value }));
-    // Core's complaint was about the value that was just replaced: the field's own, and any
-    // inside it (`block_response.ttl`, `macs.0`) when the field holds an object or a list.
-    setServer((s) => {
-      const name = String(field);
-      const gone = Object.keys(s).filter((k) => k === name || k.startsWith(`${name}.`) || k.startsWith(`${name}[`));
-      if (gone.length === 0) return s;
-      return Object.fromEntries(Object.entries(s).filter(([k]) => !gone.includes(k)));
-    });
-  }, []);
+  const set = React.useCallback(
+    <K extends keyof T>(field: K, value: T[K]) => {
+      setValues((v) => ({ ...v, [field]: value }));
+      // Core's complaint was about the value that was just replaced: the field's own, and any
+      // inside it (`block_response.ttl`, `macs.0`) when the field holds an object or a list.
+      setServer((s) => {
+        const names = [String(field), paths?.[field]].filter((n): n is string => !!n);
+        const gone = Object.keys(s).filter((k) => names.some((name) => k === name || k.startsWith(`${name}.`) || k.startsWith(`${name}[`)));
+        if (gone.length === 0) return s;
+        return Object.fromEntries(Object.entries(s).filter(([k]) => !gone.includes(k)));
+      });
+    },
+    [paths],
+  );
 
   const update = React.useCallback((change: (values: T) => T) => setValues(change), []);
 
@@ -131,8 +142,10 @@ export function useFormState<T extends object, S = undefined>({ initial, source,
     setSubmitting(true);
     try {
       await save(values, { overwrite: opts.overwrite ?? false, base: origin as S });
+      // What was saved is what changes are measured from now. The saved value the page passes
+      // in may still be the one from before until its read arrives: the form keeps showing what
+      // was saved meanwhile, rather than taking that for a change.
       setBase(values);
-      setSeen(values);
       setServer({});
       setConflict(null);
       return true;
@@ -258,7 +271,7 @@ export function FormShell<T>({
                       className="font-medium underline underline-offset-2"
                       onClick={(e) => {
                         // A link to the field: focus it, which also scrolls it into view.
-                        const el = document.getElementById(form.field(field).id);
+                        const el = controlOf(form, field);
                         if (el) {
                           e.preventDefault();
                           el.focus();
@@ -317,6 +330,18 @@ export function FormShell<T>({
   ) : (
     body
   );
+}
+
+/**
+ * The control a problem at `path` belongs to: the field of that name, or else of the path it is
+ * part of (`tls.managed` → `tls`, `limits.udp_payload` → `limits`, `macs[0]` → `macs`).
+ */
+function controlOf<T>(form: FormApi<T>, path: string): HTMLElement | null {
+  for (let p = path; p !== ""; p = p.slice(0, Math.max(0, p.lastIndexOf("."), p.lastIndexOf("[")))) {
+    const el = document.getElementById(form.field(p).id);
+    if (el) return el;
+  }
+  return null;
 }
 
 /** Reports the form's unsaved changes to the draft scope around it. */

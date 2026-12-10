@@ -81,7 +81,9 @@ export function useSaveEntity<K extends EntityKind>(kind: K) {
             return updateEntity(kind, id, body, flags);
           })
         : serialised(entityKey(kind, entityId(kind, body)), () => createEntity(kind, body)),
-    onSettled: () => invalidateConfig(qc, kind),
+    // The save ends once the kind is read again (#146): a form that takes its saved values as
+    // its new start then finds them in what it reads, rather than the values from before.
+    onSettled: () => refreshConfig(qc, kind),
   });
 }
 
@@ -167,7 +169,7 @@ export function useModifyEntity<K extends EntityKind>(kind: K) {
   return useMutation({
     mutationFn: ({ id, change, flags }: { id: string; change: (current: EntityTypes[K]) => EntityTypes[K] | null; flags?: SaveFlags }) =>
       modifyEntity(kind, id, change, flags),
-    onSettled: () => invalidateConfig(qc, kind),
+    onSettled: () => refreshConfig(qc, kind),
   });
 }
 
@@ -191,7 +193,12 @@ export function invalidateProviders(qc: ReturnType<typeof useQueryClient>) {
 }
 
 export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind) {
-  void qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
+  void refreshConfig(qc, kind);
+}
+
+/** `invalidateConfig`, settled once the kind's own reads (or every config read) are read again. */
+function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind): Promise<void> {
+  const own = qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
   // A shown preview may depend on what changed (a default profile's on the client order).
   if (kind) void qc.invalidateQueries({ queryKey: qk.impacts });
   void qc.invalidateQueries({ queryKey: qk.issues });
@@ -210,6 +217,7 @@ export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: E
   if (!kind || kind === "listeners" || kind === "networks") void qc.invalidateQueries({ queryKey: qk.edges });
   // What a device gets by the configuration is core's (`configured`, a device's protection, A-4).
   if (!kind || kind === "clients" || kind === "profiles" || kind === "listeners" || kind === "networks") void qc.invalidateQueries({ queryKey: ["devices"] });
+  return own;
 }
 
 export { entityId };

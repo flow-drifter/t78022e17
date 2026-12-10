@@ -22,13 +22,13 @@ export function isIpAddress(s: string): boolean {
   return isIpv4(s) || isIpv6(s);
 }
 
+export const isIpv4Address = isIpv4;
 export const isIpv6Address = isIpv6;
 
-/** `0.0.0.0` or `::` in any spelling: every address of the machine. */
+/** `0.0.0.0` or `::` in any spelling, `::ffff:0.0.0.0` included (core's `is_unspecified`): every address of the machine. */
 export function isUnspecified(ip: string): boolean {
-  if (ip === "0.0.0.0") return true;
-  if (!isIpv6(ip)) return false;
-  return /^[0:]+$/.test(ip);
+  const c = canonicalIp(ip);
+  return c === "0.0.0.0" || c === "::";
 }
 
 /**

@@ -23,6 +23,7 @@ import {
   provenanceOf,
   reachOf,
   reachWords,
+  soundValues,
   stopTrial,
   trialChoices,
   trialCoverage,
@@ -132,6 +133,13 @@ describe("the form's own checks", () => {
     expect(validateProfile(base({ block_response: { type: "custom_ip" } }), ctx)["block_response.ipv4"]).toMatch(/needs an IPv4 address/);
     expect(validateProfile(base({ block_response: { type: "custom_ip", ipv4: "192.168.1.5" } }), ctx)).toEqual({});
     expect(validateProfile(base({ block_response: { type: "custom_ip", ipv4: "nope" } }), ctx)["block_response.ipv4"]).toMatch(/Not an IPv4 address/);
+    // As strictly as core parses them (#146): no leading zero in IPv4, one well-formed IPv6 address.
+    expect(validateProfile(base({ block_response: { type: "custom_ip", ipv4: "192.168.01.5" } }), ctx)["block_response.ipv4"]).toMatch(/Not an IPv4 address/);
+    expect(validateProfile(base({ block_response: { type: "custom_ip", ipv6: "fd00:::2" } }), ctx)["block_response.ipv6"]).toMatch(/Not an IPv6 address/);
+    expect(validateProfile(base({ block_response: { type: "custom_ip", ipv4: "192.168.1.5", ipv6: "fd00::2" } }), ctx)).toEqual({});
+    // A malformed address behind another blocked reply is not sent: the saved one (or none) is.
+    const hidden = { ...base(), block_response: { type: "null_ip", ttl: 10, ipv4: "010.0.0.1", ipv6: "fd00:::2" } };
+    expect(soundValues(hidden, { id: "kids", block_response: { type: "custom_ip", ipv4: "10.0.0.1" } }).block_response).toEqual({ type: "null_ip", ttl: 10, ipv4: "10.0.0.1", ipv6: null });
     // Temporary-allow limits only when devices can allow.
     expect(validateProfile(base({ temporary_allows: { self_service: false, max_duration: "10s" } }), ctx)).toEqual({});
     expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "10s" } }), ctx)["temporary_allows.max_duration"]).toBe("From 1 minute to 24 days.");

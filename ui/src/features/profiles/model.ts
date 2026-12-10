@@ -13,6 +13,7 @@ import { BLOCK_RESPONSE, CATEGORY, FW_GRANULARITY, FW_CONFIRM, FW_ON_FULL, LOOKU
 import { escapeControl } from "@/lib/text";
 import { devicesUsingProfile } from "@/features/devices/protection";
 import { isClientRef } from "@/features/networks/model";
+import { isIpv4Address, isIpv6Address } from "@/features/network/addresses";
 
 export const PROFILE_SCHEMA = "ProfileDef";
 
@@ -411,8 +412,6 @@ export interface CheckContext {
 }
 
 const wholeIn = (n: unknown, min: number, max: number) => typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
-const isV4 = (s: string) => /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(s) && s.split(".").every((p) => Number(p) <= 255);
-const isV6 = (s: string) => s.includes(":") && /^[0-9a-f:.]+$/i.test(s) && s.split("::").length <= 2;
 const whole = (min: number, max: number, problem: string): Limit => ({ ok: (x) => wholeIn(x, min, max), problem });
 /** An address core reads as optional: none, or a well-formed one. */
 const address = (is: (s: string) => boolean, problem: string): Limit => ({ ok: (x) => x === null || x === "" || (typeof x === "string" && is(x)), problem });
@@ -431,8 +430,8 @@ interface Limit {
  */
 const LIMITS: Record<string, Limit> = {
   before_answer_budget_ms: whole(1, 10_000, "A whole number of milliseconds from 1 to 10,000."),
-  "block_response.ipv4": address(isV4, "Not an IPv4 address. Write it as 192.168.1.2."),
-  "block_response.ipv6": address(isV6, "Not an IPv6 address. Write it as fd00::2."),
+  "block_response.ipv4": address(isIpv4Address, "Not an IPv4 address. Write it as 192.168.1.2."),
+  "block_response.ipv6": address(isIpv6Address, "Not an IPv6 address. Write it as fd00::2."),
   "block_response.ttl": whole(0, 86_400, "A whole number of seconds from 0 to 86,400 (one day)."),
   "temporary_allows.max_duration": {
     ok: (x) => {

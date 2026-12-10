@@ -116,6 +116,9 @@ function inheritedText(view: Pick<ResolvedView, "inherited"> | undefined, path: 
   return typeof x === "number" ? String(x) : "";
 }
 
+/** Fields held under another name than core's path for them. */
+const PATHS: Partial<Record<keyof EdgeValues, string>> = { redirect: "unifi.redirect", redirect_ipv6: "unifi.redirect.ipv6" };
+
 const LABELS: Record<string, string> = {
   name: "Name",
   key: "Key fingerprint",
@@ -548,6 +551,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
     // of written over.
     source: snapshot,
     validate: (v) => validateEdge(v, id, listeners.data),
+    paths: PATHS,
     save: async (v, { overwrite, base }) => {
       const key = edgeFollowKey(id);
       const from = base;
