@@ -275,14 +275,15 @@ async fn scan_reports_unavailability_and_recovers_at_the_next_sample() {
     let sample = async || {
         time.advance(std::time::Duration::from_secs(60));
         analysis.set_paused(false);
-        // A turn counted from here on sees both.
-        let before = analysis.turns();
-        analysis.wake([]);
-        common::wait::poll("a turn of the analysis loop", || async {
-            analysis.turns() > before
-        })
-        .await;
-        // Parked, that turn and its sample are over.
+        // Two turns counted from here on: the first sees both, and is over once the second starts.
+        for _ in 0..2 {
+            let before = analysis.turns();
+            analysis.wake([]);
+            common::wait::poll("a turn of the analysis loop", || async {
+                analysis.turns() > before
+            })
+            .await;
+        }
         common::wait::park_analysis(&c).await;
     };
 

@@ -307,27 +307,6 @@ async fn a_retry_discards_and_refunds_an_answer_if_the_clock_loses_sync_before_c
     retry_answer_after_rollback(true).await;
 }
 
-/// Adds `trigger` to core.db, whose body runs `happened()`: calls `on` as a write sets it off.
-async fn on_write(c: &common::Core, trigger: &'static str, on: impl Fn() + Send + Sync + 'static) {
-    c.state
-        .db
-        .write(move |db| {
-            db.create_scalar_function(
-                "happened",
-                0,
-                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-                move |_| {
-                    on();
-                    Ok(0)
-                },
-            )?;
-            db.execute_batch(trigger)?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-}
-
 async fn retry_answer_after_rollback(lose_sync: bool) {
     let s = Setup::new(
         http_json(json!({"recheck": {"enabled": true, "after": ["1s"], "jitter": "0s", "max_per_day": 1}})),
@@ -336,8 +315,8 @@ async fn retry_answer_after_rollback(lose_sync: bool) {
     ).await;
     let refused = tokio_util::sync::CancellationToken::new();
     let signal = refused.clone();
-    on_write(
-        &s.c,
+    common::on_write(
+        &s.c.state.db,
         "CREATE TEMP TRIGGER refuse_reconciliation BEFORE DELETE ON lookup_queue
          BEGIN SELECT happened(); SELECT RAISE(ABORT, 'transient write failure'); END",
         move || signal.cancel(),
@@ -410,16 +389,16 @@ async fn a_rolled_back_refund_releases_quota_before_the_next_call() {
     // The clock loses its synchronisation as the call's share of the day is reserved, and the
     // share can't be given back at first.
     let refused = tokio_util::sync::CancellationToken::new();
-    let (signal, state) = (refused.clone(), s.c.state.clone());
-    on_write(
-        &s.c,
+    let (signal, clock) = (refused.clone(), s.c.state.clock.clone());
+    common::on_write(
+        &s.c.state.db,
         "CREATE TEMP TRIGGER reserved AFTER INSERT ON lookup_recheck_days BEGIN SELECT happened(); END;
          CREATE TEMP TRIGGER refuse_refund BEFORE UPDATE ON lookup_recheck_days
          WHEN NEW.count < OLD.count
          BEGIN SELECT happened(); SELECT RAISE(ABORT, 'transient refund failure'); END",
         move || {
-            if state.clock.synced() {
-                state.clock.pin(false);
+            if clock.synced() {
+                clock.pin(false);
             } else {
                 signal.cancel();
             }

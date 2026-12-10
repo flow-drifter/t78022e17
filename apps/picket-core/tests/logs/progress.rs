@@ -494,8 +494,8 @@ async fn an_idle_analysis_loop_waits() {
 async fn a_paused_analysis_loop_waits_with_work_ready() {
     let s = Setup::new(None).await;
     let st = s.c.state.clone();
-    // An increment in the outbox, so the turn's metrics flush writes metrics.db, and waits there
-    // for its held writer.
+    // An increment in the outbox, so the turn's metrics flush writes metrics.db, where the test
+    // holds it.
     let clock = st.clock.clone();
     st.db
         .write(move |c| {
@@ -510,22 +510,34 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
         })
         .await
         .unwrap();
-    let (go, held) = common::hold_db(&st.metrics_db).await;
-    let held = tokio::spawn(held);
+    let reached = tokio_util::sync::CancellationToken::new();
+    let signal = reached.clone();
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    common::on_write(
+        &st.metrics_db,
+        "CREATE TEMP TRIGGER hold_flush BEFORE INSERT ON outbox_applied BEGIN SELECT happened(); END",
+        move || {
+            signal.cancel();
+            held.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .ok();
+        },
+    )
+    .await;
     // More hours than one turn's batches (old hours, no partitions): the turn ends with work
     // ready, then flushes the metrics and stops there.
     let old = hour_start(&Timestamp::now()) - jiff::SignedDuration::from_hours(24 * 30);
     st.analysis
         .wake((0..40).map(|h| old - jiff::SignedDuration::from_hours(h)));
     st.analysis.set_paused(false);
-    common::wait::poll("the turn reaches its metrics flush", || async {
-        st.metrics_db.pending_writes() > 0
-    })
-    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), reached.cancelled())
+        .await
+        .expect("the turn reaches its metrics flush");
     let before = st.analysis.turns();
     st.analysis.set_paused(true);
-    go.send(()).unwrap();
-    held.await.unwrap();
+    drop(go);
     // The already-ready follow-up observes the pause and must then wait.
     settles(&st.analysis, before).await;
 }
