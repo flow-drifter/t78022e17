@@ -1,6 +1,7 @@
 # 0013 — A versioned AdGuard parity baseline and reproducible top-list runs
 
-Status: decided by the stream lead; built (#151).
+Status: decided by the stream lead; built (#151). The snapshot contract was simplified to immutable
+directories (#433).
 
 ## Context
 
@@ -44,6 +45,10 @@ rules). A corpus group checks it against the oracle.
   and a Go toolchain. A green PR would then depend on upstream feeds. The recorded tables and the
   corpus stay the CI gate. `.github/workflows/live-parity.yml` runs the live comparison daily
   instead, on a fresh snapshot (added by #442; PARITY.md §8).
+- **Prune, repair and lock a shared snapshot cache.** Built first (#174), then removed (#433). A
+  script that deletes or repairs snapshots needs locks against its readers and recovery from its own
+  interruptions. That took over 3,000 lines of shell and 12,000 of tests for a test input.
+  Directories that never change need none of it.
 - **A baseline file, snapshot manifests and an explicit live mode** (chosen).
 
 ## Decision
@@ -58,8 +63,12 @@ rules). A corpus group checks it against the oracle.
   every `cargo test` without Go, checking the baseline against `go.mod`, `main.go` and the table
   digests. A module update or a regenerated table can't land without a new baseline, and a new
   baseline comes only after its differences have been reviewed (PARITY.md §8).
-- **Snapshots.** `fetch-top-lists.sh` stages a complete snapshot and publishes it, by moving a
-  `current` link, only when every list arrived. Each snapshot has a `MANIFEST.tsv` with, per file:
+- **Snapshots.** `fetch-top-lists.sh` builds each snapshot in a work directory of its own. Only when
+  every list arrived and the result verifies does it move the directory to `snapshots/<id>` and point
+  the `current` link at it. A snapshot directory is immutable: the script never changes, repairs or
+  deletes one, so readers need no lock. Fetching the same bytes again keeps the directory that is
+  there; if that one is damaged, the fetch fails and asks for it to be deleted. Each snapshot has a
+  `MANIFEST.tsv` with, per file:
   - its size and SHA-256;
   - its source URL;
   - its upstream revision: a pinned commit for the GitHub-hosted lists, the list's own version or
@@ -67,15 +76,17 @@ rules). A corpus group checks it against the oracle.
 
   The snapshot id is derived from the file digests, so it names the bytes. `verify` checks a
   snapshot against its manifest. `reproduce` fetches a manifest's sources again and fails if any
-  bytes differ. The top-list test verifies the manifest and reports the snapshot id.
+  bytes differ. The top-list test resolves `current` once, checks the manifest, checks every list's
+  digest on the bytes it compares, and reports the snapshot id.
 - **Live mode.** `PICKET_PARITY_LIVE=1`, set by `tools/urlfilter-oracle/live-parity.sh`, turns
   every fallback into a failure:
   - no oracle;
   - an oracle whose `-version` isn't the baseline;
-  - no manifest, a missing list, or an altered file.
+  - no top-list snapshot.
 
-  Without live mode, the tests still fall back as before, but print "NO LIVE COMPARISON",
-  "UNVERIFIED" or "NOT COMPARED" in place of a quiet skip.
+  Without live mode, the tests still fall back as before, but print "NO LIVE COMPARISON" in place of
+  a quiet skip. A snapshot that is there but has a bad manifest, a missing list or an altered file
+  fails the test in either mode.
 - **AdGuard Home releases.** Each release is reviewed by diffing the three ported files against the
   baseline's release (PARITY.md §8). v1.0.0 was reviewed on 2026-11-29: those three files are
   unchanged apart from one comment, so the baseline moved from v0.107.80 to v1.0.0 with no code
@@ -91,4 +102,5 @@ rules). A corpus group checks it against the oracle.
 - Two lists, the AdGuard DNS filter and EasyList, come from hosts with no commit to pin. A
   manifest records their bytes and header revision, but `reproduce` can only report when they
   have moved on.
+- Old snapshots (about 30 MB each) stay in the cache until someone deletes them.
 - picket-rules gains a `sha2` dev-dependency (already a workspace dependency).

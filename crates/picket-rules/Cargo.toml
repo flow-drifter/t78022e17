@@ -26,7 +26,3 @@ thiserror.workspace = true
 picket-api = { workspace = true, features = ["testkit"] }
 # the parity baseline's table digests and the top-list snapshot manifest (PARITY.md §8)
 sha2.workspace = true
-
-[target.'cfg(unix)'.dev-dependencies]
-# descriptor-relative directory/file opens (`openat`/`statat`) for the top-list snapshot reader
-rustix.workspace = true
