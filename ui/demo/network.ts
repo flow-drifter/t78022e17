@@ -619,7 +619,9 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       return ok({
         edges: ids.map((id) => {
           const e = s.edges.find((x) => x.def.id === id);
-          return { edge: id, name: e?.def.name ?? null, ...listenerFit(draft, id, e ? interfacesOf(id, e.online, e.lastSeen ? iso(e.lastSeen) : null, now) : { state: "never", items: [] }, !!e, bindConflict(n.listeners, draft, id)?.id) };
+          const heard = e?.lastSeen ? iso(e.lastSeen) : null;
+          const inv = e ? interfacesOf(id, e.online, heard, now) : { state: "never", items: [] };
+          return { edge: id, name: e?.def.name ?? null, ...listenerFit(draft, id, inv, !!e, bindConflict(n.listeners, draft, id)?.id) };
         }),
       });
     }
