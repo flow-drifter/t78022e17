@@ -1509,6 +1509,10 @@ mod auto_ssd {
         assert_eq!(granted(&w), None, "units doesn't look for a drive");
         w.sys.st.borrow_mut().fail_mountinfo = false;
         assert_eq!(granted(&w), None);
+        // Nor when the edge, which can write its own data_dir, claims one was recorded.
+        std::fs::write(w.real(ID), "0123456789abcdef0123456789abcdef\n").unwrap();
+        assert_eq!(granted(&w), None);
+        std::fs::remove_file(w.real(ID)).unwrap();
 
         let rep = w.install("1.4.0", false).unwrap();
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);

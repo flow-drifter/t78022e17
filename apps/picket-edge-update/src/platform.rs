@@ -242,7 +242,7 @@ pub fn unmounted_ssd_mount_state(
 /// mount point from `mountinfo`, verifying the opened directory's mount ID matches that visible
 /// mount, its filesystem differs from `data_dir`'s, and neither the target nor the containing
 /// mount point overlaps root-owned directories or `data_dir`. With `auto`, the mount must also
-/// pass [`crate::hostinfo::auto_ssd_mount_usable`].
+/// pass [`crate::hostinfo::auto_ssd_mount_usable`] and hold the folder `install` made.
 pub fn resolve_ssd_mount(
     root: &Root,
     layout: &Layout,
@@ -336,7 +336,9 @@ pub fn resolve_ssd_mount(
                 return SsdMount::Forbidden;
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // picket-edge can write `ssd-id` itself, but only `install` can make this folder, so without
+        // it the drive isn't one `install` prepared.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !auto => {}
         Err(_) => return SsdMount::Forbidden,
     }
     SsdMount::Resolved(m.mount_point.clone())

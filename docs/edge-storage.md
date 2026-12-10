@@ -31,6 +31,7 @@ or a virtual one (`/dev/mmcblk*`, `/dev/mtdblock*`, `/dev/loop*`, `/dev/zram*`).
 - Only `install` looks for a drive, so run it again after adding one. An automatic update never
   picks up a new drive.
 - `picket-edge-update units` and the edge use `/srv/picket` only if `<data_dir>/ssd-id` exists.
+  `units` gives the edge write access to the drive only if it also holds the folder `install` made.
 - If `install` finds no usable drive and none is recorded, it says nothing and the edge runs
   without an SSD. Use `--ssd-dir` with a path for a drive that doesn't meet the rules above.
 - If a drive is recorded but missing, `install` warns and the edge reports `ssd_unavailable`. After
