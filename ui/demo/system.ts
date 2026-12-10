@@ -482,6 +482,30 @@ export function withRevisions(inner: Inner): Inner {
   };
 }
 
+/**
+ * Client entries (#266): an entry as read carries its revision, and a save sent with an older one
+ * (`base_revision`) is refused (`409 intent_changed`), nothing changed, as core refuses it.
+ */
+export function withClientRevisions(inner: Inner): Inner {
+  // The revision of what is stored, whatever revision a save sent back with the entry it read.
+  const revisionOf = (c: unknown) => hex(`client:${JSON.stringify({ ...(c as object), revision: undefined })}`, 32);
+  const revised = (c: unknown) => ({ ...(c as object), revision: revisionOf(c) });
+  return (s, method, rawPath, q, body, now) => {
+    const path = rawPath.replace(/\/$/, "") || "/";
+    const one = /^\/clients\/[^/]+$/.test(path) && path !== "/clients/order";
+    const base = q.get("base_revision");
+    if (method === "PUT" && one && base !== null) {
+      const cur = inner(s, "GET", path, new URLSearchParams(), undefined, now);
+      if (cur.status === 200 && revisionOf(cur.body) !== base) return refuse(409, "intent_changed", "this client changed since it was read: read it again and save on what it holds now");
+    }
+    const a = inner(s, method, rawPath, q, body, now);
+    if (method !== "GET" || a.status !== 200) return a;
+    if (one) return ok(revised(a.body));
+    if (path === "/clients") return ok({ ...(a.body as object), items: (a.body as { items: unknown[] }).items.map(revised) });
+    return a;
+  };
+}
+
 export function withSettingsVersion(inner: Inner): Inner {
   const versionOf = (view: Rec) => hex(`settings:${JSON.stringify([view.stored, view.settings])}`, 16);
   return (s, method, rawPath, q, body, now) => {
