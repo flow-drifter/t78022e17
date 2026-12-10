@@ -91,7 +91,7 @@ describe("a 401", () => {
 });
 
 describe("a check", () => {
-  it("covers what is asked before it is sent; what is asked after needs one more", async () => {
+  it("covers everything asked before it is sent", async () => {
     const change = held<undefined>();
     const changed = session.changeCookie(() => change.promise);
     const asked = [session.confirm(), session.confirm()];
@@ -99,14 +99,20 @@ describe("a check", () => {
     expect(checks).toHaveLength(0);
     change.resolve(undefined);
     await changed;
-    await tick();
+    await answer(0, { view: A });
+    expect(await Promise.all(asked)).toEqual(["ok", "ok"]);
     expect(checks).toHaveLength(1);
+  });
+
+  it("is followed by one more for what is asked after it was sent", async () => {
+    const asked = [session.confirm()];
+    await tick();
     asked.push(session.confirm(), session.confirm());
     await answer(0, { view: A });
     expect(checks).toHaveLength(2);
     await answer(1, { view: A });
+    expect(await Promise.all(asked)).toEqual(["ok", "ok", "ok"]);
     expect(checks).toHaveLength(2);
-    expect(await Promise.all(asked)).toEqual(["ok", "ok", "ok", "ok"]);
     void session.confirm();
     await tick();
     expect(checks).toHaveLength(3);
