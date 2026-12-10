@@ -216,7 +216,7 @@ export const PREVIOUS_BUILD = {
 /** What a failed build means for the bundle, from what it left (`previous`). */
 export function failedBuildEffect(previous: unknown): string {
   const left = typeof previous === "string" && Object.hasOwn(PREVIOUS_BUILD, previous) ? PREVIOUS_BUILD[previous as keyof typeof PREVIOUS_BUILD] : undefined;
-  return `${left ? `${left}. ` : ""}Newer feed content is not delivered.`;
+  return [left && `${left}.`, "Newer feed content is not delivered."].filter(Boolean).join(" ");
 }
 
 /** What a lookup provider's failure means for a query asked before answering (`FailMode`). */
