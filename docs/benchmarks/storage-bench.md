@@ -1,13 +1,14 @@
 # Feed storage layouts
 
 How core should store feed entries, their history and the compiler's key set, measured with
-[`tools/storage-bench`](../../tools/storage-bench/README.md). Its README describes the layouts,
-workloads, phases and limits. Decision record [0003](../decisions/0003-feed-storage.md) chose the
+`tools/storage-bench`. Decision record [0003](../decisions/0003-feed-storage.md) chose the
 `segments-z` layout from these results and has the other tables: bytes per entry, times per phase,
-memory, other writers, reads, interruption and the sensitivity runs.
+memory, other writers, reads, interruption and the sensitivity runs. The harness was retired once
+the decision was settled (#448).
 
-**Raw data.** Every run, the tables with ranges and the machine records are in git history at
-`15fde24e4ca3fa240399a6d4ca4b426e0e4cbd16`, under `tools/storage-bench/results/`.
+**Raw data.** The harness, every run, the tables with ranges and the machine records are in git
+history at `15fde24e4ca3fa240399a6d4ca4b426e0e4cbd16`, under `tools/storage-bench/`. Its README
+describes the layouts, workloads, phases and limits.
 
 ## Layout comparison
 

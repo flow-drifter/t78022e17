@@ -625,9 +625,9 @@ order comes from the store's external sorter.
 6. *A work file per build, emptied at start, removed at the build's end or cancel; two builds of
    different bundles never share one.* Done, as above (`scratch.rs` has the test).
 
-**The storage benchmark's `core` layout** (0003, Measured again after the build) is not built:
-it would take longer than this step had. The measurements above and the tests' counts stand in
-for it until then.
+**The storage benchmark's `core` layout** (0003, Measured again after the build) was not part of
+this step. It was built later (#213); its results are in
+[storage-bench.md](../benchmarks/storage-bench.md#cores-shipped-storage).
 
 ### 9. One publication as built
 

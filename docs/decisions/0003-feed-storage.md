@@ -6,7 +6,8 @@ limits of the evidence stated, the target design completed, and the build split 
 All five steps of "The build" are in: the seam (#161), Merge A (feeds on segments), Merge B (key
 sets, address runs, and the work tables in a work file per build) and the one publication.
 Record 0060 holds what was built where it differs from this text (§6 to §9); the code follows
-0060. Not built: the storage benchmark's `core` layout of "Measured again after the build".
+0060. The benchmark harness, `tools/storage-bench`, was retired once this decision was settled
+(#448). It is in git history at `15fde24e4ca3fa240399a6d4ca4b426e0e4cbd16`.
 
 ## Context
 
@@ -30,7 +31,8 @@ Whatever stores the entries has to keep what #149 lists as hard requirements:
 
 ## Options compared
 
-All six are implemented in `tools/storage-bench` behind one trait and run by one driver.
+All six were implemented in `tools/storage-bench` (retired, see Status) behind one trait and run
+by one driver.
 
 | name | option of the brief | what it is |
 |---|---|---|
@@ -50,8 +52,8 @@ both ("Raw downloads").
 
 ## Method
 
-The full method is in `tools/storage-bench/README.md`; the points that decide how far the
-numbers can be trusted:
+The full method is in `tools/storage-bench/README.md` in git history; the points that decide
+how far the numbers can be trusted:
 
 * **Same work, checked.** Every layout parses with `picket-rules` and compiles with
   `picket-bundle`. A comparison is printed only if all results of a workload have the same head
@@ -1207,8 +1209,10 @@ Changed, by what they do today:
 
 ### Measured again after the build
 
-`tools/storage-bench` gains a layout that drives core's store module, and these are measured
-on it, because the comparison could not or did not:
+`tools/storage-bench` gained a `core` layout that drives core's store module (#213). Its results
+are in the [summary](../benchmarks/storage-bench.md#cores-shipped-storage); the harness was
+retired afterwards (#448). The plan was to measure these on it, because the comparison could not
+or did not. The summary covers only part of the list:
 
 * bytes per entry and per key with the real record (last-seen, placement);
 * peak memory under preemption, and with the address fold at its cap;
