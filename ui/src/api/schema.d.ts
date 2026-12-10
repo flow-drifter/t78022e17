@@ -2076,7 +2076,7 @@ export interface paths {
         put?: never;
         /**
          * Create one of the profiles
-         * @description The body is the profile's intent, not its full definition: its managed fields plus the settings it sets explicitly. A setting left out inherits from the defaults and presets, and follows them when they change; a setting sent, even with the value it would inherit, is pinned at that value. To change a profile, send back `stored` from `GET /profiles/{id}/resolved` with your edits: sending back the definition `GET /profiles/{id}` returns pins every inherited setting.
+         * @description The body is the profile's intent, not its full definition: its managed fields plus the settings it sets explicitly. A setting left out inherits from the defaults and presets, and follows them when they change; a setting sent, even with the value it would inherit, is pinned at that value. To change a profile, send back `stored` from `GET /profiles/{id}/resolved` with your edits: sending back the definition `GET /profiles/{id}` returns pins every inherited setting. `block_response` and `ttl` are stored whole: a field left out of one is filled in when it is saved and pinned there.
          */
         post: operations["createProfiles"];
         delete?: never;
@@ -2096,7 +2096,7 @@ export interface paths {
         get: operations["getProfiles"];
         /**
          * Replace one of the profiles
-         * @description The body is the profile's intent, not its full definition: its managed fields plus the settings it sets explicitly. A setting left out inherits from the defaults and presets, and follows them when they change; a setting sent, even with the value it would inherit, is pinned at that value. To change a profile, send back `stored` from `GET /profiles/{id}/resolved` with your edits: sending back the definition `GET /profiles/{id}` returns pins every inherited setting.
+         * @description The body is the profile's intent, not its full definition: its managed fields plus the settings it sets explicitly. A setting left out inherits from the defaults and presets, and follows them when they change; a setting sent, even with the value it would inherit, is pinned at that value. To change a profile, send back `stored` from `GET /profiles/{id}/resolved` with your edits: sending back the definition `GET /profiles/{id}` returns pins every inherited setting. `block_response` and `ttl` are stored whole: a field left out of one is filled in when it is saved and pinned there.
          */
         put: operations["putProfiles"];
         post?: never;

@@ -334,14 +334,23 @@ fn camel(path: &str) -> String {
 }
 
 /// The description of a write that takes a profile's or edge's intent (#71, decision record
-/// 0220), for the entity at `/{path}`.
-fn intent_body(what: &str, path: &str) -> String {
+/// 0220), for the entity at `/{path}`. `whole` names the objects it stores whole.
+fn intent_body(what: &str, path: &str, whole: &[&str]) -> String {
+    let whole = if whole.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = whole.iter().map(|k| format!("`{k}`")).collect();
+        format!(
+            " {} are stored whole: a field left out of one is filled in when it is saved and pinned there.",
+            names.join(" and ")
+        )
+    };
     format!(
         "The body is the {what}'s intent, not its full definition: its managed fields plus the settings it sets explicitly. \
          A setting left out inherits from the defaults and presets, and follows them when they change; \
          a setting sent, even with the value it would inherit, is pinned at that value. \
          To change a {what}, send back `stored` from `GET /{path}/{{id}}/resolved` with your edits: \
-         sending back the definition `GET /{path}/{{id}}` returns pins every inherited setting."
+         sending back the definition `GET /{path}/{{id}}` returns pins every inherited setting.{whole}"
     )
 }
 
@@ -360,7 +369,13 @@ fn entity_routes(r: EntityRoute) -> Routes {
     )
     .body_with(r.schema)
     .ok::<Outcome>();
-    let intent = (kind == EntityKind::Profile).then(|| intent_body("profile", r.path));
+    let intent = (kind == EntityKind::Profile).then(|| {
+        let whole: Vec<&str> = crate::config::profile_live::LEAVES
+            .iter()
+            .map(|(k, _)| *k)
+            .collect();
+        intent_body("profile", r.path, &whole)
+    });
     let mut create = Op::post(
         &base,
         format!("create{camel}"),
@@ -1994,7 +2009,7 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::post("/edges", "addEdge", "Add an edge by name and key", "edges")
-                .description(intent_body("edge", "edges"))
+                .description(intent_body("edge", "edges", &[]))
                 .body::<EdgeDef>()
                 .ok::<Outcome>()
                 .status("201"),
@@ -2028,7 +2043,7 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::put("/edges/{id}", "putEdge", "Replace an edge's settings (or key)", "edges")
-                .description(intent_body("edge", "edges"))
+                .description(intent_body("edge", "edges", &[]))
                 .query::<IntentSaveQuery>()
                 .err("409", "`intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed.")
                 .body::<EdgeDef>()
