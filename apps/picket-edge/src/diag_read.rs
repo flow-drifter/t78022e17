@@ -37,6 +37,7 @@ const CHUNK: u64 = 64 << 10;
 /// A line as written, without the file's time stamp: its source, severity and text. Relayed
 /// lines start with their sender's name ([`picket_api::diag_relay`]), the service's panics with
 /// `picket-edge: `; then comes `tracing`'s level, right-aligned, unless the sender writes none.
+/// Outside journald `tracing` puts its own time before the level: it's skipped.
 fn parse(raw: &str) -> (Source, Severity, &str) {
     let (source, rest) = if let Some(r) = raw.strip_prefix("picket-edge-helper: ") {
         (Source::Helper, r)
@@ -44,6 +45,14 @@ fn parse(raw: &str) -> (Source, Severity, &str) {
         (Source::Updater, r)
     } else {
         (Source::Edge, raw.strip_prefix("picket-edge: ").unwrap_or(raw))
+    };
+    let rest = match rest.split_once(' ') {
+        Some((t, after))
+            if t.starts_with(|c: char| c.is_ascii_digit()) && picket_api::time::parse(t).is_ok() =>
+        {
+            after
+        }
+        _ => rest,
     };
     let levels = [
         ("ERROR ", Severity::Error),
@@ -135,6 +144,8 @@ pub static BUFFER: LazyLock<Buffer> = LazyLock::new(|| Buffer::new(BUFFER_BYTES)
 /// The buffer's lines a page may use, newest first, with what the page needs to know of it.
 struct Snapshot {
     lines: Vec<(u64, Timestamp, Severity, String)>,
+    /// The bound the lines are older than: never past the newest line held then.
+    bound: u64,
     /// The oldest sequence number held, if any line is.
     oldest: Option<u64>,
     dropped: bool,
@@ -175,6 +186,8 @@ impl Buffer {
     /// is one, to tell whether more are left: no more can go in a page.
     fn older(&self, bound: u64, filter: &Filter, limit: usize) -> Snapshot {
         let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        // Lines that come after this page aren't older than its cursor.
+        let bound = bound.min(ring.seq.saturating_add(1));
         let lines = ring
             .lines
             .iter()
@@ -190,6 +203,7 @@ impl Buffer {
             .collect();
         Snapshot {
             lines,
+            bound,
             oldest: ring.lines.front().map(|h| h.seq),
             dropped: ring.dropped,
         }
@@ -285,14 +299,20 @@ fn open(dir: &Path, id: FileId) -> Option<File> {
                 .into_iter()
                 .map(|(_, p, _)| p),
         );
-        let path = names
+        // Missed, or gone before it opened: a rotation may have renamed it meanwhile.
+        let Some(path) = names
             .into_iter()
-            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| FileId::of(&m) == id))?;
-        let f = OpenOptions::new()
+            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| FileId::of(&m) == id))
+        else {
+            continue;
+        };
+        let Ok(f) = OpenOptions::new()
             .read(true)
             .custom_flags(fsutil::o_nofollow())
             .open(path)
-            .ok()?;
+        else {
+            continue;
+        };
         if f.metadata().is_ok_and(|m| m.is_file() && FileId::of(&m) == id) {
             return Some(f);
         }
@@ -336,6 +356,8 @@ struct Files<'a> {
     /// The next matching line, read but not yet taken.
     pending: Option<Rec>,
     budget: u64,
+    /// Where the page started in the files.
+    started: FilePos,
 }
 
 impl<'a> Files<'a> {
@@ -350,6 +372,7 @@ impl<'a> Files<'a> {
             pos: FilePos::Done,
             pending: None,
             budget,
+            started: FilePos::Done,
         };
         let Some(dir) = files.dir else {
             return (files, false);
@@ -368,6 +391,7 @@ impl<'a> Files<'a> {
                     files.file = Some((f, id));
                     files.buf_start = off;
                     files.pos = FilePos::At(id, off);
+                    files.started = files.pos;
                 }
                 None => removed = off.is_some(),
             }
@@ -380,6 +404,18 @@ impl<'a> Files<'a> {
         match &self.pending {
             Some(r) => FilePos::At(r.id, r.end),
             None => self.pos,
+        }
+    }
+
+    /// After the page ran out of [`SCAN_BYTES`]: when it found no line start at all (one line
+    /// longer than that), the next page goes on from where this one's reading stopped, so paging
+    /// moves on; that line is shown only from there back.
+    fn move_past_long_line(&mut self) {
+        if self.pending.is_none()
+            && self.pos == self.started
+            && let Some((_, id)) = &self.file
+        {
+            self.pos = FilePos::At(*id, self.buf_start);
         }
     }
 
@@ -466,7 +502,7 @@ impl<'a> Files<'a> {
                 at,
                 source,
                 severity,
-                text: crate::diag::truncate(text, MAX_LINE),
+                text: text.to_owned(),
             };
             self.buf.truncate(p);
             self.unscanned = p;
@@ -538,9 +574,10 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
 
     let mut held = snap.lines.into_iter().peekable();
     let (mut items, mut bytes, mut more) = (Vec::new(), 0usize, false);
-    let mut mem = bound;
+    let mut mem = snap.bound;
     loop {
         let Ok(next_file) = files.peek(&filter) else {
+            files.move_past_long_line();
             more = true;
             break;
         };
@@ -555,7 +592,9 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
             next_file.map_or(0, |r| r.text.len())
         } else {
             held.peek().map_or(0, |(_, _, _, t)| t.len())
-        } + LINE_OVERHEAD;
+        }
+        .min(MAX_LINE)
+            + LINE_OVERHEAD;
         if items.len() >= limit || (!items.is_empty() && bytes + cost > PAGE_BYTES) {
             more = true;
             break;
@@ -567,7 +606,7 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
                 id: format!("f{}.{}.{}", r.id.dev, r.id.ino, r.start),
                 at: r.at,
                 severity: r.severity,
-                text: r.text,
+                text: crate::diag::truncate(&r.text, MAX_LINE),
             }
         } else {
             let Some((seq, at, severity, text)) = held.next() else {
@@ -667,6 +706,11 @@ mod tests {
                 Severity::Error,
                 "thread 'main' panicked at src/x.rs:1:1:\nboom"
             )
+        );
+        // Outside journald, `tracing`'s own time comes first.
+        assert_eq!(
+            parse("2026-12-10T10:00:00.000001Z  WARN late"),
+            (Source::Edge, Severity::Warn, "late")
         );
         // A word that only starts like a level isn't one.
         assert_eq!(
@@ -880,6 +924,65 @@ mod tests {
         };
         assert_eq!(found, "the one");
         assert!(pages > 2, "{pages}");
+    }
+
+    #[test]
+    fn a_line_longer_than_the_budget_doesnt_stop_paging() {
+        let d = log_dir();
+        let dir = d.path();
+        append(&dir.join(FILE), &[(1, " INFO before")]);
+        let long = format!(" INFO {}", "x".repeat(200 << 10));
+        append(&dir.join(FILE), &[(2, long.as_str())]);
+        let b = Buffer::new(BUFFER_BYTES);
+        let mut cursor = None;
+        let mut texts_seen = Vec::new();
+        for _ in 0..20 {
+            let p = page_from(&b, Some(dir), &q(Source::Edge, 10, cursor.as_deref()), 64 << 10).unwrap();
+            texts_seen.extend(p.items.iter().map(|l| l.text.clone()));
+            match p.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(
+            texts_seen.last().map(String::as_str),
+            Some("before"),
+            "{}",
+            texts_seen.len()
+        );
+    }
+
+    #[test]
+    fn a_text_filter_sees_the_whole_line_and_later_buffered_lines_stay_out() {
+        let d = log_dir();
+        let dir = d.path();
+        let long = format!(" INFO {}NEEDLE", "x".repeat(MAX_LINE + 10));
+        append(&dir.join(FILE), &[(3, long.as_str())]);
+        let b = Buffer::new(BUFFER_BYTES);
+        let needle = Query {
+            text: Some("needle".into()),
+            ..q(Source::Edge, 10, None)
+        };
+        let p = page_from(&b, Some(dir), &needle, SCAN_BYTES).unwrap();
+        assert_eq!(p.items.len(), 1);
+        assert!(p.items[0].text.len() <= MAX_LINE);
+
+        // A buffered line written after the first page isn't older than its cursor.
+        b.push(ts("2026-12-10T10:00:01Z"), b" INFO older");
+        append(&dir.join(FILE), &[(4, " INFO newer")]);
+        let p = page_from(&b, Some(dir), &q(Source::Edge, 1, None), SCAN_BYTES).unwrap();
+        assert_eq!(texts(&p), ["newer"]);
+        b.push(ts("2026-12-10T10:00:09Z"), b" INFO later");
+        let p = page_from(
+            &b,
+            Some(dir),
+            &q(Source::Edge, 10, p.next_cursor.as_deref()),
+            SCAN_BYTES,
+        )
+        .unwrap();
+        assert_eq!(p.items.len(), 2);
+        assert_eq!(p.items[1].text, "older");
+        assert!(texts(&p).iter().all(|t| *t != "later"), "{:?}", texts(&p));
     }
 
     #[test]
