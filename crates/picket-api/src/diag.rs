@@ -99,3 +99,30 @@ pub struct Page {
     /// Lines are missing, and why; `None` when none are known to be.
     pub gap: Option<Gap>,
 }
+
+/// core → edge (session `diag_request`): one page, answered by a [`Reply`] with the same `id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Request {
+    pub id: u64,
+    pub query: Query,
+}
+
+/// Why an edge gave no page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyError {
+    /// The cursor isn't one the edge gave.
+    BadCursor,
+    /// The edge is still reading the page asked for before.
+    Busy,
+}
+
+/// edge → core (session `diag_reply`): the page a [`Request`] asked for, or why there is none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reply {
+    pub id: u64,
+    pub page: Option<Page>,
+    pub error: Option<ReplyError>,
+}

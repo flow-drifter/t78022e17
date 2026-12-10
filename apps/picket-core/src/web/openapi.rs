@@ -1493,6 +1493,7 @@ mod tooltip_tests {
             "/dnssec/queue" | "/dnssec/results" => crate::dnssec::api::MAX_LIST,
             "/devices" => crate::logs::api::DEVICES_MAX,
             "/diagnostics/core" => crate::diag::PAGE_RECORDS,
+            "/diagnostics/edges/{id}" => picket_api::diag::PAGE_RECORDS,
             _ => crate::web::api::MAX_LIMIT,
         }
     }

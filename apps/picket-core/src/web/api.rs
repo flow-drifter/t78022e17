@@ -2278,6 +2278,15 @@ pub fn routes() -> Routes {
             super::diagnostics::core,
         )
         .route(
+            Op::get("/diagnostics/edges/{id}", "getEdgeDiagnostics", "One page of a connected edge's diagnostic lines, newest first, read from the edge", "system")
+                .query::<super::diagnostics::EdgeDiagQuery>()
+                .err("404", "`not_found`: no such edge.")
+                .err("503", "`offline`: the edge isn't connected, or its session ended before it answered. `busy`: diagnostics are being read from this edge or others already.")
+                .err("504", "`timed_out`: the edge didn't answer in time.")
+                .ok::<super::diagnostics::EdgeDiagPage>(),
+            super::diagnostics::edge,
+        )
+        .route(
             Op::get("/diagnostics/core/export", "exportCoreDiagnostics", "Core's diagnostic lines from the last 72 hours as a text file of at most 10 MiB, oldest first", "system")
                 .query::<super::diagnostics::DiagExportQuery>()
                 .ok_raw(&["text/plain"], super::diagnostics::export_schema),

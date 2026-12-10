@@ -113,6 +113,32 @@ impl From<tracing::Level> for Severity {
     }
 }
 
+/// The edges' severities are core's (#418).
+impl From<picket_api::diag::Severity> for Severity {
+    fn from(s: picket_api::diag::Severity) -> Self {
+        use picket_api::diag::Severity as S;
+        match s {
+            S::Error => Self::Error,
+            S::Warn => Self::Warn,
+            S::Info => Self::Info,
+            S::Debug => Self::Debug,
+            S::Trace => Self::Trace,
+        }
+    }
+}
+
+impl From<Severity> for picket_api::diag::Severity {
+    fn from(s: Severity) -> Self {
+        match s {
+            Severity::Error => Self::Error,
+            Severity::Warn => Self::Warn,
+            Severity::Info => Self::Info,
+            Severity::Debug => Self::Debug,
+            Severity::Trace => Self::Trace,
+        }
+    }
+}
+
 /// One line in the buffer.
 #[derive(Clone, Debug)]
 struct Record {
