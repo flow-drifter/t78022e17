@@ -1318,7 +1318,7 @@
  {
   "kind": "bundle_build_failed",
   "title": "Bundle build failed",
-  "description": "A bundle failed to build; edges keep its last good version.",
+  "description": "A bundle failed to build; its previous build, if any, is retained.",
   "area": "health",
   "type": "operational",
   "delay": {

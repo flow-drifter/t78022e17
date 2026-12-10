@@ -172,15 +172,32 @@ pub fn claim_row(tx: &Transaction<'_>, bundle: &str, incarnation: i64) -> rusqli
     Ok(())
 }
 
-/// What a failed build left of the bundle's earlier builds, for the alert's wording.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a failed build leaves of the bundle's earlier builds (`bundle_build_failed`'s
+/// `previous`, and the bundle's status). Core keeps no publication history: `version` says a
+/// built head is retained, not that any edge runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum Previous {
-    /// A version edges keep.
+    /// A built head is retained.
     Version,
-    /// An earlier build of a bundle that publishes no edge version.
+    /// An earlier build of a bundle that has no edge version.
     Build,
     /// Nothing: no build of the bundle succeeded yet.
     None,
+}
+
+impl BuildRow {
+    /// What a failure of the bundle's next build would leave: the row keeps the last
+    /// successful build's head and time through a failure.
+    pub fn previous(&self) -> Previous {
+        if self.head_id.is_some() {
+            Previous::Version
+        } else if self.built_at.is_some() {
+            Previous::Build
+        } else {
+            Previous::None
+        }
+    }
 }
 
 /// Records a failed build of the bundle defined as `bundle` now, one more attempt: the previous
@@ -201,11 +218,7 @@ pub fn record_failure(
         return Ok(None);
     }
     claim_row(tx, bundle, inc)?;
-    let previous = match build_row(tx, bundle)? {
-        Some(r) if r.head_id.is_some() => Previous::Version,
-        Some(r) if r.built_at.is_some() => Previous::Build,
-        _ => Previous::None,
-    };
+    let previous = build_row(tx, bundle)?.map_or(Previous::None, |r| r.previous());
     tx.execute(
         "INSERT INTO bundle_builds(bundle_id, incarnation, attempt, status, error, failed_at)
          VALUES (?1, ?2, 1, 'failed', ?3, ?4)

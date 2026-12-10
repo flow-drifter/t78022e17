@@ -91,7 +91,7 @@ describe("Build now follows a build whose events come before its request's answe
     await user.click(buildNow);
     const progress = await screen.findByLabelText("Build progress", undefined, T);
     expect(await within(progress).findByText(/^Failed/, undefined, T)).toBeInTheDocument();
-    expect(progress).toHaveTextContent(/the reason is under Delivery to edges/);
+    expect(progress).toHaveTextContent(/Failed\. The reason is under Delivery to edges/);
   }, 20000);
 
   it("doesn't take an end report as the build's end while the bundle still reads as building", async () => {

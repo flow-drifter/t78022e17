@@ -3473,6 +3473,13 @@ export interface components {
              * @description Open guardrail and build alerts of the bundle.
              */
             open_alerts: number;
+            /**
+             * @description What a failed build leaves (with `status` `failed`: what the last one left): `version`, a
+             *     built head is retained; `build`, an earlier build without an edge version; `none`, no
+             *     build has succeeded yet. Core keeps no publication history, so `version` does not say
+             *     that edges run it.
+             */
+            previous: components["schemas"]["Previous"];
             purpose: string;
             /** @description The Suricata rules file's URL path, when the bundle has `suricata` feeds. */
             rules_file?: string | null;
@@ -3578,6 +3585,13 @@ export interface components {
              * @description Open guardrail and build alerts of the bundle.
              */
             open_alerts: number;
+            /**
+             * @description What a failed build leaves (with `status` `failed`: what the last one left): `version`, a
+             *     built head is retained; `build`, an earlier build without an edge version; `none`, no
+             *     build has succeeded yet. Core keeps no publication history, so `version` does not say
+             *     that edges run it.
+             */
+            previous: components["schemas"]["Previous"];
             purpose: string;
             /** @description The Suricata rules file's URL path, when the bundle has `suricata` feeds. */
             rules_file?: string | null;
@@ -7780,6 +7794,12 @@ export interface components {
         };
         /** @enum {string} */
         PreviewStage: "query" | "cname" | "answer_ip" | "provider_scope";
+        /**
+         * @description What a failed build leaves of the bundle's earlier builds (`bundle_build_failed`'s
+         *     `previous`, and the bundle's status). Core keeps no publication history: `version` says a
+         *     built head is retained, not that any edge runs it.
+         */
+        Previous: "version" | "build" | "none";
         /** @description What a private-range PTR query that none of the profile's forward zones covers gets. */
         PrivateReverse: "nxdomain" | "upstream";
         /** @description Why a listener doesn't fit an edge. */

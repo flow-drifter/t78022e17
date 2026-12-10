@@ -4,7 +4,7 @@ import { useConfigIssues, useEdges, useOpenAlerts, usePendingEdges, useSecrets, 
 import type { Alert, Issue, PendingEdge, SecretView } from "@/api/types";
 import type { AttentionItem } from "@/components/patterns/attention";
 import { useNow } from "@/components/patterns/time";
-import type { AlertArea } from "@/lib/terms";
+import { failedBuildEffect, type AlertArea } from "@/lib/terms";
 import { useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import { areaOfAlert } from "@/features/alerts/kinds";
@@ -38,7 +38,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
     effect: "This feed's stored entries were damaged on disk and were built again. How many entries could be read back is in the feed's update history.",
     next: "The bundles that use the feed are built again in full.",
   },
-  bundle_build_failed: { effect: "Edges keep the last published version of this bundle. Newer feed content is not delivered.", next: "The build is tried again when its feeds change." },
+  bundle_build_failed: { effect: "Newer feed content is not delivered.", next: "The build is tried again when its feeds change." },
   bundle_over_budget: { effect: "Part of a configuration does not fit an edge's memory budget, so that edge keeps what it runs until it fits." },
   bundle_cold_share: { effect: "Many blocks of this bundle come from disk, which is slower than memory." },
   broad_block: { effect: "A rule in this bundle blocks a very broad set of names." },
@@ -155,9 +155,11 @@ function skippedCount(a: Alert): number | null {
 
 /**
  * What an alert of this kind means for protection, and what Picket does next by itself: the same
- * words in the attention list and on the alert's own page (features/alerts).
+ * words in the attention list and on the alert's own page (features/alerts). A failed build says
+ * what it left, from the alert's `previous`.
  */
-export function alertEffect(kind: string, area: AlertArea = "health"): { effect: string; next?: string } {
+export function alertEffect(kind: string, area: AlertArea = "health", details?: unknown): { effect: string; next?: string } {
+  if (kind === "bundle_build_failed") return { ...EFFECT[kind], effect: failedBuildEffect((details as { previous?: unknown } | undefined)?.previous) };
   // A kind without words of its own (one core added since) gets its area's sentence; the area
   // is the alert's own (`Alert.area`).
   return EFFECT[kind] ?? { effect: AREA_EFFECT[area] };
@@ -259,7 +261,7 @@ export function attentionFromAlerts(alerts: Alert[]): AttentionItem[] {
     const area = areaOfAlert(a);
     const grouped = isNewFeed(a);
     const skipped = a.kind === "feed_added" && !a.feed;
-    const e = skipped ? SKIPPED_PAST_CAP : alertEffect(a.kind, area);
+    const e = skipped ? SKIPPED_PAST_CAP : alertEffect(a.kind, area, a.details);
     const files = skipped ? skippedCount(a) : null;
     const alertId = String(a.id);
     items.push({
