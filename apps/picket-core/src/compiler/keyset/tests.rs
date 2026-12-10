@@ -100,22 +100,27 @@ fn split(dir: &ShardDir, at: usize, next: &mut u32) -> (ShardDir, Option<u32>) {
     (ShardDir::new(entries).unwrap(), Some(e.shard))
 }
 
+/// Limits that have a few keys spill.
+fn small(bytes: usize, ip_runs: usize) -> SpillLimits {
+    SpillLimits {
+        changed_bytes: bytes,
+        ops_bytes: bytes,
+        ip_runs,
+    }
+}
+
 impl World {
     fn new(seed: u64) -> World {
-        Self::with_limits(seed, None)
+        Self::with_limits(seed, SpillLimits::default())
     }
 
-    fn with_limits(seed: u64, limits: Option<(usize, usize)>) -> World {
+    fn with_limits(seed: u64, limits: SpillLimits) -> World {
         let mem = MemFs::new();
         mem.create_dir_all(Path::new("/d/staging")).unwrap();
         let fs: FsRef = Arc::new(mem.clone());
         let tmp = tempfile::tempdir().unwrap();
-        let keys = match limits {
-            Some((changed, ops)) => {
-                Keys::with_test_limits(KeyRegistry::new(fs, Path::new("/d")), tmp.path(), changed, ops)
-            }
-            None => Keys::new(KeyRegistry::new(fs, Path::new("/d")), tmp.path()),
-        };
+        let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), tmp.path());
+        keys.set_spill_limits(limits);
         let mut universe = Vec::new();
         for a in 0..12 {
             universe.push(format!("com.ex{a}"));
@@ -729,7 +734,7 @@ fn a_routine_build_walks_the_head_a_bounded_number_of_times() {
 #[test]
 fn the_files_read_what_the_tables_read_when_scratch_spills() {
     for seed in [17u64, 4242] {
-        let mut w = World::with_limits(seed, Some((512, 512)));
+        let mut w = World::with_limits(seed, small(512, SpillLimits::default().ip_runs));
         // Split hot into ≥ 3 shards so `prefetch_bases` exercises compressed `BaseSpools`.
         for i in 0..25 {
             let kind = match i {
@@ -763,7 +768,8 @@ fn ancestor_window_matches_oracle_across_hyphen_and_chunk_boundaries() {
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem.clone());
     let tmp = tempfile::tempdir().unwrap();
-    let keys = Keys::with_test_limits(KeyRegistry::new(fs, Path::new("/d")), tmp.path(), 256, 256);
+    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), tmp.path());
+    keys.set_spill_limits(small(256, SpillLimits::default().ip_runs));
     let mut oracle_conn = sql::oracle_db();
     let mut core = crate::store::control::tests::db();
     let seed = bundle_hash_seed(B);
@@ -906,7 +912,8 @@ fn op_upserts_release_changed_cold_drop_and_ip_spills_match_oracle() {
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem.clone());
     let tmp = tempfile::tempdir().unwrap();
-    let keys = Keys::with_test_limits(KeyRegistry::new(fs, Path::new("/d")), tmp.path(), 256, 256);
+    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), tmp.path());
+    keys.set_spill_limits(small(256, SpillLimits::default().ip_runs));
     let mut oracle_conn = sql::oracle_db();
     let mut core = crate::store::control::tests::db();
     let seed = bundle_hash_seed(B);
@@ -1112,8 +1119,8 @@ fn tiered_compaction_scan_counts_and_safety_guards() {
     let work_dir = tempfile::tempdir().unwrap();
     let mut core = crate::store::control::tests::db();
     let reg = KeyRegistry::new(fs, Path::new("/d"));
-    let keys = Keys::with_test_limits(reg.clone(), work_dir.path(), 512, 512);
-    keys.set_ip_runs_limit(16);
+    let keys = Keys::new(reg.clone(), work_dir.path());
+    keys.set_spill_limits(small(512, 16));
     let seed = bundle_hash_seed(B);
 
     // 1. Tiered compaction write amplification stays sub-quadratic across 32 distinct flushes,
@@ -1352,8 +1359,8 @@ fn stage3_fresh_dup_after_flush_verify_and_rich_overflow() {
     let work_dir = tempfile::tempdir().unwrap();
     let mut core = crate::store::control::tests::db();
     let reg = KeyRegistry::new(fs, Path::new("/d"));
-    let keys = Keys::with_test_limits(reg.clone(), work_dir.path(), 512, 512);
-    keys.set_ip_runs_limit(8);
+    let keys = Keys::new(reg.clone(), work_dir.path());
+    keys.set_spill_limits(small(512, 8));
     let seed = bundle_hash_seed(B);
     let dir = ShardDir::single(0);
 
@@ -1547,7 +1554,8 @@ fn spilled_runs_bound_resident_filter_memory() {
     let work_dir = tempfile::tempdir().unwrap();
     let core = crate::store::control::tests::db();
     let reg = KeyRegistry::new(fs, Path::new("/d"));
-    let keys = Keys::with_test_limits(reg, work_dir.path(), 256, 256);
+    let keys = Keys::new(reg, work_dir.path());
+    keys.set_spill_limits(small(256, SpillLimits::default().ip_runs));
     let seed = bundle_hash_seed(B);
 
     // 1. Strictly sorted changed keys across spilled runs never load a single Bloom filter.

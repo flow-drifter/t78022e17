@@ -42,12 +42,26 @@ use crate::store::{StoreError, corrupt};
 /// so start-up cleanup removes all of them uniformly.
 pub(crate) const PREFIX: &str = "keyset-scratch";
 
-/// In-memory budget for changed keys before spilling to a compressed `KvFile`.
-pub(crate) const DEFAULT_CHANGED_MEM_BYTES: usize = 8 << 20;
-/// In-memory budget for incremental/full ops before spilling to a compressed `KvFile`.
-pub(crate) const DEFAULT_OPS_MEM_BYTES: usize = 2 << 20;
-/// In-memory budget (in runs) for staged IP runs before spilling a shard to a compressed spool.
-pub(crate) const DEFAULT_IP_RUNS_MEM_LIMIT: usize = 65_536;
+/// What a build keeps in memory of each kind before it spills to compressed files.
+#[derive(Clone, Copy, Debug)]
+pub struct SpillLimits {
+    /// Bytes of changed keys.
+    pub changed_bytes: usize,
+    /// Bytes of incremental and full ops.
+    pub ops_bytes: usize,
+    /// Staged IP runs, before a shard is spilled.
+    pub ip_runs: usize,
+}
+
+impl Default for SpillLimits {
+    fn default() -> Self {
+        Self {
+            changed_bytes: 8 << 20,
+            ops_bytes: 2 << 20,
+            ip_runs: 65_536,
+        }
+    }
+}
 /// Minimum equal-tier tail length before contiguous size-tiered compaction merges runs.
 const TIER_MERGE_MIN: usize = 4;
 /// Hard ceiling on unmerged runs; irregular sizes above this merge their smallest adjacent pair.
@@ -2573,26 +2587,12 @@ impl std::fmt::Debug for BuildWork {
 }
 
 impl BuildWork {
-    pub(crate) fn new(bundle: &str, fs: FsRef, staging: PathBuf, work_dir: PathBuf) -> BuildWork {
-        Self::with_limits(
-            bundle,
-            fs,
-            staging,
-            work_dir,
-            DEFAULT_CHANGED_MEM_BYTES,
-            DEFAULT_OPS_MEM_BYTES,
-            DEFAULT_IP_RUNS_MEM_LIMIT,
-        )
-    }
-
-    pub(crate) fn with_limits(
+    pub(crate) fn new(
         bundle: &str,
         fs: FsRef,
         staging: PathBuf,
         work_dir: PathBuf,
-        changed_limit: usize,
-        ops_limit: usize,
-        ip_runs_limit: usize,
+        limits: SpillLimits,
     ) -> BuildWork {
         let seed = bundle_hash_seed(bundle);
         BuildWork {
@@ -2600,11 +2600,11 @@ impl BuildWork {
             staging,
             work_dir,
             inner: Mutex::new(WorkInner {
-                changed: ChangedKeys::new(changed_limit),
+                changed: ChangedKeys::new(limits.changed_bytes),
                 fresh: FreshStage::new(seed),
-                ops: OpStage::new(ops_limit),
+                ops: OpStage::new(limits.ops_bytes),
                 bases: BaseSpools::default(),
-                ip_runs: IpRunsStage::new(ip_runs_limit),
+                ip_runs: IpRunsStage::new(limits.ip_runs),
                 sql: None,
             }),
         }

@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use picket_core::clock::ManualTime;
 use picket_core::compiler::BuildEvent;
-use picket_core::compiler::keyset::{HeadRow, KeySet};
+use picket_core::compiler::keyset::{HeadRow, KeySet, SpillLimits};
 use picket_core::feeds::testkit;
 use picket_core::retention::RetentionHook;
 use picket_core::scheduler::Step;
@@ -821,7 +821,11 @@ async fn a_full_build_of_a_damaged_key_set_interrupted_anywhere_is_whole_or_abse
 async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
     let base = bundle_baseline().await;
     let s = build_prepared(&base, Build::Routine).await;
-    s.c.state.keys.set_test_limits(512, 512);
+    s.c.state.keys.set_spill_limits(SpillLimits {
+        changed_bytes: 512,
+        ops_bytes: 512,
+        ..Default::default()
+    });
     let before = key_seen(&s).await;
 
     // 1. Tight quota derived from MemFs's live+open-handle allocation accounting forces ENOSPC
