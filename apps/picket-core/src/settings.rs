@@ -653,6 +653,17 @@ impl Snapshot {
         blake3::hash(&bytes).to_hex()[..16].to_string()
     }
 
+    /// What the config-change journal compares (#373): every key's effective value, and the
+    /// stored keys' names under `stored`, so pinning a key at its default or unpinning it shows
+    /// although no value changes. No key of [`KEYS`] is named `stored`.
+    pub fn journal_value(&self) -> Value {
+        let mut v = serde_json::to_value(flat(&self.settings)).unwrap_or_default();
+        if let Value::Object(m) = &mut v {
+            m.insert("stored".into(), serde_json::json!(self.stored));
+        }
+        v
+    }
+
     /// [`apply_patch`] on this snapshot: the one after the patch, and the rows to write.
     pub fn patched(&self, patch: &Value, allow_read_only: bool) -> Result<(Self, Vec<RowChange>)> {
         let (settings, rows) = apply_patch(&self.settings, patch, allow_read_only)?;
