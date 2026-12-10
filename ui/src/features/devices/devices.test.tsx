@@ -11,6 +11,7 @@ import { renderApp } from "@/test/render";
 import { protectionAnswer } from "@/test/devices";
 import { W5 } from "@/test/core-w5";
 import { clearFollows, startFollow, useFollow } from "@/features/rollout/follow";
+import { qk } from "@/api/queries";
 
 const T = { timeout: 8000 };
 // A followed change is kept across pages: not across tests.
@@ -41,6 +42,8 @@ const STATUS = fx[`/edges/${EDGE}/status`] as unknown as Rec & { named: Rec[] };
  * A core with two client entries: `tablet` (by MAC, profile p1) and `lan` (one address, no
  * profile). Each entry's `revision` moves on every write, and a save sent with an older
  * `base_revision` is refused as core refuses it (#266). `edit` is another writer's save.
+ * Each configuration write moves the configuration revision on and publishes the edge's new
+ * configuration (`publish`, which answers the write's `effects`); `serve` has the edge apply it.
  */
 function core(extra: Route[] = []) {
   let writes = 0;
@@ -49,7 +52,16 @@ function core(extra: Route[] = []) {
     revised({ name: "tablet", macs: ["02:11:22:33:44:55"], source_ips: [], profile: "p1", tags: ["kids"], position: 0 }),
     revised({ name: "lan", macs: [], source_ips: ["192.0.2.12/32"], profile: null, tags: [], position: 1 }),
   ];
+  let revision = 1;
   let config = "config-1";
+  let active = false;
+  const publish = () => {
+    revision += 1;
+    config = `config-${revision}`;
+    active = false;
+    return { builds: [], edges: [EDGE], edge_configs: { [EDGE]: config }, blocked: {}, revision, none: false };
+  };
+  const serve = () => (active = true);
   const page = (items: unknown[]) => ({ items, next_cursor: null });
   const edit = (name: string, change: Rec) => {
     clients = clients.map((x) => (x.name === name ? revised({ ...x, ...change }) : x));
@@ -67,8 +79,7 @@ function core(extra: Route[] = []) {
         if (base !== null && base !== clients.find((x) => x.name === name)?.revision) return reply(409, { error: { code: "intent_changed", message: "this client changed since its settings were read" } });
         const entity = revised(c.body as Rec);
         clients = clients.map((x) => (x.name === name ? entity : x));
-        config = "config-2";
-        return { id: entity.name, entity, warnings: [] };
+        return { id: entity.name, entity, warnings: [], effects: publish() };
       },
     },
     {
@@ -76,18 +87,18 @@ function core(extra: Route[] = []) {
       path: "/clients",
       body: (c: Call) => {
         clients = [...clients, revised({ ...(c.body as Rec), position: clients.length })];
-        config = "config-2";
-        return { id: (c.body as Rec).name, entity: c.body, warnings: [] };
+        return { id: (c.body as Rec).name, entity: c.body, warnings: [], effects: publish() };
       },
     },
-    { method: "PUT", path: "/clients/order", body: { id: "", entity: null, warnings: [] } },
+    { method: "PUT", path: "/clients/order", body: () => ({ effects: publish() }) },
+    { method: "PUT", path: "/settings", body: () => ({ ...fx["/settings"], effects: publish() }) },
     { method: "POST", path: "/config/impact", body: impactWith([]) },
     { method: "GET", path: "/profiles", body: page([DEFAULT, P1]) },
     { method: "GET", path: "/profiles/p1", body: P1 },
     // The edge is offline: core names a new configuration after a change, the edge has not applied it.
-    { method: "GET", path: `/edges/${EDGE}/status`, body: () => ({ ...STATUS, named: STATUS.named.map((n) => (n.kind === "config" ? { ...n, id: config, active_at: null } : n)) }) },
+    { method: "GET", path: `/edges/${EDGE}/status`, body: () => ({ ...STATUS, config_revision: revision, named: STATUS.named.map((n) => (n.kind === "config" ? { ...n, id: config, active_at: active ? new Date().toISOString() : null } : n)) }) },
   ]);
-  return { ...api, edit };
+  return { ...api, edit, publish, serve };
 }
 
 const row = (table: HTMLElement, device: string) => within(table).getByRole("link", { name: device }).closest("tr")!;
@@ -473,6 +484,48 @@ describe("clients and the default profile", () => {
     await waitFor(() => expect(document.querySelector("[data-slot=outcome]")).toHaveTextContent("Order saved: lan is now number 1"), T);
   });
 
+  it("keeps a client's deletion its own rollout when the order saved before it answers after it (#251)", async () => {
+    const user = userEvent.setup();
+    let answer!: () => void;
+    const gate = new Promise<void>((r) => (answer = r));
+    let ordered: unknown;
+    let deleted: unknown;
+    const c = core([
+      {
+        method: "PUT",
+        path: "/clients/order",
+        body: async () => {
+          await gate;
+          ordered = c.publish();
+          return { effects: ordered };
+        },
+      },
+      { method: "DELETE", path: "/clients/tablet", body: () => ((deleted = c.publish()), { id: "tablet", entity: null, warnings: [], effects: deleted }) },
+    ]);
+    const { router } = renderApp("/devices?tab=clients");
+    const table = await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(within(table).getByRole("button", { name: "Move lan up" }));
+    await waitFor(() => expect(mutations(c.calls)).toHaveLength(1), T);
+    // While the order is outstanding, the tablet's entry is deleted from its own page.
+    await act(() => router.navigate({ to: "/clients/$clientName", params: { clientName: "tablet" } }));
+    const form = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(form).getByRole("button", { name: "Delete client" }));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    const confirm = within(dialog).getByRole("button", { name: "Delete client" });
+    await waitFor(() => expect(confirm).toBeEnabled(), T);
+    await user.click(confirm);
+    await waitFor(() => expect(deleted).toBeDefined(), T);
+    const list = () => renderHook(() => useFollow("clients:list")).result.current;
+    await waitFor(() => expect(list()).toMatchObject({ what: "Client entry tablet deleted", effects: deleted }), T);
+    // The order answers last: the deletion's follow keeps its label and its own confirmation.
+    const reads = gets(c.calls, "/clients").length;
+    await act(async () => answer());
+    await waitFor(() => expect(ordered).toBeDefined(), T);
+    // The list is read again once the order's answer is handled.
+    await waitFor(() => expect(gets(c.calls, "/clients").length).toBeGreaterThan(reads), T);
+    expect(list()).toMatchObject({ what: "Client entry tablet deleted", effects: deleted });
+  });
+
   it("changes the default profile only on Save, after saying who it reaches", async () => {
     const user = userEvent.setup();
     const refused = { key: "192.0.2.11", before: { profile: "default", reason: "default", client: null }, after: { profile: null, reason: "none", client: null } };
@@ -529,6 +582,65 @@ describe("clients and the default profile", () => {
     await act(async () => rejectWrite());
     expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(failed);
     expect(renderHook(() => useFollow(key)).result.current).toBeNull();
+  });
+
+  it.each([
+    { what: "default profile", path: "/settings", region: "The default profile's way to the edges", url: "/devices?tab=clients" },
+    { what: "client order", path: "/clients/order", region: "The client list's way to the edges", url: "/devices?tab=clients" },
+    { what: "device's profile", path: "/clients/tablet", region: "The change's way to the edges", url: "/devices/tablet" },
+  ])("never confirms the $what save from a configuration published before it but read after it (#251)", async ({ path, region, url }) => {
+    const user = userEvent.setup();
+    let answer!: () => void;
+    const gate = new Promise<void>((r) => (answer = r));
+    let own: unknown;
+    const c = core([
+      {
+        method: "PUT",
+        path,
+        body: async (call: Call) => {
+          await gate;
+          own = c.publish();
+          return path === "/clients/order" ? { effects: own } : path === "/settings" ? { ...fx["/settings"], effects: own } : { id: "tablet", entity: call.body, warnings: [], effects: own };
+        },
+      },
+    ]);
+    const { queryClient } = renderApp(url);
+    const readStatus = () => act(() => queryClient.refetchQueries({ queryKey: qk.edgeStatus(EDGE) }));
+    if (path === "/clients/tablet") {
+      await user.click(await screen.findByLabelText("Profile assigned by the client entry tablet", undefined, T));
+      await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Save change" })).toBeEnabled(), T);
+      await waitFor(() => expect(gets(c.calls, `/edges/${EDGE}/status`).length).toBeGreaterThan(0), T);
+    } else {
+      await screen.findByRole("table", { name: "Clients" }, T);
+      await waitFor(() => expect(gets(c.calls, `/edges/${EDGE}/status`).length).toBeGreaterThan(0), T);
+    }
+    // Another change's configuration, published (and applied) before this save: the page has not read it.
+    c.publish();
+    c.serve();
+    if (path === "/settings") {
+      await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+      await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
+      await user.click(screen.getByRole("button", { name: "Save default profile" }));
+    } else if (path === "/clients/order") {
+      await user.click(within(screen.getByRole("table", { name: "Clients" })).getByRole("button", { name: "Move lan up" }));
+    } else {
+      await user.click(screen.getByRole("button", { name: "Save change" }));
+    }
+    const edgeState = () => document.querySelector(`[aria-label="${region}"] li[data-edge="${EDGE}"]`)?.getAttribute("data-state") ?? null;
+    // Read while the save is pending: not the save's.
+    await readStatus();
+    expect(edgeState()).not.toBe("applied");
+    await act(async () => answer());
+    await waitFor(() => expect(own).toBeDefined(), T);
+    await screen.findByRole("region", { name: region }, T);
+    // Answered: the configuration read now is still the earlier one, rendered before the save's revision.
+    await readStatus();
+    expect(edgeState()).toBe("unconfirmed");
+    // The save's own configuration, applied.
+    c.serve();
+    await readStatus();
+    await waitFor(() => expect(edgeState()).toBe("applied"), T);
   });
 
   it("keeps an earlier change's rollout when a default-profile or client-order write fails (#148)", async () => {

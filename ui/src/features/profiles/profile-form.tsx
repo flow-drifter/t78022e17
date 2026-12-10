@@ -177,23 +177,23 @@ export function useProfileForm({
         // taken as each write goes, a retried one included (core refused one on an older read),
         // so a configuration published before it is not taken for this one.
         const compose = args.compose;
-        if (!compose) followConfigChange(key, what, latestEdges.current);
+        let follow = compose ? undefined : followConfigChange(key, what, latestEdges.current);
         const sent = compose
           ? {
               ...args,
               compose: async () => {
                 const c = await compose();
-                followConfigChange(key, what, latestEdges.current);
+                follow = followConfigChange(key, what, latestEdges.current);
                 return c;
               },
             }
           : args;
         try {
           const outcome = await save.mutateAsync(sent);
-          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+          if (follow) followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, follow);
           setWarnings(((outcome as { warnings?: Issue[] }).warnings ?? []).filter((w) => w.severity !== "error"));
         } catch (e) {
-          endFollow(key);
+          if (follow) endFollow(key, follow);
           throw e;
         }
         void qc.invalidateQueries({ queryKey: qk.changes });

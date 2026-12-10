@@ -615,7 +615,7 @@ async fn rotate_owned(
             store::check_settings_base(&current, base.as_deref())?;
             return Ok(current);
         }
-        return state.config.patch_settings_from(patch, actor, base).await;
+        return Ok(state.config.patch_settings_from(patch, actor, base).await?.0);
     }
     let old_fp = old.fingerprint();
     if from != old_fp {

@@ -1165,7 +1165,7 @@ pub fn read_manual_file(conn: &Connection, data_dir: &Path, feed_id: &str) -> Re
 
 use super::change::invalid;
 pub use super::change::{
-    Actor, Effects, Op, Outcome, SaveOpts, SetOff, apply, apply_selected, apply_with, revision,
+    Actor, Committed, Effects, Op, Outcome, SaveOpts, SetOff, apply, apply_selected, apply_with, revision,
 };
 
 /// A hello is evidence only for the key that actually sent it. Restoring a backup

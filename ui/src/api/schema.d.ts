@@ -3649,6 +3649,14 @@ export interface components {
             /** @description The subject's distinguished name. */
             subject: string;
         };
+        /** @description What a change without an entity of its own (the clients' order) sets in motion. */
+        ChangeEffects: {
+            /**
+             * @description As a configuration write's `Outcome.effects` (UI need A-3): null where core could not
+             *     work them out (the change is committed either way).
+             */
+            effects?: components["schemas"]["Effects"] | null;
+        };
         /** @description The reply of `GET metrics`. */
         Chart: {
             /**
@@ -9597,6 +9605,12 @@ export interface components {
         /** @description Settings with what can't be changed here, and the LAN CA's state. */
         SettingsView: {
             /**
+             * @description `PUT settings`: what the change sets in motion, as a configuration write's
+             *     `Outcome.effects` (UI need A-3). Null on a read, for an empty patch or a LAN CA
+             *     rotation, and where core could not work them out.
+             */
+            effects?: components["schemas"]["Effects"] | null;
+            /**
              * @description The LAN CA: its zones, root fingerprint and the state of the last rotation (previous
              *     roots still in use, by which edges).
              */
@@ -11891,11 +11905,13 @@ export interface operations {
         };
         responses: {
             /** @description Success */
-            204: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ChangeEffects"];
+                };
             };
             401: components["responses"]["Unauthenticated"];
             /** @description Error */

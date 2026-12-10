@@ -14,7 +14,7 @@ import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/qu
 import type { ForwardZoneDef } from "@/api/types";
 import { slugFromName } from "@/lib/ids";
 import { ZONE_FALLBACK, label, options } from "@/lib/terms";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { isDnsName } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
@@ -66,11 +66,12 @@ function ZoneForm({ saved, onSaved, onDeleted }: { saved?: ForwardZoneDef; onSav
     save: async (v, { overwrite, base }) => {
       const body: ForwardZoneDef = { ...(saved ?? {}), id: saved?.id ?? v.id, zone: v.zone.trim(), group: v.group, fallback: v.fallback };
       const key = zoneFollowKey(body.id ?? "");
-      followConfigChange(key, saved ? "Forward zone saved" : "Forward zone created", edges);
+      const follow = followConfigChange(key, saved ? "Forward zone saved" : "Forward zone created", edges);
       try {
-        await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
+        const outcome = await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
+        followEffects(key, outcome.effects, follow);
       } catch (e) {
-        endFollow(key);
+        endFollow(key, follow);
         throw e;
       }
       guard.allowNext();
@@ -87,11 +88,17 @@ function ZoneForm({ saved, onSaved, onDeleted }: { saved?: ForwardZoneDef; onSav
     effect: "Names in the zone are resolved like any other name again.",
     none: "No profile lists it, so it routes nothing and nothing changes for any device.",
     run: () => {
-      followConfigChange(UPSTREAMS_FOLLOW, `Forward zone ${saved?.zone || saved?.id} deleted`, edges);
-      return remove.mutateAsync(saved?.id ?? "").catch((e: unknown) => {
-        endFollow(UPSTREAMS_FOLLOW);
-        throw e;
-      });
+      const follow = followConfigChange(UPSTREAMS_FOLLOW, `Forward zone ${saved?.zone || saved?.id} deleted`, edges);
+      return remove.mutateAsync(saved?.id ?? "").then(
+        (outcome) => {
+          followEffects(UPSTREAMS_FOLLOW, outcome.effects, follow);
+          return outcome;
+        },
+        (e: unknown) => {
+          endFollow(UPSTREAMS_FOLLOW, follow);
+          throw e;
+        },
+      );
     },
     onDeleted: () => {
       guard.allowNext();

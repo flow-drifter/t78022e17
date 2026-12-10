@@ -2333,6 +2333,23 @@
         ],
         "type": "object"
       },
+      "ChangeEffects": {
+        "description": "What a change without an entity of its own (the clients' order) sets in motion.",
+        "properties": {
+          "effects": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Effects"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "As a configuration write's `Outcome.effects` (UI need A-3): null where core could not\nwork them out (the change is committed either way)."
+          }
+        },
+        "type": "object"
+      },
       "Chart": {
         "description": "The reply of `GET metrics`.",
         "properties": {
@@ -17928,6 +17945,17 @@
       "SettingsView": {
         "description": "Settings with what can't be changed here, and the LAN CA's state.",
         "properties": {
+          "effects": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Effects"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`PUT settings`: what the change sets in motion, as a configuration write's\n`Outcome.effects` (UI need A-3). Null on a read, for an empty patch or a LAN CA\nrotation, and where core could not work them out."
+          },
           "lanca": {
             "$ref": "#/components/schemas/LancaView",
             "description": "The LAN CA: its zones, root fingerprint and the state of the last rotation (previous\nroots still in use, by which edges)."
@@ -22385,7 +22413,14 @@
           "required": true
         },
         "responses": {
-          "204": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeEffects"
+                }
+              }
+            },
             "description": "Success"
           },
           "401": {

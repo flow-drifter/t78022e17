@@ -592,39 +592,50 @@ impl ConfigStore {
 
     /// Applies a settings patch.
     pub async fn patch_settings(&self, patch: Value, actor: Actor) -> CoreResult<Snapshot> {
-        self.patch_settings_from(patch, actor, None).await
+        Ok(self.patch_settings_from(patch, actor, None).await?.0)
     }
 
     /// Applies a settings patch made from the settings at version `base`
-    /// ([`store::apply_settings_from`]: `409` when they changed since).
+    /// ([`store::apply_settings_from`]: `409` when they changed since), at a new configuration
+    /// revision.
     pub async fn patch_settings_from(
         &self,
         patch: Value,
         actor: Actor,
         base: Option<String>,
-    ) -> CoreResult<Snapshot> {
+    ) -> CoreResult<(Snapshot, store::Committed)> {
         let modules = self.modules.clone();
         let p = self.publisher();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
+                let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let s = store::apply_settings_from(&tx, &patch, &actor, false, base.as_deref(), &modules)?;
+                let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                let revision = change::bump_revision(&tx)?;
                 tx.commit()?;
                 p.publish(c, Some(s.clone()));
-                Ok::<_, CoreError>(s)
+                let models = Arc::new((before, after));
+                Ok::<_, CoreError>((s, store::Committed { revision, models }))
             })
             .await
     }
 
-    pub async fn reorder_clients(&self, names: Vec<String>, actor: Actor) -> CoreResult<()> {
+    /// Puts the clients in a new order, at a new configuration revision.
+    pub async fn reorder_clients(&self, names: Vec<String>, actor: Actor) -> CoreResult<store::Committed> {
+        let modules = self.modules.clone();
         let p = self.publisher();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
+                let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 store::reorder_clients(&tx, &names, &actor)?;
+                let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                let revision = change::bump_revision(&tx)?;
                 tx.commit()?;
                 p.publish(c, None);
-                Ok::<_, CoreError>(())
+                let models = Arc::new((before, after));
+                Ok::<_, CoreError>(store::Committed { revision, models })
             })
             .await
     }

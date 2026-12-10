@@ -29,7 +29,7 @@ import { qk, useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings
 import type { LookupProviderDef, ProxyDef, ResolvedView, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { GROUP_LAYERS, isPlain, mergeIntents, presetRefOf, sameJson, storedIntent, type PresetRef } from "@/features/lists/inherit";
 import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
@@ -593,15 +593,16 @@ function useGroupDelete(saved: UpstreamGroupDef | undefined, hasPreset: boolean,
     none: "Nothing uses it, so nothing changes for any device or lookup.",
     fixed: id === SYSTEM_GROUP ? "built in" : undefined,
     run: () => {
-      followConfigChange(UPSTREAMS_FOLLOW, `Upstream group ${name} deleted`, edges);
+      const follow = followConfigChange(UPSTREAMS_FOLLOW, `Upstream group ${name} deleted`, edges);
       return remove.mutateAsync(id).then(
         async (outcome) => {
+          followEffects(UPSTREAMS_FOLLOW, outcome.effects, follow);
           // Its preset's members went with it.
           await qc.invalidateQueries({ queryKey: qk.config("upstreams") });
           return outcome;
         },
         (e: unknown) => {
-          endFollow(UPSTREAMS_FOLLOW);
+          endFollow(UPSTREAMS_FOLLOW, follow);
           throw e;
         },
       );
@@ -685,12 +686,17 @@ export function GroupForm({
     save: async (v, { overwrite, base }) => {
       const body = bodyOf(v);
       const key = groupFollowKey(v.id);
-      followConfigChange(key, saved ? "Upstream group saved" : "Upstream group created", edges);
+      const follow = followConfigChange(key, saved ? "Upstream group saved" : "Upstream group created", edges);
+      const send: SaveGroup = (args) =>
+        save.mutateAsync(args).then((outcome) => {
+          followEffects(key, outcome.effects, follow);
+          return outcome;
+        });
       let entity: UpstreamGroupDef;
       try {
-        entity = saved ? await updateGroup(save.mutateAsync, v.id, body, base ?? view, overwrite) : await createGroup(save.mutateAsync, body);
+        entity = saved ? await updateGroup(send, v.id, body, base ?? view, overwrite) : await createGroup(send, body);
       } catch (e) {
-        endFollow(key);
+        endFollow(key, follow);
         throw e;
       }
       // The group's members are upstreams too: they come and go with its preset and `exclude`.

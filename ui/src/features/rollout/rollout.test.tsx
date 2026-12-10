@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EdgeStatusView, EdgeView } from "@/api/types";
 import { appliedStage } from "@/components/patterns/rollout";
-import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
+import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, followEffects, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
 import { bundleRollout, configBaseline, configRollout, edgeVersions, publishedStage, rolloutSettled, type EdgeStatuses, type RolloutItem } from "./rollout";
 
 // Where a saved change is on its way to the edges (DESIGN §6.4): what is said about each edge
@@ -47,6 +47,8 @@ function statuses(by: Record<string, EdgeStatusView | "unread" | "loading">): Ed
 }
 
 const follow = (baseline?: Record<string, string | null>): Follow => ({ what: "Client entry saved", since: SAVED, baseline: baseline ? new Map(Object.entries(baseline)) : undefined });
+/** `f` once core answered: the save, made at revision 7, changes edge `a` once its builds are in. */
+const answered = (f: Follow): Follow => ({ ...f, effects: { builds: ["b"], edges: ["a"], edge_configs: {}, blocked: {}, revision: 7, none: false } });
 
 afterEach(() => {
   clearFollows();
@@ -54,24 +56,38 @@ afterEach(() => {
 });
 
 describe("each edge's state for a configuration change", () => {
-  it("counts an edge only once core names a configuration newer than the save", () => {
+  it("confirms no edge until core's answer says at which revision the save was made (#251)", () => {
     const old = statuses({ a: status({ config: { id: "c1", named_at: before, active_at: before } }) });
     // The configuration from before the save is applied, which says nothing about this change.
     expect(configRollout(old, follow({ a: "c1" }))[0]).toMatchObject({ state: "unconfirmed", reason: "Waiting for core to publish the new configuration to this edge…" });
     // Without a followed change the same status is simply "applied".
     expect(configRollout(old)[0]!.state).toBe("applied");
-    const published = statuses({ a: status({ config: { id: "c2", named_at: after } }) });
-    expect(configRollout(published, follow({ a: "c1" }))[0]!.state).toBe("pending");
-    const applied = statuses({ a: status({ config: { id: "c2", named_at: after, active_at: after } }) });
-    expect(configRollout(applied, follow({ a: "c1" }))[0]!.state).toBe("applied");
+    // Another change's configuration, published before the save but read only after it: while
+    // the save's answer is not in (or had no effects), it is not taken for the save's.
+    const other = statuses({ a: status({ config: { id: "c2", named_at: after, active_at: after }, revision: 6 }) });
+    expect(configRollout(other, follow({ a: "c1" }))[0]!.state).toBe("unconfirmed");
+    expect(configRollout(other, follow())[0]!.state).toBe("unconfirmed");
+    // Once it is: rendered before the save's revision, still not the save's.
+    expect(configRollout(other, answered(follow({ a: "c1" })))[0]!.state).toBe("unconfirmed");
+  });
+
+  it("counts an edge, once the save's revision is known but not its new id, only for a configuration newer than the baseline", () => {
+    const f = answered(follow({ a: "c1" }));
+    // Rendered at the save's revision with the configuration from before it: the save builds first.
+    const same = statuses({ a: status({ config: { id: "c1", named_at: before, active_at: before }, revision: 7 }) });
+    expect(configRollout(same, f)[0]).toMatchObject({ state: "unconfirmed", reason: "Waiting for the bundles this change builds again; core publishes the new configuration once they are built." });
+    const published = statuses({ a: status({ config: { id: "c2", named_at: after }, revision: 7 }) });
+    expect(configRollout(published, f)[0]!.state).toBe("pending");
+    const applied = statuses({ a: status({ config: { id: "c2", named_at: after, active_at: after }, revision: 7 }) });
+    expect(configRollout(applied, f)[0]!.state).toBe("applied");
   });
 
   it("judges an edge whose status was not read before the save by when its configuration was named", () => {
     // The save came before the statuses did: there is no baseline for the edge.
-    const s = (named_at: string) => statuses({ a: status({ config: { id: "c9", named_at, active_at: named_at } }) });
-    expect(configRollout(s(before), follow())[0]!.state).toBe("unconfirmed");
-    expect(configRollout(s(after), follow())[0]!.state).toBe("applied");
-    expect(configRollout(s(after), follow({}))[0]!.state).toBe("applied");
+    const s = (named_at: string) => statuses({ a: status({ config: { id: "c9", named_at, active_at: named_at }, revision: 7 }) });
+    expect(configRollout(s(before), answered(follow()))[0]!.state).toBe("unconfirmed");
+    expect(configRollout(s(after), answered(follow()))[0]!.state).toBe("applied");
+    expect(configRollout(s(after), answered(follow({})))[0]!.state).toBe("applied");
     // The baseline is what core named for the edges that were read.
     expect([...configBaseline(statuses({ a: status({ config: { id: "c1", named_at: before } }), b: "loading", c: status({ config: null }) }))]).toEqual([
       ["a", "c1"],
@@ -79,11 +95,11 @@ describe("each edge's state for a configuration change", () => {
     ]);
   });
 
-  it("stops calling it in progress once core had time to publish: the change may not concern the edge", () => {
-    const old = statuses({ a: status({ config: { id: "c1", named_at: before, active_at: before } }) });
-    const late = configRollout(old, follow({ a: "c1" }), true)[0]!;
+  it("says so once core had time to answer and its answer named no configuration", () => {
+    const newer = statuses({ a: status({ config: { id: "c2", named_at: after, active_at: after } }) });
+    const late = configRollout(newer, follow({ a: "c1" }), true)[0]!;
     expect(late.state).toBe("unconfirmed");
-    expect(late.reason).toMatch(/^Core published no new configuration to this edge after the save\. Either the change does not concern this edge, or core has not published it/);
+    expect(late.reason).toMatch(/^Core did not say which configuration holds this change, so whether this edge runs it is not confirmed/);
   });
 
   it("says an edge the save's effects leave out is not affected, and one they name waits for its builds (A-3)", () => {
@@ -156,13 +172,14 @@ describe("each edge's state for a configuration change", () => {
 
   it("says an offline edge is waited for, and an unread status is not confirmed, never applied", () => {
     const s = statuses({
-      on: status({ config: { id: "c2", named_at: after } }),
-      off: status({ online: false, last_seen: before, config: { id: "c2", named_at: after } }),
-      never: status({ online: false, config: { id: "c2", named_at: after } }),
+      on: status({ config: { id: "c2", named_at: after }, revision: 7 }),
+      off: status({ online: false, last_seen: before, config: { id: "c2", named_at: after }, revision: 7 }),
+      never: status({ online: false, config: { id: "c2", named_at: after }, revision: 7 }),
       unread: "unread",
       loading: "loading",
     });
-    const list = configRollout(s, follow({ on: "c1", off: "c1", never: "c1" }));
+    const f = follow({ on: "c1", off: "c1", never: "c1" });
+    const list = configRollout(s, { ...f, effects: { builds: [], edges: ["on", "off", "never", "unread", "loading"], edge_configs: { on: "c2", off: "c2", never: "c2" }, blocked: {}, revision: 7, none: false } });
     expect(list.map((e) => [e.edge, e.state, e.offline ?? false])).toEqual([
       ["on", "pending", false],
       ["off", "pending", true],
@@ -238,11 +255,26 @@ describe("each edge's state for a bundle version", () => {
 });
 
 describe("following a change", () => {
+  it("keeps each save's follow its own: a replaced save's answer or failure leaves the save that replaced it as it is (#251)", () => {
+    const here = renderHook(() => useFollow("clients:list"));
+    const effects = (revision: number) => ({ builds: [], edges: ["a"], edge_configs: { a: `c${revision}` }, blocked: {}, revision, none: false });
+    let order!: Follow;
+    let deletion!: Follow;
+    act(() => void (order = startFollow("clients:list", { what: "Order saved" })));
+    act(() => void (deletion = startFollow("clients:list", { what: "Client entry tablet deleted" })));
+    act(() => followEffects("clients:list", effects(8), order));
+    act(() => endFollow("clients:list", order));
+    expect(here.result.current).toMatchObject({ what: "Client entry tablet deleted" });
+    expect(here.result.current?.effects).toBeUndefined();
+    act(() => followEffects("clients:list", effects(9), deletion));
+    expect(here.result.current).toMatchObject({ what: "Client entry tablet deleted", effects: { revision: 9 } });
+  });
+
   it("is one mechanism under a key: started by the page that saves, read by the page that shows it, ended by the reader", () => {
     const here = renderHook(() => useFollow("client:tablet"));
     const other = renderHook(() => useFollow("bundle:b1"));
     expect(here.result.current).toBeNull();
-    act(() => startFollow("client:tablet", { what: "Client entry saved", since: SAVED }));
+    act(() => void startFollow("client:tablet", { what: "Client entry saved", since: SAVED }));
     expect(here.result.current).toMatchObject({ what: "Client entry saved", since: SAVED });
     expect(other.result.current).toBeNull();
     // A page mounted after the save (the one the save navigated to) sees it too.

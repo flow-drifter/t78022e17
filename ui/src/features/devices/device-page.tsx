@@ -21,7 +21,7 @@ import type { ProfileDef, SeenDevice } from "@/api/types";
 import { formatNumber, formatRelative, formatSeconds } from "@/lib/format";
 import { LOOKUP_TIMING, PROFILE_REASON, QUERY_LOG, label } from "@/lib/terms";
 import type { components } from "@/api/schema";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Activity } from "./activity";
 import { useDeviceLabel } from "./devices-page";
@@ -224,17 +224,23 @@ function ChangeProfile({ device, p, profiles }: { device: SeenDevice; p: Protect
   const result = next ?? defaultProfile;
   const submit = () => {
     const key = followKey(entry.name ?? "");
-    followConfigChange(key, next ? `Profile ${next} assigned` : "Profile assignment removed", statuses);
+    const follow = followConfigChange(key, next ? `Profile ${next} assigned` : "Profile assignment removed", statuses);
     void action
       .run({ doing: "Saving the profile…", done: next ? `Profile ${next} assigned to the client entry ${entry.name}` : `The client entry ${entry.name} assigns no profile now`, failed: "The profile was not changed" }, () =>
         // The entry as previewed, conditional on it (#266): core refuses it once the entry
         // changed since, and the entry and the preview are read again for a new confirmation.
-        save.mutateAsync({ id: entry.name ?? "", body: proposed.body, flags: { base_revision: entry.revision ?? undefined } }).catch((e: unknown) => {
-          if (e instanceof ApiError && e.status === 409 && e.code === "intent_changed") throw new Error("The client entry changed since this preview. Check the preview below, as it is now, and save again.");
-          throw e;
-        }),
+        save.mutateAsync({ id: entry.name ?? "", body: proposed.body, flags: { base_revision: entry.revision ?? undefined } }).then(
+          (outcome) => {
+            followEffects(key, outcome.effects, follow);
+            return outcome;
+          },
+          (e: unknown) => {
+            if (e instanceof ApiError && e.status === 409 && e.code === "intent_changed") throw new Error("The client entry changed since this preview. Check the preview below, as it is now, and save again.");
+            throw e;
+          },
+        ),
       )
-      .then((ok) => (ok === undefined ? endFollow(key) : setChoice(undefined)));
+      .then((ok) => (ok === undefined ? endFollow(key, follow) : setChoice(undefined)));
   };
   return (
     <div className="space-y-3">

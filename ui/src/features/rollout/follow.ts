@@ -36,20 +36,33 @@ const follows = new Map<string, Follow>();
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((fn) => fn());
 
-export function startFollow(key: string, follow: Omit<Follow, "since"> & { since?: number }) {
-  follows.set(key, { ...follow, since: follow.since ?? Date.now() });
+/** Follows a change under `key`, in place of any other; answers the follow, for `followEffects` and `endFollow`. */
+export function startFollow(key: string, follow: Omit<Follow, "since"> & { since?: number }): Follow {
+  const started = { ...follow, since: follow.since ?? Date.now() };
+  follows.set(key, started);
+  emit();
+  return started;
+}
+
+/**
+ * Adds what core said the followed save `of` sets in motion: the edges it changes, the bundles it
+ * builds. A save another one replaced under `key` meanwhile is no longer followed: its answer
+ * leaves the other save's follow as it is.
+ */
+export function followEffects(key: string, effects: Follow["effects"] | null | undefined, of: Follow) {
+  if (!effects || follows.get(key) !== of) return;
+  follows.set(key, { ...of, effects });
   emit();
 }
 
-/** Adds what core said the followed save sets in motion: the edges it changes, the bundles it builds. */
-export function followEffects(key: string, effects: Follow["effects"] | null | undefined) {
-  const f = follows.get(key);
-  if (!f || !effects) return;
-  follows.set(key, { ...f, effects });
-  emit();
+/** The change followed under `key` now, if any (outside React: `useFollow`). */
+export function followed(key: string): Follow | undefined {
+  return follows.get(key);
 }
 
-export function endFollow(key: string) {
+/** Stops following under `key`; with `of`, only while `of` is the change followed there. */
+export function endFollow(key: string, of?: Follow) {
+  if (of !== undefined && follows.get(key) !== of) return;
   if (follows.delete(key)) emit();
 }
 

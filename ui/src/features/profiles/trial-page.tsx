@@ -29,7 +29,7 @@ import { describeRange } from "@/lib/time-range";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
 import { stageText } from "@/features/queries/reason";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { CHANGES_READ, TRIAL_SERIES, getProfileResolved, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
 import { endpointLine, reachConsumers, reachLines } from "./impact";
@@ -75,6 +75,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
           ? { doing: "Enforcing…", done: `${bundleId} now blocks for this profile`, failed: "Not enforced" }
           : { doing: "Stopping the trial…", done: `The trial of ${bundleId} is stopped`, failed: "The trial was not stopped" },
         async () => {
+          let follow: Follow | undefined;
           try {
             // Sent only while the profile is still the one this page showed: never merged here.
             // Read in the profile's turn of the write queue, with its intent (#71): the bundles
@@ -83,13 +84,14 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
               const now = await getProfileResolved(id);
               if (!deepEqual(now.effective, profile)) throw new StaleEntity(now.effective);
               // The rollout starts from the edges as they are as each write goes, a retried one included.
-              followConfigChange(key, what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, latestEdges.current);
+              follow = followConfigChange(key, what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, latestEdges.current);
               return { body: intentOf(next, now.stored), revision: now.revision };
             };
-            await save.mutateAsync({ id, body: next, compose });
+            const outcome = await save.mutateAsync({ id, body: next, compose });
+            if (follow) followEffects(key, outcome.effects, follow);
             return false;
           } catch (e) {
-            endFollow(key);
+            if (follow) endFollow(key, follow);
             if (!(e instanceof StaleEntity)) throw e;
             return true;
           }

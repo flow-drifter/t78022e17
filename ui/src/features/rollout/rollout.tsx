@@ -88,25 +88,33 @@ export function configBaseline(s: EdgeStatuses): Map<string, string | null> {
   return m;
 }
 
-/** Starts following a configuration change saved now, from what the edges were served before it. */
-export function followConfigChange(key: string, what: string, before: EdgeStatuses, from?: Partial<Pick<Follow, "attempt" | "since">>) {
-  startFollow(key, { what, baseline: configBaseline(before), ...from });
+/**
+ * Starts following a configuration change saved now, from what the edges were served before it;
+ * answers the follow, for the save's `followEffects` and `endFollow`.
+ */
+export function followConfigChange(key: string, what: string, before: EdgeStatuses, from?: Partial<Pick<Follow, "attempt" | "since">>): Follow {
+  return startFollow(key, { what, baseline: configBaseline(before), ...from });
 }
 
 /** Whether the configuration core names for an edge now holds the followed save. */
 function isNewConfig(follow: Follow, edge: string, item: RolloutItem, status: EdgeStatusView): boolean {
-  // Core said which configuration the save gives this edge, and at which revision: that
-  // configuration, or one core rendered at that revision or later (a newer change on top of it).
-  // Another one, even one published after the save was sent, is not the save's.
-  const target = follow.effects?.edge_configs[edge];
-  const revision = follow.effects?.revision;
-  if (target !== undefined && revision != null) return item.published === target || (status.config_revision ?? -1) >= revision;
+  // Until core's answer says at which revision the save was made, no configuration is known to
+  // hold it: one published since the baseline may come from an earlier change this page had not
+  // read yet (#251).
+  const effects = follow.effects;
+  const revision = effects?.revision;
+  if (!effects || revision == null) return false;
+  // Core said which configuration the save gives this edge: that configuration, or one core
+  // rendered at the save's revision or later (a newer change on top of it). Another one, even one
+  // published after the save was sent, is not the save's.
+  const target = effects.edge_configs[edge];
+  if (target !== undefined) return item.published === target || (status.config_revision ?? -1) >= revision;
   // Core could not render the save for this edge: one it rendered at the save's revision or later
   // holds the save, whatever its id (a later change may have restored the old configuration).
-  if (revision != null && follow.effects && Object.hasOwn(follow.effects.blocked, edge)) return (status.config_revision ?? -1) >= revision;
+  if (Object.hasOwn(effects.blocked, edge)) return (status.config_revision ?? -1) >= revision;
   // No new id yet (it comes once the save's builds are in): a configuration rendered before the
   // save's revision is not the save's, whatever else was published since the baseline.
-  if (revision != null && (status.config_revision ?? -1) < revision) return false;
+  if ((status.config_revision ?? -1) < revision) return false;
   // Known before the save: any other configuration is the new one. Not read by then (the save
   // came before the rollout did): a configuration published after the save is.
   if (follow.baseline?.has(edge)) return follow.baseline.get(edge) !== item.published;
@@ -117,7 +125,7 @@ function isNewConfig(follow: Follow, edge: string, item: RolloutItem, status: Ed
 /** Why an edge's configuration says nothing about the followed save yet. */
 function waitingReason(follow: Follow, status: EdgeStatusView, late: boolean): string {
   if (status.config_held) return `${escapeControl(status.config_held.message)}.`;
-  if (late && !follow.effects) return "Core published no new configuration to this edge after the save. Either the change does not concern this edge, or core has not published it; the edge's page shows what it runs.";
+  if (late && !follow.effects) return "Core did not say which configuration holds this change, so whether this edge runs it is not confirmed; the edge's page shows what it runs.";
   if (follow.effects && follow.effects.builds.length > 0) return "Waiting for the bundles this change builds again; core publishes the new configuration once they are built.";
   return "Waiting for core to publish the new configuration to this edge…";
 }
@@ -139,8 +147,8 @@ function renderFailure(follow: Follow | null | undefined, edge: string, status: 
  * says nothing about this change. When the save's `effects` are known, an edge they name blocked
  * stays unconfirmed with the render failure until its status names a configuration rendered at
  * the save's revision or later, and an edge they leave out is unaffected, as core
- * worked it out; without them, `late` (core had time to publish) says an
- * edge with nothing new is unaffected or unpublished, not "in progress".
+ * worked it out; without them no edge is confirmed, and `late` (core had time to answer) says
+ * so rather than "in progress".
  */
 export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = false): EdgeRollout[] {
   return (s.edges ?? []).map((e): EdgeRollout => {
