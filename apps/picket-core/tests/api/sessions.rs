@@ -333,8 +333,8 @@ async fn every_ui_api_answer_is_no_store() {
 
 /// #131: a retried sign-out names the session it is for (`DELETE session?session=<id>`). Core ends
 /// only that session: when the browser now presents another (another tab signed in and replaced the
-/// cookie), nothing is ended and no cookie is set (`409 session_mismatch`); when it presents no
-/// current session, the stale cookie is cleared (`204`), which is true of the session named.
+/// cookie), nothing is ended and no cookie is set (`409 session_mismatch`); when it presents the
+/// named session's cookie after that session ended, the stale cookie is cleared (`204`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retried_sign_out_ends_only_the_session_it_names() {
     let c = start_core(plain()).await;
@@ -429,6 +429,45 @@ async fn a_retried_sign_out_ends_only_the_session_it_names() {
         code(get_session(&base, &cookie(&d)).await).await,
         "session_expired"
     );
+}
+
+/// #203: a retried sign-out that presents no cookie for the session it names can't confirm that
+/// session ended (another tab's sign-out may have cleared the cookie while it stays live). Core ends
+/// nothing and sets no cookie (`409 session_unconfirmed`), whether the request presents no cookie,
+/// one that names nothing, or another session's that ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_sign_out_without_the_named_cookie_ends_nothing() {
+    let c = start_core(plain()).await;
+    let base = c.base("http");
+    let cookie = |t: &str| format!("picket-session={t}");
+    let a = set_session(&sign_in(&base, &c.init.password).await).unwrap();
+    let b = set_session(&sign_in(&base, &c.init.password).await).unwrap();
+    let id_a = get_session(&base, &cookie(&a))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Another tab signs out B, which clears the browser's cookie.
+    assert_eq!(
+        sign_out(&base, Some(&cookie(&b))).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    for cookies in [None, Some(cookie("bogus")), Some(cookie(&b))] {
+        let mut req = client()
+            .delete(format!("{base}/api/ui/v1/session?session={id_a}"))
+            .header("X-Picket-UI", "1");
+        if let Some(cookies) = &cookies {
+            req = req.header("cookie", cookies);
+        }
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{cookies:?}");
+        assert!(r.headers().get("set-cookie").is_none(), "{cookies:?}");
+        assert_eq!(code(r).await, "session_unconfirmed", "{cookies:?}");
+        assert_eq!(get_session(&base, &cookie(&a)).await.status(), StatusCode::OK);
+    }
 }
 
 /// Sign-in is read before there is a session,/// Sign-in is read before there is a session, and the password change checks a password: their

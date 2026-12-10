@@ -72,8 +72,19 @@ there. The page never holding the token keeps it out of reach of script running 
   the request presents any other current one (another tab signed in since, replacing the shared
   cookie or beside it: the cookie can't be cleared for one of them alone) it ends nothing and sets
   no cookie (`409 session_mismatch`; `503` with `Retry-After` while a session policy update keeps
-  core from telling whether one is current). A request that presents no
-  current session gets `204` and the stale cookie cleared.
+  core from telling whether one is current). When it presents no cookie for the named session at
+  all (another tab's sign-out may have cleared it while that session stays live), core can't
+  confirm it ended: it ends nothing and sets no cookie (`409 session_unconfirmed`). Without
+  `session`, a request that presents no current session gets `204` and the stale cookie cleared;
+  with it, so does one that presents the named session's cookie after that session ended.
+  Two limits are accepted; neither ends a session the user didn't ask to end:
+  - A late `204` can expire a replacement cookie. If another tab's new cookie lands after a sign-out
+    is sent but before its `204` arrives, the `204`'s `Max-Age=0` clears it by name and path. The
+    new session stays live in core, and the user signs in again in that tab. An ordinary sign-out
+    has the same limit.
+  - A retry can't name a session the page never saw. If another tab replaced the cookie unseen and
+    the first `DELETE` never completed, the retry names the older id and core refuses it. The
+    session the first `DELETE` carried stays live until it expires; a fresh sign-out ends it.
 - Behind a proxy that ends TLS, core runs with `web.tls = off` and the browser's page is
   `https://`. The `Origin` rule accepts that page, and the cookie keeps the plain name (the one
   core reads on its plain connection) but gets `Secure` whenever the sign-in's or password

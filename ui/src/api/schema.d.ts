@@ -17582,8 +17582,9 @@ export interface operations {
                  * @description The session this sign-out is for (`SessionView::id`), when it retries one that wasn't
                  *     confirmed: core then ends only that session. When the request presents any other current
                  *     session (another tab signed in since, replacing the browser's cookie, or beside it), nothing
-                 *     is ended and no cookie is set: `409 session_mismatch`. Left out: every session the request
-                 *     presents.
+                 *     is ended and no cookie is set: `409 session_mismatch`. When it presents no cookie for the
+                 *     named session, nothing is ended and no cookie is set either: `409 session_unconfirmed`. Left
+                 *     out: every session the request presents.
                  */
                 session?: string;
             };
@@ -17611,7 +17612,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `session_mismatch`: the request presents a current session other than the one `session` names (another tab signed in since, replacing or beside it); nothing was signed out and no cookie was set. */
+            /** @description `session_mismatch`: the request presents a current session other than the one `session` names (another tab signed in since, replacing or beside it); nothing was signed out and no cookie was set. `session_unconfirmed`: the request presents no cookie for the session `session` names, so core couldn't confirm it ended; nothing was signed out and no cookie was set. */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -194,7 +194,9 @@ export class SignOutSuperseded extends Error {
  * confirmation. Its failure, a 401 included, is the sign-out's own outcome (`notesSession`): it
  * says nothing about the page's session, which other answers keep telling. A retry names the
  * session it is for (`sessionId`): core ends only that one, and answers `409 session_mismatch`
- * without ending anything when the browser's cookie names another (`SignOutSuperseded`).
+ * without ending anything when the browser's cookie names another (`SignOutSuperseded`), or `409
+ * session_unconfirmed` when it presents no cookie for that one (another tab's sign-out cleared it):
+ * unconfirmed, like any other failure.
  */
 export async function signOutConfirmed(sessionId?: string): Promise<void> {
   let r: Response;
@@ -286,6 +288,12 @@ function failedSignOut(e: unknown, mark: SessionMark, sessionId: string | null):
  * waits for a sign-in or password change sent before it (api/session.ts `changeCookie`); only the
  * latest attempt's outcome is shown, and only while the cookie its DELETE carried is still this
  * browser's and the page is signed in.
+ *
+ * Accepted limits (decision 0009): a late `204` can expire another tab's replacement cookie (by
+ * name and path; that session stays live in core and the tab signs in again), and a retry can't
+ * name a session the page never saw (another tab replaced the cookie unseen before the first
+ * DELETE completed: core refuses the retry, and the session that DELETE carried stays live until
+ * it expires or a fresh sign-out ends it).
  */
 export function SignOutButton() {
   const state = useSessionState();
