@@ -7,13 +7,6 @@ use super::{
 use crate::ips::IpShardId;
 use crate::{SetChecksum, Value};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Encoding {
-    #[cfg(feature = "delta-bench")]
-    Plain,
-    Front,
-}
-
 pub(crate) fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
@@ -66,11 +59,7 @@ pub(crate) fn varint(r: &mut impl Read) -> io::Result<u64> {
 }
 
 /// Gzip envelope, codec version and part identity, followed by sorted upserts and deletes.
-pub fn write(
-    header: &DeltaHeader,
-    ops: &[KeyOp],
-    encoding: Encoding,
-) -> Result<(Vec<u8>, u64), super::DeltaError> {
+pub fn write(header: &DeltaHeader, ops: &[KeyOp]) -> Result<(Vec<u8>, u64), super::DeltaError> {
     if ops.len() > MAX_OPS {
         return Err(super::DeltaError::TooManyOps);
     }
@@ -126,13 +115,8 @@ pub fn write(
             if key <= prev {
                 return Err(invalid().into());
             }
-            let prefix = if encoding == Encoding::Front {
-                let p = key.iter().zip(prev).take_while(|(a, b)| a == b).count();
-                row.push(u8::try_from(p).map_err(|_| invalid())?);
-                p
-            } else {
-                0
-            };
+            let prefix = key.iter().zip(prev).take_while(|(a, b)| a == b).count();
+            row.push(u8::try_from(prefix).map_err(|_| invalid())?);
             let tail = key.get(prefix..).ok_or_else(invalid)?;
             row.push(u8::try_from(tail.len()).map_err(|_| invalid())?);
             row.extend_from_slice(tail);
@@ -152,23 +136,10 @@ fn span(op: &KeyOp<KeySpan>) -> KeySpan {
     }
 }
 
-/// Decodes into one reserved key arena. The advertised raw size and operation bounds apply
-/// before the input can reserve memory. No individual operation allocates.
-#[cfg(feature = "delta-bench")]
-pub fn read(data: &[u8], raw: u64, encoding: Encoding) -> io::Result<KeyDelta> {
-    decode(data.into(), raw, encoding).map_err(|e| match e {
-        super::DeltaError::Io(e) => e,
-        other => io::Error::new(io::ErrorKind::InvalidData, other),
-    })
-}
-
-/// [`read`] for an input that may carry its head's bounds and a limit: the arena and op table
-/// ([`crate::alloc::key_ops_bytes`]) are admitted against the limit before they are reserved.
-pub(crate) fn decode(
-    input: super::DeltaInput<'_>,
-    raw: u64,
-    encoding: Encoding,
-) -> Result<KeyDelta, super::DeltaError> {
+/// Decodes into one reserved key arena. The advertised raw size, the head's bounds and the input's
+/// limit ([`crate::alloc::key_ops_bytes`]) apply before the input can reserve memory. No individual
+/// operation allocates.
+pub(crate) fn decode(input: super::DeltaInput<'_>, raw: u64) -> Result<KeyDelta, super::DeltaError> {
     if raw > MAX_DELTA_BYTES {
         return Err(invalid().into());
     }
@@ -214,11 +185,7 @@ pub(crate) fn decode(
     };
     // A front-coded row holds a prefix length, a tail length and at least one new byte (a key
     // above the one before it is never a prefix of it); an upsert adds at least one value byte.
-    let minimum = match encoding {
-        #[cfg(feature = "delta-bench")]
-        Encoding::Plain => bytes.saturating_add(n).saturating_add(up),
-        Encoding::Front => n.saturating_mul(3).saturating_add(up),
-    };
+    let minimum = n.saturating_mul(3).saturating_add(up);
     if minimum as u64 > remaining(&r) {
         return Err(invalid().into());
     }
@@ -231,11 +198,7 @@ pub(crate) fn decode(
     for (upserts, count) in [(true, up), (false, del)] {
         let mut prev = KeySpan::default();
         for _ in 0..count {
-            let prefix = if encoding == Encoding::Front {
-                usize::from(array::<1>(&mut r)?[0])
-            } else {
-                0
-            };
+            let prefix = usize::from(array::<1>(&mut r)?[0]);
             let tail = usize::from(array::<1>(&mut r)?[0]);
             let key = read_key(&mut r, &mut out.arena, prev, prefix, tail, bytes, 253)?;
             if !valid_key(key.read(&out.arena).ok_or_else(invalid)?) {

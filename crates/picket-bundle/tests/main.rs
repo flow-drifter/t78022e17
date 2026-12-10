@@ -17,8 +17,7 @@ mod activation;
 mod admission;
 mod api;
 mod corruption;
-#[cfg(feature = "delta-bench")]
-mod delta_gate;
+mod delta;
 mod directory_sizes;
 mod golden;
 mod hints;

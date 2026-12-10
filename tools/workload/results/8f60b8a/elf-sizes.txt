@@ -1,3 +1,0 @@
-   text	   data	    bss	    dec	    hex	filename
-45012872	1085808	  27952	46126632	2bfd628	work/272/bins/78649da/picket-core
-53271216	1283288	  25648	54580152	340d3b8	work/272/bins/8f60b8a/picket-core

@@ -79,8 +79,9 @@ documents what it measures and where its boundaries are.
   build separate completely (10% per figure at 3 against 3) and what that implies over all the
   figures.
 - **Baselines.** The standard profile, 3 runs each of 4b93300 and 8559ef0 in ABBA order, built
-  with the same toolchain and flags. They are committed under `tools/workload/results/` with
-  `compare-4b93300-8559ef0.md`. Each commit was built from a `git archive` export, the two
+  with the same toolchain and flags. Their conclusions are in
+  [`docs/benchmarks/workload-baselines.md`](../benchmarks/workload-baselines.md); the raw runs are
+  in git history at `15fde24e4ca3fa240399a6d4ca4b426e0e4cbd16`. Each commit was built from a `git archive` export, the two
   sharing one target directory so dependency builds were reused. The exports and the target
   were deleted after the binaries were copied out.
 
@@ -88,7 +89,7 @@ documents what it measures and where its boundaries are.
 
 - Any stream can rerun `tools/workload/baseline.sh <base> <new>` and get a comparison that says
   which differences exceed the noise.
-- The committed baselines ran on a contended machine (the summaries list each contended phase).
+- The first baselines ran on a contended machine (the summaries list each contended phase).
   Their tails are upper bounds, and comparisons should be repeated on a quiet machine (5 runs a
   side) before a tail regression is acted on.
 - The README's budgets are set from these baselines; those measured under contention are
@@ -112,8 +113,6 @@ documents what it measures and where its boundaries are.
   metric names, core's two build log lines and its edge config/manifest publication log lines. A change there needs a matching harness change and a `HARNESS` version bump,
   which keeps older results from being compared silently with newer ones.
 
-The #272 rework workload checkpoint under `results/8f60b8a` uses harness v3 and remains
-provisional because of the delivery-attribution flaw described above. The v4 standard
-(5 per build) and fanout (3 per build) campaign is deferred until P1 fix #275 merges;
-#272 stays open. PR #274 ships the v4 harness and limited storage evidence, not a completed
-v4 workload refresh.
+The activation rework's workload checkpoint (`78649da` → `8f60b8a`) used harness v3 and remains
+[provisional](../benchmarks/workload-baselines.md#activation-rework-78649da--8f60b8a-provisional)
+because of the delivery-attribution flaw described above. The v4 rerun was dropped when #27 closed.

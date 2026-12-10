@@ -17,9 +17,9 @@ touched `bundles/mod.rs`, `dns/lookups.rs`, core `lookups/clients.rs` and the ke
 lines each. Each step rebases and rechecks the lines it touches.
 
 **Evidence.**
-- Measurement harness: 1a8b00e on `claude/project-thread-9kb106` (`tools/plan153/`,
-  `crates/picket-bundle/examples/plan153_formats.rs`). Revision 1 named it by its unpushed id
-  44550f6.
+- Measurement results: [`docs/benchmarks/plan153.md`](../benchmarks/plan153.md). The harness (`tools/plan153/`,
+  `crates/picket-bundle/examples/plan153_formats.rs`) was removed once the measurements were done
+  and is in git history at `15fde24e4ca3fa240399a6d4ca4b426e0e4cbd16`.
 - Earlier evidence, measured at 4b93300: a92d0bd `tools/followup153/` and cb45817 `evidence.zip`,
   both fetched and read.
 
@@ -165,7 +165,7 @@ All read at d309166:
 | Verdict sets (picket-bundle `verdict.rs`, core `lookups/verdict_sets.rs`, edge `bundles/verdicts.rs`, picket-lookup RAM tier) | Records, overlay, deltas, RAM invalidation and core's `Diff` / `verdict_set_overlay` keyed by hash | Keyed by name end to end. The base uses the front-coded page codec with a length-prefixed record value. Deltas carry names (§6.4). `Diff.index`, `touched` and `verdict_set_overlay` are keyed by name: the `hash BLOB` column becomes `name TEXT`, edited in place in `db/schema.rs` with a schema version bump and no migration. `rebuild_base` sorts by name. `activate_set_delta` takes names and invalidates the RAM tier by name. |
 | Overlay accounting (core `commit.rs`, `assemble.rs`, `verdict_sets::measure_overlay`) | Flat `KEY_OVERLAY_BYTES_PER_ENTRY = 30`; `measure_overlay` builds a hash-keyed table | `overlay::table_bytes(len, key_bytes)`: the reader's own allocation rule, `max(8, len + len/4 + 1)` slots × 24 B plus the key arena at its allocated size. The reader builds its table through the same function, so core's figure and the charged figure can't drift. `measure_overlay` builds the name-keyed table. |
 
-**Cost** (`tools/plan153/overlay.md`, real HaGeZi keys):
+**Cost** ([overlays](../benchmarks/plan153.md#overlays), real HaGeZi keys):
 - Today's table costs **30.0 B per entry at every size**: capacity is `len + len/4 + 1` slots of
   24 B, not a power of two. The real diff (4,100 entries, mean key 17.4 B) measures 30.0 B today
   and 47.5 B exact (+58%).
@@ -1269,7 +1269,7 @@ binary rich rules are deferred (§6.2).
 | Candidate | Verdict | Evidence |
 |---|---|---|
 | Front-coded full-key cold pages | **Adopt**, with restart points every 16 rows and no row cap | §6.3 |
-| Full-key hash pages ("hashfull") | Reject (control) | 69 B/key: 1.9× legacy and 5.8× front-coded (`tools/plan153/pages.md`). The evidence agrees: 9,199,616 B against 2,998,272 B at 141,561 keys. |
+| Full-key hash pages ("hashfull") | Reject (control) | 69 B/key: 1.9× legacy and 5.8× front-coded ([cold pages](../benchmarks/plan153.md#cold-pages)). The evidence agrees: 9,199,616 B against 2,998,272 B at 141,561 keys. |
 | SQLite cold control | Reject for the edge | 30.5 B/key at 141k keys (a92d0bd `results/README.md`). It adds a page cache per open database (2 MiB per shard in the control) and statement preparation on every lookup, and is a new edge dependency outside record 0031's per-page checksum and refetch contract. Exact lookup p99 is 24.6 µs locally, against 1.8 µs for the page primitive (evidence `components.csv`, scale13). |
 | gzip binary deltas | **Adopt** for key, cold and verdict deltas, keys front-coded, if the step 3 gate passes | §6.4 |
 | IP range deltas in binary | Measure separately; keep today's JSON lines unless binary wins on its own | §6.4 |
@@ -1282,7 +1282,7 @@ binary rich rules are deferred (§6.2).
 <!-- split -->
 ### 6.3 Cold pages
 
-Measured on real keys (`tools/plan153/pages.md`): HaGeZi TIF ∪ Ultimate, 1,091,390 keys, mean 17.6
+Measured on real keys ([cold pages](../benchmarks/plan153.md#cold-pages)): HaGeZi TIF ∪ Ultimate, 1,091,390 keys, mean 17.6
 B, one shard. Rows per probe are in-page comparisons after the single 4 KiB read every layout makes.
 
 | Layout | B/key on disk | Pages | RAM directory | Rows per probe (hit / miss) |
@@ -1320,7 +1320,7 @@ sorted key-set view with no per-shard sort; and two writer failure modes go (`Du
 
 ### 6.4 Deltas
 
-Measured on real keys (`tools/plan153/deltas.md`). Decode times are medians of 15 runs with the
+Measured on real keys ([deltas](../benchmarks/plan153.md#prototype)). Decode times are medians of 15 runs with the
 [min–max] range, on a shared 4-CPU machine; other columns are counts. Allocation counts include
 reallocations.
 
@@ -1452,8 +1452,8 @@ merged, so a reason names the head. `PartId` gains `Overrides(u16)`, a layer ind
 
 ## 7. Measurements
 
-**Done** (the sources for every figure above): overlay cost, `tools/plan153/overlay.md` at 1a8b00e
-(§2); cold pages, `pages.md` (§6.3); deltas, `deltas.md` (§6.4); the reported false block, the
+**Done** (the sources for every figure above): [overlay cost](../benchmarks/plan153.md#overlays)
+(§2); [cold pages](../benchmarks/plan153.md#cold-pages) (§6.3); [deltas](../benchmarks/plan153.md#prototype) (§6.4); the reported false block, the
 zero-fetch figure and the collision failures, a92d0bd `results/` and `wire-publications.json`; the
 SQLite control and the FST validator, cb45817 `evidence.zip` (`components.csv`).
 

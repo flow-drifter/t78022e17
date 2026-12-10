@@ -141,10 +141,10 @@ workload ended with a 3.4 GiB log.
   written bytes.
 
 On `scale-150` the baseline, `sql-current`, runs the import and the first build only
-(`run --stop-after settle`, results under `results/first-build-only/`). Its whole run wrote
+(`run --stop-after settle`, written to `results/first-build-only/`). Its whole run wrote
 159 GiB in 45 minutes on `scale-50`; at 150 feeds the import and the first build alone wrote
 246 GiB in 37 minutes, and the whole run would have written about 380 GiB on a disk shared with
-other work, for a trend the three smaller workloads already show. The committed run was watched
+other work, for a trend the three smaller workloads already show. The recorded run was watched
 by a guard that would have stopped it with less than 8 GiB of disk free; the lowest was 13 GiB.
 `summary.py`
 checks such a run against the complete runs of its workload (entry digests after the import,
@@ -277,6 +277,13 @@ result of the matrix proper comes from one code path.
 
 ## Results
 
+[`docs/benchmarks/storage-bench.md`](../../docs/benchmarks/storage-bench.md) has the conclusions.
+The raw runs and generated tables behind it are in git history at
+`15fde24e4ca3fa240399a6d4ca4b426e0e4cbd16`. `results/` is ignored by git: record a new campaign's
+conclusions in `docs/benchmarks/` and attach its raw output to the issue or CI run.
+
+The scripts write:
+
 `results/<workload>/<layout>-<n>.json` is one run; `results/crash/` the interruption tests;
 `results/chunk-500k/` the two compacted SQL layouts on `scale-10` with 500 000 rows per
 transaction instead of 50 000; `results/large-feed/` and `results/large-feed-packed/` the
@@ -287,7 +294,7 @@ range of the repeats in every cell; `results/summary.md` (written by `summary.py
 per measure with the workloads side by side, and is what the decision record
 (`docs/decisions/0003-feed-storage.md`) quotes.
 
-The committed results were measured on a 4-CPU, 15 GiB virtual machine (Linux 6.18, ext4 on a
+The recorded results were measured on a 4-CPU, 15 GiB virtual machine (Linux 6.18, ext4 on a
 virtual disk) shared with other builds; the load average at the start of every run is in its
 result file and was between 2 and 18. Repeats are there to show the noise: where a table gives
 `a (b–c)`, `a` is the median and `b–c` the range. Disk figures do not depend on the load;

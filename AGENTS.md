@@ -50,6 +50,9 @@ There are no users and no deployed databases.
   have the API return what the UI needs.
 - Do not add new mechanisms to guard against races that your own change introduced. Simplify
   the change instead.
+- Record benchmark and measurement conclusions as concise Markdown under `docs/benchmarks/`. Do not
+  commit raw `.json` or `.txt` benchmark runs or profiler dumps; attach them to the issue or CI run
+  instead.
 
 ## Review findings
 
