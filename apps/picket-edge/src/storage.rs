@@ -873,6 +873,13 @@ impl Storage {
     /// Checks at start, every minute, within a second of a mount change and on request; recounts
     /// disk use every 10 minutes.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+        let own_table = self
+            .checker
+            .as_ref()
+            .map(|c| c.mounts.own.clone())
+            .unwrap_or_default();
+        // Read before the first check, so a mount change after it is noticed by the first poll.
+        let mut last_table = mount_digest(&own_table);
         let me = Arc::clone(&self);
         tokio::task::spawn_blocking(move || {
             // The check first: a start from disk waits for it (`first_check`), and not for
@@ -890,12 +897,6 @@ impl Storage {
                 tokio::task::spawn_blocking(move || me.recount()).await?;
             }
         }
-        let own_table = self
-            .checker
-            .as_ref()
-            .map(|c| c.mounts.own.clone())
-            .unwrap_or_default();
-        let mut last_table = mount_digest(&own_table);
         let mut poll = tokio::time::interval(Duration::from_secs(1));
         let mut last_full = Instant::now();
         let mut last_recount = Instant::now();
