@@ -152,7 +152,13 @@ struct Exporting;
 
 impl Exporting {
     fn start() -> Option<Self> {
-        (!EXPORTING.swap(true, Ordering::AcqRel)).then_some(Self)
+        // Built only once acquired: a guard made and dropped on refusal would clear the flag the
+        // running export holds.
+        if EXPORTING.swap(true, Ordering::AcqRel) {
+            None
+        } else {
+            Some(Self)
+        }
     }
 }
 
@@ -196,4 +202,19 @@ pub fn export_schema(_: &mut super::openapi::Components) -> serde_json::Value {
         "type": "string",
         "description": "Core's lines, oldest first, one per line: time, severity, module and text."
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_export_leaves_the_running_one_holding_the_slot() {
+        let running = Exporting::start().expect("free");
+        assert!(Exporting::start().is_none());
+        // A second refusal: the first one didn't free the slot.
+        assert!(Exporting::start().is_none());
+        drop(running);
+        assert!(Exporting::start().is_some());
+    }
 }
