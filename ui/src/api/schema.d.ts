@@ -3741,6 +3741,12 @@ export interface components {
              */
             profile?: string | null;
             /**
+             * @description The revision of the entry as read (#266; read-only, ignored on save): a save sent with it
+             *     (`PUT clients/{id}?base_revision=…`) is refused with `409 intent_changed` once the entry
+             *     changed since.
+             */
+            revision?: string | null;
+            /**
              * @description Address ranges (CIDR or a bare address).
              * @default []
              */
@@ -11917,7 +11923,15 @@ export interface operations {
     };
     putClients: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description The `revision` the body was composed from: a profile's or edge's resolved view
+                 *     (`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The
+                 *     save is refused with `409 intent_changed` unless the entity still has it, so nothing
+                 *     written since that read is lost. Left out, the save is unconditional.
+                 */
+                base_revision?: string;
+            };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
@@ -11942,6 +11956,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `intent_changed`: base_revision no longer matches the client entry; read it again. Nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
@@ -12694,7 +12717,8 @@ export interface operations {
         parameters: {
             query?: {
                 /**
-                 * @description The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the
+                 * @description The `revision` the body was composed from: a profile's or edge's resolved view
+                 *     (`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The
                  *     save is refused with `409 intent_changed` unless the entity still has it, so nothing
                  *     written since that read is lost. Left out, the save is unconditional.
                  */
@@ -16694,7 +16718,8 @@ export interface operations {
         parameters: {
             query?: {
                 /**
-                 * @description The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the
+                 * @description The `revision` the body was composed from: a profile's or edge's resolved view
+                 *     (`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The
                  *     save is refused with `409 intent_changed` unless the entity still has it, so nothing
                  *     written since that read is lost. Left out, the save is unconditional.
                  */

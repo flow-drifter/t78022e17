@@ -247,10 +247,12 @@ pub struct LookupSaveQuery {
     pub clear_cached_verdicts: Option<bool>,
 }
 
-/// `PUT profiles/{id}`'s and `PUT edges/{id}`'s query string (#71).
+/// `PUT profiles/{id}`'s and `PUT edges/{id}`'s (#71), and `PUT clients/{id}`'s (#266) query
+/// string.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct IntentSaveQuery {
-    /// The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the
+    /// The `revision` the body was composed from: a profile's or edge's resolved view
+    /// (`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The
     /// save is refused with `409 intent_changed` unless the entity still has it, so nothing
     /// written since that read is lost. Left out, the save is unconditional.
     pub base_revision: Option<String>,
@@ -261,7 +263,7 @@ impl IntentSaveQuery {
         let base_revision = match &self.base_revision {
             None => None,
             Some(r) => Some(crate::config::layers::parse_revision(r).ok_or_else(|| {
-                ApiError::bad_request("base_revision: 32 hex digits, a resolved view's revision")
+                ApiError::bad_request("base_revision: 32 hex digits, a revision core returned")
             })?),
         };
         Ok(crate::config::SaveOpts {
@@ -405,10 +407,14 @@ fn entity_routes(r: EntityRoute) -> Routes {
                 update_entity(s, kind, actor(peer), id, opts, body)
             },
         ),
-        EntityKind::Profile => routes.route(
+        EntityKind::Profile | EntityKind::Client => routes.route(
             put.query::<IntentSaveQuery>().err(
                 "409",
-                "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed.",
+                if kind == EntityKind::Client {
+                    "`intent_changed`: base_revision no longer matches the client entry; read it again. Nothing changed."
+                } else {
+                    "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed."
+                },
             ),
             move |State(s): State<SharedState>,
                   peer: Option<axum::Extension<PeerAddr>>,

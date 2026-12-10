@@ -34,6 +34,8 @@ mod trust_store;
 mod upstream;
 mod upstream_group;
 
+pub(crate) use client::client_revision;
+
 #[cfg(test)]
 mod tests;
 
@@ -96,7 +98,7 @@ pub struct SaveOpts {
     /// stops selecting (feeds.md §1 "asks first, then deletes them").
     pub delete_unselected: bool,
     /// Profiles and edges (#71): the intent revision a read-modify-write was composed from
-    /// (`View.revision`); the save is refused (`409 intent_changed`) unless the entity still has
+    /// (`View.revision`); clients (#266): the entry's `revision` as read. The save is refused (`409 intent_changed`) unless the entity still has
     /// it, so nothing written between that read and this save is lost.
     pub base_revision: Option<[u8; 16]>,
 }

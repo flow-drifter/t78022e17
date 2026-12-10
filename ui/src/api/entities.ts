@@ -123,7 +123,7 @@ export async function createEntity<K extends EntityKind>(kind: K, body: EntityTy
 export interface SaveFlags {
   clear_cached_verdicts?: boolean;
   delete_unselected?: boolean;
-  /** Profiles and edges (#71): the resolved view's `revision` the body was composed from; core refuses the save (`409 intent_changed`) once the entity changed since. */
+  /** Profiles and edges (#71): the resolved view's `revision` the body was composed from; clients (#266): the entry's `revision` as read. Core refuses the save (`409 intent_changed`) once the entity changed since. */
   base_revision?: string;
 }
 
