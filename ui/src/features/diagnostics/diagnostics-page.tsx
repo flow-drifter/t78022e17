@@ -115,22 +115,36 @@ function CoreExport({ search }: Readonly<{ search: DiagnosticsSearch }>) {
   );
 }
 
-function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
-  const following = search.follow !== false;
+/** A page of a source's lines, as both core and the edges give them. */
+interface LinesPage {
+  items: Line[];
+  next_cursor?: string | null;
+}
+
+/**
+ * A source's lines, read a page at a time (`read`, from the chosen window's start), with Follow,
+ * Load older and what the last page says of missing lines (`gap`).
+ */
+function PagedLines<P extends LinesPage>({
+  search,
+  queryKey,
+  read,
+  head,
+  empty,
+  gap,
+}: Readonly<{
+  search: DiagnosticsSearch;
+  queryKey: readonly unknown[];
+  read: (cursor: string | undefined, from: string | undefined, signal: AbortSignal) => Promise<P>;
+  head?: React.ReactNode;
+  empty: React.ReactNode;
+  gap: (last: P | undefined, more: boolean) => React.ReactNode;
+}>) {
   const win = search.window;
-  const query = { severity: search.severity, q: search.q };
   const q = usePagedList({
-    queryKey: ["diagnostics", "core", query, search.window ?? null],
-    fetchPage: (cursor, signal) => {
-      // A window ends now, so each read, Follow's included, moves its start on.
-      const from = windowStart(search);
-      return unwrap(
-        client.GET("/api/ui/v1/diagnostics/core", {
-          params: { query: { ...query, from, cursor } },
-          signal,
-        }),
-      );
-    },
+    queryKey: [...queryKey, win ?? null],
+    // A window ends now, so each read, Follow's included, moves its start on.
+    fetchPage: (cursor, signal) => read(cursor, windowStart(search), signal),
     rowKey: (l) => l.id,
     // A followed window moves on while older pages stay loaded: lines that left it go as each refresh lands.
     keep: win
@@ -139,25 +153,37 @@ function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
           return (l) => Date.parse(l.at) >= from;
         }
       : undefined,
-    interval: following ? FOLLOW_MS : undefined,
+    interval: search.follow === false ? undefined : FOLLOW_MS,
   });
   if (!q.data) return q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : <LoadingState rows={6} />;
   const lines = q.data.pages.flatMap((p) => p.items);
-  const last = q.data.pages.at(-1);
   return (
     <div className="space-y-3">
-      <CoreExport search={search} />
+      {head}
       <PagedListError query={q} placement="top" what="older lines" />
-      {lines.length ? <Lines lines={lines} /> : <Empty title="No lines match">Core keeps the lines it wrote since it last started. Change the filters to see more.</Empty>}
+      {lines.length ? <Lines lines={lines} /> : <Empty title="No lines match">{empty}</Empty>}
       <PagedListError query={q} placement="bottom" what="older lines" />
-      {q.hasNextPage ? (
+      {gap(q.data.pages.at(-1), q.hasNextPage)}
+      {q.hasNextPage && (
         <Button variant="outline" onClick={() => void q.fetchNextPage()} disabled={q.isFetching}>
           Load older
         </Button>
-      ) : (
-        <Gap gap={last?.gap} />
       )}
     </div>
+  );
+}
+
+function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
+  const query = { severity: search.severity, q: search.q };
+  return (
+    <PagedLines
+      search={search}
+      queryKey={["diagnostics", "core", query]}
+      read={(cursor, from, signal) => unwrap(client.GET("/api/ui/v1/diagnostics/core", { params: { query: { ...query, from, cursor } }, signal }))}
+      head={<CoreExport search={search} />}
+      empty="Core keeps the lines it wrote since it last started. Change the filters to see more."
+      gap={(last: Page | undefined, more) => (more ? null : <Gap gap={last?.gap} />)}
+    />
   );
 }
 
@@ -184,51 +210,18 @@ function EdgeFacts({ source }: Readonly<{ source: Source }>) {
 
 /** A connected edge's lines, read from it a page at a time. */
 function EdgeLines({ source, search }: Readonly<{ source: Source; search: DiagnosticsSearch }>) {
-  const following = search.follow !== false;
-  const win = search.window;
   const process = search.process ?? "edge";
   const query = { process, severity: search.severity, q: search.q };
-  const q = usePagedList({
-    queryKey: ["diagnostics", "edge", source.id, query, search.window ?? null],
-    fetchPage: (cursor, signal) => {
-      const from = windowStart(search);
-      return unwrap(
-        client.GET("/api/ui/v1/diagnostics/edges/{id}", {
-          params: { path: { id: source.id }, query: { ...query, from, cursor } },
-          signal,
-        }),
-      );
-    },
-    rowKey: (l) => l.id,
-    keep: win
-      ? () => {
-          const from = Date.now() - WINDOW_SECONDS[win] * 1000;
-          return (l) => Date.parse(l.at) >= from;
-        }
-      : undefined,
-    interval: following ? FOLLOW_MS : undefined,
-  });
-  if (!q.data) return q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : <LoadingState rows={6} />;
-  const lines = q.data.pages.flatMap((p) => p.items);
-  const last = q.data.pages.at(-1);
   return (
-    <div className="space-y-3">
-      <PagedListError query={q} placement="top" what="older lines" />
-      {lines.length ? (
-        <Lines lines={lines} />
-      ) : (
-        <Empty title="No lines match">
-          The edge is connected, but none of the lines {PROCESS_WORD[process]} wrote that the edge still keeps match. Change the filters to see more.
-        </Empty>
-      )}
-      <PagedListError query={q} placement="bottom" what="older lines" />
-      <EdgeGap gap={last?.gap} />
-      {q.hasNextPage && (
-        <Button variant="outline" onClick={() => void q.fetchNextPage()} disabled={q.isFetching}>
-          Load older
-        </Button>
-      )}
-    </div>
+    <PagedLines
+      search={search}
+      queryKey={["diagnostics", "edge", source.id, query]}
+      read={(cursor, from, signal) =>
+        unwrap(client.GET("/api/ui/v1/diagnostics/edges/{id}", { params: { path: { id: source.id }, query: { ...query, from, cursor } }, signal }))
+      }
+      empty={`The edge is connected, but none of the lines ${PROCESS_WORD[process]} wrote that the edge still keeps match. Change the filters to see more.`}
+      gap={(last: EdgePage | undefined) => <EdgeGap gap={last?.gap} />}
+    />
   );
 }
 
