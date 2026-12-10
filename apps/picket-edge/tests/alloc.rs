@@ -29,10 +29,13 @@
 //!   boxed future ([`FW_STEP`]): each address's `client_ttl` comes from the answer's facts and
 //!   the reply's TTL rule, never from decoding the reply again.
 //!
-//! **Method:** one test in its own binary, since the counting allocator is global. The edge runs
-//! on a current-thread runtime and each measured query is polled once, synchronously, so none of
-//! its background tasks runs inside a measurement: transport and task overhead (sockets, the
-//! listener's task) and the shipping of log records to core aren't counted. Each fixture is
+//! **Method:** one test in its own binary, since the counting allocator is global. It counts per
+//! thread, and only the serving thread's operations are read: the edge's blocking work runs on
+//! threads of its own and may overlap a whole measurement (the log shipper reading its spool back
+//! each second, temporary-allow expiry). The edge runs on a current-thread runtime and each
+//! measured query is polled once, synchronously, so none of its background tasks runs inside a
+//! measurement either: transport and task overhead (sockets, the listener's task) and the
+//! shipping of log records to core aren't counted. Each fixture is
 //! served three times first (first-use allocations: the device's bucket, the allow index,
 //! matchers), then each count is the least of 7 runs, with inputs prepared and results dropped
 //! outside the count.
@@ -49,13 +52,11 @@
 
 mod dnsh;
 
-use std::alloc::System;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use futures_util::FutureExt as _;
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 use picket_api::logs::Proto;
 use picket_edge::dns::cache::{Entry, KeyRef};
@@ -64,9 +65,6 @@ use picket_edge::edge::Edge;
 use picket_edge::hooks::{Activation, ActivationTarget, Activator};
 use picket_rules::matcher::BundlePurpose;
 use picket_wire::{AnswerLimits, CacheValue, SentQuery};
-
-#[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 /// The most allocation operations the log step may add on the baseline fixtures (`query_log: all`
 /// over `query_log: none`).
@@ -289,17 +287,17 @@ fn serve_inbound(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>) -> (u16, Option<Ve
 }
 
 /// The least count of allocation operations (allocations plus reallocations: a buffer that grows
-/// counts each time it moves, as in `picket-wire`'s and `picket-bundle`'s budgets) of `f` over 7
-/// runs, inputs prepared and the result dropped outside the count.
+/// counts each time it moves, as in `picket-wire`'s and `picket-bundle`'s budgets) `f` makes on
+/// this thread over 7 runs, inputs prepared and the result dropped outside the count.
 fn least<P, R>(mut prep: impl FnMut() -> P, mut f: impl FnMut(P) -> R) -> usize {
     (0..7)
         .map(|_| {
             let p = prep();
-            let reg = Region::new(GLOBAL);
-            let r = f(p);
-            let s = reg.change();
+            let mut r = None;
+            // `count_total` has reallocations too: the crate's allocator makes each a new allocation.
+            let n = allocation_counter::measure(|| r = Some(f(p))).count_total;
             drop(r);
-            s.allocations + s.reallocations
+            n as usize
         })
         .min()
         .unwrap()
