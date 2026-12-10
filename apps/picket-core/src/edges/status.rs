@@ -227,12 +227,7 @@ fn condition_steps(
                     return Some(format!(
                         "The dns listener the redirected networks ({nets}) use is bound to {ip} only, so \
                          it can't receive {family} queries, and some queries on monitor and off networks \
-                         may be unfiltered. Bind it to all addresses ([::]:{port}){}.",
-                        if family == "ipv6" {
-                            ", or turn off IPv6 in this edge's port-53 redirect check"
-                        } else {
-                            ""
-                        }
+                         may be unfiltered. Bind it to all addresses ([::]:{port})."
                     ));
                 }
                 Some(ip) => format!("{ip}, the address the dns listener is bound to,"),
@@ -2195,12 +2190,8 @@ mod tests {
             s.contains("bound to 10.20.1.1 only, so it can't receive ipv6 queries"),
             "{s}"
         );
-        assert!(s.contains("turn off IPv6"), "{s}");
         let s = steps("[fd00::1]:5335", "ipv4");
-        assert!(
-            s.contains("can't receive ipv4 queries") && !s.contains("turn off IPv6"),
-            "{s}"
-        );
+        assert!(s.contains("can't receive ipv4 queries"), "{s}");
     }
 
     #[test]
