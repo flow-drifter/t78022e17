@@ -82,7 +82,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   attribution_unavailable: { effect: "Core could not replay a decision to check it, so that decision is not audited. Filtering is not affected." },
   alert_evidence_full: { effect: "The storage for alert evidence is full. Alerts are still raised, but copies of their records may not be kept." },
   upstream_invalid_spike: { effect: "An upstream returns many invalid answers. Devices may get failures for names it answers." },
-  edge_redirect_missing: { effect: "The rule that sends plain DNS (port 53) to the edge is missing. Devices that use another resolver are not filtered." },
+  edge_redirect_missing: { effect: "Picket can't verify that every plain DNS (port 53) flow on the redirected networks is sent to the gateway's own address at the edge's DNS listener port. Devices that use another resolver may not be filtered. Check that the gateway's redirect covers both TCP and UDP, points at the gateway's own address on that network at the listener's port, and isn't overridden by an earlier NAT rule." },
   edge_fw_catch_all: { effect: "A network's catch-all firewall rule does not reject, so destinations Picket has not let through may still be reachable on that network." },
   edge_fw_drift: { effect: "The firewall entries on the edge's device differ from the ones the edge keeps. What the firewall enforces may not match what Picket decided." },
   edge_fw_layout_unknown: { effect: "The edge found no place in the device's firewall for its check, so the destination firewall is not enforced there." },
