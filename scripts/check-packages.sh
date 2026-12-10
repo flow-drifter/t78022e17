@@ -372,14 +372,16 @@ profile_matches() { # llvm-profdata show --all-functions, nm
 }
 
 # The edge release tarball of <version> from target/release, into <dir>. It ships the binaries
-# stripped, as core's .deb does; edge_symbols keeps what that removes.
+# stripped, as core's .deb does; edge_symbols keeps what that removes. Symbol names go too (9.5 MB
+# on x86_64): only a backtrace reads them, and the units don't set RUST_BACKTRACE. A panic's file and
+# line stay, in .rodata, and so does a next version's .picket_version (GNU strip keeps it).
 edge_release() { # version, dir
 	name="picket-edge-$1-$arch"
 	release_dir=$2
 	stagedir=$(mktemp -d)
 	mkdir -m 0755 "$stagedir/$name"
 	for b in picket-edge picket-edge-helper picket-edge-update; do
-		strip -o "$stagedir/$name/$b" "$tdir/$b" || return 1
+		strip --strip-all -o "$stagedir/$name/$b" "$tdir/$b" || return 1
 		chmod 0755 "$stagedir/$name/$b"
 	done
 	tar_gz "$release_dir"

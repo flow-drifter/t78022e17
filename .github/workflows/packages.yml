@@ -286,6 +286,18 @@ jobs:
       - name: C reboot (arm64). Real reboot in a Debian 13 (trixie) container
         run: scripts/check-packages.sh core-reboot
 
+      # Test builds, like the x86_64 `packages`: they trust only the run's key.
+      - name: Upload the edge release and its debug symbols
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages-edge-arm64
+          path: |
+            target/packages/BUILD-INFO.tsv
+            target/packages/edge
+            target/packages/edge-dbgsym
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Keep the evidence
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -298,7 +298,8 @@ The package workflow runs the following stages.
   `-dbgsym` `.ddeb` (kept 30 days as an artifact). It must serve `ui/dist`'s `index.html` and a
   hashed asset, not the placeholder, and accept a sign-in with the first password
   (`POST /api/ui/v1/session`). The edge release's binaries are stripped too, with their symbols in
-  `edge-dbgsym/` (the `picket-edge-dbgsym` artifact, kept 30 days).
+  `edge-dbgsym/` (the `picket-edge-dbgsym` artifact, kept 30 days; arm64's are with its release in
+  `packages-edge-arm64`, kept 7 days).
 - **C** (its own runner, systemd): core is installed, init runs once, the password stays out of
   the journal, both units are restarted, and the package is reinstalled, removed and purged. The
   data, identity and password must survive. Then `core-reboot` runs a real reboot (on both `amd64`
