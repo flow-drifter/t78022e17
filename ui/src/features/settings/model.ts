@@ -159,13 +159,25 @@ export const SETTING: Record<string, SettingDef> = Object.fromEntries(SETTINGS.m
 /** Field path → label, for a form's error summary. */
 export const LABELS: Record<string, string> = Object.fromEntries(SETTINGS.map((s) => [s.key, s.label]));
 
-/** A form's values: each setting by its key, and under `RESET` the keys Reset was pressed for. */
+/** A form's values: each setting by its key, under `RESET` the keys Reset was pressed for, and under `STORED` the keys core stores. */
 export type Values = Record<string, unknown>;
 
 /** The keys whose stored value the save removes (`null`): set by Reset, cleared by editing the setting again. */
 export const RESET = "$reset";
 
 export const resetKeys = (v: Values): string[] => (v[RESET] as string[] | undefined) ?? [];
+
+/**
+ * The keys core stored when the values were read (`SettingsView.stored`), of the settings the form
+ * holds. Part of the values, so a pin or unpin elsewhere is a change under the draft even where
+ * the value stays (#249).
+ */
+export const STORED = "$stored";
+
+const isUnder = (key: string, stored: string) => stored === key || stored.startsWith(`${key}.`);
+
+/** The stored keys of a setting: its own, or each stored field of one stored per field. */
+export const storedOf = (v: Values, key: string): string[] => ((v[STORED] as string[] | undefined) ?? []).filter((s) => isUnder(key, s));
 
 function at(obj: unknown, key: string): unknown {
   let cur = obj;
@@ -181,14 +193,15 @@ export function defaultOf(key: string): unknown {
   return schemaDefault("Settings", key);
 }
 
-/** Each setting's value in effect: what core answered, or its default for a key the answer leaves out. */
-export function valuesOf(settings: Settings): Values {
+/** Each setting's value in effect (what core answered, or its default for a key the answer leaves out), and which of them core stores. */
+export function valuesOf(settings: Settings, stored: readonly string[] = []): Values {
   const out: Values = {};
   for (const s of SETTINGS) {
     const v = at(settings, s.key);
     out[s.key] = v === undefined ? defaultOf(s.key) : v;
   }
   out[RESET] = [];
+  out[STORED] = stored.filter((k) => SETTINGS.some((s) => isUnder(s.key, k)));
   return out;
 }
 
@@ -238,15 +251,32 @@ export function changedKeys(base: Values, values: Values): string[] {
   return SETTINGS.map((s) => s.key).filter((k) => !sameValue(k, base[k], values[k]));
 }
 
+/** The stored keys of a setting that were set (pinned) and reset (unpinned) between two reads. */
+export function pinMoves(key: string, base: Values, now: Values): { set: string[]; reset: string[] } {
+  const [was, is] = [storedOf(base, key), storedOf(now, key)];
+  return { set: is.filter((k) => !was.includes(k)), reset: was.filter((k) => !is.includes(k)) };
+}
+
+/** The keys that moved between two reads: another value, or pinned or unpinned at the same one. */
+export function movedKeys(base: Values, now: Values): string[] {
+  return SETTINGS.map((s) => s.key).filter((k) => !sameValue(k, base[k], now[k]) || !deepEqual(storedOf(base, k), storedOf(now, k)));
+}
+
+/** Whether sending `change` for a setting (`changesOf`) undoes pins or unpins made elsewhere. */
+export function undoesPins(key: string, change: unknown, moves: { set: string[]; reset: string[] }): boolean {
+  const sent = (k: string) => (k === key || change === null ? change : (change as Record<string, unknown> | undefined)?.[k.slice(key.length + 1)]);
+  return moves.set.some((k) => sent(k) === null) || moves.reset.some((k) => sent(k) !== null && sent(k) !== undefined);
+}
+
 /**
  * What a save sends for each changed key: its whole value, or `null` (remove the stored row) for
  * a key that was Reset and still holds the default.
  */
-export function changesOf(base: Values, values: Values, stored: readonly string[] = []): Record<string, unknown> {
+export function changesOf(base: Values, values: Values): Record<string, unknown> {
   const reset = resetKeys(values);
   // A Reset key core stores is sent as null even where its value already is the default (an
   // explicit `false` set here, #71): the save removes the row, so it follows the default again.
-  const isStored = (k: string) => stored.some((x) => x === k || x.startsWith(`${k}.`));
+  const isStored = (k: string) => storedOf(base, k).length > 0;
   // A field of a setting stored per field (`crosscheck.max_per_minute`) Reset on its own: sent as
   // null for that field, the setting's other fields as they changed. It is sent whether or not
   // core's latest read still stores the field (another writer may have reset it too): null

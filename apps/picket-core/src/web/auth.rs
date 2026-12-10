@@ -1042,7 +1042,7 @@ mod tests {
         let ip: IpAddr = "192.0.2.21".parse().unwrap();
 
         let make_settings = |idle_mins: u64| {
-            let mut st = crate::settings::Settings::default();
+            let mut st = crate::settings::Snapshot::default();
             st.web.session_idle = picket_api::DurationStr::minutes(idle_mins);
             st.web.session_lifetime = picket_api::DurationStr::hours(12);
             Arc::new(st)

@@ -1105,7 +1105,7 @@ pub struct SettingsView {
     pub settings: crate::settings::Settings,
     /// The settings' version: pass it as `base_version` to `PUT settings`, which then refuses
     /// the write (409, `settings_changed`) if the settings changed since. It changes with every
-    /// write that changes a value, a LAN CA rotation included.
+    /// write that changes a value (a LAN CA rotation included) or `stored`.
     pub version: String,
     /// The compiled-in release keys (`release_keys`).
     pub release_keys: Vec<String>,
@@ -1122,21 +1122,11 @@ pub struct SettingsView {
     pub stored: Vec<String>,
 }
 
-async fn settings_view(state: &SharedState, s: crate::settings::Settings) -> ApiResult<SettingsView> {
-    let stored = state
-        .db
-        .read(|c| {
-            let mut st = c.prepare("SELECT key FROM settings ORDER BY key")?;
-            let keys = st
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, anyhow::Error>(keys)
-        })
-        .await?;
+async fn settings_view(state: &SharedState, s: crate::settings::Snapshot) -> ApiResult<SettingsView> {
     Ok(SettingsView {
-        stored,
-        version: crate::settings::version(&s),
-        settings: s,
+        version: s.version(),
+        stored: s.stored.into_iter().collect(),
+        settings: s.settings,
         release_keys: crate::settings::release_keys(),
         read_only: Vec::new(),
         lanca: crate::lanca::rotation::view(state).await?,

@@ -10,9 +10,8 @@ import { seed } from "./seed";
 type Rec = Record<string, unknown>;
 type View = { stored: Rec; effective: Rec; provenance: Record<string, { source: string }> };
 
-function demo(stored?: string[]) {
-  const settings = (core as Record<string, unknown>)["/settings"] as Rec;
-  const state = seed({ ...wave5, ...core, ...(stored ? { "/settings": { ...settings, stored } } : {}) });
+function demo() {
+  const state = seed({ ...wave5, ...core });
   return { state, request: (method: string, path: string, body?: unknown) => handle(state, method, path, new URLSearchParams(), body) };
 }
 
@@ -54,12 +53,9 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(((request("GET", `/edges/${id}/resolved`).body as View).effective.logging as Rec).retention_h).toBe(48);
     expect(request("PUT", "/settings", { web: null }).status).toBe(422);
     expect(request("PUT", "/settings", { crosscheck: { max_per_minute: 30 } }).status).toBe(200);
-    const cc = request("GET", "/settings").body as { settings: { crosscheck: Rec }; stored?: string[] };
+    const cc = request("GET", "/settings").body as { settings: { crosscheck: Rec } };
     // The cross-check's other fields stay as they were.
     expect(cc.settings.crosscheck).toMatchObject({ max_per_minute: 30, negative: true, sinkhole: true });
-    // The captured settings don't say which keys they store: the view leaves the list out rather
-    // than calling every setting inherited.
-    expect(cc).not.toHaveProperty("stored");
     expect(request("PUT", "/settings", { crosscheck: null }).status).toBe(200);
   });
 
@@ -132,13 +128,15 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [] }).status).toBe(409);
   });
 
-  it("track the stored settings by the keys core declares, when the captured settings list them", () => {
-    const { request } = demo(["web.port"]);
+  it("track the stored settings by the keys core declares", () => {
+    const { request } = demo();
     const stored = () => (request("GET", "/settings").body as { stored: string[] }).stored;
-    expect(stored()).toEqual(["web.port"]);
+    // What `picket-core init` stores, and the demo's own name for this page.
+    expect(stored()).toEqual(["default_profile", "edge_api.port", "lanca.zones", "web.addresses", "web.names", "web.port"]);
     expect(request("PUT", "/settings", { crosscheck: { max_per_minute: 30 }, dnssec: { audit: { enabled: true } }, alerts: { delays: { edge_offline: "10m" } } }).status).toBe(200);
     // Nested keys whole (`dnssec.audit.enabled`), a key stored whole as one (`alerts.delays`).
-    expect(stored()).toEqual(["alerts.delays", "crosscheck.max_per_minute", "dnssec.audit.enabled", "web.port"]);
+    expect(stored()).toEqual(expect.arrayContaining(["alerts.delays", "crosscheck.max_per_minute", "dnssec.audit.enabled", "web.port"]));
+    expect(stored()).toHaveLength(9);
     expect(request("PUT", "/settings", { crosscheck: null }).status).toBe(200);
     // The reset takes every stored field of the cross-check with it.
     expect(stored().filter((k) => k.startsWith("crosscheck"))).toEqual([]);
@@ -151,6 +149,34 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(stored()).not.toContain("web.port");
     // The capture set the port (18443); its reset brings back core's default, not the capture's.
     expect((request("GET", "/settings").body as { settings: { web: { port: number } } }).settings.web.port).toBe(8443);
+  });
+
+  it("give a pin or unpin at the default a new version, and refuse a save from a read made before it (#249)", () => {
+    const { state } = demo();
+    const read = () => {
+      const v = handle(state, "GET", "/settings", new URLSearchParams(), undefined).body as { version: string; stored: string[]; settings: { crosscheck: Rec } };
+      expect(v.settings.crosscheck.max_per_minute).toBe(60);
+      return { version: v.version, pinned: v.stored.includes("crosscheck.max_per_minute") };
+    };
+    const put = (base: string, body: unknown) => handle(state, "PUT", "/settings", new URLSearchParams({ base_version: base }), body);
+    const inherited = read();
+    expect(inherited.pinned).toBe(false);
+    const saved = put(inherited.version, { crosscheck: { max_per_minute: 60 } });
+    expect(saved.status).toBe(200);
+    const pinned = read();
+    expect(pinned.pinned).toBe(true);
+    expect(pinned.version).not.toBe(inherited.version);
+    expect((saved.body as { version: string }).version).toBe(pinned.version);
+    // A reset from the first read is refused, and the pin stays; the same pin again keeps the version.
+    expect(put(inherited.version, { crosscheck: null }).status).toBe(409);
+    expect(read()).toEqual(pinned);
+    expect(put(pinned.version, { crosscheck: { max_per_minute: 60 } }).status).toBe(200);
+    expect(read()).toEqual(pinned);
+    // The reverse: unpinned, a save from the read that had the pin is refused.
+    expect(put(pinned.version, { crosscheck: { max_per_minute: null } }).status).toBe(200);
+    expect(read()).toEqual(inherited);
+    expect(put(pinned.version, { crosscheck: { max_per_minute: 60 } }).status).toBe(409);
+    expect(read()).toEqual(inherited);
   });
 });
 

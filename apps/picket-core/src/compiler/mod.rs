@@ -212,7 +212,7 @@ impl BuildCx {
     }
 
     /// The current settings snapshot.
-    pub fn settings(&self) -> Arc<crate::settings::Settings> {
+    pub fn settings(&self) -> Arc<crate::settings::Snapshot> {
         self.config.settings()
     }
 }

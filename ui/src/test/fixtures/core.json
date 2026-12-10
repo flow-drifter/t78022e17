@@ -2781,6 +2781,7 @@
     "tls": "managed"
    }
   },
+  "stored": ["default_profile", "edge_api.port", "lanca.zones", "web.addresses", "web.port"],
   "version": "6d85bf493a96f8d1"
  },
  "/upstream-groups": {

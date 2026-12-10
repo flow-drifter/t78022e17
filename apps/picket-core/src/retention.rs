@@ -58,7 +58,7 @@ use crate::clock::Clock;
 use crate::config::ConfigStore;
 use crate::db::Db;
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
-use crate::settings::Settings;
+use crate::settings::Snapshot;
 use crate::state::{AppState, SharedState};
 
 /// Rows deleted per step, so a P0 job can run between steps.
@@ -115,7 +115,7 @@ pub struct Maintenance {
 pub struct RetentionCx {
     pub clock: Arc<Clock>,
     /// The settings when the step began.
-    pub settings: Arc<Settings>,
+    pub settings: Arc<Snapshot>,
 }
 
 impl RetentionCx {

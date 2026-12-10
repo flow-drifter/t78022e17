@@ -2629,7 +2629,11 @@ fn an_existing_edge_object_error_allows_incremental_changes() {
         json!({"id": "e1", "name": "e1", "platform": "debian",
         "key": picket_api::ids::fingerprint_spki(b"e1")}),
     );
-    let profile = store::load_model(&c.conn).unwrap().settings.default_profile;
+    let profile = store::load_model(&c.conn)
+        .unwrap()
+        .settings
+        .default_profile
+        .clone();
     store::with_tx(&mut c.conn, |tx| {
         for n in 0..18 {
             let sources: Vec<String> = (0..picket_api::edge_limits::CLIENT_SOURCES)

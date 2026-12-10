@@ -17869,7 +17869,7 @@
             "type": "array"
           },
           "version": {
-            "description": "The settings' version: pass it as `base_version` to `PUT settings`, which then refuses\nthe write (409, `settings_changed`) if the settings changed since. It changes with every\nwrite that changes a value, a LAN CA rotation included.",
+            "description": "The settings' version: pass it as `base_version` to `PUT settings`, which then refuses\nthe write (409, `settings_changed`) if the settings changed since. It changes with every\nwrite that changes a value (a LAN CA rotation included) or `stored`.",
             "type": "string"
           }
         },

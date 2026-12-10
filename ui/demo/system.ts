@@ -89,12 +89,8 @@ interface SystemState {
   settings: Rec;
   /** The captured settings, for a key that is reset. */
   fresh: Rec;
-  /**
-   * The keys stored (`SettingsView.stored`): a key not listed follows its default. Null while the
-   * captured settings don't say which they store: the view then leaves the list out, as an older
-   * core does, rather than calling every setting inherited.
-   */
-  stored: Set<string> | null;
+  /** The keys stored (`SettingsView.stored`): a key not listed follows its default. */
+  stored: Set<string>;
   secrets: { name: string; has_value: boolean }[];
 }
 
@@ -118,11 +114,13 @@ export function getEvidencePerAlert(s: DemoState): number {
 function system(s: DemoState): SystemState {
   let st = states.get(s);
   if (!st) {
-    const fresh = structuredClone((s.fixtures["/settings"] as { settings: Rec }).settings);
+    const view = s.fixtures["/settings"] as { settings: Rec; stored: string[] };
+    const fresh = structuredClone(view.settings);
     st = {
       fresh,
       settings: structuredClone(fresh),
-      stored: storedOf(s.fixtures["/settings"]),
+      // The name this page answers to is the demo's own (network.ts `webNames`), set there.
+      stored: new Set([...view.stored, "web.names"]),
       secrets: DEMO_SECRETS.map((name) => ({ name, has_value: name !== "quad9_key" })),
     };
     states.set(s, st);
@@ -163,12 +161,6 @@ const WHOLE = new Set(["resolver", "default_profile"]);
 
 /** Keys deeper in a section that core stores whole although they may be objects (settings.rs `KEYS`). */
 const WHOLE_PATHS = new Set(["alerts.delays", "web.tls"]);
-
-/** The stored keys a captured settings view lists, if it lists them. */
-function storedOf(view: unknown): Set<string> | null {
-  const list = (view as { stored?: unknown } | undefined)?.stored;
-  return Array.isArray(list) ? new Set(list as string[]) : null;
-}
 
 /** Applies a nested partial settings object the way core does: each named key replaced, `null` back to the default (`{"crosscheck": null}`: each of its fields). */
 function applyPatch(st: SystemState, patch: Rec) {
@@ -216,7 +208,6 @@ function replaceSection(st: SystemState, section: string, v: unknown) {
 
 /** Records a key as stored, or (with every key under it) as following its default. */
 function markStored(st: SystemState, key: string, stored: boolean) {
-  if (!st.stored) return;
   for (const k of st.stored) if (k === key || k.startsWith(`${key}.`)) st.stored.delete(k);
   if (stored) st.stored.add(key);
 }
@@ -360,7 +351,7 @@ export function withSystem(inner: Inner): Inner {
       const a = inner(s, "GET", "/settings", new URLSearchParams(), undefined, now);
       if (a.status !== 200) return a;
       const v = a.body as { settings: Rec };
-      return ok({ ...v, settings: { ...st.settings, default_profile: v.settings.default_profile, lanca: v.settings.lanca }, ...(st.stored ? { stored: [...st.stored].sort((a, b) => a.localeCompare(b)) } : {}) });
+      return ok({ ...v, settings: { ...st.settings, default_profile: v.settings.default_profile, lanca: v.settings.lanca }, stored: [...st.stored].sort((a, b) => a.localeCompare(b)) });
     };
 
     if (method === "GET") {
@@ -465,9 +456,9 @@ export function withSystem(inner: Inner): Inner {
 
 /**
  * The settings' `version` as core gives one (A-50): it changes with every write that changes a
- * value, a LAN CA rotation included. A write that names another version as its
- * base (`?base_version=`) is refused with `409 settings_changed` and changes nothing. Wraps the
- * whole demo, so every part's settings count.
+ * value (a LAN CA rotation included) or the keys stored (#249). A write that names another
+ * version as its base (`?base_version=`) is refused with `409 settings_changed` and changes
+ * nothing. Wraps the whole demo, so every part's settings count.
  */
 /**
  * Profiles and edges (#71): core's view of a saved one carries the revision of what it was read
@@ -492,17 +483,20 @@ export function withRevisions(inner: Inner): Inner {
 }
 
 export function withSettingsVersion(inner: Inner): Inner {
-  const versionOf = (settings: unknown) => hex(`settings:${JSON.stringify(settings)}`, 16);
+  const versionOf = (view: Rec) => hex(`settings:${JSON.stringify([view.stored, view.settings])}`, 16);
   return (s, method, rawPath, q, body, now) => {
     if ((rawPath.replace(/\/$/, "") || "/") !== "/settings") return inner(s, method, rawPath, q, body, now);
+    const read = () => inner(s, "GET", "/settings", new URLSearchParams(), undefined, now);
     const base = q.get("base_version");
     if (method === "PUT" && base !== null) {
-      const cur = inner(s, "GET", "/settings", new URLSearchParams(), undefined, now);
-      const has = cur.status === 200 ? versionOf((cur.body as { settings: unknown }).settings) : null;
+      const cur = read();
+      const has = cur.status === 200 ? versionOf(cur.body as Rec) : null;
       if (has !== null && has !== base) return refuse(409, "settings_changed", `the settings changed since they were read (version ${base}, now ${has}); load them again and make the change on the current values. Nothing changed`);
     }
     const a = inner(s, method, rawPath, q, body, now);
-    const view = a.body as { settings?: unknown } | undefined;
-    return a.status === 200 && view?.settings !== undefined ? ok({ ...view, version: versionOf(view.settings) }) : a;
+    if (a.status !== 200) return a;
+    // A save is answered with the settings as a read after it gives them, as core does.
+    const view = (method === "PUT" ? read() : a).body as Rec;
+    return ok({ ...view, version: versionOf(view) });
   };
 }

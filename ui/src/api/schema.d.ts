@@ -9562,7 +9562,7 @@ export interface components {
             /**
              * @description The settings' version: pass it as `base_version` to `PUT settings`, which then refuses
              *     the write (409, `settings_changed`) if the settings changed since. It changes with every
-             *     write that changes a value, a LAN CA rotation included.
+             *     write that changes a value (a LAN CA rotation included) or `stored`.
              */
             version: string;
         };

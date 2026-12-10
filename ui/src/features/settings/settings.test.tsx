@@ -23,11 +23,17 @@ const withSettings = (patch: Record<string, unknown>) => ({ ...VIEW, settings: {
 function settingsCore() {
   let view = VIEW;
   let n = 0;
+  let stored = VIEW.stored as string[];
   const put = (patch: Record<string, unknown>) => {
     const settings = { ...view.settings } as Record<string, unknown>;
-    // A section's fields merge into it; `null` at the cross-check resets each of its fields (#71).
-    for (const [k, v] of Object.entries(patch)) settings[k] = v === null ? structuredClone((VIEW.settings as Record<string, unknown>)[k]) : typeof v === "object" && !Array.isArray(v) ? { ...(settings[k] as object), ...v } : v;
-    view = { ...view, settings: settings as View["settings"], version: (++n).toString(16).padStart(16, "0") };
+    // Every key the patch names is stored, or with `null` no longer is (#249).
+    const keys = Object.entries(patch).flatMap(([k, v]): [string, unknown][] => (v !== null && typeof v === "object" ? Object.entries(v).map(([f, x]): [string, unknown] => [`${k}.${f}`, x]) : [[k, v]]));
+    for (const [k, v] of keys) stored = [...stored.filter((x) => x !== k && !x.startsWith(`${k}.`)), ...(v === null ? [] : [k])].sort();
+    // A section's fields merge into it; `null` at a field, or at the cross-check for each of its fields, resets it (#71).
+    const captured = VIEW.settings as Record<string, unknown>;
+    const merged = (k: string, v: object) => ({ ...(settings[k] as object), ...Object.fromEntries(Object.entries(v).map(([f, x]) => [f, x === null ? (captured[k] as Record<string, unknown>)[f] : x])) });
+    for (const [k, v] of Object.entries(patch)) settings[k] = v === null ? structuredClone(captured[k]) : typeof v === "object" && !Array.isArray(v) ? merged(k, v) : v;
+    view = { ...view, settings: settings as View["settings"], stored, version: (++n).toString(16).padStart(16, "0") };
   };
   const routes: Route[] = [
     { method: "GET", path: "/settings", body: () => view, pure: true },
@@ -225,6 +231,50 @@ describe("the settings draft", () => {
     expect(document.querySelector("[data-slot=settings-moved]")).toBeNull();
     expect(puts(calls)).toHaveLength(3);
     expect(core.view.settings.retention!.metrics).toBe("10d");
+  });
+
+  it("shows a pin or unpin made elsewhere at the same value, and saves over it only when told to (#249)", async () => {
+    const user = userEvent.setup();
+    const core = settingsCore();
+    core.elsewhere({ crosscheck: { enabled: false } });
+    const { calls } = mockApi([...core.routes, ...NET]);
+    renderApp("/settings?tab=dnssec");
+    const field = (await screen.findByLabelText("Cross-check", undefined, T)).closest("[data-slot=field]") as HTMLElement;
+    await user.click(within(field).getByRole("button", { name: /^Reset/ }));
+    // Another admin pins a field of it at its default: no value changes.
+    core.elsewhere({ crosscheck: { max_per_minute: 60 } });
+    await save(user);
+    const conflict = (await screen.findByText("Not saved: this was changed elsewhere after you opened it.", undefined, T)).closest("[data-slot=form-conflict]") as HTMLElement;
+    expect(puts(calls)).toHaveLength(1);
+    expect(core.view.stored).toContain("crosscheck.max_per_minute");
+    const moved = () => document.querySelector("[data-slot=settings-moved]") as HTMLElement;
+    expect(moved()).toHaveTextContent("Audits: Cross-check, the same values, but more of them are now set here and no longer follow the default. You changed it too: saving yours replaces this");
+    expect(moved()).toHaveTextContent("Save mine over it sends only what you changed (Cross-check): Cross-check gets your value.");
+    await user.click(within(conflict).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(puts(calls)).toHaveLength(2), T);
+    expect(puts(calls)[1]!.body).toEqual({ crosscheck: null });
+    expect(puts(calls)[1]!.query.get("base_version")).toBeNull();
+    await waitFor(() => expect(moved()).toBeNull(), T);
+    expect((core.view.stored as string[]).filter((k) => k.startsWith("crosscheck"))).toEqual([]);
+  });
+
+  it("says a pin was removed elsewhere as soon as the settings are read again, and Load the latest follows it (#249)", async () => {
+    const user = userEvent.setup();
+    const core = settingsCore();
+    core.elsewhere({ retention: { query_logs: "3d" } });
+    const { calls } = mockApi(core.routes);
+    const { queryClient } = renderApp("/settings?tab=retention");
+    await retype(user, "Charts", "5");
+    core.elsewhere({ retention: { query_logs: null } });
+    await act(() => queryClient.refetchQueries({ queryKey: qk.settings }));
+    const conflict = (await screen.findByText("This was changed elsewhere while you were editing.", undefined, T)).closest("[data-slot=form-conflict]") as HTMLElement;
+    const moved = document.querySelector("[data-slot=settings-moved]");
+    expect(moved).toHaveTextContent("Retention: Query log, the same value, but no longer set here: it follows the default");
+    expect(moved).toHaveTextContent("None of these is a setting you changed. Save mine over it sends only what you changed (Charts) and keeps these as they are now.");
+    await user.click(within(conflict).getByRole("button", { name: "Load the latest" }));
+    await waitFor(() => expect(document.querySelector("[data-slot=settings-moved]")).toBeNull(), T);
+    expect(screen.getByLabelText("Charts")).toHaveValue("3");
+    expect(puts(calls)).toHaveLength(0);
   });
 
   it("follows a change to a setting the form does not hold: the save goes again on the settings' new version, unasked", async () => {

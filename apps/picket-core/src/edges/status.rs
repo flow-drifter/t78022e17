@@ -270,7 +270,7 @@ struct ConditionContext {
     edge: String,
     name: String,
     model: Option<crate::config::Model>,
-    settings: Arc<crate::settings::Settings>,
+    settings: Arc<crate::settings::Snapshot>,
 }
 
 async fn condition_context(state: &AppState, edge: &str, list: &[Condition]) -> ConditionContext {

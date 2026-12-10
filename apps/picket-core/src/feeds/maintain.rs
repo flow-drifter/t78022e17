@@ -208,7 +208,7 @@ impl Stores {
 pub struct MaintainCx {
     db: crate::db::Db,
     clock: Arc<crate::clock::Clock>,
-    settings: Arc<crate::settings::Settings>,
+    settings: Arc<crate::settings::Snapshot>,
     stores: Stores,
 }
 
