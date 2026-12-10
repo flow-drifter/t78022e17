@@ -55,11 +55,18 @@ function core(extra: Route[] = []) {
   let revision = 1;
   let config = "config-1";
   let active = false;
-  const publish = () => {
-    revision += 1;
-    config = `config-${revision}`;
+  let saved = 1;
+  /** A write's effects at the next revision: its configuration is not published yet. */
+  const save = () => {
+    saved += 1;
+    return { builds: [], edges: [EDGE], edge_configs: { [EDGE]: `config-${saved}` }, blocked: {}, revision: saved, none: false };
+  };
+  /** Publishes a write's configuration to the edge, which has not applied it yet. */
+  const publish = (effects = save()) => {
+    revision = effects.revision;
+    config = effects.edge_configs[EDGE]!;
     active = false;
-    return { builds: [], edges: [EDGE], edge_configs: { [EDGE]: config }, blocked: {}, revision, none: false };
+    return effects;
   };
   const serve = () => (active = true);
   const page = (items: unknown[]) => ({ items, next_cursor: null });
@@ -98,7 +105,7 @@ function core(extra: Route[] = []) {
     // The edge is offline: core names a new configuration after a change, the edge has not applied it.
     { method: "GET", path: `/edges/${EDGE}/status`, body: () => ({ ...STATUS, config_revision: revision, named: STATUS.named.map((n) => (n.kind === "config" ? { ...n, id: config, active_at: active ? new Date().toISOString() : null } : n)) }) },
   ]);
-  return { ...api, edit, publish, serve };
+  return { ...api, edit, save, publish, serve };
 }
 
 const row = (table: HTMLElement, device: string) => within(table).getByRole("link", { name: device }).closest("tr")!;
@@ -585,21 +592,21 @@ describe("clients and the default profile", () => {
   });
 
   it.each([
-    { what: "default profile", path: "/settings", region: "The default profile's way to the edges", url: "/devices?tab=clients" },
-    { what: "client order", path: "/clients/order", region: "The client list's way to the edges", url: "/devices?tab=clients" },
-    { what: "device's profile", path: "/clients/tablet", region: "The change's way to the edges", url: "/devices/tablet" },
-  ])("never confirms the $what save from a configuration published before it but read after it (#251)", async ({ path, region, url }) => {
+    { what: "default profile", path: "/settings", key: "settings:default-profile", region: "The default profile's way to the edges", url: "/devices?tab=clients" },
+    { what: "client order", path: "/clients/order", key: "clients:list", region: "The client list's way to the edges", url: "/devices?tab=clients" },
+    { what: "device's profile", path: "/clients/tablet", key: "client:tablet", region: "The change's way to the edges", url: "/devices/tablet" },
+  ])("never confirms the $what save from a configuration published before it but read after it (#251)", async ({ path, key, region, url }) => {
     const user = userEvent.setup();
     let answer!: () => void;
     const gate = new Promise<void>((r) => (answer = r));
-    let own: unknown;
+    let own: ReturnType<typeof c.save> | undefined;
     const c = core([
       {
         method: "PUT",
         path,
         body: async (call: Call) => {
           await gate;
-          own = c.publish();
+          own = c.save();
           return path === "/clients/order" ? { effects: own } : path === "/settings" ? { ...fx["/settings"], effects: own } : { id: "tablet", entity: call.body, warnings: [], effects: own };
         },
       },
@@ -632,12 +639,14 @@ describe("clients and the default profile", () => {
     await readStatus();
     expect(edgeState()).not.toBe("applied");
     await act(async () => answer());
-    await waitFor(() => expect(own).toBeDefined(), T);
+    await waitFor(() => expect(renderHook(() => useFollow(key)).result.current?.effects).toEqual(own), T);
     await screen.findByRole("region", { name: region }, T);
-    // Answered: the configuration read now is still the earlier one, rendered before the save's revision.
+    // Answered, the save's configuration not published yet: the edge still serves the earlier
+    // one, rendered before the save's revision.
     await readStatus();
     expect(edgeState()).toBe("unconfirmed");
-    // The save's own configuration, applied.
+    // The save's own configuration, published and applied.
+    c.publish(own);
     c.serve();
     await readStatus();
     await waitFor(() => expect(edgeState()).toBe("applied"), T);
