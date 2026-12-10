@@ -297,6 +297,9 @@ const NOT_METRICS: &[&str] = &[
     // The interface report names the device's networks: shown in the edge's status only, never
     // a series or a label (#125).
     "interfaces",
+    // Where the edge's diagnostics go and the lines lost since it started (#248): shown in the
+    // edge's status (`EdgeStatusView.diag_log`), not a series.
+    "diag_log",
 ];
 
 /// Heartbeat fields core records under a series name of its own (A-15): the host's values, the

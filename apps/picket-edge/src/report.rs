@@ -158,6 +158,7 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
         // The session adds the interface report when it changed ([`crate::session`]).
         interfaces: None,
         host: Some(picket_api::host::this_host()),
+        diag_log: Some(edge.storage.diag_log()),
     }
 }
 

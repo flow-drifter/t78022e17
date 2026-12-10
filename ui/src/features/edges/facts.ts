@@ -1,5 +1,5 @@
 import type { EdgeStatusView, EdgeView, LookupProviderDef, ProfileDef } from "@/api/types";
-import { EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, term } from "@/lib/terms";
+import { DIAG_LOG_REASON, EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, label, term } from "@/lib/terms";
 
 // What an edge's status says, as the pages word it. Pure, so the wording is tested by itself.
 
@@ -55,6 +55,35 @@ export function conditionWords(c: Condition): { title: string; effect: string } 
 /** Conditions that stop part of the edge's work rather than degrade it. */
 const CRITICAL = new Set(["upstream_down", "listener_failed", "redirect_missing", "helper_disabled", "fw_catch_all", "fw_layout_unknown"]);
 export const conditionTone = (kind: string): "critical" | "attention" => (CRITICAL.has(kind) ? "critical" : "attention");
+
+/**
+ * Where an edge's diagnostics go (#248), in words: on its SSD, or in the system journal (on UniFi,
+ * the gateway's own storage) and why; and lines lost when the journal refused them too.
+ */
+export function diagLogWords(d: EdgeStatusView["diag_log"]): { tone: "ok" | "neutral" | "attention"; text: string } | null {
+  if (!d) return null;
+  const lost = d.lost ?? 0;
+  let text = diagLogWhere(d);
+  if (lost > 0) {
+    const lines = lost === 1 ? "line" : "lines";
+    text += ` · ${lost} ${lines} lost since it started (the journal refused them too)`;
+  }
+  return { tone: diagLogTone(d, lost), text };
+}
+
+function diagLogWhere(d: NonNullable<EdgeStatusView["diag_log"]>): string {
+  if (d.destination === "ssd") return "On its SSD";
+  if (!d.reason) return "In the system journal";
+  return `In the system journal: ${label(DIAG_LOG_REASON, d.reason)}`;
+}
+
+function diagLogTone(d: NonNullable<EdgeStatusView["diag_log"]>, lost: number): "ok" | "neutral" | "attention" {
+  if (lost > 0) return "attention";
+  if (d.destination === "ssd") return "ok";
+  // An edge without an SSD keeps its diagnostics in the journal by design: nothing to attend to.
+  if (d.reason === "not_configured") return "neutral";
+  return "attention";
+}
 
 /** How an edge is connected, in words: never just a colour. */
 export function connectionWords(online: boolean | null | undefined, lastSeen: string | null | undefined): { tone: "ok" | "critical" | "attention"; word: string } {

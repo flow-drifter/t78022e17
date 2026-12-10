@@ -277,6 +277,16 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
             Arc::downgrade(&storage) as std::sync::Weak<dyn crate::diag_log::Target>;
         crate::diag_log::route_to(target);
     }
+    // While the service routes its lines, the helper's and the updater's follow (#248).
+    if crate::diag_log::routed()
+        && let Err(e) = admin::ensure_runtime_dir(&opts.runtime_dir)
+            .and_then(|()| Ok(crate::diag_relay::start(&opts.runtime_dir)?))
+    {
+        tracing::warn!(
+            "the helper's and the updater's diagnostics stay on their stderr: {}",
+            crate::diag::cap_chain(&e)
+        );
+    }
     let allows = AllowsStore::load(&layout.allows_json(), logs.clone());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (sup, fatal_rx) = Supervisor::new(
@@ -791,18 +801,23 @@ pub async fn run_with_modules(opts: Options, modules: picket_lookup::Registry) -
         diag_on_ssd: true,
         ..Default::default()
     };
+    crate::diag_log::install_panic_hook();
     let code = match start(opts, tuning, |_| {}).await {
         Ok(r) => r.wait().await,
         Err(e) => {
             tracing::error!("can't start: {}", crate::diag::cap_chain(&e));
-            eprintln!(
-                "picket-edge: can't start: {}",
-                crate::diag::cap_to(format_args!("{e:#}"), crate::diag::MAX_JOURNAL)
-            );
+            // Also straight to the journal, unless that line went to the SSD (#248).
+            if !crate::diag_log::routed() {
+                eprintln!(
+                    "picket-edge: can't start: {}",
+                    crate::diag::cap_to(format_args!("{e:#}"), crate::diag::MAX_JOURNAL)
+                );
+            }
             1
         }
     };
-    // Lines still queued for the SSD, before the process exits.
+    // Lines still queued for the SSD, the relayed ones first, before the process exits.
+    crate::diag_relay::stop();
     crate::diag_log::flush(Duration::from_secs(2));
     code
 }

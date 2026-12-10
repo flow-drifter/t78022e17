@@ -11,8 +11,9 @@
 use std::collections::BTreeMap;
 
 use picket_api::session::{
-    ActivationFailure, ActivationStatus, Applied, ColdMetrics, Condition, Have, Heartbeat, Hello, InProgress,
-    LogsInfo, LookupMetrics, Metrics, NotLoadedPart, SessionMessage, UpdateOutcome, UpstreamMetrics,
+    ActivationFailure, ActivationStatus, Applied, ColdMetrics, Condition, DiagDestination, Have, Heartbeat,
+    Hello, InProgress, LogsInfo, LookupMetrics, Metrics, NotLoadedPart, SessionMessage, UpdateOutcome,
+    UpstreamMetrics,
 };
 
 /// Largest session message core reads (a hello with long `have` lists is a few KiB).
@@ -482,6 +483,7 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         cert_roots,
         interfaces,
         host: _,
+        diag_log,
     } = hb;
     check_boot(boot)?;
     sanitize_metrics(metrics);
@@ -500,12 +502,46 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     if let Some(r) = interfaces {
         crate::edges::interfaces::sanitize(r);
     }
+    if let Some(d) = diag_log {
+        // A reason is a short code (`picket_api::session::DiagLog`); anything else isn't kept.
+        // and only the journal has one.
+        if d.destination == DiagDestination::Ssd
+            || d.reason.as_deref().is_some_and(|r| r.len() > 32 || !is_label(r))
+        {
+            d.reason = None;
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_diag_log_keeps_only_a_short_reason_code() {
+        use picket_api::session::DiagLog;
+        let to = |destination: DiagDestination, reason: &str| {
+            let mut hb = Heartbeat {
+                boot: picket_api::ids::new_boot_id(),
+                diag_log: Some(DiagLog {
+                    destination,
+                    reason: Some(reason.into()),
+                    lost: 7,
+                }),
+                ..Heartbeat::default()
+            };
+            sanitize_heartbeat(&mut hb).unwrap();
+            hb.diag_log.unwrap()
+        };
+        let with = |reason: &str| to(DiagDestination::Journal, reason);
+        assert_eq!(with("dir_refused").reason.as_deref(), Some("dir_refused"));
+        assert_eq!(with("dir_refused").lost, 7);
+        assert_eq!(with("two words").reason, None);
+        assert_eq!(with(&"x".repeat(33)).reason, None);
+        // A reason is set exactly when the lines go to the journal.
+        assert_eq!(to(DiagDestination::Ssd, "dir_refused").reason, None);
+    }
 
     #[test]
     fn an_activation_status_is_bounded() {
