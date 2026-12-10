@@ -52,6 +52,12 @@ async fn core_lines_are_admin_only_redacted_and_plain() {
         "{v}"
     );
 
+    // `q` is at most 256 characters, however many bytes they take.
+    let (st, v) = get(&c, &format!("/diagnostics/core?q={}", "%C3%A9".repeat(256))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = get(&c, &format!("/diagnostics/core?q={}", "a".repeat(257))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+
     for bad in [
         "cursor=nope",
         "limit=201",

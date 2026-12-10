@@ -79,6 +79,7 @@ function Gap({ gap }: Readonly<{ gap: Page["gap"] }>) {
 
 function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
   const following = search.follow !== false;
+  const win = search.window;
   const query = { severity: search.severity, q: search.q };
   const q = usePagedList({
     queryKey: ["diagnostics", "core", query, search.window ?? null],
@@ -93,6 +94,13 @@ function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
       );
     },
     rowKey: (l) => l.id,
+    // A followed window moves on while older pages stay loaded: lines that left it go as each refresh lands.
+    keep: win
+      ? () => {
+          const from = Date.now() - WINDOW_SECONDS[win] * 1000;
+          return (l) => Date.parse(l.at) >= from;
+        }
+      : undefined,
     interval: following ? FOLLOW_MS : undefined,
   });
   if (!q.data) return q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : <LoadingState rows={6} />;

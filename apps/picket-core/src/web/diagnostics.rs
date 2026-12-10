@@ -104,8 +104,9 @@ pub async fn core(ApiQuery(q): ApiQuery<DiagQuery>) -> ApiResult<Json<DiagPage>>
         .map(|c| Cursor::decode(c).ok_or_else(|| ApiError::bad_request("bad cursor")))
         .transpose()?;
     let text = q.q.filter(|t| !t.is_empty());
-    if text.as_ref().is_some_and(|t| t.len() > 256) {
-        return Err(ApiError::bad_request("q: at most 256 bytes"));
+    // Characters, as the schema's `maxLength` counts them.
+    if text.as_ref().is_some_and(|t| t.chars().count() > 256) {
+        return Err(ApiError::bad_request("q: at most 256 characters"));
     }
     let filter = Filter {
         severity: q.severity,
