@@ -33,6 +33,9 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '5'
   PICKET_PACKAGES_OUT: ${{ github.workspace }}/target/packages
+  # Runs by hand and the weekly run optimise picket-edge with a profile (#476), which takes each
+  # build job about ten minutes more; a push to main doesn't wait for it.
+  PICKET_PACKAGES_PGO: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && '1' || '0' }}
   # The pinned cargo-deb (crates.io, --locked).
   CARGO_DEB_VERSION: 3.8.0
 jobs:
@@ -79,6 +82,10 @@ jobs:
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign
 
+      - name: llvm-profdata (the toolchain's, for the profile-guided edge)
+        if: env.PICKET_PACKAGES_PGO == '1'
+        run: rustup component add llvm-tools
+
       - name: A. Assemble from one commit, with the next patch version
         env:
           PICKET_PACKAGES_PAIR: '1'
@@ -99,12 +106,20 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      # The shipped binary is stripped; these symbols turn its backtraces back into names.
+      # The shipped binaries are stripped; these symbols turn their backtraces back into names.
       - name: Upload core's debug symbols (-dbgsym .ddeb)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: picket-core-dbgsym
           path: target/packages/deb/*.ddeb
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload the edge's debug symbols
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: picket-edge-dbgsym
+          path: target/packages/edge-dbgsym
           retention-days: 30
           if-no-files-found: error
 
@@ -248,6 +263,10 @@ jobs:
         run: |
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign systemd-container mmdebstrap debian-archive-keyring
+
+      - name: llvm-profdata (the toolchain's, for the profile-guided edge)
+        if: env.PICKET_PACKAGES_PGO == '1'
+        run: rustup component add llvm-tools
 
       - name: A (arm64). Assemble edge release and core .deb
         run: scripts/check-packages.sh assemble-edge

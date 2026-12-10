@@ -301,6 +301,69 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         self.assertEqual(res_fail.stdout.strip(), "0022")
         self.assertFalse((work / "sign-in.json").exists())
 
+    def test_edge_release_ships_stripped_binaries_and_keeps_their_symbols(self) -> None:
+        tdir = self.root / "release"
+        out = self.root / "out"
+        for d in (tdir, out / "edge", out / "edge-dbgsym"):
+            d.mkdir(parents=True)
+        source = self.root / "main.c"
+        source.write_text('int main(void) { return 0; }\n', encoding="utf-8")
+        stamp = self.root / "version"
+        stamp.write_text("1.2.4", encoding="ascii")
+        for name in ("picket-edge", "picket-edge-helper", "picket-edge-update"):
+            subprocess.run(
+                ["cc", "-g", "-Wl,--build-id", "-o", str(tdir / name), str(source)], check=True
+            )
+            # As stamp-package-version.py marks the next version's copies.
+            subprocess.run(
+                ["objcopy", "--add-section", f".picket_version={stamp}", str(tdir / name)], check=True
+            )
+        build = f'out="{out}"; tdir="{tdir}"; epoch=0; '
+        res = self._run_helper(
+            build + 'edge_release 1.2.4 "$out/edge"; edge_symbols 1.2.4; edge_symbols_match 1.2.4'
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        (release,) = (out / "edge").iterdir()
+        subprocess.run(["tar", "-xzf", str(release), "-C", str(self.root)], check=True)
+        shipped = self.root / release.name.removesuffix(".tar.gz") / "picket-edge"
+        self.assertEqual(shipped.stat().st_mode & 0o777, 0o755)
+        sections = subprocess.run(
+            ["readelf", "-S", "--wide", str(shipped)], capture_output=True, text=True, check=True
+        ).stdout
+        self.assertNotIn(".debug_info", sections)
+        self.assertNotIn(".symtab", sections)
+        self.assertIn(".picket_version", sections)
+
+        # Symbols of another build don't pass.
+        source.write_text('int main(void) { return 1; }\n', encoding="utf-8")
+        subprocess.run(
+            ["cc", "-g", "-Wl,--build-id", "-o", str(tdir / "picket-edge"), str(source)], check=True
+        )
+        res = self._run_helper(build + "edge_symbols 1.2.4; edge_symbols_match 1.2.4")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("picket-edge is not the build's code", res.stderr)
+
+    def test_profile_must_be_of_this_build_and_recorded_under_load(self) -> None:
+        profile = self.root / "profile.txt"
+        symbols = self.root / "symbols.txt"
+        symbols.write_text("0001 T _RNvCsAb1_11picket_edge4main\n", encoding="utf-8")
+        for crate, count, error in (
+            ("CsAb1", 419270448, None),
+            ("CsZz9", 419270448, "the profile is of another build"),
+            ("CsAb1", 12, "the profile has no load in it"),
+        ):
+            profile.write_text(
+                f"Counters:\n  _RNvNt{crate}_11picket_edge3dns5serve:\n"
+                f"Total functions: 1\nMaximum function count: {count}\n",
+                encoding="utf-8",
+            )
+            res = self._run_helper(f'profile_matches "{profile}" "{symbols}"')
+            if error is None:
+                self.assertEqual(res.returncode, 0, res.stderr)
+            else:
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(error, res.stderr)
+
     def test_packages_workflow_executes_apt_update_before_minisign_install(self) -> None:
         # Execute each minisign-installing step's actual `run:` shell block under bash with a
         # stand-in `sudo` that logs executed commands (so commented-out updates cannot pass).
