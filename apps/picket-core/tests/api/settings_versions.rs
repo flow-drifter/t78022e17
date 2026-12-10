@@ -126,3 +126,48 @@ async fn a_pin_or_unpin_at_the_default_makes_an_older_read_stale() {
     }
     assert!(!read().await.1);
 }
+
+/// #373: the journal records a pin at the default and its removal, although no value changes,
+/// and an identical save as no change.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_journal_records_a_pin_and_an_unpin_at_the_default() {
+    const KEY: &str = "crosscheck.max_per_minute";
+    let c = core().await;
+    let put = |body: Value| {
+        let send = ui(&c, Method::PUT, "/settings").json(&body).send();
+        async move { assert_eq!(send.await.unwrap().status(), StatusCode::OK) }
+    };
+    let latest = || async {
+        let (st, page) = get(&c, "/config-changes?entity=settings&entity_id=settings").await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+        page["items"][0]["diff"]["changes"].clone()
+    };
+    let pinned = |list: &Value| list.as_array().unwrap().contains(&json!(KEY));
+
+    put(json!({"crosscheck": {"max_per_minute": 60}})).await;
+    let pin = latest().await;
+    assert_eq!(
+        pin.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["stored"],
+        "{pin}"
+    );
+    assert!(
+        !pinned(&pin["stored"]["before"]) && pinned(&pin["stored"]["after"]),
+        "{pin}"
+    );
+
+    put(json!({"crosscheck": {"max_per_minute": 60}})).await;
+    assert_eq!(latest().await, json!({}), "an identical save changes nothing");
+
+    put(json!({"crosscheck": {"max_per_minute": null}})).await;
+    let unpin = latest().await;
+    assert_eq!(
+        unpin.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["stored"],
+        "{unpin}"
+    );
+    assert!(
+        pinned(&unpin["stored"]["before"]) && !pinned(&unpin["stored"]["after"]),
+        "{unpin}"
+    );
+}

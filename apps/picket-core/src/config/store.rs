@@ -1324,15 +1324,13 @@ pub fn apply_settings_from(
     after.settings = new.clone();
     check(&before, &after)?;
     settings::write_rows(tx, &rows).map_err(CoreError::Other)?;
-    let b = serde_json::to_value(settings::flat(&before.settings)).ok();
-    let a = serde_json::to_value(settings::flat(&new)).ok();
     journal::record(
         tx,
         actor.ip.as_deref(),
         &actor.source,
         EntityKind::Settings,
         "settings",
-        &journal::diff(b.as_ref(), a.as_ref()),
+        &journal::diff(Some(&before.settings.journal_value()), Some(&new.journal_value())),
     )?;
     Ok(new)
 }
