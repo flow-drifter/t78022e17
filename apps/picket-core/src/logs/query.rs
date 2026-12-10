@@ -2540,13 +2540,10 @@ pub fn evidence(c: &Connection, id: i64, cursor: Option<&str>, limit: usize) -> 
     // One read transaction: every statement below sees the same snapshot (WAL).
     let tx = c.unchecked_transaction()?;
     let c: &Connection = &tx;
-    let exists = c.prepare("SELECT 1 FROM alerts WHERE id = ?1")?.exists([id])?;
-    if !exists {
-        return Ok(None);
-    }
     let limit = limit.clamp(1, EVIDENCE_PAGE_MAX);
     let first = cursor.is_none();
-    // The cursor: the last copy's id.
+    // The cursor: the last copy's id. Read before the alert, so a bad one is refused whether or
+    // not the alert exists, as a bad `limit` is.
     let before: Option<i64> = match cursor {
         None => None,
         Some(c) => Some(
@@ -2555,6 +2552,10 @@ pub fn evidence(c: &Connection, id: i64, cursor: Option<&str>, limit: usize) -> 
                 .ok_or_else(|| bad("bad cursor"))?,
         ),
     };
+    let exists = c.prepare("SELECT 1 FROM alerts WHERE id = ?1")?.exists([id])?;
+    if !exists {
+        return Ok(None);
+    }
     let total: i64 = c.query_row(
         "SELECT count(*) FROM alert_evidence WHERE alert_id = ?1",
         [id],

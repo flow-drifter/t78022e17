@@ -40,6 +40,9 @@ fn base(path: &str, params: &[Value]) -> (String, String) {
         "block-common"
     } else if rel.starts_with("/feed-providers/") {
         "p"
+    } else if rel.starts_with("/alerts/") {
+        // No alert: one core raises in the background would otherwise take a small id.
+        "9223372036854775807"
     } else {
         "1"
     };
@@ -54,7 +57,7 @@ fn base(path: &str, params: &[Value]) -> (String, String) {
     (rel.to_string(), base)
 }
 
-/// Whether a GET of `rel` answered as one that read its object: `alerts/1/evidence` has no alert
+/// Whether a GET of `rel` answered as one that read its object: `alerts/{id}/evidence` has no alert
 /// to read, and `diagnostics/edges/1` no edge.
 fn read(rel: &str, st: StatusCode) -> bool {
     st == StatusCode::OK
