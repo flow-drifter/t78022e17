@@ -4208,12 +4208,19 @@ export interface components {
         DiagRecord: {
             /** @description When core wrote it (RFC 3339). */
             at: string;
-            severity: components["schemas"]["Severity2"];
+            /** @description The line's id in this run of core: opaque, unique. */
+            id: string;
+            severity: components["schemas"]["DiagSeverity"];
             /** @description The module that wrote it. */
             target: string;
             /** @description The line, redacted, as plain text: the message and its fields. */
             text: string;
         };
+        /**
+         * @description How severe a line is, least first.
+         * @enum {string}
+         */
+        DiagSeverity: "trace" | "debug" | "info" | "warn" | "error";
         /** @description A source of diagnostic lines. */
         DiagSource: {
             /** @description Whether its lines can be read now. Edges' lines can't yet. */
@@ -9707,11 +9714,6 @@ export interface components {
         };
         /** @enum {string} */
         Severity: "info" | "warning" | "critical";
-        /**
-         * @description How severe a line is, least first.
-         * @enum {string}
-         */
-        Severity2: "trace" | "debug" | "info" | "warn" | "error";
         ShardView: {
             base?: string | null;
             created_at?: string | null;
