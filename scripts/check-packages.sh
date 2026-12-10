@@ -348,18 +348,20 @@ pgo_cargo() { # rustc flag, further cargo arguments
 # The profile was recorded under load (the busiest function ran over a million times) and is of this
 # build: picket-edge's symbols carry a hash of its version, dependencies and settings.
 profile_matches() { # llvm-profdata show --all-functions, nm
-	runs=$(sed -n 's/^Maximum function count: //p' "$1")
+	profile=$1
+	symbols=$2
+	runs=$(sed -n 's/^Maximum function count: //p' "$profile")
 	[ "${runs:-0}" -gt 1000000 ] || {
 		say "the profile has no load in it (maximum function count: ${runs:-none})"
 		return 1
 	}
-	crates=$(grep -oE 'Cs[0-9A-Za-z]*_11picket_edge' "$2" | sed 's/.*Cs/Cs/' | sort -u)
+	crates=$(grep -oE 'Cs[0-9A-Za-z]*_11picket_edge' "$symbols" | sed 's/.*Cs/Cs/' | sort -u)
 	[ -n "$crates" ] || {
 		say "no picket_edge symbols in the edge binary"
 		return 1
 	}
 	for c in $crates; do
-		grep -qF "$c" "$1" || {
+		grep -qF "$c" "$profile" || {
 			say "the profile is of another build: it has no function of $c"
 			return 1
 		}
@@ -370,13 +372,14 @@ profile_matches() { # llvm-profdata show --all-functions, nm
 # stripped, as core's .deb does; edge_symbols keeps what that removes.
 edge_release() { # version, dir
 	name="picket-edge-$1-$arch"
+	release_dir=$2
 	stagedir=$(mktemp -d)
 	mkdir -m 0755 "$stagedir/$name"
 	for b in picket-edge picket-edge-helper picket-edge-update; do
 		strip -o "$stagedir/$name/$b" "$tdir/$b" || return 1
 		chmod 0755 "$stagedir/$name/$b"
 	done
-	tar_gz "$2"
+	tar_gz "$release_dir"
 }
 
 # The debug symbols of the edge release of <version>, one <binary>.debug each, for gdb and addr2line.
@@ -393,8 +396,9 @@ edge_symbols() { # version
 
 # $stagedir/$name as a reproducible <dir>/$name.tar.gz; removes $stagedir.
 tar_gz() { # dir
+	archive_dir=$1
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$stagedir" -cf - "$name" |
-		gzip -n -9 > "$1/$name.tar.gz"
+		gzip -n -9 > "$archive_dir/$name.tar.gz"
 	rm -rf "$stagedir"
 }
 
@@ -459,16 +463,25 @@ stamp_next() (
 
 # The same code: equal .text and .rodata (strip only removes symbols and debug sections).
 same_code() { # packaged, built, scratch directory
+	packaged=$1
+	built=$2
+	scratch=$3
 	for sec in .text .rodata; do
-		objcopy -O binary --only-section="$sec" "$1" "$3/a$sec" &&
-			objcopy -O binary --only-section="$sec" "$2" "$3/b$sec" &&
-			[ -s "$3/a$sec" ] && cmp -s "$3/a$sec" "$3/b$sec" || return 1
+		objcopy -O binary --only-section="$sec" "$packaged" "$scratch/a$sec" &&
+			objcopy -O binary --only-section="$sec" "$built" "$scratch/b$sec" &&
+			[ -s "$scratch/a$sec" ] && cmp -s "$scratch/a$sec" "$scratch/b$sec" || return 1
 	done
 }
 
-build_id() { readelf -n "$1" | sed -n 's/.*Build ID: *\([0-9a-f]*\).*/\1/p' | head -n 1; }
+build_id() { # ELF file
+	elf=$1
+	readelf -n "$elf" | sed -n 's/.*Build ID: *\([0-9a-f]*\).*/\1/p' | head -n 1
+}
 
-has_debug_info() { readelf -S --wide "$1" | grep -Eq '\.debug_(info|line) '; }
+has_debug_info() { # ELF file
+	elf=$1
+	readelf -S --wide "$elf" | grep -Eq '\.debug_(info|line) '
+}
 
 dbgsym_matches() { # packaged binary
 	id=$(build_id "$1")
