@@ -11,9 +11,10 @@
 //!   buffer even on a dead connection, so under steady traffic only reply progress shows it is
 //!   alive.
 //! - A connection with queries outstanding that has received nothing for [`STALL_AFTER`] is closed
-//!   as dead (its queries fail over, counting against the upstream's health) and the next query
-//!   opens a fresh one, so a dead connection is noticed under steady traffic well before the
-//!   socket buffer fills.
+//!   as dead and the next query opens a fresh one, so a dead connection is noticed under steady
+//!   traffic well before the socket buffer fills. A query it was carrying is retried once on a
+//!   fresh connection within its deadline (as is one whose connection closed under it for any
+//!   other reason); one that still fails fails over, counting against the upstream's health.
 //! - Connects back off with jitter (100 ms → 10 s) while they fail.
 //! - Every write is bounded ([`WRITE_TIMEOUT`]), and so is handing a query to the connection
 //!   (the query's deadline): a server that stops reading can't wedge the connection.
@@ -335,11 +336,19 @@ impl StreamTransport {
                     }
                 }
             }
-            return match tokio::time::timeout_at(deadline.into(), rrx).await {
+            let r = match tokio::time::timeout_at(deadline.into(), rrx).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => Err(TxError::Transport("connection closed".into())),
-                Err(_) => Err(TxError::Timeout),
+                Err(_) => return Err(TxError::Timeout),
             };
+            // The connection died under the query (the stall watchdog, a read error, the
+            // server's close), perhaps after an earlier query's timeout left it stalling: retry
+            // once on a fresh connection within the same deadline.
+            if !retried && matches!(r, Err(TxError::Transport(_))) && conn.closed.load(Relaxed) {
+                retried = true;
+                continue;
+            }
+            return r;
         }
     }
 
@@ -412,6 +421,8 @@ where
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         let e = crate::diag::cap(e);
+                        // Closed before the caller hears, so it retries on a fresh connection.
+                        conn.closed.store(true, Relaxed);
                         #[expect(clippy::let_underscore_must_use, reason = "best-effort channel send; receiver may have dropped")]
                         let _ = reply.send(Err(TxError::Transport(e.clone())));
                         break ("write failed", Some(e));
