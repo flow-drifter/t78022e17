@@ -463,20 +463,31 @@ export function withSystem(inner: Inner): Inner {
 /**
  * Profiles and edges (#71): core's view of a saved one carries the revision of what it was read
  * from, and a save sent with an older one (`base_revision`) is refused (`409 intent_changed`),
- * nothing changed, as core refuses it. A draft's view has none.
+ * nothing changed, as core refuses it. A draft's view has none. Client entries (#266) carry
+ * theirs on the entry as read, and their saves are refused the same way.
  */
 export function withRevisions(inner: Inner): Inner {
   const revisionOf = (view: { stored?: unknown; effective?: unknown }) => hex(`intent:${JSON.stringify([view.stored, view.effective])}`, 32);
+  // What a save sent back with the entry it read leaves out: the revision it was read at.
+  const clientRevision = (c: unknown) => hex(`client:${JSON.stringify({ ...(c as object), revision: undefined })}`, 32);
+  const revised = (c: unknown) => ({ ...(c as object), revision: clientRevision(c) });
   return (s, method, rawPath, q, body, now) => {
     const path = rawPath.replace(/\/$/, "") || "/";
     const one = /^\/(profiles|edges)\/([^/]+)$/.exec(path);
+    const client = /^\/clients\/([^/]+)$/.test(path) && path !== "/clients/order";
     const base = q.get("base_revision");
+    if (method === "PUT" && client && base !== null) {
+      const cur = inner(s, "GET", path, new URLSearchParams(), undefined, now);
+      if (cur.status === 200 && clientRevision(cur.body) !== base) return refuse(409, "intent_changed", "this client changed since it was read: read it again and save on what it holds now");
+    }
     if (method === "PUT" && one && base !== null) {
       const cur = inner(s, "GET", `${path}/resolved`, new URLSearchParams(), undefined, now);
       const has = cur.status === 200 ? revisionOf(cur.body as { stored?: unknown; effective?: unknown }) : null;
       if (has !== null && has !== base) return refuse(409, "intent_changed", `this ${one[1] === "edges" ? "edge" : "profile"} changed since its settings were read: read it again and save on what it holds now`);
     }
     const a = inner(s, method, rawPath, q, body, now);
+    if (method === "GET" && a.status === 200 && client) return ok(revised(a.body));
+    if (method === "GET" && a.status === 200 && path === "/clients") return ok({ ...(a.body as object), items: (a.body as { items: unknown[] }).items.map(revised) });
     if (method === "GET" && a.status === 200 && /^\/(profiles|edges)\/[^/]+\/resolved$/.test(path)) return ok({ ...(a.body as object), revision: revisionOf(a.body as { stored?: unknown; effective?: unknown }) });
     return a;
   };

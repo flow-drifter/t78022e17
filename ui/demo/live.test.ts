@@ -128,6 +128,24 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [] }).status).toBe(409);
   });
 
+  it("refuse a client save sent on an older read of the entry, as core does (#459)", () => {
+    const { state } = demo();
+    const name = state.clients[0]!.name ?? "";
+    const read = () => handle(state, "GET", `/clients/${name}`, new URLSearchParams(), undefined).body as Rec & { revision: string };
+    const at = (rev: string) => new URLSearchParams({ base_revision: rev });
+    const old = read();
+    expect((handle(state, "GET", "/clients", new URLSearchParams(), undefined).body as { items: Rec[] }).items[0]!.revision).toBe(old.revision);
+    // The entry as read, sent back with its revision, goes through and moves the revision on.
+    expect(handle(state, "PUT", `/clients/${name}`, at(old.revision), { ...old, tags: ["one"] }).status).toBe(200);
+    expect(read().revision).not.toBe(old.revision);
+    // A second save on the older read is refused, nothing changed; without base_revision it is not.
+    const stale = handle(state, "PUT", `/clients/${name}`, at(old.revision), { ...old, tags: ["two"] });
+    expect(stale.status).toBe(409);
+    expect((stale.body as { error: { code: string } }).error.code).toBe("intent_changed");
+    expect(read().tags).toEqual(["one"]);
+    expect(handle(state, "PUT", `/clients/${name}`, new URLSearchParams(), { ...old, tags: ["two"] }).status).toBe(200);
+  });
+
   it("track the stored settings by the keys core declares", () => {
     const { request } = demo();
     const stored = () => (request("GET", "/settings").body as { stored: string[] }).stored;
