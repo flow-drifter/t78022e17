@@ -264,6 +264,32 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     ...overrides,
   });
 
+  it.each([
+    ["no snapshot_epoch", { snapshot_epoch: undefined }],
+    ["an empty snapshot_epoch", { snapshot_epoch: "" }],
+    ["no snapshot_seq", { snapshot_seq: undefined }],
+    ["a fractional snapshot_seq", { snapshot_seq: 1.5 }],
+    ["a negative snapshot_seq", { snapshot_seq: -1 }],
+    ["no light_depth", { light_depth: undefined }],
+  ])("ignores a job frame and fails a GET /jobs with %s, whether or not a view is held", (_, broken) => {
+    const qc = new QueryClient();
+    const malformed = { ...view("epoch-a", 9, { heavy_completed: 99 }), ...broken } as JobsView;
+    const rejected = () => {
+      expect(applyJobsEvent(qc, malformed)).toBe("skipped");
+      expect(() => acceptJobsHttpRead(qc, nextOrder(), malformed)).toThrow("Core's answer didn't carry the job queues.");
+      expect(isJobsConfirmationPending(qc)).toBe(false);
+    };
+    rejected();
+    expect(qc.getQueryData(qk.jobs)).toBeUndefined();
+
+    const current = view("epoch-a", 1);
+    qc.setQueryData(qk.jobs, acceptJobsHttpRead(qc, nextOrder(), current));
+    rejected();
+    expect(qc.getQueryData(qk.jobs)).toEqual(current);
+    expect(applyJobsEvent(qc, view("epoch-a", 2))).toBe("applied");
+    qc.clear();
+  });
+
   it("settles one foreign epoch with a read sent after its first frame", () => {
     const qc = new QueryClient();
     const current = view("current", 1);
@@ -1664,6 +1690,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       expect(abortSpy).toHaveBeenCalledTimes(2);
 
       const timeoutAlert = await screen.findByText(/Timed out confirming job queues with core/i, undefined, T);
+      expect(document.querySelector('[data-slot="jobs-confirming"]')).toHaveTextContent(/live updates are held until a read succeeds/i);
       const retryBtn = within(timeoutAlert.closest("div")!.parentElement!).getByRole("button", { name: "Retry" });
 
       stallJobs = false;
@@ -1679,174 +1706,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     }
   });
 
-  it("settles into unordered mode on a post-observation unstamped GET /jobs, retires the prior epoch, keeps held-updates visible on read failure, and bounds unordered follow-ups", async () => {
-    const legacyView = (over: Partial<JobsView> = {}): JobsView =>
-      ({
-        light_depth: 0,
-        light_dropped: 0,
-        heavy_depth: 0,
-        heavy_dropped: 0,
-        heavy_completed: 4,
-        heavy_failed: 0,
-        heavy_running: null,
-        ...over,
-      }) as JobsView;
-    const legacyWsFrame = (target: string, over: Partial<JobsView> = {}) =>
-      JSON.stringify({
-        type: "job",
-        data: {
-          kind: "bundle_build",
-          target,
-          job: `bundle_build:${target}`,
-          run: `run-${target}`,
-          phase: "start",
-          ...legacyView(over),
-        },
-      });
-
-    let jobsReply: JobsView = view("epoch-a", 10, { heavy_completed: 10, heavy_running: "bundle_build:old" });
-    let jobsMode: "ok" | "hold" | "500" | "stall" = "ok";
-    let stalledCount = 0;
-    const jobsGates: Array<() => void> = [];
-    const { fetchMock } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
-    vi.stubGlobal("fetch", async (req: Request) => {
-      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/jobs")) {
-        if (jobsMode === "500") {
-          return new Response(JSON.stringify({ error: { code: "internal", message: "core down" } }), {
-            status: 500,
-            headers: { "content-type": "application/json" },
-          });
-        }
-        if (jobsMode === "stall") {
-          stalledCount += 1;
-          return new Promise<Response>(() => {});
-        }
-        if (jobsMode === "hold") {
-          const snapshot = jobsReply;
-          await new Promise<void>((r) => jobsGates.push(r));
-          return new Response(JSON.stringify(snapshot), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        }
-      }
-      return fetchMock(req);
-    });
-    try {
-      const user = userEvent.setup();
-      const { queryClient } = renderApp("/system");
-      const figures = await screen.findByRole("group", { name: "Job queues now" }, T);
-      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-a"), T);
-      openSocket();
-      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
-
-      // 1. Retire epoch-a by advancing cleanly to epoch-b via a post-observation GET /jobs.
-      jobsReply = view("epoch-b", 2, { heavy_completed: 2, heavy_running: "bundle_build:epoch-b" });
-      await act(async () => {
-        await queryClient.refetchQueries({ queryKey: qk.jobs, exact: true });
-      });
-      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-b"), T);
-      expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull();
-
-      // 2. An unstamped GET that started BEFORE epoch-b was observed must NOT overwrite epoch-b.
-      const preBRead = 1;
-      const retained = acceptJobsHttpRead(
-        queryClient,
-        preBRead,
-        legacyView({ heavy_completed: 1, heavy_running: "bundle_build:ancient-legacy" }),
-      );
-      expect(retained.snapshot_epoch).toBe("epoch-b");
-      // Settle the pending confirmation scheduled by the pre-observation read with epoch-b.
-      await act(async () => {
-        await queryClient.refetchQueries({ queryKey: qk.jobs, exact: true });
-      });
-      await waitFor(() => expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull(), T);
-
-      // 3. When an unstamped frame arrives during an already-in-flight ordered GET (returning
-      //    epoch-b) and the queued unordered follow-up hangs, confirmation stays pending and the
-      //    15s deadline bounds the follow-up to the Retry error path.
-      jobsMode = "hold";
-      jobsReply = view("epoch-b", 3, { heavy_completed: 3, heavy_running: "bundle_build:epoch-b-3" });
-      const orderedPoll = queryClient.refetchQueries({ queryKey: qk.jobs, exact: true });
-      await waitFor(() => expect(jobsGates).toHaveLength(1), T);
-
-      vi.useFakeTimers();
-      act(() => {
-        socket().emit(legacyWsFrame("during-ordered", { heavy_completed: 3, heavy_running: "bundle_build:legacy-waiting" }));
-      });
-      expect(document.querySelector('[data-slot="jobs-confirming"]')).not.toBeNull();
-
-      // Release the ordered GET while making the queued unordered follow-up stall.
-      jobsMode = "stall";
-      await act(async () => {
-        jobsGates.shift()?.();
-        await orderedPoll;
-        await vi.advanceTimersByTimeAsync(0);
-      });
-      // Confirmation must remain pending for the queued unordered follow-up so the 15s deadline runs.
-      expect(stalledCount).toBe(1);
-      expect(document.querySelector('[data-slot="jobs-confirming"]')).not.toBeNull();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(JOBS_CONFIRM_TIMEOUT_MS);
-        await vi.advanceTimersByTimeAsync(10);
-      });
-      vi.useRealTimers();
-      expect((queryClient.getQueryState(qk.jobs)?.error as Error | null)?.message).toMatch(/Timed out confirming job queues with core/i);
-      // On confirmation failure, BOTH the error state AND the held-live-updates explanation stay visible.
-      const timeoutAlert = await screen.findByText(/Timed out confirming job queues with core/i, undefined, T);
-      const heldNotice = document.querySelector('[data-slot="jobs-confirming"]');
-      expect(heldNotice).not.toBeNull();
-      expect(heldNotice).toHaveTextContent(/live updates are held until a read succeeds/i);
-
-      // 4. Retry fails once with 500 -> held-live-updates notice STILL stays visible alongside ErrorState;
-      //    then Retry succeeds with a post-observation unstamped GET -> clears confirmation and retires epoch-b.
-      jobsMode = "500";
-      const retryBtn1 = within(timeoutAlert.closest("div")!.parentElement!).getByRole("button", { name: "Retry" });
-      await user.click(retryBtn1);
-      await screen.findByText(/core down/i, undefined, T);
-      expect(document.querySelector('[data-slot="jobs-confirming"]')).toHaveTextContent(/live updates are held until a read succeeds/i);
-
-      jobsMode = "ok";
-      jobsReply = legacyView({ heavy_completed: 4, heavy_running: "bundle_build:legacy-after-rollback" });
-      await user.click(screen.getByRole("button", { name: "Retry" }));
-      await waitFor(
-        () => expect(within(figures).getByText("bundle_build:legacy-after-rollback")).toBeInTheDocument(),
-        T,
-      );
-      await waitFor(() => expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull(), T);
-
-      // 5. BOTH previously retired epoch-a AND rolled-back epoch-b remain excluded, while unstamped
-      //    legacy WS frames and genuinely new stamped epochs (epoch-c) apply cleanly.
-      act(() => {
-        expect(
-          applyJobsEvent(queryClient, view("epoch-a", 99, { heavy_completed: 99, heavy_running: "bundle_build:zombie-a" })),
-        ).toBe("skipped");
-        expect(
-          applyJobsEvent(queryClient, view("epoch-b", 99, { heavy_completed: 99, heavy_running: "bundle_build:zombie-b" })),
-        ).toBe("skipped");
-      });
-      expect(within(figures).getByText("bundle_build:legacy-after-rollback")).toBeInTheDocument();
-
-      act(() => {
-        socket().emit(legacyWsFrame("legacy-live", { heavy_completed: 5, heavy_running: "bundle_build:legacy-live" }));
-      });
-      await waitFor(() => expect(within(figures).getByText("bundle_build:legacy-live")).toBeInTheDocument(), T);
-
-      act(() => {
-        socket().emit(
-          job("bundle_build", "upgraded-c", "start", {
-            ...view("epoch-c", 1, { heavy_completed: 1, heavy_running: "bundle_build:upgraded-c" }),
-          }),
-        );
-      });
-      await waitFor(() => expect(within(figures).getByText("bundle_build:upgraded-c")).toBeInTheDocument(), T);
-    } finally {
-      vi.useRealTimers();
-      vi.stubGlobal("fetch", fetchMock);
-    }
-  });
-
-  it("still runs the queued follow-up GET when a foreign epoch arrives during a retry after an unstamped frame", async () => {
+  it("still runs the queued follow-up GET when a foreign epoch arrives during a retry that settles an earlier one", async () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: 1, retryDelay: 0 } },
     });
@@ -1866,7 +1726,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
           await new Promise<void>((r) => gates.push(r));
           return acceptJobsHttpRead(qc, readAt, view("epoch-a", 2, { heavy_completed: 2 }));
         }
-        return acceptJobsHttpRead(qc, readAt, view("epoch-b", 2, { heavy_completed: 5 }));
+        return acceptJobsHttpRead(qc, readAt, view("epoch-c", 2, { heavy_completed: 5 }));
       } finally {
         endJobsHttpRead(qc, readAt);
       }
@@ -1886,17 +1746,8 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       const fetchPromise = qc.refetchQueries({ queryKey: qk.jobs, exact: true });
       await waitFor(() => expect(gates).toHaveLength(1), T);
 
-      // 1. Unstamped frame arrives during attempt 1 -> queues follow-up on `q.promise`.
-      const unstamped = {
-        light_depth: 0,
-        light_dropped: 0,
-        heavy_depth: 0,
-        heavy_dropped: 0,
-        heavy_completed: 2,
-        heavy_failed: 0,
-        heavy_running: null,
-      } as unknown as JobsView;
-      expect(applyJobsEvent(qc, unstamped)).toBe("reconcile");
+      // 1. Foreign epoch-b arrives during attempt 1 -> queues follow-up on `q.promise`.
+      expect(applyJobsEvent(qc, view("epoch-b", 1, { heavy_completed: 4 }))).toBe("reconcile");
       reconcileJobsQuery(qc);
 
       // 2. Attempt 1 fails; retry attempt 2 starts within the same query promise.
@@ -1904,16 +1755,16 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       await waitFor(() => expect(attempt).toBe(2), T);
       await waitFor(() => expect(gates).toHaveLength(1), T);
 
-      // 3. Stamped foreign epoch-b arrives during attempt 2 -> merges into the same follow-up.
-      expect(applyJobsEvent(qc, view("epoch-b", 1, { heavy_completed: 4 }))).toBe("reconcile");
+      // 3. Foreign epoch-c arrives during attempt 2 -> merges into the same follow-up.
+      expect(applyJobsEvent(qc, view("epoch-c", 1, { heavy_completed: 4 }))).toBe("reconcile");
       reconcileJobsQuery(qc);
 
-      // 4. Attempt 2 succeeds with epoch-a (clearing unordered observation, leaving epoch-b pending).
-      //    Settling must still trigger attempt 3 via invalidateQueries to resolve epoch-b.
+      // 4. Attempt 2 succeeds with epoch-a (retiring epoch-b, leaving epoch-c pending).
+      //    Settling must still trigger attempt 3 via invalidateQueries to resolve epoch-c.
       gates.shift()?.();
       await fetchPromise;
       await waitFor(() => expect(attempt).toBe(3), T);
-      await waitFor(() => expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-b"), T);
+      await waitFor(() => expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-c"), T);
       expect(isJobsConfirmationPending(qc)).toBe(false);
     } finally {
       stopObserver();
