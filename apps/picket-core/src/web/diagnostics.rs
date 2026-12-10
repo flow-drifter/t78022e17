@@ -2,7 +2,7 @@
 //! and the edges with their connectivity. A connected edge's lines are read from it a page at a
 //! time over its session (#418, [`crate::edges::hub::Hub::diag_page`]); core keeps no copy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::{StatusCode, header};
@@ -290,6 +290,215 @@ pub async fn edge(
     }
 }
 
+/// `?process=…&severity=…&from=…&to=…&q=…`
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct EdgeDiagExportQuery {
+    /// The process whose lines to export (default `edge`).
+    pub process: Option<EdgeProcess>,
+    /// Lines of this severity or a worse one.
+    pub severity: Option<Severity>,
+    /// Oldest line time (RFC 3339); at most 72 hours back, which is also the default.
+    pub from: Option<String>,
+    /// End of the range, exclusive (RFC 3339).
+    pub to: Option<String>,
+    /// Text the line holds, ignoring case.
+    #[schemars(length(min = 1, max = 256))]
+    pub q: Option<String>,
+}
+
+/// The edges an export is being made of: one at a time per edge.
+static EXPORTING_EDGES: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Holds an edge's place in [`EXPORTING_EDGES`] until dropped.
+struct ExportingEdge(String);
+
+impl ExportingEdge {
+    fn start(edge: &str) -> Option<Self> {
+        let mut set = EXPORTING_EDGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.insert(edge.to_owned()).then(|| Self(edge.to_owned()))
+    }
+}
+
+impl Drop for ExportingEdge {
+    fn drop(&mut self) {
+        EXPORTING_EDGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Bytes an edge export keeps free for its truncation line.
+const TRUNCATED_ROOM: usize = 128;
+
+/// An edge export's text with the slot it holds ([`ExportingEdge`]).
+struct EdgeExportBody {
+    text: String,
+    _slot: ExportingEdge,
+}
+
+impl AsRef<[u8]> for EdgeExportBody {
+    fn as_ref(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+}
+
+/// How long an edge export may take in all: what it read by then is exported, marked.
+const EDGE_EXPORT_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long an edge export waits for the edge's slot (a viewer's read in flight) before a page.
+const EDGE_EXPORT_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `GET diagnostics/edges/{edge}/export`: the lines a filter matches from the last 72 hours of a
+/// connected edge's, oldest first, as a text file of at most 10 MiB (the newest lines, after a
+/// line saying older ones were left out). Read from the edge a page at a time, as the viewer does.
+pub async fn edge_export(
+    State(s): State<SharedState>,
+    axum::extract::Path(edge): axum::extract::Path<String>,
+    ApiQuery(q): ApiQuery<EdgeDiagExportQuery>,
+) -> ApiResult<Response> {
+    use crate::edges::hub::DiagFailure;
+    let f = filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?;
+    if !s.config.model().await?.edges.contains_key(&edge) {
+        return Err(ApiError::not_found("no such edge"));
+    }
+    let unavailable = |code, m: &str| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code, m.to_owned());
+    let exporting = ExportingEdge::start(&edge).ok_or_else(|| {
+        unavailable(
+            "busy",
+            "another export of this edge's diagnostics is being made; try again in a moment",
+        )
+    })?;
+    let now = crate::util::now();
+    let floor = now - crate::diag::EXPORT_SPAN;
+    let process = q.process.unwrap_or_default();
+    let mut query = picket_api::diag::Query {
+        source: process.into(),
+        severity: f.severity.map(Into::into),
+        from: Some(f.from.map_or(floor, |t| t.max(floor))),
+        to: f.to,
+        text: f.text,
+        cursor: None,
+        limit: picket_api::diag::PAGE_RECORDS,
+    };
+    let name = match process {
+        EdgeProcess::Edge => "picket-edge",
+        EdgeProcess::Helper => "picket-edge-helper",
+        EdgeProcess::Updater => "picket-edge-update",
+    };
+    let deadline = tokio::time::Instant::now() + EDGE_EXPORT_TIME;
+    // Newest first, as the pages come.
+    let mut lines = Vec::new();
+    let (mut bytes, mut cut) = (0usize, None);
+    'pages: loop {
+        if tokio::time::Instant::now() >= deadline {
+            cut = Some("the edge took too long to read them all");
+            break;
+        }
+        let busy_until = (tokio::time::Instant::now() + EDGE_EXPORT_BUSY_WAIT).min(deadline);
+        let page = loop {
+            // The whole export's deadline bounds each page read too.
+            let Ok(read) =
+                tokio::time::timeout_at(deadline, s.edges.hub.diag_page(&edge, query.clone())).await
+            else {
+                cut = Some("the edge took too long to read them all");
+                break 'pages;
+            };
+            match read {
+                Err(DiagFailure::Busy) if tokio::time::Instant::now() < busy_until => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Ok(p) => break p,
+                // Nothing read yet: say why, as a page read would.
+                Err(e) if lines.is_empty() => {
+                    return Err(match e {
+                        DiagFailure::Offline | DiagFailure::Ended => {
+                            unavailable("offline", "the edge isn't connected")
+                        }
+                        DiagFailure::Busy => unavailable(
+                            "busy",
+                            "diagnostics are being read from this edge or others already; try again in a moment",
+                        ),
+                        DiagFailure::TimedOut => ApiError::new(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "timed_out",
+                            "the edge didn't answer in time",
+                        ),
+                        DiagFailure::BadCursor => ApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "edge_error",
+                            "the edge refused its own cursor",
+                        ),
+                    });
+                }
+                Err(_) => {
+                    cut = Some("the edge stopped answering");
+                    break 'pages;
+                }
+            }
+        };
+        // Lines the edge says are missing: between the last page and this one, or (dropped) older
+        // than this page's buffered lines. Marked where they are, so the file isn't taken as whole.
+        let gap = page.gap.map(|g| match g {
+            picket_api::diag::Gap::Restarted => {
+                (true, "the edge restarted: lines it kept in memory are gone")
+            }
+            picket_api::diag::Gap::Removed => (true, "a log file was deleted by the edge's retention"),
+            picket_api::diag::Gap::Dropped => (false, "the edge's in-memory buffer dropped older lines"),
+        });
+        let marks = |before: bool| {
+            gap.filter(|(b, _)| *b == before)
+                .map(|(_, why)| format!("[gap: lines are missing here: {why}]\n"))
+        };
+        let page_lines = page.items.into_iter().map(|l| {
+            format!(
+                "{} {:<5} {name}: {}\n",
+                crate::util::ts(&l.at),
+                format!("{:?}", crate::diag::Severity::from(l.severity)).to_uppercase(),
+                l.text
+            )
+        });
+        for line in marks(true).into_iter().chain(page_lines).chain(marks(false)) {
+            // Room is kept for the truncation line.
+            if bytes + line.len() > EXPORT_BYTES - TRUNCATED_ROOM {
+                cut = Some("to keep this export within 10 MiB");
+                break 'pages;
+            }
+            bytes += line.len();
+            lines.push(line);
+        }
+        match page.next_cursor {
+            Some(c) => query.cursor = Some(c),
+            None => break,
+        }
+    }
+    let mut text = String::with_capacity(bytes + 128);
+    if let Some(why) = cut {
+        text.push_str(&format!("[truncated: older lines were left out: {why}]\n"));
+    }
+    for line in lines.iter().rev() {
+        text.push_str(line);
+    }
+    let file = format!("{name}-diagnostics-{edge}-{}.txt", now.strftime("%Y%m%dT%H%M%SZ"));
+    // The bytes hold the edge's export slot until the transport frees them, as core's export does.
+    let body = axum::body::Body::from(bytes::Bytes::from_owner(EdgeExportBody {
+        text,
+        _slot: exporting,
+    }));
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{file}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
 /// `?severity=…&from=…&to=…&q=…`
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct DiagExportQuery {
@@ -372,6 +581,14 @@ pub async fn core_export(ApiQuery(q): ApiQuery<DiagExportQuery>) -> ApiResult<Re
         body,
     )
         .into_response())
+}
+
+/// An edge export's body, for the document.
+pub fn edge_export_schema(_: &mut super::openapi::Components) -> serde_json::Value {
+    serde_json::json!({
+        "type": "string",
+        "description": "The edge's lines, oldest first, one per line: time, severity, process and text."
+    })
 }
 
 /// The export's body, for the document.

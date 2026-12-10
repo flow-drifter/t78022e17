@@ -94,12 +94,12 @@ function windowStart(search: DiagnosticsSearch): string | undefined {
   return search.window ? new Date(Date.now() - WINDOW_SECONDS[search.window] * 1000).toISOString() : undefined;
 }
 
-/** Export of core's lines with the page's filters, and what to check before sharing it. */
-function CoreExport({ search }: Readonly<{ search: DiagnosticsSearch }>) {
+/** Export of a source's lines (`path`) with the page's filters, and what to check before sharing it. */
+function Export({ path, search, extra, fallbackName }: Readonly<{ path: string; search: DiagnosticsSearch; extra?: Record<string, string>; fallbackName: string }>) {
   const action = useOutcome();
   const run = () =>
     void action.run({ doing: "Preparing the export…", done: "The export was downloaded", failed: "The export was not downloaded" }, () =>
-      download("/diagnostics/core/export", { severity: search.severity, q: search.q, from: windowStart(search) }, "picket-core-diagnostics.txt"),
+      download(path, { ...extra, severity: search.severity, q: search.q, from: windowStart(search) }, fallbackName),
     );
   return (
     <div className="space-y-2">
@@ -182,7 +182,7 @@ function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
       search={search}
       queryKey={["diagnostics", "core", query]}
       read={(cursor, from, signal) => unwrap(client.GET("/api/ui/v1/diagnostics/core", { params: { query: { ...query, from, cursor } }, signal }))}
-      head={<CoreExport search={search} />}
+      head={<Export path="/diagnostics/core/export" search={search} fallbackName="picket-core-diagnostics.txt" />}
       empty="Core keeps the lines it wrote since it last started. Change the filters to see more."
       GapNote={Gap}
     />
@@ -226,6 +226,7 @@ function EdgeLines({ source, search }: Readonly<{ source: Source; search: Diagno
       read={(cursor, from, signal) =>
         unwrap(client.GET("/api/ui/v1/diagnostics/edges/{id}", { params: { path: { id: source.id }, query: { ...query, from, cursor } }, signal }))
       }
+      head={<Export path={`/diagnostics/edges/${encodeURIComponent(source.id)}/export`} search={search} extra={{ process }} fallbackName={`${PROCESS_WORD[process]}-diagnostics.txt`} />}
       empty={`The edge is connected, but none of the lines ${PROCESS_WORD[process]} wrote that the edge still keeps match. Change the filters to see more.`}
       GapNote={EdgeGap}
     />

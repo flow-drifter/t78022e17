@@ -624,6 +624,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/diagnostics/edges/{id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A connected edge's diagnostic lines from the last 72 hours as a text file of at most 10 MiB, oldest first, read from the edge */
+        get: operations["exportEdgeDiagnostics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/diagnostics/sources": {
         parameters: {
             query?: never;
@@ -12667,6 +12684,76 @@ export interface operations {
                 };
             };
             /** @description `offline`: the edge isn't connected, or its session ended before it answered. `busy`: diagnostics are being read from this edge or others already. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `timed_out`: the edge didn't answer in time. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    exportEdgeDiagnostics: {
+        parameters: {
+            query?: {
+                /** @description Oldest line time (RFC 3339); at most 72 hours back, which is also the default. */
+                from?: string;
+                /** @description The process whose lines to export (default `edge`). */
+                process?: "edge" | "helper" | "updater";
+                /** @description Text the line holds, ignoring case. */
+                q?: string;
+                /** @description Lines of this severity or a worse one. */
+                severity?: "trace" | "debug" | "info" | "warn" | "error";
+                /** @description End of the range, exclusive (RFC 3339). */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description `not_found`: no such edge. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `offline`: the edge isn't connected. `busy`: an export of this edge is being made, or diagnostics are being read from it or others. */
             503: {
                 headers: {
                     [name: string]: unknown;
