@@ -424,7 +424,7 @@ async fn the_heartbeat_interval_runs_from_arrival_not_from_a_late_commit() {
         .await
     });
     entered.await.expect("the writer is held");
-    let free = c.state.db.write_queue_free();
+    let queued = c.state.db.pending_writes();
     let t0 = Timestamp::now();
     send(
         &mut ws,
@@ -434,7 +434,7 @@ async fn the_heartbeat_interval_runs_from_arrival_not_from_a_late_commit() {
     // The first heartbeat has arrived once its write waits for the writer (other core work
     // may queue a write too) …
     common::wait::poll("the first heartbeat's write waits for the writer", || async {
-        c.state.db.write_queue_free() < free
+        c.state.db.pending_writes() > queued
     })
     .await;
     let queued = tokio::time::Instant::now();

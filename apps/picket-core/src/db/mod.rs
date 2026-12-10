@@ -25,7 +25,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 /// Rows per chunk for large writes (core.md §3).
 pub const CHUNK_ROWS: usize = 50_000;
 /// Writer queue bound; senders wait when it is full.
-const WRITE_QUEUE: usize = 1024;
+pub const WRITE_QUEUE: usize = 1024;
 
 /// `PRAGMA synchronous` level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,13 +340,6 @@ impl Db {
             rx.await
                 .map_err(|_| E::from(anyhow!("database write failed (panic)")))?
         })
-    }
-
-    /// Tests: the places left in the writer's queue.
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub fn write_queue_free(&self) -> usize {
-        self.inner.writer.capacity()
     }
 
     /// Runs `f` on a pooled read connection, on a blocking thread.
