@@ -1,5 +1,4 @@
-//! AdGuard parity on the top lists (build-and-test.md §5 "AdGuard parity": ≥ 99.99 % agreement
-//! with urlfilter "on the top lists"; rules.md §3; review round 1, R16): the real AdGuard DNS
+//! AdGuard parity on the top lists: at least 99.99 % agreement with urlfilter on the real AdGuard DNS
 //! filter, EasyList, HaGeZi Pro and TIF and FireHOL level 1, fetched by
 //! `tools/urlfilter-oracle/fetch-top-lists.sh` as one snapshot into a cache directory
 //! (`PICKET_TOP_LISTS_DIR`, default `~/.cache/picket/top-lists`, whose `current` link names the
@@ -13,8 +12,8 @@
 //! urlfilter_parity.rs's.
 //!
 //! Runs when `PICKET_URLFILTER_ORACLE` is set and there is a snapshot; skipped otherwise, and says so.
-//! A live run (`PICKET_PARITY_LIVE=1`, PARITY.md §8) fails instead. A damaged or incomplete snapshot
-//! always fails.
+//! A live run (`PICKET_PARITY_LIVE=1`, `crates/picket-rules/PARITY.md` §8) fails instead. A damaged or
+//! incomplete snapshot always fails.
 
 #![allow(
     clippy::unwrap_used,

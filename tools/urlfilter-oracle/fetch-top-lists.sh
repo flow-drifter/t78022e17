@@ -1,8 +1,8 @@
 #!/bin/sh
-# Fetches the top lists the AdGuard parity test runs on (crates/picket-rules/tests/top_lists.rs,
-# PARITY.md §4): the AdGuard DNS filter, EasyList, HaGeZi Pro and Threat Intelligence Feeds (adblock
-# syntax) and FireHOL level 1, as one complete snapshot in a cache directory, never in the
-# repository (decision 0013).
+# Fetches the top lists the AdGuard parity test runs on (crates/picket-rules/tests/top_lists.rs and
+# crates/picket-rules/PARITY.md §4): the AdGuard DNS filter, EasyList, HaGeZi Pro and Threat
+# Intelligence Feeds (adblock syntax) and FireHOL level 1, as one complete snapshot in a cache
+# directory, never in the repository (decision 0013).
 #
 #   fetch-top-lists.sh                     fetch a new snapshot and make it current
 #   fetch-top-lists.sh verify [SNAPSHOT]   check a snapshot's files against its MANIFEST.tsv
@@ -143,7 +143,7 @@ verify() { # snapshot-dir; sets $id
 		else
 			echo "$name: ok"
 		fi
-	done < "$snapshot/MANIFEST.tsv"
+	done < "$snapshot/MANIFEST.tsv" || bad=1
 	[ "$bad" -eq 0 ] || die "snapshot $snapshot doesn't match its manifest"
 	echo "snapshot $id verified"
 }
