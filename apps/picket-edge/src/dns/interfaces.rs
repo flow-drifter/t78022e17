@@ -1,7 +1,7 @@
-//! The kernel's interface and address tables (edge.md §5 "Interfaces without SO_BINDTODEVICE"),
-//! read unprivileged over rtnetlink: interface index → name (UDP's `IP_PKTINFO` gives the index
-//! a datagram arrived on), and local address → interface (TCP, DoT and DoH match the local
-//! address's interface). Refreshed every 30 s and on demand (rate-limited, whether the last
+//! The kernel's interface and address tables, read unprivileged over rtnetlink: they tie a query
+//! to its interface without `SO_BINDTODEVICE`. Interface index → name (UDP's `IP_PKTINFO` gives
+//! the index a datagram arrived on), and local address → interface (TCP, DoT and DoH match the
+//! local address's interface). Refreshed every 30 s and on demand (rate-limited, whether the last
 //! attempt failed or not) when a name or address lookup misses.
 //!
 //! **Reading.** One refresh dumps the links, the IPv4 and the IPv6 addresses, each in its own
@@ -2683,6 +2683,12 @@ mod tests {
         for (label, v4) in addr_cases {
             assert!(read(links(), v4, dumped(vec![])).await.is_err(), "{label}");
         }
+        // Not part of a multipart reply, so the stream ends with it, without `NLMSG_DONE`.
+        let mut alone = lan();
+        alone.header.flags = 0;
+        let got = read(links(), exactly(vec![alone]), dumped(vec![])).await;
+        let err = got.err().expect("a dump without its end").to_string();
+        assert!(err.contains("ended without NLMSG_DONE"), "{err}");
         for (label, end) in [
             ("a clean NOOP after the end", vec![br0(), done(), noop(0)]),
             (
@@ -3223,20 +3229,28 @@ mod tests {
             assert!(err.to_string().contains("timed out"), "{label}: {err}");
             assert!(probe.dropped.load(Acquire), "{label}");
         }
-        // A syscall that blocks the thread past the limit and then succeeds is late as well.
-        let complete = vec![links(), dumped(v4_msgs()), dumped(vec![])];
-        let (sock, probe) = FakeNetlinkSocket::new(complete, vec![]);
-        let late = dump_with_timeout(short, move || {
-            std::thread::sleep(short * 2);
-            Ok(sock)
-        });
-        assert!(late.await.is_err());
-        assert!(probe.dropped.load(Acquire));
-
         let refused = dump_with_timeout::<BoundedSocket<FakeNetlinkSocket>, _>(DUMP_TIMEOUT, || {
             Err(io::ErrorKind::PermissionDenied.into())
         });
         assert!(refused.await.is_err());
+    }
+
+    /// A syscall that blocks the thread past the limit and then succeeds is late as well.
+    #[test]
+    fn a_refresh_whose_syscall_blocked_past_its_limit_is_late() {
+        let limit = Duration::from_millis(25);
+        let complete = vec![links(), dumped(v4_msgs()), dumped(vec![])];
+        let (sock, probe) = FakeNetlinkSocket::new(complete, vec![]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let late = runtime.block_on(dump_with_timeout(limit, move || {
+            std::thread::sleep(limit * 2);
+            Ok(sock)
+        }));
+        assert!(late.is_err());
+        assert!(probe.dropped.load(Acquire));
     }
 
     #[tokio::test]
