@@ -37,15 +37,24 @@ const P1 = { ...DEFAULT, id: "p1", name: "Kids", block: ["block-common"], trial_
 const EDGE = "e-cacc845b";
 const STATUS = fx[`/edges/${EDGE}/status`] as unknown as Rec & { named: Rec[] };
 
-/** A core with two client entries: `tablet` (by MAC, profile p1) and `lan` (one address, no profile). */
+/**
+ * A core with two client entries: `tablet` (by MAC, profile p1) and `lan` (one address, no
+ * profile). Each entry's `revision` moves on every write, and a save sent with an older
+ * `base_revision` is refused as core refuses it (#266). `edit` is another writer's save.
+ */
 function core(extra: Route[] = []) {
+  let writes = 0;
+  const revised = (x: Rec): Rec => ({ ...x, revision: `r${++writes}` });
   let clients: Rec[] = [
-    { name: "tablet", macs: ["02:11:22:33:44:55"], source_ips: [], profile: "p1", tags: ["kids"], position: 0 },
-    { name: "lan", macs: [], source_ips: ["192.0.2.12/32"], profile: null, tags: [], position: 1 },
+    revised({ name: "tablet", macs: ["02:11:22:33:44:55"], source_ips: [], profile: "p1", tags: ["kids"], position: 0 }),
+    revised({ name: "lan", macs: [], source_ips: ["192.0.2.12/32"], profile: null, tags: [], position: 1 }),
   ];
   let config = "config-1";
   const page = (items: unknown[]) => ({ items, next_cursor: null });
-  return mockApi([
+  const edit = (name: string, change: Rec) => {
+    clients = clients.map((x) => (x.name === name ? revised({ ...x, ...change }) : x));
+  };
+  const api = mockApi([
     ...extra,
     { method: "GET", path: "/clients", pure: true, body: () => page(clients) },
     { method: "GET", path: /^\/clients\/[^/]+$/, body: (c: Call) => clients.find((x) => x.name === decodeURIComponent(c.path.split("/")[2] ?? "")) },
@@ -53,16 +62,20 @@ function core(extra: Route[] = []) {
       method: "PUT",
       path: /^\/clients\/(tablet|lan)$/,
       body: (c: Call) => {
-        clients = clients.map((x) => (x.name === c.path.split("/")[2] ? (c.body as Rec) : x));
+        const name = c.path.split("/")[2];
+        const base = c.query.get("base_revision");
+        if (base !== null && base !== clients.find((x) => x.name === name)?.revision) return reply(409, { error: { code: "intent_changed", message: "this client changed since its settings were read" } });
+        const entity = revised(c.body as Rec);
+        clients = clients.map((x) => (x.name === name ? entity : x));
         config = "config-2";
-        return { id: (c.body as Rec).name, entity: c.body, warnings: [] };
+        return { id: entity.name, entity, warnings: [] };
       },
     },
     {
       method: "POST",
       path: "/clients",
       body: (c: Call) => {
-        clients = [...clients, { ...(c.body as Rec), position: clients.length }];
+        clients = [...clients, revised({ ...(c.body as Rec), position: clients.length })];
         config = "config-2";
         return { id: (c.body as Rec).name, entity: c.body, warnings: [] };
       },
@@ -74,6 +87,7 @@ function core(extra: Route[] = []) {
     // The edge is offline: core names a new configuration after a change, the edge has not applied it.
     { method: "GET", path: `/edges/${EDGE}/status`, body: () => ({ ...STATUS, named: STATUS.named.map((n) => (n.kind === "config" ? { ...n, id: config, active_at: null } : n)) }) },
   ]);
+  return { ...api, edit };
 }
 
 const row = (table: HTMLElement, device: string) => within(table).getByRole("link", { name: device }).closest("tr")!;
@@ -332,6 +346,34 @@ describe("a device", () => {
     // The outcome stays on the page.
     expect(document.querySelector("[data-slot=outcome]")).toHaveTextContent("Profile default assigned to the client entry tablet");
     await waitFor(() => expect(screen.getByRole("heading", { name: "Protection" }).closest("section")).toHaveTextContent("it gets the profile default because the client entry tablet"), T);
+  });
+
+  it("refuses a profile change once the entry changed since its preview, previews it again, and saves only on a new confirmation", async () => {
+    const user = userEvent.setup();
+    const { calls, edit } = core();
+    renderApp("/devices/tablet");
+    await user.click(await screen.findByLabelText("Profile assigned by the client entry tablet", undefined, T));
+    await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+    await waitFor(() => expect(previews(calls).at(-1)?.body).toMatchObject({ body: { name: "tablet", source_ips: [], profile: "default" } }), T);
+    // Another writer widens the entry's selectors after the preview.
+    edit("tablet", { source_ips: ["192.0.2.0/24"] });
+    await user.click(screen.getByRole("button", { name: "Save change" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]).toMatchObject({ method: "PUT", path: "/clients/tablet", body: { source_ips: [], profile: "default" } });
+    expect(Object.fromEntries(mutations(calls)[0]!.query)).toEqual({ base_revision: "r1" });
+    const outcome = await screen.findByRole("alert", undefined, T);
+    expect(outcome).toHaveTextContent("The profile was not changed");
+    expect(outcome).toHaveTextContent("The client entry changed since this preview.");
+    // The entry is read again and previewed as it is now; the change is still pending.
+    await waitFor(() => expect(previews(calls).at(-1)?.body).toMatchObject({ body: { name: "tablet", source_ips: ["192.0.2.0/24"], profile: "default" } }), T);
+    expect(screen.getByRole("button", { name: "Save change" })).toBeVisible();
+    expect(mutations(calls)).toHaveLength(1);
+    // Confirmed again, it saves on the entry as previewed now.
+    await user.click(screen.getByRole("button", { name: "Save change" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]).toMatchObject({ method: "PUT", path: "/clients/tablet", body: { source_ips: ["192.0.2.0/24"], profile: "default" } });
+    expect(Object.fromEntries(mutations(calls)[1]!.query)).toEqual({ base_revision: "r3" });
+    await waitFor(() => expect(document.querySelector("[data-slot=outcome]")).toHaveTextContent("Profile default assigned to the client entry tablet"), T);
   });
 
   it("with no client entry follows the default profile, and offers an entry rather than a silent one", async () => {

@@ -774,6 +774,77 @@ async fn a_save_composed_from_a_read_is_refused_once_the_entity_changed() {
     assert_eq!(e["name"], "e1");
 }
 
+/// #266: a client entry as read carries its `revision`. A save sent with it is refused
+/// (`409 intent_changed`) once another writer changed the entry (its selectors here), and changes
+/// nothing; sent with the revision read now, it goes through. A body's own `revision` is ignored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_save_is_refused_once_the_entry_changed_since_its_read() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "kids", "name": "Kids"}),
+    )
+    .await;
+    ok(
+        &c,
+        Method::POST,
+        "/clients",
+        json!({"name": "tablet", "macs": ["aa:bb:cc:dd:ee:01"]}),
+    )
+    .await;
+    let (_, read) = get(&c, "/clients/tablet").await;
+    let rev = read["revision"].as_str().unwrap().to_string();
+    assert_eq!(rev.len(), 32);
+    let (_, list) = get(&c, "/clients").await;
+    assert_eq!(list["items"][0]["revision"], read["revision"], "{list}");
+    // Another writer widens the entry's selectors.
+    ok(
+        &c,
+        Method::PUT,
+        "/clients/tablet",
+        json!({"name": "tablet", "macs": ["aa:bb:cc:dd:ee:01"], "source_ips": ["10.0.0.0/8"]}),
+    )
+    .await;
+    let mut previewed = read.clone();
+    previewed["profile"] = json!("kids");
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        &format!("/clients/tablet?base_revision={rev}"),
+        previewed,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_changed");
+    let (_, now) = get(&c, "/clients/tablet").await;
+    assert!(now["profile"].is_null(), "nothing changed: {now}");
+    assert_eq!(now["source_ips"], json!(["10.0.0.0/8"]), "{now}");
+    assert_ne!(now["revision"], read["revision"]);
+    // Made again from what it holds now, it goes through.
+    let rev = now["revision"].as_str().unwrap().to_string();
+    let mut body = now.clone();
+    body["profile"] = json!("kids");
+    let out = ok(
+        &c,
+        Method::PUT,
+        &format!("/clients/tablet?base_revision={rev}"),
+        body,
+    )
+    .await;
+    let (_, saved) = get(&c, "/clients/tablet").await;
+    assert_eq!(saved["profile"], "kids", "{saved}");
+    assert_eq!(out["entity"]["revision"], saved["revision"], "{out}");
+    let (_, page) = get(&c, "/config-changes?entity=client&entity_id=tablet").await;
+    let changed = &page["items"][0]["diff"]["changes"];
+    assert_eq!(
+        changed.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["profile"],
+        "{page}"
+    );
+}
+
 /// #66: a group's route is an override no preset sets, with provenance: left out it inherits
 /// direct, a stored `null` is an explicit direct route, and a proxy id names one. A release that
 /// can't build the group's preset keeps the group with its last members and its route, never

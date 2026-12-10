@@ -2570,6 +2570,13 @@
               "null"
             ]
           },
+          "revision": {
+            "description": "The revision of the entry as read (#266; read-only, ignored on save): a save sent with it\n(`PUT clients/{id}?base_revision=…`) is refused with `409 intent_changed` once the entry\nchanged since.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source_ips": {
             "default": [],
             "description": "Address ranges (CIDR or a bare address).",
@@ -22486,6 +22493,15 @@
             }
           },
           {
+            "description": "The `revision` the body was composed from: a profile's or edge's resolved view\n(`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           }
         ],
@@ -22512,6 +22528,16 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the client entry; read it again. Nothing changed."
           },
           "default": {
             "content": {
@@ -23739,7 +23765,7 @@
             }
           },
           {
-            "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
+            "description": "The `revision` the body was composed from: a profile's or edge's resolved view\n(`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
             "in": "query",
             "name": "base_revision",
             "required": false,
@@ -30198,7 +30224,7 @@
             }
           },
           {
-            "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
+            "description": "The `revision` the body was composed from: a profile's or edge's resolved view\n(`GET …/{id}/resolved`), or a client entry as read (`GET clients/{id}`, `GET clients`). The\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
             "in": "query",
             "name": "base_revision",
             "required": false,

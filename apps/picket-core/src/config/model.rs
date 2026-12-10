@@ -271,6 +271,11 @@ pub struct ClientDef {
     pub profile: Option<String>,
     /// `$ctag` rules match these.
     pub tags: Vec<String>,
+    /// The revision of the entry as read (#266; read-only, ignored on save): a save sent with it
+    /// (`PUT clients/{id}?base_revision=…`) is refused with `409 intent_changed` once the entry
+    /// changed since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

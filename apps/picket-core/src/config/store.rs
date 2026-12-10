@@ -413,6 +413,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 source_ips: json("client source_ips", r.get(3)?),
                 profile: r.get(4)?,
                 tags: json("client tags", r.get(5)?),
+                revision: None,
             })
         })?;
         for c in rows {
@@ -1215,6 +1216,13 @@ pub fn for_ui(kind: EntityKind, mut v: Value) -> Value {
     for f in kind.credential_masked_fields() {
         if let Some(x) = v.get_mut(*f) {
             *x = super::credentials::mask(x);
+        }
+    }
+    // A client entry's revision, for a save conditional on this read (#266).
+    if kind == EntityKind::Client {
+        let r = super::layers::revision_hex(super::change::client_revision(&v));
+        if let Some(o) = v.as_object_mut() {
+            o.insert("revision".into(), Value::String(r));
         }
     }
     // A trust store's certificates as parsed (subject, issuer, validity), for the UI.

@@ -17,18 +17,30 @@ use crate::error::CoreResult;
 
 pub(crate) struct Client;
 
+/// The revision of a client entry as stored (`ClientDef::revision`, #266): what a save
+/// conditional on a read of it compares (`SaveOpts::base_revision`).
+pub fn client_revision(stored: &Value) -> [u8; 16] {
+    crate::config::layers::revision(stored, &Value::Null)
+}
+
 impl Handler for Client {
     const KIND: EntityKind = EntityKind::Client;
     type Def = ClientDef;
 
     fn decode(_m: &Model, body: Value, _cx: &mut Decode) -> CoreResult<ClientDef> {
         let mut c: ClientDef = parse(Self::KIND, body)?;
+        // Read-only: a body made from a read carries it.
+        c.revision = None;
         c.macs = c
             .macs
             .iter()
             .map(|x| crate::net::normalize_mac(x).unwrap_or_else(|| x.clone()))
             .collect();
         Ok(c)
+    }
+
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.entity_value(Self::KIND, id).map(|v| client_revision(&v))
     }
 
     fn id(def: &mut ClientDef) -> &mut String {
