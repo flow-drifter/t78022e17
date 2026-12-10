@@ -642,8 +642,9 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
         };
         items.push(line);
     }
-    // Only when the dropped lines were the cursor's to read: not when it held none of the buffer's.
-    if !more && gap.is_none() && snap.dropped && snap.bound > 0 {
+    // Said on the page that reaches the buffer's oldest line held (its next cursor holds none of
+    // the buffer's, so it's said once), and only when the dropped lines were the cursor's to read.
+    if held.peek().is_none() && gap.is_none() && snap.dropped && snap.bound > 0 {
         gap = Some(Gap::Dropped);
     }
     let next_cursor = more.then(|| {
@@ -1029,6 +1030,28 @@ mod tests {
         let p = page_from(&b, Some(dir), &q(Source::Edge, 10, Some(&c)), SCAN_BYTES).unwrap();
         assert_eq!(texts(&p), ["two", "one"]);
         assert_eq!(p.gap, None);
+    }
+
+    #[test]
+    fn a_drop_is_said_when_the_buffer_runs_out_even_with_file_lines_to_come() {
+        let d = log_dir();
+        let dir = d.path();
+        append(&dir.join(FILE), &[(1, " INFO file")]);
+        let b = Buffer::new(2 * (" INFO memory".len() + LINE_OVERHEAD));
+        for _ in 0..3 {
+            b.push_with(|| ts("2026-12-10T10:00:05Z"), b" INFO memory");
+        }
+        let p = page_from(&b, Some(dir), &q(Source::Edge, 2, None), SCAN_BYTES).unwrap();
+        assert_eq!(texts(&p), ["memory", "memory"]);
+        assert_eq!(p.gap, Some(Gap::Dropped));
+        let p = page_from(
+            &b,
+            Some(dir),
+            &q(Source::Edge, 2, p.next_cursor.as_deref()),
+            SCAN_BYTES,
+        )
+        .unwrap();
+        assert_eq!((texts(&p), p.gap), (vec!["file"], None));
     }
 
     #[test]
