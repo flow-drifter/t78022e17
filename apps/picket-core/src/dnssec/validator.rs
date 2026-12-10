@@ -1296,6 +1296,10 @@ fn shape(query: &Query, m: &Message) -> Shape {
             if !chain.iter().any(|(_, t)| *t == RecordType::DNAME) {
                 return Shape::Plain;
             }
+            // A DNAME question's answer names one target too.
+            if alias_at(m, &name, qtype).is_err() {
+                return Shape::Contradicts(AMBIGUOUS);
+            }
             chain.push((name, qtype));
             break None;
         }
@@ -2414,7 +2418,16 @@ mod tests {
             shape_of("x.d.test.", TA, NoError, vec![dname("d.test.", "d.d.test.")]),
             Shape::Unfollowed(_)
         ));
-        // More than one target.
+        // More than one target, the DNAME a DNAME question's chain ends in included; the same
+        // target twice is one.
+        for (second, want) in [
+            ("p.test.", aliased(&[dn, ("x.o.test.", TD)], None, &[])),
+            ("q.test.", Shape::Contradicts(AMBIGUOUS)),
+        ] {
+            let ends = [dname("x.o.test.", "p.test."), dname("x.o.test.", second)];
+            let answers = [vec![d(), synthesised()], ends.to_vec()].concat();
+            assert_eq!(shape_of("x.d.test.", TD, NoError, answers), want);
+        }
         for qtype in [TA, TC] {
             assert_eq!(
                 shape_of(
