@@ -312,37 +312,40 @@ build_edge() { # further cargo arguments
 # The same, optimised with a profile: built with counters, run under tools/workload's load, then
 # built again with what the counters recorded. The profile is made afresh each time: functions are
 # matched by symbol name, and those change with any dependency's version or build setting.
-build_edge_pgo() { # further cargo arguments
-	pgo=$CARGO_TARGET_DIR/pgo
+build_edge_pgo() ( # further cargo arguments
 	triple=$arch-unknown-linux-gnu
-	pgo_bin=$pgo/$triple/release/picket-edge
 	profdata=$(rustc --print sysroot)/lib/rustlib/$triple/bin/llvm-profdata
 	[ -x "$profdata" ] || {
 		say "no llvm-profdata in the toolchain: run rustup component add llvm-tools"
 		return 1
 	}
-	rm -rf "$pgo"
-	mkdir -p "$pgo/raw" || return 1
+	# Absolute, because the load generator is built from its own directory.
+	pgo=$(mktemp -d "$(realpath "$CARGO_TARGET_DIR")/pgo.XXXXXX") || return 1
+	trap 'rm -rf "$pgo"' EXIT
+	mkdir "$pgo/raw" || return 1
+	pgo_bin=$pgo/$triple/release/picket-edge
 	(cd "$root/tools/workload" && CARGO_TARGET_DIR=$pgo/workload cargo build --release --locked) || return 1
-	pgo_cargo -Cprofile-generate "$@" || return 1
+	pgo_cargo "$pgo" -Cprofile-generate "$@" || return 1
 	for load in standard tls; do
 		LLVM_PROFILE_FILE=$pgo/raw/edge-%p.profraw "$pgo/workload/release/picket-workload" run \
 			--core-bin "$tdir/picket-core" --edge-bin "$pgo_bin" --profile "$load" --repeat 1 \
 			--label train --out "$pgo/train-$load" >&2 || return 1
 	done
 	"$profdata" merge -o "$pgo/edge.profdata" "$pgo"/raw/*.profraw || return 1
-	pgo_cargo "-Cprofile-use=$pgo/edge.profdata" "$@" || return 1
+	pgo_cargo "$pgo" "-Cprofile-use=$pgo/edge.profdata" "$@" || return 1
 	"$profdata" show --all-functions "$pgo/edge.profdata" > "$pgo/profile.txt" || return 1
 	nm "$pgo_bin" > "$pgo/symbols.txt" || return 1
 	profile_matches "$pgo/profile.txt" "$pgo/symbols.txt" || return 1
-	mv "$pgo_bin" "$tdir/picket-edge" && rm -rf "$pgo"
-}
+	mv "$pgo_bin" "$tdir/picket-edge"
+)
 
 # With --target, cargo gives RUSTFLAGS to the edge's own crates and not to build scripts.
-pgo_cargo() { # rustc flag, further cargo arguments
-	pgo_flag=$1
-	shift
-	CARGO_TARGET_DIR=$pgo RUSTFLAGS=$pgo_flag cargo build --release --locked --target "$triple" -p picket-edge "$@"
+pgo_cargo() { # target directory, rustc flag, further cargo arguments
+	pgo_target=$1
+	pgo_flag=$2
+	shift 2
+	CARGO_TARGET_DIR=$pgo_target RUSTFLAGS=$pgo_flag \
+		cargo build --release --locked --target "$arch-unknown-linux-gnu" -p picket-edge "$@"
 }
 
 # The profile was recorded under load (the busiest function ran over a million times) and is of this

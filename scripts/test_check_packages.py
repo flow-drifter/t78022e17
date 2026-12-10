@@ -343,6 +343,56 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("picket-edge is not the build's code", res.stderr)
 
+    def test_profiled_edge_build_takes_a_relative_target_directory_and_cleans_up(self) -> None:
+        # Stand-ins for the toolchain: the "built" load generator writes one raw profile.
+        arch = os.uname().machine
+        checkout = self.root / "checkout"
+        target = checkout / "target"
+        (checkout / "tools" / "workload").mkdir(parents=True)
+        (target / "release").mkdir(parents=True)
+        (target / "pgo").mkdir()
+        (target / "pgo" / "kept").touch()
+        tools = self.root / "sysroot" / "lib" / "rustlib" / f"{arch}-unknown-linux-gnu" / "bin"
+        tools.mkdir(parents=True)
+        symbol = "_RNvCsAb1_11picket_edge4main"
+        for path, body in (
+            (self.bin_dir / "rustc", f'echo "{self.root / "sysroot"}"'),
+            (self.bin_dir / "nm", f"echo {symbol}"),
+            (
+                self.bin_dir / "cargo",
+                'case $PWD in\n'
+                '*/tools/workload) mkdir -p "$CARGO_TARGET_DIR/release"\n'
+                '  cp "$FAKE_LOAD" "$CARGO_TARGET_DIR/release/picket-workload" ;;\n'
+                f'*) mkdir -p "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release"\n'
+                f'  echo "$RUSTFLAGS" > "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release/picket-edge" ;;\n'
+                "esac",
+            ),
+            (self.root / "load", 'echo counters > "$LLVM_PROFILE_FILE"'),
+            (
+                tools / "llvm-profdata",
+                'case $1 in\nmerge) cat "$4" > "$3" ;;\n'
+                f"show) printf '  {symbol}:\\nMaximum function count: %s\\n' \"$FAKE_COUNT\" ;;\nesac",
+            ),
+        ):
+            path.write_text(f"#!/bin/sh\nset -eu\n{body}\n", encoding="utf-8")
+            path.chmod(0o755)
+        built = target / "release" / "picket-edge"
+        for count, passes in (("12", False), ("5000000", True)):
+            res = self._run_helper(
+                f'cd "{checkout}"; root=$PWD; tdir=target/release; build_edge',
+                {
+                    "CARGO_TARGET_DIR": "target",
+                    "PICKET_PACKAGES_PGO": "1",
+                    "FAKE_LOAD": str(self.root / "load"),
+                    "FAKE_COUNT": count,
+                },
+            )
+            self.assertEqual(res.returncode == 0, passes, res.stderr)
+            self.assertEqual(built.exists(), passes)
+            self.assertEqual(sorted(p.name for p in target.iterdir()), ["pgo", "release"])
+            self.assertTrue((target / "pgo" / "kept").exists())
+        self.assertIn("-Cprofile-use=", built.read_text(encoding="utf-8"))
+
     def test_profile_must_be_of_this_build_and_recorded_under_load(self) -> None:
         profile = self.root / "profile.txt"
         symbols = self.root / "symbols.txt"
