@@ -16,7 +16,8 @@ load can't be avoided and has to be measured.
 1. **In-process benchmarks** (criterion, or tests that time things): precise for one function,
    but they link one version of the crates. They can't compare 4b93300 with today across API
    changes, and they say nothing about two processes, a socket and a database together.
-   `tools/storage-bench/` (#149) covers the storage layer this way.
+   `tools/storage-bench/` (#149) covered the storage layer this way until it was retired (#448);
+   its results are in [storage-bench.md](../benchmarks/storage-bench.md).
 2. **A black-box harness driving release binaries** through their command lines, core's UI API,
    `/metrics` and DNS. One build of the harness measures any commit that keeps those interfaces.
 3. **External load tools** (dnsperf, flamethrower) plus scripts. They are good at load, but

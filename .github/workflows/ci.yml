@@ -84,7 +84,6 @@ jobs:
               - '**/*.rs'
               - '**/Cargo.toml'
               - Cargo.lock
-              - tools/storage-bench/Cargo.lock
               - rust-toolchain.toml
               - '.cargo/**'
               - 'apps/**'
@@ -101,13 +100,11 @@ jobs:
               # differs from the code's (#145).
               - ui/src/api/openapi.json
               - scripts/check-provider-workspace.sh
-              - scripts/check-storage-bench.py
               - scripts/ci-rust-tests.sh
               - scripts/install-ci-tool.sh
               - .github/workflows/ci.yml
               - '!fuzz/**'
               - '!tools/workload/**'
-              - '!tools/storage-bench/results/**'
               - '!packaging/docker/**'
               - '!**/*.{md,rst,adoc}'
             oracle:
@@ -436,7 +433,7 @@ jobs:
       # gate). Main runs let every entry finish, to report every failure.
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        check: [doctests, schedule, storage-bench, provider]
+        check: [doctests, schedule, provider]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -450,26 +447,12 @@ jobs:
           rustup show active-toolchain || rustup toolchain install --no-self-update
 
       - name: Cargo cache (dependencies and their build output)
-        if: matrix.check != 'storage-bench'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Doctests and schedule tests reuse the test build cache.
           # The downstream fixture builds its own workspace in the default debug profile.
           shared-key: ${{ (matrix.check == 'doctests' || matrix.check == 'schedule') && 'rust' || 'rust-provider' }}
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.check == 'provider' }}
-
-      - name: Cargo cache (storage-bench dependencies)
-        if: matrix.check == 'storage-bench'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # storage-bench has its own Cargo.lock (diverging from root Cargo.lock) and writes
-          # into the repository's target/ directory (scripts/check-storage-bench.py).
-          workspaces: tools/storage-bench -> ../../target
-          shared-key: rust-storage-bench
-          cache-on-failure: true
-          # On main (push, schedule, workflow_dispatch), PICKET_STORAGE_BENCH_CHANGED_FILES is
-          # empty so scripts/check-storage-bench.py always compiles and populates target/ci.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest (pinned prebuilt)
         if: matrix.check == 'schedule'
@@ -482,12 +465,6 @@ jobs:
       - name: Doctests
         if: matrix.check == 'doctests'
         run: cargo test --profile ci --workspace --doc --locked
-
-      - name: Check storage-bench when its dependencies change
-        if: matrix.check == 'storage-bench'
-        env:
-          PICKET_STORAGE_BENCH_CHANGED_FILES: ${{ needs.changes.outputs.rust_files }}
-        run: python3 scripts/check-storage-bench.py
 
       - name: Build the locked downstream provider workspace when affected
         if: matrix.check == 'provider'

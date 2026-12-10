@@ -11,8 +11,10 @@ any commit that keeps those interfaces, the pre-rework commit included. It is it
 workspace and never links picket's crates. CI checks that it builds, lints clean and passes its
 unit tests (the `workload` job); running it is by hand.
 
-Micro-benchmarks of the storage layer belong to `tools/storage-bench/` (#149). This harness
-measures the whole system.
+This harness measures the whole system. The storage layer's own benchmark, `tools/storage-bench/`
+(#149), was retired after decision [0003](../../docs/decisions/0003-feed-storage.md) was settled
+(#448); its results and the commit that holds it are in
+[storage-bench.md](../../docs/benchmarks/storage-bench.md).
 
 ## Running it
 
