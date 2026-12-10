@@ -3,10 +3,10 @@
 Does moving `picket-core`'s `store` module into a crate of its own make builds faster (#430)? No.
 Measured at `49c2a989` with rustc 1.100.0, after the compile-time fixes of #438.
 
-**Conclusion.** Keep `store` in `picket-core`. The crate is still the serial end of a build, but
-`store` is about 1.3 s of its 50 s or so of frontend time, and the split changed no build by more than
-the runs vary. Medians for edits to `store` itself were 0.6–1.1 s higher with it, but those ranges
-overlap too.
+**Conclusion.** Keep `store` in `picket-core`. The crate is still the serial end of a build, with
+about 50 s of frontend time, but as a crate of its own `store` took only 1.3 s there. No build showed
+a clear gain from the split: for each one, the ranges with and without it overlap. Medians for edits
+to `store` itself were 0.6–1.1 s higher with the split.
 
 ## Results
 
