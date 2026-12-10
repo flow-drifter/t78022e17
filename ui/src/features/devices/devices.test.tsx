@@ -512,29 +512,32 @@ describe("clients and the default profile", () => {
     await waitFor(() => expect(document.querySelector("[data-slot=outcome]")).toHaveTextContent("Order saved: lan is now number 1"), T);
   });
 
-  it("keeps a client's deletion its own rollout when the order saved before it answers after it (#251)", async () => {
+  /**
+   * Moves lan up with the order's answer held back, then, while it is outstanding, deletes the
+   * tablet's entry from its own page, answered by `deletion` (given core's `publish`). `answer`
+   * lets the order answer.
+   */
+  async function orderThenDelete(deletion: (publish: () => unknown) => Pick<Route, "body" | "refuses">) {
     const user = userEvent.setup();
     let answer!: () => void;
     const gate = new Promise<void>((r) => (answer = r));
-    let ordered: unknown;
-    let deleted: unknown;
+    const order: { effects?: unknown } = {};
     const c = core([
       {
         method: "PUT",
         path: "/clients/order",
         body: async () => {
           await gate;
-          ordered = c.publish();
-          return { effects: ordered };
+          order.effects = c.publish();
+          return { effects: order.effects };
         },
       },
-      { method: "DELETE", path: "/clients/tablet", body: () => ((deleted = c.publish()), { id: "tablet", entity: null, warnings: [], effects: deleted }) },
+      { method: "DELETE", path: "/clients/tablet", ...deletion(() => c.publish()) },
     ]);
     const { router } = renderApp("/devices?tab=clients");
     const table = await screen.findByRole("table", { name: "Clients" }, T);
     await user.click(within(table).getByRole("button", { name: "Move lan up" }));
     await waitFor(() => expect(mutations(c.calls)).toHaveLength(1), T);
-    // While the order is outstanding, the tablet's entry is deleted from its own page.
     await act(() => router.navigate({ to: "/clients/$clientName", params: { clientName: "tablet" } }));
     const form = await screen.findByRole("form", { name: "Edit client" }, T);
     await user.click(within(form).getByRole("button", { name: "Delete client" }));
@@ -542,54 +545,33 @@ describe("clients and the default profile", () => {
     const confirm = within(dialog).getByRole("button", { name: "Delete client" });
     await waitFor(() => expect(confirm).toBeEnabled(), T);
     await user.click(confirm);
+    return { calls: c.calls, order, answer };
+  }
+  const listFollow = () => renderHook(() => useFollow("clients:list")).result.current;
+
+  it("keeps a client's deletion its own rollout when the order saved before it answers after it (#251)", async () => {
+    let deleted: unknown;
+    const { calls, order, answer } = await orderThenDelete((publish) => ({ body: () => ((deleted = publish()), { id: "tablet", entity: null, warnings: [], effects: deleted }) }));
     await waitFor(() => expect(deleted).toBeDefined(), T);
-    const list = () => renderHook(() => useFollow("clients:list")).result.current;
-    await waitFor(() => expect(list()).toMatchObject({ what: "Client entry tablet deleted", effects: deleted }), T);
+    await waitFor(() => expect(listFollow()).toMatchObject({ what: "Client entry tablet deleted", effects: deleted }), T);
     // The order answers last: the deletion's follow keeps its label and its own confirmation.
-    const reads = gets(c.calls, "/clients").length;
+    const reads = gets(calls, "/clients").length;
     await act(async () => answer());
-    await waitFor(() => expect(ordered).toBeDefined(), T);
+    await waitFor(() => expect(order.effects).toBeDefined(), T);
     // The list is read again once the order's answer is handled.
-    await waitFor(() => expect(gets(c.calls, "/clients").length).toBeGreaterThan(reads), T);
-    expect(list()).toMatchObject({ what: "Client entry tablet deleted", effects: deleted });
+    await waitFor(() => expect(gets(calls, "/clients").length).toBeGreaterThan(reads), T);
+    expect(listFollow()).toMatchObject({ what: "Client entry tablet deleted", effects: deleted });
   });
 
   it("follows the order's rollout when a client's deletion sent after it fails before it answers (#500)", async () => {
-    const user = userEvent.setup();
-    let answer!: () => void;
-    const gate = new Promise<void>((r) => (answer = r));
-    let ordered: unknown;
     let refused = false;
-    const c = core([
-      {
-        method: "PUT",
-        path: "/clients/order",
-        body: async () => {
-          await gate;
-          ordered = c.publish();
-          return { effects: ordered };
-        },
-      },
-      { method: "DELETE", path: "/clients/tablet", refuses: true, body: () => ((refused = true), reply(503, { error: { code: "unavailable", message: "delete failed" } })) },
-    ]);
-    const { router } = renderApp("/devices?tab=clients");
-    const table = await screen.findByRole("table", { name: "Clients" }, T);
-    await user.click(within(table).getByRole("button", { name: "Move lan up" }));
-    await waitFor(() => expect(mutations(c.calls)).toHaveLength(1), T);
-    // While the order is outstanding, deleting the tablet's entry fails, which ends its follow.
-    await act(() => router.navigate({ to: "/clients/$clientName", params: { clientName: "tablet" } }));
-    const form = await screen.findByRole("form", { name: "Edit client" }, T);
-    await user.click(within(form).getByRole("button", { name: "Delete client" }));
-    const dialog = await screen.findByRole("alertdialog", undefined, T);
-    const confirm = within(dialog).getByRole("button", { name: "Delete client" });
-    await waitFor(() => expect(confirm).toBeEnabled(), T);
-    await user.click(confirm);
+    const { order, answer } = await orderThenDelete(() => ({ refuses: true, body: () => ((refused = true), reply(503, { error: { code: "unavailable", message: "delete failed" } })) }));
+    // The deletion fails while the order is outstanding, which ends its follow.
     await waitFor(() => expect(refused).toBe(true), T);
-    const list = () => renderHook(() => useFollow("clients:list")).result.current;
-    await waitFor(() => expect(list()).toBeNull(), T);
+    await waitFor(() => expect(listFollow()).toBeNull(), T);
     // The order answers last: its rollout is followed, with its answer's effects.
     await act(async () => answer());
-    await waitFor(() => expect(list()).toMatchObject({ what: "Order saved", effects: ordered }), T);
+    await waitFor(() => expect(listFollow()).toMatchObject({ what: "Order saved", effects: order.effects }), T);
   });
 
   it("changes the default profile only on Save, after saying who it reaches", async () => {
