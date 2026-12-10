@@ -1,8 +1,12 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { NEWEST_PAGES_MAX } from "@/api/queries";
 import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
+import { FOLLOW_MS } from "./diagnostics-page";
+
+afterEach(() => vi.useRealTimers());
 
 const sources = [
   {
@@ -229,4 +233,67 @@ it("exports a connected edge's lines with the page's process and filters", async
   const exp = calls.find((c) => c.path === "/diagnostics/edges/e2/export");
   expect(exp?.query.get("process")).toBe("helper");
   expect(exp?.query.get("q")).toBe("lock");
+});
+
+/** Follow's next refresh, on fake timers. */
+const followRefresh = () => act(() => vi.advanceTimersByTimeAsync(FOLLOW_MS));
+const edgeLines = () => within(screen.getByRole("list", { name: "Diagnostic lines" })).getAllByRole("listitem");
+
+it("keeps an edge's gap note when Follow joins newer lines to the page that has it", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  let newer = false;
+  mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    {
+      path: "/diagnostics/edges/e2",
+      body: (c: Call) => {
+        if (c.query.get("cursor")) return { items: [edgeLine(1)], next_cursor: "c1", gap: null };
+        if (newer) return { items: [edgeLine(4), edgeLine(3)], next_cursor: "c3", gap: null };
+        return { items: [edgeLine(3), edgeLine(2)], next_cursor: "c2", gap: "dropped" };
+      },
+    },
+  ]);
+  renderApp("/system/diagnostics?edge=e2");
+  await user.click(await screen.findByRole("button", { name: "Load older" }));
+  await waitFor(() => expect(edgeLines()).toHaveLength(3));
+  newer = true;
+  await followRefresh();
+  await waitFor(() => expect(edgeLines()).toHaveLength(4));
+  expect(screen.getByText(/Older lines were dropped: the edge keeps/)).toBeInTheDocument();
+});
+
+it("keeps a sparse search's match while Follow reads only empty pages, and clears it once the log ends without one", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  // Pages e0, e1, … hold no match; the match is on the page after the first until `far`, then further back than Follow reads.
+  let state: "near" | "far" | "gone" = "near";
+  const { calls } = mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    {
+      path: "/diagnostics/edges/e2",
+      body: (c: Call) => {
+        const n = Number(c.query.get("cursor")?.slice(1) ?? 0);
+        if (state === "near" && n === 1) return { items: [edgeLine(1)], next_cursor: "e90", gap: null };
+        return { items: [], next_cursor: state === "gone" ? null : `e${n + 1}`, gap: null };
+      },
+    },
+  ]);
+  const reads = () => calls.filter((c) => c.path === "/diagnostics/edges/e2").map((c) => c.query.get("cursor"));
+  renderApp("/system/diagnostics?edge=e2&q=rare");
+  await user.click(await screen.findByRole("button", { name: "Load older" }));
+  await waitFor(() => expect(edgeLines()).toHaveLength(1));
+  state = "far";
+  const before = reads().length;
+  await followRefresh();
+  await waitFor(() => expect(reads().length - before).toBeGreaterThanOrEqual(NEWEST_PAGES_MAX));
+  expect(reads().slice(before, before + NEWEST_PAGES_MAX)).toEqual([null, "e1", "e2", "e3", "e4"]);
+  expect(edgeLines()).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "Load older" }));
+  await waitFor(() => expect(reads()).toContain("e90"));
+  expect(edgeLines()).toHaveLength(1);
+  state = "gone";
+  await followRefresh();
+  expect(await screen.findByText("No lines match")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Load older" })).toBeNull();
 });

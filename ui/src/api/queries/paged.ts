@@ -6,6 +6,8 @@ import { focusManager, hashKey, useInfiniteQuery, useQueryClient, type InfiniteD
 export interface ListPage {
   items: unknown[];
   next_cursor?: string | null;
+  /** Why lines are missing, on the lists that say (diagnostics). */
+  gap?: unknown;
   /** Set here, not by core: the page also holds older loaded rows (`withNewest`). */
   joined?: boolean;
 }
@@ -33,14 +35,16 @@ export const NEWEST_PAGES_MAX = 5;
 /**
  * The loaded pages with the newest ones read again (`newest`): those replace the rows from the top
  * down to the last loaded row they also have (a row there they don't have has left the list); the
- * rows after that one stay, with the pages after them. Newest pages with nothing after them are the
- * whole list, and ones sharing no row with the loaded pages can't be joined to them: the list is
- * then what was read.
+ * rows after that one stay, with the pages after them and what their page says of missing lines.
+ * Newest pages with nothing after them are the whole list, and ones sharing no row with the loaded
+ * pages can't be joined to them: the list is then what was read. Ones without any row but with more
+ * after them (a sparse search of an edge's log) say nothing of the loaded pages, which stay.
  */
 export function withNewest<P extends ListPage>(data: ListData<P>, newest: ListData<P>, rowKey: (row: Row<NoInfer<P>>) => string): ListData<P> {
   const fresh = new Set(newest.pages.flatMap((p) => p.items.map(rowKey)));
   const shared = (r: Row<P>) => fresh.has(rowKey(r));
   const last = newest.pages.at(-1);
+  if (fresh.size === 0 && last?.next_cursor != null) return data;
   const i = data.pages.findLastIndex((p) => p.items.some(shared));
   const page = data.pages[i];
   if (!page || last?.next_cursor == null) return newest;
@@ -49,7 +53,7 @@ export function withNewest<P extends ListPage>(data: ListData<P>, newest: ListDa
   // They reach the last loaded row: Load more goes on from there.
   if (rest.length === 0 && older.length === 0) return newest;
   return {
-    pages: [...newest.pages.slice(0, -1), { ...last, items: [...last.items, ...rest], next_cursor: page.next_cursor, joined: true }, ...older],
+    pages: [...newest.pages.slice(0, -1), { ...last, items: [...last.items, ...rest], next_cursor: page.next_cursor, gap: page.gap ?? last.gap, joined: true }, ...older],
     pageParams: [...newest.pageParams, ...data.pageParams.slice(i + 1)],
   };
 }
