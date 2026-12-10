@@ -85,9 +85,11 @@ describe("paged lists keep their rows on an error", () => {
     expect(gets(calls, "/logs")).toHaveLength(1);
   });
 
-  it("refetches on focus while one page is loaded; once older pages are, reads the newest page alone (G1), not each page", async () => {
+  it("refetches on focus while one page is loaded; once older pages are, reads the newest page alone, not each page", async () => {
     const user = userEvent.setup();
-    const { calls } = mockApi([{ method: "GET", path: "/logs", body: (c: Call) => (c.query.get("cursor") ? older : first) }]);
+    // The captured records, as if logged just now: a followed window drops older ones as it moves on.
+    const now = <L extends { items: unknown[] }>(l: L) => ({ ...l, items: l.items.map((r) => ({ ...(r as Rec), ts: new Date().toISOString() })) });
+    const { calls } = mockApi([{ method: "GET", path: "/logs", body: (c: Call) => now(c.query.get("cursor") ? older : first) }]);
     const { queryClient } = renderApp("/query-log");
     await screen.findByText("lookup.example", undefined, T);
     await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);

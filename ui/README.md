@@ -133,8 +133,10 @@ shows up in the UI after this step without UI code.
 - Paged lists (query log, temporary allows, DNSSEC results) keep their rows on an error: a failed
   refresh shows above them, a failed "Load more" below, with Retry for that page. Polling and the
   focus refetch read the loaded page while one is loaded; past that (a refetch would read every
-  loaded page again), they read the first page alone and join it to the loaded ones, so new rows
-  show and older pages stay (`usePagedList`, `withHead` in `api/queries.ts`).
+  loaded page again), they read the newest rows alone, a page or more until they meet the loaded
+  ones, and join them, so new rows show and older pages stay. A reconnect, a return to a stale
+  list and Retry read every loaded page again; after an instance recovery the list starts empty
+  (`usePagedList`, `withNewest` in `api/queries/paged.ts`).
 - The LAN CA page shows the current root (fingerprint, zones, when it was made, DER and PEM),
   **Edge certificates** (each assigned listener with a LAN CA certificate and what it serves now:
   the current root, another root, no certificate yet, or its edge offline; `lanca.listeners`,

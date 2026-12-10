@@ -1,5 +1,4 @@
 import * as React from "react";
-import { hashKey, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ExternalLinkIcon, SearchIcon, XIcon } from "lucide-react";
 import { ErrorState, LoadingState, PagedListError } from "@/components/patterns/states";
@@ -15,65 +14,17 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { collectRetainedRows, isKeepAll, retainFromCutoff, useEntities, usePagedList } from "@/api/queries";
+import { useEntities, usePagedList } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { LogRecord } from "@/api/types";
 import { DECISION, options } from "@/lib/terms";
-import { formatInstant, toInputValue, toUrlInstant, type Zone } from "@/lib/time-range";
+import { formatInstant, toInputValue, type Zone } from "@/lib/time-range";
 import { DecisionBadge, RecordFlags } from "./evidence";
 import { reasonWords } from "./reason";
 import { RecordView } from "./record";
 import { addressKey, filterCount, logFilters, sourcesDisagree, type QueriesSearch } from "./search";
 
 const ANY = "__any__";
-
-function requestBoundary(d: Date): Date {
-  return new Date(toUrlInstant(d));
-}
-
-const logRowTime = (r: { ts: string }) => Date.parse(r.ts);
-
-function windowFilter(from: Date | undefined, since: Date): ((row: { ts: string }) => boolean) | undefined {
-  if (from === undefined) return undefined;
-  const lower = from.getTime();
-  const first = since.getTime();
-  if (Number.isNaN(lower) || Number.isNaN(first)) return undefined;
-  return retainFromCutoff({ rank: logRowTime, cutoff: lower, floor: first });
-}
-
-/**
- * The earliest `from` instant actually sent to core for each active followed query entry, keyed on
- * the TanStack `Query` instance so cache eviction or clear automatically releases old entries and
- * slow responses / short pause-resume cycles keep the true request start rather than `dataUpdatedAt`.
- */
-const sentWindowStarts = new WeakMap<object, number>();
-
-function recordSentFrom(qc: QueryClient, queryKey: readonly unknown[], sentFromMs: number) {
-  if (Number.isNaN(sentFromMs)) return;
-  const query = qc.getQueryCache().get(hashKey(queryKey));
-  if (!query) return;
-  const prev = sentWindowStarts.get(query);
-  if (prev === undefined || query.state.data === undefined || sentFromMs < prev) {
-    sentWindowStarts.set(query, sentFromMs);
-  }
-}
-
-function readSentFrom(qc: QueryClient, queryKey: readonly unknown[], fallback: Date): Date {
-  const query = qc.getQueryCache().get(hashKey(queryKey));
-  const saved = query ? sentWindowStarts.get(query) : undefined;
-  return saved !== undefined ? new Date(saved) : fallback;
-}
-
-/**
- * The rows that have not aged out of a followed window: a row from `since` (the window's start when
- * the list was first read) up to `from` (its start now) is dropped. Core sends nothing older than the
- * `from` it is sent, so this removes only rows the window has moved past while they stayed loaded.
- * Without `from` (a held or exact range), or for a row whose time does not parse, rows are kept.
- */
-export function inWindow<R extends { ts: string }>(rows: R[], from: Date | undefined, since: Date): R[] {
-  const keep = windowFilter(from, since);
-  return !keep || isKeepAll(keep) ? rows : rows.filter(keep);
-}
 
 function Why({ r }: { r: LogRecord }) {
   const w = reasonWords(r.decision, r.reason, r.profile);
@@ -93,66 +44,33 @@ function RecordTime({ ts, zone }: { ts: string; zone: Zone }) {
   return <time dateTime={d.toISOString()}>{formatInstant(d, zone, { date: !today })}</time>;
 }
 
-function ResyncStatus({ query }: Readonly<{ query: Readonly<{ isResyncing: boolean; error: unknown }> }>) {
-  if (!query.isResyncing || query.error) return null;
-  return (
-    <output data-testid="resync-pending" className="block text-caption text-muted-foreground">
-      Refreshing older loaded records after reconnect…
-    </output>
-  );
-}
-
-/** Older loaded pages kept without being read again (usePagedList's `olderUnchecked`), and the way to read them. */
-function UncheckedPages({ query }: Readonly<{ query: Readonly<{ olderUnchecked: boolean; recheckLoaded: () => void }> }>) {
-  if (!query.olderUnchecked) return null;
-  return (
-    <div data-testid="older-unchecked" className="flex flex-wrap items-center gap-2 text-caption text-muted-foreground">
-      <span>Only the newest records were read again; older loaded records may be missing some that arrived meanwhile.</span>
-      <Button variant="outline" size="sm" onClick={query.recheckLoaded}>
-        Re-check loaded pages
-      </Button>
-    </div>
-  );
-}
-
 export function QueryLogPage() {
   const search: QueriesSearch = useSearch({ strict: false });
   const navigate = useNavigate();
-  const qc = useQueryClient();
   const inv = useInvestigation({ sources: ["logs"] });
   const filters = React.useMemo(() => logFilters(search), [search]);
-  // While the range is followed the list is one query whose head is read again on the live tick
-  // (usePagedList joins new records to the loaded pages). Paused or exact, the interval is part
+  // While the range is followed the list is one query whose newest records are read again on the live
+  // tick (usePagedList joins them to the loaded pages). Paused or exact, the interval is part
   // of the key and `to` is sent, so nothing newer arrives.
   // Two different source addresses (the Source filter, and a device keyed by its address): no record has both, and the page says so above core's empty list.
   const disagree = sourcesDisagree(search);
   const byAddress = addressKey(search.device);
-  // A followed window moves on while older pages stay loaded (only the first page is read again):
-  // rows that left it are pruned/revalidated in cached pages on head refreshes and hidden in view
-  // against the whole-second request boundary actually sent to core.
-  const queryKey = ["logs", filters, inv.key] as const;
-  const windowFrom = requestBoundary(inv.interval.from);
-  const sinceFrom = readSentFrom(qc, queryKey, windowFrom);
   const q = usePagedList({
-    queryKey,
-    snapshot: () => inv.bounds(),
-    fetchPage: (cursor, signal, bounds) => {
-      const active = bounds ?? inv.bounds();
-      if (inv.following) recordSentFrom(qc, queryKey, Date.parse(active.from));
-      return unwrap(client.GET("/api/ui/v1/logs", { params: { query: { ...filters, ...active, cursor, limit: 100 } }, signal }));
-    },
+    queryKey: ["logs", filters, inv.key],
+    fetchPage: (cursor, signal) => unwrap(client.GET("/api/ui/v1/logs", { params: { query: { ...filters, ...inv.bounds(), cursor, limit: 100 } }, signal })),
     rowKey: (r) => r.id,
+    // A followed window moves on while older pages stay loaded: records that left it go as each refresh lands.
     keep: inv.following
-      ? (bounds) => {
-          const sentFrom = new Date(bounds.from);
-          return windowFilter(sentFrom, readSentFrom(qc, queryKey, sentFrom));
+      ? () => {
+          const from = Date.parse(inv.bounds().from);
+          return (r) => !(Date.parse(r.ts) < from);
         }
-      : () => undefined,
+      : undefined,
     interval: inv.refetchInterval || undefined,
   });
   const apply = (s: QueriesSearch) => void navigate({ to: "/queries", search: s });
   const open = (id: string | undefined) => void navigate({ to: "/queries", search: { ...search, record: id } });
-  const records = collectRetainedRows(q.data?.pages, inv.following ? windowFilter(windowFrom, sinceFrom) : undefined);
+  const records = q.data?.pages.flatMap((p) => p.items) ?? [];
   const narrowed = filterCount(search);
   // The record last opened: where focus returns when the sheet closes after a page load with it open.
   const lastRecord = React.useRef(search.record);
@@ -235,8 +153,6 @@ export function QueryLogPage() {
         // Loaded records stay on an error: a failed refresh above, a failed page below.
         <div className="space-y-3">
           <PagedListError query={q} placement="top" what="older records" />
-          <ResyncStatus query={q} />
-          <UncheckedPages query={q} />
           <CollectionTable
             label="Queries"
             columns={columns}
