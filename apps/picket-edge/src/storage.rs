@@ -631,6 +631,16 @@ impl Storage {
         self.state.subscribe()
     }
 
+    /// Waits, for at most `limit`, until a configured SSD has had its first check. At once
+    /// without one, or when it was checked before.
+    pub async fn first_check(&self, limit: Duration) {
+        let mut state = self.subscribe();
+        let checked = state.wait_for(|s| *s != SsdState::Unknown);
+        if tokio::time::timeout(limit, checked).await.is_err() {
+            tracing::debug!("the SSD's first check isn't done after {limit:?}: going on without it");
+        }
+    }
+
     /// The first 10 minutes after start, while the SSD hasn't passed its checks yet. Once it
     /// has, a later failure is a failure, window or not (edge-unifi.md §1: "or fails them
     /// later").
@@ -863,10 +873,19 @@ impl Storage {
     /// Checks at start, every minute, within a second of a mount change and on request; recounts
     /// disk use every 10 minutes.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+        let own_table = self
+            .checker
+            .as_ref()
+            .map(|c| c.mounts.own.clone())
+            .unwrap_or_default();
+        // Read before the first check, so a mount change after it is noticed by the first poll.
+        let mut last_table = mount_digest(&own_table);
         let me = Arc::clone(&self);
         tokio::task::spawn_blocking(move || {
-            me.recount();
+            // The check first: a start from disk waits for it (`first_check`), and not for
+            // the walk through the data directory.
             me.check_now();
+            me.recount();
         })
         .await?;
         if self.checker.is_none() {
@@ -878,12 +897,6 @@ impl Storage {
                 tokio::task::spawn_blocking(move || me.recount()).await?;
             }
         }
-        let own_table = self
-            .checker
-            .as_ref()
-            .map(|c| c.mounts.own.clone())
-            .unwrap_or_default();
-        let mut last_table = mount_digest(&own_table);
         let mut poll = tokio::time::interval(Duration::from_secs(1));
         let mut last_full = Instant::now();
         let mut last_recount = Instant::now();
@@ -1618,6 +1631,35 @@ mod tests {
         );
         s.check_now();
         assert_eq!(reason(&conds, bulk), None);
+    }
+
+    #[tokio::test]
+    async fn only_an_unchecked_ssd_is_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        let storage = |ssd: Option<PathBuf>| {
+            Storage::new(
+                HostPlatform::Unifi,
+                DataLayout::new(d.path().join("var")),
+                ssd,
+                MountTables::default(),
+                Conditions::new(LogProducer::new("b".into(), Arc::default()).0),
+                Clock::fixed(true),
+            )
+        };
+        let returns = async |s: &Storage, limit: Duration| {
+            tokio::time::timeout(Duration::from_secs(10), s.first_check(limit))
+                .await
+                .is_ok()
+        };
+        let long = Duration::from_secs(3600);
+        assert!(returns(&storage(None), long).await, "no SSD");
+        let s = storage(Some(d.path().join("volume1/.picket")));
+        assert!(returns(&s, Duration::from_millis(1)).await, "the limit passes");
+        assert_eq!(s.ssd_state(), SsdState::Unknown);
+        s.apply(SsdState::Failing(SsdFailure::Unmounted));
+        assert!(returns(&s, long).await, "failing");
+        s.apply(SsdState::Passing);
+        assert!(returns(&s, long).await, "passing");
     }
 
     #[test]

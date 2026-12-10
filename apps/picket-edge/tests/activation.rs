@@ -1543,6 +1543,97 @@ async fn after_a_reboot_with_core_down_the_edge_starts_once_the_ssd_mounts() {
     r.shutdown().await;
 }
 
+/// `check`, taking a moment, as on a real drive. The edge runs it on a blocking thread.
+fn slow_check(check: picket_edge::storage::SsdCheckFn) -> picket_edge::storage::SsdCheckFn {
+    Arc::new(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        check()
+    })
+}
+
+/// #525: a start from disk waits for the SSD's first check, so the first activation has the cold
+/// parts and verdict sets and no `cold_unchecked` comes and goes. A check that hangs holds the
+/// start up only so long: it runs without them, says so, and loads them once the SSD passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_from_disk_waits_a_bounded_time_for_the_first_ssd_check() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let b1 = build_bundle(
+        "b",
+        &["||hot.example^", "||cold.example^"],
+        Some(&cold_if(&["cold"])),
+    );
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let (vh, vs) = verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("listed.example", VerdictKind::Block)],
+    );
+    let vid = publish_set(&core, &vh, &vs);
+    let mut cfg = lookup_config(&up, json!({"vp": vid}));
+    let with_b = config(&up, json!({"b": id1}));
+    cfg["bundles"] = with_b["bundles"].clone();
+    cfg["profiles"]["default"]["block"] = with_b["profiles"]["default"]["block"].clone();
+    let cfg1 = core.set_config(&cfg);
+    let tuned = || {
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(scripted().1);
+        // The follower starts from disk too, before startup does or with it.
+        t.bundles.start_retry = Duration::from_millis(1);
+        s.tune(&mut t);
+        t
+    };
+    let all_loaded = |r: &Running| {
+        let active = r.edge.active();
+        active.versions.as_ref().is_some_and(|v| v.not_loaded.is_empty())
+    };
+    let r = start(&d, tuned()).await;
+    wait_live(&r, &cfg1).await;
+    assert!(
+        wait_until(T, || r
+            .edge
+            .state
+            .get()
+            .configs
+            .first()
+            .is_some_and(|c| c.hash == core.config_id()))
+        .await,
+        "the config is stored"
+    );
+    r.shutdown().await;
+
+    // A check that takes a moment.
+    let mut t = tuned();
+    t.storage.ssd_check = t.storage.ssd_check.map(slow_check);
+    let r = start(&d, t).await;
+    assert!(r.edge.active().config.is_some(), "runs once started");
+    assert_eq!(cold_reason(&r, "b"), None);
+    assert!(all_loaded(&r), "{:?}", r.edge.active().versions);
+    r.shutdown().await;
+
+    // One that hangs until the test lets it go. The hot files come from core meanwhile.
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let hung = std::sync::Mutex::new(hung);
+    let mut t = tuned();
+    t.storage.ssd_check = Some(Arc::new(move || {
+        // The sender is never used, only dropped: from then on checks pass at once.
+        assert!(hung.lock().unwrap().recv().is_err());
+        Ok(())
+    }));
+    let r = tokio::time::timeout(T, start(&d, t))
+        .await
+        .expect("the wait is bounded");
+    assert!(r.edge.active().config.is_some(), "runs without the SSD");
+    assert_eq!(cold_reason(&r, "b").as_deref(), Some("storage_unavailable"));
+    assert!(!all_loaded(&r));
+    drop(release);
+    assert!(wait_until(T, || all_loaded(&r) && cold_reason(&r, "b").is_none()).await);
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_emmc_copy_is_kept_until_the_ssd_holds_everything_and_a_failed_move_is_retried() {
     let up = FakeUpstream::plain(ok_upstream()).await;
