@@ -276,10 +276,14 @@ describe("what an edge reports about a saved listener", () => {
 
 describe("small parts", () => {
   it("writes the address as core does, and reads numbers with their range", () => {
-    expect(bindOf({ where: "one", ip: " 192.168.1.1 ", port: "53" })).toBe("192.168.1.1:53");
-    expect(bindOf({ where: "one", ip: "fd00::1", port: "853" })).toBe("[fd00::1]:853");
-    expect(bindOf({ where: "all", ip: "ignored", port: "53" })).toBe("[::]:53");
-    expect(bindOf({ where: "all4", ip: "", port: "53" })).toBe("0.0.0.0:53");
+    expect(bindOf({ where: "one", ip: " 192.168.1.1 ", wild: "", port: "53" })).toBe("192.168.1.1:53");
+    expect(bindOf({ where: "one", ip: "fd00::1", wild: "::", port: "853" })).toBe("[fd00::1]:853");
+    expect(bindOf({ where: "all", ip: "ignored", wild: "", port: "53" })).toBe("[::]:53");
+    expect(bindOf({ where: "all4", ip: "", wild: "", port: "53" })).toBe("0.0.0.0:53");
+    // Every address keeps the spelling saved or picked while it means the same choice.
+    expect(bindOf({ where: "all", ip: "", wild: "0:0:0:0:0:0:0:0", port: "5353" })).toBe("[0:0:0:0:0:0:0:0]:5353");
+    expect(bindOf({ where: "all4", ip: "", wild: "::ffff:0.0.0.0", port: "443" })).toBe("[::ffff:0.0.0.0]:443");
+    expect(bindOf({ where: "all4", ip: "", wild: "0:0:0:0:0:0:0:0", port: "53" })).toBe("0.0.0.0:53");
     expect(wholeNumber(" 512 ", 1, 65_536)).toBe(512);
     expect(wholeNumber("0", 1, 65_536)).toBeNull();
     expect(wholeNumber("1e3", 1, 65_536)).toBeNull();
@@ -588,6 +592,22 @@ describe("a listener's page", () => {
     expect(within(form).getByText(/Not known whether the address 192\.168\.1\.1 exists on it/)).toBeInTheDocument();
   });
 
+  it("sends a permitted every-address bind in the spelling the edge permits", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus({}, { binds: ["[0:0:0:0:0:0:0:0]:443"] }) } });
+    renderApp("/listeners/doh-lan");
+    const form = await screen.findByRole("form", { name: "Edit listener" }, T);
+    const box = within(form).getByRole("checkbox", { name: "gw <img src=x onerror=alert(1)>" });
+    const check = () => document.getElementById(box.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    await user.click(await within(check()).findByRole("button", { name: "[0:0:0:0:0:0:0:0]:443" }, T));
+    expect(within(form).getByRole("radio", { name: "Every address of the edge (IPv4 and IPv6)" })).toBeChecked();
+    expect(within(form).getByText("[0:0:0:0:0:0:0:0]:443", { selector: "code, span" })).toBeInTheDocument();
+    await user.type(within(form).getByLabelText(/^Networks it accepts queries from/), "br0{Enter}");
+    await user.click(within(form).getByRole("button", { name: "Save listener" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ bind: "[0:0:0:0:0:0:0:0]:443", interfaces: ["br0"] });
+  });
+
   it("asks core to check the draft on its edges, once the address has stood: what the edge lacks, then nothing in the way", async () => {
     // A clock the test moves: the address is typed within the 300 ms the draft must stand.
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -856,6 +876,22 @@ describe("a listener form's values across edits (#146)", () => {
     await user.click(within(form).getByRole("button", { name: "Save listener" }));
     expect(await within(form).findByText("0.0.0.0 and :: mean every address: choose that option instead.", { selector: "p[role=alert]" }, T)).toBeInTheDocument();
     expect(mutations(calls)).toHaveLength(0);
+  });
+
+  it("keeps a saved every-address bind's spelling on an unrelated edit, and writes its own once the address changes", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({ listeners: [{ ...LISTENER, bind: "[::ffff:0.0.0.0]:443", interfaces: ["br0"] }], statuses: { [EDGE_ID]: edgeStatus() } });
+    renderApp("/listeners/doh-lan");
+    const form = await screen.findByRole("form", { name: "Edit listener" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Renamed");
+    await user.click(within(form).getByRole("button", { name: "Save listener" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ name: "Renamed", bind: "[::ffff:0.0.0.0]:443" });
+    await user.click(await within(form).findByRole("radio", { name: "Every address of the edge (IPv4 and IPv6)" }, T));
+    await user.click(within(form).getByRole("button", { name: "Save listener" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]!.body).toMatchObject({ bind: "[::]:443" });
   });
 });
 
