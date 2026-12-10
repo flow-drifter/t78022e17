@@ -313,3 +313,66 @@ async fn a_replaced_session_ends_its_read_and_its_late_reply_is_dropped() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["items"][0]["text"], json!("fresh"), "{v}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let a = FakeEdge::registered(&c, "a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let path = format!("/diagnostics/edges/{}/export?process=updater&q=lock", a.id);
+    let export = {
+        let ui = common::bundles::ui(&c, reqwest::Method::GET, &path);
+        tokio::spawn(async move {
+            let r = ui.send().await.unwrap();
+            let cd = r.headers()["content-disposition"].to_str().unwrap().to_owned();
+            (r.status(), cd, r.text().await.unwrap())
+        })
+    };
+    let line = |n: u32, sev: &str| json!({"id": format!("f{n}"), "at": format!("2026-12-10T10:00:0{n}.000000Z"), "severity": sev, "text": format!("lock {n}")});
+    let req = recv_type(&mut ws, "diag_request").await.unwrap();
+    let q = &req["query"];
+    assert_eq!(
+        (&q["source"], &q["text"], &q["cursor"]),
+        (&json!("updater"), &json!("lock"), &Value::Null),
+        "{req}"
+    );
+    let from: jiff::Timestamp = q["from"].as_str().unwrap().parse().unwrap();
+    let span = jiff::Timestamp::now().duration_since(from);
+    assert!((span.as_secs() - 72 * 3600).abs() < 60, "{span:?}");
+
+    // A second export of the same edge waits for none: it's refused.
+    let (st, v) = get(&c, &path).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")),
+        "{v}"
+    );
+
+    send(
+        &mut ws,
+        reply(
+            &req["id"],
+            json!([line(3, "error"), line(2, "info")]),
+            json!("c2"),
+        ),
+    )
+    .await;
+    let req = recv_type(&mut ws, "diag_request").await.unwrap();
+    assert_eq!(req["query"]["cursor"], json!("c2"));
+    send(&mut ws, json!({"type": "diag_reply", "data": {"id": req["id"], "page": {"items": [line(1, "warn")], "next_cursor": null}}})).await;
+    let (st, cd, body) = export.await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(
+        cd.starts_with("attachment; filename=\"picket-edge-update-diagnostics-"),
+        "{cd}"
+    );
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "2026-12-10T10:00:01.000000Z WARN  picket-edge-update: lock 1",
+            "2026-12-10T10:00:02.000000Z INFO  picket-edge-update: lock 2",
+            "2026-12-10T10:00:03.000000Z ERROR picket-edge-update: lock 3",
+        ]
+    );
+}

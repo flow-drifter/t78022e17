@@ -23825,6 +23825,139 @@
         ]
       }
     },
+    "/api/ui/v1/diagnostics/edges/{id}/export": {
+      "get": {
+        "operationId": "exportEdgeDiagnostics",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Oldest line time (RFC 3339); at most 72 hours back, which is also the default.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The process whose lines to export (default `edge`).",
+            "in": "query",
+            "name": "process",
+            "required": false,
+            "schema": {
+              "enum": [
+                "edge",
+                "helper",
+                "updater"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Text the line holds, ignoring case.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Lines of this severity or a worse one.",
+            "in": "query",
+            "name": "severity",
+            "required": false,
+            "schema": {
+              "enum": [
+                "trace",
+                "debug",
+                "info",
+                "warn",
+                "error"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "End of the range, exclusive (RFC 3339).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "description": "The edge's lines, oldest first, one per line: time, severity, process and text.",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`not_found`: no such edge."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`offline`: the edge isn't connected. `busy`: an export of this edge is being made, or diagnostics are being read from it or others."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`timed_out`: the edge didn't answer in time."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "A connected edge's diagnostic lines from the last 72 hours as a text file of at most 10 MiB, oldest first, read from the edge",
+        "tags": [
+          "system"
+        ]
+      }
+    },
     "/api/ui/v1/diagnostics/sources": {
       "get": {
         "operationId": "listDiagnosticSources",

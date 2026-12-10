@@ -214,3 +214,19 @@ it("keeps an edge's gap note when an older page loads after it", async () => {
   await waitFor(() => expect(within(screen.getByRole("list", { name: "Diagnostic lines" })).getAllByRole("listitem")).toHaveLength(2));
   expect(screen.getByText(/Older lines were dropped: the edge keeps/)).toBeInTheDocument();
 });
+
+it("exports a connected edge's lines with the page's process and filters", async () => {
+  const user = userEvent.setup();
+  const { calls } = mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    { path: "/diagnostics/edges/e2", body: { items: [edgeLine(1)], next_cursor: null, gap: null } },
+    { path: "/diagnostics/edges/e2/export", body: "2026-01-01T09:00:01Z INFO  picket-edge-helper: edge line 1\n", headers: { "content-type": "text/plain; charset=utf-8" } },
+  ]);
+  renderApp("/system/diagnostics?edge=e2&follow=false&process=helper&q=lock");
+  expect(await screen.findByText(/review the file before sharing it/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Export" }));
+  expect(await screen.findByText("The export was downloaded")).toBeInTheDocument();
+  const exp = calls.find((c) => c.path === "/diagnostics/edges/e2/export");
+  expect(exp?.query.get("process")).toBe("helper");
+  expect(exp?.query.get("q")).toBe("lock");
+});
