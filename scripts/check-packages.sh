@@ -32,6 +32,10 @@
 #                                minisign; not with PICKET_CONSUMER_MANIFEST, nor with a release
 #                                key or PICKET_REQUIRE_RELEASE_KEYS set. Its builds are test builds
 #                                (BUILD-INFO.tsv: release_key_kind test-run-only), never releases
+#   PICKET_PACKAGES_PGO          1: assemble and assemble-edge optimise picket-edge with a profile made
+#                                on the spot (docs/benchmarks/edge-build-settings.md): about ten
+#                                minutes more on CI's runners. Needs the toolchain's llvm-tools; not
+#                                with PICKET_CONSUMER_MANIFEST
 #   PICKET_PACKAGES_FAST_E1      1: use the short readiness wait in package-CI binaries for E1
 #   PICKET_PACKAGES_EDGE_DNS     1: in edge-install, also enroll to a local core and check readiness
 #                                plus known allowed and blocked DNS answers
@@ -191,6 +195,8 @@ assemble() {
 	v=$(version)
 	check_safe_out_dir
 	pair=${PICKET_PACKAGES_PAIR:-}
+	[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || [ -z "${PICKET_CONSUMER_MANIFEST:-}" ] ||
+		die "PICKET_PACKAGES_PGO builds this workspace's edge: unset PICKET_CONSUMER_MANIFEST"
 	if [ "$pair" = 1 ]; then
 		[ -z "${PICKET_CONSUMER_MANIFEST:-}" ] || die "PICKET_PACKAGES_PAIR builds this workspace's core and edge: unset PICKET_CONSUMER_MANIFEST"
 		# Its binaries trust only a key made for the run, whose secret half is then destroyed:
@@ -204,7 +210,7 @@ assemble() {
 		command -v minisign >/dev/null || die "PICKET_PACKAGES_PAIR needs minisign (apt-get install minisign)"
 	fi
 	rm -rf "$out"
-	mkdir -p "$out/deb" "$out/edge" "$out/extension" "$out/ui"
+	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/extension" "$out/ui"
 	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 	tdir=$CARGO_TARGET_DIR/release
 	epoch=$(git log -1 --format=%ct)
@@ -232,12 +238,12 @@ assemble() {
 		# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper.
 		if [ "$pair" = 1 ]; then
 			check "core built (release, UI embedded)" cargo build --release --locked -p picket-core --features picket-api/package-ci
-			check "edge built (release)" cargo build --release --locked -p picket-edge --features picket-api/package-ci
+			check "edge built (release)" build_edge --features picket-api/package-ci
 			check "edge helper built (release)" cargo build --release --locked -p picket-edge-helper --features picket-api/package-ci
 			check "edge updater built (release)" cargo build --release --locked -p picket-edge-update --features picket-edge-update/package-ci
 		else
 			check "core built (release, UI embedded)" cargo build --release --locked -p picket-core
-			check "edge built (release)" cargo build --release --locked -p picket-edge
+			check "edge built (release)" build_edge
 			check "edge helper built (release)" cargo build --release --locked -p picket-edge-helper
 			check "edge updater built (release)" cargo build --release --locked -p picket-edge-update
 		fi
@@ -245,6 +251,8 @@ assemble() {
 	check "core .deb built" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
 	edge_release "$v" "$out/edge"
 	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
+	edge_symbols "$v"
+	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
 	if [ "$pair" = 1 ]; then
 		vn=$(next_version "$v")
 		check "test copies stamped and packaged as $vn" stamp_next "$vn"
@@ -266,12 +274,13 @@ assemble() {
 		else
 			printf 'release_key_kind\t%s\n' "$(release_key_kind)"
 		fi
+		printf 'edge_pgo\t%s\n' "$([ "${PICKET_PACKAGES_PGO:-}" = 1 ] && echo yes || echo no)"
 		printf 'rustc\t%s\n' "$(rustc -V)"
 		printf 'cargo_deb\t%s\n' "$(cargo deb --version 2>/dev/null | head -n 1)"
 		printf 'node\t%s\n' "$(node -v)"
 		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} > "$out/BUILD-INFO.tsv"
-	dirs="deb edge extension ui"
+	dirs="deb edge edge-dbgsym extension ui"
 	[ "$pair" != 1 ] || dirs="$dirs next"
 	# shellcheck disable=SC2086 # the directory list
 	(cd "$out" && find $dirs -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
@@ -291,18 +300,135 @@ release_key_kind() {
 	fi
 }
 
-# The edge release tarball of <version> from target/release, into <dir>.
+# picket-edge in target/release. Core must be built first: PICKET_PACKAGES_PGO=1 runs the edge beside it.
+build_edge() { # further cargo arguments
+	if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
+		build_edge_pgo "$@"
+	else
+		cargo build --release --locked -p picket-edge "$@"
+	fi
+}
+
+# The same, optimised with a profile: built with counters, run under tools/workload's load, then
+# built again with what the counters recorded. The profile is made afresh each time: functions are
+# matched by symbol name, and those change with any dependency's version or build setting.
+build_edge_pgo() ( # further cargo arguments
+	triple=$arch-unknown-linux-gnu
+	profdata=$(rustc --print sysroot)/lib/rustlib/$triple/bin/llvm-profdata
+	[ -x "$profdata" ] || {
+		say "no llvm-profdata in the toolchain: run rustup component add llvm-tools"
+		return 1
+	}
+	# Absolute, because the load generator is built from its own directory.
+	pgo=$(mktemp -d "$(realpath "$CARGO_TARGET_DIR")/pgo.XXXXXX") || return 1
+	trap 'rm -rf "$pgo"' EXIT
+	mkdir "$pgo/raw" || return 1
+	pgo_bin=$pgo/$triple/release/picket-edge
+	(cd "$root/tools/workload" && CARGO_TARGET_DIR=$pgo/workload cargo build --release --locked) || return 1
+	pgo_cargo "$pgo" -Cprofile-generate "$@" || return 1
+	for load in standard tls; do
+		LLVM_PROFILE_FILE=$pgo/raw/edge-%p.profraw "$pgo/workload/release/picket-workload" run \
+			--core-bin "$tdir/picket-core" --edge-bin "$pgo_bin" --profile "$load" --repeat 1 \
+			--label train --out "$pgo/train-$load" >&2 || return 1
+	done
+	"$profdata" merge -o "$pgo/edge.profdata" "$pgo"/raw/*.profraw || return 1
+	pgo_cargo "$pgo" "-Cprofile-use=$pgo/edge.profdata" "$@" || return 1
+	"$profdata" show --all-functions "$pgo/edge.profdata" > "$pgo/profile.txt" || return 1
+	nm "$pgo_bin" > "$pgo/symbols.txt" || return 1
+	profile_matches "$pgo/profile.txt" "$pgo/symbols.txt" || return 1
+	mv "$pgo_bin" "$tdir/picket-edge"
+)
+
+# With --target, cargo gives RUSTFLAGS to the edge's own crates and not to build scripts.
+pgo_cargo() { # target directory, rustc flag, further cargo arguments
+	pgo_target=$1
+	pgo_flag=$2
+	shift 2
+	CARGO_TARGET_DIR=$pgo_target RUSTFLAGS="${RUSTFLAGS:-} $pgo_flag" \
+		cargo build --release --locked --target "$arch-unknown-linux-gnu" -p picket-edge "$@"
+}
+
+# The profile was recorded under load (the busiest function ran over a million times) and is of this
+# build: picket-edge's symbols carry a hash of its version, dependencies and settings.
+profile_matches() { # llvm-profdata show --all-functions, nm
+	profile=$1
+	symbols=$2
+	runs=$(sed -n 's/^Maximum function count: //p' "$profile")
+	[ "${runs:-0}" -gt 1000000 ] || {
+		say "the profile has no load in it (maximum function count: ${runs:-none})"
+		return 1
+	}
+	crates=$(grep -oE 'Cs[0-9A-Za-z]*_11picket_edge' "$symbols" | sed 's/.*Cs/Cs/' | sort -u)
+	[ -n "$crates" ] || {
+		say "no picket_edge symbols in the edge binary"
+		return 1
+	}
+	for c in $crates; do
+		grep -qF "$c" "$profile" || {
+			say "the profile is of another build: it has no function of $c"
+			return 1
+		}
+	done
+}
+
+# The edge release tarball of <version> from target/release, into <dir>. It ships the binaries
+# stripped, as core's .deb does; edge_symbols keeps what that removes. Symbol names go too (9.5 MB
+# on x86_64): only a backtrace reads them, and the units don't set RUST_BACKTRACE. A panic's file and
+# line stay, in .rodata, and so does a next version's .picket_version (GNU strip keeps it).
 edge_release() { # version, dir
 	name="picket-edge-$1-$arch"
+	release_dir=$2
 	stagedir=$(mktemp -d)
 	mkdir -m 0755 "$stagedir/$name"
 	for b in picket-edge picket-edge-helper picket-edge-update; do
-		install -m 0755 "$tdir/$b" "$stagedir/$name/$b"
+		strip --strip-all -o "$stagedir/$name/$b" "$tdir/$b" || return 1
+		chmod 0755 "$stagedir/$name/$b"
 	done
+	tar_gz "$release_dir"
+}
+
+# The debug symbols of the edge release of <version>, one <binary>.debug each, for gdb and addr2line.
+edge_symbols() { # version
+	name="picket-edge-$1-$arch-dbgsym"
+	stagedir=$(mktemp -d)
+	mkdir -m 0755 "$stagedir/$name"
+	for b in picket-edge picket-edge-helper picket-edge-update; do
+		objcopy --only-keep-debug "$tdir/$b" "$stagedir/$name/$b.debug" || return 1
+		chmod 0644 "$stagedir/$name/$b.debug"
+	done
+	tar_gz "$out/edge-dbgsym"
+}
+
+# $stagedir/$name as a reproducible <dir>/$name.tar.gz; removes $stagedir.
+tar_gz() { # dir
+	archive_dir=$1
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$stagedir" -cf - "$name" |
-		gzip -n -9 > "$2/$name.tar.gz"
+		gzip -n -9 > "$archive_dir/$name.tar.gz"
 	rm -rf "$stagedir"
 }
+
+edge_symbols_match() ( # version
+	unpacked=$(mktemp -d)
+	trap 'rm -rf "$unpacked"' EXIT
+	n="picket-edge-$1-$arch"
+	tar -xzf "$out/edge/$n.tar.gz" -C "$unpacked" || return 1
+	tar -xzf "$out/edge-dbgsym/$n-dbgsym.tar.gz" -C "$unpacked" || return 1
+	for b in picket-edge picket-edge-helper picket-edge-update; do
+		p="$unpacked/$n/$b"
+		d="$unpacked/$n-dbgsym/$b.debug"
+		id=$(build_id "$p")
+		if has_debug_info "$p"; then
+			say "$b is not stripped"
+			return 1
+		elif ! same_code "$p" "$tdir/$b" "$unpacked"; then
+			say "$b is not the build's code"
+			return 1
+		elif [ -z "$id" ] || [ "$(build_id "$d")" != "$id" ]; then
+			say "$b.debug is not $b's debug symbols"
+			return 1
+		fi
+	done
+)
 
 # A release's signature as the release pipeline makes it: the trusted comment names its version
 # and architecture (core and the updater check both).
@@ -341,16 +467,29 @@ stamp_next() (
 # --- B: contents ---------------------------------------------------------------------------------
 
 # The same code: equal .text and .rodata (strip only removes symbols and debug sections).
-same_code() { # packaged, built
+same_code() { # packaged, built, scratch directory
+	packaged=$1
+	built=$2
+	scratch=$3
 	for sec in .text .rodata; do
-		objcopy -O binary --only-section="$sec" "$1" "$work/a$sec" &&
-			objcopy -O binary --only-section="$sec" "$2" "$work/b$sec" &&
-			[ -s "$work/a$sec" ] && cmp -s "$work/a$sec" "$work/b$sec" || return 1
+		objcopy -O binary --only-section="$sec" "$packaged" "$scratch/a$sec" &&
+			objcopy -O binary --only-section="$sec" "$built" "$scratch/b$sec" &&
+			[ -s "$scratch/a$sec" ] && cmp -s "$scratch/a$sec" "$scratch/b$sec" || return 1
 	done
 }
 
+build_id() { # ELF file
+	elf=$1
+	readelf -n "$elf" | sed -n 's/.*Build ID: *\([0-9a-f]*\).*/\1/p' | head -n 1
+}
+
+has_debug_info() { # ELF file
+	elf=$1
+	readelf -S --wide "$elf" | grep -Eq '\.debug_(info|line) '
+}
+
 dbgsym_matches() { # packaged binary
-	id=$(readelf -n "$1" | sed -n 's/.*Build ID: *\([0-9a-f]*\).*/\1/p' | head -n 1)
+	id=$(build_id "$1")
 	[ -n "$id" ] || return 1
 	set -- "$out"/deb/picket-core-dbgsym_*.ddeb
 	[ -f "$1" ] || return 1
@@ -402,7 +541,7 @@ contents() {
 	tdir=${CARGO_TARGET_DIR:-$root/target}/release
 	# The .deb ships the binary stripped and its debug symbols in the -dbgsym .ddeb (cargo-deb's
 	# dbgsym): stripping leaves the code alone, so the code sections must be the build's.
-	check "the packaged binary is the assembled one (same code)" same_code "$work/root/usr/bin/picket-core" "$tdir/picket-core"
+	check "the packaged binary is the assembled one (same code)" same_code "$work/root/usr/bin/picket-core" "$tdir/picket-core" "$work"
 	check "the packaged binary is stripped" sh -c "! readelf -S --wide '$work/root/usr/bin/picket-core' | grep -Eq '\.debug_(info|line) '"
 	check "its debug symbols are in the -dbgsym .ddeb, by build ID" dbgsym_matches "$work/root/usr/bin/picket-core"
 	check "postinst creates the account and the data directory; enables the units" sh -c "
@@ -1307,7 +1446,7 @@ assemble_edge() {
 	esac
 	command -v minisign >/dev/null || die "assemble-edge needs minisign (apt-get install minisign)"
 	rm -rf "$out"
-	mkdir -p "$out/deb" "$out/edge" "$out/ui"
+	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/ui"
 	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 	tdir=$CARGO_TARGET_DIR/release
 	epoch=$(git log -1 --format=%ct)
@@ -1319,19 +1458,21 @@ assemble_edge() {
 	unset PICKET_RELEASE_PUB_FILE
 	check "UI built (ui/dist)" sh -c 'cd ui && npm ci --ignore-scripts --no-audit --no-fund && npm run build'
 	# One cargo invocation per binary so feature unification never compiles core's features into
-	# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper.
-	check "edge built ($arch, release)" cargo build --release --locked -p picket-edge
+	# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper. Core
+	# (with embedded UI) and its .deb are for the DNS and reboot checks.
+	check "picket-core built ($arch, release, UI embedded)" cargo build --release --locked -p picket-core
+	check "core .deb built ($arch)" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
+	check "edge built ($arch, release)" build_edge
 	check "edge helper built ($arch, release)" cargo build --release --locked -p picket-edge-helper
 	check "edge updater built ($arch, release)" cargo build --release --locked -p picket-edge-update --features picket-edge-update/package-ci
 	check "edge binaries ($arch): ELF, glibc <= 2.41, NEEDED allowlist" check_edge_elf "$tdir" "$arch"
 	edge_release "$v" "$out/edge"
 	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
+	edge_symbols "$v"
+	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
 	check "edge release $v ($arch) signed with the run's key" sign_release "$v" "$out/edge"
 	check "edge release $v ($arch) signature verifies" verify_edge_signature "$out/edge/picket-edge-$v-$arch.tar.gz" "$v" "$arch" "$PICKET_RELEASE_PUB"
 	rm -rf "$keydir"
-	# Separate cargo invocation for picket-core (with embedded UI) and its .deb for DNS and reboot checks.
-	check "picket-core built ($arch, release, UI embedded)" cargo build --release --locked -p picket-core
-	check "core .deb built ($arch)" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
 	cp -R ui/dist "$out/ui/dist"
 	{
 		printf 'commit\t%s\n' "$(git rev-parse HEAD)"
@@ -1340,12 +1481,13 @@ assemble_edge() {
 		printf 'arch\t%s\n' "$arch"
 		printf 'release_key_kind\ttest-run-only\n'
 		printf 'release_key\t%s\n' "$PICKET_RELEASE_PUB"
+		printf 'edge_pgo\t%s\n' "$([ "${PICKET_PACKAGES_PGO:-}" = 1 ] && echo yes || echo no)"
 		printf 'rustc\t%s\n' "$(rustc -V)"
 		printf 'cargo_deb\t%s\n' "$(cargo deb --version 2>/dev/null | head -n 1)"
 		printf 'node\t%s\n' "$(node -v)"
 		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} > "$out/BUILD-INFO.tsv"
-	(cd "$out" && find deb edge ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
+	(cd "$out" && find deb edge edge-dbgsym ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
 	record "manifest of SHA-256s (MANIFEST.sha256)" pass
 	say "edge and core artifacts ($arch) of $(git rev-parse --short HEAD) in $out"
 }

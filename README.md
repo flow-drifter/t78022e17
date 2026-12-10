@@ -297,7 +297,9 @@ The package workflow runs the following stages.
   packaged binary must be stripped, carry the build's code, and have its debug symbols in the
   `-dbgsym` `.ddeb` (kept 30 days as an artifact). It must serve `ui/dist`'s `index.html` and a
   hashed asset, not the placeholder, and accept a sign-in with the first password
-  (`POST /api/ui/v1/session`).
+  (`POST /api/ui/v1/session`). The edge release's binaries are stripped too, with their symbols in
+  `edge-dbgsym/` (the `picket-edge-dbgsym` artifact, kept 30 days; arm64's are with its release in
+  `packages-edge-arm64`, kept 7 days).
 - **C** (its own runner, systemd): core is installed, init runs once, the password stays out of
   the journal, both units are restarted, and the package is reinstalled, removed and purged. The
   data, identity and password must survive. Then `core-reboot` runs a real reboot (on both `amd64`
@@ -338,6 +340,11 @@ builds: their binaries trust only a key nobody holds, and they are never release
 `BUILD-INFO.tsv` says so (`release_key_kind` `test-run-only`). Pair mode refuses to run when
 `PICKET_RELEASE_PUB`, `PICKET_RELEASE_PUB_FILE` or `PICKET_REQUIRE_RELEASE_KEYS` is set, rather
 than replace a release key.
+
+Weekly runs and runs by hand set `PICKET_PACKAGES_PGO=1`: `picket-edge` is built, run under
+`tools/workload`'s load and built again, optimised with the profile that recorded
+([why](docs/benchmarks/edge-build-settings.md)). That takes each build job about ten minutes more,
+so a push to `main` does without it. `BUILD-INFO.tsv` says which it was (`edge_pgo`).
 
 Every job after A checks the artifacts against A's manifest, and a failed root stage keeps its
 journals, unit status, file modes and the updater's result as an artifact. Locally,
