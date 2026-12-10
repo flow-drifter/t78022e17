@@ -45,6 +45,7 @@
 //! Metrics: `crosscheck{check, result}` (`agree`, `disagree`, `no_answer`, `dropped`).
 
 use crate::queues::{Backoff, Capacity, Claims, DropReason, ItemQueue};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -185,9 +186,12 @@ fn record(gc: &super::group::GroupClient, asking: Asking, member: &CoreMember, a
 /// What a queued item gathers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
-    /// The upstream's rcode and addresses (from the first flagged record).
+    /// Each upstream group's rcode, from its first flagged record (`""` keys the records without
+    /// a group): groups can answer one name differently, NXDOMAIN from one and SERVFAIL from
+    /// another, and each group's alert names its own.
     #[serde(default)]
-    pub rcode: String,
+    pub rcodes: BTreeMap<String, String>,
+    /// The upstream's addresses (from the first flagged record).
     #[serde(default)]
     pub addrs: Vec<String>,
     #[serde(default)]
@@ -210,7 +214,8 @@ fn push(v: &mut Vec<String>, s: &str) {
 }
 
 impl Context {
-    pub(super) fn join(&mut self, r: &RecRef) {
+    /// Adds one record, which its upstream answered with `rcode`.
+    pub(super) fn join(&mut self, r: &RecRef, rcode: &str) {
         if self
             .records
             .iter()
@@ -220,9 +225,9 @@ impl Context {
         }
         push(&mut self.edges, &r.edge);
         push(&mut self.clients, &r.client);
-        if let Some(g) = &r.group {
-            push(&mut self.groups, g);
-        }
+        let g = r.group.as_deref().unwrap_or("");
+        push(&mut self.groups, g);
+        self.note_rcode(g, rcode);
         self.answered.join(r);
         if self.records.len() < super::queue::MAX_RECORDS {
             self.records.push(r.clone());
@@ -241,7 +246,22 @@ impl Context {
         for g in &d.groups {
             push(&mut self.groups, g);
         }
+        for (g, rcode) in &d.rcodes {
+            self.note_rcode(g, rcode);
+        }
         self.answered.absorb(&d.answered);
+    }
+
+    /// Keeps `group`'s first rcode, for the groups the item names (bounded like them).
+    fn note_rcode(&mut self, group: &str, rcode: &str) {
+        if (group.is_empty() || self.groups.iter().any(|g| g == group)) && !self.rcodes.contains_key(group) {
+            self.rcodes.insert(group.to_string(), rcode.to_string());
+        }
+    }
+
+    /// The rcode `group` answered (`""`: the records without a group).
+    pub fn rcode(&self, group: &str) -> &str {
+        self.rcodes.get(group).map_or("", String::as_str)
     }
 
     fn parse(s: Option<&str>) -> Self {
@@ -310,7 +330,7 @@ pub fn admit_in(
         .optional()?;
     if let Some(ctx) = queued {
         let mut c = Context::parse(ctx.as_deref());
-        c.join(&f.rec);
+        c.join(&f.rec, f.rcode);
         if let Some(d) = f.carried {
             c.carry(d);
         }
@@ -336,11 +356,10 @@ pub fn admit_in(
         return Ok(Admitted::Dropped);
     }
     let mut c = Context {
-        rcode: f.rcode.to_string(),
         addrs: f.addrs.iter().take(8).map(|a| a.to_string()).collect(),
         ..Context::default()
     };
-    c.join(&f.rec);
+    c.join(&f.rec, f.rcode);
     if let Some(d) = f.carried {
         c.carry(d);
     }
@@ -396,41 +415,23 @@ pub fn admit_negative_in(
     let Some(first) = ctx.records.first() else {
         return Ok(Admitted::Seen);
     };
-    let flag = Flag {
+    let flag = |rec: &RecRef, carried| Flag {
         check: Check::Negative,
         qname: &it.qname,
         qtype: &it.qtype,
-        rcode: &ctx.rcode,
+        rcode: ctx.rcode(rec.group.as_deref().unwrap_or("")),
         addrs: vec![],
-        rec: first.clone(),
-        carried: Some(ctx),
+        rec: rec.clone(),
+        carried,
     };
     // Only after a validation, which waits for a synchronised clock.
-    let r = admit_in(tx, &flag, now, Some(seen_from), sizes)?;
+    let r = admit_in(tx, &flag(first, Some(ctx)), now, Some(seen_from), sizes)?;
     if matches!(r, Admitted::Queued | Admitted::Joined) {
         for rec in ctx.records.iter().skip(1) {
-            let f = Flag {
-                rec: rec.clone(),
-                addrs: vec![],
-                carried: None,
-                ..flag_ref(&flag)
-            };
-            admit_in(tx, &f, now, Some(seen_from), sizes)?;
+            admit_in(tx, &flag(rec, None), now, Some(seen_from), sizes)?;
         }
     }
     Ok(r)
-}
-
-fn flag_ref<'a>(f: &Flag<'a>) -> Flag<'a> {
-    Flag {
-        check: f.check,
-        qname: f.qname,
-        qtype: f.qtype,
-        rcode: f.rcode,
-        addrs: f.addrs.clone(),
-        rec: f.rec.clone(),
-        carried: f.carried,
-    }
 }
 
 /// The sinkhole check's local flag on one record (module docs): its answer's addresses when it
@@ -1011,6 +1012,7 @@ fn raise_disagreement(
     // records ([`apply`] checks it again as the result is stored), so each group's alert stands.
     let mut new = Vec::new();
     for g in groups {
+        let rcode = ctx.rcode(&g);
         let key = format!("upstream_disagrees:{}:{domain}:{g}", it.check.as_str());
         let clients: Vec<String> = ctx
             .records
@@ -1024,7 +1026,7 @@ fn raise_disagreement(
             "qtype": it.qtype,
             "domain": domain,
             "upstream_group": g,
-            "upstream": {"rcode": ctx.rcode, "addresses": ctx.addrs},
+            "upstream": {"rcode": rcode, "addresses": ctx.addrs},
             "resolver": {"rcode": a.rcode, "addresses": a.addrs, "ede": a.ede, "server": server},
             "edges": ctx.edges,
             "clients": clients,
@@ -1035,7 +1037,7 @@ fn raise_disagreement(
             crate::util::sanitize_for_message(&it.qname, 128),
             it.qtype,
             if it.check == Check::Negative {
-                ctx.rcode.as_str()
+                rcode
             } else {
                 "a sinkhole address"
             },
@@ -1192,6 +1194,36 @@ mod tests {
             .map(|a| gc.pick(&group, a, |_| true).unwrap().upstream.clone())
             .collect();
         assert_eq!(by_attempt, ["a", "b", "a"]);
+    }
+
+    /// #475: each upstream group keeps the rcode of its first record, whether its records join
+    /// one by one or come carried from a DNSSEC item.
+    #[test]
+    fn each_group_keeps_its_own_rcode() {
+        let rec = |seq: i64, group: Option<&str>| RecRef {
+            edge: "e1".into(),
+            boot: "b".into(),
+            seq,
+            ts: String::new(),
+            client: format!("10.0.0.{seq}"),
+            group: group.map(Into::into),
+            profile: None,
+            answered: None,
+        };
+        let mut c = Context::default();
+        c.join(&rec(1, Some("a")), "NXDOMAIN");
+        c.join(&rec(2, Some("b")), "SERVFAIL");
+        c.join(&rec(3, Some("a")), "SERVFAIL");
+        c.join(&rec(4, None), "NOERROR");
+        assert_eq!(
+            (c.rcode("a"), c.rcode("b"), c.rcode("")),
+            ("NXDOMAIN", "SERVFAIL", "NOERROR")
+        );
+        let mut d = Context::default();
+        d.join(&rec(5, Some("c")), "SERVFAIL");
+        d.join(&rec(6, Some("a")), "SERVFAIL");
+        c.carry(&d);
+        assert_eq!((c.rcode("a"), c.rcode("c")), ("NXDOMAIN", "SERVFAIL"));
     }
 
     #[test]
