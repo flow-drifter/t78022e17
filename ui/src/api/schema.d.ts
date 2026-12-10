@@ -685,7 +685,10 @@ export interface paths {
         /** Edges with their status */
         get: operations["listEdges"];
         put?: never;
-        /** Add an edge by name and key */
+        /**
+         * Add an edge by name and key
+         * @description The body is the edge's intent, not its full definition: its managed fields plus the settings it sets explicitly. A setting left out inherits from the defaults and presets, and follows them when they change; a setting sent, even with the value it would inherit, is pinned at that value. To change a edge, send back `stored` from `GET /edges/{id}/resolved` with your edits: sending back the definition `GET /edges/{id}` returns pins every inherited setting.
+         */
         post: operations["addEdge"];
         delete?: never;
         options?: never;
@@ -753,7 +756,10 @@ export interface paths {
         };
         /** One edge */
         get: operations["getEdge"];
-        /** Replace an edge's settings (or key) */
+        /**
+         * Replace an edge's settings (or key)
+         * @description The body is the edge's intent, not its full definition: its managed fields plus the settings it sets explicitly. A setting left out inherits from the defaults and presets, and follows them when they change; a setting sent, even with the value it would inherit, is pinned at that value. To change a edge, send back `stored` from `GET /edges/{id}/resolved` with your edits: sending back the definition `GET /edges/{id}` returns pins every inherited setting.
+         */
         put: operations["putEdge"];
         post?: never;
         /** Delete an edge */
@@ -2068,7 +2074,10 @@ export interface paths {
         /** List profiles */
         get: operations["listProfiles"];
         put?: never;
-        /** Create one of the profiles */
+        /**
+         * Create one of the profiles
+         * @description The body is the profile's intent, not its full definition: its managed fields plus the settings it sets explicitly. A setting left out inherits from the defaults and presets, and follows them when they change; a setting sent, even with the value it would inherit, is pinned at that value. To change a profile, send back `stored` from `GET /profiles/{id}/resolved` with your edits: sending back the definition `GET /profiles/{id}` returns pins every inherited setting. `block_response` and `ttl` are stored whole: a field left out of one is filled in when it is saved and pinned there.
+         */
         post: operations["createProfiles"];
         delete?: never;
         options?: never;
@@ -2085,7 +2094,10 @@ export interface paths {
         };
         /** Get one of the profiles */
         get: operations["getProfiles"];
-        /** Replace one of the profiles */
+        /**
+         * Replace one of the profiles
+         * @description The body is the profile's intent, not its full definition: its managed fields plus the settings it sets explicitly. A setting left out inherits from the defaults and presets, and follows them when they change; a setting sent, even with the value it would inherit, is pinned at that value. To change a profile, send back `stored` from `GET /profiles/{id}/resolved` with your edits: sending back the definition `GET /profiles/{id}` returns pins every inherited setting. `block_response` and `ttl` are stored whole: a field left out of one is filled in when it is saved and pinned there.
+         */
         put: operations["putProfiles"];
         post?: never;
         /** Delete one of the profiles */
