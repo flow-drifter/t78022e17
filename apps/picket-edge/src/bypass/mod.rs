@@ -192,7 +192,7 @@ enum SourceGrantOutcome {
     DeferredTimeout(u64),
     PolicyDisabled,
     SkippedClock,
-    Refused(IpAddr, String),
+    Refused(String),
 }
 
 /// Aggregated outcomes of concurrently expanding an IP allow across candidate source addresses.
@@ -2172,7 +2172,7 @@ impl Bypass {
         };
         let live_snap = edge.neighbours.snapshot();
         if !live_snap.by_mac.get(&mac).is_some_and(|s| s.contains(&x)) {
-            return SourceGrantOutcome::Refused(x, "the device's address changed owner".to_owned());
+            return SourceGrantOutcome::Refused("the device's address changed owner".to_owned());
         }
         let live_lim = if Arc::ptr_eq(&live_rt, cached.rt) && Arc::ptr_eq(&live_snap, cached.snap) {
             cached.lim
@@ -2186,18 +2186,18 @@ impl Bypass {
         let live_now = self.now();
         let live_end = allow.expires_at.min(ends_by(live_now, live_lim.max_duration));
         let Some(secs) = secs_left(live_end, live_now) else {
-            return SourceGrantOutcome::Refused(x, "allow expired before grant".to_owned());
+            return SourceGrantOutcome::Refused("allow expired before grant".to_owned());
         };
         match edge.dns.interfaces.local_membership(dst) {
             LocalMembership::NotLocal => {}
             LocalMembership::Uncertain => return SourceGrantOutcome::DeferredInventory,
             LocalMembership::Local => {
-                return SourceGrantOutcome::Refused(x, "not a unicast address of another host".to_owned());
+                return SourceGrantOutcome::Refused("not a unicast address of another host".to_owned());
             }
         }
         let helper_epoch = edge.fw.helper_ready_epoch();
         if !edge.fw.needed() {
-            return SourceGrantOutcome::Refused(x, "the firewall isn't in use".to_owned());
+            return SourceGrantOutcome::Refused("the firewall isn't in use".to_owned());
         }
         if !edge.fw.helper_grant_ready() {
             return SourceGrantOutcome::DeferredHelper(helper_epoch);
@@ -2210,19 +2210,19 @@ impl Bypass {
             },
             Err(crate::firewall::AllowGrantError::Retryable(e)) => {
                 tracing::debug!(
-                    "allow {}: helper unavailable expanding to {x}: {e}",
+                    "allow {}: helper unavailable expanding to a source address: {e}",
                     allow.allow_id
                 );
                 SourceGrantOutcome::DeferredHelper(helper_epoch)
             }
             Err(crate::firewall::AllowGrantError::TimedOut(e)) => {
                 tracing::debug!(
-                    "allow {}: helper ack timed out expanding to {x}: {e}",
+                    "allow {}: helper ack timed out expanding to a source address: {e}",
                     allow.allow_id
                 );
                 SourceGrantOutcome::DeferredTimeout(helper_epoch)
             }
-            Err(crate::firewall::AllowGrantError::Permanent(e)) => SourceGrantOutcome::Refused(x, e),
+            Err(crate::firewall::AllowGrantError::Permanent(e)) => SourceGrantOutcome::Refused(e),
         }
     }
 
@@ -2259,8 +2259,8 @@ impl Bypass {
                 }
                 SourceGrantOutcome::PolicyDisabled => out.policy_disabled = true,
                 SourceGrantOutcome::SkippedClock => out.skipped_clock = true,
-                SourceGrantOutcome::Refused(x, e) => {
-                    tracing::debug!("allow {allow_id}: not expanded to {x}: {e}");
+                SourceGrantOutcome::Refused(e) => {
+                    tracing::debug!("allow {allow_id}: not expanded to a source address: {e}");
                 }
             }
         }
