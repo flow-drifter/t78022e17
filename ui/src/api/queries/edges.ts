@@ -80,10 +80,13 @@ export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { remov
   const qc = useQueryClient();
   return useMutation({
     mutationFn: fn,
-    onSettled: () => {
-      void qc.invalidateQueries({ queryKey: qk.edges });
+    // A change other than a delete ends once the edges are read again (#146): a form that takes
+    // its saved values as its new start then finds them in what it reads.
+    onSettled: async () => {
+      const edges = qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: qk.issues });
       if (opts.removes) void qc.invalidateQueries({ queryKey: qk.config("listeners") });
+      else await edges;
     },
   });
 }

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
-import { T, entityStore, page, type Rec } from "@/test/helpers";
+import { T, entityStore, page, type EntityStore, type Rec } from "@/test/helpers";
 import { mockApi, mutations } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
@@ -29,6 +29,31 @@ function core(profiles: Rec[] = [DEFAULT, KIDS]) {
   const store = entityStore("profiles", profiles);
   const api = mockApi([...networks.routes, ...store.routes, { method: "GET", path: "/clients", body: page(CLIENTS) }]);
   return { ...api, networks, profiles: store };
+}
+
+/**
+ * `core()` with one read held back after the first save until `release`, and Home LAN's form
+ * opened with its name changed to `name` and saved.
+ */
+async function saveWithLateRead(user: ReturnType<typeof userEvent.setup>, path: string, read: (n: EntityStore) => unknown, name: string) {
+  const networks = entityStore("networks", [...BUILT_IN, HOME, IOT]);
+  const store = entityStore("profiles", [DEFAULT, KIDS]);
+  let release: () => void = () => undefined;
+  const late = new Promise<void>((r) => (release = r));
+  const api = mockApi([
+    { method: "GET", path, pure: true, body: async () => (mutations(api.calls).length === 1 ? late.then(() => read(networks)) : read(networks)) },
+    ...networks.routes,
+    ...store.routes,
+    { method: "GET", path: "/clients", body: page(CLIENTS) },
+  ]);
+  renderApp("/networks/home-lan");
+  const form = await screen.findByRole("form", { name: "Edit network" }, T);
+  const input = within(form).getByLabelText("Name");
+  await user.clear(input);
+  await user.type(input, name);
+  await user.click(within(form).getByRole("button", { name: "Save network" }));
+  await waitFor(() => expect(mutations(api.calls)).toHaveLength(1), T);
+  return { api, form, input, release };
 }
 
 describe("networks (unit)", () => {
@@ -110,6 +135,40 @@ describe("the Networks page", () => {
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]).toMatchObject({ method: "POST", path: "/networks", body: { id: "guest-wi-fi", name: "Guest Wi-Fi", entries: ["192.168.20.0/24", "a4:83:e7:12:9b:01"] } });
     await waitFor(() => expect(router.state.location.pathname).toBe("/networks/guest-wi-fi"), T);
+  });
+
+  it("keeps a saved network on screen while its read is late, and a second edit is not taken for a change made elsewhere (#146)", async () => {
+    const user = userEvent.setup();
+    // After the save, the network's read is held back until the test lets it through.
+    const { api, form, input: name, release } = await saveWithLateRead(user, "/networks/home-lan", (n) => n.get("home-lan"), "Home");
+    expect(name).toHaveValue("Home");
+    // The save ends once the network is read again: a save of a second edit is checked against what this one saved.
+    expect(within(form).getByRole("button", { name: "Saving…" })).toBeDisabled();
+    await user.type(name, " net");
+    release();
+    await waitFor(() => expect(within(form).getByRole("button", { name: "Save network" })).toBeEnabled(), T);
+    expect(name).toHaveValue("Home net");
+    expect(within(form).queryByText(/changed elsewhere/)).toBeNull();
+    await user.click(within(form).getByRole("button", { name: "Save network" }));
+    await waitFor(() => expect(mutations(api.calls)).toHaveLength(2), T);
+    expect(mutations(api.calls)[1]).toMatchObject({ method: "PUT", body: { name: "Home net" } });
+    expect(within(form).queryByText(/changed elsewhere/)).toBeNull();
+  });
+
+  it("takes the saved network as core stores it when its read arrives during the save, so the next save is not refused (#146)", async () => {
+    const user = userEvent.setup();
+    // After the save, the list of networks is held back; the network's own read is not.
+    const { api, form, input: name, release } = await saveWithLateRead(user, "/networks", (n) => page(n.list()), "Home ");
+    await waitFor(() => expect(api.calls.filter((c) => c.method === "GET" && c.path === "/networks/home-lan").length).toBeGreaterThan(2), T);
+    await new Promise((r) => setTimeout(r, 50));
+    release();
+    await waitFor(() => expect(within(form).getByRole("button", { name: "Save network" })).toBeEnabled(), T);
+    await waitFor(() => expect(name).toHaveValue("Home"), T);
+    await user.type(name, " net");
+    await user.click(within(form).getByRole("button", { name: "Save network" }));
+    await waitFor(() => expect(mutations(api.calls)).toHaveLength(2), T);
+    expect(mutations(api.calls)[1]).toMatchObject({ method: "PUT", body: { name: "Home net" } });
+    expect(within(form).queryByText(/changed elsewhere/)).toBeNull();
   });
 
   it("a network in use says what uses it and is not deleted", async () => {

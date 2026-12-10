@@ -556,6 +556,19 @@ describe("typed inputs", () => {
     expect(onChange).toHaveBeenLastCalledWith("30m");
   });
 
+  it("keeps a saved duration the offered units would make fractional whole, in the unit that divides it (#146)", async () => {
+    const user = userEvent.setup();
+    expect(splitDuration("90s", ["m", "h", "d"])).toEqual({ n: 90, unit: "s" });
+    expect(splitDuration("36h", ["d"])).toEqual({ n: 36, unit: "h" });
+    const onChange = vi.fn();
+    render(<Field label="Longest allow">{(control) => <DurationInput {...control} value="90s" onChange={onChange} units={["m", "h", "d"]} />}</Field>);
+    const input = screen.getByLabelText("Longest allow");
+    expect(input).toHaveValue("90");
+    expect(screen.getByRole("combobox", { name: "Unit" })).toHaveTextContent("seconds");
+    await user.type(input, "0");
+    expect(onChange).toHaveBeenLastCalledWith("900s");
+  });
+
   it("checks a typed schedule and shows when it runs next", () => {
     const { rerender } = render(<Field label="Refresh">{(control) => <ScheduleInput {...control} value="0 4 * * *" onChange={() => undefined} />}</Field>);
     expect(screen.getByText(/^Next: /)).toBeInTheDocument();

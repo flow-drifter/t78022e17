@@ -784,6 +784,81 @@ describe("a new listener", () => {
   });
 });
 
+describe("a listener form's values across edits (#146)", () => {
+  it("does not check the hidden UDP limit of an encrypted listener, and sends a usable one", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
+    renderApp("/new/listener");
+    const form = await screen.findByRole("form", { name: "New listener" }, T);
+    await user.type(within(form).getByLabelText(/^Name/), "DoT");
+    await user.type(within(form).getByLabelText(/^IP address/), "192.168.1.1");
+    await user.click(within(form).getByRole("button", { name: /^Advanced/ }));
+    await user.clear(within(form).getByLabelText(/^Largest UDP answer/));
+    await user.type(within(form).getByLabelText(/^Largest UDP answer/), "99");
+    await user.click(within(form).getByRole("radio", { name: "DNS over TLS" }));
+    await user.type(within(form).getByLabelText(/^TLS name/), "dot.home.arpa");
+    await user.click(within(form).getByRole("button", { name: "Create listener" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ proto: "dot", limits: { udp_payload: 1232 } });
+  });
+
+  it("clears core's problem with the address or the TLS name when either is edited, and its summary link reaches the field", async () => {
+    const user = userEvent.setup();
+    const issue = (field: string, message: string) => ({ severity: "error", entity: "listener", id: "dot", field, code: "x", message });
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
+      { method: "POST", path: "/listeners", status: 422, body: { error: { code: "validation", message: "validation failed", issues: [issue("bind", "the address is taken"), issue("tls.managed", "the name is taken")] } } },
+    ]);
+    renderApp("/new/listener");
+    const form = await screen.findByRole("form", { name: "New listener" }, T);
+    await user.type(within(form).getByLabelText(/^Name/), "DoT");
+    await user.click(within(form).getByRole("radio", { name: "DNS over TLS" }));
+    await user.type(within(form).getByLabelText(/^IP address/), "192.168.1.1");
+    await user.type(within(form).getByLabelText(/^TLS name/), "dot.home.arpa");
+    await user.click(within(form).getByRole("button", { name: "Create listener" }));
+    await waitFor(() => expect(form.querySelector("[data-slot=error-summary]")).toHaveTextContent("the name is taken"), T);
+    await user.click(within(form.querySelector<HTMLElement>("[data-slot=error-summary]")!).getByRole("link", { name: "TLS name" }));
+    expect(within(form).getByLabelText(/^TLS name/)).toHaveFocus();
+    await user.type(within(form).getByLabelText(/^TLS name/), "x");
+    expect(within(form).queryByText("the name is taken")).toBeNull();
+    expect(within(form).getAllByText("the address is taken").length).toBeGreaterThan(0);
+    await user.type(within(form).getByLabelText(/^IP address/), "0");
+    expect(within(form).queryByText("the address is taken")).toBeNull();
+  });
+
+  it("lists an edge a link named that is not there, so it can be cleared", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
+    renderApp("/new/listener?edge=e-gone");
+    const form = await screen.findByRole("form", { name: "New listener" }, T);
+    const gone = await within(form).findByRole("checkbox", { name: "e-gone" }, T);
+    expect(gone).toBeChecked();
+    await user.type(within(form).getByLabelText(/^Name/), "LAN DNS");
+    await user.type(within(form).getByLabelText(/^IP address/), "192.168.1.1");
+    await user.click(within(form).getByRole("checkbox", { name: /gw <img/ }));
+    await user.click(within(form).getByRole("button", { name: "Create listener" }));
+    expect(await within(form).findByText("No edge has the id e-gone: clear it.", { selector: "p[role=alert]" }, T)).toBeInTheDocument();
+    expect(mutations(calls)).toHaveLength(0);
+    await user.click(gone);
+    expect(within(form).queryByRole("checkbox", { name: "e-gone" })).toBeNull();
+    await user.click(within(form).getByRole("button", { name: "Create listener" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ edges: [EDGE_ID] });
+  });
+
+  it("reads the IPv4-mapped wildcard as every IPv4 address, as core does", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({ listeners: [{ ...LISTENER, bind: "[::ffff:0.0.0.0]:443", interfaces: ["br0"] }], statuses: { [EDGE_ID]: edgeStatus() } });
+    renderApp("/listeners/doh-lan");
+    const form = await screen.findByRole("form", { name: "Edit listener" }, T);
+    expect(within(form).getByRole("radio", { name: "Every IPv4 address of the edge" })).toBeChecked();
+    await user.click(within(form).getByRole("radio", { name: "One address" }));
+    await user.type(within(form).getByLabelText(/^IP address/), "::ffff:0.0.0.0");
+    await user.click(within(form).getByRole("button", { name: "Save listener" }));
+    expect(await within(form).findByText("0.0.0.0 and :: mean every address: choose that option instead.", { selector: "p[role=alert]" }, T)).toBeInTheDocument();
+    expect(mutations(calls)).toHaveLength(0);
+  });
+});
+
 describe("the mock core's listener check against core's contract", () => {
   // The page's tests read the check from a copy of core's logic (network/testing.ts listenerFit).
   // Its answers are held to core's document here, and the page words every code core states, so

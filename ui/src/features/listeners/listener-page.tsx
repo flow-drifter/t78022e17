@@ -78,11 +78,30 @@ const LABELS = {
   idle_timeout_s: "Close an idle connection after",
 };
 
+// Core names a problem by its path; these fields are a part of one, or hold it under another name.
+const PATHS: Partial<Record<keyof ListenerValues, string>> = {
+  where: "bind",
+  ip: "bind",
+  port: "bind",
+  managed: "tls",
+  cert_file: "tls",
+  key_file: "tls",
+  max_connections: "limits.max_connections",
+  udp_payload: "limits.udp_payload",
+  idle_timeout_s: "limits.idle_timeout_ms",
+};
+
 const DEFAULT_PORT: Record<Proto, string> = { dns: "53", dot: "853", doh: "443" };
+
+/** Where a bind's address listens, as core reads it: `::ffff:0.0.0.0` is every IPv4 address. */
+function whereOf(ip: string): Where {
+  if (!isUnspecified(ip)) return "one";
+  return canonicalIp(ip) === "::" ? "all" : "all4";
+}
 
 const valuesOf = (l: ListenerDef | undefined, edge?: string): ListenerValues => {
   const at = l?.bind ? splitBind(l.bind) : null;
-  const where: Where = at && isUnspecified(at.ip) ? (at.ip.includes(":") ? "all" : "all4") : "one";
+  const where: Where = at ? whereOf(at.ip) : "one";
   return {
     id: l?.id ?? "",
     name: l?.name ?? "",
@@ -150,34 +169,54 @@ function distinctDeviceIps(entries: string[]): string[] {
   });
 }
 
-function validate(v: ListenerValues, isNew: boolean, zones: string[] | undefined): Record<string, string> {
+/** What keeps the address and port from being saved, or null. */
+function bindProblem(v: ListenerValues): string | null {
+  if (parsePort(v.port) === null) return "The port is a whole number from 1 to 65535.";
+  if (v.where !== "one") return null;
+  if (!isIpAddress(v.ip.trim())) return "Write the address the listener answers on, such as 192.168.1.1, or choose every address.";
+  return isUnspecified(v.ip.trim()) ? "0.0.0.0 and :: mean every address: choose that option instead." : null;
+}
+
+/** What keeps the accepted networks from being saved, or null. */
+function interfacesProblem(v: ListenerValues): string | null {
+  const badNames = v.interfaces.filter((n) => !isInterfaceName(n));
+  if (badNames.length > 0) return `Not an interface name: ${badNames.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
+  if (v.where !== "one" && v.edges.length > 0 && v.interfaces.length === 0) return "A listener on every address must say which networks it accepts queries from, so it is never an open resolver. List their interfaces, for example br0.";
+  return null;
+}
+
+/** What keeps an encrypted listener's certificate from being saved, or null. */
+function tlsProblem(v: ListenerValues, zones: string[] | undefined): string | null {
+  if (v.tls === "files") {
+    return v.cert_file.trim().startsWith("/") && v.key_file.trim().startsWith("/") ? null : "Give both files as absolute paths on the edge, such as /etc/picket/dns.crt and /etc/picket/dns.key.";
+  }
+  const n = v.managed.trim().toLowerCase();
+  if (n === "") return "Give the name devices use for this listener, such as dns.home.arpa.";
+  if (n.startsWith("*.") || !isDnsName(n)) return "Not a DNS name.";
+  if (zones && isZoneItself(n, zones)) return `${n} is a LAN CA zone itself: use a name under it, such as dns.${n}.`;
+  if (zones && !nameInZones(n, zones)) return `The LAN CA signs names under ${zones.join(", ")} only. Use a name under ${zones.length === 1 ? "it" : "one of them"}, or certificate files.`;
+  return null;
+}
+
+function validate(v: ListenerValues, isNew: boolean, zones: string[] | undefined, edges: EdgeView[] | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (v.name.trim() === "") out.name = "Give the listener a name.";
   if (isNew) {
     const id = idProblem(v.id);
     if (id) out.id = id;
   }
-  if (parsePort(v.port) === null) out.bind = "The port is a whole number from 1 to 65535.";
-  else if (v.where === "one" && !isIpAddress(v.ip.trim())) out.bind = "Write the address the listener answers on, such as 192.168.1.1, or choose every address.";
-  else if (v.where === "one" && isUnspecified(v.ip.trim())) out.bind = "0.0.0.0 and :: mean every address: choose that option instead.";
-  const badNames = v.interfaces.filter((n) => !isInterfaceName(n));
-  if (badNames.length > 0) out.interfaces = `Not an interface name: ${badNames.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
-  else if (v.where !== "one" && v.edges.length > 0 && v.interfaces.length === 0) out.interfaces = "A listener on every address must say which networks it accepts queries from, so it is never an open resolver. List their interfaces, for example br0.";
+  const bind = bindProblem(v);
+  if (bind) out.bind = bind;
+  const gone = edges ? v.edges.filter((id) => !edges.some((e) => e.id === id)) : [];
+  if (gone.length > 0) out.edges = `No edge has the id ${gone.join(", ")}: clear it.`;
+  const interfaces = interfacesProblem(v);
+  if (interfaces) out.interfaces = interfaces;
   const ipProblem = deviceIpProblem(v.ips);
   if (ipProblem) out.ips = ipProblem;
-  if (v.proto !== "dns") {
-    if (v.tls === "managed") {
-      const n = v.managed.trim().toLowerCase();
-      if (n === "") out.tls = "Give the name devices use for this listener, such as dns.home.arpa.";
-      else if (n.startsWith("*.") || !isDnsName(n)) out.tls = "Not a DNS name.";
-      else if (zones && isZoneItself(n, zones)) out.tls = `${n} is a LAN CA zone itself: use a name under it, such as dns.${n}.`;
-      else if (zones && !nameInZones(n, zones)) out.tls = `The LAN CA signs names under ${zones.join(", ")} only. Use a name under ${zones.length === 1 ? "it" : "one of them"}, or certificate files.`;
-    } else if (!v.cert_file.trim().startsWith("/") || !v.key_file.trim().startsWith("/")) {
-      out.tls = "Give both files as absolute paths on the edge, such as /etc/picket/dns.crt and /etc/picket/dns.key.";
-    }
-  }
+  const tls = v.proto === "dns" ? null : tlsProblem(v, zones);
+  if (tls) out.tls = tls;
   if (wholeNumber(v.max_connections, 1, 65_535) === null) out.max_connections = rangeText(1, 65_535);
-  if (wholeNumber(v.udp_payload, 512, 4096) === null) out.udp_payload = rangeText(512, 4096, "bytes");
+  if (v.proto === "dns" && wholeNumber(v.udp_payload, 512, 4096) === null) out.udp_payload = rangeText(512, 4096, "bytes");
   if (idleMs(v.idle_timeout_s) === null) out.idle_timeout_s = "From 1 to 600 seconds.";
   return out;
 }
@@ -196,7 +235,13 @@ function bodyOf(v: ListenerValues, saved: ListenerDef | undefined): ListenerDef 
     // DNS over HTTPS can serve the temporary-allow endpoint.
     tls: v.proto === "dns" ? null : v.tls === "managed" ? { managed: v.managed.trim().toLowerCase() } : { cert_file: v.cert_file.trim(), key_file: v.key_file.trim() },
     api: v.proto === "doh" ? v.api : false,
-    limits: { max_connections: wholeNumber(v.max_connections, 1, 65_535) ?? 512, udp_payload: wholeNumber(v.udp_payload, 512, 4096) ?? 1232, idle_timeout_ms: idleMs(v.idle_timeout_s) ?? 10_000 },
+    // The UDP limit is not shown for an encrypted listener, but core checks it whatever the
+    // protocol: one left out of range there is sent as saved, or as the default.
+    limits: {
+      max_connections: wholeNumber(v.max_connections, 1, 65_535) ?? 512,
+      udp_payload: wholeNumber(v.udp_payload, 512, 4096) ?? saved?.limits?.udp_payload ?? 1232,
+      idle_timeout_ms: idleMs(v.idle_timeout_s) ?? 10_000,
+    },
   };
 }
 
@@ -228,18 +273,23 @@ function EdgeChoices({
 }: {
   value: string[];
   onChange: (v: string[]) => void;
-  edges: EdgeView[];
+  /** The edges there are; undefined while they are read. */
+  edges: EdgeView[] | undefined;
   checks: Map<string, EdgeCheck>;
   field: { id: string; error: string | null };
   onUseBind: (bind: string) => void;
 }) {
+  // A chosen edge that is not there (one a link to this form named, since deleted) is listed to
+  // be taken out: core refuses a listener that names it.
+  const missing = edges ? value.filter((id) => !edges.some((e) => e.id === id)) : [];
+  const list = edges ?? [];
   return (
     <fieldset id={field.id} tabIndex={-1} className="grid gap-1.5 outline-none" aria-describedby={`${field.id}-help`}>
       <legend className="mb-1.5 text-body font-medium">Edges that run it</legend>
       <p id={`${field.id}-help`} className="text-small text-muted-foreground">
         Each chosen edge opens the listener on the address above. With none chosen the listener is kept and nothing answers on it.
       </p>
-      {edges.length === 0 ? (
+      {list.length === 0 && missing.length === 0 ? (
         <p className="text-body text-muted-foreground">
           No edge is added yet.{" "}
           <Link to="/new/edge" className="underline underline-offset-2">
@@ -249,7 +299,23 @@ function EdgeChoices({
         </p>
       ) : (
         <ul className="divide-y rounded-md border">
-          {edges.map((e) => {
+          {missing.map((id) => {
+            const boxId = `${field.id}-${id}`;
+            return (
+              <li key={id} className="px-3 py-2" data-edge={id} data-missing>
+                <div className="flex items-start gap-2.5">
+                  <Checkbox id={boxId} checked onCheckedChange={(c) => c !== true && onChange(value.filter((x) => x !== id))} className="mt-0.5" />
+                  <label htmlFor={boxId} className="min-w-0 text-body font-medium">
+                    <SafeText>{id}</SafeText>
+                  </label>
+                  <StatusText tone="critical" className="text-small">
+                    No such edge
+                  </StatusText>
+                </div>
+              </li>
+            );
+          })}
+          {list.map((e) => {
             const id = e.id ?? "";
             const check = checks.get(id);
             const boxId = `${field.id}-${id}`;
@@ -325,7 +391,8 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
   const form = useFormState<ListenerValues, ListenerDef | undefined>({
     initial: start,
     source: saved,
-    validate: (v) => validate(v, !saved, zones),
+    validate: (v) => validate(v, !saved, zones, edgeList.data),
+    paths: PATHS,
     save: async (v, { overwrite, base }) => {
       const body = bodyOf(v, saved);
       const key = listenerFollowKey(body.id ?? "");
@@ -411,7 +478,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
   const useBind = (b: string) => {
     const at = splitBind(b);
     if (!at) return;
-    form.set("where", isUnspecified(at.ip) ? (at.ip.includes(":") ? "all" : "all4") : "one");
+    form.set("where", whereOf(at.ip));
     form.set("ip", isUnspecified(at.ip) ? "" : at.ip);
     form.set("port", at.port);
   };
@@ -464,7 +531,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
           <p className="text-small text-muted-foreground">
             Sent to the edges as <Mono>{bind}</Mono>. An edge whose own configuration lists permitted addresses compares this text exactly.
           </p>
-          <EdgeChoices value={v.edges} onChange={(x) => form.set("edges", x)} edges={edges} checks={checks} field={form.field("edges")} onUseBind={useBind} />
+          <EdgeChoices value={v.edges} onChange={(x) => form.set("edges", x)} edges={edgeList.data} checks={checks} field={form.field("edges")} onUseBind={useBind} />
           <Field
             label="Networks it accepts queries from"
             required={v.where !== "one"}
