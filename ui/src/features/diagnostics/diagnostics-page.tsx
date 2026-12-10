@@ -81,7 +81,9 @@ function Lines({ lines }: Readonly<{ lines: Line[] }>) {
   );
 }
 
-function Gap({ gap }: Readonly<{ gap: Page["gap"] }>) {
+/** What core's last page says of missing lines, once no older page is left. */
+function Gap({ page, more }: Readonly<{ page: Page | undefined; more: boolean }>) {
+  const gap = more ? null : page?.gap;
   if (gap === "dropped") return <Explain>Older lines were dropped: core keeps only its newest 8 MiB of diagnostics, and none from before it last started.</Explain>;
   if (gap === "restarted") return <Explain>Core restarted since these lines were read: the lines from before the restart are gone.</Explain>;
   return null;
@@ -123,7 +125,7 @@ interface LinesPage {
 
 /**
  * A source's lines, read a page at a time (`read`, from the chosen window's start), with Follow,
- * Load older and what the last page says of missing lines (`gap`).
+ * Load older and what the last page says of missing lines (`GapNote`).
  */
 function PagedLines<P extends LinesPage>({
   search,
@@ -131,14 +133,14 @@ function PagedLines<P extends LinesPage>({
   read,
   head,
   empty,
-  gap,
+  GapNote,
 }: Readonly<{
   search: DiagnosticsSearch;
   queryKey: readonly unknown[];
   read: (cursor: string | undefined, from: string | undefined, signal: AbortSignal) => Promise<P>;
   head?: React.ReactNode;
   empty: React.ReactNode;
-  gap: (last: P | undefined, more: boolean) => React.ReactNode;
+  GapNote: React.ComponentType<{ page: P | undefined; more: boolean }>;
 }>) {
   const win = search.window;
   const q = usePagedList({
@@ -163,7 +165,7 @@ function PagedLines<P extends LinesPage>({
       <PagedListError query={q} placement="top" what="older lines" />
       {lines.length ? <Lines lines={lines} /> : <Empty title="No lines match">{empty}</Empty>}
       <PagedListError query={q} placement="bottom" what="older lines" />
-      {gap(q.data.pages.at(-1), q.hasNextPage)}
+      <GapNote page={q.data.pages.at(-1)} more={q.hasNextPage} />
       {q.hasNextPage && (
         <Button variant="outline" onClick={() => void q.fetchNextPage()} disabled={q.isFetching}>
           Load older
@@ -182,12 +184,14 @@ function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
       read={(cursor, from, signal) => unwrap(client.GET("/api/ui/v1/diagnostics/core", { params: { query: { ...query, from, cursor } }, signal }))}
       head={<CoreExport search={search} />}
       empty="Core keeps the lines it wrote since it last started. Change the filters to see more."
-      gap={(last: Page | undefined, more) => (more ? null : <Gap gap={last?.gap} />)}
+      GapNote={Gap}
     />
   );
 }
 
-function EdgeGap({ gap }: Readonly<{ gap: EdgePage["gap"] }>) {
+/** What an edge's last page says of missing lines: on any page, since a cursor's own can come with more. */
+function EdgeGap({ page }: Readonly<{ page: EdgePage | undefined; more: boolean }>) {
+  const gap = page?.gap;
   if (gap === "dropped") return <Explain>Older lines were dropped: the edge keeps only its newest 2 MiB of the lines it couldn't write to its SSD.</Explain>;
   if (gap === "restarted") return <Explain>The edge restarted since these lines were read: the lines it kept in memory from before are gone.</Explain>;
   if (gap === "removed") return <Explain>The edge's log file these lines came from was deleted by its retention: older lines are gone.</Explain>;
@@ -220,7 +224,7 @@ function EdgeLines({ source, search }: Readonly<{ source: Source; search: Diagno
         unwrap(client.GET("/api/ui/v1/diagnostics/edges/{id}", { params: { path: { id: source.id }, query: { ...query, from, cursor } }, signal }))
       }
       empty={`The edge is connected, but none of the lines ${PROCESS_WORD[process]} wrote that the edge still keeps match. Change the filters to see more.`}
-      gap={(last: EdgePage | undefined) => <EdgeGap gap={last?.gap} />}
+      GapNote={EdgeGap}
     />
   );
 }
