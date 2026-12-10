@@ -15,7 +15,8 @@
 //!   made in.
 //! - A class's records run in segment-number order, whichever location each segment is in: a
 //!   write seals the class's open segment at the other location, and an open segment takes
-//!   records only while no segment of its class holding records has a higher number.
+//!   records only while no segment of its class has a higher number.
+//! - A segment is created only for a member that fits, so none is ever left empty as backlog.
 //! - A segment rotates at [`SEGMENT_BYTES`] compressed or [`SEGMENT_RAW`] decompressed, whichever
 //!   comes first, so the reader's limit ([`MAX_SEGMENT_RAW`]) never cuts a segment short.
 //! - Each segment holds, once, every `answer` its records reference, ahead of the first such
@@ -304,6 +305,16 @@ impl Spool {
                     continue;
                 }
                 self.next_n = self.next_n.max(n.saturating_add(1));
+                if meta.len() == 0 {
+                    // A run stopped between creating the segment and its first write: no record
+                    // was ever spooled in it, so it is neither backlog nor damage.
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup; retried the next time the root is indexed"
+                    )]
+                    let _ = std::fs::remove_file(e.path());
+                    continue;
+                }
                 self.segs.insert(
                     SegKey { n, loc, class },
                     SegMeta {
@@ -476,11 +487,15 @@ impl Spool {
         // Build the member against the open segment's answer set, then make room. Eviction may
         // take that very segment (it can be the oldest bulk one); the member is then rebuilt for
         // the new segment, so every answer stays in the segment of the records referencing it.
+        // With no open segment, one is created only once the member is known to fit, so a full
+        // location is never left with an empty segment.
+        let no_answers = HashSet::new();
         let mut built = None;
         for _ in 0..3 {
-            let key = self.current_segment(loc, root, class)?;
-            let seg = &self.segs[&key];
-            let room = usize::try_from(SEGMENT_RAW.saturating_sub(seg.raw)).unwrap_or(usize::MAX);
+            let open = self.open_segment(loc, class);
+            let seg = open.and_then(|k| self.segs.get(&k));
+            let seg_raw = seg.map_or(0, |s| s.raw);
+            let room = usize::try_from(SEGMENT_RAW.saturating_sub(seg_raw)).unwrap_or(usize::MAX);
             let (cap, space) = match loc {
                 Loc::DataDir => (Some(limits.data_max), env.data_space()),
                 Loc::Ssd => {
@@ -494,33 +509,45 @@ impl Spool {
                 cap.map_or(u64::MAX, |c| c.saturating_sub(self.loc_bytes(loc)))
                     .min(space.map_or(u64::MAX, |s| s.avail.saturating_sub(s.floor)))
             };
-            let m = build_member(&seg.answers, entries, header, room, available)?;
+            let m = build_member(
+                seg.map_or(&no_answers, |s| &s.answers),
+                entries,
+                header,
+                room,
+                available,
+            )?;
             if m.records == 0 {
                 return Ok(Some((m.taken, false)));
             }
             if !self.make_room(loc, m.bytes.len() as u64, env, cap, space) {
                 return Ok(None);
             }
-            if self.segs.get(&key).is_some_and(|s| s.open) {
-                built = Some((key, m));
+            if open.is_none_or(|k| self.segs.get(&k).is_some_and(|s| s.open)) {
+                built = Some((open, m));
                 break;
             }
         }
-        let Some((key, m)) = built else {
+        let Some((open, m)) = built else {
             return Err(io::Error::other("spool segment kept vanishing while making room"));
         };
+        let (key, path, mut f) = match open {
+            Some(key) => {
+                let path = self
+                    .segs
+                    .get(&key)
+                    .map(|m| m.path.clone())
+                    .ok_or_else(|| io::Error::other("segment vanished"))?;
+                // The file exists: never create one here.
+                let f = OpenOptions::new()
+                    .append(true)
+                    .custom_flags(fsutil::o_nofollow())
+                    .open(&path)
+                    .map_err(|e| fsutil::annotate(e, &path))?;
+                (key, path, f)
+            }
+            None => self.create_segment(loc, root, class)?,
+        };
         self.seal_elsewhere(key);
-        let path = self
-            .segs
-            .get(&key)
-            .map(|m| m.path.clone())
-            .ok_or_else(|| io::Error::other("segment vanished"))?;
-        // The file exists (created by `current_segment`): never create one here.
-        let mut f = OpenOptions::new()
-            .append(true)
-            .custom_flags(fsutil::o_nofollow())
-            .open(&path)
-            .map_err(|e| fsutil::annotate(e, &path))?;
         let before = f.metadata()?;
         let written = self.write_member(&mut f, &m.bytes).and_then(|()| f.sync_data());
         if let Err(e) = written {
@@ -543,6 +570,17 @@ impl Spool {
                 meta.alloc = alloc;
             }
             self.seal(key);
+            // A new segment cut back to nothing holds no records: don't keep it as backlog.
+            if self.segs.get(&key).is_some_and(|m| m.len == 0)
+                && let Some(meta) = self.segs.remove(&key)
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup; retried the next time the root is indexed"
+                )]
+                let _ = std::fs::remove_file(&path);
+                env.disk_delta(loc, fsutil::byte_delta(0, meta.alloc));
+            }
             return Err(e);
         }
         let after_meta = f.metadata()?;
@@ -619,42 +657,33 @@ impl Spool {
         n
     }
 
-    /// The open segment for (loc, class), else a new one: its file is created here, empty, with
-    /// `O_EXCL`, under the next number whose name is free.
+    /// The open segment for (loc, class), if there is one to append to.
     ///
-    /// The open segment is reused only while no segment of the class holding records has a
-    /// higher number (one may, at the other location: this one can sit empty while that
-    /// location takes the writes, e.g. an SSD at its floor). An empty one that fell behind is
-    /// replaced, not left behind as an empty file. With [`Self::seal_elsewhere`] at every
-    /// write, a class's records run in segment-number order across both locations, which is all
-    /// a drain taking one head per class sees (edge.md §11: keeping order, oldest first).
-    fn current_segment(&mut self, loc: Loc, root: &Path, class: Class) -> io::Result<SegKey> {
-        let newest_used = self
-            .segs
-            .iter()
-            .filter(|(k, m)| k.class == class && m.len > 0)
-            .map(|(k, _)| k.n)
-            .max();
-        if let Some((k, empty, path)) = self
+    /// It is reused only while no segment of the class has a higher number, else sealed. With
+    /// [`Self::seal_elsewhere`] at every write, a class's records run in segment-number order
+    /// across both locations, which is all a drain taking one head per class sees.
+    fn open_segment(&mut self, loc: Loc, class: Class) -> Option<SegKey> {
+        let newest = self.segs.keys().filter(|k| k.class == class).map(|k| k.n).max();
+        let open = self
             .segs
             .iter()
             .find(|(k, m)| k.loc == loc && k.class == class && m.open)
-            .map(|(k, m)| (*k, m.len == 0 && m.alloc == 0, m.path.clone()))
-        {
-            if newest_used.is_none_or(|n| k.n >= n) {
-                return Ok(k);
-            }
-            let removed = empty
-                && match std::fs::remove_file(&path) {
-                    Ok(()) => true,
-                    Err(e) => e.kind() == io::ErrorKind::NotFound,
-                };
-            if removed {
-                self.segs.remove(&k);
-            } else {
-                self.seal(k);
-            }
+            .map(|(k, _)| *k)?;
+        if newest.is_none_or(|n| open.n >= n) {
+            return Some(open);
         }
+        self.seal(open);
+        None
+    }
+
+    /// Creates a segment for (loc, class): an empty file, with `O_EXCL`, under the next number
+    /// whose name is free. The caller writes its first member at once.
+    fn create_segment(
+        &mut self,
+        loc: Loc,
+        root: &Path,
+        class: Class,
+    ) -> io::Result<(SegKey, PathBuf, std::fs::File)> {
         let dir = root.join(class.dir_name());
         match std::fs::metadata(&dir) {
             Ok(m) if m.is_dir() => {}
@@ -680,13 +709,12 @@ impl Spool {
                 .open(&path)
             {
                 Ok(f) => {
-                    drop(f);
                     fsutil::fsync_dir(&dir)?;
                     let key = SegKey { n, loc, class };
                     self.segs.insert(
                         key,
                         SegMeta {
-                            path,
+                            path: path.clone(),
                             len: 0,
                             alloc: 0,
                             raw: 0,
@@ -700,7 +728,7 @@ impl Spool {
                             oldest_read: true,
                         },
                     );
-                    return Ok(key);
+                    return Ok((key, path, f));
                 }
                 // An earlier run's segment not indexed (yet): never append to it.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -971,13 +999,12 @@ impl Spool {
     /// Seals the open segment of `key`'s class at the other location, before records go into
     /// `key`: when writing moves between `data_dir` and the SSD and back, the next records start
     /// a new, higher-numbered segment instead of joining one that sorts before what was written
-    /// meanwhile (edge.md §11: keeping order). An empty one holds nothing to order and stays
-    /// open ([`Self::current_segment`] replaces it if it falls behind).
+    /// meanwhile.
     fn seal_elsewhere(&mut self, key: SegKey) {
         let others: Vec<SegKey> = self
             .segs
             .iter()
-            .filter(|(k, m)| k.class == key.class && k.loc != key.loc && m.open && m.len > 0)
+            .filter(|(k, m)| k.class == key.class && k.loc != key.loc && m.open)
             .map(|(k, _)| *k)
             .collect();
         for k in others {
@@ -1787,10 +1814,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_segment_whose_first_write_fails_is_not_kept_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(d.path());
+        let mut s = Spool::open(&env, Arc::default());
+        s.write_fault = Some(10);
+        let e = entry(1, Class::Security, Timestamp::now(), None, 0);
+        assert!(s.append(Class::Security, &[&e], &env, &limits(), &hdr()).is_err());
+        assert!(s.is_empty());
+        let dir = env.data.join("security");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        s.append(Class::Security, &[&e], &env, &limits(), &hdr()).unwrap();
+        assert_eq!(read_all(&s), (vec![1], false));
+    }
+
+    #[test]
+    fn an_empty_segment_from_an_earlier_run_is_dropped_but_a_torn_one_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(d.path());
+        let dir = env.data.join("security");
+        std::fs::create_dir_all(&dir).unwrap();
+        let torn = gz("{\"t\":\"event\",\"seq\":1}\n");
+        std::fs::write(dir.join("3.jsonl.gz"), &torn[..5]).unwrap();
+        std::fs::write(dir.join("4.jsonl.gz"), b"").unwrap();
+        let mut s = Spool::open(&env, Arc::default());
+        assert_eq!(s.keys().iter().map(|k| k.n).collect::<Vec<_>>(), vec![3]);
+        assert!(!dir.join("4.jsonl.gz").exists());
+        assert_eq!(
+            read_all(&s),
+            (vec![], true),
+            "the torn segment still reads as damaged"
+        );
+        let e = entry(1, Class::Security, Timestamp::now(), None, 0);
+        s.append(Class::Security, &[&e], &env, &limits(), &hdr()).unwrap();
+        assert!(s.keys()[1].n > 4, "its number isn't used again");
+    }
+
+    #[test]
     fn writes_moving_between_locations_keep_segment_order_without_extra_segments() {
-        // edge.md §11 (keeping order), hard rule 8 (eMMC writes): an SSD at its floor leaves an
-        // empty segment open there while data_dir takes the writes; that must neither start a
-        // new data_dir segment per append nor later take records that sort before data_dir's.
+        // While an SSD at its floor sends writes to data_dir, nothing is created on the SSD,
+        // data_dir gets no new segment per append (fewer eMMC writes), and the records the SSD
+        // takes later sort after data_dir's.
         let d = tempfile::tempdir().unwrap();
         let env = FakeEnv::new(d.path());
         *env.ssd.lock().unwrap() = Some(d.path().join("ssd/spool"));
@@ -1809,18 +1873,20 @@ pub(crate) mod tests {
         for _ in 0..3 {
             add(&mut s);
         }
-        let used = |s: &Spool, loc| s.segs.iter().filter(|(k, m)| k.loc == loc && m.len > 0).count();
+        let used = |s: &Spool, loc| s.keys().iter().filter(|k| k.loc == loc).count();
         assert_eq!(
             used(&s, Loc::DataDir),
             1,
             "one data_dir segment, not one per append"
         );
         assert_eq!(used(&s, Loc::Ssd), 0);
-        assert!(s.segs.len() <= 2, "{:?}", s.keys());
-        // data_dir's segment rotates; the next one is numbered after the SSD's empty one.
+        // data_dir's segment rotates; the SSD still gets nothing.
         let first = *s.keys().iter().find(|k| k.loc == Loc::DataDir).unwrap();
         s.seal(first);
         add(&mut s);
+        assert_eq!(used(&s, Loc::DataDir), 2);
+        assert_eq!(used(&s, Loc::Ssd), 0);
+        assert!(!d.path().join("ssd").exists(), "no empty segment on the SSD");
         // The SSD has room again: its records go after data_dir's.
         *env.space.lock().unwrap() = Some(SsdSpace {
             avail: 100 << 30,
