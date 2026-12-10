@@ -757,7 +757,10 @@ impl Storage {
             SsdState::Unknown => Some("not_checked"),
             SsdState::Failing(f) => Some(f.as_str()),
             SsdState::Passing => {
-                let failure = *self.diag_failure.lock().unwrap_or_else(|p| p.into_inner());
+                let failure = *self
+                    .diag_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 failure.or_else(|| {
                     self.diag_backlog
                         .load(Relaxed)

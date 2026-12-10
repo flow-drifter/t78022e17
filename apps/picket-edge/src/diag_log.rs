@@ -229,7 +229,8 @@ const WRITER: &str = "diag-log";
 
 /// Sends the service's panics where its lines go ([`route_to`]) rather than straight to stderr,
 /// waiting up to a second for the writer to take one (the panic may end the process). Before
-/// routing, after [`flush`] and on the writer thread itself, the hook in place before runs.
+/// routing, after [`flush`], on the writer thread itself and when the writer doesn't take the
+/// panic in time, the hook in place before runs.
 pub fn install_panic_hook() {
     let earlier = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -238,7 +239,10 @@ pub fn install_panic_hook() {
             Some(Some(g)) if routed() && !on_writer => {
                 let text = picket_api::diag_relay::panic_text(info);
                 dispatch(format!("picket-edge: {text}").into_bytes());
-                barrier(g, Duration::from_secs(1));
+                // Not taken in time: the process may end first, so say it on stderr too.
+                if !barrier(g, Duration::from_secs(1)) {
+                    earlier(info);
+                }
             }
             _ => earlier(info),
         }

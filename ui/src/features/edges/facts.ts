@@ -62,12 +62,27 @@ export const conditionTone = (kind: string): "critical" | "attention" => (CRITIC
  */
 export function diagLogWords(d: EdgeStatusView["diag_log"]): { tone: "ok" | "neutral" | "attention"; text: string } | null {
   if (!d) return null;
-  const where = d.destination === "ssd" ? "On its SSD" : `In the system journal${d.reason ? `: ${label(DIAG_LOG_REASON, d.reason)}` : ""}`;
   const lost = d.lost ?? 0;
-  const loss = lost > 0 ? ` · ${lost} ${lost === 1 ? "line" : "lines"} lost since it started (the journal refused them too)` : "";
+  let text = diagLogWhere(d);
+  if (lost > 0) {
+    const lines = lost === 1 ? "line" : "lines";
+    text += ` · ${lost} ${lines} lost since it started (the journal refused them too)`;
+  }
+  return { tone: diagLogTone(d, lost), text };
+}
+
+function diagLogWhere(d: NonNullable<EdgeStatusView["diag_log"]>): string {
+  if (d.destination === "ssd") return "On its SSD";
+  if (!d.reason) return "In the system journal";
+  return `In the system journal: ${label(DIAG_LOG_REASON, d.reason)}`;
+}
+
+function diagLogTone(d: NonNullable<EdgeStatusView["diag_log"]>, lost: number): "ok" | "neutral" | "attention" {
+  if (lost > 0) return "attention";
+  if (d.destination === "ssd") return "ok";
   // An edge without an SSD keeps its diagnostics in the journal by design: nothing to attend to.
-  const tone = lost > 0 ? "attention" : d.destination === "ssd" ? "ok" : d.reason === "not_configured" ? "neutral" : "attention";
-  return { tone, text: `${where}${loss}` };
+  if (d.reason === "not_configured") return "neutral";
+  return "attention";
 }
 
 /** How an edge is connected, in words: never just a colour. */
