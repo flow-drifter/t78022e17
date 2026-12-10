@@ -175,6 +175,8 @@ pub enum SsdMountError {
     UnsupportedFilesystem(String),
     /// Mounted on the same filesystem as `data_dir`.
     SameFilesystem(String),
+    /// A mount `install` doesn't pick on its own ([`auto_ssd_mount_usable`]).
+    NotAutomatic(String),
 }
 
 impl std::fmt::Display for SsdMountError {
@@ -182,7 +184,8 @@ impl std::fmt::Display for SsdMountError {
         match self {
             SsdMountError::Unmounted(s)
             | SsdMountError::UnsupportedFilesystem(s)
-            | SsdMountError::SameFilesystem(s) => f.write_str(s),
+            | SsdMountError::SameFilesystem(s)
+            | SsdMountError::NotAutomatic(s) => f.write_str(s),
         }
     }
 }
@@ -236,6 +239,55 @@ pub fn ssd_mount_usable<'a>(
         ))),
         _ => Ok(pm),
     }
+}
+
+/// [`ssd_mount_usable`] for a drive `edge.json` doesn't name: `srv`, the resolved `/srv`, must be
+/// `/volume/<uuid>/.srv` on a mount at `/volume/<uuid>` (where UniFi OS mounts its drive), from a
+/// block device that isn't internal flash or virtual. Only a `srv` on `/` counts as unmounted; on
+/// any other mount it isn't the drive's place, and nothing may be granted there.
+pub fn auto_ssd_mount_usable<'a>(
+    mounts: &'a [Mount],
+    srv: &str,
+    data_dir: &str,
+) -> Result<&'a Mount, SsdMountError> {
+    let m = match ssd_mount_usable(mounts, srv, data_dir) {
+        Err(SsdMountError::Unmounted(why))
+            if mount_containing(mounts, srv).is_none_or(|m| m.mount_point != "/") =>
+        {
+            return Err(SsdMountError::NotAutomatic(why));
+        }
+        r => r?,
+    };
+    let volume = srv
+        .strip_suffix("/.srv")
+        .filter(|v| *v == m.mount_point && v.strip_prefix("/volume/").is_some_and(is_uuid));
+    if volume.is_none() {
+        return Err(SsdMountError::NotAutomatic(format!(
+            "/srv is {srv} on the mount {}, not .srv on a /volume/<uuid> mount",
+            m.mount_point
+        )));
+    }
+    let device = m.source.strip_prefix("/dev/").unwrap_or_default();
+    if !is_block_device_source(&m.source)
+        || ["mmcblk", "mtdblock", "loop", "zram"]
+            .iter()
+            .any(|p| device.starts_with(p))
+    {
+        return Err(SsdMountError::NotAutomatic(format!(
+            "{srv} is on {}, which is internal flash or not a drive",
+            m.source
+        )));
+    }
+    Ok(m)
+}
+
+/// 8-4-4-4-12 hex digits.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 /// `packaging/firmware.json`: the minimum UniFi OS version per target (edge-unifi.md §1).

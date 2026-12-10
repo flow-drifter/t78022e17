@@ -265,14 +265,14 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let storage = Storage::new(
         platform,
         layout.clone(),
-        local.ssd_dir.clone(),
+        local.ssd_dir.dir(platform, &layout),
         tuning.mounts.clone(),
         Arc::clone(&conditions),
         Arc::clone(&clock),
     );
     storage.tune(&tuning.storage);
-    // Without an `ssd_dir` there's nowhere to route to: lines stay on stderr, unqueued.
-    if tuning.diag_on_ssd && local.ssd_dir.is_some() {
+    // Without an SSD there's nowhere to route to: lines stay on stderr, unqueued.
+    if tuning.diag_on_ssd && storage.ssd.is_some() {
         let target: std::sync::Weak<dyn crate::diag_log::Target> =
             Arc::downgrade(&storage) as std::sync::Weak<dyn crate::diag_log::Target>;
         crate::diag_log::route_to(target);

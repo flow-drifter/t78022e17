@@ -294,6 +294,7 @@ mod tests {
         Settings {
             data_dir: "/data/picket/var".into(),
             ssd_dir: ssd.map(Into::into),
+            ssd_auto: false,
             ssd_mount: crate::platform::SsdMount::FallbackParent,
             release_keys: vec![],
             notes: vec![],

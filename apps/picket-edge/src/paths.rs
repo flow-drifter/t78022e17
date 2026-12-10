@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use picket_edge_update::platform::{Layout, Platform, SSD_ID};
 
 /// The directory whose presence marks a UniFi gateway, as picket-edge-update decides
 /// (edge-unifi.md §2 `--platform`).
@@ -52,6 +53,14 @@ impl HostPlatform {
             Self::Unifi => "unifi",
             Self::Debian => "debian",
         }
+    }
+
+    /// The install's paths, as picket-edge-update has them.
+    pub fn install_layout(self) -> Layout {
+        Layout::for_platform(match self {
+            Self::Unifi => Platform::Unifi,
+            Self::Debian => Platform::Debian,
+        })
     }
 
     /// Default `edge.json` (edge.md §2).
@@ -128,7 +137,7 @@ impl DataLayout {
         self.root.join("exit.json")
     }
     pub fn ssd_id(&self) -> PathBuf {
-        self.root.join("ssd-id")
+        self.root.join(SSD_ID)
     }
     pub fn releases_dir(&self) -> PathBuf {
         self.root.join("releases")

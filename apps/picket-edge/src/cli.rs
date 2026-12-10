@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use crate::admin::{self, CallError};
-use crate::local_config::{self, CoreUrl};
+use crate::local_config::{self, CoreUrl, SsdSetting};
 use crate::paths::{self, DataLayout, HostPlatform};
 use crate::service::{self, Options};
 use crate::tls::{self, CoreVerifier, Pin};
@@ -81,6 +81,11 @@ pub enum Cmd {
         /// now, so only for a network path already trusted. Prefer --core-key.
         #[arg(long)]
         yes: bool,
+        /// Where the edge keeps its bulky data: a folder on the SSD, `none` for no SSD, or `auto`
+        /// for the SSD that `picket-edge-update install` finds on UniFi. On its own it changes
+        /// only this. Run `picket-edge-update install` afterwards.
+        #[arg(long, value_name = "PATH|none|auto")]
+        ssd_dir: Option<String>,
     },
     /// Print this edge's key fingerprint (paste it into the core UI).
     Key {
@@ -240,11 +245,12 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
             core_key,
             name,
             yes,
+            ssd_dir,
         } => {
             // Not `stdin().lock()`: that guard would be held across setup's awaits. `Stdin` locks
             // only for each read.
             let mut input = std::io::BufReader::new(std::io::stdin());
-            setup(&common, core, core_key, name, yes, &mut input).await
+            setup(&common, core, core_key, name, yes, ssd_dir, &mut input).await
         }
         Cmd::Key { common } => key(&common),
         Cmd::Status { common, json } => status(&common, json).await,
@@ -387,15 +393,26 @@ fn key(common: &Common) -> Result<()> {
 /// `setup` (api.md §1 First-time setup). Seeing a fingerprint proves only which key answered at
 /// `--core`'s address, so the prompt says what to compare it with; `--core-key` pins one obtained
 /// elsewhere without connecting, and `--yes` trusts whoever answers (README "Enrolling an edge").
+/// `--ssd-dir` without core's address or key or a name changes only `ssd_dir`.
 pub async fn setup(
     common: &Common,
     core: Option<String>,
     core_key: Option<String>,
     name: Option<String>,
     yes: bool,
+    ssd_dir: Option<String>,
     input: &mut dyn BufRead,
 ) -> Result<()> {
-    let (_, config_path, local, layout) = layout_for(common)?;
+    let (platform, config_path, local, layout) = layout_for(common)?;
+    let ssd = ssd_dir
+        .map(|v| SsdSetting::from_flag(&v, &local, platform))
+        .transpose()?;
+    if ssd.is_some() && core.is_none() && core_key.is_none() && name.is_none() {
+        local_config::write_setup(&config_path, None, ssd.as_ref())?;
+        println!("Set ssd_dir in {}", config_path.display());
+        println!("{SSD_DIR_NEXT}");
+        return Ok(());
+    }
     service::ensure_data_dir(&layout.root)?;
     let id = match &name {
         Some(n) => identity::reissue(&layout, n)?,
@@ -443,7 +460,7 @@ pub async fn setup(
             fp
         }
     };
-    local_config::write_core_pin(&config_path, &url, &pin)?;
+    local_config::write_setup(&config_path, Some((&url, &pin)), ssd.as_ref())?;
     println!("Pinned core key {pin} in {}", config_path.display());
     println!("This edge's key: {}", id.fingerprint);
     println!(
@@ -454,8 +471,16 @@ pub async fn setup(
         // edge.json is read at start.
         println!("picket-edge is running: restart it to use the new pin.");
     }
+    if ssd.is_some() {
+        println!("{SSD_DIR_NEXT}");
+    }
     Ok(())
 }
+
+/// How a changed `ssd_dir` takes effect. `install` restarts the edge only if its unit changed.
+const SSD_DIR_NEXT: &str = "Run `picket-edge-update install` as root to prepare the SSD directory \
+     and update the units. If it doesn't say it restarted picket-edge.service, run \
+     `systemctl restart picket-edge.service`.";
 
 fn confirm(prompt: &str, input: &mut dyn BufRead) -> Result<bool> {
     print!("{prompt}");
@@ -734,7 +759,16 @@ mod tests {
             "--name",
             "ucg",
         ]);
-        assert!(matches!(c.cmd, Cmd::Setup { yes: true, .. }));
+        assert!(matches!(
+            c.cmd,
+            Cmd::Setup {
+                yes: true,
+                ssd_dir: None,
+                ..
+            }
+        ));
+        let c = Cli::parse_from(["picket-edge", "setup", "--ssd-dir", "none"]);
+        assert!(matches!(c.cmd, Cmd::Setup { ssd_dir: Some(d), .. } if d == "none"));
         let c = Cli::parse_from(["picket-edge", "allows", "revoke", "a-19"]);
         assert!(matches!(
             c.cmd,

@@ -6,7 +6,8 @@ use std::path::Path;
 
 use libfuzzer_sys::fuzz_target;
 use picket_edge_update::hostinfo::{
-    firmware_minimums, firmware_warning, parse_mountinfo, parse_usr_lib_version, ssd_mount_usable,
+    auto_ssd_mount_usable, firmware_minimums, firmware_warning, parse_mountinfo, parse_usr_lib_version,
+    ssd_mount_usable,
 };
 use picket_edge_update::platform::{Layout, Platform, check_data_dir, check_dir_setting, check_ssd_dir};
 
@@ -14,6 +15,12 @@ fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data);
     let mounts = parse_mountinfo(&text);
     let _ = ssd_mount_usable(&mounts, "/volume1", "/data/picket/var");
+    for m in &mounts {
+        let srv = format!("{}/.srv", m.mount_point);
+        if let Ok(m) = auto_ssd_mount_usable(&mounts, &srv, "/data/picket/var") {
+            assert!(m.mount_point.starts_with("/volume/") && m.source.starts_with("/dev/"));
+        }
+    }
     let _ = parse_usr_lib_version(&text);
     let _ = firmware_warning(Some(&text), &firmware_minimums());
     let layout = Layout::for_platform(Platform::Unifi);

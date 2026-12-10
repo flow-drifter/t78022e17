@@ -107,6 +107,15 @@ impl Layout {
 // `PICKET_RELEASE_PUB` / `PICKET_RELEASE_PUB_FILE`.
 include!(concat!(env!("OUT_DIR"), "/release_keys.rs"));
 
+/// `ssd_dir` in `edge.json` that turns the SSD off.
+pub const SSD_NONE: &str = "none";
+/// The SSD directory UniFi uses without an `ssd_dir`, once `install` has recorded a drive there:
+/// UniFi OS keeps `/srv` as a link to `.srv` on its drive, mounted at `/volume/<uuid>`.
+pub const AUTO_SSD_DIR: &str = "/srv/picket";
+/// The id `install` gives this gateway's drive, under `data_dir`. Without an `ssd_dir`, its
+/// presence is what makes `units` and picket-edge use [`AUTO_SSD_DIR`].
+pub const SSD_ID: &str = "ssd-id";
+
 /// The compiled-in minisign public key lines.
 pub fn default_release_keys() -> Vec<String> {
     RELEASE_KEYS.iter().map(|k| (*k).to_owned()).collect()
@@ -131,7 +140,11 @@ pub enum SsdMount {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub data_dir: String,
+    /// The SSD directory: `edge.json`'s, or [`AUTO_SSD_DIR`] with `ssd_auto`.
     pub ssd_dir: Option<String>,
+    /// `edge.json` names no `ssd_dir` on UniFi, so the drive must pass the stricter rules of
+    /// [`crate::hostinfo::auto_ssd_mount_usable`].
+    pub ssd_auto: bool,
     /// Resolved SSD mount state for `ReadWritePaths=-<path>`.
     pub ssd_mount: SsdMount,
     /// minisign public keys (base64).
@@ -145,6 +158,7 @@ impl Settings {
         Settings {
             data_dir: layout.default_data_dir.to_string(),
             ssd_dir: None,
+            ssd_auto: false,
             ssd_mount: SsdMount::FallbackParent,
             release_keys: default_release_keys(),
             notes: Vec::new(),
@@ -227,12 +241,14 @@ pub fn unmounted_ssd_mount_state(
 /// Resolves `ssd_dir`'s parent (following symlinks inside `root`) to its containing non-root SSD
 /// mount point from `mountinfo`, verifying the opened directory's mount ID matches that visible
 /// mount, its filesystem differs from `data_dir`'s, and neither the target nor the containing
-/// mount point overlaps root-owned directories or `data_dir`.
+/// mount point overlaps root-owned directories or `data_dir`. With `auto`, the mount must also
+/// pass [`crate::hostinfo::auto_ssd_mount_usable`] and hold the folder `install` made.
 pub fn resolve_ssd_mount(
     root: &Root,
     layout: &Layout,
     sys: &dyn System,
     ssd_dir: &str,
+    auto: bool,
     data_dir: &str,
 ) -> SsdMount {
     let path = Path::new(ssd_dir);
@@ -268,14 +284,20 @@ pub fn resolve_ssd_mount(
         return SsdMount::Forbidden;
     };
     let mounts = crate::hostinfo::parse_mountinfo(&text);
-    let m = match crate::hostinfo::ssd_mount_usable(&mounts, resolved_parent_s, &resolved_data) {
+    let usable = if auto {
+        crate::hostinfo::auto_ssd_mount_usable(&mounts, resolved_parent_s, &resolved_data)
+    } else {
+        crate::hostinfo::ssd_mount_usable(&mounts, resolved_parent_s, &resolved_data)
+    };
+    let m = match usable {
         Ok(m) => m,
         Err(crate::hostinfo::SsdMountError::Unmounted(_)) => {
             return unmounted_ssd_mount_state(root, layout, ssd_dir, data_dir, &resolved_data);
         }
         Err(
             crate::hostinfo::SsdMountError::UnsupportedFilesystem(_)
-            | crate::hostinfo::SsdMountError::SameFilesystem(_),
+            | crate::hostinfo::SsdMountError::SameFilesystem(_)
+            | crate::hostinfo::SsdMountError::NotAutomatic(_),
         ) => return SsdMount::Forbidden,
     };
     let Ok(parent_meta) = parent_dir.metadata() else {
@@ -309,16 +331,32 @@ pub fn resolve_ssd_mount(
             if sys.mount_id(leaf.file(), &leaf_meta, leaf.logical()) != Some(m.id) {
                 return SsdMount::Forbidden;
             }
-            if sys.owner(&leaf_meta, leaf.logical())
-                != (crate::accounts::PICKET_UID, crate::accounts::PICKET_GID)
-            {
+            // By its user alone, as `install` accepts an existing folder.
+            if sys.owner(&leaf_meta, leaf.logical()).0 != crate::accounts::PICKET_UID {
                 return SsdMount::Forbidden;
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // picket-edge can write `ssd-id` itself, but only `install` can make this folder, so without
+        // it the drive isn't one `install` prepared.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !auto => {}
         Err(_) => return SsdMount::Forbidden,
     }
     SsdMount::Resolved(m.mount_point.clone())
+}
+
+/// Whether `lstat` finds `<data_dir>/ssd-id`: `install` recorded a drive. Any entry counts, and so
+/// does any error but "not found", so a damaged file shows up as a fault and doesn't hide the
+/// drive. picket-edge decides the same way.
+fn ssd_recorded(root: &Root, data_dir: &str) -> bool {
+    match fsx::resolve_dir(root, Path::new(data_dir)) {
+        Ok(d) => ssd_recorded_in(&d),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// [`ssd_recorded`] for an open `data_dir`.
+pub fn ssd_recorded_in(data: &Dir) -> bool {
+    !matches!(data.lstat(SSD_ID), Ok(None))
 }
 
 /// Who reads the settings: the update run must survive a bad `edge.json`, and trusts its
@@ -407,7 +445,7 @@ pub fn check_ssd_dir(layout: &Layout, ssd_dir: &str, data_dir: &str) -> Result<(
 pub fn load_settings(root: &Root, layout: &Layout, sys: &dyn System, purpose: Purpose) -> Result<Settings> {
     let mut s = Settings::defaults(layout);
     let parsed = match read_edge_json(root, layout) {
-        Ok(None) => return Ok(s),
+        Ok(None) => EdgeJson::default(),
         Ok(Some(bytes)) if purpose != Purpose::Update => {
             parse_edge_json(&bytes).with_context(|| format!("{} is invalid", layout.edge_json))?
         }
@@ -427,7 +465,8 @@ pub fn load_settings(root: &Root, layout: &Layout, sys: &dyn System, purpose: Pu
             return Ok(s);
         }
     };
-    for (field, value) in [("data_dir", &parsed.data_dir), ("ssd_dir", &parsed.ssd_dir)] {
+    let ssd_dir = parsed.ssd_dir.as_ref().filter(|v| *v != SSD_NONE);
+    for (field, value) in [("data_dir", parsed.data_dir.as_ref()), ("ssd_dir", ssd_dir)] {
         if let Some(v) = value {
             if let Err(e) = check_dir_setting(field, v) {
                 if purpose != Purpose::Update {
@@ -457,7 +496,18 @@ pub fn load_settings(root: &Root, layout: &Layout, sys: &dyn System, purpose: Pu
             s.notes.push(format!("{e}; ignoring it"));
             s.ssd_dir = None;
         } else if purpose == Purpose::Units {
-            s.ssd_mount = resolve_ssd_mount(root, layout, sys, &ssd, &s.data_dir);
+            s.ssd_mount = resolve_ssd_mount(root, layout, sys, &ssd, false, &s.data_dir);
+        }
+    }
+    // An update renders no units of its own, so it needs no SSD.
+    if parsed.ssd_dir.is_none() && layout.platform == Platform::Unifi && purpose != Purpose::Update {
+        if purpose == Purpose::Install {
+            s.ssd_dir = Some(AUTO_SSD_DIR.into());
+            s.ssd_auto = true;
+        } else if ssd_recorded(root, &s.data_dir) {
+            s.ssd_dir = Some(AUTO_SSD_DIR.into());
+            s.ssd_auto = true;
+            s.ssd_mount = resolve_ssd_mount(root, layout, sys, AUTO_SSD_DIR, true, &s.data_dir);
         }
     }
     if let Some(mut keys) = parsed.release_keys {
