@@ -88,6 +88,12 @@ pub struct Content {
 
 const JSON: &[&str] = &["application/json"];
 
+/// What the guard answers a mutating request while the install is unconfirmed (`web::protect`).
+const STARTING: &str = "`starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.";
+
+/// What the guard answers a mutating request whose `X-Picket-Dataset` names another dataset.
+const DATASET_REPLACED: &str = "`dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.";
+
 /// One documented operation; [`Routes::route`] serves it.
 pub struct Op {
     method: Method,
@@ -102,11 +108,12 @@ pub struct Op {
     body: Vec<Content>,
     status: &'static str,
     status_desc: &'static str,
-    ok: Option<Content>,
+    /// The success response's media types, each with its schema (none: no body).
+    ok: Vec<Content>,
     query: Option<fn(&mut Components) -> Vec<Value>>,
     /// Error responses documented by status, each naming its `error.code`s (api.md §2 error
-    /// shape); every other error is the `default` response.
-    errors: Vec<(&'static str, &'static str)>,
+    /// shape), or `text/plain` where `plain`; every other error is the `default` response.
+    errors: Vec<(&'static str, &'static str, bool)>,
     /// Components the operation's contract names without referencing them (`MetricSeries`).
     uses: Vec<SchemaFn>,
     /// Needs no session (signing in and out; `web::protect` decides, a test compares).
@@ -133,7 +140,7 @@ impl Op {
             body: Vec::new(),
             status: "200",
             status_desc: "Success",
-            ok: None,
+            ok: Vec::new(),
             query: None,
             errors: Vec::new(),
             uses: Vec::new(),
@@ -221,13 +228,14 @@ impl Op {
 
     /// The success response: JSON with this schema.
     pub fn ok_with(mut self, schema: SchemaFn) -> Self {
-        self.ok = Some(Content { media: JSON, schema });
+        self.ok.push(Content { media: JSON, schema });
         self
     }
 
-    /// The success response: other media types.
+    /// The success response: other media types; beside JSON when both are declared (the
+    /// `Content-Type` says which was answered).
     pub fn ok_raw(mut self, media: &'static [&'static str], schema: SchemaFn) -> Self {
-        self.ok = Some(Content { media, schema });
+        self.ok.push(Content { media, schema });
         self
     }
 
@@ -246,7 +254,7 @@ impl Op {
     /// Success is `204` without a body.
     pub fn no_content(mut self) -> Self {
         self.status = "204";
-        self.ok = None;
+        self.ok.clear();
         self
     }
 
@@ -258,7 +266,14 @@ impl Op {
 
     /// Documents an error response: its status and what each of its `error.code`s means.
     pub fn err(mut self, status: &'static str, desc: &'static str) -> Self {
-        self.errors.push((status, desc));
+        self.errors.push((status, desc, false));
+        self
+    }
+
+    /// Documents an error response answered as `text/plain` rather than the JSON error shape
+    /// (a handler or extractor that answers before the API's error handling).
+    pub fn err_plain(mut self, status: &'static str, desc: &'static str) -> Self {
+        self.errors.push((status, desc, true));
         self
     }
 
@@ -298,6 +313,11 @@ impl Op {
         if self.method.mutating() {
             params.push(json!({"$ref": "#/components/parameters/UiMutationHeader"}));
         }
+        // The guard's dataset checks (`web::protect`): every mutating operation with a session.
+        let dataset = self.method.mutating() && !self.public;
+        if dataset {
+            params.push(json!({"$ref": "#/components/parameters/DatasetHeader"}));
+        }
         let mut op = json!({
             "operationId": self.id,
             "summary": self.summary,
@@ -310,18 +330,12 @@ impl Op {
             op["parameters"] = Value::Array(params);
         }
         if !self.body.is_empty() {
-            let mut media = Map::new();
-            for b in &self.body {
-                if let Value::Object(m) = content(c, b) {
-                    media.extend(m);
-                }
-            }
-            op["requestBody"] = json!({"required": true, "content": media});
+            op["requestBody"] = json!({"required": true, "content": content(c, &self.body)});
         }
         let mut responses = Map::new();
         let mut ok = json!({"description": self.status_desc});
-        if let Some(body) = &self.ok {
-            ok["content"] = content(c, body);
+        if !self.ok.is_empty() {
+            ok["content"] = content(c, &self.ok);
         }
         responses.insert(self.status.into(), ok);
         let error = c.define("Error", crate::web::error::error_schema);
@@ -346,11 +360,16 @@ impl Op {
                 json!({"$ref": "#/components/responses/Unauthenticated"}),
             );
         }
-        for (status, desc) in &self.errors {
+        let plain = json!({"text/plain": {"schema": {"type": "string"}}});
+        for (status, desc, is_plain) in &self.errors {
+            let content = if *is_plain { &plain } else { &error };
             responses.insert(
                 (*status).into(),
-                json!({"description": desc, "content": error.clone()}),
+                json!({"description": desc, "content": content.clone()}),
             );
+        }
+        if dataset {
+            dataset_answers(&mut responses);
         }
         responses.insert(
             "default".into(),
@@ -364,14 +383,38 @@ impl Op {
     }
 }
 
-fn content(c: &mut Components, body: &Content) -> Value {
-    let schema = (body.schema)(c);
-    Value::Object(
-        body.media
-            .iter()
-            .map(|m| ((*m).to_string(), json!({"schema": schema.clone()})))
-            .collect(),
-    )
+/// A body's `content`: each media type of each of `bodies`, with its schema.
+fn content(c: &mut Components, bodies: &[Content]) -> Value {
+    let mut media = Map::new();
+    for body in bodies {
+        let schema = (body.schema)(c);
+        for m in body.media {
+            media.insert((*m).to_string(), json!({"schema": schema.clone()}));
+        }
+    }
+    Value::Object(media)
+}
+
+/// Adds the guard's dataset answers (`web::protect`) to a mutating operation's responses, beside
+/// its own codes for the status when it has any.
+fn dataset_answers(responses: &mut Map<String, Value>) {
+    for (status, name, desc) in [
+        ("503", "Starting", STARTING),
+        ("409", "DatasetReplaced", DATASET_REPLACED),
+    ] {
+        match responses.get_mut(status) {
+            Some(r) => {
+                let own = r["description"].as_str().unwrap_or_default();
+                r["description"] = json!(format!("{own} {desc}"));
+            }
+            None => {
+                responses.insert(
+                    status.into(),
+                    json!({"$ref": format!("#/components/responses/{name}")}),
+                );
+            }
+        }
+    }
 }
 
 /// The UI API's routes, each with its operation: the router serves them and the document
@@ -794,10 +837,25 @@ fn document_of(routes: &Routes) -> Value {
                     "required": true,
                     "schema": {"type": "string", "const": "1"},
                 },
+                "DatasetHeader": {
+                    "name": "X-Picket-Dataset",
+                    "in": "header",
+                    "required": false,
+                    "schema": {"type": "string"},
+                    "description": "The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.",
+                },
             },
             "responses": {
                 "Unauthenticated": {
                     "description": "No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).",
+                    "content": {"application/json": {"schema": error.clone()}},
+                },
+                "Starting": {
+                    "description": STARTING,
+                    "content": {"application/json": {"schema": error.clone()}},
+                },
+                "DatasetReplaced": {
+                    "description": DATASET_REPLACED,
                     "content": {"application/json": {"schema": error}},
                 },
             },
@@ -993,6 +1051,82 @@ mod tests {
             }
         }
         assert_eq!(public, ["signIn", "signOut"]);
+    }
+
+    /// #342: every operation the guard's dataset checks cover (mutating, with a session) takes
+    /// the optional `X-Picket-Dataset` header and names `409 dataset_replaced` and `503
+    /// starting`, beside its own codes for those statuses; signing in and out and reads don't.
+    #[test]
+    fn dataset_checks_are_documented_as_the_guard_does() {
+        let d = document();
+        let header = &d["components"]["parameters"]["DatasetHeader"];
+        assert_eq!(header["name"], "X-Picket-Dataset");
+        assert!(
+            header["name"]
+                .as_str()
+                .unwrap()
+                .eq_ignore_ascii_case(crate::web::protect::DATASET_HEADER)
+        );
+        assert_eq!(header["in"], "header");
+        assert_eq!(header["required"], false);
+        let mut checked = 0;
+        for op in crate::web::api::routes().ops() {
+            let method = http_method(op.method);
+            let path = format!("{PREFIX}{}", op.path);
+            let rendered = &d["paths"][&path][op.method.key()];
+            let guarded = crate::web::protect::is_mutating(&method)
+                && !crate::web::protect::signs_in_or_out(&method, &path);
+            let headers = rendered["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["$ref"] == "#/components/parameters/DatasetHeader")
+                .count();
+            assert_eq!(headers, usize::from(guarded), "{method} {path}");
+            let r = &rendered["responses"];
+            for (status, code) in [("409", "`dataset_replaced`"), ("503", "`starting`")] {
+                let mut resp = &r[status];
+                if let Some(name) = resp["$ref"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("#/components/responses/"))
+                {
+                    resp = &d["components"]["responses"][name];
+                }
+                let desc = resp["description"].as_str().unwrap_or_default();
+                assert_eq!(desc.contains(code), guarded, "{method} {path} {status}: {desc}");
+                if guarded {
+                    assert!(resp["content"]["application/json"].is_object(), "{method} {path}");
+                }
+            }
+            checked += usize::from(guarded);
+        }
+        assert!(checked > 80, "{checked}");
+        // An operation's own codes for those statuses stay beside the guard's.
+        let put = &d["paths"]["/api/ui/v1/settings"]["put"]["responses"]["409"]["description"];
+        assert!(put.as_str().unwrap().contains("`settings_changed`"), "{put}");
+    }
+
+    /// #342: answers that aren't JSON are documented as what they are: the UI WebSocket's
+    /// handshake refusals and a feed's file export.
+    #[test]
+    fn plain_text_answers_are_documented() {
+        let d = document();
+        let events = &d["paths"]["/api/ui/v1/events"]["get"]["responses"];
+        for status in ["400", "403"] {
+            assert!(
+                events[status]["content"]["text/plain"].is_object(),
+                "{status}: {events}"
+            );
+            assert!(
+                events[status]["content"]["application/json"].is_null(),
+                "{status}: {events}"
+            );
+        }
+        let export = &d["paths"]["/api/ui/v1/feeds/{id}/export"]["get"]["responses"]["200"]["content"];
+        assert!(
+            export["application/json"].is_object() && export["text/plain"].is_object(),
+            "{export}"
+        );
     }
 
     /// #145: every operation the guard refuses without `X-Picket-UI: 1` (each mutating one,

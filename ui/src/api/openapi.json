@@ -1,6 +1,15 @@
 {
   "components": {
     "parameters": {
+      "DatasetHeader": {
+        "description": "The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.",
+        "in": "header",
+        "name": "X-Picket-Dataset",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
       "UiMutationHeader": {
         "in": "header",
         "name": "X-Picket-UI",
@@ -12,6 +21,26 @@
       }
     },
     "responses": {
+      "DatasetReplaced": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "`dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+      },
+      "Starting": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "`starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment."
+      },
       "Unauthenticated": {
         "content": {
           "application/json": {
@@ -20583,6 +20612,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -20620,7 +20652,7 @@
                 }
               }
             },
-            "description": "`conflict`: another change replaced the password after the current one was checked. Nothing changed; every session has ended with that change."
+            "description": "`conflict`: another change replaced the password after the current one was checked. Nothing changed; every session has ended with that change. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "413": {
             "content": {
@@ -20660,7 +20692,7 @@
                 }
               }
             },
-            "description": "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`."
+            "description": "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`. `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment."
           },
           "default": {
             "content": {
@@ -20729,6 +20761,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -20754,6 +20789,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -21065,6 +21106,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -21090,6 +21134,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -21133,6 +21183,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -21141,6 +21194,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -21346,6 +21405,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -21361,6 +21423,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -21677,6 +21745,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -21702,6 +21773,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -21744,6 +21821,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -21759,6 +21839,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -21841,6 +21927,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -21866,6 +21955,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -21908,6 +22003,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -21923,6 +22021,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -22473,6 +22577,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -22498,6 +22605,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -22532,6 +22645,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -22557,6 +22673,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -22599,6 +22721,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -22614,6 +22739,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -22705,6 +22836,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -22739,7 +22873,10 @@
                 }
               }
             },
-            "description": "`intent_changed`: base_revision no longer matches the client entry; read it again. Nothing changed."
+            "description": "`intent_changed`: base_revision no longer matches the client entry; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -22867,6 +23004,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -22892,6 +23032,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -23596,6 +23742,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -23621,6 +23770,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -23655,6 +23810,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -23680,6 +23838,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -23770,6 +23934,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -23795,6 +23962,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -23894,6 +24067,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -23902,6 +24078,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -23944,6 +24126,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -23969,6 +24154,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -24011,6 +24202,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -24026,6 +24220,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -24118,6 +24318,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -24152,7 +24355,10 @@
                 }
               }
             },
-            "description": "`intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed."
+            "description": "`intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -24195,6 +24401,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -24239,7 +24448,10 @@
                 }
               }
             },
-            "description": "`not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for."
+            "description": "`not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -24290,6 +24502,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -24324,7 +24539,10 @@
                 }
               }
             },
-            "description": "`revoke_list_full`: this edge already has 1,024 pending revokes; retry after acknowledgement or a logged end. `conflict`: the allow has already ended."
+            "description": "`revoke_list_full`: this edge already has 1,024 pending revokes; retry after acknowledgement or a logged end. `conflict`: the allow has already ended. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -24411,6 +24629,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -24436,6 +24657,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -24478,6 +24705,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -24523,6 +24753,12 @@
               }
             },
             "description": "No edge with this id"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -24663,6 +24899,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -24697,7 +24936,10 @@
                 }
               }
             },
-            "description": "`would_downgrade`: the edge runs a newer release than core offers and `downgrade` wasn't true; `conflict`: core offers no release, or none for the edge's architecture, or the edge's architecture isn't known yet. Nothing was requested."
+            "description": "`would_downgrade`: the edge runs a newer release than core offers and `downgrade` wasn't true; `conflict`: core offers no release, or none for the edge's architecture, or the edge's architecture isn't known yet. Nothing was requested. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -24740,18 +24982,28 @@
             },
             "description": "Switching Protocols: the connection is a WebSocket of UiEventFrame text frames"
           },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The request isn't a WebSocket upgrade (the `Connection`, `Upgrade`, `Sec-WebSocket-Version` or `Sec-WebSocket-Key` header is missing or wrong)."
+          },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
           "403": {
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "type": "string"
                 }
               }
             },
-            "description": "The Origin isn't the page's own (`https://` and the Host; `http://` with web.tls off)."
+            "description": "`forbidden: bad Origin`: the Origin isn't the page's own (`https://` and the Host; `http://` with web.tls off)."
           },
           "default": {
             "content": {
@@ -24776,6 +25028,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -24801,6 +25056,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -24911,6 +25172,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -24926,6 +25190,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -25072,6 +25342,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -25097,6 +25370,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -25131,6 +25410,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -25156,6 +25438,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -25232,6 +25520,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -25247,6 +25538,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -25338,6 +25635,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -25372,7 +25672,10 @@
                 }
               }
             },
-            "description": "`conflict`: the edit stops selecting feeds (the message names them) and delete_unselected wasn't true. Nothing changed."
+            "description": "`conflict`: the edit stops selecting feeds (the message names them) and delete_unselected wasn't true. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -25543,6 +25846,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -25558,6 +25864,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -25727,6 +26039,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -25752,6 +26067,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -25794,6 +26115,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -25819,6 +26143,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -26214,6 +26544,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -26239,6 +26572,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -26391,6 +26730,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -26445,7 +26787,10 @@
                 }
               }
             },
-            "description": "`conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. The imported file is refused. If the import already created the feed, that creation remains committed."
+            "description": "`conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. The imported file is refused. If the import already created the feed, that creation remains committed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -26488,6 +26833,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -26503,6 +26851,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -26585,6 +26939,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -26610,6 +26967,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -26824,6 +27187,12 @@
                 "schema": {
                   "$ref": "#/components/schemas/FeedExport"
                 }
+              },
+              "text/plain": {
+                "schema": {
+                  "description": "The feed's entries as a file in its format, with picket-first-seen comment lines.",
+                  "type": "string"
+                }
               }
             },
             "description": "Success"
@@ -26957,6 +27326,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -27006,7 +27378,10 @@
                 }
               }
             },
-            "description": "`conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). Nothing is stored."
+            "description": "`conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). Nothing is stored. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -27049,6 +27424,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -27093,7 +27471,10 @@
                 }
               }
             },
-            "description": "`conflict`: the feed was deleted and created again with its id, or edited into a misp-warninglist feed, else its file changed, before the lines were stored. Nothing is stored."
+            "description": "`conflict`: the feed was deleted and created again with its id, or edited into a misp-warninglist feed, else its file changed, before the lines were stored. Nothing is stored. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -27258,6 +27639,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -27312,7 +27696,10 @@
                 }
               }
             },
-            "description": "`conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored."
+            "description": "`conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -27609,6 +27996,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -27643,7 +28033,7 @@
                 }
               }
             },
-            "description": "superseded or not_waiting"
+            "description": "superseded or not_waiting `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -27654,6 +28044,9 @@
               }
             },
             "description": "not_overridable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -27705,6 +28098,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -27729,7 +28125,10 @@
                 }
               }
             },
-            "description": "busy (before the discard commits, once it no longer stands, or when it can't be confirmed), superseded or not_waiting"
+            "description": "busy (before the discard commits, once it no longer stands, or when it can't be confirmed), superseded or not_waiting `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -27907,6 +28306,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -27932,6 +28334,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -27974,6 +28382,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -27989,6 +28400,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -28071,6 +28488,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -28096,6 +28516,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -28255,6 +28681,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -28304,7 +28733,7 @@
                 }
               }
             },
-            "description": "Another upload or recovery runs (`busy`, `recovery_running`)."
+            "description": "Another upload or recovery runs (`busy`, `recovery_running`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "413": {
             "content": {
@@ -28325,6 +28754,9 @@
               }
             },
             "description": "Another media type than application/zstd or application/octet-stream."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "507": {
             "content": {
@@ -28403,6 +28835,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -28428,6 +28863,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -28517,6 +28958,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -28542,6 +28986,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -28584,6 +29034,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -28599,6 +29052,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -28681,6 +29140,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -28706,6 +29168,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -29149,6 +29617,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -29174,6 +29645,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -29216,6 +29693,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -29241,6 +29721,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -29330,6 +29816,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -29355,6 +29844,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -29397,6 +29892,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -29412,6 +29910,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -29503,6 +30007,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -29528,6 +30035,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -29570,6 +30083,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -29595,6 +30111,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -29725,6 +30247,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -29750,6 +30275,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -29926,6 +30457,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -29951,6 +30485,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -29993,6 +30533,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -30008,6 +30551,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -30090,6 +30639,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -30115,6 +30667,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -30184,6 +30742,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -30238,7 +30799,7 @@
                 }
               }
             },
-            "description": "policy_not_ready: no published edge configuration"
+            "description": "policy_not_ready: no published edge configuration `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "410": {
             "content": {
@@ -30259,6 +30820,9 @@
               }
             },
             "description": "invalid: request fields or proposed configuration failed validation"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -30293,6 +30857,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -30318,6 +30885,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -30408,6 +30981,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -30433,6 +31009,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -30475,6 +31057,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -30490,6 +31075,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -30582,6 +31173,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -30616,7 +31210,10 @@
                 }
               }
             },
-            "description": "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed."
+            "description": "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -30890,6 +31487,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -30915,6 +31515,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -30957,6 +31563,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -30972,6 +31581,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -31054,6 +31669,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -31079,6 +31697,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -31527,6 +32151,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -31535,6 +32162,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -31575,6 +32208,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -31600,6 +32236,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -31890,6 +32532,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -31924,7 +32569,7 @@
                 }
               }
             },
-            "description": "Refused, by `error.code`: `settings_changed`: base_version is no longer the settings' version (another write changed them since they were read): load GET settings again and make the change on the current values. A LAN CA rotation was refused: `lanca_root_changed`: lanca.rotate_from no longer names the current root (another change replaced it): reload GET settings and decide again. What listeners serve never holds a rotation up (lanca.listeners shows it). Nothing changed."
+            "description": "Refused, by `error.code`: `settings_changed`: base_version is no longer the settings' version (another write changed them since they were read): load GET settings again and make the change on the current values. A LAN CA rotation was refused: `lanca_root_changed`: lanca.rotate_from no longer names the current root (another change replaced it): reload GET settings and decide again. What listeners serve never holds a rotation up (lanca.listeners shows it). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -31944,7 +32589,7 @@
                 }
               }
             },
-            "description": "`unavailable`: core's wall clock isn't synchronised, so no new LAN CA root is made (lanca.clock_synced). Nothing changed."
+            "description": "`unavailable`: core's wall clock isn't synchronised, so no new LAN CA root is made (lanca.clock_synced). Nothing changed. `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment."
           },
           "default": {
             "content": {
@@ -32034,6 +32679,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -32059,6 +32707,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -32101,6 +32755,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -32116,6 +32773,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -32198,6 +32861,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -32223,6 +32889,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -32662,6 +33334,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -32687,6 +33362,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -32729,6 +33410,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -32744,6 +33428,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -32826,6 +33516,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -32851,6 +33544,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -32885,6 +33584,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -32910,6 +33612,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -32944,6 +33652,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -32969,6 +33680,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -33095,6 +33812,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -33120,6 +33840,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -33162,6 +33888,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -33177,6 +33906,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -33259,6 +33994,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -33284,6 +34022,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -33454,6 +34198,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -33479,6 +34226,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -33521,6 +34274,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "responses": {
@@ -33536,6 +34292,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {
@@ -33618,6 +34380,9 @@
           },
           {
             "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
           }
         ],
         "requestBody": {
@@ -33643,6 +34408,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
           },
           "default": {
             "content": {

@@ -1392,7 +1392,8 @@ pub fn routes() -> Routes {
                 "feeds",
             )
             .query::<ExportQuery>()
-            .ok_with(feed_export_schema),
+            .ok_with(feed_export_schema)
+            .ok_raw(&["text/plain"], file_export_schema),
             export,
         )
         .route(
@@ -1541,6 +1542,15 @@ fn feed_export_schema(c: &mut Components) -> Value {
                 }}}
             }
         })
+    })
+}
+
+/// What `GET feeds/{id}/export?as=file` streams for a feed whose format is a text list
+/// (`text/plain; charset=utf-8`; a MISP warninglist's is JSON).
+fn file_export_schema(_: &mut Components) -> Value {
+    serde_json::json!({
+        "type": "string",
+        "description": "The feed's entries as a file in its format, with picket-first-seen comment lines."
     })
 }
 
