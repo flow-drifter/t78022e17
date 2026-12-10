@@ -1358,6 +1358,7 @@ mod tooltip_tests {
             "/logs" => crate::logs::query::MAX_LIMIT,
             "/dnssec/queue" | "/dnssec/results" => crate::dnssec::api::MAX_LIST,
             "/devices" => crate::logs::api::DEVICES_MAX,
+            "/diagnostics/core" => crate::diag::PAGE_RECORDS,
             _ => crate::web::api::MAX_LIMIT,
         }
     }
