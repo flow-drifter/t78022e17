@@ -313,30 +313,27 @@ async fn retry_answer_after_rollback(lose_sync: bool) {
         json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
         by_name(),
     ).await;
-    let retry =
-        s.c.state
-            .analysis
-            .pause_at(picket_core::logs::analysis::FailPoint::LookupCommitRetry);
-    s.c.state
-        .db
-        .write(|c| {
-            c.execute_batch(
-                "CREATE TEMP TRIGGER refuse_reconciliation BEFORE DELETE ON lookup_queue
-            BEGIN SELECT RAISE(ABORT, 'transient write failure'); END",
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
+    let refused = tokio_util::sync::CancellationToken::new();
+    let signal = refused.clone();
+    common::on_write(
+        &s.c.state.db,
+        "CREATE TEMP TRIGGER refuse_reconciliation BEFORE DELETE ON lookup_queue
+         BEGIN SELECT happened(); SELECT RAISE(ABORT, 'transient write failure'); END",
+        move || signal.cancel(),
+    )
+    .await;
     let mut query = s.query("once.example.org");
     query["ts"] = json!(ts_at(Timestamp::now() - jiff::SignedDuration::from_secs(3)));
     let mut receipt = Box::pin(s.observe(query).await.pop().unwrap().wait());
-    tokio::time::timeout(Duration::from_secs(10), retry.reached.notified())
+    tokio::time::timeout(Duration::from_secs(10), refused.cancelled())
         .await
-        .expect("the writer reached the rollback retry checkpoint");
+        .expect("the answer's first commit was refused");
     assert!(futures_util::poll!(&mut receipt).is_pending());
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 0);
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 1);
+    if lose_sync {
+        s.c.state.clock.pin(false);
+    }
     s.c.state
         .db
         .write(|c| {
@@ -345,29 +342,22 @@ async fn retry_answer_after_rollback(lose_sync: bool) {
         })
         .await
         .unwrap();
-    let discarded = lose_sync.then(|| {
-        s.c.state.clock.pin(false);
-        s.c.state
-            .analysis
-            .pause_at(picket_core::logs::analysis::FailPoint::LookupDiscarded)
-    });
-    retry.resume.notify_one();
-    if let Some(discarded) = discarded {
-        tokio::time::timeout(Duration::from_secs(10), discarded.reached.notified())
-            .await
-            .expect("the retry discarded its answer");
+    if lose_sync {
+        common::wait::poll(
+            "the retry discards its answer and gives its call back",
+            || async {
+                q::<i64>(
+                    &s.c,
+                    "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'",
+                )
+                .await
+                    == 0
+            },
+        )
+        .await;
         assert!(futures_util::poll!(&mut receipt).is_pending());
         assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 0);
-        assert_eq!(
-            q::<i64>(
-                &s.c,
-                "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
-            )
-            .await,
-            0
-        );
         s.c.state.clock.pin(true);
-        discarded.resume.notify_one();
     }
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(10), receipt)
@@ -391,37 +381,37 @@ async fn retry_answer_after_rollback(lose_sync: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rolled_back_refund_releases_quota_before_the_next_call() {
-    use picket_core::logs::analysis::FailPoint;
     let s = Setup::new(
         http_json(json!({"recheck": {"enabled": true, "after": ["1s"], "jitter": "0s", "max_per_day": 1}})),
         json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
         by_name(),
     ).await;
-    let reserved = s.c.state.analysis.pause_at(FailPoint::LookupReserved);
-    let retry = s.c.state.analysis.pause_at(FailPoint::LookupCommitRetry);
+    // The clock loses its synchronisation as the call's share of the day is reserved, and the
+    // share can't be given back at first.
+    let refused = tokio_util::sync::CancellationToken::new();
+    let (signal, clock) = (refused.clone(), s.c.state.clock.clone());
+    common::on_write(
+        &s.c.state.db,
+        "CREATE TEMP TRIGGER reserved AFTER INSERT ON lookup_recheck_days BEGIN SELECT happened(); END;
+         CREATE TEMP TRIGGER refuse_refund BEFORE UPDATE ON lookup_recheck_days
+         WHEN NEW.count < OLD.count
+         BEGIN SELECT happened(); SELECT RAISE(ABORT, 'transient refund failure'); END",
+        move || {
+            if clock.synced() {
+                clock.pin(false);
+            } else {
+                signal.cancel();
+            }
+        },
+    )
+    .await;
     let mut query = s.query("refunded.example.org");
     query["ts"] = json!(ts_at(Timestamp::now() - jiff::SignedDuration::from_secs(3)));
     let receipt = s.observe(query).await.pop().unwrap();
     let timeout = Duration::from_secs(10);
-    tokio::time::timeout(timeout, reserved.reached.notified())
+    tokio::time::timeout(timeout, refused.cancelled())
         .await
-        .expect("quota was reserved");
-    s.c.state.clock.pin(false);
-    s.c.state
-        .db
-        .write(|c| {
-            c.execute_batch(
-                "CREATE TEMP TRIGGER refuse_refund BEFORE UPDATE ON lookup_recheck_days
-            WHEN NEW.count < OLD.count BEGIN SELECT RAISE(ABORT, 'transient refund failure'); END",
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    reserved.resume.notify_one();
-    tokio::time::timeout(timeout, retry.reached.notified())
-        .await
-        .expect("the refund rolled back");
+        .expect("the refund was refused");
     assert_eq!(s.module.calls(), 0);
     assert_eq!(
         q::<i64>(
@@ -434,13 +424,12 @@ async fn a_rolled_back_refund_releases_quota_before_the_next_call() {
     s.c.state
         .db
         .write(|c| {
-            c.execute_batch("DROP TRIGGER refuse_refund")?;
+            c.execute_batch("DROP TRIGGER refuse_refund; DROP TRIGGER reserved")?;
             Ok::<_, anyhow::Error>(())
         })
         .await
         .unwrap();
     s.c.state.clock.pin(true);
-    retry.resume.notify_one();
     assert_eq!(
         tokio::time::timeout(timeout, receipt.wait())
             .await

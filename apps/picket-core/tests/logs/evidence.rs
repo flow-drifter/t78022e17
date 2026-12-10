@@ -13,7 +13,6 @@ use common::bundles::get;
 use common::logs::{Setup, answer_record, answer_wire};
 use jiff::Timestamp;
 use picket_core::alerts::{Changes, RaiseSpec, Severity};
-use picket_core::logs::analysis::FailPoint;
 use picket_core::logs::evidence::{self, Capture, EvidenceRule};
 use picket_core::logs::partition::{LogStore, hour_key, hour_start};
 use picket_core::logs::record::{self, Rec};
@@ -223,7 +222,6 @@ async fn an_interrupted_backfill_resumes_and_counts_once() {
     s.post(lines).await;
     analysed(&s, older, records(&s, older).last().unwrap().rowid).await;
     analysed(&s, newer, records(&s, newer).last().unwrap().rowid).await;
-    let worker = s.c.state.analysis.pause_at(FailPoint::BeforeBackgroundBackfill);
     let id = raise(
         &s,
         "category_blocked:tablet:bad.example",
@@ -234,11 +232,7 @@ async fn an_interrupted_backfill_resumes_and_counts_once() {
     )
     .await
     .unwrap();
-    evidence::wake_backfills(&s.c.state);
-    tokio::time::timeout(std::time::Duration::from_secs(30), worker.reached.notified())
-        .await
-        .expect("the evidence worker should find the pending backfill before its first step");
-    // The worker has found the rule but has not started a step.
+    // Nothing has woken the backfill worker yet, so no step ran.
     let todo: String = s
         .scalar_core(&format!(
             "SELECT backfill_json FROM alert_evidence_rules WHERE alert_id = {id}"
@@ -274,8 +268,17 @@ async fn an_interrupted_backfill_resumes_and_counts_once() {
         .collect();
     assert_eq!(later.len(), 12);
     live(&s, None, later).await;
-    // The restart: the backfill resumes with the newer partition and finishes once.
-    backfill(&s, id).await;
+    // The restart: the worker, woken, resumes the backfill with the newer partition and finishes it
+    // once.
+    evidence::wake_backfills(&s.c.state);
+    common::wait::poll("the worker finishes the backfill", || async {
+        s.scalar_core::<Option<String>>(&format!(
+            "SELECT backfill_json FROM alert_evidence_rules WHERE alert_id = {id}"
+        ))
+        .await
+        .is_none()
+    })
+    .await;
     backfill(&s, id).await;
     let ev = evidence_of(&s, id).await;
     assert_eq!(ev["counts"]["client"]["tablet"], 8 + 8 + 12, "{ev}");
@@ -289,7 +292,6 @@ async fn an_interrupted_backfill_resumes_and_counts_once() {
         "{ev}"
     );
     assert_eq!(qnames(&ev).len(), 10);
-    worker.resume.notify_one();
 }
 
 /// N7: every insert is charged when it is made, and a start (a fresh budget) recounts what is

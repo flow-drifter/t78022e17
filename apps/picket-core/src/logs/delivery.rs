@@ -34,24 +34,14 @@ struct Batch {
     metrics_db: crate::db::Db,
 }
 
-enum Job {
-    Store(Batch),
-    #[cfg(feature = "testkit")]
-    Drain(tokio::sync::oneshot::Sender<()>),
-}
-
-pub(super) struct Deliveries(mpsc::Sender<Job>);
+pub(super) struct Deliveries(mpsc::Sender<Batch>);
 
 impl Deliveries {
     pub(super) fn start(writer: LogWriter) -> Self {
-        let (tx, mut rx) = mpsc::channel(QUEUE);
+        let (tx, mut rx) = mpsc::channel::<Batch>(QUEUE);
         tokio::spawn(async move {
-            while let Some(job) = rx.recv().await {
-                match job {
-                    Job::Store(batch) => batch.store(&writer).await,
-                    #[cfg(feature = "testkit")]
-                    Job::Drain(done) => drop(done.send(())),
-                }
+            while let Some(batch) = rx.recv().await {
+                batch.store(&writer).await;
             }
         });
         Self(tx)
@@ -66,7 +56,7 @@ impl Deliveries {
             return hours.values().map(Vec::len).sum();
         };
         let dropped = limit_hours(&mut hours);
-        slot.send(Job::Store(Batch {
+        slot.send(Batch {
             auth: Arc::new(Authority {
                 core: state.db.clone(),
                 edge: edge.to_owned(),
@@ -75,18 +65,8 @@ impl Deliveries {
             hours,
             metrics: state.metrics.clone(),
             metrics_db: state.metrics_db.clone(),
-        }));
+        });
         dropped
-    }
-
-    #[cfg(feature = "testkit")]
-    pub(super) async fn drain(&self) -> anyhow::Result<()> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.0
-            .send(Job::Drain(tx))
-            .await
-            .map_err(|_| anyhow::anyhow!("delivery worker stopped"))?;
-        Ok(rx.await?)
     }
 }
 

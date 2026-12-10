@@ -747,9 +747,9 @@ async fn every_series_is_exported_with_its_type_and_labels() {
     last["host"]["cpu_total_ticks"] = json!(2_000);
     send(&mut ws, json!({"type": "heartbeat", "data": last})).await;
     // The log-analysis loop's first turn (at start, or woken by the bundle's version) writes
-    // `evidence_bytes` from its budget check; later turns don't within the test. Once a turn has
-    // run and the loop waits, the value recorded below is the one scraped.
-    c.state.analysis.idle_after(0).await;
+    // `evidence_bytes` from its budget check. Once the loop is parked, the value recorded below is
+    // the one scraped.
+    common::wait::park_analysis(&c).await;
     // One value of every core series, recorded as core records it (core.md §10).
     let (st, db) = (&c.state, &c.state.metrics_db);
     let now = Timestamp::now().as_millisecond();

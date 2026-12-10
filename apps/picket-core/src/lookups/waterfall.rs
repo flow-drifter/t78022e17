@@ -323,8 +323,6 @@ impl Writer {
     fn start(state: &crate::state::AppState) -> Self {
         let (sender, mut jobs) = tokio::sync::mpsc::channel::<Observation>(super::queue::MAX_DISPATCHED);
         let db = state.db.clone();
-        #[cfg(feature = "testkit")]
-        let analysis = state.analysis.clone();
         let shutdown = state.shutdown.clone();
         tokio::spawn(async move {
             while let Some(mut job) = jobs.recv().await {
@@ -337,15 +335,6 @@ impl Writer {
                     && batch.published.wait_for(|ready| *ready).await.is_err()
                 {
                     continue;
-                }
-                #[cfg(feature = "testkit")]
-                {
-                    use crate::logs::analysis::FailPoint;
-                    let point = match &job {
-                        Observation::Admissions(_) => FailPoint::LookupAdmissionTiming,
-                        Observation::Terminal(_) => FailPoint::LookupTerminalTiming,
-                    };
-                    analysis.paused_at(point).await;
                 }
                 let shutdown = shutdown.clone();
                 let result = db

@@ -261,6 +261,30 @@ pub async fn start_core_at(patch: Option<serde_json::Value>, time: &picket_core:
     .await
 }
 
+/// Adds `trigger`, whose body runs `happened()`, to `db`: calls `on` as a write sets it off, on the
+/// writer's thread. `db` keeps `on` until it closes, so `on` must not hold `db`.
+pub async fn on_write(
+    db: &picket_core::db::Db,
+    trigger: &'static str,
+    on: impl Fn() + Send + Sync + 'static,
+) {
+    db.write(move |db| {
+        db.create_scalar_function(
+            "happened",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                on();
+                Ok(0)
+            },
+        )?;
+        db.execute_batch(trigger)?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
 /// Holds core.db's writer with a task of its own (once this returns, it holds it) until `go` is
 /// sent, 30 s at most: what is queued behind it waits. Queued when first polled.
 pub async fn hold_writer(

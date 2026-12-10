@@ -726,6 +726,29 @@ fn delivery_batch(at: Timestamp) -> Vec<Value> {
     vec![q, delivery]
 }
 
+/// Waits until the deliveries core accepted so far are dealt with: it takes them in order, so
+/// another edge's, accepted after them, is stored only then. Stores one query of that edge.
+async fn deliveries_done(c: &common::Core) {
+    let edge = FakeEdge::registered(c, "edge-fence").await;
+    let at = Timestamp::now() - jiff::SignedDuration::from_mins(2);
+    let lines = delivery_batch(at);
+    assert_eq!(edge.post_logs(&lines[..1]).await.status(), 200);
+    let p = picket_core::logs::LogStore::new(&c.state.data_dir)
+        .open(&picket_core::logs::partition::hour_start(&at), false)
+        .unwrap()
+        .unwrap();
+    // Core drops a delivery timing rather than wait for a busy core.db: sent until it is kept.
+    common::wait::poll("a later delivery", || async {
+        assert_eq!(edge.post_logs(&lines[1..]).await.status(), 200);
+        p.conn
+            .prepare("SELECT 1 FROM events WHERE edge_id=?1 AND json_type(trace_json,'$.delivery')='object'")
+            .unwrap()
+            .exists([&edge.id])
+            .unwrap()
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn delivery_batches_bound_historical_partition_work() {
     let c = common::start_core(plain()).await;
@@ -747,8 +770,8 @@ async fn delivery_batches_bound_historical_partition_work() {
         .unwrap();
     assert_eq!(report.ack.seq, 8);
     assert_eq!(report.dropped.get("store_failed"), Some(&3));
-    c.state.logs.drain_deliveries().await.unwrap();
-    assert_eq!(stored_queries(&c).await, 0);
+    deliveries_done(&c).await;
+    assert_eq!(stored_queries(&c).await, 1, "only the fence's own");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -774,8 +797,7 @@ async fn delivery_update_failure_acks_the_mixed_batch_and_admits_the_next_event(
         .unwrap();
     assert_eq!(report.ack.seq, 2);
     assert_eq!(report.stored, 1);
-    c.state.logs.drain_deliveries().await.unwrap();
-    assert!(
+    common::wait::poll("the delivery counted as dropped", || async {
         c.state
             .metrics
             .counters
@@ -786,7 +808,8 @@ async fn delivery_update_failure_acks_the_mixed_batch_and_admits_the_next_event(
                     && labels.get("reason").is_some_and(|s| s == "store_failed")
                     && *count == 1.0
             })
-    );
+    })
+    .await;
     let late = json!({
         "t": "event", "ts": ts(at), "boot": "delivery-boot", "seq": 3, "kind": "panic", "task": "test"
     });
@@ -842,7 +865,7 @@ async fn key_replacement_before_delivery_commit_leaves_the_trace_untouched() {
         .unwrap();
     resume.send(()).unwrap();
     hold.await.unwrap();
-    c.state.logs.drain_deliveries().await.unwrap();
+    deliveries_done(&c).await;
     assert_eq!(edge.post_logs(&lines[1..]).await.status(), 403);
     let store = picket_core::logs::LogStore::new(&c.state.data_dir);
     let p = store

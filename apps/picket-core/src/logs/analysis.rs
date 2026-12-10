@@ -105,8 +105,7 @@ enum Work {
 /// A record (its partition's hour, its rowid) and one of its works.
 type Attempt = (Timestamp, i64, Work);
 
-/// A point where tests stop a pass as a crash would ([`Analysis::fail_at`]), or hold it
-/// ([`Analysis::pause_at`]).
+/// A point where tests stop a pass as a crash would ([`Analysis::fail_at`]).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FailPoint {
@@ -118,34 +117,6 @@ pub enum FailPoint {
     RetroBeforeEffects,
     /// Inside the metrics flush, after `metrics.db` committed and before the outbox rows go.
     OutboxAfterMetrics,
-    /// Inside the metrics flush, after the outbox rows were read, before `metrics.db` is written.
-    OutboxAfterRead,
-    /// After the daily quota reservation and before the last pre-call gates.
-    #[cfg(feature = "testkit")]
-    LookupReserved,
-    /// After an unsynchronised verdict and its quota refund have been reconciled.
-    #[cfg(feature = "testkit")]
-    LookupDiscarded,
-    /// After lookup storage rolled back, while its claim waits to retry.
-    #[cfg(feature = "testkit")]
-    LookupCommitRetry,
-    /// Before storing optional links from retained queries to lookup admissions.
-    #[cfg(feature = "testkit")]
-    LookupAdmissionTiming,
-    /// Before storing the optional terminal observation for a completed lookup.
-    #[cfg(feature = "testkit")]
-    LookupTerminalTiming,
-    /// Before the evidence worker submits a pending rule's next backfill step.
-    #[cfg(feature = "testkit")]
-    BeforeBackgroundBackfill,
-}
-
-/// Tests: a held pass ([`Analysis::pause_at`]) signals `reached` and waits for `resume`.
-#[doc(hidden)]
-#[derive(Default)]
-pub struct Pause {
-    pub reached: tokio::sync::Notify,
-    pub resume: tokio::sync::Notify,
 }
 
 /// The analysis state shared by the loop, the API and other modules.
@@ -171,8 +142,6 @@ pub struct Analysis {
     analysed: AtomicU64,
     /// Turns of the analysis loop since start (tests: an idle core waits, README §2 Bounded).
     turns: AtomicU64,
-    #[cfg(feature = "testkit")]
-    idle_after: tokio::sync::watch::Sender<u64>,
     /// Turned off by tests that drive batches themselves.
     paused: std::sync::atomic::AtomicBool,
     /// Failed attempts per record and work.
@@ -185,7 +154,6 @@ pub struct Analysis {
     /// Retro-match's compiled view of the run in progress (see [`super::retro`]).
     pub(crate) retro_run: Mutex<Option<Arc<super::retro::RunMatcher>>>,
     fail: Mutex<Option<FailPoint>>,
-    pauses: Mutex<HashMap<FailPoint, Arc<Pause>>>,
     /// Tests: records with this query name fail their analysis.
     poison: Mutex<Option<String>>,
     /// Tests: retro-match's step sizes (records, values) in place of its defaults.
@@ -231,15 +199,12 @@ impl Default for Analysis {
             backlog: AtomicU64::new(0),
             analysed: AtomicU64::new(0),
             turns: AtomicU64::new(0),
-            #[cfg(feature = "testkit")]
-            idle_after: tokio::sync::watch::Sender::new(0),
             paused: std::sync::atomic::AtomicBool::new(false),
             attempts: Mutex::new(HashMap::new()),
             backoff: Backoff::default(),
             trial_backoff: Backoff::default(),
             retro_run: Mutex::new(None),
             fail: Mutex::new(None),
-            pauses: Mutex::new(HashMap::new()),
             poison: Mutex::new(None),
             retro_steps: Mutex::new(None),
             retro_work: Mutex::new(None),
@@ -313,18 +278,6 @@ impl Analysis {
         self.turns.load(Ordering::SeqCst)
     }
 
-    /// Returns once the scheduler has actually polled its next wake and found it pending.
-    #[cfg(feature = "testkit")]
-    pub async fn idle_after(&self, previous: u64) -> u64 {
-        let mut idle = self.idle_after.subscribe();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "watch sender lives for self; wait exits on drop"
-        )]
-        let _ = idle.wait_for(|n| *n > previous).await;
-        *idle.borrow()
-    }
-
     pub(crate) fn scan_counts(&self, retro: bool) -> crate::queues::report::Counts {
         let mut counts =
             self.scan_counts.lock().unwrap_or_else(|e| e.into_inner())[usize::from(retro)].clone();
@@ -357,25 +310,6 @@ impl Analysis {
     pub fn fail_at(&self, point: FailPoint) {
         if let Ok(mut f) = self.fail.lock() {
             *f = Some(point);
-        }
-    }
-
-    /// Tests: the next pass that reaches `point` waits there until the test resumes it.
-    #[doc(hidden)]
-    pub fn pause_at(&self, point: FailPoint) -> Arc<Pause> {
-        let p = Arc::new(Pause::default());
-        if let Ok(mut m) = self.pauses.lock() {
-            m.insert(point, p.clone());
-        }
-        p
-    }
-
-    /// Waits at `point` when a test holds it (once).
-    pub(crate) async fn paused_at(&self, point: FailPoint) {
-        let p = self.pauses.lock().ok().and_then(|mut m| m.remove(&point));
-        if let Some(p) = p {
-            p.reached.notify_one();
-            p.resume.notified().await;
         }
     }
 
@@ -698,42 +632,25 @@ pub fn start(state: &SharedState) {
         // a feed run or the tick.
         let mut again = false;
         loop {
-            let retro_due = {
-                let next = async {
-                    loop {
-                        tokio::select! {
-                            _ = st.shutdown.cancelled() => return None,
-                            () = std::future::ready(()), if again => return Some(false),
-                            r = stored.changed() => {
-                                if r.is_ok() { an.queue(stored.borrow_and_update().clone()); }
-                                return Some(false);
-                            }
-                            () = an.wake.notified() => return Some(false),
-                            ev = feed_runs.recv() => match ev {
-                                Ok(e) if e.kind == "feed_run" || e.kind == "bundle_version" => return Some(true),
-                                Ok(_) => {}
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Some(true),
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                    feed_runs = st.events.subscribe();
-                                }
-                            },
-                            () = st.clock.sleep_until(st.clock.instant() + TICK) => return Some(false),
+            let retro_due = loop {
+                tokio::select! {
+                    _ = st.shutdown.cancelled() => return,
+                    () = std::future::ready(()), if again => break false,
+                    r = stored.changed() => {
+                        if r.is_ok() { an.queue(stored.borrow_and_update().clone()); }
+                        break false;
+                    }
+                    () = an.wake.notified() => break false,
+                    ev = feed_runs.recv() => match ev {
+                        Ok(e) if e.kind == "feed_run" || e.kind == "bundle_version" => break true,
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break true,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            feed_runs = st.events.subscribe();
                         }
-                    }
-                };
-                tokio::pin!(next);
-                #[cfg(feature = "testkit")]
-                let wake = match futures_util::poll!(&mut next) {
-                    std::task::Poll::Ready(result) => result,
-                    std::task::Poll::Pending => {
-                        an.idle_after.send_replace(an.turns());
-                        next.await
-                    }
-                };
-                #[cfg(not(feature = "testkit"))]
-                let wake = next.await;
-                let Some(retro_due) = wake else { return };
-                retro_due
+                    },
+                    () = st.clock.sleep_until(st.clock.instant() + TICK) => break false,
+                }
             };
             an.turns.fetch_add(1, Ordering::SeqCst);
             if an.paused.load(Ordering::SeqCst) {

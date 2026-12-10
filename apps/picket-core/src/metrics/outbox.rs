@@ -175,10 +175,6 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
             return Ok(moved);
         };
         let n = rows.len();
-        state
-            .analysis
-            .paused_at(crate::logs::analysis::FailPoint::OutboxAfterRead)
-            .await;
         let cache = state.metrics.series.clone();
         let applied = state
             .metrics_db
