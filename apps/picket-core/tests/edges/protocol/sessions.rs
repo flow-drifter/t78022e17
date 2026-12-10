@@ -89,6 +89,14 @@ async fn session_flow_changed_after_an_edit_and_one_session_per_edge() {
     assert!(closed(&mut ws2).await, "a deleted edge's session closes");
 }
 
+/// The hello sent on `ws` gets no `welcome`: core closes the session for its key (1008).
+async fn no_welcome_for_the_key(ws: &mut common::edge::Ws) {
+    let e = recv_type(ws, "welcome")
+        .await
+        .expect_err("no welcome for this key");
+    assert_eq!(e.close_code(), Some(1008), "closed for the key: {e:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_change_or_a_deletion_ends_waiting_and_open_sessions() {
     // api.md §1 Key change (A1): the old key stops working at once, for a session already up and
@@ -110,7 +118,7 @@ async fn a_key_change_or_a_deletion_ends_waiting_and_open_sessions() {
     h["conditions"] =
         json!([{"kind": "memory_low", "since": ts(Timestamp::now() - jiff::SignedDuration::from_hours(1))}]);
     send(&mut waiting, json!({"type": "hello", "data": h})).await;
-    assert!(common::edge::recv_type(&mut waiting, "welcome").await.is_none());
+    no_welcome_for_the_key(&mut waiting).await;
     assert_ne!(
         c.state.edges.hub.live(&a.id).hello.map(|h| h.boot).as_deref(),
         Some("b2")
@@ -145,7 +153,7 @@ async fn a_key_change_or_a_deletion_ends_waiting_and_open_sessions() {
         .unwrap();
     assert!(closed(&mut open_d).await);
     send(&mut waiting_d, json!({"type": "hello", "data": hello("d2")})).await;
-    assert!(common::edge::recv_type(&mut waiting_d, "welcome").await.is_none());
+    no_welcome_for_the_key(&mut waiting_d).await;
     let d2: Option<i64> = q1(
         &c,
         "SELECT 1 FROM edge_boots WHERE edge_id = ?1 AND boot = 'd2'",
@@ -232,8 +240,9 @@ async fn session_messages_are_stored_at_a_capped_rate() {
     for i in 0..15 {
         let mut ws = a.connect().await;
         send(&mut ws, json!({"type": "hello", "data": hello(&format!("r{i}"))})).await;
-        if common::edge::recv_type(&mut ws, "welcome").await.is_some() {
-            welcomed += 1;
+        match recv_type(&mut ws, "welcome").await {
+            Ok(_) => welcomed += 1,
+            Err(e) => assert_eq!(e.close_code(), Some(1013), "r{i}: refused for the rate: {e:?}"),
         }
     }
     let burst = picket_core::edges::hub::HELLO_BURST as i64;
@@ -263,15 +272,14 @@ async fn hellos_from_a_replaced_key_spend_none_of_the_edges_tokens() {
     replace_key(&c, &a.id, &new.fingerprint).await;
     for (i, ws) in waiting.iter_mut().enumerate() {
         send(ws, json!({"type": "hello", "data": hello(&format!("old{i}"))})).await;
-        assert!(common::edge::recv_type(ws, "welcome").await.is_none());
+        no_welcome_for_the_key(ws).await;
     }
     drop(waiting);
     let mut ws = new.connect().await;
     send(&mut ws, json!({"type": "hello", "data": hello("b1")})).await;
-    assert!(
-        common::edge::recv_type(&mut ws, "welcome").await.is_some(),
-        "the new key gets its session"
-    );
+    recv_type(&mut ws, "welcome")
+        .await
+        .expect("the new key gets its session");
 }
 
 /// Sends a hello on each of `edge`'s waiting sessions at once; each is closed for its key (1008),
@@ -320,10 +328,9 @@ async fn a_key_change_takes_effect_with_its_commit() {
     assert_eq!(hub.hellos_refused(), 0, "refused for the key, never for the rate");
     let mut ws = new.connect().await;
     send(&mut ws, json!({"type": "hello", "data": hello("b1")})).await;
-    assert!(
-        common::edge::recv_type(&mut ws, "welcome").await.is_some(),
-        "the new key gets its session"
-    );
+    recv_type(&mut ws, "welcome")
+        .await
+        .expect("the new key gets its session");
 
     let d = FakeEdge::registered(&c, "edge-d").await;
     let mut waiting = Vec::new();
@@ -382,10 +389,9 @@ async fn a_stale_registry_asks_the_database() {
     for (edge, boot) in [(&new, "n1"), (&b, "b1")] {
         let mut ws = edge.connect().await;
         send(&mut ws, json!({"type": "hello", "data": hello(boot)})).await;
-        assert!(
-            common::edge::recv_type(&mut ws, "welcome").await.is_some(),
-            "{boot}: confirmed by the database"
-        );
+        recv_type(&mut ws, "welcome")
+            .await
+            .unwrap_or_else(|e| panic!("{boot}: confirmed by the database: {e:?}"));
     }
 }
 
