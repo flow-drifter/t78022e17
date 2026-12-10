@@ -1231,7 +1231,9 @@ fn apply_hits_in(
             ch.extend(one_ch);
             new.extend(one_new);
         } else {
-            tracing::warn!(key = %key, hour = %hour, "category_answered skipped: raising it keeps failing");
+            // The feed, not the key: the key holds the domain, and client query data stays out
+            // of diagnostics (#369).
+            tracing::warn!(feed = %g.run.feed, hour = %hour, "category_answered skipped: raising it keeps failing");
             skipped += 1;
         }
     }

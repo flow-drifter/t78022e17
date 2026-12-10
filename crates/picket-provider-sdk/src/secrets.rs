@@ -277,6 +277,76 @@ pub fn redact_resolved(text: &str) -> String {
     r.redact(text)
 }
 
+/// What [`scrub_credentials`] puts in place of a value.
+pub const SCRUBBED: &str = "[redacted]";
+
+/// The credential shapes [`scrub_credentials`] knows, each with its replacement.
+#[expect(clippy::expect_used, reason = "constant patterns, each covered by the tests")]
+static CREDENTIALS: LazyLock<Vec<(regex::Regex, String)>> = LazyLock::new(|| {
+    [
+        // A private-key block, to its end or the end of the text.
+        (
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+            "[redacted private key]".to_owned(),
+        ),
+        // A credential header's quoted value (`"name": "value"`, `name="value"`): to its closing
+        // quote, past escaped ones.
+        (
+            r#"(?i)\b((?:proxy-)?authorization|set-cookie|cookie)("?[ \t]*[:=][ \t]*")(?:[^"\\\r\n]|\\.)*"#,
+            format!("${{1}}${{2}}{SCRUBBED}"),
+        ),
+        // An unquoted one (`name: value`, `name=value`): to the end of the line.
+        (
+            r#"(?i)\b((?:proxy-)?authorization|set-cookie|cookie)("?[ \t]*[:=][ \t]*)[^"\s][^\r\n]*"#,
+            format!("${{1}}${{2}}{SCRUBBED}"),
+        ),
+        // A `Bearer` or `Basic` credential anywhere else.
+        (
+            r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+",
+            format!("${{1}} {SCRUBBED}"),
+        ),
+        // `user:password@` in a URL's authority (not past its path, query or fragment).
+        (
+            r"(?i)\b([a-z][a-z0-9+.-]*://)[^/?#\s@:]+:[^/?#\s@]*@",
+            format!("${{1}}{SCRUBBED}@"),
+        ),
+        // A query parameter naming a token, key, secret, password or signature.
+        (
+            r#"(?i)([?&;](?:[a-z0-9_.-]*(?:token|api[_-]?key|secret|password|passwd|signature|credential)|sig)=)[^&\s"'#]*"#,
+            format!("${{1}}{SCRUBBED}"),
+        ),
+    ]
+    .into_iter()
+    .map(|(re, to)| (regex::Regex::new(re).expect("valid credential pattern"), to))
+    .collect()
+});
+
+/// `text` with credentials of known shapes replaced by [`SCRUBBED`]: the values of
+/// `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`, `Bearer`/`Basic`
+/// credentials, `user:password@` in URLs, query parameters naming a token, API key, secret,
+/// password or signature, and private-key blocks. For diagnostics, whose text may quote a request
+/// or an error that holds one; [`redact_line`] adds the resolved secrets.
+pub fn scrub_credentials(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for (re, to) in CREDENTIALS.iter() {
+        if let std::borrow::Cow::Owned(s) = re.replace_all(&out, to.as_str()) {
+            out = std::borrow::Cow::Owned(s);
+        }
+    }
+    out
+}
+
+/// A diagnostic line as it may be written anywhere (stderr, a file, the UI, an export): resolved
+/// secret values replaced by their references ([`redact_resolved`]), then credentials of known
+/// shapes scrubbed ([`scrub_credentials`]).
+pub fn redact_line(text: &str) -> String {
+    let resolved = redact_resolved(text);
+    match scrub_credentials(&resolved) {
+        std::borrow::Cow::Borrowed(_) => resolved,
+        std::borrow::Cow::Owned(s) => s,
+    }
+}
+
 /// The same config with each reference replaced by a placeholder, for validating a stored config
 /// whose secrets aren't at hand (core's save path).
 pub fn with_placeholders(cfg: &Value) -> Result<Value, SecretError> {
@@ -764,5 +834,78 @@ mod tests {
     fn placeholders_validate_without_values() {
         let v = with_placeholders(&json!({"h": "Bearer ${secret:a}"})).unwrap();
         assert_eq!(v["h"], "Bearer secret");
+    }
+
+    #[test]
+    fn scrubs_credential_shapes() {
+        let cases = [
+            ("authorization: Bearer abc.def", "authorization: [redacted]"),
+            (
+                r#"headers={"authorization": "Basic dXNlcjpw", "accept": "*/*"}"#,
+                r#"headers={"authorization": "[redacted]", "accept": "*/*"}"#,
+            ),
+            ("Set-Cookie: sid=1; Path=/", "Set-Cookie: [redacted]"),
+            ("cookie=a=b", "cookie=[redacted]"),
+            ("Cookie: sid=\"probe\"", "Cookie: [redacted]"),
+            ("Cookie: \"sid=probe\" x", "Cookie: \"[redacted]\" x"),
+            (
+                r#"{"cookie": "sid=\"probe\"", "a": 1}"#,
+                r#"{"cookie": "[redacted]", "a": 1}"#,
+            ),
+            ("https://h?x=ann:pw@other/p", "https://h?x=ann:pw@other/p"),
+            (
+                "got 401 for Bearer eyJhbGc.x-y_z= at x",
+                "got 401 for Bearer [redacted] at x",
+            ),
+            (
+                "fetching https://ann:s3cr%40t@example.com/x failed",
+                "fetching https://[redacted]@example.com/x failed",
+            ),
+            (
+                "GET https://h/p?q=1&api_key=k1&x=2",
+                "GET https://h/p?q=1&api_key=[redacted]&x=2",
+            ),
+            (
+                "url=https://h/p?access_token=t&X-Amz-Signature=ab#f",
+                "url=https://h/p?access_token=[redacted]&X-Amz-Signature=[redacted]#f",
+            ),
+            (
+                "u=\"https://h/?password=p\" next",
+                "u=\"https://h/?password=[redacted]\" next",
+            ),
+            (
+                "k=-----BEGIN RSA PRIVATE KEY-----\\nMIIE\\n-----END RSA PRIVATE KEY----- done",
+                "k=[redacted private key] done",
+            ),
+            (
+                "cut -----BEGIN PRIVATE KEY-----\\nMIIE",
+                "cut [redacted private key]",
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(scrub_credentials(input), want, "{input}");
+        }
+        // Text without credentials is left as it is, unallocated; references stay readable.
+        for plain in [
+            "edge e1 connected from 192.0.2.1:443 (https://core.lan/edges?page=2)",
+            "Bearer ${secret:token}",
+            "basically fine, a key=value and a tokenizer",
+        ] {
+            assert!(
+                matches!(scrub_credentials(plain), std::borrow::Cow::Borrowed(_)),
+                "{plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_line_adds_resolved_secrets() {
+        let mut secrets = BTreeMap::new();
+        secrets.insert("probe".to_owned(), "a-resolved-value-91".to_owned());
+        resolve(&json!({"h": "${secret:probe}"}), &secrets).unwrap();
+        assert_eq!(
+            redact_line("x a-resolved-value-91 authorization: Basic q"),
+            "x ${secret:probe} authorization: [redacted]"
+        );
     }
 }
