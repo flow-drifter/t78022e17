@@ -152,6 +152,16 @@ function refocus() {
   });
 }
 
+/** A read of the newest page on focus that is out until the function returned lets it answer; reads after it are not held. */
+async function heldFocusRead(core: ReturnType<typeof coreList>) {
+  core.stale();
+  const release = core.holdReads();
+  refocus();
+  await waitFor(() => expect(core.s.reads).toEqual([undefined]), T);
+  core.s.hold = undefined;
+  return release;
+}
+
 const down = (from: number, to: number) => Array.from({ length: from - to + 1 }, (_, i) => from - i);
 
 describe("what a refresh reads (usePagedList)", () => {
@@ -236,11 +246,7 @@ describe("what a refresh reads (usePagedList)", () => {
     const core = coreList(down(6, 1));
     const list = await core.mountPages(2);
     core.s.rows = down(7, 1);
-    core.stale();
-    const release = core.holdReads();
-    refocus();
-    await waitFor(() => expect(core.s.reads).toEqual([undefined]), T);
-    core.s.hold = undefined;
+    const release = await heldFocusRead(core);
     core.s.rows = down(8, 1);
     act(() => resync(core.qc));
     await waitFor(() => expect(rows(list.result.current.data)).toEqual(["8", "7", "6", "5"]), T);
@@ -251,10 +257,7 @@ describe("what a refresh reads (usePagedList)", () => {
   it("stops a read of the newest page when the list goes", async () => {
     const core = coreList(down(6, 1));
     const list = await core.mountPages(2);
-    core.stale();
-    const release = core.holdReads();
-    refocus();
-    await waitFor(() => expect(core.s.reads).toEqual([undefined]), T);
+    const release = await heldFocusRead(core);
     expect(core.s.signals.at(-1)!.aborted).toBe(false);
     list.unmount();
     expect(core.s.signals.at(-1)!.aborted).toBe(true);
@@ -286,11 +289,7 @@ describe("a refresh that fails or is overtaken (usePagedList)", () => {
     const core = coreList(down(6, 1));
     const list = await core.mountPages(2);
     core.s.rows = down(7, 1);
-    core.stale();
-    const release = core.holdReads();
-    refocus();
-    await waitFor(() => expect(core.s.reads).toEqual([undefined]), T);
-    core.s.hold = undefined;
+    const release = await heldFocusRead(core);
     core.s.failing = true;
     await act(() => list.result.current.fetchNextPage());
     await waitFor(() => expect(list.result.current.isFetchNextPageError).toBe(true), T);

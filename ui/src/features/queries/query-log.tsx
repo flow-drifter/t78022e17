@@ -63,7 +63,10 @@ export function QueryLogPage() {
     keep: inv.following
       ? () => {
           const from = Date.parse(inv.bounds().from);
-          return (r) => !(Date.parse(r.ts) < from);
+          return (r) => {
+            const at = Date.parse(r.ts);
+            return Number.isNaN(at) || at >= from;
+          };
         }
       : undefined,
     interval: inv.refetchInterval || undefined,
