@@ -333,6 +333,18 @@ fn camel(path: &str) -> String {
         .collect()
 }
 
+/// The description of a write that takes a profile's or edge's intent (#71, decision record
+/// 0220), for the entity at `/{path}`.
+fn intent_body(what: &str, path: &str) -> String {
+    format!(
+        "The body is the {what}'s intent, not its full definition: its managed fields plus the settings it sets explicitly. \
+         A setting left out inherits from the defaults and presets, and follows them when they change; \
+         a setting sent, even with the value it would inherit, is pinned at that value. \
+         To change a {what}, send back `stored` from `GET /{path}/{{id}}/resolved` with your edits: \
+         sending back the definition `GET /{path}/{{id}}` returns pins every inherited setting."
+    )
+}
+
 /// A collection's CRUD routes: list and create at `/{path}`, get, replace and delete at
 /// `/{path}/{id}`.
 fn entity_routes(r: EntityRoute) -> Routes {
@@ -340,7 +352,7 @@ fn entity_routes(r: EntityRoute) -> Routes {
     let base = format!("/{}", r.path);
     let item = format!("{base}/{{id}}");
     let (tag, camel, title) = (r.path, camel(r.path), r.title.to_lowercase());
-    let put = Op::put(
+    let mut put = Op::put(
         &item,
         format!("put{camel}"),
         format!("Replace one of the {title}"),
@@ -348,6 +360,20 @@ fn entity_routes(r: EntityRoute) -> Routes {
     )
     .body_with(r.schema)
     .ok::<Outcome>();
+    let intent = (kind == EntityKind::Profile).then(|| intent_body("profile", r.path));
+    let mut create = Op::post(
+        &base,
+        format!("create{camel}"),
+        format!("Create one of the {title}"),
+        tag,
+    )
+    .body_with(r.schema)
+    .ok::<Outcome>()
+    .status("201");
+    if let Some(d) = intent {
+        put = put.description(d.clone());
+        create = create.description(d);
+    }
     let routes = Routes::new()
         .route(
             Op::get(&base, format!("list{camel}"), format!("List {title}"), tag)
@@ -356,15 +382,7 @@ fn entity_routes(r: EntityRoute) -> Routes {
             move |State(s): State<SharedState>, ApiQuery(q): ApiQuery<PageQuery>| list_entities(s, kind, q),
         )
         .route(
-            Op::post(
-                &base,
-                format!("create{camel}"),
-                format!("Create one of the {title}"),
-                tag,
-            )
-            .body_with(r.schema)
-            .ok::<Outcome>()
-            .status("201"),
+            create,
             move |State(s): State<SharedState>,
                   peer: Option<axum::Extension<PeerAddr>>,
                   ApiJson(body): ApiJson<Value>| create_entity(s, kind, actor(peer), body),
@@ -1976,6 +1994,7 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::post("/edges", "addEdge", "Add an edge by name and key", "edges")
+                .description(intent_body("edge", "edges"))
                 .body::<EdgeDef>()
                 .ok::<Outcome>()
                 .status("201"),
@@ -2009,6 +2028,7 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::put("/edges/{id}", "putEdge", "Replace an edge's settings (or key)", "edges")
+                .description(intent_body("edge", "edges"))
                 .query::<IntentSaveQuery>()
                 .err("409", "`intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed.")
                 .body::<EdgeDef>()

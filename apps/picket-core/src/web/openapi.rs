@@ -95,6 +95,8 @@ pub struct Op {
     path: String,
     id: String,
     summary: String,
+    /// A longer explanation beside the summary (none: the summary says it all).
+    description: Option<String>,
     tag: &'static str,
     /// The request body's media types, each with its schema (none: no body).
     body: Vec<Content>,
@@ -126,6 +128,7 @@ impl Op {
             path: path.into(),
             id: id.into(),
             summary: summary.into(),
+            description: None,
             tag,
             body: Vec::new(),
             status: "200",
@@ -185,6 +188,12 @@ impl Op {
         tag: &'static str,
     ) -> Self {
         Self::new(Method::Delete, path, id, summary, tag)
+    }
+
+    /// The operation's description: what the summary leaves out.
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.description = Some(text.into());
+        self
     }
 
     /// A JSON request body of type `T` (what the handler's `ApiJson` reads).
@@ -294,6 +303,9 @@ impl Op {
             "summary": self.summary,
             "tags": [self.tag],
         });
+        if let Some(d) = &self.description {
+            op["description"] = json!(d);
+        }
         if !params.is_empty() {
             op["parameters"] = Value::Array(params);
         }
