@@ -444,8 +444,14 @@ async fn admit(
                 return None;
             }
             let cn = crate::identity::cert_common_name(cert);
-            if let Err(e) =
-                crate::edges::record_pending(&state.db, &fp, Some(addr.ip().to_string()), cn.clone()).await
+            if let Err(e) = crate::edges::record_pending(
+                &state.db,
+                &state.clock,
+                &fp,
+                Some(addr.ip().to_string()),
+                cn.clone(),
+            )
+            .await
             {
                 tracing::warn!(error = %e, "cannot record a pending edge");
             }

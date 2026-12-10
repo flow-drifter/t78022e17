@@ -237,7 +237,7 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
             ),
         ));
     }
-    let now = crate::util::now();
+    let now = state.clock.now();
     let now_s = crate::util::ts(&now);
     let expires =
         crate::util::ts(&(now + jiff::SignedDuration::from_secs(crate::util::sat_i64(body.duration_s))));
@@ -375,8 +375,12 @@ pub fn listed(c: &rusqlite::Connection, edge: &str, now: &str) -> rusqlite::Resu
 
 /// What an edge reported of its grants (`applied.grants`): each still `requested` becomes
 /// `made` or `refused`. True when any changed (the config object no longer lists it).
-pub fn ack(tx: &Transaction<'_>, edge: &str, reported: &BTreeMap<String, String>) -> rusqlite::Result<bool> {
-    let now = crate::util::now_ts();
+pub fn ack(
+    tx: &Transaction<'_>,
+    edge: &str,
+    reported: &BTreeMap<String, String>,
+    now: &str,
+) -> rusqlite::Result<bool> {
     let mut changed = false;
     for (id, what) in reported.iter().take(MAX_GRANTED_ALLOWS) {
         let n = if what == GRANT_MADE {
@@ -410,11 +414,11 @@ pub fn revoked(tx: &Transaction<'_>, edge: &str, allow_id: &str, now: &str) -> r
 
 /// The edge logged allow `allow_id`: a grant of that id still `requested` is `made`. True when
 /// one was.
-pub fn logged(tx: &Transaction<'_>, edge: &str, allow_id: &str) -> rusqlite::Result<bool> {
+pub fn logged(tx: &Transaction<'_>, edge: &str, allow_id: &str, now: &str) -> rusqlite::Result<bool> {
     Ok(tx.execute(
         "UPDATE edge_grants SET state = 'made', reported_at = ?3
          WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested'",
-        params![edge, allow_id, crate::util::now_ts()],
+        params![edge, allow_id, now],
     )? > 0)
 }
 
@@ -424,8 +428,8 @@ pub fn list(
     q: &GrantQuery,
     limit: usize,
     after: Option<&str>,
+    now: &str,
 ) -> rusqlite::Result<(Vec<AllowGrant>, Option<String>)> {
-    let now = crate::util::now_ts();
     let mut st = c.prepare(&format!(
         "SELECT {COLUMNS}, g.requested_at || char(31) || g.edge_id || char(31) || g.grant_id AS k
          FROM edge_grants g
@@ -438,7 +442,7 @@ pub fn list(
     let mut out: Vec<(String, AllowGrant)> = Vec::new();
     let mut more = false;
     while let Some(r) = rows.next()? {
-        let g = row(r, &now)?;
+        let g = row(r, now)?;
         if q.state.is_some_and(|s| s != g.state) {
             continue;
         }

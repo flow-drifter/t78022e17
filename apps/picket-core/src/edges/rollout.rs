@@ -397,7 +397,7 @@ pub async fn fleet(state: &SharedState) -> CoreResult<FleetRollout> {
     for (edge, n) in rows {
         by_edge.entry(edge).or_default().push(n);
     }
-    let now = Timestamp::now();
+    let now = state.clock.now();
     let mut edges: Vec<EdgeRollout> = model
         .edges
         .iter()

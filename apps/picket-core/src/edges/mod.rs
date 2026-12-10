@@ -28,6 +28,7 @@ use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
+use crate::clock::Clock;
 use crate::config::model::{EdgeDef, EntityKind, PendingEdge};
 use crate::config::{Actor, ConfigStore, Op, Outcome};
 use crate::db::Db;
@@ -67,8 +68,9 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// A runtime offering the release found under `release_dir`, verified against `release_keys`.
-    pub fn new(release_dir: std::path::PathBuf, release_keys: Vec<String>) -> Self {
+    /// A runtime started now on `clock`, offering the release found under `release_dir`, verified
+    /// against `release_keys`.
+    pub fn new(release_dir: std::path::PathBuf, release_keys: Vec<String>, clock: &Clock) -> Self {
         let hub = Arc::new(hub::Hub::new());
         Self {
             csr: Arc::new(crate::edge_api::api::CsrLimiter::new(hub.clone())),
@@ -77,17 +79,17 @@ impl Runtime {
             releases: Arc::new(releases::Releases::new(release_dir, release_keys)),
             spikes: status::SpikeTracker::default(),
             config_seen: crate::config::Seen::default(),
-            started: tokio::time::Instant::now(),
+            started: clock.instant(),
             backdate_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// When this core process started, as a wall time measured back from `now` on the
-    /// monotonic clock (README §2 Clocks).
-    pub fn core_started_at(&self, now: Timestamp) -> Timestamp {
-        let up = self.started.elapsed()
+    /// When this core process started, as a wall time measured back from now on the monotonic
+    /// clock: a step of the wall clock doesn't change how long core has run.
+    pub fn core_started_at(&self, clock: &Clock) -> Timestamp {
+        let up = clock.instant().saturating_duration_since(self.started)
             + std::time::Duration::from_millis(self.backdate_ms.load(std::sync::atomic::Ordering::Relaxed));
-        now - jiff::SignedDuration::try_from(up).unwrap_or(jiff::SignedDuration::ZERO)
+        clock.now() - jiff::SignedDuration::try_from(up).unwrap_or(jiff::SignedDuration::ZERO)
     }
 
     /// Makes the process look `by` older (tests of `edge_offline` after a long uptime).
@@ -531,14 +533,16 @@ pub async fn add_intent(
 /// core.md §4).
 pub async fn record_pending(
     db: &Db,
+    clock: &Arc<Clock>,
     key: &str,
     addr: Option<String>,
     claimed_name: Option<String>,
 ) -> CoreResult<()> {
     let key = normalize_key(key)?;
     let claimed = claimed_name.map(|n| crate::util::sanitize_for_message(&n, 128));
+    let clock = clock.clone();
     db.write(move |c| {
-        let now = crate::util::now_ts();
+        let now = clock.now_ts();
         c.execute(
             "INSERT INTO edge_pending(key_sha256, addr, first_seen, last_seen, claimed_name) VALUES (?1, ?2, ?3, ?3, ?4)
              ON CONFLICT(key_sha256) DO UPDATE SET addr = excluded.addr, last_seen = excluded.last_seen,
@@ -810,19 +814,20 @@ pub async fn all_healthy(db: &Db, now: Timestamp) -> CoreResult<bool> {
 }
 
 /// Reads the request rows of an edge into render inputs (`edge_requests`, storage.md §3).
-pub async fn requests(db: &Db, edge_id: &str) -> CoreResult<render::Requests> {
+pub async fn requests(db: &Db, clock: &Arc<Clock>, edge_id: &str) -> CoreResult<render::Requests> {
     let edge = edge_id.to_string();
+    let clock = clock.clone();
     db.read(move |c| {
         // Read the list and its id from one snapshot, even while a revoke or ack is committed.
         let tx = c.unchecked_transaction()?;
-        let out = load_requests(&tx, &edge)?;
+        let out = load_requests(&tx, &edge, &clock)?;
         tx.commit()?;
         Ok::<_, CoreError>(out)
     })
     .await
 }
 
-fn load_requests(c: &rusqlite::Connection, edge: &str) -> CoreResult<render::Requests> {
+fn load_requests(c: &rusqlite::Connection, edge: &str, clock: &Clock) -> CoreResult<render::Requests> {
     let mut out = render::Requests::default();
     let mut st = c.prepare(
         "SELECT kind, provider, request_id, version, blake3, downgrade_from FROM edge_requests
@@ -860,7 +865,7 @@ fn load_requests(c: &rusqlite::Connection, edge: &str) -> CoreResult<render::Req
             _ => {}
         }
     }
-    out.granted_allows = grants::listed(c, edge, &crate::util::now_ts())?;
+    out.granted_allows = grants::listed(c, edge, &clock.now_ts())?;
     Ok(out)
 }
 
@@ -885,13 +890,15 @@ mod tests {
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let db = Db::open(opts).unwrap();
         let other = picket_api::ids::fingerprint_spki(b"other");
-        record_pending(&db, &other, Some("192.0.2.1".into()), None)
+        record_pending(&db, &Arc::default(), &other, Some("192.0.2.1".into()), None)
             .await
             .unwrap();
         for i in 0..(MAX_PENDING as u16 + 8) {
             let fp = picket_api::ids::fingerprint_spki(&i.to_be_bytes());
             let addr = std::net::IpAddr::from([0x2001, 0xdb8, 1, 2, i, 0, 0, 1]).to_string();
-            record_pending(&db, &fp, Some(addr), None).await.unwrap();
+            record_pending(&db, &Arc::default(), &fp, Some(addr), None)
+                .await
+                .unwrap();
         }
         let list = list_pending(&db).await.unwrap();
         let from_host = list

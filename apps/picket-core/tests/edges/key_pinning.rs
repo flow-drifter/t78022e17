@@ -348,9 +348,15 @@ async fn paging_through_pending_keys_returns_each_once_newest_first() {
         .collect();
     keys.sort();
     for (i, k) in keys.iter().enumerate() {
-        picket_core::edges::record_pending(&c.state.db, k, Some(format!("192.0.2.{}", i + 1)), None)
-            .await
-            .unwrap();
+        picket_core::edges::record_pending(
+            &c.state.db,
+            &c.state.clock,
+            k,
+            Some(format!("192.0.2.{}", i + 1)),
+            None,
+        )
+        .await
+        .unwrap();
     }
     // Each key seen a second after the one before, in key order, set directly: keys recorded in
     // a row needn't each get a microsecond of their own.
