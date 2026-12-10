@@ -20,7 +20,7 @@ const EVIDENCE_PAGES_MAX = 100;
  * counts, examples, rule and the answers no copy references.
  */
 export const fetchEvidence = (id: number, cursor: string | undefined, limit: number, signal?: AbortSignal) =>
-  unwrap(client.GET("/api/ui/v1/alerts/{id}/evidence", { params: { path: { id: String(id) }, query: { cursor, limit } }, signal }));
+  unwrap(client.GET("/api/ui/v1/alerts/{id}/evidence", { params: { path: { id }, query: { cursor, limit } }, signal }));
 export type Evidence = Awaited<ReturnType<typeof fetchEvidence>>;
 export type Copy = Evidence["items"][number];
 

@@ -296,6 +296,7 @@ pub fn routes() -> Routes {
                 "One validation result, while retention keeps it",
                 "dnssec",
             )
+            .int_param("id")
             .ok::<DnssecResult>(),
             get_result,
         )

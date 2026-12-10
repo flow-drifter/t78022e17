@@ -2195,15 +2195,21 @@ pub fn routes() -> Routes {
             super::preview::preview,
         )
         .route(
-            Op::get("/alerts/{id}", "getAlert", "An alert with its history", "alerts").ok::<AlertDetail>(),
+            Op::get("/alerts/{id}", "getAlert", "An alert with its history", "alerts")
+                .int_param("id")
+                .ok::<AlertDetail>(),
             get_alert,
         )
         .route(
-            Op::delete("/alerts/{id}", "deleteAlert", "Delete an alert", "alerts").no_content(),
+            Op::delete("/alerts/{id}", "deleteAlert", "Delete an alert", "alerts")
+                .int_param("id")
+                .no_content(),
             delete_alert,
         )
         .route(
-            Op::post("/alerts/{id}/resolve", "resolveAlert", "Resolve an alert by hand", "alerts").ok::<Alert>(),
+            Op::post("/alerts/{id}/resolve", "resolveAlert", "Resolve an alert by hand", "alerts")
+                .int_param("id")
+                .ok::<Alert>(),
             resolve_alert,
         )
         .route(Op::get("/queues","listQueues","Background queues and windowed drops","system").query::<super::queues::QueueQuery>().ok::<Vec<crate::queues::report::QueueRow>>(),super::queues::list)

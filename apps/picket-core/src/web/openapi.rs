@@ -109,6 +109,8 @@ pub struct Op {
     uses: Vec<SchemaFn>,
     /// Needs no session (signing in and out; `web::protect` decides, a test compares).
     public: bool,
+    /// Path parameters the handler parses as `i64`; the others are strings.
+    int_params: Vec<&'static str>,
 }
 
 impl Op {
@@ -133,7 +135,14 @@ impl Op {
             errors: Vec::new(),
             uses: Vec::new(),
             public: false,
+            int_params: Vec::new(),
         }
+    }
+
+    /// The path parameter `name` is an integer (the handler's `ApiPath` reads it as `i64`).
+    pub fn int_param(mut self, name: &'static str) -> Self {
+        self.int_params.push(name);
+        self
     }
 
     /// The operation needs no session: no `security`, no `401` for a missing one.
@@ -265,7 +274,14 @@ impl Op {
             .path
             .split('/')
             .filter_map(|seg| seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
-            .map(|name| json!({"name": name, "in": "path", "required": true, "schema": {"type": "string"}}))
+            .map(|name| {
+                let schema = if self.int_params.contains(&name) {
+                    json!({"type": "integer", "format": "int64"})
+                } else {
+                    json!({"type": "string"})
+                };
+                json!({"name": name, "in": "path", "required": true, "schema": schema})
+            })
             .collect();
         if let Some(q) = self.query {
             params.extend(q(c));
@@ -1257,6 +1273,32 @@ mod tooltip_tests {
             "integer"
         );
         param("/alerts/{id}/evidence", "get", "cursor");
+        // Path parameters the handlers parse as `i64`.
+        for (path, method, name) in [
+            ("/alerts/{id}", "get", "id"),
+            ("/alerts/{id}", "delete", "id"),
+            ("/alerts/{id}/resolve", "post", "id"),
+            ("/dnssec/results/{id}", "get", "id"),
+            ("/alerts/{id}/evidence", "get", "id"),
+            ("/alerts/{id}/evidence/{record}", "get", "id"),
+            ("/feeds/{id}/runs/{run}", "get", "run"),
+            ("/feeds/{id}/runs/{run}/accept", "post", "run"),
+            ("/feeds/{id}/runs/{run}/discard", "post", "run"),
+        ] {
+            assert_eq!(
+                param(path, method, name)["schema"],
+                serde_json::json!({"type": "integer", "format": "int64"}),
+                "{method} {path} {name}"
+            );
+        }
+        assert_eq!(
+            param("/alerts/{id}/evidence/{record}", "get", "record")["schema"]["type"],
+            "string"
+        );
+        assert_eq!(
+            param("/feeds/{id}/runs/{run}", "get", "id")["schema"]["type"],
+            "string"
+        );
         let s = &d["components"]["schemas"];
         let items = serde_json::to_string(&s["EvidenceView"]["properties"]["items"]).unwrap();
         assert!(items.contains("EvidenceRecord"), "{items}");
@@ -1309,8 +1351,9 @@ mod tooltip_tests {
     }
 
     /// F7 (api.md §7: the UI's client is generated from the document): every `limit` declares
-    /// 1 to the maximum its handler accepts (`top` 100, the rest 500), and every numeric parameter
-    /// has both bounds, none of them 0 (the handlers refuse 0).
+    /// 1 to the maximum its handler accepts (`top` 100, the rest 500), and every numeric query
+    /// parameter has both bounds, none of them 0 (the handlers refuse 0). Integer path ids take
+    /// any `i64` (one that names nothing is a 404).
     #[test]
     fn numeric_parameters_declare_the_bounds_core_enforces() {
         let d = super::document();
@@ -1319,7 +1362,7 @@ mod tooltip_tests {
             for (method, op) in item.as_object().unwrap() {
                 for p in op["parameters"].as_array().into_iter().flatten() {
                     let s = &p["schema"];
-                    if s["type"] == "integer" || s["type"] == "number" {
+                    if p["in"] == "query" && (s["type"] == "integer" || s["type"] == "number") {
                         assert!(s["minimum"].as_f64().unwrap() > 0.0, "{method} {path}: {p}");
                         assert!(s["maximum"].as_f64().is_some(), "{method} {path}: {p}");
                     }
