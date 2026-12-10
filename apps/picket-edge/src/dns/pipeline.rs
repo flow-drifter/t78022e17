@@ -1202,13 +1202,15 @@ impl<'a> Ctx<'a> {
         match got {
             Got::Fail { cause, group } => {
                 log.rec.decision = Decision::Servfail;
+                let c = cause.as_str();
                 if log.records() {
+                    // No member gave an accepted answer: no answering upstream, only the cause.
                     log.rec.upstream = Some(UpstreamInfo {
                         group: group.to_string(),
+                        cause: Some(c.to_owned()),
                         ..Default::default()
                     });
                 }
-                let c = cause.as_str();
                 let out = self.write_reply(to, 640, |b| {
                     reply::write_rcode(b, to, rcode::SERVFAIL, &[EdeOption::no_upstream(c)])
                 });
@@ -1452,13 +1454,15 @@ impl<'a> Ctx<'a> {
         match got {
             Got::Fail { cause, group } => {
                 log.rec.decision = Decision::Servfail;
+                let c = cause.as_str();
                 if log.records() {
+                    // No member gave an accepted answer: no answering upstream, only the cause.
                     log.rec.upstream = Some(UpstreamInfo {
                         group: group.to_string(),
+                        cause: Some(c.to_owned()),
                         ..Default::default()
                     });
                 }
-                let c = cause.as_str();
                 let out = self.write_reply(to, 640, |b| {
                     reply::write_rcode(b, to, rcode::SERVFAIL, &[EdeOption::no_upstream(c)])
                 });

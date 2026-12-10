@@ -997,6 +997,14 @@ async fn special_names_forward_zones_and_any() {
         assert_eq!(udp_q(addr, &Q::new(n, 1)).await.rcode, 2);
     }
     assert_eq!(up.count(), before);
+    // A CNAME target that fails to resolve: the record keeps the cause its EDE 23 carried and
+    // no answering upstream.
+    let m = udp_q(addr, &Q::new("failed-alias.example", 1)).await;
+    let rec = env.q_record("failed-alias.example").await;
+    assert_eq!(rec["decision"], "servfail");
+    assert_eq!(rec["upstream"]["upstream"], json!(null));
+    let cause = rec["upstream"]["cause"].as_str().unwrap();
+    assert_eq!(m.ede(), vec![(23, format!("cause={cause}"))]);
     let mut c2 = cfg2.clone();
     c2["forward_zones"]["localdomain"]["fallback"] = "default".into();
     env.set_config(&c2).await;
@@ -1973,10 +1981,35 @@ async fn stale_optimistic_and_do_clients_never_get_stale_data() {
     let m = udp_q(env.dns(), &Q::new("opt.example", 1).dnssec()).await;
     assert_eq!(m.rcode, 2);
     assert_eq!(m.ede(), vec![(23, "cause=timeout".to_owned())]);
-    // Nothing cached at all: SERVFAIL with EDE 23.
-    let m = udp_q(env.dns(), &Q::new("never.example", 1)).await;
-    assert_eq!((m.rcode, m.ede_codes()), (2, vec![23]));
-    assert_eq!(env.q_record("never.example").await["decision"], "servfail");
+    // Nothing cached at all: SERVFAIL with EDE 23. The record keeps the cause the EDE carried
+    // (a client without EDNS gets no EDE, but its record keeps the cause too), and no answering
+    // upstream.
+    for q in [
+        Q::new("never.example", 1),
+        Q::new("never-plain.example", 1).no_opt(),
+    ] {
+        let edns = q.opt.is_some();
+        let m = udp_q(env.dns(), &q).await;
+        let rec = env.q_record(&q.name).await;
+        assert_eq!(
+            (m.rcode, rec["decision"].as_str()),
+            (2, Some("servfail")),
+            "{}",
+            q.name
+        );
+        assert_eq!(rec.get("edns").is_some(), edns, "{}", q.name);
+        let cause = rec["upstream"]["cause"].as_str().unwrap().to_owned();
+        assert_eq!(
+            rec["upstream"],
+            json!({"group": "g", "upstream": null, "ms": 0, "cached": false, "stale": false, "cause": cause}),
+        );
+        let ede = if edns {
+            vec![(23, format!("cause={cause}"))]
+        } else {
+            vec![]
+        };
+        assert_eq!(m.ede(), ede, "{}", q.name);
+    }
     env.shutdown().await;
 }
 

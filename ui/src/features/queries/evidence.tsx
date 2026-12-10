@@ -261,6 +261,7 @@ export function UpstreamText({ u, receivedAt, ageS }: { u: { group?: string; ups
         {from}
         {u.upstream == null && <span> · Answering upstream unavailable</span>}
         {u.upstream != null && u.ms !== undefined && <span className="text-muted-foreground"> answered in {u.ms} ms</span>}
+        {u.cause ? ` (${escapeControl(u.cause)})` : ""}
       </span>
     );
   let cache = "cache";
