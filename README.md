@@ -274,9 +274,9 @@ application crates keep dev settings, and debug assertions and overflow checks s
 saves). Tool binaries are downloaded at pinned versions and checked against pinned SHA-256 sums
 (`scripts/install-ci-tool.sh`).
 
-The arm64 job covers the spec's golden-bundle reads on aarch64 natively (the `binfmt` runner
-would run them under QEMU). The spec's VM integration, UniFi userland smoke test, Valgrind
-budget, release, signing, image-rebuild and firmware-canary pipelines are not wired up here yet.
+The arm64 job covers the golden-bundle reads on aarch64 natively (the `binfmt` runner would run
+them under QEMU). VM integration, UniFi userland smoke test, Valgrind budget, release, signing,
+image-rebuild and firmware-canary pipelines are not wired up here yet.
 
 `.github/workflows/fuzz.yml` fuzzes every target nightly (and by hand): one shard per fuzz
 workspace, 900 s per shard split across its targets, corpora kept minimised from night to night
