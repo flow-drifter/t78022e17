@@ -258,14 +258,14 @@ impl StreamTransport {
         conn.touch();
         match &self.tls {
             None => {
-                tokio::spawn(run_conn(tcp, rx, Arc::clone(&conn)));
+                tokio::spawn(run_conn(tcp, rx, Arc::clone(&conn), self.addr));
             }
             Some(t) => {
                 let tls = tokio_rustls::TlsConnector::from(Arc::clone(&t.config))
                     .connect(t.name.clone(), tcp)
                     .await
                     .map_err(|e| TxError::Connect(format!("TLS: {}", crate::diag::cap(e))))?;
-                tokio::spawn(run_conn(tls, rx, Arc::clone(&conn)));
+                tokio::spawn(run_conn(tls, rx, Arc::clone(&conn), self.addr));
             }
         }
         Ok(conn)
@@ -357,7 +357,10 @@ impl Drop for StreamTransport {
     }
 }
 
-async fn run_conn<S>(stream: S, mut rx: mpsc::Receiver<Cmd>, conn: Arc<Conn>)
+/// Runs one connection to `server` until it closes, then writes why: a warning when it failed
+/// (no reply, a read or write error, the server's close), so a dead DoT connection leaves a trace
+/// in `edge.log` or the journal; `debug` when the edge closed it.
+async fn run_conn<S>(stream: S, mut rx: mpsc::Receiver<Cmd>, conn: Arc<Conn>, server: SocketAddr)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -368,14 +371,15 @@ where
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Since when queries have been outstanding with nothing received (reply progress resets it).
     let mut unanswered_since: Option<Instant> = None;
-    let close_reason: &str = loop {
+    // Why it closed, and the I/O error behind it if any.
+    let (close_reason, error): (&str, Option<String>) = loop {
         if conn.closed.load(Relaxed) {
-            break "closed";
+            break ("closed by the edge", None);
         }
         let idle_at = tokio::time::Instant::now() + IDLE_CLOSE.saturating_sub(conn.idle_for());
         tokio::select! {
             cmd = rx.recv(), if pending.len() < MAX_INFLIGHT => {
-                let Some(Cmd { mut msg, reply }) = cmd else { break "dropped" };
+                let Some(Cmd { mut msg, reply }) = cmd else { break ("dropped", None) };
                 let mut id: u16 = rand::random();
                 let mut tries = 0;
                 while pending.contains_key(&id) && tries < 64 {
@@ -407,14 +411,15 @@ where
                 match wrote {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
+                        let e = crate::diag::cap(e);
                         #[expect(clippy::let_underscore_must_use, reason = "best-effort channel send; receiver may have dropped")]
-                        let _ = reply.send(Err(TxError::Transport(crate::diag::cap(e))));
-                        break "write failed";
+                        let _ = reply.send(Err(TxError::Transport(e.clone())));
+                        break ("write failed", Some(e));
                     }
                     Err(_) => {
                         #[expect(clippy::let_underscore_must_use, reason = "best-effort channel send; receiver may have dropped")]
                         let _ = reply.send(Err(TxError::Timeout));
-                        break "write timed out";
+                        break ("write timed out", None);
                     }
                 }
                 conn.touch();
@@ -425,7 +430,7 @@ where
             }
             r = rd.read_buf(&mut buf) => {
                 match r {
-                    Ok(0) => break "closed by server",
+                    Ok(0) => break ("closed by the server", None),
                     Ok(_) => {
                         conn.touch_rx();
                         while let Some(mut frame) = crate::dns::listeners::stream::take_frame(&mut buf) {
@@ -446,26 +451,39 @@ where
                         }
                         unanswered_since = (!pending.is_empty()).then(Instant::now);
                     }
-                    Err(_) => break "read failed",
+                    Err(e) => break ("read failed", Some(crate::diag::cap(e))),
                 }
             }
             _ = sweep.tick() => {
                 // Queries outstanding and nothing received for STALL_AFTER: dead (the caller's
                 // timeouts may already have dropped them; the silence still counts).
                 if unanswered_since.is_some_and(|t| t.elapsed() >= STALL_AFTER) {
-                    break "no reply";
+                    break ("no reply", None);
                 }
                 pending.retain(|_, p| p.since.elapsed() < PENDING_MAX_AGE && !p.reply.is_closed());
             }
             _ = tokio::time::sleep_until(idle_at), if pending.is_empty() => {
                 if conn.idle_for() >= IDLE_CLOSE {
-                    break "idle";
+                    break ("idle", None);
                 }
             }
         }
     };
     conn.closed.store(true, Relaxed);
-    let _ = close_reason;
+    let error = error.as_deref().unwrap_or("");
+    match close_reason {
+        "idle" => {}
+        "closed by the edge" | "dropped" => {
+            tracing::debug!(%server, reason = close_reason, "upstream connection closed");
+        }
+        _ => tracing::warn!(
+            %server,
+            reason = close_reason,
+            error,
+            pending = pending.len(),
+            "upstream connection closed"
+        ),
+    }
     for (_, p) in pending.drain() {
         #[expect(
             clippy::let_underscore_must_use,
@@ -490,6 +508,40 @@ where
 mod tests {
     use super::*;
 
+    const SERVER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 853);
+
+    /// What the connection task logs, under the edge's default `warn` filter.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Lines {
+        /// Captures this thread's `warn` lines (a current-thread runtime's tasks included) until
+        /// the guard drops.
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let l = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .with_writer(move || l.clone())
+                    .finish(),
+            )
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
     /// D13: a server that stops reading can't wedge the connection: the write times out, the
     /// query fails and the connection is marked closed (so the next query opens a fresh one).
     #[tokio::test]
@@ -497,7 +549,7 @@ mod tests {
         let (client, _server) = tokio::io::duplex(16);
         let (tx, rx) = mpsc::channel(MAX_INFLIGHT);
         let conn = Arc::new(Conn::new(tx));
-        let task = tokio::spawn(run_conn(client, rx, Arc::clone(&conn)));
+        let task = tokio::spawn(run_conn(client, rx, Arc::clone(&conn), SERVER));
         let (rtx, rrx) = oneshot::channel();
         let mut msg = vec![0u8; 12];
         msg.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
@@ -525,8 +577,12 @@ mod tests {
     /// (so writes keep succeeding) but never answers: the connection is closed as dead once
     /// nothing has been received for STALL_AFTER with queries outstanding, long before any socket
     /// buffer fills, and successful writes don't count as liveness.
+    ///
+    /// The close writes a warning naming the server and the reason.
     #[tokio::test]
     async fn a_connection_that_reads_but_never_answers_is_closed_under_steady_traffic() {
+        let lines = Lines::default();
+        let _log = lines.capture();
         let (client, mut server) = tokio::io::duplex(1 << 20);
         // The server drains whatever it is sent.
         tokio::spawn(async move {
@@ -539,7 +595,7 @@ mod tests {
         });
         let (tx, rx) = mpsc::channel(MAX_INFLIGHT);
         let conn = Arc::new(Conn::new(tx));
-        let task = tokio::spawn(run_conn(client, rx, Arc::clone(&conn)));
+        let task = tokio::spawn(run_conn(client, rx, Arc::clone(&conn), SERVER));
         let started = Instant::now();
         let mut writes = 0;
         while !conn.closed.load(Relaxed) && started.elapsed() < STALL_AFTER * 4 {
@@ -577,6 +633,11 @@ mod tests {
             .await
             .expect("the connection task ends")
             .unwrap();
+        let text = lines.text();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("WARN"), "{text}");
+        assert!(text.contains("server=127.0.0.1:853"), "{text}");
+        assert!(text.contains("reason=\"no reply\""), "{text}");
     }
 
     /// Reply progress keeps a busy connection alive, however long it runs.
@@ -604,7 +665,7 @@ mod tests {
         });
         let (tx, rx) = mpsc::channel(MAX_INFLIGHT);
         let conn = Arc::new(Conn::new(tx));
-        tokio::spawn(run_conn(client, rx, Arc::clone(&conn)));
+        tokio::spawn(run_conn(client, rx, Arc::clone(&conn), SERVER));
         let started = Instant::now();
         while started.elapsed() < STALL_AFTER + Duration::from_secs(1) {
             let (rtx, rrx) = oneshot::channel();
@@ -624,5 +685,31 @@ mod tests {
         }
         assert!(!conn.closed.load(Relaxed));
         assert!(conn.rx_idle_for() < Duration::from_secs(1));
+    }
+
+    /// A connection the edge closes itself doesn't warn; one the server closes does.
+    #[tokio::test]
+    async fn only_a_failed_close_warns() {
+        let lines = Lines::default();
+        let _log = lines.capture();
+        let (client, _server) = tokio::io::duplex(1 << 10);
+        let (tx, rx) = mpsc::channel(MAX_INFLIGHT);
+        let conn = Arc::new(Conn::new(tx));
+        conn.closed.store(true, Relaxed);
+        tokio::spawn(run_conn(client, rx, Arc::clone(&conn), SERVER))
+            .await
+            .unwrap();
+        assert_eq!(lines.text(), "", "closed by the edge");
+
+        let (client, server) = tokio::io::duplex(1 << 10);
+        drop(server);
+        let (tx, rx) = mpsc::channel(MAX_INFLIGHT);
+        let conn = Arc::new(Conn::new(tx));
+        tokio::spawn(run_conn(client, rx, Arc::clone(&conn), SERVER))
+            .await
+            .unwrap();
+        let text = lines.text();
+        assert!(text.contains("WARN"), "{text}");
+        assert!(text.contains("reason=\"closed by the server\""), "{text}");
     }
 }
