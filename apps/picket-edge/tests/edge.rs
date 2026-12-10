@@ -500,14 +500,23 @@ async fn bundles_wait_and_bad_objects_leave_the_active_config_running() {
             == Some("5555555555555555"))
         .await
     );
-    assert_eq!(edge.active().object_id.as_deref(), Some(id.as_str()));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let fails = events(&core, "activation_failed");
-    assert_eq!(
-        fails.iter().filter(|e| e["stage"] == "parse").count(),
-        1,
-        "{fails:?}"
+    // The edge applies the flush before it tries the config, and its event still has to reach
+    // core.
+    let parse_failures = || {
+        events(&core, "activation_failed")
+            .iter()
+            .filter(|e| e["stage"] == "parse")
+            .count()
+    };
+    assert!(
+        wait_until(T, || parse_failures() > 0).await,
+        "{:?}",
+        events(&core, "activation_failed")
     );
+    assert_eq!(edge.active().object_id.as_deref(), Some(id.as_str()));
+    // No second one follows.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(parse_failures(), 1, "{:?}", events(&core, "activation_failed"));
     r.shutdown().await;
 }
 
