@@ -333,8 +333,9 @@ fn camel(path: &str) -> String {
         .collect()
 }
 
-/// The description of a write that takes a profile's or edge's intent (#71, decision record
-/// 0220), for the entity at `/{path}`. `whole` names the objects it stores whole.
+/// The description of a write that takes a profile's or edge's intent (#71,
+/// `docs/decisions/0220-shared-configuration-and-live-defaults.md`), for the entity at `/{path}`.
+/// `whole` names the objects it stores whole.
 fn intent_body(what: &str, path: &str, whole: &[&str]) -> String {
     let whole = if whole.is_empty() {
         String::new()
