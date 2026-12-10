@@ -837,6 +837,25 @@ impl<'a> Ctx<'a> {
         self.finish_reply(log, out, true)
     }
 
+    /// SERVFAIL with EDE 23 when resolution failed. No member gave an accepted answer, so the
+    /// record names the group and the cause, without an answering upstream.
+    fn resolution_failed(&self, log: &mut QLog<'_>, cause: Cause, group: &str) -> Outbound {
+        let to = &self.to;
+        log.rec.decision = Decision::Servfail;
+        let c = cause.as_str();
+        if log.records() {
+            log.rec.upstream = Some(UpstreamInfo {
+                group: group.to_owned(),
+                cause: Some(c.to_owned()),
+                ..Default::default()
+            });
+        }
+        let out = self.write_reply(to, 640, |b| {
+            reply::write_rcode(b, to, rcode::SERVFAIL, &[EdeOption::no_upstream(c)])
+        });
+        self.finish_reply(log, out, false)
+    }
+
     /// The outbound reply, with its rcode, TC and (for a reply the edge `made`) bytes logged.
     /// DoH reads the reply's freshness from the bytes themselves
     /// ([`picket_wire::reply::freshness`]), so no path has to report its TTLs.
@@ -1200,22 +1219,7 @@ impl<'a> Ctx<'a> {
     async fn answer_out(&self, log: &mut QLog<'_>, got: Got) -> Outbound {
         let to = &self.to;
         match got {
-            Got::Fail { cause, group } => {
-                log.rec.decision = Decision::Servfail;
-                let c = cause.as_str();
-                if log.records() {
-                    // No member gave an accepted answer: no answering upstream, only the cause.
-                    log.rec.upstream = Some(UpstreamInfo {
-                        group: group.to_string(),
-                        cause: Some(c.to_owned()),
-                        ..Default::default()
-                    });
-                }
-                let out = self.write_reply(to, 640, |b| {
-                    reply::write_rcode(b, to, rcode::SERVFAIL, &[EdeOption::no_upstream(c)])
-                });
-                self.finish_reply(log, out, false)
-            }
+            Got::Fail { cause, group } => self.resolution_failed(log, cause, &group),
             Got::Answer {
                 entry,
                 age,
@@ -1452,22 +1456,7 @@ impl<'a> Ctx<'a> {
             NameRoute::Default => self.fetch_name(&self.profile.group, target, false).await,
         };
         match got {
-            Got::Fail { cause, group } => {
-                log.rec.decision = Decision::Servfail;
-                let c = cause.as_str();
-                if log.records() {
-                    // No member gave an accepted answer: no answering upstream, only the cause.
-                    log.rec.upstream = Some(UpstreamInfo {
-                        group: group.to_string(),
-                        cause: Some(c.to_owned()),
-                        ..Default::default()
-                    });
-                }
-                let out = self.write_reply(to, 640, |b| {
-                    reply::write_rcode(b, to, rcode::SERVFAIL, &[EdeOption::no_upstream(c)])
-                });
-                self.finish_reply(log, out, false)
-            }
+            Got::Fail { cause, group } => self.resolution_failed(log, cause, &group),
             Got::Answer {
                 entry,
                 age,
