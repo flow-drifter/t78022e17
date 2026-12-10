@@ -134,7 +134,10 @@ impl WallClock {
 impl picket_lookup::Clock for WallClock {
     fn now(&self) -> jiff::Timestamp {
         let ms = self.offset_ms.load(std::sync::atomic::Ordering::SeqCst);
-        let now = self.sync.get().map_or_else(crate::util::now, |clock| clock.now());
+        let now = self
+            .sync
+            .get()
+            .map_or_else(crate::clock::host_now, |clock| clock.now());
         picket_api::time::saturating_add(now, jiff::SignedDuration::from_millis(ms))
     }
 

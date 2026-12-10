@@ -301,7 +301,7 @@ async fn status(
         .ok_or_else(|| ApiError::not_found("no such lookup provider"))?;
     let metrics = s.lookups.client(&id).map(|c| c.metrics());
     let rt = s.lookups.runtime(&id);
-    let now = crate::util::now();
+    let now = s.clock.now();
     let pid = id.clone();
     type Counts = (
         i64,
@@ -637,7 +637,7 @@ async fn temp_allows(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<TempAllowQuery>,
 ) -> ApiResult<Json<crate::web::api::RangedPage<TempAllowView>>> {
-    let range = q.range.parse(false, crate::util::now())?;
+    let range = q.range.parse(false, s.clock.now())?;
     let (from, to) = (
         range.map(|r| crate::util::ts(&r.from)),
         range.map(|r| crate::util::ts(&r.to)),
@@ -656,7 +656,7 @@ async fn temp_allows(
         return Err(ApiError::bad_request("state is active, recent or all"));
     }
     let edge = q.edge.clone();
-    let now = crate::util::now_ts();
+    let now = s.clock.now_ts();
     let rows: Vec<TempAllowView> =
         s.db.read(move |c| {
             // Newest first, keyed by (created_at, edge, allow id) for the cursor. The state filter

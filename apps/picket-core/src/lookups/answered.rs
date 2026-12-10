@@ -727,7 +727,7 @@ async fn check_claimed(
             let hold = state.lookups.scan_holds.hold(&b.provider, &b.name);
             // The window starts once the hold is taken (module docs): a retention that ran
             // before it cut below this window, and one after it spares what the hold covers.
-            let since = crate::util::window_start(crate::util::now(), window);
+            let since = crate::util::window_start(state.clock.now(), window);
             let answers = if profiles.is_empty() {
                 Vec::new()
             } else {

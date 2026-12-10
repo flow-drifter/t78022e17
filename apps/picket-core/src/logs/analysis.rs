@@ -718,6 +718,7 @@ pub fn start(state: &SharedState) {
                         st.metrics
                             .gauge(
                                 &st.metrics_db,
+                                &st.clock,
                                 "evidence_bytes",
                                 crate::metrics::labels("", &[]),
                                 used as f64,

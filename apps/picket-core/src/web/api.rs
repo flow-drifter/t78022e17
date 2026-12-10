@@ -639,7 +639,7 @@ pub struct EdgeView {
 
 async fn edge_views(s: &SharedState) -> ApiResult<Vec<(String, EdgeView)>> {
     let m = s.config.model().await?;
-    let now = crate::util::now();
+    let now = s.clock.now();
     let statuses: BTreeMap<String, StatusSummary> = crate::edges::statuses(&s.db, now)
         .await?
         .into_iter()
@@ -1038,7 +1038,7 @@ async fn metrics_chart(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<MetricsQuery>,
 ) -> ApiResult<Json<crate::metrics::query::Chart>> {
-    let now = jiff::Timestamp::now();
+    let now = s.clock.now();
     let range = q.range.parse(q.window.is_some(), now)?;
     let window = q.window.as_deref().unwrap_or("24h");
     let w = crate::metrics::query::Window::parse(window)
@@ -1336,7 +1336,7 @@ async fn identity(
         version: picket_api::release_version().into(),
         lanca_zones: s.lanca.load().zones().to_vec(),
         lanca_fingerprint: s.lanca.load().fingerprint(),
-        started_at: crate::util::ts(&s.edges.core_started_at(crate::util::now())),
+        started_at: crate::util::ts(&s.edges.core_started_at(s.clock.now())),
         lanca_download: "/lanca/ca.crt".into(),
         ui_embedded: super::assets::embedded(),
         plain_http: !tls,
@@ -1491,7 +1491,7 @@ async fn config_changes(
     if entity.as_ref().is_some_and(|e| e.len() > 64) || entity_id.as_ref().is_some_and(|e| e.len() > 256) {
         return Err(ApiError::bad_request("entity and entity_id: names"));
     }
-    let now = crate::util::now();
+    let now = s.clock.now();
     let retention = crate::util::sat_i64(s.settings().retention.config_changes.as_secs());
     let retained = now - jiff::SignedDuration::from_secs(retention);
     let range = match q.range.parse(false, now)? {
@@ -1577,7 +1577,7 @@ async fn list_alerts(
     {
         return Err(ApiError::bad_request("kind: an alert kind (GET alert-kinds)"));
     }
-    let range = q.range.parse(false, crate::util::now())?;
+    let range = q.range.parse(false, s.clock.now())?;
     q.filter.overlaps = range.map(|r| (crate::util::ts(&r.from), crate::util::ts(&r.to)));
     let page = PageQuery {
         cursor: q.cursor.clone(),

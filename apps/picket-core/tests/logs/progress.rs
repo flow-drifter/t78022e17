@@ -502,7 +502,11 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
             let tx = c.transaction()?;
             picket_core::metrics::outbox::queue_in(
                 &tx,
-                &[picket_core::dnssec::crosscheck::count("sinkhole", "dropped")],
+                &[picket_core::dnssec::crosscheck::count(
+                    "sinkhole",
+                    "dropped",
+                    clock.now(),
+                )],
                 &clock,
             )?;
             tx.commit()?;

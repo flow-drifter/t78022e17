@@ -1121,6 +1121,7 @@ async fn store_lags(state: &AppState, edge: &str, lags: &BTreeMap<String, f64>) 
             .metrics
             .gauge(
                 &state.metrics_db,
+                &state.clock,
                 "convergence_lag_s",
                 crate::metrics::labels(edge, &[("kind", kind)]),
                 *lag,
@@ -1148,7 +1149,7 @@ async fn fw_drift_gauges(state: &AppState, edge: &str, conditions: &[Condition])
         ));
     }
     // Stored like the other core gauges, so it can be charted (core.md §10).
-    state.metrics.gauges(&state.metrics_db, items).await;
+    state.metrics.gauges(&state.metrics_db, &state.clock, items).await;
 }
 
 /// Resolves, in `tx`, the `edge_activation_failed` alerts whose head a heartbeat's `versions`

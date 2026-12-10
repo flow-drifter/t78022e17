@@ -232,8 +232,8 @@ pub struct RecordClock {
 
 impl RecordClock {
     /// The clock now: `block_window` back from now is the Block cutoff once synchronised.
-    pub fn now(synced: bool, block_window: Duration) -> Self {
-        let now = crate::util::now();
+    pub fn now(clock: &crate::clock::Clock, synced: bool, block_window: Duration) -> Self {
+        let now = clock.now();
         Self {
             now,
             block_cutoff: synced.then(|| crate::util::window_start(now, block_window)),

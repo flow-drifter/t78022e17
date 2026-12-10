@@ -268,7 +268,7 @@ impl Buffer {
     pub fn push(&self, severity: Severity, target: &str, text: &str) {
         let text = plain(&picket_provider_sdk::secrets::redact_line(text));
         let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        ring.push(Timestamp::now(), severity, target, text, self.cap);
+        ring.push(crate::clock::host_now(), severity, target, text, self.cap);
     }
 
     /// The newest lines `filter` matches, older than `cursor` when one is given: at most `limit`

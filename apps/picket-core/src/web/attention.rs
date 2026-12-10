@@ -231,7 +231,7 @@ pub async fn watched(
 }
 
 pub async fn attention(State(s): State<SharedState>) -> ApiResult<Json<Attention>> {
-    let now = Timestamp::now();
+    let now = s.clock.now();
     let filter = AlertFilter {
         state: Some(AlertState::Open),
         ..Default::default()

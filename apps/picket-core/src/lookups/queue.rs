@@ -1140,11 +1140,10 @@ fn count(
     name: &str,
     l: &[(&str, &str)],
 ) {
-    let _ = state;
     items.push((
         name.to_string(),
         crate::metrics::labels("", l),
-        crate::util::now().as_millisecond(),
+        state.clock.now().as_millisecond(),
         1.0,
     ));
 }
@@ -1505,7 +1504,7 @@ async fn process_snapshot(
                 let (pid, nm) = (provider.to_string(), name.to_string());
                 let detail = detail.map(|d| (*d).clone());
                 let block_window = state.settings().retention.lookup_blocks.as_duration();
-                let obtained_at = obtained_at.min(crate::util::now());
+                let obtained_at = obtained_at.min(state.clock.now());
                 let (me, m2) = (state.alerts.clone(), model.clone());
                 let query_window = state.settings().retention.query_logs.as_duration();
                 let answer_claim = snapshot.clone();
@@ -1521,7 +1520,11 @@ async fn process_snapshot(
                         cache: &cache,
                     };
                     // Both the original answer time and this write's clock must be trusted.
-                    let clock = store::RecordClock::now(synced && decision_clock.synced(), block_window);
+                    let clock = store::RecordClock::now(
+                        &decision_clock,
+                        synced && decision_clock.synced(),
+                        block_window,
+                    );
                     let r = store::record(
                         &tx,
                         &pv,

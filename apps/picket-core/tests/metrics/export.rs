@@ -678,7 +678,7 @@ async fn deleted_providers_and_feeds_leave_the_export() {
     .into_iter()
     .chain([("feed_records".to_string(), f(("type", "dns")), 4.0)])
     .collect();
-    st.metrics.gauges(db, gauges).await;
+    st.metrics.gauges(db, &st.clock, gauges).await;
     st.metrics
         .count(
             db,
@@ -760,7 +760,7 @@ async fn every_series_is_exported_with_its_type_and_labels() {
         let name = s.name.to_string();
         match s.kind {
             Kind::CoreCounter => st.metrics.count(db, vec![(name, l, now, 2.0)]).await,
-            Kind::CoreGauge => st.metrics.gauges(db, vec![(name, l, 3.0)]).await,
+            Kind::CoreGauge => st.metrics.gauges(db, &st.clock, vec![(name, l, 3.0)]).await,
             // Job durations are totalled as jobs end (metrics::resources::JobTimes).
             Kind::CoreHistogram if s.name == "job_ms" => st.metrics.jobs.record(&l["kind"], 20),
             Kind::CoreHistogram => st.metrics.histograms(db, vec![(name, l, now, h.clone())]).await,

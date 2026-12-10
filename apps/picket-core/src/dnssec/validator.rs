@@ -450,7 +450,7 @@ struct AsOf {
 
 /// The host's wall clock in Unix seconds: only outside a validation, where no time was set.
 fn unix_now() -> u64 {
-    u64::try_from(jiff::Timestamp::now().as_second()).unwrap_or(0)
+    u64::try_from(crate::clock::host_now().as_second()).unwrap_or(0)
 }
 
 /// Core's wall clock in Unix seconds (README §2 Clocks).

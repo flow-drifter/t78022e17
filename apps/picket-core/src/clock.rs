@@ -77,7 +77,7 @@ impl Clock {
     pub fn now(&self) -> Timestamp {
         match &self.manual {
             Some(m) => m.now(),
-            None => Timestamp::now(),
+            None => host_now(),
         }
     }
 
@@ -198,6 +198,13 @@ fn timedatectl() -> bool {
         let _ = so.take(64).read_to_string(&mut out);
     }
     out.trim() == "yes"
+}
+
+/// The host's wall clock, for code no [`Clock`] reaches: what runs outside a started core (the
+/// `passwd` and `recover` commands, `init`, offline recovery), and callbacks that can't be given
+/// one. Everything else reads core's [`Clock`], so a test that moves the time moves it too.
+pub fn host_now() -> Timestamp {
+    Timestamp::now()
 }
 
 /// Where [`ManualTime::instant`] stops when an advance went past what an `Instant` holds (about

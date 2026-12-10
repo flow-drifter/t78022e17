@@ -351,7 +351,7 @@ pub async fn impact(
             ));
         }
     }
-    let now = jiff::Timestamp::now();
+    let now = s.clock.now();
     let from = now - jiff::SignedDuration::from_secs(crate::util::sat_i64(DEVICES_WINDOW_S));
     let devices_seen = if affected_profiles.is_empty() {
         None

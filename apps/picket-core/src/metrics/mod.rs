@@ -55,6 +55,7 @@ use picket_api::Histogram as Hist;
 use serde::Serialize;
 
 use self::Kind::{CoreCounter, CoreGauge, CoreHistogram, Counter, Gauge, Histogram};
+use crate::clock::Clock;
 use crate::retention::RetentionHook;
 use crate::scheduler::{BoxFuture, Step};
 use crate::state::AppState;
@@ -698,16 +699,16 @@ impl Metrics {
     }
 
     /// Sets a core gauge now (export) and stores its sample (charts).
-    pub async fn gauge(&self, db: &crate::db::Db, name: &str, l: Labels, v: f64) {
-        self.gauges(db, vec![(name.to_string(), l, v)]).await;
+    pub async fn gauge(&self, db: &crate::db::Db, clock: &Clock, name: &str, l: Labels, v: f64) {
+        self.gauges(db, clock, vec![(name.to_string(), l, v)]).await;
     }
 
     /// Sets core gauges now (export) and stores their samples in one write (charts).
-    pub async fn gauges(&self, db: &crate::db::Db, items: Vec<(String, Labels, f64)>) {
+    pub async fn gauges(&self, db: &crate::db::Db, clock: &Clock, items: Vec<(String, Labels, f64)>) {
         if items.is_empty() {
             return;
         }
-        let now = jiff::Timestamp::now().as_millisecond();
+        let now = clock.now().as_millisecond();
         let mut points = Vec::with_capacity(items.len());
         for (name, l, v) in items {
             self.counters.set_gauge(&name, l.clone(), v);
@@ -750,7 +751,7 @@ pub fn spawn_core_sampler(state: crate::state::SharedState) {
             }
             let boot = state.metrics.core_boot.clone();
             let up = picket_api::duration::as_millis_i64(state.metrics.started.elapsed());
-            let now = jiff::Timestamp::now().as_millisecond();
+            let now = state.clock.now().as_millisecond();
             let r = state
                 .metrics_db
                 .write(move |c| {
