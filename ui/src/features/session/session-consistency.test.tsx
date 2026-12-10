@@ -7,7 +7,7 @@ import userEvent from "@testing-library/user-event";
 import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { FakeWebSocket } from "@/test/setup";
-import { session } from "@/api/session";
+import { session, signOutWarning } from "@/api/session";
 import { qk } from "@/api/queries";
 import fixtures from "@/test/fixtures/core.json";
 import { sessionCheck } from "@/api/events";
@@ -987,7 +987,8 @@ describe("Try again with the session known", () => {
  * Core's sessions as a mock: the browser's one cookie (`jar`), shared by its tabs, names a session
  * (`A`, `B`) or nothing; ended sessions stay ended. DELETE /session applies core's precondition: with
  * `session`, it ends the presented session only if that is the one named, and answers 409
- * `session_mismatch` (nothing ended, no cookie set) when the cookie names another live one.
+ * `session_mismatch` (nothing ended, no cookie set) when the cookie names another live one, and 409
+ * `session_unconfirmed` (the same) when the browser presents no cookie for the named one.
  */
 function sessionsCore(first: (() => unknown) | null = null) {
   const views = {
@@ -1010,6 +1011,8 @@ function sessionsCore(first: (() => unknown) | null = null) {
         const named = c.query.get("session");
         const presented = live();
         if (named !== null && presented !== null && views[presented].id !== named) return reply(409, { error: { code: "session_mismatch", message: "this browser's session is not the one the sign-out names; nothing was signed out" } });
+        if (named !== null && (core.jar === null || views[core.jar].id !== named))
+          return reply(409, { error: { code: "session_unconfirmed", message: "this browser presents no cookie for the session the sign-out names, so core couldn't confirm it ended; nothing was signed out" } });
         if (presented) core.ended.add(presented);
         core.jar = null;
         return reply(204, undefined);
@@ -1059,6 +1062,24 @@ describe("Try again names the session it is for", () => {
     await user.click(screen.getByRole("button", { name: "Sign out" }));
     expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
     expect(m.core.ended.has("B")).toBe(true);
+  });
+
+  it("after another tab's sign-out cleared the cookie, unseen here: core can't confirm the session named, and the page says it is unconfirmed", async () => {
+    const user = userEvent.setup();
+    signOutWarning.set(null);
+    const m = sessionsCore(unavailable);
+    mockApi(m.routes);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    await screen.findByRole("alert", undefined, T);
+    m.core.jar = null;
+    await tryAgain(user);
+    const note = await screen.findByRole("alert", undefined, T);
+    await waitFor(() => expect(note).toHaveTextContent("couldn't confirm it ended"), T);
+    expect(note).toHaveTextContent("Sign-out not confirmed");
+    expect(m.core.ended.has("A")).toBe(false);
+    expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull();
+    expect(signOutWarning.get()).toBeNull();
   });
 
   it("for a session already ended (the first DELETE's answer was lost): core clears the stale cookie, and the page is signed out", async () => {

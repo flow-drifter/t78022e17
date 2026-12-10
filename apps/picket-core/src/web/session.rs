@@ -1109,8 +1109,9 @@ pub struct SignOutQuery {
     /// The session this sign-out is for (`SessionView::id`), when it retries one that wasn't
     /// confirmed: core then ends only that session. When the request presents any other current
     /// session (another tab signed in since, replacing the browser's cookie, or beside it), nothing
-    /// is ended and no cookie is set: `409 session_mismatch`. Left out: every session the request
-    /// presents.
+    /// is ended and no cookie is set: `409 session_mismatch`. When it presents no cookie for the
+    /// named session, nothing is ended and no cookie is set either: `409 session_unconfirmed`. Left
+    /// out: every session the request presents.
     pub session: Option<String>,
 }
 
@@ -1121,7 +1122,9 @@ pub struct SignOutQuery {
 ///
 /// With `session` ([`SignOutQuery`]), it first checks that no presented current session is another
 /// one: `409 session_mismatch` ends nothing and sets no cookie, and `503` (when the session policy
-/// keeps changing, so whether one is current can't be told) asks for a retry.
+/// keeps changing, so whether one is current can't be told) asks for a retry. Then that it presents
+/// a cookie for the named session, live or ended: without one, `409 session_unconfirmed` ends
+/// nothing and sets no cookie.
 ///
 /// When more than [`MAX_PRESENTED`] matching cookies are sent, refuses with `400 bad_request`
 /// without clearing cookies or confirming complete sign-out. Without `session`, it first revokes
@@ -1163,6 +1166,17 @@ pub async fn logout(
                 Check::Inconclusive => return policy_unavailable(),
                 Check::Ended => {}
             }
+        }
+        // No cookie for the named session: whether it ended can't be told from this request (another
+        // tab's sign-out may have cleared its cookie while it stays live). Nothing is ended and no
+        // cookie is set.
+        if !keys.iter().any(|k| session_id(k) == id) {
+            return ApiError::new(
+                StatusCode::CONFLICT,
+                "session_unconfirmed",
+                "this browser presents no cookie for the session the sign-out names, so core couldn't confirm it ended; nothing was signed out",
+            )
+            .into_response();
         }
     }
     let ip = peer_ip(peer);
