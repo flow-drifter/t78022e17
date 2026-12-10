@@ -9,6 +9,9 @@
 //! - **The buffer.** The lines the service writes to stderr while it routes its lines (the SSD
 //!   isn't taking them) are also kept in memory, newest [`BUFFER_BYTES`] ([`BUFFER`]). A page
 //!   merges them with the files' lines by time.
+//! - **Order.** Each source gives its lines in the order they were written, newest first, and a
+//!   page merges the two by time. A clock stepped back (before it is synchronised) can put an
+//!   older time after a newer one within a source; the order written is kept.
 //! - **Cursors** hold a position in each: a sequence number in this run's buffer, and a file by
 //!   device and inode (rotation renames a file and keeps its inode) with a byte offset. A cursor
 //!   from an earlier run, or into a file retention deleted, says so ([`Gap`]).
@@ -161,10 +164,16 @@ impl Buffer {
         }
     }
 
-    /// Keeps `line`, written to stderr at `at` (already redacted, [`crate::diag_log`]).
-    pub fn push(&self, at: Timestamp, line: &[u8]) {
+    /// Keeps `line`, written to stderr now (already redacted, [`crate::diag_log`]).
+    pub fn push(&self, line: &[u8]) {
+        self.push_with(Timestamp::now, line);
+    }
+
+    /// Keeps `line`, stamped by `now` under the lock, so times follow sequence numbers.
+    fn push_with(&self, now: impl FnOnce() -> Timestamp, line: &[u8]) {
         let raw = String::from_utf8_lossy(line).trim_end().to_owned();
         let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = now();
         ring.seq += 1;
         let h = Held {
             seq: ring.seq,
@@ -283,10 +292,17 @@ fn listing(dir: &Path) -> Vec<FileId> {
         .filter(|m| m.is_file() && m.uid() == euid)
         .map(|m| FileId::of(&m));
     let rotated = crate::diag_log::rotated(dir).unwrap_or_default();
-    current
+    let mut out: Vec<FileId> = Vec::new();
+    // A rotation between the two looks can show one file twice: once is enough.
+    for id in current
         .into_iter()
         .chain(rotated.iter().rev().map(|(_, _, m)| FileId::of(m)))
-        .collect()
+    {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// Opens the file `id` is now, wherever rotation has renamed it; `None` once it's gone.
@@ -375,6 +391,10 @@ impl<'a> Files<'a> {
             started: FilePos::Done,
         };
         let Some(dir) = files.dir else {
+            // The SSD isn't passing now: a cursor keeps its place in the files for when it is.
+            if let Some(p @ FilePos::At(..)) = pos {
+                files.pos = p;
+            }
             return (files, false);
         };
         let mut removed = false;
@@ -622,7 +642,8 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
         };
         items.push(line);
     }
-    if !more && gap.is_none() && snap.dropped {
+    // Only when the dropped lines were the cursor's to read: not when it held none of the buffer's.
+    if !more && gap.is_none() && snap.dropped && snap.bound > 0 {
         gap = Some(Gap::Dropped);
     }
     let next_cursor = more.then(|| {
@@ -725,9 +746,9 @@ mod tests {
         let at = ts("2026-12-10T10:00:00Z");
         for i in 0..5 {
             let level = if i % 2 == 0 { "WARN" } else { "INFO" };
-            b.push(at, format!(" {level} line {i}\n").as_bytes());
+            b.push_with(|| at, format!(" {level} line {i}\n").as_bytes());
         }
-        b.push(at, b"picket-edge-helper: ERROR helper line\n");
+        b.push_with(|| at, b"picket-edge-helper: ERROR helper line\n");
         let p = page_from(&b, None, &q(Source::Edge, 2, None), SCAN_BYTES).unwrap();
         assert_eq!(texts(&p), ["line 4", "line 3"]);
         let p = page_from(
@@ -763,7 +784,7 @@ mod tests {
 
         let small = Buffer::new(3 * ("line 0".len() + 6 + LINE_OVERHEAD));
         for i in 0..5 {
-            small.push(at, format!(" INFO line {i}").as_bytes());
+            small.push_with(|| at, format!(" INFO line {i}").as_bytes());
         }
         let p = page_from(&small, None, &q(Source::Edge, 10, None), SCAN_BYTES).unwrap();
         assert_eq!(texts(&p), ["line 4", "line 3", "line 2"]);
@@ -781,14 +802,14 @@ mod tests {
     fn a_cursor_from_an_earlier_run_says_its_buffered_lines_are_gone() {
         let at = ts("2026-12-10T10:00:00Z");
         let earlier = Buffer::new(BUFFER_BYTES);
-        earlier.push(at, b" INFO a");
-        earlier.push(at, b" INFO b");
+        earlier.push_with(|| at, b" INFO a");
+        earlier.push_with(|| at, b" INFO b");
         let c = page_from(&earlier, None, &q(Source::Edge, 1, None), SCAN_BYTES)
             .unwrap()
             .next_cursor
             .unwrap();
         let now = Buffer::new(BUFFER_BYTES);
-        now.push(at, b" INFO c");
+        now.push_with(|| at, b" INFO c");
         let p = page_from(&now, None, &q(Source::Edge, 10, Some(&c)), SCAN_BYTES).unwrap();
         assert!(p.items.is_empty() && p.next_cursor.is_none(), "{p:?}");
         assert_eq!(p.gap, Some(Gap::Restarted));
@@ -881,8 +902,8 @@ mod tests {
         let dir = d.path();
         append(&dir.join(FILE), &[(1, " INFO file 1"), (3, " INFO file 3")]);
         let b = Buffer::new(BUFFER_BYTES);
-        b.push(ts("2026-12-10T10:00:02Z"), b" WARN memory 2");
-        b.push(ts("2026-12-10T10:00:04Z"), b" WARN memory 4");
+        b.push_with(|| ts("2026-12-10T10:00:02Z"), b" WARN memory 2");
+        b.push_with(|| ts("2026-12-10T10:00:04Z"), b" WARN memory 4");
         let p = page_from(&b, Some(dir), &q(Source::Edge, 3, None), SCAN_BYTES).unwrap();
         assert_eq!(texts(&p), ["memory 4", "file 3", "memory 2"]);
         let p = page_from(
@@ -968,11 +989,11 @@ mod tests {
         assert!(p.items[0].text.len() <= MAX_LINE);
 
         // A buffered line written after the first page isn't older than its cursor.
-        b.push(ts("2026-12-10T10:00:01Z"), b" INFO older");
+        b.push_with(|| ts("2026-12-10T10:00:01Z"), b" INFO older");
         append(&dir.join(FILE), &[(4, " INFO newer")]);
         let p = page_from(&b, Some(dir), &q(Source::Edge, 1, None), SCAN_BYTES).unwrap();
         assert_eq!(texts(&p), ["newer"]);
-        b.push(ts("2026-12-10T10:00:09Z"), b" INFO later");
+        b.push_with(|| ts("2026-12-10T10:00:09Z"), b" INFO later");
         let p = page_from(
             &b,
             Some(dir),
@@ -983,6 +1004,31 @@ mod tests {
         assert_eq!(p.items.len(), 2);
         assert_eq!(p.items[1].text, "older");
         assert!(texts(&p).iter().all(|t| *t != "later"), "{:?}", texts(&p));
+    }
+
+    #[test]
+    fn a_cursor_keeps_its_file_place_while_the_ssd_is_down_and_no_unrelated_drop_is_reported() {
+        let d = log_dir();
+        let dir = d.path();
+        append(
+            &dir.join(FILE),
+            &[(1, " INFO one"), (2, " INFO two"), (3, " INFO three")],
+        );
+        let b = Buffer::new(3 * (" INFO memory".len() + LINE_OVERHEAD));
+        let p = page_from(&b, Some(dir), &q(Source::Edge, 1, None), SCAN_BYTES).unwrap();
+        assert_eq!(texts(&p), ["three"]);
+        // The SSD fails: lines go to the buffer, and are written after this cursor, so not older.
+        for _ in 0..5 {
+            b.push_with(|| ts("2026-12-10T10:00:05Z"), b" INFO memory");
+        }
+        let c = p.next_cursor.unwrap();
+        let p = page_from(&b, None, &q(Source::Edge, 10, Some(&c)), SCAN_BYTES).unwrap();
+        // Nothing to read now; the buffer's drops weren't this cursor's lines to read.
+        assert!(p.items.is_empty() && p.gap.is_none(), "{p:?}");
+        // Back: the same cursor goes on in the files.
+        let p = page_from(&b, Some(dir), &q(Source::Edge, 10, Some(&c)), SCAN_BYTES).unwrap();
+        assert_eq!(texts(&p), ["two", "one"]);
+        assert_eq!(p.gap, None);
     }
 
     #[test]
@@ -1007,12 +1053,12 @@ mod tests {
         let at = ts("2026-12-10T10:00:00Z");
         let big = "x".repeat(PAGE_BYTES / 2);
         for _ in 0..3 {
-            b.push(at, format!(" INFO {big}").as_bytes());
+            b.push_with(|| at, format!(" INFO {big}").as_bytes());
         }
         let p = page_from(&b, None, &q(Source::Edge, 0, None), SCAN_BYTES).unwrap();
         assert_eq!(p.items.len(), 1);
         assert!(p.next_cursor.is_some());
-        b.push(at, format!(" INFO {}", "y".repeat(PAGE_BYTES * 2)).as_bytes());
+        b.push_with(|| at, format!(" INFO {}", "y".repeat(PAGE_BYTES * 2)).as_bytes());
         let p = page_from(&b, None, &q(Source::Edge, 0, None), SCAN_BYTES).unwrap();
         assert_eq!(p.items.len(), 1);
         assert!(p.items[0].text.len() <= MAX_LINE && p.items[0].text.ends_with('…'));

@@ -387,11 +387,8 @@ impl Router {
                             dir.display(),
                             crate::diag::cap(&e)
                         );
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "nowhere left to report a failed fallback write"
-                        )]
-                        let _ = fallback.write_all(note.as_bytes());
+                        // Kept for the viewer as well, as any line that goes to stderr.
+                        to(fallback, note.as_bytes());
                         t.write_failed();
                     }
                 }
@@ -405,7 +402,7 @@ impl Router {
 /// its lines, it's kept in [`crate::diag_read::BUFFER`] as well, for the viewer.
 fn to(fallback: &mut dyn Write, line: &[u8]) {
     if routed() {
-        crate::diag_read::BUFFER.push(Timestamp::now(), line);
+        crate::diag_read::BUFFER.push(line);
     }
     if fallback.write_all(line).is_err() {
         LOST.fetch_add(1, Ordering::Relaxed);
