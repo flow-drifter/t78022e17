@@ -1620,6 +1620,12 @@ mod auto_ssd {
         );
         assert!(!w.exists(ID));
         assert_eq!(granted(&w), None);
+
+        // Picket's own, whatever its group: both accept it.
+        w.sys.set_owner(&format!("{VOL}/.srv/picket"), 880, 0);
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert_eq!(granted(&w).as_deref(), Some(VOL));
     }
 
     #[test]

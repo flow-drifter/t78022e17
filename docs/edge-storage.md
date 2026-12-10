@@ -36,10 +36,15 @@ or a virtual one (`/dev/mmcblk*`, `/dev/mtdblock*`, `/dev/loop*`, `/dev/zram*`).
 - If a drive is recorded but missing, `install` warns and the edge reports `ssd_unavailable`. After
   replacing the drive, run `install` again: the new drive gets the recorded id. If the gateway no
   longer has a drive, run `picket-edge setup --ssd-dir none`.
+- If the drive holds another gateway's `.picket-ssd`, `install` warns and leaves it, and the edge
+  doesn't use the drive (`foreign`). To give the drive to this gateway, delete that file and run
+  `install` again.
 
 `setup --ssd-dir` without `--core`, `--core-key` or `--name` changes only `ssd_dir`. It also works
-before the first `install`, for example to opt out. It refuses any path `install` would refuse. To
-apply a change:
+before the first `install`, for example to opt out. It checks the path itself as `install` does: its
+form, and that it overlaps neither `data_dir` nor a directory root owns. Only `install` checks the
+drive; it warns, and doesn't prepare the directory, if the path isn't on a usable mount. To apply a
+change:
 
 1. Run `picket-edge-update install` as root. It prepares the directory and updates the units, and
    restarts the edge if its unit changed.
@@ -47,8 +52,9 @@ apply a change:
    `systemctl restart picket-edge.service`. The edge reads `edge.json` only when it starts, and the
    unit doesn't change if, say, the new path is on the same drive.
 
-`picket-edge status` shows the SSD directory in use, or `-` without one (`null` with `--json`). Data
-in the previous directory isn't moved or deleted.
+`picket-edge status` shows the edge's SSD directory as `ssd_dir`, or `-` without one (`null` with
+`--json`), and whether the SSD passes its checks now as `ssd`. Data in the previous directory isn't
+moved or deleted.
 
 ## Diagnostics
 

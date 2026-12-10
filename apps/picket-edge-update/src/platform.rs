@@ -331,9 +331,8 @@ pub fn resolve_ssd_mount(
             if sys.mount_id(leaf.file(), &leaf_meta, leaf.logical()) != Some(m.id) {
                 return SsdMount::Forbidden;
             }
-            if sys.owner(&leaf_meta, leaf.logical())
-                != (crate::accounts::PICKET_UID, crate::accounts::PICKET_GID)
-            {
+            // By its user alone, as `install` accepts an existing folder.
+            if sys.owner(&leaf_meta, leaf.logical()).0 != crate::accounts::PICKET_UID {
                 return SsdMount::Forbidden;
             }
         }
