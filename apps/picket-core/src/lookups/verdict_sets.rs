@@ -1549,7 +1549,7 @@ mod tests {
     #[test]
     fn live_records_are_canonical_and_drop_expired_and_tombstones() {
         let cache = picket_api::edge_config::VerdictCacheSettings::default();
-        let now = crate::util::now();
+        let now = jiff::Timestamp::now();
         let at = crate::util::ts(&(now - jiff::SignedDuration::from_mins(5)));
         let r = live_record(&cache, Some("block"), Some(7.5), Some("malware".into()), &at, now).unwrap();
         assert_eq!(r.verdict, VerdictKind::Block);
@@ -1574,7 +1574,7 @@ mod tests {
             &[b"kept.example", b"n7.example"],
             picket_bundle::hash::KeyHash(7),
         );
-        let now = crate::util::now();
+        let now = jiff::Timestamp::now();
         let at = |m: i64| now - jiff::SignedDuration::from_mins(m);
         let rec = |v: VerdictKind, a: Timestamp| {
             VerdictRecord {
@@ -1714,7 +1714,7 @@ mod tests {
         assert_eq!(measure_overlay(&m), 0);
         let rec = VerdictRecord {
             verdict: VerdictKind::Block,
-            obtained_at: crate::util::now(),
+            obtained_at: jiff::Timestamp::now(),
             score: None,
             reason: Some("x".repeat(40)),
         };

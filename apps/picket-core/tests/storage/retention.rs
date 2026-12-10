@@ -16,7 +16,7 @@ async fn hourly_job_ages_out_foundation_data() {
     .await;
     c.state.clock.pin(true);
     let old = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(80)));
-    let recent = picket_core::util::now_ts();
+    let recent = picket_core::clock::host_now_ts();
     let (o, r) = (old.clone(), recent.clone());
     c.state
         .db
@@ -679,7 +679,7 @@ async fn key_hits_go_once_their_key_leaves_the_bundle() {
     // step of the walk; a hit of a key still in its bundle stays.
     let c = common::start_core(Some(serde_json::json!({"web": {"tls": "off"}}))).await;
     c.state.clock.pin(true);
-    let now = picket_core::util::now_ts();
+    let now = picket_core::clock::host_now_ts();
     // `org.kept` is in bundle `zz`'s key set.
     c.state.keys.put_head("zz", &[("org.kept", 2)]).unwrap();
     c.state
@@ -777,7 +777,7 @@ async fn key_hits_of_a_damaged_key_set_stay_until_it_is_whole() {
     bytes[usize::try_from(off + len / 2).unwrap()] ^= 0x5a;
     std::fs::write(file.path(), &bytes).unwrap();
     drop(file);
-    let now = picket_core::util::now_ts();
+    let now = picket_core::clock::host_now_ts();
     c.state
         .db
         .write(move |conn| {
@@ -1020,7 +1020,7 @@ async fn a_blob_goes_only_once_nothing_names_it() {
         .write(move |conn| {
             use picket_core::blobs::{kind, put};
             let tx = conn.transaction()?;
-            let now = picket_core::util::now_ts();
+            let now = picket_core::clock::host_now_ts();
             // Each first registered as one kind and named only by a row of another.
             let release = put(&tx, jiff::Timestamp::now(), &dir, kind::RELEASE, b"edge release bytes a feed downloaded")?;
             tx.execute(

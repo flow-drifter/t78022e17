@@ -228,7 +228,12 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
     snap.manifest = Manifest {
         format: archive::FORMAT.into(),
         format_version: archive::FORMAT_VERSION,
-        created_at: crate::util::now_ts(),
+        created_at: crate::util::ts(
+            &from
+                .core
+                .as_ref()
+                .map_or_else(crate::clock::host_now, |s| s.clock.now()),
+        ),
         core_version: picket_api::release_version().into(),
         core_schema: crate::db::schema::CORE.version,
         instance_id: marker.instance_id,

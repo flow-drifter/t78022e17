@@ -189,7 +189,7 @@ async fn publish_verdict_set(s: &Setup, provider: &str, entries: &[(&str, Option
             "SELECT cache_generation FROM lookup_providers WHERE id = '{provider}'"
         ))
         .await;
-    let now_s = picket_core::util::now_ts();
+    let now_s = picket_core::clock::host_now_ts();
     let prov = provider.to_string();
     let owned: Vec<(String, Option<String>)> = entries
         .iter()

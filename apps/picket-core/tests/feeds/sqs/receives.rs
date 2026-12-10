@@ -565,7 +565,7 @@ async fn a_nudge_during_a_check_makes_the_provider_due_again() {
         .write(|db| {
             db.execute(
                 "UPDATE feed_provider_state SET nudged_at = ?1 WHERE provider_id = 'q'",
-                [picket_core::util::now_ts()],
+                [picket_core::clock::host_now_ts()],
             )?;
             Ok::<_, anyhow::Error>(())
         })

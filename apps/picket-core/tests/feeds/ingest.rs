@@ -3212,7 +3212,13 @@ async fn a_failed_or_interrupted_run_leaves_no_partial_applied_set() {
             .db
             .write(move |db| {
                 let tx = db.transaction()?;
-                picket_core::blobs::register(&tx, &b, "manual_file", size, &picket_core::util::now_ts())?;
+                picket_core::blobs::register(
+                    &tx,
+                    &b,
+                    "manual_file",
+                    size,
+                    &picket_core::clock::host_now_ts(),
+                )?;
                 tx.commit()?;
                 Ok::<_, anyhow::Error>(())
             })

@@ -1701,7 +1701,7 @@ async fn waiting_imports_are_bounded_in_bytes() {
                     &mut std::io::sink(),
                 )?;
                 let tx = db.transaction()?;
-                picket_core::blobs::register(&tx, &b3, "download", size, &picket_core::util::now_ts())?;
+                picket_core::blobs::register(&tx, &b3, "download", size, &picket_core::clock::host_now_ts())?;
                 tx.commit()?;
                 Ok::<_, anyhow::Error>(())
             })

@@ -1332,7 +1332,7 @@ mod tests {
             &o3,
             kind::MANUAL_FILE,
             other.len() as u64,
-            &crate::util::now_ts(),
+            &crate::clock::host_now_ts(),
         )
         .unwrap();
         assert_eq!(read(&tx, d.path(), &o3).unwrap().unwrap(), other.as_bytes());

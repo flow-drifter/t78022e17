@@ -278,7 +278,7 @@ async fn offered(c: &common::Core, edge: &str, bundle: &str, head: &str, config:
     c.state
         .db
         .write(move |conn| {
-            let now = picket_core::util::now_ts();
+            let now = picket_core::clock::host_now_ts();
             conn.execute(
                 "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
                  VALUES (?1, ?2, '{}', '{}', 'x', ?3)",
@@ -364,7 +364,7 @@ async fn published_manifest(c: &common::Core, edge: &str, id: &str) {
             conn.execute(
                 "INSERT INTO edge_manifests(manifest_id, edge_id, pub_seq, published_at, body_json)
                  VALUES (?1, ?2, -1, ?3, '{}')",
-                rusqlite::params![id, edge, picket_core::util::now_ts()],
+                rusqlite::params![id, edge, picket_core::clock::host_now_ts()],
             )?;
             Ok::<_, anyhow::Error>(())
         })

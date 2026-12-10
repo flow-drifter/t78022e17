@@ -134,7 +134,7 @@ pub fn install(
         move_items(&cand, data_dir)?;
         put_marker(&cand, data_dir)?;
         op.step = None;
-        op.installed_at = Some(crate::util::now_ts());
+        op.installed_at = Some(crate::clock::host_now_ts());
         op.set(Phase::Starting);
         persist(op)?;
         if let Err(e) = remove_any(&candidate_dir(data_dir, &op.id)) {
@@ -307,7 +307,7 @@ pub fn carry(data_dir: &Path, cand_db: &Path) -> Result<String> {
                 false
             }
         };
-    let now = crate::util::now_ts();
+    let now = crate::clock::host_now_ts();
     let dataset = super::new_dataset_id();
     let tx = c.transaction()?;
     if attached {

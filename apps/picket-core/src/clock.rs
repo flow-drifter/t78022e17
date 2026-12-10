@@ -24,12 +24,11 @@
 //! both clocks from it. Both stand still until the test moves them: [`ManualTime::advance`]
 //! moves both, and [`ManualTime::step_wall`] moves only the wall clock, as an NTP step does.
 //! Code that reads the time this way gets retries, expiries and timestamps a test can drive
-//! without waiting. Code that still reads the system time keeps running in real time beside it.
-//! So only paths that read both their deadlines and "now" through the clock can be driven.
-//! So far those are the compiler's failure retries, the times its builds and failures record,
-//! the time a proposed tier split's dry run and release are decided at (#158), and the time
-//! DNSSEC chain and fallback answers are checked against (#206). Other paths
-//! move over as their tests need it.
+//! without waiting. Every wall-clock read in core goes through it: `clippy.toml` bans
+//! `jiff::Timestamp::now`, and what no [`Clock`] reaches uses [`host_now`]. Durations don't have
+//! to: I/O timeouts and many periodic tasks stay on tokio's clock, which keeps running in real
+//! time (a `ManualTime` stands still, so a network timeout on it would never fire), and only
+//! those that read their deadline from [`Clock::instant`] can be driven.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -203,8 +202,17 @@ fn timedatectl() -> bool {
 /// The host's wall clock, for code no [`Clock`] reaches: what runs outside a started core (the
 /// `passwd` and `recover` commands, `init`, offline recovery), and callbacks that can't be given
 /// one. Everything else reads core's [`Clock`], so a test that moves the time moves it too.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place core reads the host's wall clock"
+)]
 pub fn host_now() -> Timestamp {
     Timestamp::now()
+}
+
+/// [`host_now`] in the storage form ([`crate::util::ts`]).
+pub fn host_now_ts() -> String {
+    crate::util::ts(&host_now())
 }
 
 /// Where [`ManualTime::instant`] stops when an advance went past what an `Instant` holds (about
@@ -227,7 +235,7 @@ struct Manual {
 
 impl Default for ManualTime {
     fn default() -> Self {
-        Self::starting_at(Timestamp::now())
+        Self::starting_at(host_now())
     }
 }
 
@@ -350,6 +358,26 @@ pub fn held_since(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clippy reads core's `clippy.toml` instead of the workspace's, so core's holds every
+    /// setting of the workspace's, and the ban on reading the host's clock beside [`Clock`].
+    #[test]
+    fn clippy_settings_follow_the_workspace() {
+        fn settings(s: &str) -> std::collections::BTreeSet<&str> {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect()
+        }
+        let core = settings(include_str!("../clippy.toml"));
+        let workspace = settings(include_str!("../../../clippy.toml"));
+        let missing: Vec<_> = workspace.difference(&core).collect();
+        assert!(
+            missing.is_empty(),
+            "apps/picket-core/clippy.toml lacks {missing:#?}"
+        );
+        assert!(core.iter().any(|l| l.contains("\"jiff::Timestamp::now\"")));
+    }
 
     /// Re-evaluating a condition that still holds keeps its start, so the delay elapses: a start
     /// reset on every evaluation would never reach it. It restarts after it stopped holding.

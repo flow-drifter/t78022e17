@@ -303,7 +303,7 @@ pub fn init_with_hook(
     // 1. The init file, first.
     let state = InitState {
         format: 1,
-        started_at: crate::util::now_ts(),
+        started_at: crate::clock::host_now_ts(),
         identity_preplaced: preplaced,
     };
     write_durable(
@@ -358,7 +358,7 @@ pub fn init_with_hook(
     let marker = Marker {
         format: MARKER_FORMAT,
         instance_id,
-        created_at: crate::util::now_ts(),
+        created_at: crate::clock::host_now_ts(),
         created_by: picket_api::release_version().to_string(),
     };
     crate::util::write_atomic(

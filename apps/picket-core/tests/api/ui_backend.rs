@@ -241,7 +241,7 @@ async fn one_result_and_one_copy_by_id() {
         .write(|c| {
             c.execute(
                 "INSERT INTO dnssec_results(qname, qtype, outcome, detail, at) VALUES ('a.example', 'A', 'bogus', '{\"kind\":\"no_signature\"}', ?1)",
-                [picket_core::util::now_ts()],
+                [picket_core::clock::host_now_ts()],
             )?;
             Ok::<_, anyhow::Error>(c.last_insert_rowid())
         })
@@ -267,7 +267,7 @@ async fn one_result_and_one_copy_by_id() {
         ))
         .await
         .unwrap();
-    let record = picket_core::logs::record::record_id(&picket_core::util::now_ts(), "e-1", "b1", 7);
+    let record = picket_core::logs::record::record_id(&picket_core::clock::host_now_ts(), "e-1", "b1", 7);
     let aid = a.id;
     let mut w: Vec<u8> = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
     w.extend_from_slice(&[
@@ -284,7 +284,7 @@ async fn one_result_and_one_copy_by_id() {
         .write(move |c| {
             c.execute(
                 "INSERT INTO alert_evidence(alert_id, edge_id, boot, seq, ts, record_json) VALUES (?1, 'e-1', 'b1', 7, ?2, ?3)",
-                rusqlite::params![aid, picket_core::util::now_ts(), record_json],
+                rusqlite::params![aid, picket_core::clock::host_now_ts(), record_json],
             )?;
             Ok::<_, anyhow::Error>(())
         })
@@ -303,7 +303,7 @@ async fn one_result_and_one_copy_by_id() {
         page["items"][0]["response_decoded"]["answer"][0]["data"], "192.0.2.1",
         "{page}"
     );
-    let other = picket_core::logs::record::record_id(&picket_core::util::now_ts(), "e-1", "b1", 8);
+    let other = picket_core::logs::record::record_id(&picket_core::clock::host_now_ts(), "e-1", "b1", 8);
     let (st, _) = get(&c, &format!("/alerts/{aid}/evidence/{other}")).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let (_, detail) = get(&c, &format!("/alerts/{aid}")).await;

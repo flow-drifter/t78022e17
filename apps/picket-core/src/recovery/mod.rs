@@ -32,6 +32,9 @@
 //!    back to the parked state (`failed`), once: a candidate that can't start never makes core
 //!    restart in a loop. The parked state is kept for [`WINDOW`] after a completed recovery.
 //!
+//! An operation outlives the cores that run it and parts of it run with none, so its times are the
+//! host's ([`crate::clock::host_now`]), never a core's clock.
+//!
 //! What stays with the instance being replaced, and why, is decision record 0240's.
 
 pub mod api;
@@ -50,6 +53,7 @@ use anyhow::{Context, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::clock::{host_now, host_now_ts};
 use crate::error::ExitError;
 
 /// The recovery's directory under the data directory: not cleaned at start.
@@ -189,7 +193,7 @@ pub struct Operation {
 
 impl Operation {
     pub fn new(id: String, source: &str, archive_bytes: u64) -> Self {
-        let now = crate::util::now_ts();
+        let now = host_now_ts();
         Self {
             id,
             phase: Phase::Validating,
@@ -210,7 +214,7 @@ impl Operation {
 
     fn set(&mut self, phase: Phase) {
         self.phase = phase;
-        self.updated_at = crate::util::now_ts();
+        self.updated_at = host_now_ts();
         if phase.is_final() {
             self.finished_at = Some(self.updated_at.clone());
         }
@@ -234,7 +238,7 @@ impl State {
         if let Some(op) = self.current.take_if(|o| o.phase.is_final()) {
             self.recent.insert(0, op);
         }
-        let now = crate::util::now();
+        let now = host_now();
         let mut n = 0;
         self.recent.retain(|o| {
             n += 1;
@@ -451,7 +455,7 @@ pub fn write_op(data_dir: &Path, op: &Operation) -> Result<()> {
 /// Removes parked and failed states past [`WINDOW`], and anything under `recovery/` no
 /// operation names (an upload or candidate a stop left behind). Best effort.
 fn expire(data_dir: &Path, st: &State) {
-    let now = crate::util::now();
+    let now = host_now();
     let current = st.current.as_ref().map(|o| o.id.as_str());
     let keep_previous = |id: &str| {
         st.recent.iter().any(|o| {
@@ -520,7 +524,7 @@ pub fn confirm_start(data_dir: &Path, at: &AtStart) -> Result<()> {
         return Ok(());
     };
     op.set(Phase::Completed);
-    op.previous_kept_until = Some(crate::util::ts(&plus_window(crate::util::now())));
+    op.previous_kept_until = Some(crate::util::ts(&plus_window(host_now())));
     tracing::info!(operation = %id, "the recovered instance started");
     // One parked state at a time (decision record 0240, Disk): an earlier recovery's goes once
     // this one is confirmed, first from the history, then from the disk (or by `expire`).
@@ -550,7 +554,7 @@ pub fn start_failed(data_dir: &Path, at: &AtStart, e: ExitError) -> ExitError {
         let mut st = read_state(data_dir)?;
         if let Some(op) = st.current.as_mut().filter(|o| o.id == id) {
             op.error = Some(e.message.clone());
-            op.updated_at = crate::util::now_ts();
+            op.updated_at = host_now_ts();
         }
         write_state(data_dir, &st)
     };
@@ -759,7 +763,7 @@ pub fn has_room(data_dir: &Path, need: u64, margin: u64) -> bool {
 // The dataset id
 
 /// The dataset `core.db` holds (`dataset` table): made at `init`, replaced by each recovery.
-pub fn dataset(c: &rusqlite::Connection) -> Result<String> {
+pub fn dataset(c: &rusqlite::Connection, now: &str) -> Result<String> {
     use rusqlite::OptionalExtension;
     if let Some(id) = c
         .query_row("SELECT id FROM dataset LIMIT 1", [], |r| r.get::<_, String>(0))
@@ -770,7 +774,7 @@ pub fn dataset(c: &rusqlite::Connection) -> Result<String> {
     let id = new_dataset_id();
     c.execute(
         "INSERT INTO dataset(id, since, source) VALUES (?1, ?2, 'init')",
-        rusqlite::params![id, crate::util::now_ts()],
+        rusqlite::params![id, now],
     )?;
     Ok(id)
 }

@@ -33,7 +33,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1752,7 +1751,7 @@ pub struct ProviderStatus {
 
 async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<ProviderStatus> {
     let id = p.id.clone();
-    let day = crate::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24)));
+    let day = crate::util::ts(&(s.clock.now() - jiff::SignedDuration::from_hours(24)));
     // Only a `dynamic` provider chooses `k`; a choice kept from before a move to `cron` or `sqs`
     // no longer says anything.
     let dynamic = matches!(p.trigger, crate::config::model::Trigger::Dynamic { .. });

@@ -725,7 +725,7 @@ async fn release_bytes_a_feed_run_also_names_are_served_and_kept() {
             tx.execute(
                 "INSERT INTO feed_runs(feed_id, downloaded_at, status, blob, error)
                  VALUES ('manual-block', ?2, 'rejected', ?1, 'not a list')",
-                rusqlite::params![b3, picket_core::util::now_ts()],
+                rusqlite::params![b3, picket_core::clock::host_now_ts()],
             )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(b3)
@@ -1143,7 +1143,7 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
                 &b,
                 picket_core::blobs::kind::DOWNLOAD,
                 1,
-                &picket_core::util::now_ts(),
+                &picket_core::clock::host_now_ts(),
             )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
@@ -1168,7 +1168,7 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
                 &g,
                 picket_core::blobs::kind::RELEASE,
                 1,
-                &picket_core::util::now_ts(),
+                &picket_core::clock::host_now_ts(),
             )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
@@ -1230,7 +1230,7 @@ async fn a_start_removes_blob_files_no_row_names() {
             &b3,
             picket_core::blobs::kind::MANUAL_FILE,
             13,
-            &picket_core::util::now_ts(),
+            &picket_core::clock::host_now_ts(),
         )
         .unwrap();
         tx.commit().unwrap();
