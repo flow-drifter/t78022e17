@@ -198,3 +198,19 @@ it("exports core's lines with the page's filters and says to review the file bef
   expect(exp?.query.get("q")).toBe("timeout");
   expect(Math.abs(Date.now() - 6 * 3_600_000 - Date.parse(exp?.query.get("from") ?? ""))).toBeLessThan(60_000);
 });
+
+it("keeps an edge's gap note when an older page loads after it", async () => {
+  const user = userEvent.setup();
+  mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    {
+      path: "/diagnostics/edges/e2",
+      body: (c: Call) => (c.query.get("cursor") ? { items: [edgeLine(1)], next_cursor: null, gap: null } : { items: [edgeLine(3)], next_cursor: "c2", gap: "dropped" }),
+    },
+  ]);
+  renderApp("/system/diagnostics?edge=e2&follow=false");
+  expect(await screen.findByText(/Older lines were dropped: the edge keeps/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Load older" }));
+  await waitFor(() => expect(within(screen.getByRole("list", { name: "Diagnostic lines" })).getAllByRole("listitem")).toHaveLength(2));
+  expect(screen.getByText(/Older lines were dropped: the edge keeps/)).toBeInTheDocument();
+});
