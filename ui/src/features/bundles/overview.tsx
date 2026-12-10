@@ -108,7 +108,7 @@ export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail 
                     "Suricata rules",
                     <span key="rules-file" className="space-y-1">
                       <CopyValue value={`${window.location.origin}${d.rules_file}`} label={`Copy the Suricata rules address of ${bundle.id}`} />
-                      <span className="block text-small text-muted-foreground">The rules of the bundle's Suricata feeds as written, for an IDS.</span>
+                      <span className="block text-small text-muted-foreground">The rules of the bundle's Suricata feeds as written, for an IDS. Some rules only fire after a rule in another bundle's file, so the IDS may need both.</span>
                     </span>,
                   ],
                 ] as [React.ReactNode, React.ReactNode][])

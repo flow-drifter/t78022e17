@@ -889,7 +889,14 @@ mod tests {
             ("firehol:response", "security"),
             ("emerging-threats:rules/emerging-malware.rules", "security"),
             ("emerging-threats:rules/botcc.rules", "security"),
-            ("emerging-threats-alerts:rules/emerging-policy.rules", "security"),
+            ("emerging-threats-alerts:rules/emerging-info.rules", "security"),
+            // These set flowbits that rules of other selected files check (#515).
+            ("emerging-threats-alerts:rules/emerging-chat.rules", "security"),
+            ("emerging-threats-alerts:rules/emerging-exploit.rules", "security"),
+            (
+                "emerging-threats-alerts:rules/emerging-web_specific_apps.rules",
+                "security",
+            ),
             ("private-ipv4", "security"),
             ("private-ipv6", "security"),
             ("adguard:Filters/filter.txt", "privacy"),
@@ -898,6 +905,11 @@ mod tests {
         ] {
             assert!(cats.contains(&(k.to_string(), cat.to_string())), "{k} {cat}");
         }
+        // The two ET Open presets' rules depend on each other, so both read one rule set.
+        assert_eq!(
+            m.feed_providers["emerging-threats"].config["url"],
+            m.feed_providers["emerging-threats-alerts"].config["url"]
+        );
         // Each preset's files select just its own feeds: no glob.
         for d in m.feed_providers.values() {
             assert!(!d.has_globs(), "{}", d.id);

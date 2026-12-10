@@ -78,13 +78,13 @@
   {
     "id": "emerging-threats-open",
     "title": "Emerging Threats Open (Suricata)",
-    "description": "Proofpoint's ET Open Suricata rules for security blocking: malware, exploit kit, phishing, mobile malware, coin miner and current-event rules become name blocks for DNS filtering, and the botnet C2, compromised host, Spamhaus DROP, DShield, CINS Army and Cobalt Strike address lists become IP blocks, so the edge never answers with those addresses and its firewall never opens them. The rules as written are served at /lists/<bundle>.rules.",
+    "description": "Proofpoint's ET Open Suricata rules for security blocking: malware, exploit kit, phishing, mobile malware, coin miner and current-event rules become name blocks for DNS filtering, and the botnet C2, compromised host, Spamhaus DROP, DShield, CINS Army and Cobalt Strike address lists become IP blocks, so the edge never answers with those addresses and its firewall never opens them. The rules as written, for Suricata 7 and later, are served at /lists/<bundle>.rules. For an IDS, install Emerging Threats Open (alerts) too and load both files: some of these rules only fire after one of those.",
     "bundle": "block-common",
     "provider": {
       "id": "emerging-threats",
       "name": "Emerging Threats Open",
       "module": "http",
-      "config": {"url": "https://rules.emergingthreats.net/open/suricata/emerging.rules.tar.gz", "archive": "tar"},
+      "config": {"url": "https://rules.emergingthreats.net/open/suricata-7.0.3/emerging.rules.tar.gz", "archive": "tar"},
       "files": [
         {"match": "rules/emerging-malware.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open malware"}},
         {"match": "rules/emerging-exploit_kit.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open exploit kits"}},
@@ -104,22 +104,28 @@
   {
     "id": "emerging-threats-open-alerts",
     "title": "Emerging Threats Open (alerts)",
-    "description": "Proofpoint's ET Open Suricata rules that are useful IDS alerts but too noisy, or too prone to false positives, to block: info, policy, hunting, scan, Tor, web client, user agent and attack response rules. The feeds keep none of their DNS or IP rules, so nothing reaches an edge; the rules as written are served at /lists/ids-common.rules for a firewall's IDS.",
+    "description": "Proofpoint's ET Open Suricata rules that are useful IDS alerts but too noisy, or too prone to false positives, to block: info, dynamic DNS, file sharing, remote access, abused service, hunting, scan, Tor, web client, user agent, attack response, chat, exploit and web application rules. The feeds keep none of their DNS or IP rules, so nothing reaches an edge; the rules as written, for Suricata 7 and later, are served at /lists/ids-common.rules for a firewall's IDS. Load that file together with the blocking preset's: some rules of each only fire after one of the other.",
     "bundle": "ids-common",
     "provider": {
       "id": "emerging-threats-alerts",
       "name": "Emerging Threats Open (alerts)",
       "module": "http",
-      "config": {"url": "https://rules.emergingthreats.net/open/suricata/emerging.rules.tar.gz", "archive": "tar"},
+      "config": {"url": "https://rules.emergingthreats.net/open/suricata-7.0.3/emerging.rules.tar.gz", "archive": "tar"},
       "files": [
         {"match": "rules/emerging-info.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open info (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
-        {"match": "rules/emerging-policy.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open policy (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-dyn_dns.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open dynamic DNS (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-file_sharing.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open file sharing (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-remote_access.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open remote access (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-ta_abused_services.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open abused services (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
         {"match": "rules/emerging-hunting.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open hunting (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
         {"match": "rules/emerging-scan.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open scans (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
         {"match": "rules/tor.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open Tor (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
         {"match": "rules/emerging-web_client.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open web client attacks (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
         {"match": "rules/emerging-user_agents.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open user agents (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
-        {"match": "rules/emerging-attack_response.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open attack responses (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}}
+        {"match": "rules/emerging-attack_response.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open attack responses (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-chat.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open chat (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-exploit.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open exploits (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}},
+        {"match": "rules/emerging-web_specific_apps.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open web application attacks (alerts)", "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}, "update_gates": {"min_entries": null}}}
       ]
     }
   },
