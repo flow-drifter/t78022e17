@@ -113,24 +113,35 @@ async fn import(c: &Core, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
     .await
 }
 
-/// The answer to an import of `body` that is admitted as things are, `change` (one write to core.db)
-/// committed before the import's own: both queued on a held writer, in that order.
+/// The answer to a merge of `body` into provider feed `feed` that is admitted as things are,
+/// `change` (one write to core.db) committed before the import's own. `change` is queued first, on
+/// a held writer, which is let go once the import is compressing its file: it does that only after
+/// its admission, and before it queues its write. The writer's queue wouldn't tell: core's own
+/// writes are in it too.
 async fn import_across(
     c: &Core,
-    path: &str,
+    feed: &str,
     body: Vec<u8>,
     change: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<usize> + Send + 'static,
 ) -> (StatusCode, Value) {
     let (go, held) = hold_writer(c).await;
     let change = c.state.db.write(move |db| Ok::<_, anyhow::Error>(change(db)?));
-    let queued = async {
-        wait_until("the import's write queued", || async {
-            c.state.db.pending_writes() > 1
+    let path = format!("/feeds/{feed}/import?mode=merge");
+    let staged = format!("feed-{feed}-");
+    let admitted = async {
+        wait_until("the import compressing its file", || async {
+            std::fs::read_dir(c.state.data_dir.join("staging")).is_ok_and(|d| {
+                d.filter_map(Result::ok).any(|e| {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with(&staged) && name.ends_with(".gz")
+                })
+            })
         })
         .await;
         go.send(()).unwrap();
     };
-    let (changed, answer, (), ()) = tokio::join!(biased; change, import(c, path, body), queued, held);
+    let (changed, answer, (), ()) = tokio::join!(biased; change, import(c, &path, body), admitted, held);
     assert_eq!(changed.unwrap(), 1);
     answer
 }
@@ -1522,7 +1533,7 @@ async fn provider_import_rechecks_its_binding_after_preparing_the_file() {
     agg_feed(&c).await;
     let data = b"pending.example\n".to_vec();
     let digest = blake3::hash(&data).to_hex().to_string();
-    let (status, body) = import_across(&c, "/feeds/agg/import?mode=merge", data, |db| {
+    let (status, body) = import_across(&c, "agg", data, |db| {
         db.execute("UPDATE feeds SET format = 'hosts' WHERE id = 'agg'", [])
     })
     .await;
@@ -1646,7 +1657,7 @@ async fn waiting_imports_are_bounded_in_bytes() {
             // A higher limit admits the same upload to compression. Lowering it before
             // publication must preserve the four queued rows and release the new upload.
             set_download_limit(&c, 4).await;
-            let (st, body) = import_across(&c, "/feeds/agg5/import?mode=merge", file.into_bytes(), |db| {
+            let (st, body) = import_across(&c, "agg5", file.into_bytes(), |db| {
                 db.execute(
                     "UPDATE settings SET value_json = '1' WHERE key = 'feeds.max_download_mib'",
                     [],
@@ -1711,17 +1722,12 @@ async fn waiting_imports_are_bounded_in_bytes() {
     let_go(&c).await;
     // Late: the size is known when the upload is admitted, and lost before it is published.
     restore(&c).await;
-    let (st, body) = import_across(
-        &c,
-        "/feeds/agg5/import?mode=merge",
-        b"x.example\n".to_vec(),
-        |db| {
-            db.execute(
-                "DELETE FROM blobs WHERE blake3 = (SELECT blob FROM feed_imports WHERE feed_id = 'agg1')",
-                [],
-            )
-        },
-    )
+    let (st, body) = import_across(&c, "agg5", b"x.example\n".to_vec(), |db| {
+        db.execute(
+            "DELETE FROM blobs WHERE blake3 = (SELECT blob FROM feed_imports WHERE feed_id = 'agg1')",
+            [],
+        )
+    })
     .await;
     assert_eq!(
         (st, &body["error"]["code"]),
