@@ -1,0 +1,101 @@
+//! An edge's diagnostic lines, one page at a time (#418): what core asks an edge for and what the
+//! edge answers. The edge reads its log files and its in-memory buffer (`picket_edge::diag_read`).
+
+use serde::{Deserialize, Serialize};
+
+use crate::time::Timestamp;
+
+/// The most lines a page holds.
+pub const PAGE_RECORDS: usize = 200;
+/// The most bytes of line text a page holds (at least one line): its JSON stays well inside a
+/// session message even when every character needs escaping.
+pub const PAGE_BYTES: usize = 128 << 10;
+/// The longest line text in a page; a longer line is cut, marked with `…`.
+pub const MAX_LINE: usize = 64 << 10;
+/// The longest text filter, in characters.
+pub const MAX_QUERY_TEXT: usize = 256;
+
+/// Which process wrote a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// picket-edge, the service.
+    #[default]
+    Edge,
+    /// picket-edge-helper.
+    Helper,
+    /// picket-edge-update.
+    Updater,
+}
+
+/// How severe a line is, least first. A line that names no level (picket-edge-update's) is
+/// `info`; a panic is `error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Which lines to give: one source's, newest first, older than `cursor` when one is given.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Query {
+    pub source: Source,
+    /// This severity or a worse one.
+    pub severity: Option<Severity>,
+    /// Written at or after this time.
+    #[serde(with = "crate::time::micros_opt")]
+    pub from: Option<Timestamp>,
+    /// Written before this time.
+    #[serde(with = "crate::time::micros_opt")]
+    pub to: Option<Timestamp>,
+    /// The line holds this, ignoring case (at most [`MAX_QUERY_TEXT`] characters).
+    pub text: Option<String>,
+    /// The `next_cursor` of the previous page.
+    pub cursor: Option<String>,
+    /// Lines wanted (at most [`PAGE_RECORDS`]; 0 means that many).
+    pub limit: usize,
+}
+
+/// One line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Line {
+    /// Opaque, unique among the edge's lines.
+    pub id: String,
+    /// When the edge wrote it.
+    #[serde(with = "crate::time::micros")]
+    pub at: Timestamp,
+    pub severity: Severity,
+    /// The line, redacted where it was written, without its time, source or level.
+    pub text: String,
+}
+
+/// Why some lines older than the query's cursor (or than the newest, without one) are missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gap {
+    /// The in-memory buffer (lines written while the SSD wasn't taking them) was full and dropped
+    /// lines older than those it holds. Said on the page that reaches the oldest line held.
+    Dropped,
+    /// The edge restarted since the cursor was given: the lines its buffer held then are gone.
+    Restarted,
+    /// The log file the cursor was in was deleted by retention. Retention deletes the oldest
+    /// first, so older files are taken to be gone and paging goes on through the buffer only; an
+    /// older file a failed deletion left behind is read again from the newest page.
+    Removed,
+}
+
+/// A page of lines, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Page {
+    pub items: Vec<Line>,
+    /// Pass as `cursor` for older lines; `None` when the page reaches the oldest line held.
+    pub next_cursor: Option<String>,
+    /// Lines are missing, and why; `None` when none are known to be.
+    pub gap: Option<Gap>,
+}
