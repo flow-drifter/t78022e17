@@ -179,17 +179,26 @@ function Attention({ status: s }: { status: EdgeStatusView }) {
   );
 }
 
+/**
+ * How far the listener list is known: while it is unread, which listeners are assigned is not
+ * known (never "none"); after a later read failed, what is shown is the last read.
+ */
+function listenersReadNote(listeners: ListenersQuery): React.ReactNode {
+  if (listeners.data === undefined) {
+    return listeners.error ? (
+      <p className="text-small text-attention-foreground">Which listeners are assigned to this edge is not known: the listeners could not be read.</p>
+    ) : (
+      <p className="text-small text-muted-foreground">Checking which listeners are assigned to this edge…</p>
+    );
+  }
+  return listeners.error ? <RefetchError what="the listeners" error={listeners.error} onRetry={() => void listeners.refetch()} className="mb-2" /> : null;
+}
+
 /** The listeners assigned to this edge, each with what the edge reports about it. */
 function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeStatusView | undefined; listeners: ListenersQuery }) {
   const id = edge.id ?? "";
   const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
   const rollout = configRollout({ edges: [edge], statuses: new Map(status ? [[id, status]] : []), loading: false, unread: [], error: null })[0];
-  // While the listeners are unread, which are assigned is not known: never "none".
-  let unread: React.ReactNode = null;
-  if (listeners.data === undefined && listeners.error) unread = <p className="text-small text-attention-foreground">Which listeners are assigned to this edge is not known: the listeners could not be read.</p>;
-  else if (listeners.data === undefined) unread = <p className="text-small text-muted-foreground">Checking which listeners are assigned to this edge…</p>;
-  // A later read failed: what is shown is the last read, which may no longer hold.
-  const stale = listeners.data !== undefined && listeners.error ? <RefetchError what="the listeners" error={listeners.error} onRetry={() => void listeners.refetch()} className="mb-2" /> : null;
   const add = (
     <Button asChild variant="outline" size="sm">
       <Link to="/new/listener" search={{ edge: id }}>
@@ -199,8 +208,8 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
   );
   return (
     <Panel title="Listeners" description="The addresses on which this edge answers DNS queries, and whether it opened each." actions={add}>
-      {stale}
-      {unread ?? (mine.length === 0 ? (
+      {listenersReadNote(listeners)}
+      {listeners.data !== undefined && (mine.length === 0 ? (
         <p className="text-body text-muted-foreground">
           No listener is assigned to this edge, so it answers no queries. Assign one on its page under{" "}
           <Link to="/listeners" className="underline underline-offset-2">
