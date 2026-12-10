@@ -11,6 +11,8 @@
 //! - Heartbeats are stored at most once per [`crate::edges::hub::HEARTBEAT_STORE_EVERY`],
 //!   counted from the arrival of the last stored one; one arriving sooner only updates the live
 //!   copy (`edges::status`).
+//! - `diag_request` goes out for each page of diagnostics core reads from the edge, and the
+//!   matching `diag_reply` is handed to the reader ([`crate::edges::hub::Hub::diag_page`], #418).
 //! - WebSocket ping every 20 s; a session that sends nothing for [`SILENCE`] is down. Every write
 //!   has a deadline ([`WRITE_TIMEOUT`]); a write that misses it ends the session.
 
@@ -269,6 +271,9 @@ async fn session(
                     send_json(sink, &SessionMessage::Changed(Changed { etag })).await?;
                 }
             }
+            Some(req) = handle.diag.recv() => {
+                send_json(sink, &SessionMessage::DiagRequest(req)).await?;
+            }
             _ = ping.tick() => {
                 if last_rx.elapsed() > SILENCE {
                     anyhow::bail!("nothing from the edge for {:?}", last_rx.elapsed());
@@ -289,6 +294,7 @@ async fn session(
                                 Err(e) => tracing::warn!(edge = %reg.id, error = %e, "cannot store a heartbeat"),
                             }
                         }
+                        Ok(Incoming::DiagReply(r)) => state.edges.hub.diag_reply(&reg.id, handle.id, *r),
                         // One hello per session; other types change nothing.
                         Ok(Incoming::Hello(_)) | Ok(Incoming::Other) => {}
                         Err(e) => tracing::debug!(edge = %reg.id, "ignoring a bad session message: {e}"),

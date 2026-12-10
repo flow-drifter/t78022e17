@@ -2,7 +2,7 @@
 
 use crate::common;
 use common::bundles::get;
-use common::edge::{FakeEdge, eventually, hello};
+use common::edge::{FakeEdge, eventually, hello, recv_changed, recv_type, send};
 use picket_core::diag::{BUFFER, Severity};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -92,10 +92,11 @@ async fn sources_list_core_then_edges_with_their_connectivity() {
         (&json!("core"), &json!("core"), &json!(true), &json!(true))
     );
     let on = a.iter().find(|s| s["name"] == json!("on")).unwrap();
-    assert_eq!((&on["kind"], &on["available"]), (&json!("edge"), &json!(false)));
+    assert_eq!((&on["kind"], &on["available"]), (&json!("edge"), &json!(true)));
     assert!(on["last_seen"].is_string(), "{v}");
     let off = a.iter().find(|s| s["name"] == json!("off")).unwrap();
     assert_eq!((&off["online"], &off["last_seen"]), (&json!(false), &Value::Null));
+    assert_eq!(off["available"], json!(false));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -145,4 +146,152 @@ async fn core_lines_export_as_an_uncached_text_file() {
     assert_eq!(r.text().await.unwrap().lines().count(), 1);
     let (st, v) = get(&c, "/diagnostics/core/export?from=soon").await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+}
+
+/// Reads `path` on its own task, so the fake edge can answer meanwhile.
+fn read(c: &common::Core, path: String) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let ui = common::bundles::ui(c, reqwest::Method::GET, &path);
+    tokio::spawn(async move {
+        let r = ui.send().await.unwrap();
+        (r.status(), r.json().await.unwrap_or(Value::Null))
+    })
+}
+
+fn reply(id: &Value, items: Value, next_cursor: Value) -> Value {
+    json!({"type": "diag_reply", "data": {"id": id, "page": {"items": items, "next_cursor": next_cursor, "gap": "removed"}}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edges_page_is_read_from_it_over_its_session() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let a = FakeEdge::registered(&c, "a").await;
+    let (st, v) = get(&c, &format!("/diagnostics/edges/{}", a.id)).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("offline")),
+        "{v}"
+    );
+    let (st, _) = get(&c, "/diagnostics/edges/no-such-edge").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let pending = read(
+        &c,
+        format!(
+            "/diagnostics/edges/{}?process=helper&severity=warn&q=Probe&limit=5&cursor=c1",
+            a.id
+        ),
+    );
+    let req = recv_type(&mut ws, "diag_request").await.expect("diag_request");
+    let q = &req["query"];
+    assert_eq!(
+        (
+            &q["source"],
+            &q["severity"],
+            &q["text"],
+            &q["limit"],
+            &q["cursor"]
+        ),
+        (
+            &json!("helper"),
+            &json!("warn"),
+            &json!("Probe"),
+            &json!(5),
+            &json!("c1")
+        ),
+        "{req}"
+    );
+    let line = json!({"id": "f1.2.3", "at": "2026-12-10T10:00:00.000000Z", "severity": "error", "text": "probe failed"});
+    send(&mut ws, reply(&req["id"], json!([line]), json!("c2"))).await;
+    let (st, v) = pending.await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"items": [{"id": "f1.2.3", "at": "2026-12-10T10:00:00.000000Z", "severity": "error", "text": "probe failed"}],
+               "next_cursor": "c2", "gap": "removed"})
+    );
+
+    // The edge's own refusal of a cursor.
+    let pending = read(&c, format!("/diagnostics/edges/{}?cursor=old", a.id));
+    let req = recv_type(&mut ws, "diag_request").await.unwrap();
+    send(
+        &mut ws,
+        json!({"type": "diag_reply", "data": {"id": req["id"], "error": "bad_cursor"}}),
+    )
+    .await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_read_holds_up_nothing_else_and_one_edge_takes_one_at_a_time() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
+    let a = FakeEdge::registered(&c, "a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let first = read(&c, format!("/diagnostics/edges/{}", a.id));
+    let req = recv_type(&mut ws, "diag_request").await.unwrap();
+
+    // While the edge hasn't answered: a second read of it is busy …
+    let (st, v) = get(&c, &format!("/diagnostics/edges/{}", a.id)).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")),
+        "{v}"
+    );
+    // … a config change still goes out at once, and a heartbeat is still taken.
+    assert!(c.state.edges.hub.live(&a.id).heartbeat.is_none());
+    c.state
+        .config
+        .apply(
+            picket_core::config::model::EntityKind::Client,
+            picket_core::config::Op::Create(json!({"name": "diag-pc", "macs": ["02:00:00:00:00:d1"]})),
+            picket_core::config::Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    recv_changed(&mut ws, "")
+        .await
+        .expect("changed while a read is pending");
+    send(
+        &mut ws,
+        json!({"type": "heartbeat", "data": common::edge::heartbeat("b1", jiff::Timestamp::now(), 1000, 1)}),
+    )
+    .await;
+    assert!(eventually(|| async { c.state.edges.hub.live(&a.id).heartbeat.is_some() }).await);
+
+    send(&mut ws, reply(&req["id"], json!([]), Value::Null)).await;
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_session_ends_its_read_and_its_late_reply_is_dropped() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let a = FakeEdge::registered(&c, "a").await;
+    let (mut old, _) = a.session(hello("b1")).await;
+    let pending = read(&c, format!("/diagnostics/edges/{}", a.id));
+    let stale = recv_type(&mut old, "diag_request").await.unwrap();
+
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let (st, v) = pending.await.unwrap();
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("offline")),
+        "{v}"
+    );
+
+    // The new session's read takes only its own reply: the old request's id is dropped.
+    let pending = read(&c, format!("/diagnostics/edges/{}", a.id));
+    let req = recv_type(&mut ws, "diag_request").await.unwrap();
+    assert_ne!(req["id"], stale["id"]);
+    let line =
+        |t: &str| json!([{"id": t, "at": "2026-12-10T10:00:00.000000Z", "severity": "info", "text": t}]);
+    send(&mut ws, reply(&stale["id"], line("late"), Value::Null)).await;
+    send(&mut ws, reply(&req["id"], line("fresh"), Value::Null)).await;
+    let (st, v) = pending.await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["text"], json!("fresh"), "{v}");
 }

@@ -3610,7 +3610,7 @@
         "description": "A source of diagnostic lines.",
         "properties": {
           "available": {
-            "description": "Whether its lines can be read now. Edges' lines can't yet.",
+            "description": "Whether its lines can be read now: core's always; an edge's while it has a session.",
             "type": "boolean"
           },
           "id": {
@@ -4334,6 +4334,86 @@
         },
         "type": "object"
       },
+      "EdgeDiagGap": {
+        "description": "Why some of an edge's lines older than the cursor (or the newest, without one) are missing.",
+        "oneOf": [
+          {
+            "const": "dropped",
+            "description": "The edge's in-memory buffer of lines written while its SSD wasn't taking them was full and\ndropped older ones.",
+            "type": "string"
+          },
+          {
+            "const": "restarted",
+            "description": "The edge restarted since the cursor was given: the lines its buffer held are gone.",
+            "type": "string"
+          },
+          {
+            "const": "removed",
+            "description": "Retention deleted the log file the cursor was in, and the older ones.",
+            "type": "string"
+          }
+        ]
+      },
+      "EdgeDiagPage": {
+        "description": "A page of an edge's lines, newest first.",
+        "properties": {
+          "gap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EdgeDiagGap"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Lines are missing, and why; null when none are known to be."
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EdgeDiagRecord"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for older lines; null when the page reaches the oldest line held.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EdgeDiagRecord": {
+        "description": "One of an edge's lines.",
+        "properties": {
+          "at": {
+            "description": "When the edge wrote it (RFC 3339).",
+            "type": "string"
+          },
+          "id": {
+            "description": "Opaque, unique among the edge's lines.",
+            "type": "string"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/DiagSeverity"
+          },
+          "text": {
+            "description": "The line, redacted where the edge wrote it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "at",
+          "severity",
+          "text"
+        ],
+        "type": "object"
+      },
       "EdgeDraft": {
         "additionalProperties": true,
         "description": "An edge as a save would send it: its identity, platform and host fields, and the settings it sets only.",
@@ -4410,6 +4490,26 @@
           "names"
         ],
         "type": "object"
+      },
+      "EdgeProcess": {
+        "description": "Which of an edge's processes wrote a line.",
+        "oneOf": [
+          {
+            "const": "edge",
+            "description": "picket-edge, the service.",
+            "type": "string"
+          },
+          {
+            "const": "helper",
+            "description": "picket-edge-helper.",
+            "type": "string"
+          },
+          {
+            "const": "updater",
+            "description": "picket-edge-update.",
+            "type": "string"
+          }
+        ]
       },
       "EdgeRollout": {
         "description": "One edge in the fleet view (`GET /rollout`).",
@@ -23556,6 +23656,159 @@
           }
         },
         "summary": "Core's diagnostic lines from the last 72 hours as a text file of at most 10 MiB, oldest first",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/ui/v1/diagnostics/edges/{id}": {
+      "get": {
+        "operationId": "getEdgeDiagnostics",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page: older lines.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Oldest line time (RFC 3339).",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Lines per page (default and most 200).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The process whose lines to give (default `edge`).",
+            "in": "query",
+            "name": "process",
+            "required": false,
+            "schema": {
+              "enum": [
+                "edge",
+                "helper",
+                "updater"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Text the line holds, ignoring case.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Lines of this severity or a worse one.",
+            "in": "query",
+            "name": "severity",
+            "required": false,
+            "schema": {
+              "enum": [
+                "trace",
+                "debug",
+                "info",
+                "warn",
+                "error"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "End of the range, exclusive (RFC 3339).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EdgeDiagPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`not_found`: no such edge."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`offline`: the edge isn't connected, or its session ended before it answered. `busy`: diagnostics are being read from this edge or others already."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`timed_out`: the edge didn't answer in time."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "One page of a connected edge's diagnostic lines, newest first, read from the edge",
         "tags": [
           "system"
         ]

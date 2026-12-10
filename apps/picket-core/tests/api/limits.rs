@@ -55,9 +55,10 @@ fn base(path: &str, params: &[Value]) -> (String, String) {
 }
 
 /// Whether a GET of `rel` answered as one that read its object: `alerts/1/evidence` has no alert
-/// to read.
+/// to read, and `diagnostics/edges/1` no edge.
 fn read(rel: &str, st: StatusCode) -> bool {
-    st == StatusCode::OK || (rel == "/alerts/{id}/evidence" && st == StatusCode::NOT_FOUND)
+    st == StatusCode::OK
+        || (matches!(rel, "/alerts/{id}/evidence" | "/diagnostics/edges/{id}") && st == StatusCode::NOT_FOUND)
 }
 
 /// F7 (api.md §7: the UI's client is generated from the OpenAPI document; README §2 Untrusted

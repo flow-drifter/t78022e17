@@ -5,6 +5,10 @@
 //! - `hello` carries everything api.md §3 lists, `starts` included; after `welcome`, `starts`
 //!   resets in `state.json` and the config object is fetched (every (re)connect).
 //! - `changed` triggers a fetch; a heartbeat goes every 30 s with running totals.
+//! - `diag_request` reads a page of the edge's diagnostic lines ([`crate::diag_read`], #418) on a
+//!   blocking thread and answers `diag_reply` when it's done, so the read never holds up
+//!   `changed`, heartbeats or pings. One read at a time, across sessions: a request during one is
+//!   answered `busy`.
 //! - Core presenting another key than the pinned one refuses the connection and is logged.
 
 use std::sync::Arc;
@@ -14,6 +18,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::RngExt as _;
 use tokio_tungstenite::tungstenite::Message;
 
+use picket_api::diag::{Reply, ReplyError, Request};
 use picket_api::session::{InterfaceReport, SessionMessage, Welcome};
 use picket_api::time::Timestamp;
 
@@ -218,6 +223,7 @@ async fn session(
     hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + t.ping, t.ping);
     let mut last_rx = Instant::now();
+    let (diag_tx, mut diag_rx) = tokio::sync::mpsc::channel::<Reply>(1);
     loop {
         tokio::select! {
             msg = stream.next() => {
@@ -225,6 +231,11 @@ async fn session(
                 match msg {
                     Some(Ok(Message::Text(text))) => match serde_json::from_str::<SessionMessage>(&text) {
                         Ok(SessionMessage::Changed(_)) => edge.fetch_now.notify_one(),
+                        Ok(SessionMessage::DiagRequest(req)) => {
+                            if let Some(busy) = read_diag(edge, req, diag_tx.clone()) {
+                                send(&mut sink, &SessionMessage::DiagReply(Box::new(busy)), t.write).await?;
+                            }
+                        }
                         Ok(_) => {}
                         Err(e) => tracing::debug!("ignoring a bad session message: {}", crate::diag::cap(e)),
                     },
@@ -238,6 +249,9 @@ async fn session(
                     Some(Err(e)) => anyhow::bail!("{}", crate::diag::cap(e)),
                     Some(Ok(_)) => {}
                 }
+            }
+            Some(reply) = diag_rx.recv() => {
+                send(&mut sink, &SessionMessage::DiagReply(Box::new(reply)), t.write).await?;
             }
             _ = hb.tick() => {
                 let h = heartbeat(edge, helper_cpu, &mut interfaces_sent).await;
@@ -257,6 +271,54 @@ async fn session(
             }
         }
     }
+}
+
+/// Whether a page is being read ([`read_diag`]): one at a time per process, across sessions, until
+/// the read itself ends.
+static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Clears [`READING`] when dropped.
+struct Reading;
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Reads the page `req` asks for on a blocking thread (file I/O on the SSD), from the directory
+/// the diagnostics go to now ([`crate::diag_log::Target::log_dir`]), and sends the reply to `tx`.
+/// While another read runs, even one a closed session asked for, answers `busy` instead.
+fn read_diag(edge: &Edge, req: Request, tx: tokio::sync::mpsc::Sender<Reply>) -> Option<Reply> {
+    use crate::diag_log::Target as _;
+    if READING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Some(Reply {
+            id: req.id,
+            page: None,
+            error: Some(ReplyError::Busy),
+        });
+    }
+    let held = Reading;
+    let storage = Arc::clone(&edge.storage);
+    tokio::task::spawn_blocking(move || {
+        let _held = held;
+        let dir = storage.log_dir();
+        let reply = match crate::diag_read::page(dir.as_deref(), &req.query) {
+            Ok(page) => Reply {
+                id: req.id,
+                page: Some(page),
+                error: None,
+            },
+            Err(crate::diag_read::BadCursor) => Reply {
+                id: req.id,
+                page: None,
+                error: Some(ReplyError::BadCursor),
+            },
+        };
+        #[expect(clippy::let_underscore_must_use, reason = "the session may have ended")]
+        let _ = tx.blocking_send(reply);
+    });
+    None
 }
 
 /// What a session last sent of the interface report: its generation + effective availability

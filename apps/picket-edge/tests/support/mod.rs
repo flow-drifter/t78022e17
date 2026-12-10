@@ -165,6 +165,8 @@ pub struct MockState {
     pub csr_signer: Option<CsrSigner>,
     /// Answer the next CSRs with 503.
     pub csr_fail: u32,
+    /// `diag_reply` messages received.
+    pub diag_replies: Vec<picket_api::diag::Reply>,
 }
 
 /// A LAN CA stand-in for CSR tests.
@@ -226,7 +228,8 @@ pub struct MockCore {
     pub addr: SocketAddr,
     pub id: CoreIdentity,
     pub state: Arc<Mutex<MockState>>,
-    changed: broadcast::Sender<String>,
+    /// Messages to send on every open session.
+    changed: broadcast::Sender<SessionMessage>,
     kick: broadcast::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -399,7 +402,20 @@ impl MockCore {
             clippy::let_underscore_must_use,
             reason = "test synchronization channel where peer may already have exited"
         )]
-        let _ = self.changed.send(etag.to_owned());
+        let _ = self
+            .changed
+            .send(SessionMessage::Changed(picket_api::session::Changed {
+                etag: etag.to_owned(),
+            }));
+    }
+
+    /// Sends `msg` on every open session.
+    pub fn send(&self, msg: SessionMessage) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = self.changed.send(msg);
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&mut MockState) -> R) -> R {
@@ -428,7 +444,7 @@ fn resp(status: u16, body: impl Into<Bytes>) -> Response<Body> {
 async fn handle(
     req: Request<Incoming>,
     st: Arc<Mutex<MockState>>,
-    changed: broadcast::Sender<String>,
+    changed: broadcast::Sender<SessionMessage>,
     kick: broadcast::Sender<()>,
 ) -> Result<Response<Body>, std::convert::Infallible> {
     let path = req.uri().path().to_owned();
@@ -637,7 +653,7 @@ async fn handle(
 async fn session(
     ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     st: Arc<Mutex<MockState>>,
-    mut changed: broadcast::Receiver<String>,
+    mut changed: broadcast::Receiver<SessionMessage>,
     mut kick: broadcast::Receiver<()>,
 ) {
     let (mut sink, mut stream) = ws.split();
@@ -665,13 +681,13 @@ async fn session(
                             let _ = sink.send(Message::Text(serde_json::to_string(&w).unwrap().into())).await;
                         }
                         Ok(SessionMessage::Heartbeat(h)) => st.lock().unwrap().heartbeats.push(*h),
+                        Ok(SessionMessage::DiagReply(r)) => st.lock().unwrap().diag_replies.push(*r),
                         _ => {}
                     }
                 }
             }
             e = changed.recv() => {
-                let Ok(etag) = e else { continue };
-                let m = SessionMessage::Changed(picket_api::session::Changed { etag });
+                let Ok(m) = e else { continue };
                 #[expect(clippy::let_underscore_must_use, reason = "test mock server/client I/O where peer may disconnect")]
                 let _ = sink.send(Message::Text(serde_json::to_string(&m).unwrap().into())).await;
             }

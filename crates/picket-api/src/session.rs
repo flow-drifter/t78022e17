@@ -1,5 +1,6 @@
 //! The WebSocket control session (api.md §3): `{"type": "<type>", "data": {…}}` in text frames,
-//! carrying only `hello`, `welcome`, `changed` and `heartbeat`.
+//! carrying `hello`, `welcome`, `changed` and `heartbeat`, and `diag_request`/`diag_reply` for
+//! the edge's diagnostic lines ([`crate::diag`], #418).
 
 use std::collections::BTreeMap;
 
@@ -18,6 +19,8 @@ pub enum SessionMessage {
     Welcome(Welcome),
     Changed(Changed),
     Heartbeat(Box<Heartbeat>),
+    DiagRequest(crate::diag::Request),
+    DiagReply(Box<crate::diag::Reply>),
     Unknown,
 }
 
@@ -42,6 +45,8 @@ impl<'de> Deserialize<'de> for SessionMessage {
             "welcome" => Self::Welcome(serde_json::from_value(data).map_err(err)?),
             "changed" => Self::Changed(serde_json::from_value(data).map_err(err)?),
             "heartbeat" => Self::Heartbeat(Box::new(serde_json::from_value(data).map_err(err)?)),
+            "diag_request" => Self::DiagRequest(serde_json::from_value(data).map_err(err)?),
+            "diag_reply" => Self::DiagReply(Box::new(serde_json::from_value(data).map_err(err)?)),
             _ => Self::Unknown,
         })
     }
