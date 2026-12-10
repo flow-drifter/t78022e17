@@ -32,7 +32,7 @@ const demoEntryFor: EntryFor = (d, clients) => {
   const byRange = clients.find((c) => (c.source_ips ?? []).some((r) => d.addresses.some((a) => inRange(a, r))));
   return byRange ? { entry: byRange, matchedBy: "source_range" } : null;
 };
-const { configuredFor, protectionAnswer, reachAnswer } = deviceAnswers(demoEntryFor);
+const { configuredFor, deviceAnswer, protectionAnswer, reachAnswer } = deviceAnswers(demoEntryFor);
 
 export interface Answer {
   status: number;
@@ -391,11 +391,14 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       return c ? ok(c) : notFound("client");
     }
     // What each device gets is core's (`configured`, a device's protection, a profile's reach: A-4).
-    const lookup = (p: string): unknown => (p === "/clients" ? { items: s.clients } : p === "/settings" ? { settings: { default_profile: s.defaultProfile } } : p === "/devices" ? { items: s.devices } : undefined);
+    const lookup = (p: string): unknown => (p === "/clients" ? { items: s.clients } : p === "/settings" ? { settings: { default_profile: s.defaultProfile } } : p === "/devices" ? { items: devices() } : undefined);
+    const devices = () => s.devices.map((d) => ({ ...d, configured: configuredFor(d, lookup) }));
     if (path === "/devices") {
-      const items = s.devices.map((d) => ({ ...d, configured: configuredFor(d, lookup) }));
+      const items = devices();
       return ok({ items, total: items.length, complete: true, next_cursor: null });
     }
+    const device = deviceAnswer(path, lookup);
+    if (device !== undefined) return device ? ok(device) : notFound("device");
     const protection = protectionAnswer(path, lookup) ?? reachAnswer(path, lookup);
     if (protection !== undefined) return ok(protection);
     if (path === "/feeds") return ok(page(s.feeds));

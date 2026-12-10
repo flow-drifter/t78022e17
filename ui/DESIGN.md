@@ -132,8 +132,8 @@ Edge ◀──serves── Listener        Edge ◀──applies── published
 - A **device** page states its protection as a sentence: "By the current configuration it gets
   the profile **kids** because the client entry *kids-tablet*, which lists its MAC address,
   assigns it." The three possible reasons (listener endpoint, client, default) are always named
-  (A-4). The sentence is core's (`GET /devices/{key}/protection` `configured`; a seen device's
-  `configured` in the list). Beside it, what its records show: each profile its queries got, with
+  (A-4). The sentence is core's: the device's own `configured` (`GET /devices/{key}`, from all its
+  retained records), or that of `GET /devices/{key}/protection` when none is retained. Beside it, what its records show: each profile its queries got, with
   how the edge chose it (`selected`; "not recorded" for an older edge or partition), and a
   difference from the configuration with the cause the records give (a listener endpoint that
   names its own profile) or "changed since, or not applied yet". `clientEntryFor` stays only

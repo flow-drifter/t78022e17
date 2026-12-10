@@ -15,6 +15,7 @@ import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { ModeBadge } from "@/components/patterns/status";
 import { Button } from "@/components/ui/button";
 import { useConfigImpact, useEntities, useModifyEntity, useSettings } from "@/api/queries";
+import { ApiError, NO_SUCH_ENDPOINT } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import type { ProfileDef, SeenDevice } from "@/api/types";
 import { formatNumber, formatRelative, formatSeconds } from "@/lib/format";
@@ -23,7 +24,7 @@ import type { components } from "@/api/schema";
 import { endFollow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Activity } from "./activity";
-import { useDeviceLabel, useSeenDevices } from "./devices-page";
+import { useDeviceLabel } from "./devices-page";
 import { DeviceMacs, MacBadges, deviceLabel, normalizeMac } from "./mac";
 import { impactLine, protectionOf, type Protection } from "./protection";
 
@@ -118,6 +119,21 @@ function Why({ p }: { p: Protection }) {
   );
 }
 
+/** The device by its key, from all its retained records (`GET /devices/{key}`); null when none is retained. */
+function useDevice(key: string) {
+  return useQuery({
+    queryKey: ["devices", key],
+    queryFn: async ({ signal }): Promise<SeenDevice | null> => {
+      try {
+        return await unwrap(client.GET("/api/ui/v1/devices/{key}", { params: { path: { key } }, signal }));
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404 && e.message !== NO_SUCH_ENDPOINT) return null;
+        throw e;
+      }
+    },
+  });
+}
+
 type ProtectionAnswer = components["schemas"]["Protection"];
 
 /** What core says of a device (`GET /devices/{key}/protection`, API-NEEDS A-4): by the configuration now, and by its records. */
@@ -182,7 +198,8 @@ function ChangeProfile({ device, p, profiles }: { device: SeenDevice; p: Protect
   const proposed = entry && ({ kind: "client", op: "put", id: entry.name ?? "", body: { ...entry, profile: next } } as const);
   // The other seen devices the change moves, as core works it out.
   const impact = useConfigImpact(changed && proposed ? proposed : null);
-  const label = useDeviceLabel();
+  // The other devices' names are read only once there is a change to preview.
+  const label = useDeviceLabel(changed);
   if (!entry || !proposed) {
     return (
       <div className="space-y-2">
@@ -258,17 +275,18 @@ function ChangeProfile({ device, p, profiles }: { device: SeenDevice; p: Protect
 
 export function DevicePage() {
   const { deviceKey = "" } = useParams({ strict: false });
-  const devices = useSeenDevices();
+  const read = useDevice(deviceKey);
   const clients = useEntities("clients");
   const profiles = useEntities("profiles");
   const settings = useSettings();
-  const seen = devices.data?.items.find((d) => d.key === deviceKey);
+  const seen = read.data;
   const prot = useProtection(deviceKey);
   // A device that is not in the retained log is still a subject: its key is all that is known.
   const device: SeenDevice = seen ?? { key: deviceKey, addresses: [], macs: [], queries: 0, blocked: 0, mac: normalizeMac(deviceKey), configured: prot.data?.configured ?? { reason: "none" } };
-  const ready = clients.data !== undefined && profiles.data !== undefined && settings.data !== undefined && devices.data !== undefined;
-  const failed = clients.error ?? profiles.error ?? settings.error ?? devices.error ?? prot.error;
-  const p = ready && prot.data ? protectionOf(prot.data.configured, seen?.client ?? null, clients.data, profiles.data) : null;
+  const ready = clients.data !== undefined && profiles.data !== undefined && settings.data !== undefined && seen !== undefined;
+  const failed = clients.error ?? profiles.error ?? settings.error ?? read.error ?? prot.error;
+  // `/protection` reads the last day only: the device itself also knows an address from before it.
+  const p = ready && prot.data ? protectionOf((seen ?? prot.data).configured, seen?.client ?? null, clients.data, profiles.data) : null;
   const name = deviceLabel(device);
   return (
     <div className="space-y-4">
@@ -290,7 +308,7 @@ export function DevicePage() {
           </PairBadges>
         }
       />
-      {devices.data && !seen && (
+      {seen === null && (
         <AttentionCallout
           item={{
             tone: "info",
@@ -301,7 +319,7 @@ export function DevicePage() {
       )}
       <Panel title="Protection" description="Which profile this device's queries get, and why.">
         {failed ? (
-          <RefetchError error={failed} onRetry={() => void Promise.all([clients.refetch(), profiles.refetch(), settings.refetch(), devices.refetch(), prot.refetch()])} />
+          <RefetchError error={failed} onRetry={() => void Promise.all([clients.refetch(), profiles.refetch(), settings.refetch(), read.refetch(), prot.refetch()])} />
         ) : !p ? (
           <LoadingState rows={3} />
         ) : (

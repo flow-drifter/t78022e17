@@ -153,3 +153,18 @@ describe("the demo's profiles and edges (#71)", () => {
     expect((request("GET", "/settings").body as { settings: { web: { port: number } } }).settings.web.port).toBe(8443);
   });
 });
+
+describe("the demo's devices", () => {
+  it("read by key as the list gives them, with the profile the configuration gives each", () => {
+    const now = Date.now();
+    const state = seed({ ...wave5, ...core }, now);
+    const get = (path: string) => handle(state, "GET", path, new URLSearchParams(), undefined, now);
+    const { items } = get("/devices").body as { items: { key: string; configured: unknown }[] };
+    expect(items.find((d) => d.key === "emma-tablet")?.configured).toMatchObject({ profile: "kids", client: "emma-tablet" });
+    for (const d of items) {
+      expect(get(`/devices/${encodeURIComponent(d.key)}`).body).toEqual(d);
+      expect((get(`/devices/${encodeURIComponent(d.key)}/protection`).body as { configured: unknown }).configured).toEqual(d.configured);
+    }
+    expect(get("/devices/nope").status).toBe(404);
+  });
+});

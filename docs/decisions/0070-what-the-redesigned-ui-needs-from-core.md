@@ -61,7 +61,8 @@ value core does not know reads as none, an older log partition reads NULL, and t
 recorded". It is covered by the q-record fuzz target and the round-trip tests.
 `GET /devices/{key}/protection` gives what the configuration gives a plain request (the edge's
 order) and what the records show, each with how; `GET /profiles/{id}/reach` the reverse.
-`GET /devices` takes filters, a range and paging.
+`GET /devices` takes filters, a range and paging; `GET /devices/{key}` gives one of its rows, from all
+the device's retained records.
 
 ### References and impact (A-6)
 

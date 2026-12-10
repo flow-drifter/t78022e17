@@ -2,4 +2,4 @@
 import { clientEntryFor } from "@/features/devices/protection";
 import { deviceAnswers } from "./device-answers";
 
-export const { configuredFor, withConfigured, protectionAnswer, reachAnswer } = deviceAnswers(clientEntryFor);
+export const { configuredFor, withConfigured, deviceAnswer, protectionAnswer, reachAnswer } = deviceAnswers(clientEntryFor);
