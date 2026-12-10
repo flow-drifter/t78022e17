@@ -22,7 +22,7 @@ import { Button } from "@/components/ui/button";
 import { ApiError } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { qk, useEdgeMutation, useEdgeStatus, useEdges, useEntities } from "@/api/queries";
-import type { EdgeConfigHeldReason, EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
+import type { EdgeConfigHeldReason, EdgeStatusView, EdgeView } from "@/api/types";
 import { formatBytes, formatNumber, formatPercent, formatSeconds, formatTime } from "@/lib/format";
 import { EDGE_REQUEST, FW_SERVFAIL, LISTENER_PROTO, PLATFORM, REQUEST_RETIRED, REQUEST_STATE, label, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -31,7 +31,7 @@ import { listenerOnEdge } from "@/features/listeners/checks";
 import { FitNote, stateOf } from "@/features/listeners/on-edges";
 import { CopyValue } from "@/features/network/copy";
 import { useReadAgainWhenSilent } from "@/features/network/freshness";
-import { InterfaceInventory } from "@/features/network/interface-inventory";
+import { InterfaceInventory, type ListenersQuery } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, ratioPercent, spoolAge, swapBackingLabel } from "./charts";
 import { conditionTone, conditionWords, conditionsOf, connectionWords, diagLogWords, eventWords, pendingRequest, releaseNextWords, releaseOf } from "./facts";
 import { edgeFollowKey, type EdgeTab } from "./search";
@@ -179,15 +179,26 @@ function Attention({ status: s }: { status: EdgeStatusView }) {
   );
 }
 
+/**
+ * How far the listener list is known: while it is unread, which listeners are assigned is not
+ * known (never "none"); after a later read failed, what is shown is the last read.
+ */
+function listenersReadNote(listeners: ListenersQuery): React.ReactNode {
+  if (listeners.data === undefined) {
+    return listeners.error ? (
+      <p className="text-small text-attention-foreground">Which listeners are assigned to this edge is not known: the listeners could not be read.</p>
+    ) : (
+      <p className="text-small text-muted-foreground">Checking which listeners are assigned to this edge…</p>
+    );
+  }
+  return listeners.error ? <RefetchError what="the listeners" error={listeners.error} onRetry={() => void listeners.refetch()} className="mb-2" /> : null;
+}
+
 /** The listeners assigned to this edge, each with what the edge reports about it. */
-function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeStatusView | undefined; listeners: { data: ListenerDef[] | undefined; error: unknown } }) {
+function Listeners({ edge, status, listeners }: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; listeners: ListenersQuery }>) {
   const id = edge.id ?? "";
   const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
   const rollout = configRollout({ edges: [edge], statuses: new Map(status ? [[id, status]] : []), loading: false, unread: [], error: null })[0];
-  // While the listeners are unread, which are assigned is not known: never "none".
-  let unread: React.ReactNode = null;
-  if (listeners.data === undefined && listeners.error) unread = <p className="text-small text-attention-foreground">Which listeners are assigned to this edge is not known: the listeners could not be read.</p>;
-  else if (listeners.data === undefined) unread = <p className="text-small text-muted-foreground">Checking which listeners are assigned to this edge…</p>;
   const add = (
     <Button asChild variant="outline" size="sm">
       <Link to="/new/listener" search={{ edge: id }}>
@@ -197,7 +208,8 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
   );
   return (
     <Panel title="Listeners" description="The addresses on which this edge answers DNS queries, and whether it opened each." actions={add}>
-      {unread ?? (mine.length === 0 ? (
+      {listenersReadNote(listeners)}
+      {listeners.data !== undefined && (mine.length === 0 ? (
         <p className="text-body text-muted-foreground">
           No listener is assigned to this edge, so it answers no queries. Assign one on its page under{" "}
           <Link to="/listeners" className="underline underline-offset-2">
@@ -233,41 +245,48 @@ function Listeners({ edge, status, listeners }: { edge: EdgeView; status: EdgeSt
   );
 }
 
-function Overview({ edge, status: s, listeners }: Readonly<{ edge: EdgeView; status: EdgeStatusView; listeners: { data: ListenerDef[] | undefined; error: unknown } }>) {
+/** Whether core hears from the edge now, since when, and from where. */
+function ConnectionNow({ status: s }: Readonly<{ status: EdgeStatusView }>) {
+  const c = connectionWords(s.online, s.last_seen);
+  return (
+    <Panel title="Connection now">
+      <Facts
+        items={[
+          [
+            "State",
+            <StatusText tone={c.tone}>
+              {c.word}
+              {!s.online && s.last_seen ? " (no word from it for 90 seconds or more)" : ""}
+            </StatusText>,
+          ],
+          ["Last heard from", s.last_seen ? <TimeAgo value={s.last_seen} /> : "Never"],
+          [
+            "Connected",
+            s.session ? (
+              <span>
+                from <SafeText mono>{s.session.addr}</SafeText> since {formatTime(s.session.since)}
+              </span>
+            ) : (
+              "Not connected"
+            ),
+          ],
+          ["Starts since it last connected", s.hello ? String(s.hello.starts ?? 0) : "Not reported"],
+        ]}
+      />
+    </Panel>
+  );
+}
+
+function Overview({ edge, status: s, listeners }: Readonly<{ edge: EdgeView; status: EdgeStatusView; listeners: ListenersQuery }>) {
   const release = releaseOf(s);
   const { offered, running } = release;
   const releaseNext = releaseNextWords(release);
-  const c = connectionWords(s.online, s.last_seen);
   const versions = edgeVersions(s);
   const diag = diagLogWords(s.diag_log);
   return (
     <div className="space-y-4">
       <div className="grid gap-4 lg:grid-cols-2">
-        <Panel title="Connection now">
-          <Facts
-            items={[
-              [
-                "State",
-                <StatusText tone={c.tone}>
-                  {c.word}
-                  {!s.online && s.last_seen ? " (no word from it for 90 seconds or more)" : ""}
-                </StatusText>,
-              ],
-              ["Last heard from", s.last_seen ? <TimeAgo value={s.last_seen} /> : "Never"],
-              [
-                "Connected",
-                s.session ? (
-                  <span>
-                    from <SafeText mono>{s.session.addr}</SafeText> since {formatTime(s.session.since)}
-                  </span>
-                ) : (
-                  "Not connected"
-                ),
-              ],
-              ["Starts since it last connected", s.hello ? String(s.hello.starts ?? 0) : "Not reported"],
-            ]}
-          />
-        </Panel>
+        <ConnectionNow status={s} />
         <Panel title="Software and machine">
           <Facts
             items={[

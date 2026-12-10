@@ -3,6 +3,7 @@ import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Panel } from "@/components/patterns/page";
 import { StatusText, type Tone } from "@/components/patterns/status";
 import { Button } from "@/components/ui/button";
+import { RefetchError } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { useNow } from "@/components/patterns/time";
 import { useEdgeInterfaceCheck } from "@/api/queries";
@@ -85,7 +86,7 @@ function NameAndAddresses({ it, none }: Readonly<{ it: EdgeInterface; none: stri
   );
 }
 
-type ListenersQuery = { data: ListenerDef[] | undefined; error: unknown };
+export type ListenersQuery = { data: ListenerDef[] | undefined; error: unknown; refetch: () => unknown };
 
 /**
  * What in the configuration names one reported interface: listeners assigned to this edge and the
@@ -221,6 +222,7 @@ export function InterfaceInventory({ status, edge, listeners }: Readonly<{ statu
             </li>
           ))}
         </ul>
+        {items.length > 0 && listeners.data !== undefined && !!listeners.error && <RefetchError what="the listeners" error={listeners.error} onRetry={() => void listeners.refetch()} />}
         {items.length > 0 && <CollectionTable label="Interfaces the edge reports" columns={inventoryColumns(inv.state === "ok", none, edge, listeners)} rows={items} rowKey={(it) => it.name} rowLabel={(it) => it.name} />}
         {listed && (inv.state !== "ok" || inv.truncated) && items.length > 0 && (
           <p className="text-small text-muted-foreground">{inv.truncated ? "IP-bound listeners are shown only for addresses included in this report." : "IP-bound listeners are matched against the last reported addresses."}</p>

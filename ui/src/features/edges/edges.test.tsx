@@ -352,6 +352,31 @@ describe("an edge's page", () => {
     expect(screen.queryByText(/No listener is assigned to this edge/)).toBeNull();
   });
 
+  it("says when a refresh of its listeners failed while it shows the last read, with Retry (#409)", async () => {
+    const user = userEvent.setup();
+    let failing = false;
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } }, [
+      { method: "GET", path: "/listeners", body: () => (failing ? reply(503, { error: { code: "busy", message: "core is busy" } }) : page([])) },
+    ]);
+    const { queryClient } = renderApp(`/edges/${EDGE_ID}`);
+    const panel = (title: string) => screen.getByRole("region", { name: title });
+    expect(await screen.findByText(/No listener is assigned to this edge/, undefined, T)).toBeInTheDocument();
+    await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
+    expect(screen.queryByTestId("refetch-error")).toBeNull();
+    failing = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: qk.config("listeners") });
+    });
+    await waitFor(() => expect(screen.getAllByTestId("refetch-error")).toHaveLength(2), T);
+    // The last read stays, each panel that uses it says it may be out of date.
+    expect(within(panel("Listeners")).getByTestId("refetch-error")).toHaveTextContent("Couldn't refresh the listeners: core is busy.");
+    expect(within(panel("Listeners")).getByText(/No listener is assigned to this edge/)).toBeInTheDocument();
+    expect(within(panel("Network interfaces")).getByTestId("refetch-error")).toHaveTextContent("Couldn't refresh the listeners: core is busy.");
+    failing = false;
+    await user.click(within(within(panel("Listeners")).getByTestId("refetch-error")).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull(), T);
+  });
+
   it("lists the interfaces the edge reports, with each one's link, kind and addresses, and how current the report is (#7)", async () => {
     const interfaces = {
       state: "ok",
