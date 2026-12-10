@@ -1,13 +1,36 @@
-//! Core's diagnostics (#369): every `tracing` line is redacted where it is written, so stderr
-//! (journald, Docker's log) holds the same redacted text any later reader gets. Resolved secret
-//! values become their references and credentials of known shapes are scrubbed
-//! ([`picket_provider_sdk::secrets::redact_line`]).
+//! Core's diagnostics (#369).
+//!
+//! - **Redacted where written.** Every `tracing` line is redacted before it goes anywhere, so
+//!   stderr (journald, Docker's log), the buffer and every reader get the same text: resolved
+//!   secret values become their references and credentials of known shapes are scrubbed
+//!   ([`picket_provider_sdk::secrets::redact_line`]).
+//! - **The buffer.** Beside stderr, unchanged, each line is kept in memory, newest
+//!   [`BUFFER_BYTES`], as plain text (no ANSI sequences or control characters) for the UI's
+//!   diagnostics viewer ([`Buffer::page`]). Core reads neither the host's journal nor Docker's
+//!   log: the buffer starts empty with each run.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
+use jiff::Timestamp;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
-/// The writer [`init`] gives `tracing`'s formatter: one [`Line`] per event.
+/// The bytes of lines the buffer keeps (text, target and [`RECORD_OVERHEAD`] each): the oldest
+/// go first.
+pub const BUFFER_BYTES: usize = 8 << 20;
+/// What a record costs beyond its text and target.
+const RECORD_OVERHEAD: usize = 64;
+/// The most records a page holds.
+pub const PAGE_RECORDS: usize = 200;
+/// The most bytes of records a page holds (at least one record).
+pub const PAGE_BYTES: usize = 256 << 10;
+
+/// The writer [`init`] gives stderr's formatter: one [`Line`] per event.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Redacting;
 
@@ -61,8 +84,324 @@ impl<W: Write> Drop for Line<W> {
     }
 }
 
+/// How severe a line is, least first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl From<tracing::Level> for Severity {
+    fn from(l: tracing::Level) -> Self {
+        match l {
+            tracing::Level::ERROR => Self::Error,
+            tracing::Level::WARN => Self::Warn,
+            tracing::Level::INFO => Self::Info,
+            tracing::Level::DEBUG => Self::Debug,
+            tracing::Level::TRACE => Self::Trace,
+        }
+    }
+}
+
+/// One line in the buffer.
+#[derive(Clone, Debug)]
+struct Record {
+    seq: u64,
+    at: Timestamp,
+    severity: Severity,
+    target: String,
+    text: String,
+}
+
+impl Record {
+    fn cost(&self) -> usize {
+        self.text.len() + self.target.len() + RECORD_OVERHEAD
+    }
+}
+
+/// One line as the API gives it.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct DiagRecord {
+    /// When core wrote it (RFC 3339).
+    pub at: String,
+    pub severity: Severity,
+    /// The module that wrote it.
+    pub target: String,
+    /// The line, redacted, as plain text: the message and its fields.
+    pub text: String,
+}
+
+/// Which lines a page holds.
+#[derive(Clone, Debug, Default)]
+pub struct Filter {
+    /// This severity or a worse one.
+    pub severity: Option<Severity>,
+    /// Written at or after this time.
+    pub from: Option<Timestamp>,
+    /// Written before this time.
+    pub to: Option<Timestamp>,
+    /// Text or target holds this, ignoring case.
+    pub text: Option<String>,
+}
+
+impl Filter {
+    fn matches(&self, r: &Record) -> bool {
+        self.severity.is_none_or(|s| r.severity >= s)
+            && self.from.is_none_or(|t| r.at >= t)
+            && self.to.is_none_or(|t| r.at < t)
+            && self
+                .text
+                .as_deref()
+                .is_none_or(|q| contains_ignore_case(&r.text, q) || contains_ignore_case(&r.target, q))
+    }
+}
+
+/// Whether `hay` holds `needle`, ignoring case.
+fn contains_ignore_case(hay: &str, needle: &str) -> bool {
+    hay.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Why lines older than a page's are missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Gap {
+    /// The buffer was full and dropped lines older than those it holds (some may fall outside
+    /// the page's filter).
+    Dropped,
+    /// The cursor came from an earlier run of core, whose lines are gone: the page is the
+    /// newest instead.
+    Restarted,
+}
+
+/// A page of lines, newest first.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct DiagPage {
+    pub items: Vec<DiagRecord>,
+    /// Pass as `cursor` for older lines; null when the page reaches the oldest line held.
+    pub next_cursor: Option<String>,
+    /// Lines older than this page's are missing, and why; null when none are.
+    pub gap: Option<Gap>,
+}
+
+/// A page's position: the line after the last one given, in this run of core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    run: u64,
+    seq: u64,
+}
+
+impl Cursor {
+    /// The cursor's text.
+    pub fn encode(self) -> String {
+        format!("{:x}.{}", self.run, self.seq)
+    }
+
+    /// A cursor [`Cursor::encode`] gave, or `None`.
+    pub fn decode(s: &str) -> Option<Self> {
+        let (run, seq) = s.split_once('.')?;
+        Some(Self {
+            run: u64::from_str_radix(run, 16).ok()?,
+            seq: seq.parse().ok()?,
+        })
+    }
+}
+
+/// The lines held, oldest first.
+#[derive(Debug, Default)]
+struct Ring {
+    records: VecDeque<Record>,
+    bytes: usize,
+    next_seq: u64,
+    /// Whether a line was ever dropped.
+    dropped: bool,
+}
+
+impl Ring {
+    fn push(&mut self, at: Timestamp, severity: Severity, target: &str, text: String, cap: usize) {
+        let r = Record {
+            seq: self.next_seq,
+            at,
+            severity,
+            target: target.to_owned(),
+            text,
+        };
+        self.next_seq += 1;
+        self.bytes += r.cost();
+        self.records.push_back(r);
+        while self.bytes > cap {
+            let Some(old) = self.records.pop_front() else {
+                break;
+            };
+            self.bytes -= old.cost();
+            self.dropped = true;
+        }
+    }
+}
+
+/// Core's buffer of diagnostic lines (module docs).
+#[derive(Debug)]
+pub struct Buffer {
+    /// This run's id in cursors: a cursor from another run is told apart.
+    run: u64,
+    cap: usize,
+    ring: Mutex<Ring>,
+}
+
+/// The buffer [`init`]'s layer writes to.
+pub static BUFFER: LazyLock<Buffer> = LazyLock::new(|| Buffer::new(BUFFER_BYTES));
+
+impl Buffer {
+    /// An empty buffer of `cap` bytes.
+    pub fn new(cap: usize) -> Self {
+        Self {
+            run: rand::random(),
+            cap,
+            ring: Mutex::default(),
+        }
+    }
+
+    /// Keeps `text`, written by `target` at `severity` now: redacted, as plain text.
+    pub fn push(&self, severity: Severity, target: &str, text: &str) {
+        let text = plain(&picket_provider_sdk::secrets::redact_line(text));
+        let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        ring.push(Timestamp::now(), severity, target, text, self.cap);
+    }
+
+    /// The newest lines `filter` matches, older than `cursor` when one is given: at most `limit`
+    /// and [`PAGE_BYTES`].
+    pub fn page(&self, filter: &Filter, cursor: Option<Cursor>, limit: usize) -> DiagPage {
+        let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        let (before, restarted) = match cursor {
+            Some(c) if c.run == self.run => (c.seq, false),
+            Some(_) => (u64::MAX, true),
+            None => (u64::MAX, false),
+        };
+        let mut items = Vec::new();
+        let (mut bytes, mut last, mut more) = (0usize, None, false);
+        for r in ring
+            .records
+            .iter()
+            .rev()
+            .filter(|r| r.seq < before && filter.matches(r))
+        {
+            if items.len() >= limit || (!items.is_empty() && bytes + r.cost() > PAGE_BYTES) {
+                more = true;
+                break;
+            }
+            bytes += r.cost();
+            last = Some(r.seq);
+            items.push(DiagRecord {
+                at: crate::util::ts(&r.at),
+                severity: r.severity,
+                target: r.target.clone(),
+                text: r.text.clone(),
+            });
+        }
+        let next_cursor = more
+            .then_some(last)
+            .flatten()
+            .map(|seq| Cursor { run: self.run, seq }.encode());
+        let gap = if restarted {
+            Some(Gap::Restarted)
+        } else if !more && ring.dropped {
+            Some(Gap::Dropped)
+        } else {
+            None
+        };
+        DiagPage {
+            items,
+            next_cursor,
+            gap,
+        }
+    }
+}
+
+/// `text` as plain text: ANSI escape sequences and control characters other than newlines and
+/// tabs removed, trailing whitespace trimmed.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI (`ESC [ … final`): parameters and intermediates up to a final byte in `@`..=`~`.
+            if chars.next_if_eq(&'[').is_some() {
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            } else {
+                // A two-character escape.
+                chars.next();
+            }
+        } else if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// The writer [`init`] gives the buffer's formatter: one [`Captured`] per event, which knows
+/// the event's severity and target.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Buffered;
+
+impl<'a> MakeWriter<'a> for Buffered {
+    type Writer = Captured;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        Captured::new(Severity::Info, "")
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        Captured::new((*meta.level()).into(), meta.target())
+    }
+}
+
+/// One formatted event for the buffer: collected, then kept ([`Buffer::push`]) when dropped.
+pub struct Captured {
+    buf: Vec<u8>,
+    severity: Severity,
+    target: String,
+}
+
+impl Captured {
+    fn new(severity: Severity, target: &str) -> Self {
+        Self {
+            buf: Vec::new(),
+            severity,
+            target: target.to_owned(),
+        }
+    }
+}
+
+impl Write for Captured {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Captured {
+    fn drop(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        BUFFER.push(self.severity, &self.target, &String::from_utf8_lossy(&self.buf));
+    }
+}
+
 /// Installs core's `tracing` subscriber: the `PICKET_CORE_LOG` filter (default `info`), lines
-/// redacted on their way to stderr.
+/// redacted on their way to stderr and to [`BUFFER`].
 pub fn init() {
     let filter = tracing_subscriber::EnvFilter::try_from_env("PICKET_CORE_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -70,9 +409,17 @@ pub fn init() {
         clippy::let_underscore_must_use,
         reason = "global tracing subscriber may already be initialized"
     )]
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(Redacting)
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(Redacting))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .without_time()
+                .with_level(false)
+                .with_target(false)
+                .with_writer(Buffered),
+        )
         .try_init();
 }
 
@@ -126,5 +473,133 @@ mod tests {
         );
         assert!(out.contains("refused: authorization: [redacted]\n"), "{out}");
         assert!(out.ends_with('\n'), "{out}");
+    }
+
+    fn texts(p: &DiagPage) -> Vec<&str> {
+        p.items.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn buffered_events_keep_severity_target_and_plain_redacted_text() {
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .without_time()
+                .with_level(false)
+                .with_target(false)
+                .with_writer(Buffered),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(
+                n = 3,
+                "marker-7f3a \u{1b}[31mred\u{1b}[0m\u{7} authorization: Bearer abc"
+            );
+        });
+        let p = BUFFER.page(
+            &Filter {
+                text: Some("MARKER-7F3A".into()),
+                ..Filter::default()
+            },
+            None,
+            10,
+        );
+        assert_eq!(p.items.len(), 1, "{p:?}");
+        let r = &p.items[0];
+        assert_eq!(r.severity, Severity::Error);
+        assert_eq!(r.target, module_path!());
+        // The formatter escapes the message's control characters itself; none reach the line.
+        assert!(!r.text.chars().any(char::is_control), "{}", r.text);
+        assert!(r.text.starts_with("marker-7f3a "), "{}", r.text);
+        assert!(r.text.ends_with(" authorization: [redacted]"), "{}", r.text);
+    }
+
+    #[test]
+    fn plain_strips_escapes_and_controls() {
+        assert_eq!(
+            plain("a\u{1b}[1;31mb\u{1b}[0m\u{1b}Mc\r\u{0}d\te\nf \n"),
+            "abcd\te\nf"
+        );
+    }
+
+    #[test]
+    fn pages_go_back_by_cursor_and_filter() {
+        let b = Buffer::new(BUFFER_BYTES);
+        for i in 0..5 {
+            let sev = if i % 2 == 0 {
+                Severity::Warn
+            } else {
+                Severity::Info
+            };
+            b.push(sev, "picket_core::x", &format!("line {i}"));
+        }
+        let all = Filter::default();
+        let p = b.page(&all, None, 2);
+        assert_eq!(texts(&p), ["line 4", "line 3"]);
+        let p = b.page(&all, p.next_cursor.as_deref().and_then(Cursor::decode), 2);
+        assert_eq!(texts(&p), ["line 2", "line 1"]);
+        let p = b.page(&all, p.next_cursor.as_deref().and_then(Cursor::decode), 2);
+        assert_eq!(texts(&p), ["line 0"]);
+        assert_eq!((p.next_cursor, p.gap), (None, None));
+
+        let warn = Filter {
+            severity: Some(Severity::Warn),
+            ..Filter::default()
+        };
+        let p = b.page(&warn, None, 2);
+        assert_eq!(texts(&p), ["line 4", "line 2"]);
+        let p = b.page(&warn, p.next_cursor.as_deref().and_then(Cursor::decode), 2);
+        assert_eq!(texts(&p), ["line 0"]);
+        assert!(p.next_cursor.is_none());
+        // A page that ends exactly at the oldest match gives no cursor.
+        let p = b.page(&warn, None, 3);
+        assert_eq!((p.items.len(), p.next_cursor), (3, None));
+
+        let future = Filter {
+            from: Some(Timestamp::now() + jiff::SignedDuration::from_secs(60)),
+            ..Filter::default()
+        };
+        assert!(b.page(&future, None, 10).items.is_empty());
+        let module = Filter {
+            text: Some("CORE::X".into()),
+            ..Filter::default()
+        };
+        assert_eq!(b.page(&module, None, 10).items.len(), 5);
+    }
+
+    #[test]
+    fn dropped_lines_and_another_runs_cursor_are_gaps() {
+        let cost = "line 0".len() + "t".len() + RECORD_OVERHEAD;
+        let b = Buffer::new(cost * 3);
+        for i in 0..5 {
+            b.push(Severity::Info, "t", &format!("line {i}"));
+        }
+        let p = b.page(&Filter::default(), None, 10);
+        assert_eq!(texts(&p), ["line 4", "line 3", "line 2"]);
+        assert_eq!(p.gap, Some(Gap::Dropped));
+        // Not while older lines are still to come.
+        let p = b.page(&Filter::default(), None, 2);
+        assert_eq!(p.gap, None);
+        // A cursor from another run of core: the newest page, said to be so.
+        let other = Buffer::new(BUFFER_BYTES);
+        other.push(Severity::Info, "t", "a");
+        other.push(Severity::Info, "t", "b");
+        let c = other.page(&Filter::default(), None, 1).next_cursor.unwrap();
+        let p = b.page(&Filter::default(), Cursor::decode(&c), 1);
+        assert_eq!((texts(&p), p.gap), (vec!["line 4"], Some(Gap::Restarted)));
+    }
+
+    #[test]
+    fn a_page_holds_at_most_page_bytes_but_always_one_line() {
+        let b = Buffer::new(BUFFER_BYTES);
+        let big = "x".repeat(PAGE_BYTES / 2);
+        for _ in 0..3 {
+            b.push(Severity::Info, "t", &big);
+        }
+        let p = b.page(&Filter::default(), None, PAGE_RECORDS);
+        assert_eq!(p.items.len(), 1);
+        assert!(p.next_cursor.is_some());
+        let huge = "y".repeat(PAGE_BYTES * 2);
+        b.push(Severity::Info, "t", &huge);
+        assert_eq!(b.page(&Filter::default(), None, PAGE_RECORDS).items.len(), 1);
     }
 }

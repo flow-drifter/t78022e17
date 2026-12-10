@@ -573,6 +573,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/diagnostics/core": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Core's diagnostic lines, newest first */
+        get: operations["getCoreDiagnostics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/diagnostics/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Diagnostic sources: core and each edge, with its connectivity */
+        get: operations["listDiagnosticSources"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/dnssec/queue": {
         parameters: {
             query?: never;
@@ -4162,6 +4196,37 @@ export interface components {
              */
             reason?: string | null;
         };
+        /** @description A page of lines, newest first. */
+        DiagPage: {
+            /** @description Lines older than this page's are missing, and why; null when none are. */
+            gap?: components["schemas"]["Gap"] | null;
+            items: components["schemas"]["DiagRecord"][];
+            /** @description Pass as `cursor` for older lines; null when the page reaches the oldest line held. */
+            next_cursor?: string | null;
+        };
+        /** @description One line as the API gives it. */
+        DiagRecord: {
+            /** @description When core wrote it (RFC 3339). */
+            at: string;
+            severity: components["schemas"]["Severity2"];
+            /** @description The module that wrote it. */
+            target: string;
+            /** @description The line, redacted, as plain text: the message and its fields. */
+            text: string;
+        };
+        /** @description A source of diagnostic lines. */
+        DiagSource: {
+            /** @description Whether its lines can be read now. Edges' lines can't yet. */
+            available: boolean;
+            /** @description `core`, or the edge's id. */
+            id: string;
+            kind: components["schemas"]["SourceKind"];
+            /** @description An edge's last heartbeat or hello (RFC 3339); null for core and an edge never seen. */
+            last_seen?: string | null;
+            name: string;
+            /** @description Whether it is connected: core always is; an edge while its session is. */
+            online: boolean;
+        };
         /** @description `GET feed-providers/{id}/discoveries`. */
         Discoveries: {
             /** @description In feed id order. */
@@ -5699,6 +5764,8 @@ export interface components {
         };
         /** @enum {string} */
         FwMode: "enforce" | "monitor" | "off";
+        /** @description Why lines older than a page's are missing. */
+        Gap: "dropped" | "restarted";
         /** @description The answer to `POST edges/{id}/allows`. */
         GrantAnswer: {
             /** @description False when the record already had a live grant: that one is answered. */
@@ -9640,6 +9707,11 @@ export interface components {
         };
         /** @enum {string} */
         Severity: "info" | "warning" | "critical";
+        /**
+         * @description How severe a line is, least first.
+         * @enum {string}
+         */
+        Severity2: "trace" | "debug" | "info" | "warn" | "error";
         ShardView: {
             base?: string | null;
             created_at?: string | null;
@@ -9735,6 +9807,11 @@ export interface components {
         };
         /** @description Where a field's effective value comes from. */
         Source: "default" | "preset" | "override" | "managed";
+        /**
+         * @description Where diagnostic lines come from.
+         * @enum {string}
+         */
+        SourceKind: "core" | "edge";
         /**
          * @description One entry of a list of networks and client entries, such as a profile's admitted sources:
          *     `{"network": "<id>"}` or `{"client": "<name>"}`.
@@ -12312,6 +12389,79 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Protection"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getCoreDiagnostics: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page: older lines. */
+                cursor?: string;
+                /** @description Oldest line time (RFC 3339). */
+                from?: string;
+                /** @description Lines per page (default and most 200; else 400). */
+                limit?: number;
+                /** @description Text the line or its module holds, ignoring case. */
+                q?: string;
+                /** @description Lines of this severity or a worse one. */
+                severity?: "trace" | "debug" | "info" | "warn" | "error";
+                /** @description End of the range, exclusive (RFC 3339). */
+                to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiagPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listDiagnosticSources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiagSource"][];
                 };
             };
             401: components["responses"]["Unauthenticated"];

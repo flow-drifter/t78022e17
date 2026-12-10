@@ -2265,6 +2265,17 @@ pub fn routes() -> Routes {
                 .ok::<Alert>(),
             resolve_alert,
         )
+        .route(
+            Op::get("/diagnostics/sources", "listDiagnosticSources", "Diagnostic sources: core and each edge, with its connectivity", "system")
+                .ok::<Vec<super::diagnostics::DiagSource>>(),
+            super::diagnostics::sources,
+        )
+        .route(
+            Op::get("/diagnostics/core", "getCoreDiagnostics", "Core's diagnostic lines, newest first", "system")
+                .query::<super::diagnostics::DiagQuery>()
+                .ok::<crate::diag::DiagPage>(),
+            super::diagnostics::core,
+        )
         .route(Op::get("/queues","listQueues","Background queues and windowed drops","system").query::<super::queues::QueueQuery>().ok::<Vec<crate::queues::report::QueueRow>>(),super::queues::list)
         .route(Op::get("/queues/{id}","getQueue","Queue retries, timing and heavy job progress","system").query::<super::queues::QueueQuery>().ok::<super::queues::QueueDetail>(),super::queues::detail)
         .route(

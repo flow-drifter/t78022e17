@@ -3501,6 +3501,104 @@
         },
         "type": "object"
       },
+      "DiagPage": {
+        "description": "A page of lines, newest first.",
+        "properties": {
+          "gap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Gap"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Lines older than this page's are missing, and why; null when none are."
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DiagRecord"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for older lines; null when the page reaches the oldest line held.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "DiagRecord": {
+        "description": "One line as the API gives it.",
+        "properties": {
+          "at": {
+            "description": "When core wrote it (RFC 3339).",
+            "type": "string"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity2"
+          },
+          "target": {
+            "description": "The module that wrote it.",
+            "type": "string"
+          },
+          "text": {
+            "description": "The line, redacted, as plain text: the message and its fields.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "severity",
+          "target",
+          "text"
+        ],
+        "type": "object"
+      },
+      "DiagSource": {
+        "description": "A source of diagnostic lines.",
+        "properties": {
+          "available": {
+            "description": "Whether its lines can be read now. Edges' lines can't yet.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "`core`, or the edge's id.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SourceKind"
+          },
+          "last_seen": {
+            "description": "An edge's last heartbeat or hello (RFC 3339); null for core and an edge never seen.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "online": {
+            "description": "Whether it is connected: core always is; an edge while its session is.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "name",
+          "available",
+          "online"
+        ],
+        "type": "object"
+      },
       "Discoveries": {
         "description": "`GET feed-providers/{id}/discoveries`.",
         "properties": {
@@ -6732,6 +6830,21 @@
           "off"
         ],
         "type": "string"
+      },
+      "Gap": {
+        "description": "Why lines older than a page's are missing.",
+        "oneOf": [
+          {
+            "const": "dropped",
+            "description": "The buffer was full and dropped lines older than those it holds (some may fall outside\nthe page's filter).",
+            "type": "string"
+          },
+          {
+            "const": "restarted",
+            "description": "The cursor came from an earlier run of core, whose lines are gone: the page is the\nnewest instead.",
+            "type": "string"
+          }
+        ]
       },
       "GrantAnswer": {
         "description": "The answer to `POST edges/{id}/allows`.",
@@ -18007,6 +18120,17 @@
         ],
         "type": "string"
       },
+      "Severity2": {
+        "description": "How severe a line is, least first.",
+        "enum": [
+          "trace",
+          "debug",
+          "info",
+          "warn",
+          "error"
+        ],
+        "type": "string"
+      },
       "ShardView": {
         "properties": {
           "base": {
@@ -18272,6 +18396,14 @@
             "type": "string"
           }
         ]
+      },
+      "SourceKind": {
+        "description": "Where diagnostic lines come from.",
+        "enum": [
+          "core",
+          "edge"
+        ],
+        "type": "string"
       },
       "SourceRef": {
         "description": "One entry of a list of networks and client entries, such as a profile's admitted sources:\n`{\"network\": \"<id>\"}` or `{\"client\": \"<name>\"}`.",
@@ -23093,6 +23225,144 @@
         "summary": "A device's effective protection (A-4): the profile the configuration gives it now and why, and the profiles its records name in the range with how the edge chose each",
         "tags": [
           "logs"
+        ]
+      }
+    },
+    "/api/ui/v1/diagnostics/core": {
+      "get": {
+        "operationId": "getCoreDiagnostics",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page: older lines.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Oldest line time (RFC 3339).",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Lines per page (default and most 200; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Text the line or its module holds, ignoring case.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Lines of this severity or a worse one.",
+            "in": "query",
+            "name": "severity",
+            "required": false,
+            "schema": {
+              "enum": [
+                "trace",
+                "debug",
+                "info",
+                "warn",
+                "error"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "End of the range, exclusive (RFC 3339).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiagPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Core's diagnostic lines, newest first",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/ui/v1/diagnostics/sources": {
+      "get": {
+        "operationId": "listDiagnosticSources",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DiagSource"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Diagnostic sources: core and each edge, with its connectivity",
+        "tags": [
+          "system"
         ]
       }
     },
