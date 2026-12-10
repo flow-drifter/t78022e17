@@ -204,7 +204,7 @@ pub async fn export(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     let (head_tx, head_rx) = tokio::sync::oneshot::channel::<(&'static str, String)>();
     let feed = def.id.clone();
-    let now = crate::util::now_ts();
+    let now = state.clock.now_ts();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let mut out = Chunks { tx, buf: Vec::new() };
@@ -1618,6 +1618,7 @@ async fn merge_provider(
     tokio::spawn(async move {
         let mut hold = hold;
         let adopted_at = state.clock.now_ts();
+        let clock = state.clock.clone();
         let import = state
             .db
             .write(move |c| {
@@ -1639,7 +1640,7 @@ async fn merge_provider(
                     crate::blobs::kind::DOWNLOAD,
                     &adopted_at,
                 )?;
-                let id = super::store::add_import(&tx, &feed, &blob, source_gen, &binding)?;
+                let id = super::store::add_import(&tx, &feed, &blob, source_gen, &binding, &clock.now_ts())?;
                 tx.commit()?;
                 Ok(Ok(id))
             })

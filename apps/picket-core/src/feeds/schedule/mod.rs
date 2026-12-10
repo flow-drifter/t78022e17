@@ -45,10 +45,11 @@ fn secs(t: Timestamp) -> f64 {
     t.as_second() as f64 + f64::from(t.subsec_microsecond()) / 1e6
 }
 
+/// The epoch for a time out of range: a check due then is due at once.
 fn from_secs(s: f64) -> Timestamp {
     let whole = s.floor();
     let nanos = i32::try_from(crate::util::f64_to_u32((s - whole) * 1e9)).unwrap_or(0);
-    Timestamp::new(crate::util::f64_to_i64(whole), nanos).unwrap_or_else(|_| Timestamp::now())
+    Timestamp::new(crate::util::f64_to_i64(whole), nanos).unwrap_or_default()
 }
 
 /// The next cron occurrence strictly after `after` (UTC; [`picket_lookup::cron`]).

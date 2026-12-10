@@ -55,7 +55,6 @@ use crate::store::record::{Rec, RunRef};
 use crate::store::run::{Collapse, DeltaWriter, Join, Joined, Listing, Plan, StagedSet};
 use crate::store::segment::{SegMeta, Segment};
 use crate::store::view::Rewrite;
-use crate::util::ts;
 
 /// How long after a rebuild that failed, or could not be queued, the next one starts.
 const RETRY: Duration = Duration::from_secs(600);
@@ -586,9 +585,10 @@ impl RebuildJob {
         };
         let reg = self.state.entries.registry().clone();
         let feed = self.feed.clone();
-        let now = crate::util::now();
+        let now = self.state.clock.now();
         let reg2 = reg.clone();
         let def_for_db = def.clone();
+        let clock = self.state.clock.clone();
         let found = self
             .state
             .db
@@ -609,12 +609,12 @@ impl RebuildJob {
                 }
                 tx.execute(
                     "INSERT INTO feed_run_ids(feed_id, at) VALUES (?1, ?2)",
-                    params![feed, crate::util::now_ts()],
+                    params![feed, clock.now_ts()],
                 )?;
                 let id = tx.last_insert_rowid();
                 tx.execute(
                     "INSERT OR REPLACE INTO feed_runs_open(run_id, feed_id, started_at) VALUES (?1, ?2, ?3)",
-                    params![id, feed, crate::util::now_ts()],
+                    params![id, feed, clock.now_ts()],
                 )?;
                 let segs = control::segments(&tx, row.dir)?;
                 let prev = store::latest_applied(&tx, &feed)?;
@@ -847,7 +847,7 @@ impl RebuildJob {
         let state = self.state.clone();
         let reg = state.entries.registry().clone();
         let feed = self.feed.clone();
-        let now = ts(&crate::util::now());
+        let now = state.clock.now_ts();
         let salvaged = run.salvaged.take().context("a rebuild without its salvage")?;
         let (added, removed, totals) = (counts_of(run.added), counts_of(run.removed), counts_of(run.open));
         let mut parse = std::mem::take(&mut run.parse);

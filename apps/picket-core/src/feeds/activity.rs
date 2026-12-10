@@ -151,7 +151,7 @@ async fn activity(
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<ActivityQuery>,
 ) -> ApiResult<Json<Activity>> {
-    let now = crate::util::now();
+    let now = s.clock.now();
     let p = s
         .config
         .model_of(crate::config::EntityKind::FeedProvider)

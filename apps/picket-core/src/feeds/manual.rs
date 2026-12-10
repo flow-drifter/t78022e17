@@ -345,7 +345,7 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
             blob,
             version,
             updated_at: saved_at,
-            downloaded_at: Timestamp::now(),
+            downloaded_at: state.clock.now(),
             state: serde_json::json!({}),
             source_gen: sgen,
             trigger_cron: false,
