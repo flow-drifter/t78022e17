@@ -44,7 +44,7 @@ impl Handler for Listener {
         write_listener(tx, &m.listeners[id])
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM listeners WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM listener_edges WHERE listener_id = ?1", [id])?;
         Ok(())

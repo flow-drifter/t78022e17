@@ -25,7 +25,7 @@ impl Cfg {
 
     fn apply(&mut self, kind: EntityKind, op: Op) -> Result<store::Outcome, CoreError> {
         store::with_tx(&mut self.conn, |tx| {
-            store::apply(tx, kind, op, &Actor::cli(), None)
+            store::apply(tx, jiff::Timestamp::now(), kind, op, &Actor::cli(), None)
         })
     }
 
@@ -39,7 +39,7 @@ impl Cfg {
 
     fn settings(&mut self, v: Value) -> Result<(), CoreError> {
         store::with_tx(&mut self.conn, |tx| {
-            store::apply_settings(tx, &v, &Actor::cli(), false).map(|_| ())
+            store::apply_settings(tx, jiff::Timestamp::now(), &v, &Actor::cli(), false).map(|_| ())
         })
     }
 
@@ -766,7 +766,14 @@ fn system_objects_and_journal() {
         .unwrap();
     // Secrets never reach the journal; credential-looking config fields are masked.
     store::with_tx(&mut c.conn, |tx| {
-        store::set_secret(tx, None, "am_rt", "VERY-SECRET", &Actor::cli())
+        store::set_secret(
+            tx,
+            jiff::Timestamp::now(),
+            None,
+            "am_rt",
+            "VERY-SECRET",
+            &Actor::cli(),
+        )
     })
     .unwrap();
     let mut lp = provider("lp");
@@ -812,6 +819,7 @@ fn system_objects_and_journal() {
     store::with_tx(&mut c.conn, |tx| {
         store::apply(
             tx,
+            jiff::Timestamp::now(),
             EntityKind::LookupProvider,
             Op::Update("lp".into(), provider("lp")),
             &Actor::cli(),
@@ -1080,7 +1088,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
     }
 
     let base = at_limits();
-    let before = validate(&base);
+    let before = validate(&base, jiff::Timestamp::now());
     let render = |m: &Model| {
         picket_core::edges::render(m, "e1", &picket_core::edges::EdgeState::of_model(m))
             .unwrap()
@@ -1241,7 +1249,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
     for (entity, field, code, change) in past {
         let mut m = at_limits();
         change(&mut m);
-        let brought = new_errors(&before, &validate(&m));
+        let brought = new_errors(&before, &validate(&m, jiff::Timestamp::now()));
         assert!(
             brought
                 .iter()
@@ -1287,11 +1295,11 @@ fn core_accepts_exactly_what_an_edge_runs() {
     ];
     for (entity, field, model, max) in at_and_past {
         let m = model(max);
-        let brought = new_errors(&before, &validate(&m));
+        let brought = new_errors(&before, &validate(&m, jiff::Timestamp::now()));
         assert!(brought.is_empty(), "{entity} {field:?} at {max}: {brought:?}");
         assert_eq!(limit_warnings(&render(&m)), none, "{entity} {field:?} at {max}");
         let m = model(max + 1);
-        let brought = new_errors(&before, &validate(&m));
+        let brought = new_errors(&before, &validate(&m, jiff::Timestamp::now()));
         assert!(
             brought
                 .iter()
@@ -1327,7 +1335,7 @@ fn an_edge_config_object_past_the_edge_bounds_is_refused() {
         m.clients
             .push(serde_json::from_value(json!({"name": format!("c{c}"), "source_ips": ranges})).unwrap());
     }
-    let issues = validate(&m);
+    let issues = validate(&m, jiff::Timestamp::now());
     assert!(
         issues
             .iter()
@@ -1341,7 +1349,11 @@ fn an_edge_config_object_past_the_edge_bounds_is_refused() {
             .any(|i| i.entity == "client" && i.code == "too_many")
     );
     m.clients.truncate(8);
-    assert!(!validate(&m).iter().any(|i| i.code == "config_too_large"));
+    assert!(
+        !validate(&m, jiff::Timestamp::now())
+            .iter()
+            .any(|i| i.code == "config_too_large")
+    );
 }
 
 fn a_certificate() -> String {
@@ -1877,7 +1889,7 @@ fn feed_provider_rules() {
         .unwrap();
     let mut m = store::load_model(&c.conn).unwrap();
     m.feeds.get_mut("dup").unwrap().file = Some("x.txt".into());
-    let issues = picket_core::config::validate::validate(&m);
+    let issues = picket_core::config::validate::validate(&m, jiff::Timestamp::now());
     assert!(issues.iter().any(|i| i.code == "duplicate_file"), "{issues:?}");
     c.conn.execute("DELETE FROM feeds WHERE id = 'dup'", []).unwrap();
     // A provider feed's file is never empty or blank (as stored by an older save, or
@@ -1885,7 +1897,7 @@ fn feed_provider_rules() {
     for blank in ["", "  "] {
         let mut m = store::load_model(&c.conn).unwrap();
         m.feeds.get_mut("lists-x").unwrap().file = Some(blank.into());
-        let issues = picket_core::config::validate::validate(&m);
+        let issues = picket_core::config::validate::validate(&m, jiff::Timestamp::now());
         assert!(
             issues
                 .iter()
@@ -1909,6 +1921,7 @@ fn feed_provider_rules() {
     let out = store::with_tx(&mut c.conn, |tx| {
         store::apply_with(
             tx,
+            jiff::Timestamp::now(),
             EntityKind::FeedProvider,
             Op::Update("lists".into(), h2.clone()),
             &Actor::cli(),
@@ -2219,7 +2232,7 @@ fn feed_providers_reference_secrets_like_lookup_providers() {
     let mut c = Cfg::new();
     for n in ["gh", "unused", "aws_id"] {
         store::with_tx(&mut c.conn, |tx| {
-            store::set_secret(tx, None, n, "v", &Actor::cli())
+            store::set_secret(tx, jiff::Timestamp::now(), None, n, "v", &Actor::cli())
         })
         .unwrap();
     }
@@ -2234,10 +2247,12 @@ fn feed_providers_reference_secrets_like_lookup_providers() {
         )
         .unwrap();
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    let r = store::with_tx(&mut c.conn, |tx| store::delete_secret(tx, "gh", &Actor::cli()));
+    let r = store::with_tx(&mut c.conn, |tx| {
+        store::delete_secret(tx, jiff::Timestamp::now(), "gh", &Actor::cli())
+    });
     assert!(matches!(r, Err(CoreError::Conflict(_))), "{r:?}");
     store::with_tx(&mut c.conn, |tx| {
-        store::delete_secret(tx, "unused", &Actor::cli())
+        store::delete_secret(tx, jiff::Timestamp::now(), "unused", &Actor::cli())
     })
     .unwrap();
     let out = c
@@ -2284,7 +2299,7 @@ fn feed_providers_reference_secrets_like_lookup_providers() {
         .collect();
     assert_eq!(missing, [Some("access_key_id")], "{:?}", out.warnings);
     let r = store::with_tx(&mut c.conn, |tx| {
-        store::delete_secret(tx, "aws_id", &Actor::cli())
+        store::delete_secret(tx, jiff::Timestamp::now(), "aws_id", &Actor::cli())
     });
     assert!(
         matches!(r, Err(CoreError::Conflict(_))),
@@ -2305,7 +2320,7 @@ fn every_kind_has_a_cap() {
             .unwrap(),
         );
     }
-    let issues = picket_core::config::validate::validate(&m);
+    let issues = picket_core::config::validate::validate(&m, jiff::Timestamp::now());
     assert!(
         issues
             .iter()
@@ -2648,7 +2663,7 @@ fn an_existing_edge_object_error_allows_incremental_changes() {
     })
     .unwrap();
     let too_large = |c: &Cfg| {
-        picket_core::config::validate::validate(&store::load_model(&c.conn).unwrap())
+        picket_core::config::validate::validate(&store::load_model(&c.conn).unwrap(), jiff::Timestamp::now())
             .iter()
             .any(|i| i.code == "config_too_large")
     };

@@ -34,6 +34,7 @@ pub fn redact_stored_diff(entity: &str, diff: &Value) -> Value {
 /// Writes one journal row.
 pub fn record(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     source_ip: Option<&str>,
     source: &str,
     kind: EntityKind,
@@ -47,7 +48,7 @@ pub fn record(
     tx.execute(
         "INSERT INTO config_changes(at, source_ip, entity, entity_id, diff_json) VALUES (?1, ?2, ?3, ?4, ?5)",
         rusqlite::params![
-            crate::util::now_ts(),
+            crate::util::ts(&now),
             source_ip,
             kind.as_str(),
             id,

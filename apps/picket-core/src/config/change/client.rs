@@ -74,7 +74,7 @@ impl Handler for Client {
         Ok(())
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM clients WHERE name = ?1", [id])?;
         Ok(())
     }

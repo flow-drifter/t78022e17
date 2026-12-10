@@ -850,7 +850,7 @@ async fn references_and_impact_preview() {
 
     // Completeness: removing any referenced object adds unknown_* errors only where used_by says.
     let m = c.state.config.model().await.unwrap();
-    let before = picket_core::config::validate::validate(&m);
+    let before = picket_core::config::validate::validate(&m, jiff::Timestamp::now());
     // Every object, not only those references reach.
     let mut targets: Vec<(K, String)> = Vec::new();
     targets.extend(m.edges.keys().map(|i| (K::Edge, i.clone())));
@@ -899,9 +899,10 @@ async fn references_and_impact_preview() {
             continue;
         }
         let refs = picket_core::config::refs::of(&m, kind, &id);
-        for i in
-            picket_core::config::validate::new_errors(&before, &picket_core::config::validate::validate(&cut))
-        {
+        for i in picket_core::config::validate::new_errors(
+            &before,
+            &picket_core::config::validate::validate(&cut, jiff::Timestamp::now()),
+        ) {
             if !i.code.starts_with("unknown_") {
                 continue;
             }

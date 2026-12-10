@@ -223,6 +223,7 @@ pub fn provider_id(p: &Preset) -> Option<String> {
 fn intend_in(
     reg: &picket_download::Registry,
     tx: &rusqlite::Transaction<'_>,
+    now: jiff::Timestamp,
     preset: &str,
     def: &FeedProviderDef,
     bundle: &str,
@@ -240,7 +241,7 @@ fn intend_in(
             bundle,
             source_key(reg,def),
             serde_json::to_string(&files)?,
-            crate::util::now_ts()
+            crate::util::ts(&now)
         ],
     )?;
     Ok(())
@@ -268,6 +269,7 @@ fn stop_in(
 /// model), so it sees everything written in `tx` so far.
 pub fn complete_in(
     tx: &rusqlite::Transaction<'_>,
+    now: jiff::Timestamp,
     provider: &str,
     modules: &crate::modules::Catalogues,
 ) -> anyhow::Result<Vec<String>> {
@@ -332,27 +334,28 @@ pub fn complete_in(
     }
     if !added.is_empty() {
         let errors = |m: &crate::config::Model| -> Vec<validate::Issue> {
-            validate::model_issues(m)
+            validate::model_issues(m, now)
                 .into_iter()
                 .filter(|i| i.severity == Severity::Error && i.entity == "bundle" && i.id == want.bundle)
                 .collect()
         };
         let had = errors(&model);
         model.bundles.insert(want.bundle.clone(), bundle.clone());
-        let now = errors(&model);
-        if now.len() > had.len() {
+        let has = errors(&model);
+        if has.len() > had.len() {
             // Name an error the attachment brings, not one the bundle already had.
             stop_in(
                 tx,
                 provider,
                 PendingState::Refused,
-                now.iter().find(|i| !had.contains(i)).map(|i| i.message.as_str()),
+                has.iter().find(|i| !had.contains(i)).map(|i| i.message.as_str()),
             )?;
             return Ok(vec![]);
         }
         crate::config::store::write_bundle(tx, &bundle)?;
         crate::config::journal::record(
             tx,
+            now,
             None,
             "system",
             EntityKind::Bundle,
@@ -472,6 +475,7 @@ fn bundle_members(tx: &rusqlite::Transaction<'_>, bundle: &str) -> anyhow::Resul
 fn provider_step(
     modules: &crate::modules::Catalogues,
     tx: &rusqlite::Transaction<'_>,
+    now: jiff::Timestamp,
     pv: &Value,
     def: &FeedProviderDef,
     actor: &Actor,
@@ -481,6 +485,7 @@ fn provider_step(
     let Some(cur) = model.feed_providers.get(pid) else {
         crate::config::store::apply_selected(
             tx,
+            now,
             EntityKind::FeedProvider,
             Op::Create(pv.clone()),
             actor,
@@ -520,6 +525,7 @@ fn provider_step(
     let body = crate::config::feed_live::provider_body(&next);
     crate::config::store::apply_selected(
         tx,
+        now,
         EntityKind::FeedProvider,
         Op::Update(pid.clone(), body),
         actor,
@@ -541,24 +547,26 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
         let def2 = def.clone();
         let modules = state.config.modules.clone();
         let bundle = p.bundle.clone();
+        let clock = state.clock.clone();
         // One transaction: the intent, the provider, and the feeds that exist now in the bundle
         // (a listing that commits before it left its feeds for this; one after completes it).
         let (step, _, added, waiting) = state
             .config
             .change_when(
                 move |tx| {
+                    let now = clock.now();
                     let members_before = match &bundle {
                         Some(b) => bundle_members(tx, b).map_err(CoreError::Other)?,
                         None => Vec::new(),
                     };
                     if let Some(b) = &bundle {
-                        intend_in(&modules.downloads, tx, &p.id, &def2, b).map_err(CoreError::Other)?;
+                        intend_in(&modules.downloads, tx, now, &p.id, &def2, b).map_err(CoreError::Other)?;
                     }
                     // A provider created or brought back whose feeds come with it (a fixed-file
                     // module's) completes the intent in its own save (`select::apply_in`), so
                     // the call after it finds nothing left to add (issue 116).
-                    let (step, changed) = provider_step(&modules, tx, &pv, &def2, &a)?;
-                    complete_in(tx, &def2.id, &modules).map_err(CoreError::Other)?;
+                    let (step, changed) = provider_step(&modules, tx, now, &pv, &def2, &a)?;
+                    complete_in(tx, now, &def2.id, &modules).map_err(CoreError::Other)?;
                     let waiting = pending(tx, &def2.id).map_err(|e| CoreError::Other(e.into()))?;
                     // Its feeds from the same snapshot as `waiting`, so the two agree.
                     let mut st =

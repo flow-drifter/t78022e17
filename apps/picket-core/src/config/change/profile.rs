@@ -58,7 +58,7 @@ impl Handler for Profile {
         write_profile(tx, &m.profiles[id])
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM profiles WHERE id = ?1", [id])?;
         Ok(())
     }

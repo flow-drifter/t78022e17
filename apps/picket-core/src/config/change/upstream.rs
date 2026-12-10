@@ -64,7 +64,7 @@ impl Handler for Upstream {
         write_upstream(tx, &m.upstreams[id])
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM upstreams WHERE id = ?1", [id])?;
         Ok(())
     }

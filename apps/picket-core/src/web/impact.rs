@@ -402,7 +402,7 @@ pub async fn impact(
     let (warnings, feeds_added, feeds_deleted) = match out {
         Some(o) => (o.warnings, o.feeds_added, o.feeds_deleted),
         None => (
-            crate::config::validate::model_issues(&after)
+            crate::config::validate::model_issues(&after, now)
                 .into_iter()
                 .filter(|i| i.severity == crate::config::validate::Severity::Warning)
                 .collect(),

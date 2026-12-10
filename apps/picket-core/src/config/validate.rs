@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::model::*;
 use super::system;
+use jiff::Timestamp;
+
 use crate::lanca::{is_dns_name, is_ldh_label, name_under_zones};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -387,20 +389,21 @@ fn provider_credential_rules(o: &mut Out, id: &str, p: &super::model::LookupProv
     }
 }
 
-/// Validates the whole model. Errors and warnings, sorted.
-pub fn validate(m: &Model) -> Vec<Issue> {
-    validate_edges(m, m.edges.keys().map(String::as_str))
+/// Validates the whole model as of `now` (the warnings for certificates about to expire). Errors
+/// and warnings, sorted.
+pub fn validate(m: &Model, now: Timestamp) -> Vec<Issue> {
+    validate_edges(m, m.edges.keys().map(String::as_str), now)
 }
 
 /// Model rules alone, including every warning. Object checks only produce errors.
-pub(crate) fn model_issues(m: &Model) -> Vec<Issue> {
-    validate_edges(m, std::iter::empty())
+pub(crate) fn model_issues(m: &Model, now: Timestamp) -> Vec<Issue> {
+    validate_edges(m, std::iter::empty(), now)
 }
 
 /// Checks the new model's affected edge objects first. Passing object checks never render the
 /// old model. Only failing objects need their old counterpart checked to distinguish existing
 /// errors from those a change introduces; unrelated edges and warning collection never render.
-pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
+pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue> {
     let shared_changed = before.clients != after.clients
         || before.profiles != after.profiles
         || before.networks != after.networks
@@ -425,7 +428,7 @@ pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
                     .eq(after.listeners.values().filter(|l| l.edges.contains(id)))))
         .then_some(id.as_str())
     });
-    let after_issues = validate_edges(after, affected);
+    let after_issues = validate_edges(after, affected, now);
     let failing_before: BTreeSet<&str> = after_issues
         .iter()
         .filter(|i| {
@@ -435,10 +438,10 @@ pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
         })
         .map(|i| i.id.as_str())
         .collect();
-    new_errors(&validate_edges(before, failing_before), &after_issues)
+    new_errors(&validate_edges(before, failing_before, now), &after_issues)
 }
 
-fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Vec<Issue> {
+fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>, now: Timestamp) -> Vec<Issue> {
     let mut o = Out(Vec::new());
     count_rules(m, &mut o);
     size_rules(m, &mut o);
@@ -449,7 +452,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     profile_rules(m, &mut o);
     upstream_rules(m, &mut o);
     proxy_rules(m, &mut o);
-    trust_store_rules(m, &mut o);
+    trust_store_rules(m, now, &mut o);
     group_rules(m, &mut o);
     group_route_rules(m, &mut o);
     provider_route_rules(m, &mut o);
@@ -2059,9 +2062,9 @@ fn trust_store_ref(m: &Model, o: &mut Out, entity: &str, id: &str, store: &str) 
 /// Each trust store's certificates (`config::trust`): `CERTIFICATE` blocks only, each a root
 /// rustls accepts, within the bounds an edge reads; a warning for one that has expired or expires
 /// within 30 days.
-fn trust_store_rules(m: &Model, o: &mut Out) {
+fn trust_store_rules(m: &Model, now: Timestamp, o: &mut Out) {
     let e = "trust_store";
-    let now = crate::util::now().as_second();
+    let now = now.as_second();
     for (id, t) in &m.trust_stores {
         check_id(o, e, id);
         check_name(o, e, id, &t.name);
@@ -4227,7 +4230,7 @@ mod tests {
     fn reject_drop_ratio_range() {
         let mut m = Model::default();
         let issues = |m: &Model| {
-            validate(m)
+            validate(m, Timestamp::now())
                 .into_iter()
                 .filter(|i| i.field.as_deref() == Some("update_gates.reject_drop_ratio"))
                 .count()
@@ -4257,7 +4260,7 @@ mod tests {
     fn max_rrset_records_range() {
         let mut m = Model::default();
         let issues = |m: &Model| {
-            validate(m)
+            validate(m, Timestamp::now())
                 .into_iter()
                 .filter(|i| i.field.as_deref() == Some("limits") && i.message.contains("max_rrset_records"))
                 .count()
@@ -4289,7 +4292,7 @@ mod tests {
             },
         );
         let open = |m: &Model| {
-            validate(m)
+            validate(m, Timestamp::now())
                 .into_iter()
                 .filter(|i| i.code == "open_wildcard")
                 .map(|i| (i.id, i.severity, i.field))

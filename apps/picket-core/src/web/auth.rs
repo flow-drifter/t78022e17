@@ -294,6 +294,7 @@ struct Inner {
     waiting: Mutex<Waiting>,
     /// Raises `ui_auth_failures` (None in tests that don't need it).
     alerts: Option<crate::alerts::Alerts>,
+    clock: Arc<crate::clock::Clock>,
     #[cfg(test)]
     on_verify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -383,7 +384,7 @@ pub enum LoginRefused {
 }
 
 impl AuthState {
-    /// `clock` measures the sessions' ages (`web::session`).
+    /// `clock` measures the sessions' ages (`web::session`) and dates password changes.
     pub fn new(db: Db, alerts: Option<crate::alerts::Alerts>, clock: Arc<crate::clock::Clock>) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -392,6 +393,7 @@ impl AuthState {
                 permits: Arc::new(Semaphore::new(ARGON2_SLOTS)),
                 waiting: Mutex::new(Waiting::default()),
                 alerts,
+                clock: clock.clone(),
                 #[cfg(test)]
                 on_verify: Mutex::new(None),
             }),
@@ -574,12 +576,13 @@ impl AuthState {
             .await
             .map_err(|e| CoreError::Other(anyhow!("{e}")))??;
         let sessions = self.sessions.clone();
+        let clock = self.inner.clock.clone();
         let data_dir = data_dir.to_path_buf();
         self.inner
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
-                let now = crate::util::now_ts();
+                let now = clock.now_ts();
                 let changed = tx.execute(
                     "UPDATE ui_account SET password_argon2id = ?1, changed_at = ?2
                      WHERE name = ?3 AND password_argon2id = ?4",

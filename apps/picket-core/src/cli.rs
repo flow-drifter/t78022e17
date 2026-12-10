@@ -580,6 +580,7 @@ fn edges_add(
     let out = crate::config::store::with_tx(&mut conn, |tx| {
         let out = crate::config::store::apply_selected(
             tx,
+            crate::clock::host_now(),
             crate::config::model::EntityKind::Edge,
             crate::config::Op::Create(body),
             &crate::config::Actor::cli(),

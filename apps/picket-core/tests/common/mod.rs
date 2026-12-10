@@ -88,8 +88,14 @@ pub fn set_settings(dir: &Path, patch: serde_json::Value) {
     let opts = picket_core::db::DbOptions::core(dir);
     let mut c = picket_core::db::open_connection(&opts, 1024).unwrap();
     let tx = c.transaction().unwrap();
-    picket_core::config::store::apply_settings(&tx, &patch, &picket_core::config::Actor::cli(), true)
-        .unwrap();
+    picket_core::config::store::apply_settings(
+        &tx,
+        jiff::Timestamp::now(),
+        &patch,
+        &picket_core::config::Actor::cli(),
+        true,
+    )
+    .unwrap();
     tx.commit().unwrap();
 }
 

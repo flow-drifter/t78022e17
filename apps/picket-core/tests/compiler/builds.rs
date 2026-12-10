@@ -1055,7 +1055,7 @@ async fn a_purged_feed_leaves_the_bundle() {
             let tx = db.transaction()?;
             // The deleted feed's file goes with it.
             tx.execute("DELETE FROM manual_files WHERE feed_id = 'pg'", [])?;
-            picket_core::feeds::purge::schedule_in(&tx, "pg")?;
+            picket_core::feeds::purge::schedule_in(&tx, jiff::Timestamp::now(), "pg")?;
             let run: i64 = tx.query_row("SELECT run_id FROM feed_purges WHERE feed_id = 'pg'", [], |r| {
                 r.get(0)
             })?;

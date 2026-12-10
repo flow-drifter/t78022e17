@@ -9,6 +9,7 @@ use crate::config::model::{BundleDef, BundleFeed, FeedDef, FeedProviderDef};
 
 fn cx(path_id: Option<&str>) -> Decode {
     Decode {
+        now: jiff::Timestamp::now(),
         path_id: path_id.map(Into::into),
         opts: SaveOpts::default(),
         notes: Vec::new(),
@@ -25,14 +26,14 @@ fn db() -> (tempfile::TempDir, Connection) {
     let mut c = Connection::open_in_memory().unwrap();
     crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
     let tx = c.transaction().unwrap();
-    system::ensure(&tx, dir.path()).unwrap();
+    system::ensure(&tx, jiff::Timestamp::now(), dir.path()).unwrap();
     tx.commit().unwrap();
     (dir, c)
 }
 
 fn run(c: &mut Connection, kind: EntityKind, op: Op, opts: SaveOpts) -> CoreResult<Outcome> {
     let tx = c.transaction().unwrap();
-    let out = apply_with(&tx, kind, op, &Actor::cli(), opts)?;
+    let out = apply_with(&tx, jiff::Timestamp::now(), kind, op, &Actor::cli(), opts)?;
     tx.commit().unwrap();
     Ok(out)
 }
@@ -577,6 +578,7 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
     let tx = c.transaction().unwrap();
     crate::config::store::apply_settings(
         &tx,
+        jiff::Timestamp::now(),
         &json!({"retention": {"query_logs": "2d"}}),
         &Actor::cli(),
         false,

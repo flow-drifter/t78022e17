@@ -263,6 +263,7 @@ pub struct FeedsRefreshed {
 /// can't be read or doesn't resolve keep their definition.
 pub fn refresh_feeds_effective(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     modules: &crate::modules::Catalogues,
 ) -> Result<FeedsRefreshed> {
     // Feeds come with their providers.
@@ -302,7 +303,7 @@ pub fn refresh_feeds_effective(
             continue;
         }
         // Its row, a new source generation, the scheduling state, as an edit's.
-        super::change::persist_feed_provider(tx, &before, &after, id)?;
+        super::change::persist_feed_provider(tx, now, &before, &after, id)?;
         out.providers.push(id.clone());
         if old.module != p.module || old.config != p.config {
             sources.push(id.clone());
@@ -312,7 +313,7 @@ pub fn refresh_feeds_effective(
     // else of the selection moves: `files` and `exclude` are the provider's own and never change
     // here, so no feed is created or deleted at start.
     for id in &sources {
-        crate::feeds::presets::complete_in(tx, id, modules)?;
+        crate::feeds::presets::complete_in(tx, now, id, modules)?;
     }
     Ok(out)
 }
@@ -758,7 +759,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
 // Writing rows (no validation: callers validate first)
 
 /// Writes an edge's row: its effective settings and its intent (#71, `edge_live`). An intent that
-/// can't be read is kept as it is, with the last settings.
+/// can't be read is kept as it is, with the last settings. `created_at` is set by the save that
+/// creates the edge.
 pub fn write_edge(tx: &Transaction<'_>, e: &EdgeDef) -> Result<()> {
     tx.execute(
         "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at, intent_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -771,7 +773,7 @@ pub fn write_edge(tx: &Transaction<'_>, e: &EdgeDef) -> Result<()> {
             e.key,
             enum_str(&e.platform),
             to_json(&e.settings)?,
-            e.created_at.clone().unwrap_or_else(crate::util::now_ts),
+            e.created_at,
             intent_text(&e.stored, || super::edge_live::stored_of(e))?
         ],
     )?;
@@ -1121,16 +1123,17 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
 /// it (providers.md §3).
 pub fn write_manual_file(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     data_dir: &Path,
     feed_id: &str,
     content: &[u8],
 ) -> Result<String> {
-    let b3 = crate::blobs::put(tx, data_dir, crate::blobs::kind::MANUAL_FILE, content)?;
+    let b3 = crate::blobs::put(tx, now, data_dir, crate::blobs::kind::MANUAL_FILE, content)?;
     let version = picket_api::ids::short_id(&b3).to_string();
     tx.execute(
         "INSERT INTO manual_files(feed_id, blob, version, saved_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(feed_id) DO UPDATE SET blob = excluded.blob, version = excluded.version, saved_at = excluded.saved_at",
-        params![feed_id, b3, version, crate::feeds::manual::next_saved_at(tx, feed_id)?],
+        params![feed_id, b3, version, crate::feeds::manual::next_saved_at(tx, now, feed_id)?],
     )?;
     Ok(version)
 }
@@ -1246,8 +1249,8 @@ pub fn entity_for_ui(m: &Model, kind: EntityKind, id: &str) -> Option<Value> {
 }
 
 /// Refuses a model change that introduces errors.
-pub fn check(before: &Model, after: &Model) -> CoreResult<()> {
-    let new = validate::change_errors(before, after);
+pub fn check(before: &Model, after: &Model, now: jiff::Timestamp) -> CoreResult<()> {
+    let new = validate::change_errors(before, after, now);
     if new.is_empty() {
         Ok(())
     } else {
@@ -1256,7 +1259,12 @@ pub fn check(before: &Model, after: &Model) -> CoreResult<()> {
 }
 
 /// Moves clients into the given order (every client named once).
-pub fn reorder_clients(tx: &Transaction<'_>, names: &[String], actor: &Actor) -> CoreResult<()> {
+pub fn reorder_clients(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    names: &[String],
+    actor: &Actor,
+) -> CoreResult<()> {
     let before = load_model(tx)?;
     let mut current: Vec<&str> = before.clients.iter().map(|c| c.name.as_str()).collect();
     let mut wanted: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1270,6 +1278,7 @@ pub fn reorder_clients(tx: &Transaction<'_>, names: &[String], actor: &Actor) ->
     }
     journal::record(
         tx,
+        now,
         actor.ip.as_deref(),
         &actor.source,
         EntityKind::Client,
@@ -1305,17 +1314,19 @@ pub fn check_settings_base(current: &settings::Snapshot, base: Option<&str>) -> 
 /// Applies a settings patch (partial nested object; `null` resets a key).
 pub fn apply_settings(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     patch: &Value,
     actor: &Actor,
     allow_read_only: bool,
 ) -> CoreResult<settings::Snapshot> {
-    apply_settings_from(tx, patch, actor, allow_read_only, None, &Default::default())
+    apply_settings_from(tx, now, patch, actor, allow_read_only, None, &Default::default())
 }
 
 /// [`apply_settings`] of a patch made from the settings at version `base`: refused (`409`) when
 /// they changed since ([`check_settings_base`]), checked in the write's own transaction.
 pub fn apply_settings_from(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     patch: &Value,
     actor: &Actor,
     allow_read_only: bool,
@@ -1330,10 +1341,11 @@ pub fn apply_settings_from(
         .map_err(|e| invalid(format!("{e:#}")))?;
     let mut after = before.clone();
     after.settings = new.clone();
-    check(&before, &after)?;
+    check(&before, &after, now)?;
     settings::write_rows(tx, &rows).map_err(CoreError::Other)?;
     journal::record(
         tx,
+        now,
         actor.ip.as_deref(),
         &actor.source,
         EntityKind::Settings,
@@ -1346,6 +1358,7 @@ pub fn apply_settings_from(
 /// Sets a secret's value (write-only). The journal records that it changed, never the value.
 pub fn set_secret(
     tx: &Transaction<'_>,
+    now: jiff::Timestamp,
     key: Option<&SecretsKey>,
     name: &str,
     value: &str,
@@ -1380,7 +1393,7 @@ pub fn set_secret(
         "INSERT INTO secrets(name, value_enc, revision, updated_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(name) DO UPDATE SET value_enc = excluded.value_enc, revision = excluded.revision,
             updated_at = excluded.updated_at",
-        params![name, sealed, picket_api::ids::new_id64(), crate::util::now_ts()],
+        params![name, sealed, picket_api::ids::new_id64(), crate::util::ts(&now)],
     )?;
     // Retire the affected feed providers' pools without resetting feed validators, and restart
     // the SQS polls whose proxy authenticates with it.
@@ -1404,6 +1417,7 @@ pub fn set_secret(
     )?;
     journal::record(
         tx,
+        now,
         actor.ip.as_deref(),
         &actor.source,
         EntityKind::Secret,
@@ -1414,7 +1428,12 @@ pub fn set_secret(
 }
 
 /// Deletes a secret; refused while a lookup provider or a feed references it.
-pub fn delete_secret(tx: &Transaction<'_>, name: &str, actor: &Actor) -> CoreResult<()> {
+pub fn delete_secret(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    name: &str,
+    actor: &Actor,
+) -> CoreResult<()> {
     let m = load_model(tx)?;
     if !m.secrets.contains_key(name) {
         return Err(CoreError::NotFound(format!("no secret {name:?}")));
@@ -1459,9 +1478,10 @@ pub fn delete_secret(tx: &Transaction<'_>, name: &str, actor: &Actor) -> CoreRes
             q.id
         )));
     }
-    super::change::delete_rows(tx, EntityKind::Secret, name)?;
+    super::change::delete_rows(tx, now, EntityKind::Secret, name)?;
     journal::record(
         tx,
+        now,
         actor.ip.as_deref(),
         &actor.source,
         EntityKind::Secret,

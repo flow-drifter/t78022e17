@@ -394,6 +394,7 @@ fn create_databases(dir: &Path, settings: &crate::settings::Settings, hash: &str
     schema::create_fresh(&metrics, &schema::METRICS)?;
     let mut conn = crate::db::open_connection(&core, 4096)?;
     let tx = conn.transaction()?;
+    let now = crate::clock::host_now();
     let rows: Vec<crate::settings::RowChange> = vec![
         ("web.port".into(), Some(serde_json::json!(settings.web.port))),
         (
@@ -413,15 +414,16 @@ fn create_databases(dir: &Path, settings: &crate::settings::Settings, hash: &str
             Some(serde_json::json!(crate::config::system::DEFAULT_PROFILE)),
         ),
     ];
-    crate::config::system::ensure(&tx, dir)?;
+    crate::config::system::ensure(&tx, now, dir)?;
     crate::config::store::write_profile(&tx, &crate::config::system::default_profile())?;
     crate::settings::write_rows(&tx, &rows)?;
     tx.execute(
         "INSERT INTO ui_account(name, password_argon2id, changed_at) VALUES (?1, ?2, ?3)",
-        rusqlite::params![ADMIN, hash, crate::util::now_ts()],
+        rusqlite::params![ADMIN, hash, crate::util::ts(&now)],
     )?;
     crate::config::journal::record(
         &tx,
+        now,
         None,
         "init",
         crate::config::model::EntityKind::Settings,

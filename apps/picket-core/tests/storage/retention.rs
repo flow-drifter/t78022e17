@@ -1022,22 +1022,22 @@ async fn a_blob_goes_only_once_nothing_names_it() {
             let tx = conn.transaction()?;
             let now = picket_core::util::now_ts();
             // Each first registered as one kind and named only by a row of another.
-            let release = put(&tx, &dir, kind::RELEASE, b"edge release bytes a feed downloaded")?;
+            let release = put(&tx, jiff::Timestamp::now(), &dir, kind::RELEASE, b"edge release bytes a feed downloaded")?;
             tx.execute(
                 "INSERT INTO feed_runs(feed_id, downloaded_at, status, blob) VALUES ('manual-block', ?2, 'rejected', ?1)",
                 rusqlite::params![release, now],
             )?;
-            let bundle = put(&tx, &dir, kind::BUNDLE, b"bundle bytes a manual file holds")?;
+            let bundle = put(&tx, jiff::Timestamp::now(), &dir, kind::BUNDLE, b"bundle bytes a manual file holds")?;
             tx.execute(
                 "INSERT INTO manual_files(feed_id, blob, version, saved_at) VALUES ('no-such-feed', ?1, 'v', ?2)",
                 rusqlite::params![bundle, now],
             )?;
-            let set = put(&tx, &dir, kind::VERDICT_SET, b"verdict-set bytes a release holds")?;
+            let set = put(&tx, jiff::Timestamp::now(), &dir, kind::VERDICT_SET, b"verdict-set bytes a release holds")?;
             tx.execute(
                 "INSERT INTO edge_releases(version, arch, blob, minisig, added_at) VALUES ('0.0.7', 'x86_64', ?1, 'sig', ?2)",
                 rusqlite::params![set, now],
             )?;
-            let download = put(&tx, &dir, kind::DOWNLOAD, b"downloaded bytes a bundle version holds")?;
+            let download = put(&tx, jiff::Timestamp::now(), &dir, kind::DOWNLOAD, b"downloaded bytes a bundle version holds")?;
             tx.execute(
                 "INSERT INTO bundle_version_blobs(bundle_id, head_id, blake3) VALUES ('gone', 'h', ?1)",
                 [&download],

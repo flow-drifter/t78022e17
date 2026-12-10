@@ -125,9 +125,9 @@ async fn config_objects_etags_ranges_and_access_rules() {
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
-            let raw = picket_core::blobs::put(&tx, &dd, picket_core::blobs::kind::DOWNLOAD, b"||ads.example^\n")?;
-            let bb = picket_core::blobs::put(&tx, &dd, picket_core::blobs::kind::BUNDLE, b"bundle file bytes")?;
-            let head = picket_core::blobs::put(&tx, &dd, picket_core::blobs::kind::BUNDLE, br#"{"head":1}"#)?;
+            let raw = picket_core::blobs::put(&tx, jiff::Timestamp::now(), &dd, picket_core::blobs::kind::DOWNLOAD, b"||ads.example^\n")?;
+            let bb = picket_core::blobs::put(&tx, jiff::Timestamp::now(), &dd, picket_core::blobs::kind::BUNDLE, b"bundle file bytes")?;
+            let head = picket_core::blobs::put(&tx, jiff::Timestamp::now(), &dd, picket_core::blobs::kind::BUNDLE, br#"{"head":1}"#)?;
             tx.execute(
                 "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
                  VALUES ('block-common', ?1, '{}', '{}', 'x', '2026-01-01T00:00:00.000000Z')",
@@ -198,11 +198,18 @@ async fn only_a_missing_blob_answers_404() {
         .write(move |conn| {
             let tx = conn.transaction()?;
             let kind = picket_core::blobs::kind::BUNDLE;
-            let gone = picket_core::blobs::put(&tx, &dd, kind, b"a blob whose file is deleted")?;
+            let gone = picket_core::blobs::put(
+                &tx,
+                jiff::Timestamp::now(),
+                &dd,
+                kind,
+                b"a blob whose file is deleted",
+            )?;
             let mut i = 0u32;
             let broken = loop {
                 let b = picket_core::blobs::put(
                     &tx,
+                    jiff::Timestamp::now(),
                     &dd,
                     kind,
                     format!("a blob core can't reach {i}").as_bytes(),

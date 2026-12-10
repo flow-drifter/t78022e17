@@ -1801,7 +1801,7 @@ mod tests {
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let mut db = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = db.transaction().unwrap();
-        crate::config::system::ensure(&tx, dir.path()).unwrap();
+        crate::config::system::ensure(&tx, jiff::Timestamp::now(), dir.path()).unwrap();
         let feed = "canaries";
         tx.execute(
             "UPDATE feeds SET format = 'misp-warninglist' WHERE id = ?1",
@@ -1951,7 +1951,7 @@ mod tests {
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
-        crate::config::system::ensure(&tx, d.path()).unwrap();
+        crate::config::system::ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
         let feed = "canaries";
         let sgen = crate::feeds::store::new_source_gen(&tx, feed).unwrap();
         let options = FormatOptions::default();

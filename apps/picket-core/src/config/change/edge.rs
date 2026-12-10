@@ -46,12 +46,12 @@ impl Handler for Edge {
         &mut def.id
     }
 
-    fn store(m: &mut Model, id: &str, mut e: EdgeDef, _cx: &mut Decode) -> CoreResult<()> {
+    fn store(m: &mut Model, id: &str, mut e: EdgeDef, cx: &mut Decode) -> CoreResult<()> {
         // The log retention is core's, whatever the body says (`edges::render`).
         e.settings.logging.retention_h = crate::edges::render::log_retention_h(&m.settings);
         e.created_at = match m.edges.get(id) {
             Some(old) => old.created_at.clone(),
-            None => Some(crate::util::now_ts()),
+            None => Some(crate::util::ts(&cx.now)),
         };
         m.edges.insert(id.into(), e);
         Ok(())
@@ -71,6 +71,7 @@ impl Handler for Edge {
 
     fn persist(
         tx: &Transaction<'_>,
+        _now: jiff::Timestamp,
         _before: &Model,
         after: &Model,
         id: &str,
@@ -86,7 +87,7 @@ impl Handler for Edge {
         Ok(())
     }
 
-    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM edges WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM listener_edges WHERE edge_id = ?1", [id])?;
         tx.execute("DELETE FROM edge_status WHERE edge_id = ?1", [id])?;

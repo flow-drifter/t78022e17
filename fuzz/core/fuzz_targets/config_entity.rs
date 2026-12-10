@@ -53,7 +53,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(x) = serde_json::from_value::<UpstreamGroupDef>(v) {
         m.upstream_groups.insert(x.id.clone(), x);
     }
-    let _ = validate(&m);
+    let _ = validate(&m, jiff::Timestamp::UNIX_EPOCH);
     if let Some(e) = m.edges.keys().next().cloned() {
         let _ = picket_core::edges::render(&m, &e, &Default::default());
     }
