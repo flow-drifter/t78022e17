@@ -12,6 +12,7 @@ const sources = [
     available: true,
     online: true,
     last_seen: null,
+    diag_log: null,
   },
   {
     kind: "edge",
@@ -20,14 +21,25 @@ const sources = [
     available: false,
     online: false,
     last_seen: "2026-01-01T08:00:00Z",
+    diag_log: { destination: "ssd", reason: null, lost: 0 },
   },
   {
     kind: "edge",
     id: "core",
     name: "An edge called core",
     available: false,
+    online: false,
+    last_seen: "2026-01-01T09:00:00Z",
+    diag_log: null,
+  },
+  {
+    kind: "edge",
+    id: "e2",
+    name: "Attic",
+    available: true,
     online: true,
     last_seen: "2026-01-01T09:00:00Z",
+    diag_log: { destination: "journal", reason: "unmounted", lost: 3 },
   },
 ];
 
@@ -101,20 +113,59 @@ it("sends the severity, time and text filters to core", async () => {
   );
 });
 
-it("an edge's source says its lines aren't available yet, with its connection and a link to the edge", async () => {
-  mockApi([{ path: "/diagnostics/sources", body: sources }]);
+it("an offline edge says its lines can be read only while it is connected, with when it was last seen and a link to the edge", async () => {
+  const { calls } = mockApi([{ path: "/diagnostics/sources", body: sources }]);
   renderApp("/system/diagnostics?edge=e1");
-  expect(await screen.findByText("Diagnostics from edges aren't available here yet.")).toBeInTheDocument();
+  expect(await screen.findByText("This edge isn't connected: its lines can be read only while it is.")).toBeInTheDocument();
   expect(screen.getByText(/^Offline · last seen /)).toBeInTheDocument();
+  expect(screen.getByText("On its SSD")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "open the edge" })).toHaveAttribute("href", "/edges/e1");
   expect(screen.queryByRole("list", { name: "Diagnostic lines" })).toBeNull();
+  expect(screen.queryByText("No lines match")).toBeNull();
+  expect(calls.some((c) => c.path.startsWith("/diagnostics/edges/"))).toBe(false);
 });
 
 it("an edge whose id is core is still the edge, not core", async () => {
   mockApi([{ path: "/diagnostics/sources", body: sources }]);
   renderApp("/system/diagnostics?edge=core");
   expect(await screen.findByText("An edge called core")).toBeInTheDocument();
-  expect(screen.getByText("Diagnostics from edges aren't available here yet.")).toBeInTheDocument();
+  expect(screen.getByText("This edge isn't connected: its lines can be read only while it is.")).toBeInTheDocument();
+});
+
+const edgeLine = (n: number, severity = "info") => ({ id: `f.${n}`, at: `2026-01-01T09:00:0${n}Z`, severity, text: `edge line ${n}` });
+
+it("a connected edge's lines come from it: by process, with older pages, gaps and where it stores them", async () => {
+  const user = userEvent.setup();
+  const { calls } = mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    {
+      path: "/diagnostics/edges/e2",
+      body: (c: Call) =>
+        c.query.get("cursor") ? { items: [edgeLine(1, "warn")], next_cursor: null, gap: "removed" } : { items: [edgeLine(3, "error"), edgeLine(2)], next_cursor: "c2", gap: null },
+    },
+  ]);
+  renderApp("/system/diagnostics?edge=e2&follow=false&process=helper&severity=warn");
+  const list = await screen.findByRole("list", { name: "Diagnostic lines" });
+  expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+  expect(screen.getByText(/In the system journal: the SSD is not mounted · 3 lines lost/)).toBeInTheDocument();
+  const first = calls.find((c) => c.path === "/diagnostics/edges/e2");
+  expect(first?.query.get("process")).toBe("helper");
+  expect(first?.query.get("severity")).toBe("warn");
+  await user.click(screen.getByRole("button", { name: "Load older" }));
+  await waitFor(() => expect(within(list).getAllByRole("listitem")).toHaveLength(3));
+  expect(screen.getByText(/deleted by its retention/)).toBeInTheDocument();
+  expect(calls.filter((c) => c.path === "/diagnostics/edges/e2").map((c) => c.query.get("cursor"))).toEqual([null, "c2"]);
+});
+
+it("a connected edge with no matching lines says so, unlike an offline one", async () => {
+  mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    { path: "/diagnostics/edges/e2", body: { items: [], next_cursor: null, gap: null } },
+  ]);
+  renderApp("/system/diagnostics?edge=e2&follow=false");
+  expect(await screen.findByText("No lines match")).toBeInTheDocument();
+  expect(screen.getByText(/The edge is connected, but none of the lines picket-edge wrote/)).toBeInTheDocument();
+  expect(screen.queryByText(/isn't connected/)).toBeNull();
 });
 
 it("Load older after core restarted adds no lines and says the older ones are gone", async () => {
@@ -146,4 +197,20 @@ it("exports core's lines with the page's filters and says to review the file bef
   expect(exp?.query.get("severity")).toBe("warn");
   expect(exp?.query.get("q")).toBe("timeout");
   expect(Math.abs(Date.now() - 6 * 3_600_000 - Date.parse(exp?.query.get("from") ?? ""))).toBeLessThan(60_000);
+});
+
+it("keeps an edge's gap note when an older page loads after it", async () => {
+  const user = userEvent.setup();
+  mockApi([
+    { path: "/diagnostics/sources", body: sources },
+    {
+      path: "/diagnostics/edges/e2",
+      body: (c: Call) => (c.query.get("cursor") ? { items: [edgeLine(1)], next_cursor: null, gap: null } : { items: [edgeLine(3)], next_cursor: "c2", gap: "dropped" }),
+    },
+  ]);
+  renderApp("/system/diagnostics?edge=e2&follow=false");
+  expect(await screen.findByText(/Older lines were dropped: the edge keeps/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Load older" }));
+  await waitFor(() => expect(within(screen.getByRole("list", { name: "Diagnostic lines" })).getAllByRole("listitem")).toHaveLength(2));
+  expect(screen.getByText(/Older lines were dropped: the edge keeps/)).toBeInTheDocument();
 });

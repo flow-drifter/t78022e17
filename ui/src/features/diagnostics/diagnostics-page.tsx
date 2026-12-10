@@ -15,13 +15,15 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { StatusText } from "@/components/patterns/status";
 import { formatTime } from "@/lib/format";
-import { connectionWords } from "@/features/edges/facts";
-import { SEVERITIES, WINDOWS, WINDOW_SECONDS, type DiagnosticsSearch, type Severity } from "./search";
+import { connectionWords, diagLogWords } from "@/features/edges/facts";
+import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS, type DiagnosticsSearch, type EdgeProcess, type Severity } from "./search";
 
 type Source = components["schemas"]["DiagSource"];
-type Line = components["schemas"]["DiagRecord"];
+type Line = components["schemas"]["DiagRecord"] | components["schemas"]["EdgeDiagRecord"];
 type Page = components["schemas"]["DiagPage"];
+type EdgePage = components["schemas"]["EdgeDiagPage"];
 
 const ANY = "__any__";
 /** How often Follow reads the newest lines. */
@@ -33,6 +35,11 @@ const SEVERITY_WORD: Record<Severity, string> = {
   info: "Info",
   debug: "Debug",
   trace: "Trace",
+};
+const PROCESS_WORD: Record<EdgeProcess, string> = {
+  edge: "picket-edge",
+  helper: "picket-edge-helper",
+  updater: "picket-edge-update",
 };
 const WINDOW_WORD = {
   "15m": "Last 15 minutes",
@@ -62,9 +69,11 @@ function Lines({ lines }: Readonly<{ lines: Line[] }>) {
             <SafeText mono multiline className="text-small">
               {l.text}
             </SafeText>
-            <SafeText mono className="block text-caption text-muted-foreground">
-              {l.target}
-            </SafeText>
+            {"target" in l && (
+              <SafeText mono className="block text-caption text-muted-foreground">
+                {l.target}
+              </SafeText>
+            )}
           </span>
         </li>
       ))}
@@ -72,7 +81,9 @@ function Lines({ lines }: Readonly<{ lines: Line[] }>) {
   );
 }
 
-function Gap({ gap }: Readonly<{ gap: Page["gap"] }>) {
+/** What core's last page says of missing lines, once no older page is left. */
+function Gap({ pages, more }: Readonly<{ pages: Page[]; more: boolean }>) {
+  const gap = more ? null : pages.at(-1)?.gap;
   if (gap === "dropped") return <Explain>Older lines were dropped: core keeps only its newest 8 MiB of diagnostics, and none from before it last started.</Explain>;
   if (gap === "restarted") return <Explain>Core restarted since these lines were read: the lines from before the restart are gone.</Explain>;
   return null;
@@ -106,22 +117,36 @@ function CoreExport({ search }: Readonly<{ search: DiagnosticsSearch }>) {
   );
 }
 
-function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
-  const following = search.follow !== false;
+/** A page of a source's lines, as both core and the edges give them. */
+interface LinesPage {
+  items: Line[];
+  next_cursor?: string | null;
+}
+
+/**
+ * A source's lines, read a page at a time (`read`, from the chosen window's start), with Follow,
+ * Load older and what the loaded pages say of missing lines (`GapNote`).
+ */
+function PagedLines<P extends LinesPage>({
+  search,
+  queryKey,
+  read,
+  head,
+  empty,
+  GapNote,
+}: Readonly<{
+  search: DiagnosticsSearch;
+  queryKey: readonly unknown[];
+  read: (cursor: string | undefined, from: string | undefined, signal: AbortSignal) => Promise<P>;
+  head?: React.ReactNode;
+  empty: React.ReactNode;
+  GapNote: React.ComponentType<{ pages: P[]; more: boolean }>;
+}>) {
   const win = search.window;
-  const query = { severity: search.severity, q: search.q };
   const q = usePagedList({
-    queryKey: ["diagnostics", "core", query, search.window ?? null],
-    fetchPage: (cursor, signal) => {
-      // A window ends now, so each read, Follow's included, moves its start on.
-      const from = windowStart(search);
-      return unwrap(
-        client.GET("/api/ui/v1/diagnostics/core", {
-          params: { query: { ...query, from, cursor } },
-          signal,
-        }),
-      );
-    },
+    queryKey: [...queryKey, win ?? null],
+    // A window ends now, so each read, Follow's included, moves its start on.
+    fetchPage: (cursor, signal) => read(cursor, windowStart(search), signal),
     rowKey: (l) => l.id,
     // A followed window moves on while older pages stay loaded: lines that left it go as each refresh lands.
     keep: win
@@ -130,33 +155,95 @@ function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
           return (l) => Date.parse(l.at) >= from;
         }
       : undefined,
-    interval: following ? FOLLOW_MS : undefined,
+    interval: search.follow === false ? undefined : FOLLOW_MS,
   });
   if (!q.data) return q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : <LoadingState rows={6} />;
   const lines = q.data.pages.flatMap((p) => p.items);
-  const last = q.data.pages.at(-1);
   return (
     <div className="space-y-3">
-      <CoreExport search={search} />
+      {head}
       <PagedListError query={q} placement="top" what="older lines" />
-      {lines.length ? <Lines lines={lines} /> : <Empty title="No lines match">Core keeps the lines it wrote since it last started. Change the filters to see more.</Empty>}
+      {lines.length ? <Lines lines={lines} /> : <Empty title="No lines match">{empty}</Empty>}
       <PagedListError query={q} placement="bottom" what="older lines" />
-      {q.hasNextPage ? (
+      <GapNote pages={q.data.pages} more={q.hasNextPage} />
+      {q.hasNextPage && (
         <Button variant="outline" onClick={() => void q.fetchNextPage()} disabled={q.isFetching}>
           Load older
         </Button>
-      ) : (
-        <Gap gap={last?.gap} />
       )}
     </div>
   );
 }
 
-function EdgeSource({ source }: Readonly<{ source: Source }>) {
-  const c = connectionWords(source.online, source.last_seen);
+function CoreLines({ search }: Readonly<{ search: DiagnosticsSearch }>) {
+  const query = { severity: search.severity, q: search.q };
   return (
-    <Panel title={source.name} description="Diagnostics from edges aren't available here yet.">
-      <Facts items={[["Connection", source.last_seen && !source.online ? `${c.word} · last seen ${formatTime(source.last_seen)}` : c.word]]} />
+    <PagedLines
+      search={search}
+      queryKey={["diagnostics", "core", query]}
+      read={(cursor, from, signal) => unwrap(client.GET("/api/ui/v1/diagnostics/core", { params: { query: { ...query, from, cursor } }, signal }))}
+      head={<CoreExport search={search} />}
+      empty="Core keeps the lines it wrote since it last started. Change the filters to see more."
+      GapNote={Gap}
+    />
+  );
+}
+
+const EDGE_GAP_WORDS: Record<NonNullable<EdgePage["gap"]>, string> = {
+  dropped: "Older lines were dropped: the edge keeps only its newest 2 MiB of the lines it couldn't write to its SSD.",
+  restarted: "The edge restarted since these lines were read: the lines it kept in memory from before are gone.",
+  removed: "The edge's log file these lines came from was deleted by its retention: older lines are gone.",
+};
+
+/** What an edge's loaded pages say of missing lines: any page can, since a cursor's own can come with more. */
+function EdgeGap({ pages }: Readonly<{ pages: EdgePage[]; more: boolean }>) {
+  const gaps = [...new Set(pages.flatMap((p) => (p.gap ? [p.gap] : [])))];
+  return gaps.map((g) => <Explain key={g}>{EDGE_GAP_WORDS[g]}</Explain>);
+}
+
+/** An edge's connection and where its lines go. */
+function EdgeFacts({ source }: Readonly<{ source: Source }>) {
+  const c = connectionWords(source.online, source.last_seen);
+  const diag = diagLogWords(source.diag_log);
+  return (
+    <Facts
+      items={[
+        ["Connection", source.last_seen && !source.online ? `${c.word} · last seen ${formatTime(source.last_seen)}` : c.word],
+        ["Stored", diag ? <StatusText tone={diag.tone}>{diag.text}</StatusText> : "Not reported"],
+      ]}
+    />
+  );
+}
+
+/** A connected edge's lines, read from it a page at a time. */
+function EdgeLines({ source, search }: Readonly<{ source: Source; search: DiagnosticsSearch }>) {
+  const process = search.process ?? "edge";
+  const query = { process, severity: search.severity, q: search.q };
+  return (
+    <PagedLines
+      search={search}
+      queryKey={["diagnostics", "edge", source.id, query]}
+      read={(cursor, from, signal) =>
+        unwrap(client.GET("/api/ui/v1/diagnostics/edges/{id}", { params: { path: { id: source.id }, query: { ...query, from, cursor } }, signal }))
+      }
+      empty={`The edge is connected, but none of the lines ${PROCESS_WORD[process]} wrote that the edge still keeps match. Change the filters to see more.`}
+      GapNote={EdgeGap}
+    />
+  );
+}
+
+function EdgeSource({ source, search }: Readonly<{ source: Source; search: DiagnosticsSearch }>) {
+  if (source.available) {
+    return (
+      <div className="space-y-3">
+        <EdgeFacts source={source} />
+        <EdgeLines source={source} search={search} />
+      </div>
+    );
+  }
+  return (
+    <Panel title={source.name} description="This edge isn't connected: its lines can be read only while it is.">
+      <EdgeFacts source={source} />
       <p className="mt-3 text-small">
         Core keeps this edge's last heartbeat, its conditions and 72 hours of its events:{" "}
         <Link to="/edges/$edgeId" params={{ edgeId: source.id }} className="font-medium underline underline-offset-2">
@@ -171,7 +258,7 @@ function EdgeSource({ source }: Readonly<{ source: Source }>) {
 /** The chosen source's lines, or why there are none. */
 function SourceLines({ source, search }: Readonly<{ source: Source | undefined; search: DiagnosticsSearch }>) {
   if (!source) return <Empty title="No such source">It may be an edge that was deleted.</Empty>;
-  if (source.kind === "edge") return <EdgeSource source={source} />;
+  if (source.kind === "edge") return <EdgeSource source={source} search={search} />;
   return <CoreLines search={search} />;
 }
 
@@ -244,6 +331,23 @@ export function DiagnosticsPage() {
                 </div>
                 {source?.available && (
                   <>
+                    {source.kind === "edge" && (
+                      <div className="grid gap-1">
+                        <Label htmlFor="diag-process">Process</Label>
+                        <Select value={search.process ?? "edge"} onValueChange={(v) => set({ process: PROCESSES.find((p) => p === v && p !== "edge") })}>
+                          <SelectTrigger id="diag-process" className="w-auto">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {PROCESSES.map((p) => (
+                              <SelectItem key={p} value={p}>
+                                {PROCESS_WORD[p]}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
                     <div className="grid gap-1">
                       <Label htmlFor="diag-severity">Severity</Label>
                       <Select value={search.severity ?? ANY} onValueChange={(v) => set({ severity: SEVERITIES.find((s) => s === v) })}>

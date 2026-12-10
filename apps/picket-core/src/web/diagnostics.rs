@@ -37,6 +37,9 @@ pub struct DiagSource {
     pub online: bool,
     /// An edge's last heartbeat or hello (RFC 3339); null for core and an edge never seen.
     pub last_seen: Option<String>,
+    /// Where an edge's lines go, why not its SSD, and how many were lost, as its last heartbeat
+    /// says (#248); null for core and before a heartbeat that says.
+    pub diag_log: Option<picket_api::session::DiagLog>,
 }
 
 /// `GET diagnostics/sources`: core, then each edge.
@@ -54,6 +57,7 @@ pub async fn sources(State(s): State<SharedState>) -> ApiResult<Json<Vec<DiagSou
         available: true,
         online: true,
         last_seen: None,
+        diag_log: None,
     };
     let edges = m.edges.values().map(|e| {
         let st = statuses.get(&e.id);
@@ -65,6 +69,7 @@ pub async fn sources(State(s): State<SharedState>) -> ApiResult<Json<Vec<DiagSou
             available: s.edges.hub.connected(&e.id),
             online: st.is_some_and(|st| st.online),
             last_seen: st.and_then(|st| st.last_seen.clone()),
+            diag_log: s.edges.hub.live(&e.id).heartbeat.and_then(|h| h.diag_log.clone()),
         }
     });
     Ok(Json(std::iter::once(core).chain(edges).collect()))
