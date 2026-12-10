@@ -20,6 +20,11 @@ The edge service decides where diagnostic lines go. This covers its own lines, t
 - The service writes `<ssd_dir>/logs/edge.log` while the SSD passes. Otherwise lines go to stderr.
   It rotates the file at 64 MiB or 24 h, deletes rotated files after 72 h, and then deletes the
   oldest above 1 GiB.
+- The service refuses a `logs` directory that isn't owned by `picket`, or whose mode lets the
+  group write or others do anything (`0755`, say), and reports `dir_refused`.
+  `picket-edge-update install` creates a missing one as `picket:picket` `0750`. It never changes
+  the mode of an existing one: if `picket` owns it but the service would refuse its mode, install
+  warns and gives the command that restores SSD logging, `chmod 0750 <ssd_dir>/logs`.
 - The helper and the updater don't check the SSD themselves. They send each line as one datagram
   to the service's relay socket, `/run/picket/diag.sock` (mode `0660`, in the service's runtime
   directory). The helper reaches it through its group `picket`; the updater runs as root. A line

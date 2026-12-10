@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::{self, HELPER_GID, HELPER_UID, PICKET_GID, PICKET_UID};
-use crate::api::{compare_versions, is_release_version};
+use crate::api::{DIAG_LOOSE_BITS, compare_versions, is_release_version};
 use crate::error::{Context, Error, Result};
 use crate::fsx::{self, Dir, ReadError, Root, is_link_or_not_dir};
 use crate::hostinfo;
@@ -717,6 +717,22 @@ fn ensure_own_dir(
     Ok((d, created))
 }
 
+/// Warns if picket's existing `<ssd>/logs` has a mode picket-edge refuses to log to. Install keeps
+/// the mode, so only the operator can restore SSD logging.
+fn warn_loose_logs(logs: &Dir, ssd: &str, rep: &mut InstallReport) {
+    match logs.metadata() {
+        Ok(m) if m.mode() & DIAG_LOOSE_BITS != 0 => rep.warnings.push(format!(
+            "SSD: {ssd}/logs has mode {:04o}; left alone, but picket-edge won't write its diagnostics \
+             there and uses the journal instead. The directory must be owned by picket with no \
+             group-write or other bits, for example 0750. To restore SSD logging, run: \
+             chmod 0750 {ssd}/logs",
+            m.mode() & 0o7777
+        )),
+        Ok(_) => {}
+        Err(e) => rep.warnings.push(format!("SSD: can't stat {ssd}/logs: {e}")),
+    }
+}
+
 /// Gives an open file or directory `owner` and `mode` where they differ.
 fn fix_meta(
     sys: &dyn System,
@@ -968,8 +984,10 @@ fn ssd(
     }
     let prepared_mount = SsdMount::Resolved(ssd_mount.mount_point.clone());
     for sub in ["bundles", "spool", "verdicts", "logs"] {
-        if let Err(e) = ensure_own_dir(&ssd_dir, sys, sub, picket, 0o750) {
-            rep.warnings.push(format!("SSD: {e}"));
+        match ensure_own_dir(&ssd_dir, sys, sub, picket, 0o750) {
+            Ok((d, false)) if sub == "logs" => warn_loose_logs(&d, ssd, rep),
+            Ok(_) => {}
+            Err(e) => rep.warnings.push(format!("SSD: {e}")),
         }
     }
     // The id: <data_dir>/ssd-id, generated on first use.

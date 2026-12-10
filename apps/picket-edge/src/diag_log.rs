@@ -643,9 +643,6 @@ fn open_append(dir: &Path, path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-/// Group and others may at most read the logs (`0750` / `0640`, as created).
-const LOOSE_BITS: u32 = 0o027;
-
 /// The bytes the service's own log files take in `dir` (what its retention can give back), or
 /// 0 for a directory it wouldn't write to: Picket's share of the SSD ([`crate::storage`]).
 pub(crate) fn own_bytes(dir: &Path) -> u64 {
@@ -685,7 +682,7 @@ fn check_owner_mode(m: &fs::Metadata, what: &str) -> io::Result<()> {
             format!("{what} is owned by another user"),
         ));
     }
-    if m.mode() & LOOSE_BITS != 0 {
+    if m.mode() & picket_api::diag_relay::LOOSE_BITS != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{what} is open to others (mode {:o})", m.mode() & 0o7777),

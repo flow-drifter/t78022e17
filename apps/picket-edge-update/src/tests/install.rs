@@ -1350,3 +1350,33 @@ fn an_existing_ssd_folder_of_someone_else_is_left_alone() {
     }
     assert!(w.exists("/volume1/.picket/.picket-ssd"));
 }
+
+/// Install keeps the mode of picket's existing `logs`, and warns if picket-edge would refuse it.
+#[test]
+fn an_existing_logs_dir_the_edge_would_refuse_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = ssd_world();
+    w.install("1.4.0", false).unwrap();
+    let logs = w.real("/volume1/.picket/logs");
+    for (bits, refused) in [(0o755, true), (0o770, true), (0o750, false), (0o700, false)] {
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(bits)).unwrap();
+        w.sys.clear_calls();
+        let rep = w.install("1.4.0", false).unwrap();
+        if refused {
+            let [warning] = rep.warnings.as_slice() else {
+                panic!("{bits:o}: {:?}", rep.warnings);
+            };
+            for part in [
+                format!("/volume1/.picket/logs has mode {bits:04o}"),
+                "owned by picket with no group-write or other bits".into(),
+                "chmod 0750 /volume1/.picket/logs".into(),
+            ] {
+                assert!(warning.contains(&part), "{bits:o}: {warning}");
+            }
+        } else {
+            assert!(rep.warnings.is_empty(), "{bits:o}: {:?}", rep.warnings);
+        }
+        assert_eq!(mode(&logs), bits, "an existing folder keeps its mode");
+        assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
+    }
+}
