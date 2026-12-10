@@ -25005,16 +25005,6 @@
             },
             "description": "`forbidden: bad Origin`: the Origin isn't the page's own (`https://` and the Host; `http://` with web.tls off)."
           },
-          "503": {
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            },
-            "description": "`too many event streams`: core already serves as many UI WebSockets as it allows; try again later."
-          },
           "default": {
             "content": {
               "application/json": {

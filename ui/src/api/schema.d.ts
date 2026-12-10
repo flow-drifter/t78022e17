@@ -13493,15 +13493,6 @@ export interface operations {
                     "text/plain": string;
                 };
             };
-            /** @description `too many event streams`: core already serves as many UI WebSockets as it allows; try again later. */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
             /** @description Error */
             default: {
                 headers: {

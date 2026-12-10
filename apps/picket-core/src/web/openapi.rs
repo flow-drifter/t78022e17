@@ -1112,7 +1112,7 @@ mod tests {
     fn plain_text_answers_are_documented() {
         let d = document();
         let events = &d["paths"]["/api/ui/v1/events"]["get"]["responses"];
-        for status in ["400", "403", "503"] {
+        for status in ["400", "403"] {
             assert!(
                 events[status]["content"]["text/plain"].is_object(),
                 "{status}: {events}"
