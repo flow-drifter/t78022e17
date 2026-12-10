@@ -18,19 +18,17 @@ change) gets `503` and no root is staged.
 
 `POST /v1/logs` uses the clock for two decisions it can't take back: a record older than the log
 retention window is dropped, and one from a later hour than the clock is clamped to now, which
-fixes its partition. While the clock isn't synchronised, a batch holding such a record gets `503`
-and nothing of it is stored. The edge keeps the batch, spools behind it and retries (at most a
-minute apart), so soon after the clock synchronises it is stored once, each record in its own hour.
-By then the usual limits apply again: a record that passed the retention window meanwhile is
-dropped.
+fixes its partition. (An `answer` record's own time decides neither: it goes with the records that
+reference it.) While the clock isn't synchronised, a batch holding such a record gets `503` and
+nothing of it is stored. The edge keeps the batch, spools behind it and retries (at most a minute
+apart), so soon after the clock synchronises it is stored once, each record in its own hour. By
+then the usual limits apply again: a record that passed the retention window meanwhile is dropped.
 
 Core stores any other batch it receives, because the clock can't move those records to another
 hour. A record later than the clock but in the same hour still gets the clock's time. Refusing
 every batch would cost logs in a long outage: the edge's spool is bounded and evicts its oldest
 records when full (counted as dropped). The edge ships in order, though, so once a batch is
-refused, the ones behind it wait in the spool too, until that batch is stored or evicted. Only a
-clock wrong enough to misplace records starts such a wait: behind into an earlier hour, or ahead
-by more than the retention window.
+refused, the ones behind it wait in the spool too, until that batch is stored or evicted.
 
 ## Initialization doesn't need the clock
 
