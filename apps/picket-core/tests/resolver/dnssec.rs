@@ -1159,6 +1159,55 @@ async fn a_false_nxdomain_for_an_unsigned_name_raises_upstream_disagrees() {
     assert_eq!(f.asked.lock().unwrap().len(), 1);
 }
 
+/// #475: two upstream groups answered one name negatively, NXDOMAIN from one and SERVFAIL from
+/// the other; both join one cross-check, and each group's alert names the rcode it answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_groups_alert_names_the_rcode_it_answered() {
+    let (s, f) = crosscheck_setup(true).await;
+    f.answers.lock().unwrap().insert(
+        "blocked.unsigned.test".into(),
+        (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None),
+    );
+    let mut lines = s.logged(
+        "blocked.unsigned.test",
+        "A",
+        s.world.answer(&name("blocked.unsigned.test."), RecordType::A),
+        Timestamp::now(),
+    );
+    let google = json!({"upstream": {"group": "google", "upstream": "g-dot-1", "ms": 3, "cached": false,
+        "stale": false, "ip": "8.8.8.8", "tls_host": "dns.google", "operator": "google"}});
+    lines.push(s.q(
+        "blocked.unsigned.test",
+        "A",
+        "SERVFAIL",
+        "servfail",
+        None,
+        &[],
+        google,
+    ));
+    s.post(lines).await;
+    run_all(&s).await;
+    assert_eq!(f.asked.lock().unwrap().as_slice(), ["blocked.unsigned.test"]);
+    for (group, rcode) in [("cloudflare", "NXDOMAIN"), ("google", "SERVFAIL")] {
+        let (details, title): (String, String) = (
+            s.sql(&format!(
+                "SELECT details_json FROM alerts WHERE dedupe_key = 'upstream_disagrees:negative:unsigned.test:{group}'"
+            ))
+            .await,
+            s.sql(&format!(
+                "SELECT title FROM alerts WHERE dedupe_key = 'upstream_disagrees:negative:unsigned.test:{group}'"
+            ))
+            .await,
+        );
+        let d: Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(d["upstream"]["rcode"], json!(rcode), "{group}: {d}");
+        assert!(
+            title.contains(&format!("blocked.unsigned.test A {rcode} ")),
+            "{group}: {title}"
+        );
+    }
+}
+
 /// The cross-check judges who actually answered, as the edge logged it (core.md §8): an edge
 /// whose configuration lags core's can name an upstream core no longer holds as it was. A record
 /// answered by the checker's own operator gets no answer; one answered by an independent

@@ -217,12 +217,7 @@ impl Context {
     fn admit(&mut self, a: &Admit<'_>) {
         self.join(&a.rec, a.ts_ms);
         if negative_candidate(a.rcode, a.qtype, a.nodata) {
-            self.negative
-                .get_or_insert_with(|| crosscheck::Context {
-                    rcode: a.rcode.to_string(),
-                    ..Default::default()
-                })
-                .join(&a.rec);
+            self.negative.get_or_insert_default().join(&a.rec, a.rcode);
         }
     }
 
