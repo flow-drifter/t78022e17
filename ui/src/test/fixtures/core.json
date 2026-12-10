@@ -48,6 +48,7 @@
    "attempt": 1,
    "failed_at": null,
    "open_alerts": 0,
+   "previous": "version",
    "stats": {
     "badfiltered": 0,
     "base_bytes": 0,
@@ -102,6 +103,7 @@
    "attempt": 1,
    "failed_at": null,
    "open_alerts": 0,
+   "previous": "version",
    "stats": {
     "badfiltered": 0,
     "base_bytes": 0,
@@ -155,6 +157,7 @@
    "attempt": 1,
    "failed_at": null,
    "open_alerts": 0,
+   "previous": "version",
    "stats": {
     "badfiltered": 0,
     "base_bytes": 0,
@@ -208,6 +211,7 @@
    "attempt": 1,
    "failed_at": null,
    "open_alerts": 0,
+   "previous": "build",
    "stats": {
     "badfiltered": 0,
     "base_bytes": 0,
@@ -364,6 +368,7 @@
   "attempt": 1,
   "failed_at": null,
   "open_alerts": 0,
+  "previous": "version",
   "safety_checks": [],
   "shards": [
    {

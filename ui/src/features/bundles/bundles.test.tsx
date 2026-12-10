@@ -158,7 +158,7 @@ describe("adding feeds to a bundle", () => {
 
 describe("the built stage of a followed change (#148)", () => {
   const bundle = { id: "b", feeds: [] } as BundleDef;
-  const failed = { building: false, status: "failed", attempt: 3, error: "out of memory", built_at: "2026-11-23T10:40:34Z", feed_runs: {} } as unknown as BundleDetail;
+  const failed = { building: false, status: "failed", previous: "version", attempt: 3, error: "out of memory", built_at: "2026-11-23T10:40:34Z", feed_runs: {} } as unknown as BundleDetail;
   const follow = { what: "Feeds saved", since: 0, attempt: 3 };
 
   it("doesn't take the failure of a build from before the change for its outcome", () => {
@@ -169,5 +169,10 @@ describe("the built stage of a followed change (#148)", () => {
     expect(builtStage(bundle, { ...failed, attempt: 4 }, follow)).toMatchObject({ state: "failed" });
     expect(builtStage(bundle, failed)).toMatchObject({ state: "failed" });
     expect(builtStage(bundle, { ...failed, building: true }, follow)).toMatchObject({ state: "active" });
+  });
+
+  it("says what a failed build left: a retained build, or none after a failed first build (#261)", () => {
+    expect(builtStage(bundle, failed).detail).toBe("The last build failed; the previous build is retained");
+    expect(builtStage(bundle, { ...failed, previous: "none", built_at: null }).detail).toBe("The last build failed; no build has succeeded yet");
   });
 });

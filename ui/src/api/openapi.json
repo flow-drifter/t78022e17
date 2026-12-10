@@ -1915,6 +1915,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "previous": {
+            "$ref": "#/components/schemas/Previous",
+            "description": "What a failed build leaves (with `status` `failed`: what the last one left): `version`, a\nbuilt head is retained; `build`, an earlier build without an edge version; `none`, no\nbuild has succeeded yet. Core keeps no publication history, so `version` does not say\nthat edges run it."
+          },
           "purpose": {
             "type": "string"
           },
@@ -1954,6 +1958,7 @@
           "attempt",
           "building",
           "feed_runs",
+          "previous",
           "open_alerts",
           "shards",
           "ip_shards",
@@ -2168,6 +2173,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "previous": {
+            "$ref": "#/components/schemas/Previous",
+            "description": "What a failed build leaves (with `status` `failed`: what the last one left): `version`, a\nbuilt head is retained; `build`, an earlier build without an edge version; `none`, no\nbuild has succeeded yet. Core keeps no publication history, so `version` does not say\nthat edges run it."
+          },
           "purpose": {
             "type": "string"
           },
@@ -2193,6 +2202,7 @@
           "attempt",
           "building",
           "feed_runs",
+          "previous",
           "open_alerts"
         ],
         "type": "object"
@@ -13172,6 +13182,26 @@
           "provider_scope"
         ],
         "type": "string"
+      },
+      "Previous": {
+        "description": "What a failed build leaves of the bundle's earlier builds (`bundle_build_failed`'s\n`previous`, and the bundle's status). Core keeps no publication history: `version` says a\nbuilt head is retained, not that any edge runs it.",
+        "oneOf": [
+          {
+            "const": "version",
+            "description": "A built head is retained.",
+            "type": "string"
+          },
+          {
+            "const": "build",
+            "description": "An earlier build of a bundle that has no edge version.",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Nothing: no build of the bundle succeeded yet.",
+            "type": "string"
+          }
+        ]
       },
       "PrivateReverse": {
         "description": "What a private-range PTR query that none of the profile's forward zones covers gets.",

@@ -10,7 +10,7 @@ import { ModeBadge } from "@/components/patterns/status";
 import { qk, useEntities } from "@/api/queries";
 import type { BundleDef, BundleDetail, ProfileDef } from "@/api/types";
 import { formatRelative } from "@/lib/format";
-import { BUNDLE_PURPOSE, label } from "@/lib/terms";
+import { BUNDLE_PURPOSE, PREVIOUS_BUILD, failedBuildEffect, label } from "@/lib/terms";
 import { useFollow, useFollowClock, type Follow } from "@/features/rollout/follow";
 import { bundleRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
 
@@ -69,7 +69,7 @@ export function UsedBy({ bundle }: { bundle: BundleDef }) {
 export function builtStage(bundle: BundleDef, d: BundleDetail, follow?: Follow | null): Stage {
   if (d.building) return { id: "built", state: "active", detail: "Building now" };
   if (d.status === "failed" && follow?.attempt !== undefined && d.attempt <= follow.attempt) return { id: "built", state: "waiting", detail: "Waiting for the build of this change" };
-  if (d.status === "failed") return { id: "built", state: "failed", detail: "The last build failed; edges keep the previous version" };
+  if (d.status === "failed") return { id: "built", state: "failed", detail: `The last build failed; ${PREVIOUS_BUILD[d.previous].toLowerCase()}` };
   if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
   const missing = (bundle.feeds ?? []).filter((f) => !Object.hasOwn(d.feed_runs, f.feed ?? ""));
   const dropped = Object.keys(d.feed_runs).filter((f) => !(bundle.feeds ?? []).some((x) => x.feed === f));
@@ -112,7 +112,7 @@ export function BundleDelivery({ bundle, d }: { bundle: BundleDef; d: BundleDeta
     built,
     ...(delivered
       ? [
-          settledBuild ? publishedStage(edges, publishedTo) : ({ id: "published", state: "waiting", detail: total ? `Edges keep the previous version` : "No edge uses it" } as Stage),
+          settledBuild ? publishedStage(edges, publishedTo) : ({ id: "published", state: "waiting", detail: total ? PREVIOUS_BUILD[d.previous] : "No edge uses it" } as Stage),
           settledBuild && publishedTo === total ? appliedStage(edges) : ({ id: "applied", state: "waiting", detail: total ? "After it is published" : "No edge uses it" } as Stage),
         ]
       : []),
@@ -133,7 +133,7 @@ export function BundleDelivery({ bundle, d }: { bundle: BundleDef; d: BundleDeta
             item={{
               tone: "critical",
               title: "The last build failed",
-              effect: "Edges keep the last published version of this bundle. Newer feed content is not delivered.",
+              effect: failedBuildEffect(d.previous),
               next: "The build is tried again when its feeds change, or with Build now.",
             }}
             actions={<SafeText multiline className="block w-full font-mono text-small">{d.error}</SafeText>}

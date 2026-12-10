@@ -38,7 +38,7 @@ export function buildWords(p: BuildProgress): string {
     case "done":
       return `Finished${took(p.ms)}`;
     case "failed":
-      return "Failed. Edges keep the previous version; the reason is under Delivery to edges";
+      return "Failed. The reason is under Delivery to edges";
   }
 }
 

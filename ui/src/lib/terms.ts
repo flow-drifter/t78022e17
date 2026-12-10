@@ -198,10 +198,26 @@ export const CHECK_TRIGGER: Terms = {
 /** A bundle's build (`BundleStatus.status`, and `building`). A build says nothing about edges. */
 export const BUILD_STATE: Terms = {
   ok: { label: "Built", help: "The last build succeeded. Whether edges run it is the delivery's to say." },
-  failed: { label: "Build failed", help: "The last build failed. Edges keep the last published version." },
+  failed: { label: "Build failed", help: "The last build failed. The bundle's page says why, and whether a previous build is retained." },
   never: { label: "Not built yet", help: "No build has finished. Nothing of this bundle is published." },
   building: { label: "Building", help: "A build is running or waiting its turn." },
 };
+
+/**
+ * What a failed build leaves (`BundleStatus.previous`, and `previous` in `bundle_build_failed`'s
+ * details). Core knows whether an earlier build is retained, not whether edges run it.
+ */
+export const PREVIOUS_BUILD = {
+  version: "The previous build is retained",
+  build: "The previous build is retained",
+  none: "No build has succeeded yet",
+} as const;
+
+/** What a failed build means for the bundle, from what it left (`previous`). */
+export function failedBuildEffect(previous: unknown): string {
+  const left = typeof previous === "string" && Object.hasOwn(PREVIOUS_BUILD, previous) ? PREVIOUS_BUILD[previous as keyof typeof PREVIOUS_BUILD] : undefined;
+  return [left && `${left}.`, "Newer feed content is not delivered."].filter(Boolean).join(" ");
+}
 
 /** What a lookup provider's failure means for a query asked before answering (`FailMode`). */
 export const LOOKUP_FAIL_MODE: Terms = {

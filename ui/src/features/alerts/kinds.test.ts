@@ -66,6 +66,11 @@ describe("alert kinds", () => {
     expect(alertEffect("wire_mismatch").effect).toMatch(/two DNS decoders disagree/);
   });
 
+  it("a failed build says what core knows it left, not that edges keep a version (#261)", () => {
+    expect(alertEffect("bundle_build_failed", "lists", { previous: "version" }).effect).toBe("The previous build is retained. Newer feed content is not delivered.");
+    expect(alertEffect("bundle_build_failed", "lists", { previous: "none" }).effect).toBe("No build has succeeded yet. Newer feed content is not delivered.");
+  });
+
   it("a kind core adds later is still shown: the catalogue's title and area, and without the catalogue its identifier as words", async () => {
     expect(alertKindLabel("some_new_kind")).toBe("some new kind");
     expect(kindLabel("some_new_kind")).toBe("some new kind");

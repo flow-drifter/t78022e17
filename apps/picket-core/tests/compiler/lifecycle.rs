@@ -536,6 +536,11 @@ async fn alert_title(c: &Core, key: &str) -> Option<String> {
     c.state.alerts.get_by_key(key).await.unwrap().map(|a| a.title)
 }
 
+async fn alert_previous(c: &Core, key: &str) -> serde_json::Value {
+    let a = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    a.details["previous"].clone()
+}
+
 async fn build_now(c: &Core, bundle: &str) -> serde_json::Value {
     let r = ui(c, Method::POST, &format!("/bundles/{bundle}/build"))
         .json(&json!({}))
@@ -626,8 +631,9 @@ async fn build_now_answers_the_attempt_its_build_ends_after() {
     assert_eq!(st["failed_at"], serde_json::Value::Null, "{st}");
 }
 
-/// #148: a bundle's first build that fails says it has no version yet; once it has one, a
-/// failure says the edges keep it. Retiring the bundle resolves its failure.
+/// #148, #261: a bundle's first build that fails says no build has succeeded yet; once one has,
+/// a failure says the previous build is retained (`previous` in the alert's details and the
+/// status). Retiring the bundle resolves its failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_failure_says_what_stays_and_retiring_resolves_it() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
@@ -649,9 +655,15 @@ async fn a_build_failure_says_what_stays_and_retiring_resolves_it() {
     ));
     assert_eq!(
         alert_title(&c, "bundle_build_failed:b").await.as_deref(),
-        Some("Bundle b failed its first build; it has no built version yet")
+        Some("Bundle b failed to build; no build has succeeded yet")
     );
-    assert_eq!(status_of(&c, "b").await["status"], "failed");
+    assert_eq!(alert_previous(&c, "bundle_build_failed:b").await, "none");
+    let st = status_of(&c, "b").await;
+    assert_eq!(
+        (&st["status"], &st["previous"]),
+        (&json!("failed"), &json!("none")),
+        "{st}"
+    );
 
     // The retry (asked for here) builds it; a later failure keeps that version.
     request(&c, "retry", true);
@@ -667,7 +679,14 @@ async fn a_build_failure_says_what_stays_and_retiring_resolves_it() {
     ));
     assert_eq!(
         alert_title(&c, "bundle_build_failed:b").await.as_deref(),
-        Some("Bundle b failed to build; edges keep its previous version")
+        Some("Bundle b failed to build; the previous build is retained")
+    );
+    assert_eq!(alert_previous(&c, "bundle_build_failed:b").await, "version");
+    let st = status_of(&c, "b").await;
+    assert_eq!(
+        (&st["status"], &st["previous"]),
+        (&json!("failed"), &json!("version")),
+        "{st}"
     );
     assert_eq!(
         alert_state(&c, "bundle_build_failed:b").await.as_deref(),

@@ -201,7 +201,7 @@ export function AlertDetailPage() {
   const details = detailsOf(a);
   const area = areaOfAlert(a);
   const origin = originOf(a);
-  const effect = alertEffect(a.kind, area);
+  const effect = alertEffect(a.kind, area, a.details);
   const domain = text(details.domain) ?? text(details.name);
   const flushProvider = a.kind === "lookup_self_test_failed" && details.flush ? text(details.provider) : null;
   return (

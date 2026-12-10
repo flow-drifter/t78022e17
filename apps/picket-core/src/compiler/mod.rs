@@ -655,14 +655,11 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
             // A bundle deleted meanwhile raises nothing: its retirement follows.
             if let Some(previous) = previous {
                 let title = match previous {
-                    store::Previous::Version => {
-                        format!("Bundle {b} failed to build; edges keep its previous version")
-                    }
-                    store::Previous::Build => {
-                        format!("Bundle {b} failed to build; its previous build stays in use")
+                    store::Previous::Version | store::Previous::Build => {
+                        format!("Bundle {b} failed to build; the previous build is retained")
                     }
                     store::Previous::None => {
-                        format!("Bundle {b} failed its first build; it has no built version yet")
+                        format!("Bundle {b} failed to build; no build has succeeded yet")
                     }
                 };
                 let spec = RaiseSpec::new(
@@ -670,7 +667,7 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
                     Severity::Warning,
                     format!("bundle_build_failed:{b}"),
                     title,
-                    json!({"bundle": b, "error": msg}),
+                    json!({"bundle": b, "error": msg, "previous": previous}),
                 )
                 .bundle(b.clone());
                 alerts.raise_in(&tx, &spec, &mut ch)?;
@@ -1084,6 +1081,11 @@ pub struct BundleStatus {
     pub feed_runs: BTreeMap<String, i64>,
     /// The last build's counts and sizes.
     pub stats: Option<serde_json::Value>,
+    /// What a failed build leaves (with `status` `failed`: what the last one left): `version`, a
+    /// built head is retained; `build`, an earlier build without an edge version; `none`, no
+    /// build has succeeded yet. Core keeps no publication history, so `version` does not say
+    /// that edges run it.
+    pub previous: store::Previous,
     /// The browser list's URL path, when the bundle has one.
     pub browser_list: Option<String>,
     /// The Suricata rules file's URL path, when the bundle has `suricata` feeds.
@@ -1137,6 +1139,7 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 built_at: r.and_then(|r| r.built_at.clone()),
                 feed_runs: r.map(|r| r.feed_runs.clone()).unwrap_or_default(),
                 stats: r.and_then(|r| r.stats.clone()),
+                previous: r.map_or(store::Previous::None, store::BuildRow::previous),
                 browser_list: s.has_browser_list().then(|| format!("/lists/{}.txt", d.id)),
                 rules_file: crate::lists::rules::url_path(d, &model),
                 open_alerts: open.get(&d.id).copied().unwrap_or(0),
