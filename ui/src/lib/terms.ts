@@ -397,7 +397,7 @@ export const ZONE_FALLBACK: Terms = {
  */
 export const EDGE_CONDITION: Terms = {
   upstream_down: { label: "Every upstream of a group is down", help: "Devices whose profile uses the group get no answers for names that are not cached." },
-  redirect_missing: { label: "The port-53 redirect is missing", help: "Networks whose firewall mode is Monitor or Off are not filtered until the redirect rule is back." },
+  redirect_missing: { label: "The port-53 redirect is unverified", help: "Picket can't verify that every TCP and UDP port-53 flow reaches this edge's DNS listener, so some queries on networks whose firewall mode is Monitor or Off may not be filtered. Check that the gateway's Destination NAT rule covers both protocols and points at the listener, and that no earlier NAT rule sends port-53 traffic elsewhere." },
   helper_unreachable: { label: "The edge's helper is unreachable", help: "DNS filtering continues. The edge cannot change firewall entries until its helper answers again." },
   unifi_conflict: { label: "A UniFi setting conflicts with Picket", help: "A UniFi feature that answers or redirects DNS itself is on, so some queries may not reach this edge." },
   listener_failed: { label: "A listener failed", help: "The listener is not serving on this edge. Devices that use it get no answers from it." },
@@ -611,7 +611,7 @@ export const ALERT_KIND: Record<string, string> = {
   edge_offline: "An edge is offline",
   edge_page_file_refetched: "Page file could not be verified",
   edge_panic: "Internal error on an edge",
-  edge_redirect_missing: "An edge's port 53 redirect is missing",
+  edge_redirect_missing: "An edge's port-53 redirect is unverified",
   edge_spool_evicting: "Edge is dropping query records",
   edge_secrets_unavailable: "An edge cannot use its secrets",
   edge_oom_killed: "An edge ran out of memory",

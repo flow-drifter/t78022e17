@@ -742,8 +742,8 @@
  },
  {
   "kind": "edge_redirect_missing",
-  "title": "Port-53 redirect missing",
-  "description": "An edge's port-53 redirect rule is missing, so monitor and off networks are unfiltered.",
+  "title": "Port-53 redirect unverified",
+  "description": "An edge can't verify that every TCP and UDP port-53 flow reaches its DNS listener, so some queries on monitor and off networks may be unfiltered.",
   "area": "health",
   "type": "operational",
   "delay": {

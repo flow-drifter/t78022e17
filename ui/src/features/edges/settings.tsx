@@ -773,7 +773,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
         </FormSection>
 
         <When applies={unifi}>
-          <FormSection title="Port-53 redirect check" description="A UniFi gateway can send every device's plain DNS traffic to this edge, whatever DNS server the device was told to use. Picket does not make that rule; it checks that the rule is there and reports when it is missing.">
+          <FormSection title="Port-53 redirect check" description="A UniFi gateway can send every device's plain DNS traffic to this edge, whatever DNS server the device was told to use. Picket does not make that rule; it checks that all TCP and UDP port-53 traffic reaches this edge's listener and reports when it can't verify that, for example when an earlier NAT rule sends some of it elsewhere.">
             <div className="grid gap-1.5">
               <div className="flex items-start gap-2.5">
                 <Checkbox id={form.field("unifi.redirect").id} checked={v.redirect} onCheckedChange={(c) => form.set("redirect", c === true)} aria-describedby={form.errors["unifi.redirect"] ? `${form.field("unifi.redirect").id}-error` : undefined} className="mt-0.5" />

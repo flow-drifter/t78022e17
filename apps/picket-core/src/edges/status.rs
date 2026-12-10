@@ -123,7 +123,9 @@ fn condition_title(c: &Condition, name: &str) -> String {
     let what = match c.kind.as_str() {
         "upstream_down" => format!("every upstream of group {key} is down"),
         "redirect_missing" => {
-            format!("the port-53 redirect is missing for {key}; monitor and off networks are unfiltered")
+            format!(
+                "Picket can't verify the port-53 redirect for {key}; some queries on monitor and off networks may be unfiltered"
+            )
         }
         "helper_unreachable" => "picket-edge-helper is unreachable".into(),
         "unifi_conflict" => format!("a UniFi setting conflicts with Picket ({key})"),
@@ -215,9 +217,13 @@ fn condition_steps(
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "the dns listener's port".into());
             Some(format!(
-                "Monitor and off networks are unfiltered until the rule is back. In the UniFi Network app: \
-                 Settings → Policy Table → add a Destination NAT rule for each redirected network ({nets}), \
-                 TCP and UDP port 53 → the gateway's own {family} address on that network, port {port}."
+                "Picket couldn't verify that every TCP and UDP port-53 flow on the redirected networks ({nets}) \
+                 reaches the gateway's own {family} address on that network, port {port}, so some queries on \
+                 monitor and off networks may be unfiltered. In the UniFi Network app, under Settings → Policy \
+                 Table, check that each of these networks has a Destination NAT rule for both TCP and UDP port \
+                 53 to that address and port, and that no earlier NAT rule sends some port-53 traffic \
+                 elsewhere. Picket checks a limited number of NAT rules, so a long chain of earlier rules can \
+                 also stop it verifying the redirect."
             ))
         }
         "fw_catch_all" => Some(format!(
