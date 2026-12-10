@@ -49,6 +49,11 @@ export interface SettingsFormApi {
 
 const NOTHING: Settings = {};
 
+function pinOf({ set, reset }: ReturnType<typeof pinMoves>): MovedSetting["pin"] {
+  if (reset.length === 0) return "set";
+  return set.length === 0 ? "reset" : "both";
+}
+
 /** How often one save follows the settings' version when nothing the form holds moved. */
 const FOLLOWS = 3;
 
@@ -121,11 +126,10 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
   const movedOf = (key: string): MovedSetting => {
     const pins = pinMoves(key, base, saved);
     const valueMoved = !sameValue(key, base[key], saved[key]);
-    const pin = pins.set.length === 0 ? "reset" : pins.reset.length === 0 ? "set" : "both";
     return {
       key,
       now: valueWords(key, saved[key]),
-      pin: valueMoved ? null : pin,
+      pin: valueMoved ? null : pinOf(pins),
       clash: (valueMoved && changed.includes(key) && !sameValue(key, v[key], saved[key])) || undoesPins(key, changes[key], pins),
     };
   };
