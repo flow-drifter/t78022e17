@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EdgeStatusView, EdgeView } from "@/api/types";
 import { appliedStage } from "@/components/patterns/rollout";
-import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, followEffects, followStarts, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
+import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, followEffects, followed, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
 import { bundleRollout, configBaseline, configRollout, edgeVersions, publishedStage, rolloutSettled, type EdgeStatuses, type RolloutItem } from "./rollout";
 
 // Where a saved change is on its way to the edges (DESIGN §6.4): what is said about each edge
@@ -268,12 +268,10 @@ describe("following a change", () => {
     expect(here.result.current?.effects).toBeUndefined();
     act(() => followEffects("clients:list", effects(9), deletion));
     expect(here.result.current).toMatchObject({ what: "Client entry tablet deleted", effects: { revision: 9 } });
-    // A save started is counted; its effects and a dismissal are not.
-    const counted = followStarts("clients:list");
+    // What is followed now is readable outside React, so a save can tell whether another one started there.
+    expect(followed("clients:list")).toBe(here.result.current);
     act(() => endFollow("clients:list"));
-    expect(followStarts("clients:list")).toBe(counted);
-    act(() => void startFollow("clients:list", { what: "Order saved" }));
-    expect(followStarts("clients:list")).toBe(counted + 1);
+    expect(followed("clients:list")).toBeNull();
   });
 
   it("is one mechanism under a key: started by the page that saves, read by the page that shows it, ended by the reader", () => {

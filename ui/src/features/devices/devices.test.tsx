@@ -554,6 +554,44 @@ describe("clients and the default profile", () => {
     expect(list()).toMatchObject({ what: "Client entry tablet deleted", effects: deleted });
   });
 
+  it("follows the order's rollout when a client's deletion sent after it fails before it answers (#500)", async () => {
+    const user = userEvent.setup();
+    let answer!: () => void;
+    const gate = new Promise<void>((r) => (answer = r));
+    let ordered: unknown;
+    let refused = false;
+    const c = core([
+      {
+        method: "PUT",
+        path: "/clients/order",
+        body: async () => {
+          await gate;
+          ordered = c.publish();
+          return { effects: ordered };
+        },
+      },
+      { method: "DELETE", path: "/clients/tablet", refuses: true, body: () => ((refused = true), reply(503, { error: { code: "unavailable", message: "delete failed" } })) },
+    ]);
+    const { router } = renderApp("/devices?tab=clients");
+    const table = await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(within(table).getByRole("button", { name: "Move lan up" }));
+    await waitFor(() => expect(mutations(c.calls)).toHaveLength(1), T);
+    // While the order is outstanding, deleting the tablet's entry fails, which ends its follow.
+    await act(() => router.navigate({ to: "/clients/$clientName", params: { clientName: "tablet" } }));
+    const form = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(form).getByRole("button", { name: "Delete client" }));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    const confirm = within(dialog).getByRole("button", { name: "Delete client" });
+    await waitFor(() => expect(confirm).toBeEnabled(), T);
+    await user.click(confirm);
+    await waitFor(() => expect(refused).toBe(true), T);
+    const list = () => renderHook(() => useFollow("clients:list")).result.current;
+    await waitFor(() => expect(list()).toBeNull(), T);
+    // The order answers last: its rollout is followed, with its answer's effects.
+    await act(async () => answer());
+    await waitFor(() => expect(list()).toMatchObject({ what: "Order saved", effects: ordered }), T);
+  });
+
   it("changes the default profile only on Save, after saying who it reaches", async () => {
     const user = userEvent.setup();
     const refused = { key: "192.0.2.11", before: { profile: "default", reason: "default", client: null }, after: { profile: null, reason: "none", client: null } };

@@ -33,8 +33,6 @@ export const SETTLE_MS = 45_000;
 export const FOLLOW_POLL_MS = 3_000;
 
 const follows = new Map<string, Follow>();
-/** How many changes were followed under each key: a save started is counted, its effects or its dismissal are not. */
-const starts = new Map<string, number>();
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((fn) => fn());
 
@@ -42,7 +40,6 @@ const emit = () => listeners.forEach((fn) => fn());
 export function startFollow(key: string, follow: Omit<Follow, "since"> & { since?: number }): Follow {
   const started = { ...follow, since: follow.since ?? Date.now() };
   follows.set(key, started);
-  starts.set(key, (starts.get(key) ?? 0) + 1);
   emit();
   return started;
 }
@@ -58,9 +55,9 @@ export function followEffects(key: string, effects: Follow["effects"] | null | u
   emit();
 }
 
-/** How many changes were followed under `key` so far: one more once another save starts following there. */
-export function followStarts(key: string): number {
-  return starts.get(key) ?? 0;
+/** The change followed under `key` now, if any, outside React: for a save to tell later whether another one started following there. */
+export function followed(key: string): Follow | null {
+  return follows.get(key) ?? null;
 }
 
 /** Stops following under `key`; with `of`, only while `of` is the change followed there. */
