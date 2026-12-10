@@ -1296,10 +1296,6 @@ fn shape(query: &Query, m: &Message) -> Shape {
             if !chain.iter().any(|(_, t)| *t == RecordType::DNAME) {
                 return Shape::Plain;
             }
-            // A DNAME question's answer names one target too.
-            if alias_at(m, &name, qtype).is_err() {
-                return Shape::Contradicts(AMBIGUOUS);
-            }
             chain.push((name, qtype));
             break None;
         }
@@ -1333,9 +1329,13 @@ fn shape(query: &Query, m: &Message) -> Shape {
 }
 
 /// [`Shape::Aliased`] with the answer's RRsets off the chain: those that are neither in `chain`
-/// nor a CNAME at a `synthesised` name. An alias among them names one target too, or the answer
-/// is never Secure.
+/// nor a CNAME at a `synthesised` name. An alias among them, or the DNAME a DNAME question's
+/// chain ends in, names one target too, or the answer is never Secure.
 fn aliased(m: &Message, chain: Vec<RrsetKey>, synthesised: &[Name], denied: Option<Name>) -> Shape {
+    let ambiguous = |(owner, rtype): &RrsetKey| alias_at(m, owner, *rtype).is_err();
+    if chain.last().is_some_and(ambiguous) {
+        return Shape::Contradicts(AMBIGUOUS);
+    }
     let mut strays: Vec<RrsetKey> = Vec::new();
     for r in &m.answers {
         let key = (r.name.to_lowercase(), r.record_type());
@@ -1346,7 +1346,7 @@ fn aliased(m: &Message, chain: Vec<RrsetKey>, synthesised: &[Name], denied: Opti
         {
             continue;
         }
-        if alias_at(m, &key.0, key.1).is_err() {
+        if ambiguous(&key) {
             return Shape::Contradicts(AMBIGUOUS);
         }
         if strays.len() >= MAX_STRAYS {
