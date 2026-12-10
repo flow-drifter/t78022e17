@@ -515,7 +515,7 @@ impl RetentionJob {
             .retain(|t| !matches!(t, Task::Table(_) | Task::Hook(_)));
         tracing::warn!(
             skipped = before - self.tasks.len() + 1,
-            "retention deletes wait until the wall clock is synchronised (README §2 Clocks)"
+            "retention deletes wait until the wall clock is synchronised"
         );
     }
 }

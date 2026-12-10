@@ -98,7 +98,7 @@ async fn get_queue(
     }))
 }
 
-/// One validation result (core.md §8 "Outcomes").
+/// One validation result.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct DnssecResult {
     pub id: i64,

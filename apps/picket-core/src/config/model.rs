@@ -82,9 +82,9 @@ pub struct EdgeDef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct EdgeSettings {
-    /// Install the offered release automatically (core.md §5).
+    /// Install the offered release automatically.
     pub auto_update: bool,
-    /// Per-edge total of in-memory bundle data in MiB (edge.md §17).
+    /// Per-edge total of in-memory bundle data in MiB.
     pub bundle_budget_mib: u32,
     /// Per-edge total of bundle and verdict-set overlays in MiB; null = the platform's default
     /// (16 on UniFi, 4 on Debian).
@@ -214,7 +214,7 @@ impl NetworkRef {
     }
 }
 
-/// An unknown key that tried to connect (core.md §4: Edges → Pending).
+/// An unknown key that tried to connect (shown under Edges → Pending).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingEdge {
     /// `SHA256:…`
@@ -281,7 +281,7 @@ pub struct ClientDef {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct BrowserList {
-    /// Publish this profile's pruned and full browser lists (bundles.md §8).
+    /// Publish this profile's pruned and full browser lists.
     pub enabled: bool,
 }
 
@@ -682,10 +682,10 @@ pub struct UpstreamDef {
     /// roots (Mozilla's list).
     pub trust_store: Option<String>,
     /// Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
-    /// cross-check resolver independent (core.md §8); edges log it with the answers it gives.
+    /// cross-check resolver independent; edges log it with the answers it gives.
     pub operator: Option<String>,
     /// Addresses it answers with when it blocks a name (its block page), at most 16: the
-    /// cross-check treats an answer holding one like a sinkhole answer (core.md §8). Its preset
+    /// cross-check treats an answer holding one like a sinkhole answer. Its preset
     /// says what the service does; empty when it blocks without a block page.
     pub block_page_ips: Vec<IpAddr>,
     /// The upstream preset it inherits from, `{"id", "params"}`; null for none.
@@ -856,11 +856,11 @@ pub enum PolicyOption {
     Keep,
 }
 
-/// Which rules beyond plain blocks a feed keeps (feeds.md §8). Left-out options take the
+/// Which rules beyond plain blocks a feed keeps. Left-out options take the
 /// default: `drop` for `redirects` and `client_rules`, `keep` for `browser_changes`; manual
 /// feeds keep all three. A dropped rule is dropped whole, never weakened into another.
 ///
-/// Each field's description is the UI's tooltip for its drop/keep switch (core.md §12): the
+/// Each field's description is the UI's tooltip for its drop/keep switch: the
 /// rules it covers with examples, what `keep` lets the feed do, and the default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -899,7 +899,7 @@ impl RulePolicy {
     }
 }
 
-/// When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of
+/// When a feed provider is checked. One check covers every enabled feed of
 /// the provider.
 /// A field it doesn't know (a typo, another kind's) is refused, never stored unread (#70).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -920,7 +920,7 @@ pub enum Trigger {
         min_interval: DurationStr,
     },
     /// When a message on an SQS queue (an `sqs_queues` object) matches, and at least every
-    /// `backstop` (feed-scheduling.md §7). Several providers may subscribe to one queue; core
+    /// `backstop`. Several providers may subscribe to one queue; core
     /// reads it once.
     Sqs {
         /// The `sqs_queues` object's id.
@@ -950,7 +950,7 @@ pub struct SqsMatch {
     pub is: Option<String>,
 }
 
-/// An AWS SQS queue that feed providers subscribe to (feed-scheduling.md §7): core long-polls it
+/// An AWS SQS queue that feed providers subscribe to: core long-polls it
 /// once, whatever the number of subscribers. The secret access key takes only a
 /// `${secret:name}` reference; the access key id, an identifier rather than a credential, is
 /// typed or a reference.
@@ -1021,7 +1021,7 @@ impl Default for Trigger {
     }
 }
 
-/// One entry of a feed provider's `files` (feeds.md §1 "Provider feeds"): a glob for a module
+/// One entry of a feed provider's `files`: a glob for a module
 /// that lists files, a path for one that doesn't, and the settings of the feeds it adds.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1054,7 +1054,7 @@ impl FileSelect {
     }
 }
 
-/// A feed provider (providers.md §2): a configured instance of a download module, which says
+/// A feed provider: a configured instance of a download module, which says
 /// where files come from and when to check them. Each file its `files` selects (minus
 /// `exclude`) is one feed.
 ///
@@ -1196,7 +1196,7 @@ impl Default for Modes {
     }
 }
 
-/// Update gates per feed run (feeds.md §5).
+/// Update gates per feed run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UpdateGates {
@@ -1230,7 +1230,7 @@ impl Default for UpdateGates {
     }
 }
 
-/// A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the
+/// A feed definition. Core stores and validates it; checking and ingest are the
 /// feeds module's.
 ///
 /// Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,
@@ -1250,7 +1250,7 @@ pub struct FeedDef {
     /// for a `security` feed and `[]` otherwise.
     pub safety_check_against: Option<Vec<String>>,
     pub enabled: bool,
-    /// Its feed provider (providers.md §2), set when the provider adds the feed and never
+    /// Its feed provider, set when the provider adds the feed and never
     /// changed (read-only); null for a manual feed.
     pub provider: Option<String>,
     /// The provider's file it reads, in the module's terms (read-only); null for a manual feed.

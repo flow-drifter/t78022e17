@@ -35,7 +35,7 @@
     "UpstreamProtocol": { "type": "string", "enum": ["dot", "doh", "udp", "tcp"] },
     "Qtype": { "type": "string", "enum": ["A", "AAAA"] },
     "RawServer": {
-      "description": "A server, by IP (never resolved), as for upstreams (edge.md §6).",
+      "description": "A server, by IP (never resolved), as for upstreams.",
       "type": "object",
       "properties": {
         "ip": { "type": "string", "format": "ip" },

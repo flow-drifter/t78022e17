@@ -30,7 +30,7 @@ fn actor(peer: Option<axum::Extension<PeerAddr>>) -> Actor {
     Actor::ui(peer.map(|p| crate::net::canonical_ip(p.0.0.ip()).to_string()))
 }
 
-/// A lookup module preset (providers.md §4 "Presets").
+/// A lookup module preset.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LookupPresetInfo {
     pub id: String,
@@ -39,7 +39,7 @@ pub struct LookupPresetInfo {
     pub params_schema: Value,
 }
 
-/// A lookup module and its config form (api.md §7 `lookup-modules`).
+/// A lookup module and its config form (`GET lookup-modules`).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LookupModuleInfo {
     pub id: String,
@@ -49,7 +49,7 @@ pub struct LookupModuleInfo {
     pub presets: Vec<LookupPresetInfo>,
 }
 
-/// A preset's built config (api.md §7): it fills the form and is saved like one typed by hand.
+/// A preset's built config: it fills the form and is saved like one typed by hand.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LookupPresetBuilt {
     pub config: Value,
@@ -86,7 +86,7 @@ pub struct VerdictSetView {
     pub published_at: String,
 }
 
-/// A provider's status on core (core.md §12 Lookup providers: status, queue).
+/// A lookup provider's status on core, with its queue.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LookupProviderStatus {
     pub provider: String,
@@ -431,7 +431,7 @@ pub struct ScopeList {
 }
 
 /// The scope a profile's attachment of a lookup provider has, as the edge (sync) and core
-/// (async) apply it (A-27; edge.md §10 Scope, `lookups::scope::in_scope`).
+/// (async) apply it (A-27; `lookups::scope::in_scope`).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EffectiveScope {
     /// A name in any of these bundles is never asked: the provider's, then the attachment's,
@@ -526,8 +526,8 @@ async fn lookup_scopes(
     Ok(Json(ProfileLookupScopes { profile: id, items }))
 }
 
-/// A temporary allow as core knows it from the edges' logs and its revoke requests (core.md §4,
-/// §12; storage.md §3 `temp_allows`).
+/// A temporary allow as core knows it from the edges' logs and its revoke requests
+/// (`temp_allows`).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct TempAllowView {
     pub edge: String,
@@ -554,10 +554,10 @@ pub struct TempAllowView {
     pub revoke_pending: bool,
 }
 
-/// A temporary allow's state as core knows it (core.md §12 Temporary allows; storage.md §3
-/// `temp_allows`). Core learns an allow's end from the edge's log; until then an allow whose
-/// revoke the edge acknowledged (`applied.revoked_allows` covered it, api.md §4) is `revoked`:
-/// no longer in force on the edge, though core keeps the row open for the log's end record.
+/// A temporary allow's state as core knows it (`temp_allows`). Core learns an allow's end from the
+/// edge's log; until then an allow whose revoke the edge acknowledged (`applied.revoked_allows`
+/// covered it) is `revoked`: no longer in force on the edge, though core keeps the row open for
+/// the log's end record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AllowState {

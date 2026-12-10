@@ -76,7 +76,7 @@ pub struct HelloInfo {
     pub kernel: String,
     pub platform: String,
     pub firmware: Option<String>,
-    /// When `firmware` last changed (core.md §4: shown with the firmware).
+    /// When `firmware` last changed (shown with the firmware).
     pub firmware_changed_at: Option<String>,
     pub mem_total: Option<u64>,
     /// Lookup module IDs available to synchronous providers, as the hello listed them.
@@ -123,8 +123,8 @@ impl HelloInfo {
     }
 }
 
-/// The latest terminal update outcome core holds for an edge (`edge_status.update_result_json`,
-/// core.md §9), replaced only by a later `at`.
+/// The latest terminal update outcome core holds for an edge (`edge_status.update_result_json`),
+/// replaced only by a later `at`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UpdateRecord {

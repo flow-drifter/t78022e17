@@ -199,7 +199,7 @@ pub fn check(conditions: &Conditions, t: &UnifiTuning, warned: &mut HashSet<Path
                 _ => "this file counts as not forwarding to DNS Shield until it can be read",
             };
             tracing::warn!(
-                "UniFi feature check: can't read {}: {}; {what} (edge-unifi.md §7)",
+                "UniFi feature check: can't read {}: {}; {what}",
                 path.display(),
                 crate::diag::cap(e)
             );

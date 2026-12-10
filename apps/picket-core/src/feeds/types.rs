@@ -176,11 +176,11 @@ pub enum RunKind {
     /// Content saved in the manual feed editor.
     Save,
     /// The latest applied blob read again after a `format`, `format_options`, `modes` or
-    /// `rule_policy` edit (feeds.md §3, §8).
+    /// `rule_policy` edit.
     Reingest,
-    /// The hourly sweep that closed expired `aggregate` entries (feeds.md §2).
+    /// The hourly sweep that closed expired `aggregate` entries.
     Expire,
-    /// An import merged into a provider feed (feeds.md §4): never the provider's `last`, never
+    /// An import merged into a provider feed: never the provider's `last`, never
     /// confirmed, compared with a download or re-ingested, and no change for the model.
     Import,
     /// The repair of a feed whose stored entries were damaged on disk: what could still be
@@ -213,7 +213,7 @@ impl RunKind {
     }
 }
 
-/// A run's status (storage.md §3).
+/// A run's status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
@@ -273,8 +273,8 @@ pub struct ParseSummary {
     /// An `adblock` list's `! Expires:` in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_secs: Option<u64>,
-    /// A `misp-warninglist` file's list `type` (feeds.md §3: another type replaces the feed's
-    /// entries; §4: exports and imports carry it).
+    /// A `misp-warninglist` file's list `type` (another type replaces the feed's
+    /// entries; exports and imports carry it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub misp_type: Option<String>,
     /// An import into a provider feed: the entries of types it skipped (not `aggregate`).

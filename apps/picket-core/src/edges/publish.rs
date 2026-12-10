@@ -239,7 +239,7 @@ const MIB: u64 = 1 << 20;
 pub enum HeldReason {
     /// A bundle new to the edge doesn't fit its memory budgets, the budgets were lowered below
     /// what it runs, or the verdict sets its lookup providers need are larger than its whole
-    /// bundle budget on their own (bundles.md §2 Budget).
+    /// bundle budget on their own.
     OverBudget,
     /// A synchronous lookup provider needs a module the edge doesn't report.
     MissingModule,

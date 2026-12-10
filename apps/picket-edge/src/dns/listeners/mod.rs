@@ -359,7 +359,7 @@ fn allowed(binds: &[String], text: &str) -> bool {
 }
 
 /// Why a wildcard listener without `interfaces` isn't opened.
-pub const OPEN_WILDCARD: &str = "a wildcard bind needs interfaces (edge.md §16: not an open resolver)";
+pub const OPEN_WILDCARD: &str = "a wildcard bind needs interfaces (Picket is not an open resolver)";
 
 /// A wildcard bind no `interfaces` restricts: it would answer every network that reaches it
 /// (edge.md §16).

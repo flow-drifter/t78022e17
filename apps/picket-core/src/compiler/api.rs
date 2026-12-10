@@ -50,7 +50,7 @@ pub struct BundleDetail {
     /// as `GET /rollout`).
     pub edges: BTreeMap<String, crate::edges::rollout::RolloutItem>,
     /// A block bundle's last tiering dry run: how many blocks of the log window would have
-    /// come from cold under its proposed split (bundles.md §2 Tiering).
+    /// come from cold under its proposed split.
     pub dry_run: Option<super::tier::DryRun>,
     /// Whether its safety checks ran (UI need A-42): a block bundle's against each warn and allow
     /// bundle concerned, a warn or allow bundle's of each block bundle it concerns; empty for a
@@ -93,7 +93,7 @@ pub struct VersionView {
     pub last_used_at: Option<String>,
 }
 
-/// One compile-time warning (bundles.md §3).
+/// One compile-time warning.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct SafetyFinding {
     pub id: i64,

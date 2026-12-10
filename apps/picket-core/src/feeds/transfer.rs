@@ -67,7 +67,7 @@ pub enum ImportBody {
 /// The longest `raw` line an import reads.
 pub const MAX_LINE: usize = 64 * 1024;
 
-/// The settings an export carries (feeds.md §4).
+/// The settings an export carries.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ExportSettings {
@@ -1743,7 +1743,7 @@ impl Drop for ImportHold {
     }
 }
 
-/// The size of a feed's export and of the file it would make (the UI's warning, feeds.md §4).
+/// The size of a feed's export and of the file it would make (the UI's warning).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ExportSize {
     pub entries: u64,

@@ -171,7 +171,7 @@ impl ColdShareJob {
 
     async fn start(&mut self) -> anyhow::Result<bool> {
         if !self.state.clock.synced() {
-            tracing::debug!("the cold-share check waits for a synchronised clock (README §2 Clocks)");
+            tracing::debug!("the cold-share check waits for a synchronised clock");
             return Ok(false);
         }
         let model = self.state.config.model().await?;

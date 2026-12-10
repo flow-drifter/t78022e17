@@ -298,7 +298,7 @@
       "type": "object"
      },
      "RawServer": {
-      "description": "A server, by IP (never resolved), as for upstreams (edge.md §6).",
+      "description": "A server, by IP (never resolved), as for upstreams.",
       "properties": {
        "ip": {
         "format": "ip",
@@ -450,7 +450,7 @@
       "type": "string"
      },
      "SelfTest": {
-      "description": "A self-test (providers.md §4 \"Self-tests\"): `cron` is UTC and parsed with `croner`.",
+      "description": "A self-test: `cron` is UTC and parsed with `croner`.",
       "properties": {
        "cron": {
         "type": "string"
@@ -26427,7 +26427,7 @@
   "body": {
    "error": {
     "code": "invalid",
-    "message": "lanca.zones home.arpa, lan.example would replace the LAN CA root (zones home.arpa) with a new one that every device must trust again (core.md §11). To rotate, send lanca.rotate_from with the current root's fingerprint (lanca.fingerprint in GET settings) in the same request; to keep the root, leave lanca.zones out or send its zones. Nothing changed"
+    "message": "lanca.zones home.arpa, lan.example would replace the LAN CA root (zones home.arpa) with a new one that every device must trust again. To rotate, send lanca.rotate_from with the current root's fingerprint (lanca.fingerprint in GET settings) in the same request; to keep the root, leave lanca.zones out or send its zones. Nothing changed"
    }
   },
   "sent": {
@@ -26442,7 +26442,7 @@
   "body": {
    "error": {
     "code": "invalid",
-    "message": "lanca.zones home.arpa, lan.example would replace the LAN CA root (zones home.arpa) with a new one that every device must trust again (core.md §11). To rotate, send lanca.rotate_from with the current root's fingerprint (lanca.fingerprint in GET settings) in the same request; to keep the root, leave lanca.zones out or send its zones. Nothing changed"
+    "message": "lanca.zones home.arpa, lan.example would replace the LAN CA root (zones home.arpa) with a new one that every device must trust again. To rotate, send lanca.rotate_from with the current root's fingerprint (lanca.fingerprint in GET settings) in the same request; to keep the root, leave lanca.zones out or send its zones. Nothing changed"
    }
   },
   "sent": {
@@ -26474,7 +26474,7 @@
   "body": {
    "error": {
     "code": "invalid",
-    "message": "lanca.zones lan.example would orphan names in use: dns.home.arpa (listener lan-dot). Managed listener names and web.names must be under lanca.zones (core.md §2): rename them first, or move in two steps: widen lanca.zones to hold both zones, rename, then narrow it (each change is a new root)"
+    "message": "lanca.zones lan.example would orphan names in use: dns.home.arpa (listener lan-dot). Managed listener names and web.names must be under lanca.zones: rename them first, or move in two steps: widen lanca.zones to hold both zones, rename, then narrow it (each change is a new root)"
    }
   },
   "sent": {
@@ -28726,7 +28726,7 @@
   "body": {
    "error": {
     "code": "unavailable",
-    "message": "the wall clock isn't synchronised yet: a new LAN CA root and the certificates it signs carry dates, and a root dated in the future would leave every certificate invalid (README §2 Clocks). Try again once the clock is synchronised"
+    "message": "the wall clock isn't synchronised yet: a new LAN CA root and the certificates it signs carry dates, and a root dated in the future would leave every certificate invalid. Try again once the clock is synchronised"
    }
   }
  }

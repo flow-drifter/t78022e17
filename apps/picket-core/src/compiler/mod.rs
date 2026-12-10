@@ -1057,7 +1057,7 @@ fn spawn_daily(
     });
 }
 
-/// What the UI shows for one bundle (core.md §12 Bundles).
+/// What the UI shows for one bundle.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct BundleStatus {
     pub bundle: String,

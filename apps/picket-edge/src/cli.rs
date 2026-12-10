@@ -57,7 +57,7 @@ impl Common {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Service entry point; also a development edge (pipelines.md §9).
+    /// Service entry point; also a development edge.
     Run {
         #[command(flatten)]
         common: Common,

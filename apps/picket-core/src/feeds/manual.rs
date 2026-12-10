@@ -102,7 +102,7 @@ pub enum SaveError {
 pub struct SaveResult {
     pub version: String,
     /// When the file was saved, as `GET feeds/{id}/file` gives it: the run that reads this file
-    /// carries it as `updated_at` (feeds.md §1), so a save is matched to its run. An unchanged
+    /// carries it as `updated_at`, so a save is matched to its run. An unchanged
     /// write gives the current file's; null only when the feed still has no file.
     pub saved_at: Option<String>,
     /// False when the content equals the feed's file (no run).

@@ -162,8 +162,8 @@ fn stopped(step: Step) -> CoreError {
 fn unsynchronised() -> CoreError {
     CoreError::Unavailable(
         "the wall clock isn't synchronised yet: a new LAN CA root and the certificates it signs \
-         carry dates, and a root dated in the future would leave every certificate invalid \
-         (README §2 Clocks). Try again once the clock is synchronised"
+         carry dates, and a root dated in the future would leave every certificate invalid. \
+         Try again once the clock is synchronised"
             .into(),
     )
 }
@@ -431,7 +431,7 @@ fn precheck(
     if !lost.is_empty() {
         return Err(CoreError::Invalid(format!(
             "lanca.zones {} would orphan names in use: {}. Managed listener names and web.names must \
-             be under lanca.zones (core.md §2): rename them first, or move in two steps: widen \
+             be under lanca.zones: rename them first, or move in two steps: widen \
              lanca.zones to hold both zones, rename, then narrow it (each change is a new root)",
             new.lanca.zones.join(", "),
             lost.join(", ")
@@ -813,8 +813,7 @@ async fn rotate_owned(
 // ---------------------------------------------------------------------------------------------
 // The view and the event
 
-/// What a `lanca` UI event reports (api.md §7; the spec is silent on the event, so it follows the
-/// other events' style).
+/// What a `lanca` UI event reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LancaEventKind {
@@ -823,7 +822,7 @@ pub enum LancaEventKind {
     Rotated,
 }
 
-/// A `lanca` UI event's data (api.md §7): the LAN CA's roots changed; refetch `GET settings`.
+/// A `lanca` UI event's data: the LAN CA's roots changed; refetch `GET settings`.
 /// A `rotated` event goes out before the rotating `PUT settings` is answered, so the tab that
 /// rotated can see it (and its refetch) first.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -849,7 +848,7 @@ fn event(state: &SharedState, event: LancaEventKind, root: &str, previous: &str,
     }
 }
 
-/// The LAN CA in `GET` and `PUT settings` (core.md §11, §12): its zones and root, and what each
+/// The LAN CA in `GET` and `PUT settings`: its zones and root, and what each
 /// assigned managed listener serves.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LancaView {
@@ -868,7 +867,7 @@ pub struct LancaView {
     /// doesn't wait for these: an offline edge re-issues when it reconnects.
     pub listeners: Vec<ListenerCertView>,
     /// Whether core's wall clock is synchronised: a rotation is refused (503) until it is, and so
-    /// is every listener certificate request (README §2 Clocks).
+    /// is every listener certificate request.
     pub clock_synced: bool,
 }
 
