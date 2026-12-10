@@ -112,7 +112,8 @@ pub struct Op {
     ok: Vec<Content>,
     query: Option<fn(&mut Components) -> Vec<Value>>,
     /// Error responses documented by status, each naming its `error.code`s (api.md §2 error
-    /// shape), or `text/plain` where `plain`; every other error is the `default` response.
+    /// shape), or `text/plain` where `plain` (a status may have both); every other error is the
+    /// `default` response.
     errors: Vec<(&'static str, &'static str, bool)>,
     /// Components the operation's contract names without referencing them (`MetricSeries`).
     uses: Vec<SchemaFn>,
@@ -361,12 +362,22 @@ impl Op {
             );
         }
         let plain = json!({"text/plain": {"schema": {"type": "string"}}});
+        // A status documented both plain and JSON (`GET events`' 503) lists both media types,
+        // with both descriptions.
         for (status, desc, is_plain) in &self.errors {
             let content = if *is_plain { &plain } else { &error };
-            responses.insert(
-                (*status).into(),
-                json!({"description": desc, "content": content.clone()}),
-            );
+            let r = responses
+                .entry(*status)
+                .or_insert_with(|| json!({"description": "", "content": {}}));
+            let d = r["description"].as_str().unwrap_or_default();
+            r["description"] = json!(if d.is_empty() {
+                (*desc).to_string()
+            } else {
+                format!("{d} {desc}")
+            });
+            if let (Some(have), Some(add)) = (r["content"].as_object_mut(), content.as_object()) {
+                have.extend(add.clone());
+            }
         }
         if dataset {
             dataset_answers(&mut responses);
@@ -1122,6 +1133,12 @@ mod tests {
                 "{status}: {events}"
             );
         }
+        // #498: the stream limit answers plain text, a session policy update JSON `unavailable`.
+        let busy = &events["503"]["content"];
+        assert!(
+            busy["text/plain"].is_object() && busy["application/json"].is_object(),
+            "{events}"
+        );
         let export = &d["paths"]["/api/ui/v1/feeds/{id}/export"]["get"]["responses"]["200"]["content"];
         assert!(
             export["application/json"].is_object() && export["text/plain"].is_object(),

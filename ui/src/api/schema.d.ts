@@ -13768,6 +13768,16 @@ export interface operations {
                     "text/plain": string;
                 };
             };
+            /** @description `too many event streams` (`text/plain`): core already serves as many UI WebSockets as it allows. `unavailable` (`application/json`): the session policy is updating; try again after `Retry-After`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                    "text/plain": string;
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
