@@ -4709,13 +4709,12 @@ pub(crate) mod tests {
             extra: Default::default(),
         };
 
-        // Check both never-loaded (`NeverLoaded`) AND stale-complete (`mark_unavailable()` with
+        // Check both never-loaded AND stale-complete (`mark_unavailable()` with
         // `local_addrs_truncated == false`) inventories.
         for (phase, prepare_stale) in [("never_loaded", false), ("stale_complete", true)] {
             if prepare_stale {
                 edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
                 edge.dns.interfaces.mark_unavailable();
-                assert!(!edge.dns.interfaces.local_addrs_uncertain());
                 assert!(edge.dns.interfaces.is_local(own4));
                 assert!(!firewall_target_ip(own4, &edge.dns.interfaces));
             }

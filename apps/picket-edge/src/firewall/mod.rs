@@ -8620,7 +8620,7 @@ mod tests {
         c.allows.upsert(make("a-revoke", dst_revoke, 600)).unwrap();
         c.allows.upsert(make("a-local", dst_local, 600)).unwrap();
 
-        // Start helper connection with `Interfaces` still `NeverLoaded`: `session()` completes
+        // Start helper connection with `Interfaces` not read yet: `session()` completes
         // `seed()`, raises `request_replay()`, and MUST NOT prematurely run `replay_allows()`.
         ready(&c).await;
         tokio::time::timeout(Duration::from_secs(2), c.wait_replay())
@@ -8628,10 +8628,10 @@ mod tests {
             .expect("initial seed must request serialized replay");
         assert!(
             c.live_exp(&pkey("192.168.1.10", "93.184.216.101")).is_none(),
-            "startup seed must not bypass serialized replay or NeverLoaded inventory"
+            "startup seed must not bypass serialized replay or an unread inventory"
         );
 
-        // `replay_allows()` fails closed under NeverLoaded, stale, and truncated inventories.
+        // `replay_allows()` fails closed under unread, stale, and truncated inventories.
         c.replay_allows();
         assert!(c.live_exp(&pkey("192.168.1.10", "93.184.216.101")).is_none());
 
