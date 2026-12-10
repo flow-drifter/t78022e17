@@ -166,6 +166,84 @@ async fn core_lines_export_as_an_uncached_text_file() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
 }
 
+/// A download that stops reading holds the one export slot only until it has taken no chunk for
+/// the download bound: then a later export runs, and the stalled response ends in error rather
+/// than as a short file. (nextest runs each test in its own process, so the process-wide slot
+/// isn't shared with another test's export.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_core_export_gives_up_its_slot_and_fails() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c.state
+        .recovery
+        .set_stream_idle(std::time::Duration::from_secs(2));
+    // About 7 MB: more than the socket buffers and the transport's own hold.
+    let pad = "lorem ipsum ".repeat(40);
+    for n in 0..15_000 {
+        BUFFER.push(
+            Severity::Info,
+            "picket_core::it",
+            &format!("stall-5f3 n={n} {pad}"),
+        );
+    }
+
+    // A client that reads the response's head and then nothing, with a small receive buffer.
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let mut stalled = sock.connect(c.web()).await.unwrap();
+    let req = format!(
+        "GET /api/ui/v1/diagnostics/core/export?q=stall-5f3 HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Cookie: {}\r\nX-Picket-UI: 1\r\n\r\n",
+        c.cookie()
+    );
+    stalled.write_all(req.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut buf = [0u8; 1024];
+        let n = stalled.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed before the head");
+        got.extend_from_slice(&buf[..n]);
+    }
+    let head = String::from_utf8_lossy(&got).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+
+    let (st, v) = get(&c, "/diagnostics/core/export?q=nothing-5f3").await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")),
+        "{v}"
+    );
+    // Once the bound has passed the slot is free again.
+    assert!(
+        eventually(|| async {
+            let r = common::bundles::ui(&c, reqwest::Method::GET, "/diagnostics/core/export?q=nothing-5f3")
+                .send()
+                .await
+                .unwrap();
+            r.status() == StatusCode::OK
+        })
+        .await
+    );
+
+    // What the stalled client reads now ends without the chunked body's last chunk.
+    assert!(head.contains("transfer-encoding: chunked"), "{head}");
+    let rest = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            match stalled.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await;
+    assert!(rest.is_ok(), "the stalled response never ended");
+    assert!(
+        !got.ends_with(b"\r\n0\r\n\r\n"),
+        "the stalled response ended as if whole"
+    );
+}
+
 /// Reads `path` on its own task, so the fake edge can answer meanwhile.
 fn read(c: &common::Core, path: String) -> tokio::task::JoinHandle<(StatusCode, Value)> {
     let ui = common::bundles::ui(c, reqwest::Method::GET, &path);
