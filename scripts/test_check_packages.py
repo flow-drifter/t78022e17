@@ -383,6 +383,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
                 {
                     "CARGO_TARGET_DIR": "target",
                     "PICKET_PACKAGES_PGO": "1",
+                    "RUSTFLAGS": "-Ccaller",
                     "FAKE_LOAD": str(self.root / "load"),
                     "FAKE_COUNT": count,
                 },
@@ -391,7 +392,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             self.assertEqual(built.exists(), passes)
             self.assertEqual(sorted(p.name for p in target.iterdir()), ["pgo", "release"])
             self.assertTrue((target / "pgo" / "kept").exists())
-        self.assertIn("-Cprofile-use=", built.read_text(encoding="utf-8"))
+        self.assertRegex(built.read_text(encoding="utf-8"), "^-Ccaller -Cprofile-use=")
 
     def test_profile_must_be_of_this_build_and_recorded_under_load(self) -> None:
         profile = self.root / "profile.txt"

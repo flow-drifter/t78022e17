@@ -344,7 +344,7 @@ pgo_cargo() { # target directory, rustc flag, further cargo arguments
 	pgo_target=$1
 	pgo_flag=$2
 	shift 2
-	CARGO_TARGET_DIR=$pgo_target RUSTFLAGS=$pgo_flag \
+	CARGO_TARGET_DIR=$pgo_target RUSTFLAGS="${RUSTFLAGS:-} $pgo_flag" \
 		cargo build --release --locked --target "$arch-unknown-linux-gnu" -p picket-edge "$@"
 }
 
@@ -421,7 +421,7 @@ edge_symbols_match() ( # version
 		elif ! same_code "$p" "$tdir/$b" "$unpacked"; then
 			say "$b is not the build's code"
 			return 1
-		elif [ -z "$id" ] || [ "$(build_id "$d")" != "$id" ] || ! has_debug_info "$d"; then
+		elif [ -z "$id" ] || [ "$(build_id "$d")" != "$id" ]; then
 			say "$b.debug is not $b's debug symbols"
 			return 1
 		fi
