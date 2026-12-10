@@ -46,6 +46,9 @@ interface ListenerValues {
   proto: Proto;
   where: Where;
   ip: string;
+  /** The every-address spelling as saved or picked (`[0:0:0:0:0:0:0:0]`, `::ffff:0.0.0.0`): sent
+   * back as written, since an edge compares its permitted binds as exact text. */
+  wild: string;
   port: string;
   edges: string[];
   interfaces: string[];
@@ -108,6 +111,7 @@ const valuesOf = (l: ListenerDef | undefined, edge?: string): ListenerValues => 
     proto: l?.proto ?? "dns",
     where: l ? where : "one",
     ip: at && where === "one" ? at.ip : "",
+    wild: at && where !== "one" ? at.ip : "",
     port: at?.port ?? DEFAULT_PORT[l?.proto ?? "dns"],
     edges: l?.edges ?? (edge ? [edge] : []),
     interfaces: l?.interfaces ?? [],
@@ -123,9 +127,10 @@ const valuesOf = (l: ListenerDef | undefined, edge?: string): ListenerValues => 
   };
 };
 
-/** The listener's address as core writes it, from the form's parts. */
-export function bindOf(v: Pick<ListenerValues, "where" | "ip" | "port">): string {
+/** The listener's address from the form's parts: every address in the spelling saved or picked, while it still means that choice. */
+export function bindOf(v: Pick<ListenerValues, "where" | "ip" | "wild" | "port">): string {
   const port = v.port.trim();
+  if (v.where !== "one" && v.wild !== "" && whereOf(v.wild) === v.where) return joinBind(v.wild, port);
   return v.where === "all" ? `[::]:${port}` : v.where === "all4" ? `0.0.0.0:${port}` : joinBind(v.ip.trim(), port);
 }
 
@@ -486,6 +491,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
     if (!at) return;
     form.set("where", whereOf(at.ip));
     form.set("ip", isUnspecified(at.ip) ? "" : at.ip);
+    form.set("wild", isUnspecified(at.ip) ? at.ip : "");
     form.set("port", at.port);
   };
   const problems = [...checks.values()].filter((c) => c.state === "problem");
