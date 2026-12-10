@@ -561,9 +561,9 @@ pub fn count_new(
                 .prepare_cached(BEYOND)?
                 .execute(params![provider, name, MAX_COUNTED_HELD])?;
             if gone > 0 {
+                // Not the name: client query data stays out of diagnostics (#369).
                 tracing::warn!(
                     provider,
-                    name,
                     gone,
                     "counted answers a running Block scan holds were forgotten (past their bound); it may count them again"
                 );

@@ -29,6 +29,7 @@
 //! | [`identity`] | core's Ed25519 identity (api.md §1) |
 //! | [`psl`] | registrable domains from the bundled public suffix list (core.md §8, §9) |
 //! | [`cli`] | the command line (core.md §13) |
+//! | [`diag`] | core's `tracing` output, redacted where it is written (#369) |
 
 #![cfg_attr(
     test,
@@ -48,6 +49,7 @@ pub mod clock;
 pub mod compiler;
 pub mod config;
 pub mod db;
+pub mod diag;
 pub mod dnssec;
 pub mod edge_api;
 pub mod edges;

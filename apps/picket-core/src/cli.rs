@@ -600,16 +600,7 @@ pub fn main_with_modules(modules: crate::modules::Catalogues) -> std::process::E
     // whatever umask the process was started with (a container, a manual start). Directories
     // get 0750 explicitly where they are created (security.md §4, storage.md §2).
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-    let filter = tracing_subscriber::EnvFilter::try_from_env("PICKET_CORE_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "global tracing subscriber may already be initialized"
-    )]
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
+    crate::diag::init();
     let cli = Cli::parse();
     match dispatch_with_modules(cli, modules) {
         Ok(()) => std::process::ExitCode::SUCCESS,
