@@ -45,6 +45,8 @@ pub mod doh;
 pub mod route;
 #[cfg(test)]
 mod route_tests;
+#[cfg(test)]
+mod stall_tests;
 pub mod stream;
 pub mod tls;
 pub mod transport;

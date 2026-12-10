@@ -22,10 +22,10 @@ use super::{BREAKER_FAILURES, BREAKER_OPEN_MAX, ResolveRequest, Upstream, Upstre
 use crate::conditions::Conditions;
 use crate::metrics::Metrics;
 
-const UPSTREAM: &str = "upstream.test";
+pub(super) const UPSTREAM: &str = "upstream.test";
 const PROXY: &str = "proxy.test";
 
-fn identity(name: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>, String) {
+pub(super) fn identity(name: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>, String) {
     let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec![name.to_owned()])
         .unwrap()
@@ -38,7 +38,7 @@ fn identity(name: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>, Str
     )
 }
 
-fn acceptor(
+pub(super) fn acceptor(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
     alpn: &[&[u8]],
@@ -55,7 +55,7 @@ fn acceptor(
 }
 
 /// An answer to `q`: one A record at the question name.
-fn answer(q: &[u8]) -> Vec<u8> {
+pub(super) fn answer(q: &[u8]) -> Vec<u8> {
     let name_end = 12 + q[12..].iter().position(|b| *b == 0).unwrap() + 1;
     let mut a = q[..2].to_vec();
     a.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
@@ -302,7 +302,7 @@ fn upstream_json(protocol: &str, s: &Server) -> serde_json::Value {
     })
 }
 
-fn edge_config(
+pub(super) fn edge_config(
     upstreams: serde_json::Value,
     groups: serde_json::Value,
     proxies: serde_json::Value,
@@ -317,12 +317,12 @@ fn edge_config(
     .unwrap()
 }
 
-fn pool() -> Arc<UpstreamPool> {
+pub(super) fn pool() -> Arc<UpstreamPool> {
     let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
     UpstreamPool::new(Metrics::new(), Conditions::new(logs))
 }
 
-fn ask(pool: &UpstreamPool, group: &str) -> ResolveRequest {
+pub(super) fn ask(pool: &UpstreamPool, group: &str) -> ResolveRequest {
     ResolveRequest {
         group: pool.group(group).unwrap(),
         qname: WireName::from_text("routed.example").unwrap(),
