@@ -19,6 +19,8 @@ use std::time::Duration;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+use super::candidate::negative_candidate;
+use super::crosscheck;
 use super::validator::Outcome;
 use crate::config::shared::{Identity, Refs};
 
@@ -152,11 +154,11 @@ impl Answered {
 /// gathers the edges, clients and upstream groups of later records for it").
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
-    /// The upstream's rcode and whether its answer was NODATA (the negative cross-check).
-    #[serde(default)]
-    pub rcode: String,
-    #[serde(default)]
-    pub nodata: bool,
+    /// The records the negative cross-check takes if the item ends Insecure
+    /// ([`negative_candidate`]): an item's records may differ in rcode, and only these say what
+    /// the cross-check asks about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative: Option<crosscheck::Context>,
     #[serde(default)]
     pub edges: Vec<String>,
     #[serde(default)]
@@ -172,9 +174,6 @@ pub struct Context {
     /// Records that joined.
     #[serde(default)]
     pub n: u64,
-    /// Who answered them (the negative cross-check carries it over, [`super::crosscheck`]).
-    #[serde(default)]
-    pub answered: Answered,
 }
 
 fn push_named(v: &mut Vec<String>, s: &str) {
@@ -198,7 +197,6 @@ impl Context {
         if let Some(g) = &r.group {
             push_named(&mut self.groups, g);
         }
-        self.answered.join(r);
         if self.records.len() < MAX_RECORDS {
             self.records.push(r.clone());
         }
@@ -213,6 +211,19 @@ impl Context {
             *bins.entry(bin).or_default() += 1;
         }
         self.n += 1;
+    }
+
+    /// Adds an admitted record, for the negative cross-check too when its answer is a candidate.
+    fn admit(&mut self, a: &Admit<'_>) {
+        self.join(&a.rec, a.ts_ms);
+        if negative_candidate(a.rcode, a.qtype, a.nodata) {
+            self.negative
+                .get_or_insert_with(|| crosscheck::Context {
+                    rcode: a.rcode.to_string(),
+                    ..Default::default()
+                })
+                .join(&a.rec);
+        }
     }
 
     pub fn parse(s: Option<&str>) -> Self {
@@ -382,7 +393,7 @@ pub fn admit_in(
     };
     if let Some((id, ctx, kind)) = queued {
         let mut c = Context::parse(ctx.as_deref());
-        c.join(&a.rec, a.ts_ms);
+        c.admit(a);
         // A fallback record keeps its retries when it joins a SERVFAIL item (never retried): the
         // item becomes a fallback item, read again when its check ends ([`kind_in`]).
         let kind = match (Kind::parse(&kind), a.kind) {
@@ -398,12 +409,8 @@ pub fn admit_in(
     if !sizes.admits(&a.rec.edge) {
         return Ok(Admitted::Dropped);
     }
-    let mut c = Context {
-        rcode: a.rcode.to_string(),
-        nodata: a.nodata,
-        ..Context::default()
-    };
-    c.join(&a.rec, a.ts_ms);
+    let mut c = Context::default();
+    c.admit(a);
     tx.execute(
         "INSERT INTO dnssec_queue(answer_id, received_at, wire, qname, qtype, first_seen, attempts, next_at, context_json, kind, edge_id, stamped)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?6, ?7, ?8, ?9, ?10)",

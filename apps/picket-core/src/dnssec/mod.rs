@@ -1099,19 +1099,18 @@ fn store_result(
         if let Some(id) = raise_bogus_in(cx.alerts, tx, it, v, &ctx, &by, &mut acc.ch)? {
             acc.new_alerts.push(id);
         }
-        if let Some(key) = bogus_key(it, v) {
-            add_chain_evidence_in(cx.capture, tx, &key, v, cx.total_bytes)?;
-        }
+        let key = bogus_key(&bogus_zone(&it.qname, v.zone.as_deref()));
+        add_chain_evidence_in(cx.capture, tx, &key, v, cx.total_bytes)?;
     }
-    // The negative cross-check takes Insecure answers that look like an upstream blocking the
-    // name (core.md §8).
+    // The negative cross-check takes the item's records whose Insecure answer looks like an
+    // upstream blocking the name.
     if outcome == Outcome::Insecure
         && cx.cc.enabled
         && cx.cc.negative
         && cx.cc.group.is_some()
-        && candidate::negative_candidate(&ctx.rcode, &it.qtype, ctx.nodata)
+        && let Some(negative) = &ctx.negative
     {
-        let res = crosscheck::admit_negative_in(tx, it, &ctx, &cx.now_s, cx.cc_from, &mut acc.cc_sizes)?;
+        let res = crosscheck::admit_negative_in(tx, it, negative, &cx.now_s, cx.cc_from, &mut acc.cc_sizes)?;
         if res == crosscheck::Admitted::Dropped {
             acc.counts.push(crosscheck::count("negative", "dropped"));
             acc.counts
@@ -1124,16 +1123,13 @@ fn store_result(
     Ok(())
 }
 
-/// The zone a Bogus verdict keys on: the broken zone, else the name (core.md §8).
-fn bogus_zone(it: &Item, v: &Verdict) -> String {
-    v.zone
-        .clone()
-        .unwrap_or_else(|| it.qname.trim_end_matches('.').to_ascii_lowercase())
+/// The zone a Bogus verdict keys on: the broken zone, else the name; the root is `.`.
+fn bogus_zone(qname: &str, zone: Option<&str>) -> String {
+    validator::zone_text(zone.unwrap_or(qname))
 }
 
-fn bogus_key(it: &Item, v: &Verdict) -> Option<String> {
-    let z = bogus_zone(it, v);
-    (!z.is_empty()).then(|| format!("dnssec_bogus:{z}"))
+fn bogus_key(zone: &str) -> String {
+    format!("dnssec_bogus:{zone}")
 }
 
 /// The text of an RFC 8914 code.
@@ -1257,16 +1253,8 @@ fn join_bogus_in(
     let Some(detail) = queue::result_detail_in(tx, result_id)? else {
         return Ok(None);
     };
-    let zone = detail
-        .get("zone")
-        .and_then(Value::as_str)
-        .filter(|z| !z.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| qname.trim_end_matches('.').to_ascii_lowercase());
-    if zone.is_empty() {
-        return Ok(None);
-    }
-    let key = format!("dnssec_bogus:{zone}");
+    let zone = bogus_zone(qname, detail.get("zone").and_then(Value::as_str));
+    let key = bogus_key(&zone);
     let old: Option<(String, String)> = tx
         .query_row(
             "SELECT details_json, state FROM alerts WHERE dedupe_key = ?1",
@@ -1350,11 +1338,8 @@ fn raise_bogus_in(
     by: &Validator<'_>,
     ch: &mut Changes,
 ) -> anyhow::Result<Option<(i64, String)>> {
-    if bogus_key(it, v).is_none() {
-        return Ok(None);
-    }
     let b = Bogus {
-        zone: bogus_zone(it, v),
+        zone: bogus_zone(&it.qname, v.zone.as_deref()),
         ede: v.ede,
         proof: v.proof.clone(),
         kind: it.kind,
@@ -1374,7 +1359,7 @@ fn raise_bogus_with(
     ch: &mut Changes,
 ) -> anyhow::Result<Option<(i64, String)>> {
     let zone = b.zone.clone();
-    let key = format!("dnssec_bogus:{zone}");
+    let key = bogus_key(&zone);
     // The names the alert lists, with their edges and clients, each with its own group.
     let old: Option<String> = tx
         .query_row(

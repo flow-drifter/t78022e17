@@ -62,7 +62,7 @@ use serde_json::json;
 
 use super::candidate::{ConfigParts, sinkhole_ip};
 use super::group::{Asking, Failure};
-use super::queue::{Answered, Context as DnssecContext, Item as DnssecItem, RecRef};
+use super::queue::{Answered, Item as DnssecItem, RecRef};
 use super::validator::Limiter;
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::Model;
@@ -210,7 +210,7 @@ fn push(v: &mut Vec<String>, s: &str) {
 }
 
 impl Context {
-    fn join(&mut self, r: &RecRef) {
+    pub(super) fn join(&mut self, r: &RecRef) {
         if self
             .records
             .iter()
@@ -229,9 +229,9 @@ impl Context {
         }
     }
 
-    /// Takes in what a DNSSEC item gathered beyond its example records: its edges, clients,
-    /// groups and who answered.
-    fn carry(&mut self, d: &DnssecContext) {
+    /// Takes in what a DNSSEC item's negative records gathered beyond their examples: their
+    /// edges, clients, groups and who answered.
+    fn carry(&mut self, d: &Context) {
         for e in &d.edges {
             push(&mut self.edges, e);
         }
@@ -285,9 +285,9 @@ pub struct Flag<'a> {
     pub rcode: &'a str,
     pub addrs: Vec<IpAddr>,
     pub rec: RecRef,
-    /// The DNSSEC item it comes from (the negative check): what that item gathered beyond its
-    /// example records joins too.
-    pub carried: Option<&'a DnssecContext>,
+    /// The negative records of the DNSSEC item it comes from (the negative check): what they
+    /// gathered beyond their examples joins too.
+    pub carried: Option<&'a Context>,
 }
 
 /// Admits one flagged record (module docs: dedupe window, joining, caps). `seen_from` is now
@@ -382,12 +382,13 @@ pub fn restamp_in(tx: &Transaction<'_>, now: &str) -> rusqlite::Result<usize> {
     )
 }
 
-/// Admits the negative check for a DNSSEC item found Insecure: each of its records not in its
-/// profile's forward zones (the DNSSEC candidates already leave those out).
+/// Admits the negative check for a DNSSEC item found Insecure, from its negative records alone
+/// (`ctx`: the item's other records may have been answered with data), none in its profile's
+/// forward zones (the DNSSEC candidates already leave those out).
 pub fn admit_negative_in(
     tx: &Transaction<'_>,
     it: &DnssecItem,
-    ctx: &DnssecContext,
+    ctx: &Context,
     now: &str,
     seen_from: &str,
     sizes: &mut Sizes,

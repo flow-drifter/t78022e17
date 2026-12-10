@@ -1599,6 +1599,15 @@ impl Looked {
     }
 }
 
+/// A zone's name as verdicts and their alerts hold it: lowercase, without a final dot, the root
+/// as `.`.
+pub(super) fn zone_text(name: &str) -> String {
+    match name.trim_end_matches('.') {
+        "" => ".".into(),
+        n => n.to_ascii_lowercase(),
+    }
+}
+
 /// The zone named in a hickory proof error (`no dnskey was found: example.`, …).
 fn zone_in_kind(kind: &str) -> Option<String> {
     for p in [
@@ -1614,7 +1623,7 @@ fn zone_in_kind(kind: &str) -> Option<String> {
         if let Some(rest) = kind.find(p).map(|i| &kind[i + p.len()..]) {
             let name = rest.split([',', ' ']).next().unwrap_or("").trim();
             if !name.is_empty() {
-                return Some(name.trim_end_matches('.').to_ascii_lowercase());
+                return Some(zone_text(name));
             }
         }
     }
@@ -2044,26 +2053,15 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         v.zone = kind
             .as_deref()
             .and_then(zone_in_kind)
-            .or_else(|| {
-                covering
-                    .first()
-                    .map(|s| s.signer.to_string().trim_end_matches('.').to_string())
-            })
+            .or_else(|| covering.first().map(|s| zone_text(&s.signer.to_string())))
             .or_else(|| {
                 original.and_then(|m| {
                     m.authorities
                         .iter()
                         .find(|r| r.record_type() == RecordType::SOA)
-                        .map(|r| {
-                            r.name
-                                .to_lowercase()
-                                .to_string()
-                                .trim_end_matches('.')
-                                .to_string()
-                        })
+                        .map(|r| zone_text(&r.name.to_string()))
                 })
-            })
-            .filter(|z| !z.is_empty());
+            });
         // hickory reports a zone whose DNSKEYs all lack the Zone Key bit as having no DNSKEY
         // (their signatures can't verify, so none counts): with keys fetched for that zone and
         // none a zone key, it is No Zone Key Bit Set (11) (RFC 8914 §4.12).
@@ -2072,7 +2070,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             && let Some(keys) = t
                 .dnskeys
                 .iter()
-                .find(|(n, _)| n.to_string().trim_end_matches('.').eq_ignore_ascii_case(z))
+                .find(|(n, _)| zone_text(&n.to_string()) == z)
                 .map(|(_, k)| k)
             && !keys.is_empty()
             && keys.iter().all(|(_, zone)| !zone)
@@ -2094,12 +2092,10 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 .collect();
             if same_tag.is_empty() {
                 v.ede = Some(9);
-                v.zone
-                    .get_or_insert_with(|| sig.signer.to_string().trim_end_matches('.').to_string());
+                v.zone.get_or_insert_with(|| zone_text(&sig.signer.to_string()));
             } else if same_tag.iter().all(|zone| !zone) {
                 v.ede = Some(11);
-                v.zone
-                    .get_or_insert_with(|| sig.signer.to_string().trim_end_matches('.').to_string());
+                v.zone.get_or_insert_with(|| zone_text(&sig.signer.to_string()));
             }
         }
     }
@@ -2803,6 +2799,7 @@ mod tests {
             Some("x.example")
         );
         assert_eq!(zone_in_kind("rrsigs are not present for: a."), None);
+        assert_eq!(zone_in_kind("no dnskey was found: .").as_deref(), Some("."));
     }
 
     #[test]

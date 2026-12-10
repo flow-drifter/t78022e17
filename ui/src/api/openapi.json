@@ -5415,7 +5415,7 @@
             ]
           },
           "domain": {
-            "description": "Records whose query name is this name or under it (the registrable domain, or the full\nname for a name with none).",
+            "description": "Records whose query name is this name or under it (the registrable domain, or the full\nname for a name with none). The root, `.`, means its own records only.",
             "type": "string"
           },
           "ips": {

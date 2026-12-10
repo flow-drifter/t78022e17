@@ -3689,6 +3689,72 @@ async fn a_negative_record_taking_an_insecure_result_is_cross_checked() {
     assert_eq!(f.asked.lock().unwrap().len(), 1);
 }
 
+/// Issue #271: records of one name share a queued check whatever their rcodes. Found Insecure, its
+/// cross-check is about the negative records alone (their rcode, client, group and who answered
+/// them), whichever came first: here the checker's own operator answered the other record, with
+/// data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cross_check_takes_only_the_negative_records_of_a_shared_item() {
+    let (s, f) = crosscheck_setup(true).await;
+    for (qname, rcode, negative_first) in [
+        ("www.unsigned.test", "SERVFAIL", false),
+        ("www.unsigned.test", "SERVFAIL", true),
+        ("blocked.unsigned.test", "NXDOMAIN", false),
+        ("blocked.unsigned.test", "NXDOMAIN", true),
+    ] {
+        let case = format!("{qname} {rcode}, negative first: {negative_first}");
+        s.c.state
+            .db
+            .write(|c| {
+                c.execute_batch(
+                    "DELETE FROM dnssec_results; DELETE FROM crosscheck_seen; DELETE FROM alerts",
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        f.asked.lock().unwrap().clear();
+        f.answers
+            .lock()
+            .unwrap()
+            .insert(qname.into(), (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None));
+        let data = s.q(
+            qname,
+            "A",
+            "NOERROR",
+            "allow",
+            None,
+            &["192.0.2.2"],
+            json!({"truncated": true, "device": "phone", "upstream": {"group": "quad9", "upstream": "q9-dot-1", "ms": 3,
+                "cached": false, "stale": false, "ip": "9.9.9.9", "tls_host": "dns.quad9.net", "operator": "quad9"}}),
+        );
+        let decision = if rcode == "SERVFAIL" { "servfail" } else { "allow" };
+        let negative = s.q(qname, "A", rcode, decision, None, &[], json!({}));
+        let mut records = vec![data, negative];
+        if negative_first {
+            records.reverse();
+        }
+        s.post(records).await;
+        run_all(&s).await;
+        assert_eq!(s.outcome(qname).await, "insecure", "{case}");
+        assert_eq!(f.asked.lock().unwrap().as_slice(), [qname], "{case}");
+        assert_eq!(
+            s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'upstream_disagrees'")
+                .await,
+            1,
+            "{case}: none for the group that answered with data"
+        );
+        let d: Value = serde_json::from_str(
+            &s.sql::<String>("SELECT details_json FROM alerts WHERE kind = 'upstream_disagrees'")
+                .await,
+        )
+        .unwrap();
+        assert_eq!(d["upstream_group"], json!("cloudflare"), "{case}: {d}");
+        assert_eq!(d["upstream"]["rcode"], json!(rcode), "{case}: {d}");
+        assert_eq!(d["clients"], json!(["tablet"]), "{case}: {d}");
+    }
+}
+
 /// The world as core's chain resolver, which signals when `name` is asked and waits for the
 /// test before it answers (a record can join the item while its check runs).
 struct Pausing {
@@ -3815,6 +3881,79 @@ async fn root_queries_are_validated() {
     s.run().await;
     assert_eq!(s.results("").await.len(), 2);
     assert_eq!(s.world.asked(".", "SOA"), 1);
+}
+
+/// Issue #271: a Bogus verdict for the root raises `dnssec_bogus:.`, for its own name and for a
+/// name whose chain breaks there; its evidence is the root's own records, however spelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bogus_root_raises_an_alert_with_its_own_records() {
+    let s = Setup::new(None).await;
+    let t = now();
+    let good = (t - 2 * 86_400, t + 30 * 86_400);
+    let w = two_zones(&Key::generate(), &Key::generate(), good, (t - 7200, t - 3600));
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+    let root = |qname: &str| {
+        s.q(
+            qname,
+            "NS",
+            "NOERROR",
+            "allow",
+            None,
+            &[],
+            json!({"truncated": true}),
+        )
+    };
+    let www = || {
+        s.logged(
+            "www.test",
+            "A",
+            w.answer(&name("www.test."), RecordType::A),
+            Timestamp::now(),
+        )
+    };
+    // Copied by the backfill when the alert is raised, then as later records are analysed.
+    s.post(vec![root(""), root(".")]).await;
+    s.post(www()).await;
+    s.run().await;
+    s.post(vec![root("."), root("")]).await;
+    s.post(www()).await;
+    s.run().await;
+    for qname in ["", "www.test"] {
+        for (outcome, detail) in s.results(qname).await {
+            assert_eq!(
+                (outcome.as_str(), &detail["zone"]),
+                ("bogus", &json!(".")),
+                "{qname}: {detail}"
+            );
+        }
+    }
+    let (st, alerts) = common::bundles::get(&s.c, "/alerts?kind=dnssec_bogus").await;
+    assert_eq!(st, 200);
+    let items = alerts["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{alerts}");
+    let a = &items[0];
+    assert_eq!(a["dedupe_key"], json!("dnssec_bogus:."));
+    let mut names: Vec<&str> = a["details"]["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["", "www.test"], "{a}");
+    let id = a["id"].as_i64().unwrap();
+    picket_core::logs::evidence::run_backfill(&s.c.state, id)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.sql::<String>(&format!(
+            "SELECT group_concat(q || ':' || n, ' ') FROM (SELECT json_extract(record_json, '$.qname') AS q, count(*) AS n
+             FROM alert_evidence WHERE alert_id = {id} GROUP BY q ORDER BY q)"
+        ))
+        .await,
+        ":2 .:2"
+    );
 }
 
 /// Issue #138 item 96: the cross-check asks about the root like any name and judges the answer.

@@ -626,6 +626,17 @@ describe("what an alert copies, its counts and copies", () => {
   describe("alert evidence (GET alerts/{id}/evidence)", () => {
     const alert = (kind: string) => W5[`/alerts/{${kind}}`] as { alert: { id: number } };
 
+    it("says a root alert copies the root's own records only", async () => {
+      const ev = W5["/alerts/{category_blocked}/evidence"] as { rule: Rec };
+      const id = alert("category_blocked").alert.id;
+      mockApi([
+        { method: "GET", path: `/alerts/${id}`, body: alert("category_blocked") },
+        { method: "GET", path: `/alerts/${id}/evidence`, body: { ...ev, rule: { domain: "." } } },
+      ]);
+      renderApp(`/alerts/${id}`);
+      expect(await screen.findByText("Copies records for the DNS root itself.", undefined, T)).toBeInTheDocument();
+    });
+
     it("shows what a security alert copies, its counts and copies, and saves the evidence", async () => {
       const user = userEvent.setup();
       const saved = captureDownloads();
