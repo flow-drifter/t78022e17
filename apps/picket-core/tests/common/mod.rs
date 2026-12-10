@@ -277,6 +277,7 @@ pub async fn start_core_in(
     init: InitOutcome,
     opts: picket_core::run::StartOptions,
 ) -> Core {
+    log_edge_sessions();
     let stop = CancellationToken::new();
     // Deterministic across hosts: the clock counts as synchronised unless a test says
     // otherwise, and the host's free disk space raises no `core_disk_low`.
@@ -311,6 +312,18 @@ pub async fn start_core_in(
         stop,
         session,
     }
+}
+
+/// Prints why core ended an edge's session, which a failing test's output then shows: the close
+/// frame has only a fixed reason, not the error behind it (a hello core couldn't store).
+fn log_edge_sessions() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_env_filter("picket_core::edge_api::session=info")
+            .with_test_writer()
+            .init();
+    });
 }
 
 /// A new session for `admin` in a running core, made in-process: its token.
