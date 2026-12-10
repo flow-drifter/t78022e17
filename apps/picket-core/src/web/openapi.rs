@@ -678,7 +678,7 @@ fn metric_series_schema() -> Value {
     })
 }
 
-/// `SettingsPatch`, a `PUT settings` body as `settings::apply_patch` reads it (api.md §7): each
+/// `SettingsPatch`, a `PUT settings` body as `settings::apply_patch` reads it: each
 /// settings key (`settings::KEYS`) is its Settings schema or `null`, which resets it to the
 /// default; the groups above the keys are objects of their parts, never `null` (refused). Dotted
 /// keys (`"web.port"`) work too, so a group doesn't forbid other properties. `lanca.rotate_from`
