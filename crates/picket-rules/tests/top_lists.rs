@@ -2075,7 +2075,8 @@ mod manifest_tests {
         }
 
         fn wait_for_path(path: &Path, label: &str) {
-            for _ in 0..500 {
+            // A spawned shell can take well over 5 s to reach its lock on a loaded runner (#432).
+            for _ in 0..6000 {
                 if path.exists() {
                     return;
                 }
@@ -7597,7 +7598,8 @@ fi
 
     #[cfg(target_os = "linux")]
     fn wait_for_contended_state(state: &Path, label: &str) {
-        for _ in 0..500 {
+        // As `ShellRig::wait_for_path`: a 60 s deadline, not 5 s (#432).
+        for _ in 0..6000 {
             if let Ok(text) = std::fs::read_to_string(state)
                 && text.lines().any(|l| l.trim() == "contended")
             {
