@@ -891,3 +891,100 @@ async fn a_spooled_helper_protocol_mismatch_is_stored_and_shown() {
     assert_eq!(e.detail["helper_version"], "9.9.9");
     assert_eq!(e.detail["connection"], "fast");
 }
+
+/// How many `too_old` records core counted.
+fn too_old(c: &common::Core) -> f64 {
+    c.state
+        .metrics
+        .counters
+        .totals()
+        .iter()
+        .filter(|((n, l), _)| n == "log_dropped" && l.get("reason").map(String::as_str) == Some("too_old"))
+        .map(|(_, v)| *v)
+        .sum()
+}
+
+/// The event times of `q` records in `hour`'s partition.
+fn times_in(c: &common::Core, hour: Timestamp) -> Vec<String> {
+    let Some(p) = picket_core::logs::LogStore::new(&c.state.data_dir)
+        .open(&hour, false)
+        .unwrap()
+    else {
+        return vec![];
+    };
+    let mut q = p
+        .conn
+        .prepare("SELECT ts FROM events WHERE edge_id <> '' ORDER BY seq")
+        .unwrap();
+    q.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_a_wrong_clock_would_lose_or_misplace_waits_for_synchronisation() {
+    // docs/clocks-and-lan-ca.md (#162): ahead by more than the log window, core would drop the
+    // records and ack them; behind, it would keep them under an earlier hour.
+    let hour = picket_core::logs::partition::hour_start(&Timestamp::now());
+    let real = hour + jiff::SignedDuration::from_mins(30);
+    let at = ts(hour + jiff::SignedDuration::from_mins(20));
+    for wrong in [100, -3].map(jiff::SignedDuration::from_hours) {
+        let time = picket_core::clock::ManualTime::starting_at(real);
+        let c = common::start_core_at(plain(), &time).await;
+        let a = FakeEdge::registered(&c, "edge-a").await;
+        c.state.clock.pin(false);
+        time.step_wall(wrong);
+        let lines = vec![
+            query("b1", 1, &at, "a.example.com", None),
+            json!({"t": "event", "ts": at, "boot": "b1", "seq": 2, "kind": "activated", "config": "x"}),
+        ];
+        assert_eq!(a.post_logs_once(&lines).await.status(), 503, "{wrong}");
+        // Records other than queries wait as well.
+        assert_eq!(a.post_logs_once(&lines[1..]).await.status(), 503, "{wrong}");
+        assert_eq!(stored_queries(&c).await, 0, "{wrong}");
+        assert_eq!(events_of(&c, &a.id).await, 0, "{wrong}");
+        assert_eq!(too_old(&c), 0.0, "{wrong}");
+
+        // The time service corrects the clock: the same batch goes in, in its own hour, once.
+        time.step_wall(-wrong);
+        c.state.clock.pin(true);
+        for _ in 0..2 {
+            let r = a.post_logs(&lines).await;
+            assert_eq!(r.status(), 200, "{wrong}");
+            let ack: Value = r.json().await.unwrap();
+            assert_eq!(ack["acked"], json!({"boot": "b1", "seq": 2}), "{wrong}");
+            assert_eq!(times_in(&c, hour), [at.as_str()], "{wrong}");
+            assert_eq!(stored_queries(&c).await, 1, "{wrong}");
+            assert_eq!(events_of(&c, &a.id).await, 1, "{wrong}");
+        }
+        assert_eq!(too_old(&c), 0.0, "{wrong}");
+
+        // Synchronised, retention is as ever: a record past the window is dropped and acked.
+        let old = ts(real - jiff::SignedDuration::from_hours(100));
+        let r = a
+            .post_logs(&[query("b1", 3, &old, "old.example.com", None)])
+            .await;
+        assert_eq!(r.status(), 200, "{wrong}");
+        assert_eq!(stored_queries(&c).await, 1, "{wrong}");
+        assert_eq!(too_old(&c), 1.0, "{wrong}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batches_an_unsynchronised_clock_cannot_misplace_are_stored() {
+    // docs/clocks-and-lan-ca.md (#162): the edge's spool is bounded, so a long clock outage
+    // doesn't hold back records whose times stand whatever core's clock says.
+    let hour = picket_core::logs::partition::hour_start(&Timestamp::now());
+    let time = picket_core::clock::ManualTime::starting_at(hour + jiff::SignedDuration::from_mins(30));
+    let c = common::start_core_at(plain(), &time).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    c.state.clock.pin(false);
+    time.step_wall(jiff::SignedDuration::from_hours(5));
+    let at = ts(hour + jiff::SignedDuration::from_mins(20));
+    let r = a
+        .post_logs_once(&[query("b1", 1, &at, "a.example.com", None)])
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(times_in(&c, hour), [at.as_str()]);
+}

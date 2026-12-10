@@ -14,6 +14,19 @@ LAN CA roots), retention's wall-clock deletes, expiry sweeps and the other jobs 
 with code `clock` and the edge keeps serving the certificate it has; a rotation (`lanca.zones`
 change) gets `503` and no root is staged.
 
+### Log batches
+
+`POST /v1/logs` uses the clock for two decisions it can't take back: a record older than the log
+retention window is dropped, and one from a later hour than the clock is clamped to now, which
+fixes its partition. While the clock isn't synchronised, a batch holding such a record gets `503`
+and nothing of it is stored. The edge keeps the batch, spools behind it and retries (at most a
+minute apart), so it is stored once, in its own hour, soon after the clock synchronises.
+
+Every other batch is stored without waiting, because its records keep their own event times
+whatever the clock says. That matters in a long outage: the edge's spool is bounded and evicts its
+oldest records when full (counted as dropped). So only a clock that is wrong enough to misplace
+records, behind into an earlier hour or ahead by more than the retention window, holds logs back.
+
 ## Initialization doesn't need the clock
 
 `picket-core init` must work before the clock is synchronised, offline included, so nothing in it

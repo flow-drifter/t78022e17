@@ -8,7 +8,10 @@
 //!    transactions that store the batch: a key replaced (or an edge deleted) while the body
 //!    arrived stores nothing more and gets `403` (api.md §1 Key change).
 //! 2. **Decode** ([`super::decode`]): a batch core can't read gets `400`/`413`; records it can't
-//!    parse or validate, or older than the log retention window, are dropped and counted.
+//!    parse or validate, or older than the log retention window, are dropped and counted. While
+//!    core's clock isn't synchronised, a batch with a record it would drop as too old, or clamp
+//!    from a later hour, gets `503` before anything is stored, and the edge retries
+//!    (docs/clocks-and-lan-ca.md); other batches don't depend on the clock and go in.
 //! 3. **Boots:** records from a boot core never heard a `hello` from are kept under release
 //!    `unknown` (an `edge_boots` row without a version, superseded at once when the edge already
 //!    has a current boot, so it ages out). Each edge may hold a capped number of such rows; past
@@ -105,6 +108,10 @@ pub enum IngestError {
     /// The edge's share of ingest is busy (`503`).
     #[error("ingest is busy")]
     Busy,
+    /// Storing the batch depends on core's clock ([`Batch::clock_dependent`]), which isn't
+    /// synchronised (`503`): the edge retries. Nothing of the batch is stored.
+    #[error("core's clock isn't synchronised, and the batch has records past its window or hour")]
+    ClockUnsynced,
     /// The request's key is no longer the edge's (`403`): replaced, or the edge deleted, after
     /// the request began (api.md §1 Key change). Nothing more of the batch is stored.
     #[error("this key is no longer registered for the edge")]
@@ -277,6 +284,8 @@ impl Ingest {
             .map_err(|_| IngestError::Busy)?
             .map_err(|_| IngestError::Busy)?;
 
+        // Before the time is read: once this is true, `now` is right.
+        let synced = state.clock.synced();
         let now = state.clock.now();
         let window = state.settings().retention.query_logs.as_duration();
         let ctx = decode::Context {
@@ -287,6 +296,9 @@ impl Ingest {
             tokio::task::spawn_blocking(move || decode::decode_body(&body, gzip, &ctx, &decode::LIMITS))
                 .await
                 .map_err(|e| IngestError::Unavailable(format!("decode task: {e}")))??;
+        if batch.clock_dependent && !synced {
+            return Err(IngestError::ClockUnsynced);
+        }
         self.store_batch(state, edge, key, batch).await
     }
 

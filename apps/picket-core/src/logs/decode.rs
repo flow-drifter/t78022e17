@@ -8,7 +8,9 @@
 //! rest of the batch still goes in (api.md §2). Timestamps are clamped to core's clock, and
 //! records older than the log retention window are dropped as `too_old` (core.md §6), except
 //! `answer` records: an answer is kept with the records that reference it, whatever its own time
-//! (core.md §6, storage.md §4), and its `ts` is only when the edge wrote that copy.
+//! (core.md §6, storage.md §4), and its `ts` is only when the edge wrote that copy. A batch notes
+//! when one of these decisions rests on core's clock being right ([`Batch::clock_dependent`]):
+//! ingest stores no such batch while the clock isn't synchronised (docs/clocks-and-lan-ca.md).
 //!
 //! Pure functions of their inputs: fuzzed (`fuzz/core`, `log_batch`).
 
@@ -160,6 +162,9 @@ pub struct Batch {
     /// The batch's last record (its last line with a readable `boot` and `seq`), dropped or
     /// not: what the ack names (api.md §2, §5).
     pub last: Option<picket_api::logs::AckPoint>,
+    /// A record was dropped as `too_old` or clamped from a later hour than core's clock: a wrong
+    /// clock would lose that record, or keep it under the wrong hour.
+    pub clock_dependent: bool,
 }
 
 impl Batch {
@@ -222,9 +227,22 @@ pub fn decode_lines(text: &[u8], ctx: &Context, limits: &Limits) -> Result<Batch
             batch.drop_one(DropReason::Invalid);
             continue;
         }
-        match decode_record(line, ctx) {
-            Ok(r) => batch.records.push(r),
-            Err(reason) => batch.drop_one(reason),
+        let Ok(rec) = read_record(line) else {
+            batch.drop_one(DropReason::Invalid);
+            continue;
+        };
+        // An answer's own time decides nothing (module docs).
+        let later_hour =
+            !matches!(rec, LogRecord::Answer(_)) && rec.header().is_some_and(|h| is_later_hour(&h.ts, ctx));
+        match check_record(rec, ctx) {
+            Ok(r) => {
+                batch.clock_dependent |= later_hour;
+                batch.records.push(r);
+            }
+            Err(reason) => {
+                batch.clock_dependent |= reason == DropReason::TooOld;
+                batch.drop_one(reason);
+            }
         }
     }
     Ok(batch)
@@ -305,6 +323,11 @@ fn lookup_detail_ok(v: &Option<serde_json::Value>) -> bool {
     v.as_ref().is_none_or(serde_json::Value::is_object) && detail_ok(v)
 }
 
+/// Whether `ts` is in a later hour than core's clock, so that clamping it moves its partition.
+fn is_later_hour(ts: &Timestamp, ctx: &Context) -> bool {
+    super::partition::hour_start(ts) > super::partition::hour_start(&ctx.now)
+}
+
 /// Checks a header, clamping `ts` to core's clock; `too_old` below the window.
 fn check_header(h: &mut RecordHeader, ctx: &Context) -> Result<(), DropReason> {
     check_header_ids(h, ctx)?;
@@ -376,7 +399,7 @@ fn check_lookup_item(l: &LookupItem) -> bool {
 }
 
 fn check_query(mut q: Box<QueryRecord>, ctx: &Context) -> Result<Query, DropReason> {
-    let from_later_hour = super::partition::hour_start(&q.h.ts) > super::partition::hour_start(&ctx.now);
+    let from_later_hour = is_later_hour(&q.h.ts, ctx);
     check_header(&mut q.h, ctx)?;
     let ok = short(&q.listener, MAX_ID)
         && q.source_addr.len() <= MAX_SHORT
@@ -566,9 +589,8 @@ fn read_record(line: &[u8]) -> serde_json::Result<LogRecord> {
     serde_json::from_slice(line)
 }
 
-/// Decodes and checks one JSON line.
-pub fn decode_record(line: &[u8], ctx: &Context) -> Result<Record, DropReason> {
-    let rec = read_record(line).map_err(|_| DropReason::Invalid)?;
+/// Checks one record.
+fn check_record(rec: LogRecord, ctx: &Context) -> Result<Record, DropReason> {
     Ok(match rec {
         LogRecord::Query(q) => Record::Query(check_query(q, ctx)?),
         // A record only the transition replay takes names the attempt it is replayed in
@@ -618,6 +640,10 @@ mod tests {
             now,
             oldest: now - jiff::SignedDuration::from_hours(72),
         }
+    }
+
+    fn decode_record(line: &[u8], ctx: &Context) -> Result<Record, DropReason> {
+        check_record(read_record(line).map_err(|_| DropReason::Invalid)?, ctx)
     }
 
     fn gz(text: &str) -> Vec<u8> {
@@ -899,6 +925,41 @@ mod tests {
             panic!()
         };
         assert_eq!(q.q.h.ts, c.now);
+    }
+
+    #[test]
+    fn a_batch_depends_on_the_clock_when_a_record_is_too_old_or_from_a_later_hour() {
+        let c = ctx();
+        let event = |ts: &str| {
+            format!(r#"{{"t":"event","ts":"{ts}","boot":"7f3a91","seq":7,"kind":"activated","config":"x"}}"#)
+        };
+        let q = |ts: &str| Q.replace("2026-11-13T10:22:01.123456Z", ts);
+        let dependent = |line: &str| {
+            decode_lines(line.as_bytes(), &c, &LIMITS)
+                .unwrap()
+                .clock_dependent
+        };
+        for line in [q("2026-11-13T10:22:01Z"), q("2026-11-13T12:59:59Z"), "{}".into()] {
+            assert!(!dependent(&line), "{line}");
+        }
+        for line in [
+            q("2026-11-10T11:59:59Z"),
+            q("2026-11-13T13:00:00Z"),
+            event("2026-11-10T11:59:59Z"),
+            event("2026-11-13T13:00:00Z"),
+        ] {
+            assert!(dependent(&line), "{line}");
+            assert!(
+                dependent(&format!("{Q}\n{line}\n{Q}")),
+                "one record is enough: {line}"
+            );
+        }
+        // An answer's own time decides nothing, and an invalid record is dropped by any clock.
+        let answer = answer_line(1, b"wire").replace("2026-11-13T10:22:01.874213Z", "2026-11-13T13:00:00Z");
+        assert!(!dependent(&answer));
+        assert!(!dependent(
+            &q("2026-11-13T13:00:00Z").replace("192.168.1.140", "nowhere")
+        ));
     }
 
     #[test]
