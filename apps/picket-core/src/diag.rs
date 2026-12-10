@@ -87,6 +87,7 @@ impl<W: Write> Drop for Line<W> {
 /// How severe a line is, least first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[schemars(rename = "DiagSeverity")]
 pub enum Severity {
     Trace,
     Debug,
@@ -126,6 +127,8 @@ impl Record {
 /// One line as the API gives it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct DiagRecord {
+    /// The line's id in this run of core: opaque, unique.
+    pub id: String,
     /// When core wrote it (RFC 3339).
     pub at: String,
     pub severity: Severity,
@@ -295,6 +298,11 @@ impl Buffer {
             bytes += r.cost();
             last = Some(r.seq);
             items.push(DiagRecord {
+                id: Cursor {
+                    run: self.run,
+                    seq: r.seq,
+                }
+                .encode(),
                 at: crate::util::ts(&r.at),
                 severity: r.severity,
                 target: r.target.clone(),

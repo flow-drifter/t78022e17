@@ -3570,8 +3570,12 @@
             "description": "When core wrote it (RFC 3339).",
             "type": "string"
           },
+          "id": {
+            "description": "The line's id in this run of core: opaque, unique.",
+            "type": "string"
+          },
           "severity": {
-            "$ref": "#/components/schemas/Severity2"
+            "$ref": "#/components/schemas/DiagSeverity"
           },
           "target": {
             "description": "The module that wrote it.",
@@ -3583,12 +3587,24 @@
           }
         },
         "required": [
+          "id",
           "at",
           "severity",
           "target",
           "text"
         ],
         "type": "object"
+      },
+      "DiagSeverity": {
+        "description": "How severe a line is, least first.",
+        "enum": [
+          "trace",
+          "debug",
+          "info",
+          "warn",
+          "error"
+        ],
+        "type": "string"
       },
       "DiagSource": {
         "description": "A source of diagnostic lines.",
@@ -18146,17 +18162,6 @@
           "info",
           "warning",
           "critical"
-        ],
-        "type": "string"
-      },
-      "Severity2": {
-        "description": "How severe a line is, least first.",
-        "enum": [
-          "trace",
-          "debug",
-          "info",
-          "warn",
-          "error"
         ],
         "type": "string"
       },

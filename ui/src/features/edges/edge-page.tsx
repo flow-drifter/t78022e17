@@ -131,6 +131,11 @@ function EdgeActions({ edge, status }: { edge: EdgeView; status: EdgeStatusView 
       >
         {waitingFlush ? "Flush waiting for the edge" : "Flush answer cache"}
       </Button>
+      <Button asChild variant="outline">
+        <Link to="/system/diagnostics" search={{ edge: id }}>
+          Diagnostics
+        </Link>
+      </Button>
       <OutcomeNote outcome={out.outcome} onDismiss={out.clear} className="basis-full" />
     </>
   );
