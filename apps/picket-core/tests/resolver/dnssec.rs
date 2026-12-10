@@ -3366,7 +3366,8 @@ async fn an_upstream_servfail_rechecks_a_name_judged_secure() {
 }
 
 /// Issue #207: an upstream that keeps failing for a name core judges Secure causes one check per
-/// `SERVFAIL_RECHECK`, however many records it fails.
+/// `SERVFAIL_RECHECK`, however many records it fails. An Insecure result holds for the whole
+/// dedupe window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_persistent_upstream_servfail_is_checked_once_per_interval() {
     let time = picket_core::clock::ManualTime::new();
@@ -3382,6 +3383,12 @@ async fn a_persistent_upstream_servfail_is_checked_once_per_interval() {
         assert_eq!(s.world.asked("www.test.", "A"), checks);
         step_past_recheck(&time);
     }
+    for _ in 0..2 {
+        s.post(vec![servfail(&s, "www.unsigned.test")]).await;
+        s.run().await;
+        step_past_recheck(&time);
+    }
+    assert_eq!(s.outcome("www.unsigned.test").await, "insecure");
 }
 
 /// Issue #138 item 95: a record that takes a known Insecure result is still offered to the

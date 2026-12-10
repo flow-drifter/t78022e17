@@ -8,7 +8,7 @@
 //!   the item, which gathers its edge, client and upstream group and the record's coverage count
 //!   ([`Context`]). A new item beyond the queue's cap, or its edge's share of it, is dropped.
 //!   A fallback record doesn't reuse an Indeterminate result: it checks again. A SERVFAIL record
-//!   may mean the zone broke since, so it reuses a result other than Bogus only for
+//!   may mean the zone broke since, so it reuses a Secure or Indeterminate result only for
 //!   [`SERVFAIL_RECHECK`]: a name whose upstream keeps failing is checked once per interval. A
 //!   fallback record that joins a SERVFAIL item makes it a fallback item (retried).
 //! - **Work:** due items by `next_at`; a result row replaces the item when its check ends.
@@ -33,8 +33,8 @@ pub const MAX_BINS: usize = 512;
 /// The coverage bin width: core's sampling step, the smallest chart step (core.md §10).
 pub const BIN_MS: i64 = 30_000;
 
-/// How long a SERVFAIL record takes its name's last result (module docs), within
-/// `dnssec.dedupe_window`.
+/// How long a SERVFAIL record takes its name's Secure or Indeterminate result (module docs),
+/// within `dnssec.dedupe_window`.
 pub const SERVFAIL_RECHECK: Duration = Duration::from_secs(10 * 60);
 
 /// What kind of check an item is.
@@ -363,14 +363,15 @@ pub fn admit_in(
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                // A fallback record checks again after an inconclusive result (issue #138). A
-                // SERVFAIL record takes any recent one, and an older one only when it is Bogus,
-                // its alert raised already (issue #207).
+                // A fallback record checks again after an inconclusive result (issue #138), a
+                // SERVFAIL record after a Secure or inconclusive one that isn't recent (issue
+                // #207).
                 if let Some((id, o, at)) = known
                     && let Some(o) = Outcome::parse(&o)
-                    && match a.kind {
-                        Kind::Servfail => o == Outcome::Bogus || at.as_str() >= servfail_from,
-                        _ => o != Outcome::Indeterminate,
+                    && match o {
+                        Outcome::Insecure | Outcome::Bogus => true,
+                        Outcome::Secure => a.kind != Kind::Servfail || at.as_str() >= servfail_from,
+                        Outcome::Indeterminate => a.kind == Kind::Servfail && at.as_str() >= servfail_from,
                     }
                 {
                     return Ok(Admitted::Known(o, true, id));

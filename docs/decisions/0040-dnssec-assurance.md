@@ -75,8 +75,8 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   the fresh answer as of now: it says what the name resolves to now, not what the client got.
 - **An upstream SERVFAIL**: core's own query, never retried, tells a bogus name from an
   upstream failure. The zone may have broken since the name was last checked, so a SERVFAIL takes
-  an earlier result other than Bogus only for 10 minutes, not for `dnssec.dedupe_window`; a name
-  whose upstream keeps failing is checked at most once in that time.
+  an earlier Secure or Indeterminate result only for 10 minutes, not for `dnssec.dedupe_window`;
+  a name whose upstream keeps failing is checked at most once in that time.
 - **Vantage point** (#72). Chain and fallback queries go from core to the members of
   `dnssec.group`, a shared upstream group whose members are all DoT or DoH (by default the system
   `cloudflare` group), with DO=1 and CD=1 (the upstream returns data it judges bogus, for core to
