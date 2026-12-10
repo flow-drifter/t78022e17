@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use common::bundles::*;
 use common::{Core, start_core};
+use picket_core::compiler::keyset::SpillLimits;
 use picket_core::scheduler::HeavyJob;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -1702,8 +1703,11 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
     for force_spills in [false, true] {
         let c = core().await;
         if force_spills {
-            c.state.keys.set_test_limits(512, 512);
-            c.state.keys.set_ip_runs_limit(4);
+            c.state.keys.set_spill_limits(SpillLimits {
+                changed_bytes: 512,
+                ops_bytes: 512,
+                ip_runs: 4,
+            });
         }
         // Both passes have to make the same builds of m-edge in the same order: its head
         // records the chain of deltas that led to it, so a build more in one pass gives another
@@ -1770,7 +1774,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         save(&c, "m-ads", &ads1).await;
         save(&c, "m-aux", "||bf.example^$badfilter\n||shared.example^\n").await;
         // Disjoint IPv4/IPv6 ranges in a `plain` feed so `ipfold` yields > 4 runs and triggers
-        // `IpRunsStage` spilling when `set_ip_runs_limit(4)` is active.
+        // `IpRunsStage` spilling when `ip_runs` is 4.
         save(
             &c,
             "m-ips",

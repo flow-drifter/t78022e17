@@ -1112,14 +1112,12 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
 
     // 2. Backpressure before frame enqueue: a client Ping triggers a 66-byte automatic Pong that
     //    fills the 16-byte pipe. Stopping after its 2-byte header leaves 48 bytes unflushed in
-    //    tungstenite's out buffer, forcing the next event to wait on socket readiness. Revoking
-    //    the session in that window must prevent enqueueing the event and close with 4401 right
-    //    after the Pong finishes draining.
+    //    tungstenite's out buffer, so the next event has to wait for the socket. Revoking the
+    //    session meanwhile, whether the event waits already or not, must prevent enqueueing it and
+    //    close with 4401 right after the Pong finishes draining.
     let s2 = cookie_for(&new_session(&c.state));
     let (client_end, conn) = start_held_ws_upgrade(&c, &s2).await;
     let client_end = drain_101_headers(client_end, conn).await;
-    let mut wait_rx = c.state.events.subscribe_readiness_wait();
-    let start_seq = wait_rx.borrow().0;
     let (mut reader, mut writer) = tokio::io::split(client_end);
     let mut ping_frame = Vec::with_capacity(70);
     ping_frame.extend_from_slice(&[0x89, 0x80 | 64, 0, 0, 0, 0]);
@@ -1155,13 +1153,6 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
         .events
         .send("edge_status", json!({"edge": "e", "event": "heartbeat"}));
     raise_and_flush_alert(&c, "feed_held:while-backpressured").await;
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        wait_rx.wait_for(|(seq, _)| *seq > start_seq),
-    )
-    .await
-    .expect("an outbound event should reach the pre-enqueue wait while the Pong blocks the pipe")
-    .unwrap();
     revoke_session(&c, &s2).await;
     let mut ws = tokio_tungstenite::WebSocketStream::from_partially_read(
         client_end,

@@ -50,6 +50,7 @@ use crate::store::keys::{KeyRegistry, KeySetView, StoreRow};
 
 pub use files::Staged;
 use scratch::{Scratch, WorkDb};
+pub use work::SpillLimits;
 
 /// A key's compiled state in the head: where it is, its value, and the placement kept beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,21 +275,9 @@ impl Keys {
         Keys { reg, scratch }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_test_limits(reg: KeyRegistry, work_dir: &Path, changed: usize, ops: usize) -> Keys {
-        let scratch = Scratch::new_on(work_dir, reg.fs().clone(), reg.staging());
-        scratch.set_test_limits(changed, ops);
-        Keys { reg, scratch }
-    }
-
-    #[cfg(any(test, feature = "testkit"))]
-    pub fn set_test_limits(&self, changed: usize, ops: usize) {
-        self.scratch.set_test_limits(changed, ops);
-    }
-
-    #[cfg(any(test, feature = "testkit"))]
-    pub fn set_ip_runs_limit(&self, ip_runs: usize) {
-        self.scratch.set_ip_runs_limit(ip_runs);
+    /// Has the builds begun from now on spill past `limits`.
+    pub fn set_spill_limits(&self, limits: SpillLimits) {
+        self.scratch.set_spill_limits(limits);
     }
 
     pub fn registry(&self) -> &KeyRegistry {

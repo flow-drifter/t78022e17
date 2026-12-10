@@ -157,8 +157,6 @@ struct AuthCtx<'a, F> {
     shutdown: &'a tokio_util::sync::CancellationToken,
     limits: F,
     send_deadline: std::time::Duration,
-    #[cfg(feature = "testkit")]
-    events: Option<&'a crate::state::UiEvents>,
 }
 
 impl<'a, F> AuthCtx<'a, F> {
@@ -175,31 +173,8 @@ impl<'a, F> AuthCtx<'a, F> {
             shutdown,
             limits,
             send_deadline,
-            #[cfg(feature = "testkit")]
-            events: None,
         }
     }
-
-    #[cfg(feature = "testkit")]
-    fn with_events(mut self, events: &'a crate::state::UiEvents) -> Self {
-        self.events = Some(events);
-        self
-    }
-
-    fn note_readiness_wait(&self, kind: Option<&str>) {
-        #[cfg(feature = "testkit")]
-        if let (Some(events), Some(kind)) = (self.events, kind) {
-            events.note_readiness_wait(kind);
-        }
-        #[cfg(not(feature = "testkit"))]
-        let _ = kind;
-    }
-}
-
-/// An outbound WebSocket frame paired with its UI event kind (for test readiness observation).
-struct Outbound<'a> {
-    msg: Message,
-    kind: Option<&'a str>,
 }
 
 /// Tracks the periodic [`PING`] timer across readiness waits so a ping that comes due while
@@ -273,14 +248,12 @@ async fn wait_ready_to_enqueue<S, F>(
     ended: &mut tokio::sync::watch::Receiver<u64>,
     ping: &mut PingSchedule,
     mut deadline: Pin<&mut tokio::time::Sleep>,
-    wait_kind: Option<&str>,
 ) -> ReadyOutcome
 where
     S: Sink<Message> + Unpin,
     F: Fn() -> session::PolicySnapshot + Sync,
 {
     let mut flushed = false;
-    let mut notified_wait = false;
     loop {
         match key_status(ctx.sessions, key, &ctx.limits) {
             session::IfCurrent::Current(()) => {}
@@ -288,7 +261,7 @@ where
             session::IfCurrent::Inconclusive => return ReadyOutcome::Inconclusive,
         }
         let ready = futures_util::future::poll_fn(|cx| {
-            let poll = if !flushed {
+            if !flushed {
                 match Pin::new(&mut *socket).poll_flush(cx) {
                     std::task::Poll::Ready(Ok(())) => {
                         flushed = true;
@@ -298,12 +271,7 @@ where
                 }
             } else {
                 Pin::new(&mut *socket).poll_ready(cx)
-            };
-            if poll.is_pending() && !notified_wait {
-                notified_wait = true;
-                ctx.note_readiness_wait(wait_kind);
             }
-            poll
         });
         tokio::select! {
             biased;
@@ -412,7 +380,7 @@ async fn send_authorized_to<S, F>(
     key: &session::Key,
     ended: &mut tokio::sync::watch::Receiver<u64>,
     ping: &mut PingSchedule,
-    frame: Outbound<'_>,
+    frame: Message,
 ) -> SendOutcome
 where
     S: Sink<Message> + Unpin,
@@ -420,7 +388,7 @@ where
 {
     let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + ctx.send_deadline);
     tokio::pin!(deadline);
-    match wait_ready_to_enqueue(ctx, socket, key, ended, ping, deadline.as_mut(), frame.kind).await {
+    match wait_ready_to_enqueue(ctx, socket, key, ended, ping, deadline.as_mut()).await {
         ReadyOutcome::Ready => {}
         ReadyOutcome::SessionEnded => return SendOutcome::SessionEnded,
         ReadyOutcome::Inconclusive => return SendOutcome::Inconclusive,
@@ -432,7 +400,7 @@ where
     }
     match ctx
         .sessions
-        .if_current(key, &ctx.limits, || handoff.commit(frame.msg))
+        .if_current(key, &ctx.limits, || handoff.commit(frame))
     {
         session::IfCurrent::Current(()) => {}
         session::IfCurrent::Ended => return SendOutcome::SessionEnded,
@@ -490,8 +458,6 @@ async fn pump(
         || session::PolicySnapshot::from_settings(state.settings()),
         SEND_DEADLINE,
     );
-    #[cfg(feature = "testkit")]
-    let ctx = ctx.with_events(&state.events);
     pump_stream(&ctx, socket, key, rx).await;
 }
 
@@ -542,10 +508,7 @@ async fn pump_stream<S, E, F>(
                         &key,
                         &mut ended,
                         &mut ping,
-                        Outbound {
-                            msg: Message::Ping(Vec::new().into()),
-                            kind: None,
-                        },
+                        Message::Ping(Vec::new().into()),
                     )
                     .await
                     {
@@ -576,10 +539,7 @@ async fn pump_stream<S, E, F>(
                                     &key,
                                     &mut ended,
                                     &mut ping,
-                                    Outbound {
-                                        msg: Message::Text(text.into()),
-                                        kind: Some(&ev.kind),
-                                    },
+                                    Message::Text(text.into()),
                                 )
                                 .await
                                 {
@@ -599,10 +559,7 @@ async fn pump_stream<S, E, F>(
                                     &key,
                                     &mut ended,
                                     &mut ping,
-                                    Outbound {
-                                        msg: Message::Text(msg.into()),
-                                        kind: Some("lagged"),
-                                    },
+                                    Message::Text(msg.into()),
                                 )
                                 .await
                                 {
@@ -1980,10 +1937,7 @@ mod tests {
                 &key,
                 &mut ended,
                 &mut ping,
-                Outbound {
-                    msg: Message::Text("alert-1".into()),
-                    kind: Some("alert"),
-                },
+                Message::Text("alert-1".into()),
             )
             .await
         });
@@ -2028,10 +1982,7 @@ mod tests {
                 &key,
                 &mut ended,
                 &mut ping,
-                Outbound {
-                    msg: Message::Text("alert-2".into()),
-                    kind: Some("alert"),
-                },
+                Message::Text("alert-2".into()),
             )
             .await
         });
@@ -2071,10 +2022,7 @@ mod tests {
                 &auth.key,
                 &mut ended,
                 &mut ping,
-                Outbound {
-                    msg: Message::Text("alert-3".into()),
-                    kind: Some("alert"),
-                },
+                Message::Text("alert-3".into()),
             )
             .await,
             SendOutcome::SessionEnded
@@ -2115,10 +2063,7 @@ mod tests {
                 &auth.key,
                 &mut ended,
                 &mut ping,
-                Outbound {
-                    msg: Message::Text("alert-shortened-limits".into()),
-                    kind: Some("alert"),
-                },
+                Message::Text("alert-shortened-limits".into()),
             )
             .await,
             SendOutcome::SessionEnded
@@ -2152,10 +2097,7 @@ mod tests {
                 &auth.key,
                 &mut ended,
                 &mut ping,
-                Outbound {
-                    msg: Message::Text("alert-clock-expired".into()),
-                    kind: Some("alert"),
-                },
+                Message::Text("alert-clock-expired".into()),
             )
             .await,
             SendOutcome::SessionEnded
@@ -2210,10 +2152,7 @@ mod tests {
                 &key,
                 &mut ended,
                 &mut ping,
-                Outbound {
-                    msg: Message::Text("alert-4".into()),
-                    kind: Some("alert"),
-                },
+                Message::Text("alert-4".into()),
             )
             .await
         });
@@ -2477,7 +2416,6 @@ mod tests {
                 &mut ended,
                 &mut ping,
                 deadline.as_mut(),
-                Some("alert"),
             );
             tokio::pin!(wait);
             assert!(wait.as_mut().poll(&mut task_cx).is_pending());

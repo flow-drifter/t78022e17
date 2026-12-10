@@ -9,14 +9,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(any(test, feature = "testkit"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
-use super::work::{BuildWork, PREFIX};
+use super::work::{BuildWork, PREFIX, SpillLimits};
 use crate::store::fs::FsRef;
 
 /// The SQLite work tables still created lazily for `ipfold` and `tier`.
@@ -225,12 +223,7 @@ pub struct Scratch {
     fs: FsRef,
     reg_staging: PathBuf,
     open: Arc<Mutex<HashMap<String, Arc<BuildWork>>>>,
-    #[cfg(any(test, feature = "testkit"))]
-    changed_limit: Arc<AtomicUsize>,
-    #[cfg(any(test, feature = "testkit"))]
-    ops_limit: Arc<AtomicUsize>,
-    #[cfg(any(test, feature = "testkit"))]
-    ip_runs_limit: Arc<AtomicUsize>,
+    limits: Arc<Mutex<SpillLimits>>,
 }
 
 impl Scratch {
@@ -258,12 +251,7 @@ impl Scratch {
             fs,
             reg_staging,
             open: Arc::default(),
-            #[cfg(any(test, feature = "testkit"))]
-            changed_limit: Arc::new(AtomicUsize::new(0)),
-            #[cfg(any(test, feature = "testkit"))]
-            ops_limit: Arc::new(AtomicUsize::new(0)),
-            #[cfg(any(test, feature = "testkit"))]
-            ip_runs_limit: Arc::new(AtomicUsize::new(0)),
+            limits: Arc::default(),
         }
     }
 
@@ -274,15 +262,9 @@ impl Scratch {
         Self::new_on(dir, fs, dir.to_path_buf())
     }
 
-    #[cfg(any(test, feature = "testkit"))]
-    pub fn set_test_limits(&self, changed_limit: usize, ops_limit: usize) {
-        self.changed_limit.store(changed_limit, Ordering::Relaxed);
-        self.ops_limit.store(ops_limit, Ordering::Relaxed);
-    }
-
-    #[cfg(any(test, feature = "testkit"))]
-    pub fn set_ip_runs_limit(&self, ip_runs_limit: usize) {
-        self.ip_runs_limit.store(ip_runs_limit, Ordering::Relaxed);
+    /// Has the builds begun from now on spill past `limits`.
+    pub fn set_spill_limits(&self, limits: SpillLimits) {
+        *lock(&self.limits) = limits;
     }
 
     /// The file-backed build work of `bundle`'s build, created on first use.
@@ -291,48 +273,12 @@ impl Scratch {
         if let Some(w) = open.get(bundle) {
             return w.clone();
         }
-        #[cfg(any(test, feature = "testkit"))]
-        let w = {
-            let cl = self.changed_limit.load(Ordering::Relaxed);
-            let ol = self.ops_limit.load(Ordering::Relaxed);
-            let il = self.ip_runs_limit.load(Ordering::Relaxed);
-            if cl > 0 || ol > 0 || il > 0 {
-                Arc::new(BuildWork::with_limits(
-                    bundle,
-                    self.fs.clone(),
-                    self.reg_staging.clone(),
-                    self.dir.clone(),
-                    if cl > 0 {
-                        cl
-                    } else {
-                        super::work::DEFAULT_CHANGED_MEM_BYTES
-                    },
-                    if ol > 0 {
-                        ol
-                    } else {
-                        super::work::DEFAULT_OPS_MEM_BYTES
-                    },
-                    if il > 0 {
-                        il
-                    } else {
-                        super::work::DEFAULT_IP_RUNS_MEM_LIMIT
-                    },
-                ))
-            } else {
-                Arc::new(BuildWork::new(
-                    bundle,
-                    self.fs.clone(),
-                    self.reg_staging.clone(),
-                    self.dir.clone(),
-                ))
-            }
-        };
-        #[cfg(not(any(test, feature = "testkit")))]
         let w = Arc::new(BuildWork::new(
             bundle,
             self.fs.clone(),
             self.reg_staging.clone(),
             self.dir.clone(),
+            *lock(&self.limits),
         ));
         open.insert(bundle.to_string(), w.clone());
         w

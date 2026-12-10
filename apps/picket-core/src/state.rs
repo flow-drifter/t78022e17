@@ -37,10 +37,6 @@ pub struct UiEvents {
     /// The coalesced events waiting (`alert`, `feed_run`, `temp_allow`, `dnssec`,
     /// `dnssec_queued`, `lanca_served`), sent by `web::events::forward_coalesced`.
     coalesced: Arc<crate::web::events::Coalesced>,
-    /// Test-only signal bumped when a WebSocket pump parks in pre-enqueue readiness waiting for
-    /// an outbound event frame: `(seq, kind)`.
-    #[cfg(feature = "testkit")]
-    readiness_wait: Arc<tokio::sync::watch::Sender<(u64, String)>>,
 }
 
 impl Default for UiEvents {
@@ -57,26 +53,7 @@ impl UiEvents {
         Self {
             tx,
             coalesced: Arc::default(),
-            #[cfg(feature = "testkit")]
-            readiness_wait: Arc::new(tokio::sync::watch::channel((0, String::new())).0),
         }
-    }
-
-    /// Subscribes to pre-enqueue readiness wait notifications (`(seq, event_kind)`) from UI
-    /// WebSocket pumps (tests).
-    #[doc(hidden)]
-    #[cfg(feature = "testkit")]
-    pub fn subscribe_readiness_wait(&self) -> tokio::sync::watch::Receiver<(u64, String)> {
-        self.readiness_wait.subscribe()
-    }
-
-    #[cfg(feature = "testkit")]
-    pub(crate) fn note_readiness_wait(&self, kind: &str) {
-        self.readiness_wait.send_modify(|(seq, current)| {
-            *seq += 1;
-            current.clear();
-            current.push_str(kind);
-        });
     }
 
     /// Where coalesced events wait (`alert`, `feed_run`, `temp_allow`, `dnssec`, …:
