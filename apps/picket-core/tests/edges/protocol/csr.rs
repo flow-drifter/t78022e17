@@ -117,21 +117,38 @@ fn csr_body(listener: &str) -> Value {
     json!({"csr_pem": pem, "listener": listener})
 }
 
-/// `e`'s `POST /v1/csr` of a `body` still to come: core has pinned the request to its registration
-/// and waits for the body (it answered `100 Continue`, as it does once the handler reads it).
-async fn pinned_post(e: &FakeEdge, body: &[u8]) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
-    let headers = "Content-Type: application/json\r\nExpect: 100-continue\r\n";
-    let mut post = partial_post(e, "/v1/csr", headers, body, 0).await;
-    let r = response_within(&mut post, Duration::from_secs(10)).await;
+type Tls = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+/// `e`'s `POST /v1/csr` of a `body` still to come, on a connection of its own ([`pinned_on`]).
+async fn pinned_post(e: &FakeEdge, body: &[u8]) -> Tls {
+    pinned_on(connect_tls(e).await, body).await
+}
+
+/// A `POST /v1/csr` of a `body` still to come: core has pinned the request to its registration and
+/// waits for the body (it answered `100 Continue`, as it does once the handler reads it).
+async fn pinned_on(mut s: Tls, body: &[u8]) -> Tls {
+    use tokio::io::AsyncWriteExt;
+    let head = format!(
+        "POST /v1/csr HTTP/1.1\r\nHost: core\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.flush().await.unwrap();
+    let r = response_within(&mut s, Duration::from_secs(10)).await;
     assert!(r.starts_with("HTTP/1.1 100"), "{r:?}");
-    post
+    s
+}
+
+/// A connection core has admitted `e`'s key on (which reads core.db).
+async fn admitted_tls(e: &FakeEdge) -> Tls {
+    let mut s = connect_tls(e).await;
+    let r = exchange(&mut s, "GET", "/v1/csr", b"").await;
+    assert!(r.starts_with("HTTP/1.1 405"), "{r:?}");
+    s
 }
 
 /// Sends the `rest` of a POST's body and reads its response.
-async fn finish_post(
-    mut post: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
-    rest: &[u8],
-) -> String {
+async fn finish_post(mut post: Tls, rest: &[u8]) -> String {
     use tokio::io::AsyncWriteExt;
     post.write_all(rest).await.unwrap();
     post.flush().await.unwrap();
@@ -220,6 +237,16 @@ async fn ended(r: reqwest::Response) {
     assert_eq!(v["error"]["message"], "this key is no longer registered");
 }
 
+/// Waits until a CSR has been admitted: fewer than `left` of `edge`'s allowance remain. Well
+/// within the release deadline and [`hold_writer`]'s limit.
+async fn taken(csr: &picket_core::edge_api::api::CsrLimiter, edge: &str, incarnation: u64, left: u32) {
+    let taken = || async { csr.remaining(edge, incarnation) < left };
+    assert!(
+        common::wait::poll_within(Duration::from_secs(15), taken).await,
+        "the CSR is admitted"
+    );
+}
+
 /// The response to a CSR `e` sends for `listener`, its registration checked for the last time only
 /// after `change`: a write to core.db (queued when first polled, as [`as_commits`] is). The
 /// writer is held until the CSR has been admitted, `change` queued on it ahead of the CSR's
@@ -235,10 +262,7 @@ async fn csr_across<F: std::future::Future<Output = ()>>(
     let ie = incarnation(c, &e.id, &e.fingerprint);
     let left = csr.remaining(&e.id, ie);
     let admitted = async {
-        common::wait::poll("the CSR is admitted", || async {
-            csr.remaining(&e.id, ie) < left
-        })
-        .await;
+        taken(csr, &e.id, ie, left).await;
         go.send(()).unwrap();
     };
     // Polled in this order: the change is queued before the CSR is sent.
@@ -2182,8 +2206,7 @@ async fn a_release_kept_waiting_by_a_busy_writer_is_asked_to_retry_in_time_and_k
         }
         csr.set_release_within(Duration::from_secs(3));
         let asked = tokio::time::Instant::now();
-        let admitted = common::wait::poll("the CSR is admitted", || async { csr.remaining(&a.id, ia) == 0 });
-        let (r, ()) = tokio::join!(post_csr(&a), admitted);
+        let (r, ()) = tokio::join!(post_csr(&a), taken(csr, &a.id, ia, 1));
         retried_in_time(&r.unwrap(), asked);
         assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
         let_writer_go(&c, go, held).await;
@@ -2206,6 +2229,7 @@ async fn a_csr_dropped_while_its_release_waits_gives_the_last_allowance_back() {
     // #132: the edge gives up on a CSR whose release waits for the busy writer (its connection
     // closes before an answer): the request is dropped with its unit, which goes back to its
     // window, and the edge's retry gets its last certificate once the writer is free.
+    use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let a = FakeEdge::registered(&c, "edge-a").await;
@@ -2213,20 +2237,18 @@ async fn a_csr_dropped_while_its_release_waits_gives_the_last_allowance_back() {
     let ia = at_the_last_allowance(&c, &a).await;
     let (go, held) = hold_writer(&c).await;
     let body = csr_body("lan-dot").to_string().into_bytes();
-    let post = partial_post(
-        &a,
-        "/v1/csr",
-        "Content-Type: application/json\r\n",
-        &body,
-        body.len(),
-    )
-    .await;
-    common::wait::poll("the CSR is admitted", || async { csr.remaining(&a.id, ia) == 0 }).await;
+    let asked = tokio::time::Instant::now();
+    let headers = "Content-Type: application/json\r\n";
+    let post = partial_post(&a, "/v1/csr", headers, &body, body.len()).await;
+    taken(csr, &a.id, ia, 1).await;
     drop(post);
-    common::wait::poll("the dropped request gives its unit back", || async {
-        csr.remaining(&a.id, ia) != 0
-    })
-    .await;
+    let given_back = || async { csr.remaining(&a.id, ia) != 0 };
+    // Before the release deadline, which would give it back as well.
+    let cutoff = CSR_RELEASE_WITHIN - Duration::from_secs(5);
+    assert!(
+        common::wait::poll_within(cutoff.saturating_sub(asked.elapsed()), given_back).await,
+        "the dropped request gives its unit back"
+    );
     let_writer_go(&c, go, held).await;
     assert_eq!(csr.remaining(&a.id, ia), 1);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
@@ -2260,14 +2282,12 @@ async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_f
     managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let ia = at_the_last_allowance(&c, &a).await;
     let body = csr_body("lan-dot").to_string().into_bytes();
-    let mut s = connect_tls(&a).await;
-    let r = exchange(&mut s, "GET", "/v1/csr", b"").await;
-    assert!(r.starts_with("HTTP/1.1 405"), "admitted: {r:?}");
-    csr.set_release_within(Duration::from_secs(3));
-    let post = pinned_post(&a, &body).await;
+    let (mut s, post) = (admitted_tls(&a).await, admitted_tls(&a).await);
     // The writer held as well: the registry's retry would have it vouch for the key again.
     let (go, held) = hold_writer(&c).await;
     let readers = hold_readers(&c).await;
+    csr.set_release_within(Duration::from_secs(3));
+    let post = pinned_on(post, &body).await;
     hub.mark_registry_stale();
     let (arriving, with_its_body) = tokio::join!(
         exchange(&mut s, "POST", "/v1/csr", &body),
@@ -2299,6 +2319,8 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
     let ia = at_the_last_allowance(&c, &a).await;
     let (budget, stall) = (Duration::from_secs(5), Duration::from_secs(3));
     csr.set_release_within(budget);
+    let body = csr_body("lan-dot").to_string().into_bytes();
+    let mut s = admitted_tls(&a).await;
     let (go, held) = hold_writer(&c).await;
     let readers = hold_readers(&c).await;
     hub.mark_registry_stale();
@@ -2307,11 +2329,11 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
         tokio::time::sleep(stall).await;
         assert_eq!(csr.remaining(&a.id, ia), 1, "still at its pin check");
         drop(readers);
-        common::wait::poll("the CSR is admitted", || async { csr.remaining(&a.id, ia) == 0 }).await;
+        taken(csr, &a.id, ia, 1).await;
     };
-    let (r, ()) = tokio::join!(post_csr(&a), stalled);
+    let (r, ()) = tokio::join!(exchange(&mut s, "POST", "/v1/csr", &body), stalled);
     let took = asked.elapsed();
-    assert_eq!(r.unwrap().status(), 503);
+    asked_to_retry(&r);
     assert!(
         took < budget + stall,
         "counted from the handler's start: {took:?}"

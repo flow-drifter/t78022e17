@@ -283,7 +283,7 @@ async fn confirmed_install(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedRegistration {
     incarnation: Option<u64>,
-    arrived: tokio::time::Instant,
+    deadline: api::Deadline,
 }
 
 impl PinnedRegistration {
@@ -291,10 +291,10 @@ impl PinnedRegistration {
         self.incarnation
     }
 
-    /// When the request reached the pin check, before it could wait there: what must answer
-    /// within the edge's wait counts from here (a CSR's release, [`api::csr`]).
-    pub fn arrived(&self) -> tokio::time::Instant {
-        self.arrived
+    /// When a CSR must be answered by ([`api::csr`]), counted from when the request reached the pin
+    /// check, before it could wait there.
+    pub(crate) fn deadline(&self) -> api::Deadline {
+        self.deadline
     }
 }
 
@@ -314,9 +314,9 @@ async fn still_pinned(
     // Read first, before the check below can wait for the database: a registration that ends
     // while it waits (a re-creation with the same id and key included) is not the one the
     // request is bound to, and the wait counts against what must answer in time.
-    let arrived = tokio::time::Instant::now();
+    let deadline = api::Deadline::new(tokio::time::Instant::now(), &state.edges.csr);
     let registration = PinnedRegistration {
-        arrived,
+        deadline,
         incarnation: state
             .edges
             .hub
@@ -327,7 +327,7 @@ async fn still_pinned(
     // A CSR's pin check counts against its release budget ([`api::csr`]): one still waiting for
     // core.db by then can't tell, and the edge is asked to retry within its wait for an answer.
     let pin = if csr {
-        api::Deadline::new(arrived, &state.edges.csr)
+        deadline
             .within(pinned(&state, &peer, true))
             .await
             .unwrap_or_else(|| {

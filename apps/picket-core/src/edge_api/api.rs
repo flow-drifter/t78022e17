@@ -233,9 +233,9 @@ async fn release_check(
 }
 
 /// When a CSR must be answered by: [`CsrLimiter::release_within`] from its arrival
-/// ([`super::PinnedRegistration::arrived`], before its pin check), so the answer reaches the edge
+/// ([`super::PinnedRegistration::deadline`], before its pin check), so the answer reaches the edge
 /// within its wait for one. Every wait on the CSR's way ends by it ([`Deadline::within`]).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Deadline(tokio::time::Instant);
 
 impl Deadline {
@@ -700,7 +700,7 @@ pub async fn csr(
 ) -> Response {
     // Leave time to send a retry response within the edge's 30-second wait for one
     // ([`CSR_RELEASE_WITHIN`]), counted from the request's arrival, its pin check included.
-    let deadline = Deadline::new(pinned.arrived(), &state.edges.csr);
+    let deadline = pinned.deadline();
     // The registration this CSR is for: the one its request was pinned to, read before the pin
     // check could wait. Everything below needs it still to be the edge's, so a CSR begun under a
     // registration since deleted, replaced, or re-created with the same id and key gets nothing
