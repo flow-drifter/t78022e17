@@ -160,21 +160,6 @@ impl Recorded {
     }
 }
 
-/// Runs [`RELEASE_DOWNLOADS`] on `c` with core's download retention policy (benchmarks and tools).
-#[doc(hidden)]
-pub fn release_downloads(
-    c: &rusqlite::Connection,
-    blobs_cut: &str,
-    previous: u32,
-    limit: i64,
-) -> Result<usize> {
-    let recorded_json = serde_json::to_string(&Recorded::read(c)?.ids())?;
-    Ok(c.execute(
-        RELEASE_DOWNLOADS,
-        params![blobs_cut, recorded_json, previous, limit],
-    )?)
-}
-
 /// The tombstone id a deleted feed's runs move to (`#` is never in a feed id).
 pub fn tombstone(feed: &str, purge_run: i64) -> String {
     format!("{feed}#{purge_run}")

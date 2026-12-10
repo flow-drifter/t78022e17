@@ -137,36 +137,6 @@ pub fn init(opts: &InitOptions) -> Result<InitOutcome, ExitError> {
     init_with_hook(opts, &mut |_| Ok(()))
 }
 
-pub(crate) fn verify_held_lock(lock: &DataDirLock, dir: &Path) -> Result<(), ExitError> {
-    use std::os::unix::fs::MetadataExt;
-    let lock_md = lock
-        ._dir
-        .metadata()
-        .map_err(|e| fail(format!("cannot inspect lock handle: {e}")))?;
-    let dir_md = fs::metadata(dir).map_err(|e| fail(format!("cannot inspect {}: {e}", dir.display())))?;
-    if (lock_md.dev(), lock_md.ino()) != (dir_md.dev(), dir_md.ino()) {
-        return Err(fail(format!(
-            "held lock does not match data directory {}",
-            dir.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Creates an instance while the caller already holds [`DataDirLock`] on `opts.data_dir`.
-pub fn init_locked(opts: &InitOptions, lock: &DataDirLock) -> Result<InitOutcome, ExitError> {
-    init_inner(opts, Some(lock), &mut |_| Ok(()))
-}
-
-/// [`init`] with a hook called after each step; a hook error stops `init` there, as a crash
-/// would (nothing is cleaned up).
-pub fn init_with_hook(
-    opts: &InitOptions,
-    hook: &mut dyn FnMut(InitStep) -> Result<()>,
-) -> Result<InitOutcome, ExitError> {
-    init_inner(opts, None, hook)
-}
-
 fn validate_init_settings(opts: &InitOptions) -> Result<crate::settings::Settings, ExitError> {
     let mut settings = crate::settings::Settings::default();
     if let Some(p) = opts.web_port {
@@ -308,24 +278,17 @@ fn prepare_init_contents(dir: &Path) -> Result<PreparedInitDir, ExitError> {
     })
 }
 
-fn init_inner(
+/// [`init`] with a hook called after each step; a hook error stops `init` there, as a crash
+/// would (nothing is cleaned up).
+pub fn init_with_hook(
     opts: &InitOptions,
-    held_lock: Option<&DataDirLock>,
     hook: &mut dyn FnMut(InitStep) -> Result<()>,
 ) -> Result<InitOutcome, ExitError> {
     let dir = &opts.data_dir;
     // Arguments first, so a bad one changes nothing.
     let settings = validate_init_settings(opts)?;
-    let _owned_lock = match held_lock {
-        Some(lock) => {
-            verify_held_lock(lock, dir)?;
-            None
-        }
-        None => {
-            ensure_init_dir(dir)?;
-            Some(lock_data_dir(dir)?)
-        }
-    };
+    ensure_init_dir(dir)?;
+    let _lock = lock_data_dir(dir)?;
     let PreparedInitDir {
         interrupted,
         preplaced,

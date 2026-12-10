@@ -30,7 +30,6 @@ use crate::store::fs::{FileRead, FileWrite, FsRef};
 use crate::store::record::{self, Addr, Rec, Sect, feature, kind_code, kind_of, type_code, type_of};
 use crate::store::segment::{SeekCache, Segment};
 use crate::store::sort::{Sorted, Sorter, SorterMerge, temp_name};
-use crate::store::stats;
 use crate::store::view::{self, Merge};
 use crate::store::{self, StoreError};
 
@@ -1329,7 +1328,6 @@ impl EntrySource for SegEntries<'_> {
         with_raw: bool,
         f: &mut dyn FnMut(usize, Entry) -> ControlFlow<()>,
     ) -> Result<()> {
-        stats::inc_at_key_call();
         let kb = key.as_bytes();
         let hash = filter::key_hash(kb);
         let addr = view::key_address(kb).map(|first| (first, filter::key_hash(&first)));
@@ -1471,7 +1469,6 @@ impl EntrySource for SegEntries<'_> {
         hi: &str,
         limit: usize,
     ) -> Result<Vec<String>> {
-        stats::inc_keys_between_call();
         if limit == 0 || after >= hi {
             return Ok(Vec::new());
         }
@@ -1584,7 +1581,6 @@ impl EntrySource for SegEntries<'_> {
         cursor: Option<&OrderCursor>,
         limit: usize,
     ) -> Result<Page<OrderCursor>> {
-        stats::inc_order_page_call();
         let Some(v) = self.view(feed, run)? else {
             return Ok(empty());
         };
@@ -2432,7 +2428,6 @@ impl OrderedEntries {
         f: &mut dyn FnMut(usize, Entry) -> ControlFlow<()>,
     ) -> Result<()> {
         self.check_health()?;
-        stats::inc_at_key_call();
         let kb = key.as_bytes();
         let hash = filter::key_hash(kb);
         let addr = view::key_address(kb).map(|first| (first, filter::key_hash(&first)));
@@ -2735,7 +2730,6 @@ impl OrderedEntries {
         limit: usize,
     ) -> Result<Vec<String>> {
         self.check_health()?;
-        stats::inc_keys_between_call();
         if limit == 0 || after >= hi {
             return Ok(Vec::new());
         }

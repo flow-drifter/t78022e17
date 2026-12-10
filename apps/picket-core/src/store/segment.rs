@@ -40,7 +40,6 @@ use super::filter::{self, Filter};
 use super::fs::{self, FileRead, FileWrite, FsRef};
 use super::record::{self, Prev, Rec, RunRef, RunTable, Sect};
 use super::sort::{Sorter, SpoolWriter, temp_name};
-use super::stats;
 use super::{Result, StoreError, corrupt, io_lost, misuse};
 
 /// Default memory budget of [`Gate`]'s shared block & ID-chunk cache.
@@ -1284,18 +1283,15 @@ impl Segment {
             tag: u8::try_from(sect.index()).unwrap_or(0),
             idx: n,
         };
-        if let Some(g) = &self.gate {
-            if let Some(hit) = g.get_block(key) {
-                stats::inc_block_cache_hit();
-                self.touch_used();
-                return Ok(hit);
-            }
-            stats::inc_block_cache_miss();
+        if let Some(g) = &self.gate
+            && let Some(hit) = g.get_block(key)
+        {
+            self.touch_used();
+            return Ok(hit);
         }
         let mut out = Vec::new();
         let file = self.file()?;
         with_raw_scratch(|raw| read_unit(file.as_ref(), b.off, u64::from(b.len), raw, &mut out))?;
-        stats::inc_block_read();
         let mut r = Reader::new(&out);
         if usize::from(r.u8()?) != sect.index() || r.var()? != u64::from(b.records) || r.u8()? != b.features {
             return corrupt("block differs from the index");
@@ -1322,18 +1318,15 @@ impl Segment {
             tag: ID_CHUNK_TAG,
             idx: n,
         };
-        if let Some(g) = &self.gate {
-            if let Some(hit) = g.get_id_chunk(key) {
-                stats::inc_id_chunk_cache_hit();
-                self.touch_used();
-                return Ok(hit);
-            }
-            stats::inc_id_chunk_cache_miss();
+        if let Some(g) = &self.gate
+            && let Some(hit) = g.get_id_chunk(key)
+        {
+            self.touch_used();
+            return Ok(hit);
         }
         let mut part = Vec::new();
         let file = self.file()?;
         with_raw_scratch(|raw| read_part(file.as_ref(), c.off, u64::from(c.len), raw, &mut part))?;
-        stats::inc_id_chunk_read();
         let mut r = Reader::new(&part);
         let count = r.var_usize()?;
         if count > ID_CHUNK {
@@ -1574,7 +1567,6 @@ impl SeekCache {
             let slot = self.remove_at(i);
             if slot.through.as_slice() < target {
                 self.hits += 1;
-                stats::inc_seek_cache_hit();
                 *cursor = slot.cursor;
                 cursor.from_cache = true;
                 cursor.seek_forward(target)?;
@@ -1582,7 +1574,6 @@ impl SeekCache {
             }
         }
         self.misses += 1;
-        stats::inc_seek_cache_miss();
         cursor.from_cache = false;
         cursor.seek(target)?;
         Ok(())
@@ -1620,7 +1611,6 @@ impl SeekCache {
                 let evicted = self.slots.swap_remove(self.hand);
                 self.index.remove(&evicted.key);
                 self.bytes = self.bytes.saturating_sub(evicted.bytes);
-                stats::inc_seek_cache_eviction();
                 if self.slots.is_empty() {
                     self.hand = 0;
                 } else if self.hand < self.slots.len() {

@@ -33,7 +33,6 @@ use super::codec::{self, Reader, put_bytes, put_var};
 use super::filter::{self, Filter};
 use super::fs::{self, FileRead, FileWrite, FsRef};
 use super::sort::{SpoolWriter, temp_name};
-use super::stats;
 use super::{Result, StoreError, corrupt, misuse};
 
 const KV_RAW_SCRATCH_RETAIN_CAP: usize = 256 << 10;
@@ -785,11 +784,9 @@ impl KvFile {
                 let hit = c.remove(i);
                 let block = hit.1.clone();
                 c.push(hit);
-                stats::inc_kv_block_cache_hit();
                 return Ok(block);
             }
         }
-        stats::inc_kv_block_cache_miss();
         let Some(b) = self.index.get(n) else {
             return corrupt("block past the index");
         };
@@ -811,7 +808,6 @@ impl KvFile {
             }
             codec::unpack(&raw[4..], &mut payload)
         })?;
-        stats::inc_kv_block_read();
         let mut r = Reader::new(&payload);
         if r.u8()? != UNIT_BLOCK || r.var()? != u64::from(b.records) {
             return corrupt("block differs from the index");
@@ -888,11 +884,9 @@ impl KvFile {
         if self.meta.records == 0 {
             return Ok(None);
         }
-        stats::inc_filter_probe();
         if !self.filter()?.may_contain(hash) {
             return Ok(None);
         }
-        stats::inc_filter_hit();
         self.get_after_filter(key)
     }
 

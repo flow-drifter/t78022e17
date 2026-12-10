@@ -339,12 +339,6 @@ impl Keys {
         files::prepare(self, db, plan).await
     }
 
-    /// Synchronous [`Self::prepare`] on one connection, without a runtime (benchmarks and tools).
-    #[doc(hidden)]
-    pub fn prepare_sync(&self, c: &mut Connection, plan: CommitPlan) -> Result<Prepared> {
-        files::prepare_on(self, c, plan)
-    }
-
     /// A deleted bundle's key set goes: its row in `tx`, its view and files once `tx`
     /// committed ([`Retired::install`]).
     pub fn retire(&self, tx: &Transaction<'_>, bundle: &str) -> Result<Retired> {

@@ -644,7 +644,8 @@ pub async fn prepare(keys: &Keys, db: &crate::db::Db, plan: CommitPlan) -> Resul
         .context("writing a key set's files stopped")?
 }
 
-/// [`prepare`] on one connection, without the runtime (tests and tools).
+/// [`prepare`] on one connection, without the runtime.
+#[cfg(test)]
 pub(super) fn prepare_on(keys: &Keys, c: &mut Connection, plan: CommitPlan) -> Result<Prepared> {
     let (dir, seq, old) = numbers(c, &plan.bundle)?;
     write_commit(keys, plan, dir, seq, old.as_ref())

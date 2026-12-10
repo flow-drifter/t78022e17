@@ -694,20 +694,6 @@ fn remove_unnamed(files: Vec<PathBuf>) -> usize {
     removed
 }
 
-/// Synchronous [`sweep_unregistered`] for tools. Run at startup before any blob writer starts.
-#[doc(hidden)]
-pub fn sweep_unregistered_sync(c: &rusqlite::Connection, data_dir: &Path) -> Result<usize> {
-    let mut files = BlobFiles::new(&data_dir.join(BLOBS_DIR));
-    let mut removed = 0;
-    loop {
-        let batch = files.next_batch(SWEEP_BATCH);
-        if batch.is_empty() {
-            return Ok(removed);
-        }
-        removed += remove_unnamed(unnamed_files(c, batch)?);
-    }
-}
-
 /// Removes the store's files that no `blobs` row names (module docs: at start); how many. Only
 /// at start, before anything writes blobs: a writer puts a blob's file in place before the commit
 /// that registers it, and reuses a file already there.

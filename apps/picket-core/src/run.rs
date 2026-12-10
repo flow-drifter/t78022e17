@@ -144,7 +144,7 @@ impl Drop for Headless {
 }
 
 /// Opens a Core data directory and builds its state without starting background schedulers,
-/// periodic watches, or network listeners (used by [`start_with`] and headless benchmarks/tools).
+/// periodic watches, or network listeners ([`start_with`] starts them on top).
 pub async fn open_headless(
     data_dir: &Path,
     shutdown: CancellationToken,
@@ -154,19 +154,6 @@ pub async fn open_headless(
     // Before anything changes: another process (an older core still running, a CLI) may use
     // the directory.
     let dir_lock = instance::lock_data_dir(data_dir)?;
-    open_headless_locked(data_dir, shutdown, opts, dir_lock).await
-}
-
-/// Like [`open_headless`], taking ownership of a [`instance::DataDirLock`] the caller already
-/// holds on `data_dir` (e.g. continuously from [`instance::init_locked`]).
-pub async fn open_headless_locked(
-    data_dir: &Path,
-    shutdown: CancellationToken,
-    opts: StartOptions,
-    dir_lock: instance::DataDirLock,
-) -> Result<Headless, ExitError> {
-    instance::verify_held_lock(&dir_lock, data_dir)?;
-    instance::require_marker(data_dir)?;
     // An instance recovery installs, finishes or rolls back before anything opens a database
     // (decision record 0240).
     let at = crate::recovery::at_start(data_dir)?;

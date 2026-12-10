@@ -276,7 +276,6 @@ pub fn unpack(framed: &[u8], out: &mut Vec<u8>) -> Result<()> {
             if n > MAX_PART {
                 return corrupt("part declares an impossible length");
             }
-            super::stats::inc_block_inflate();
             let stream = &body[r.pos()..];
             INFLATER.with(|cell| match cell.try_borrow_mut() {
                 Ok(mut dec) => inflate_exact(&mut dec, stream, n, out),

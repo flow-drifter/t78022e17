@@ -660,10 +660,10 @@ async fn a_cancelled_core_releases_its_directory() {
     again.cancel();
 }
 
-/// #64: a headless state (benchmarks, tools) runs no heavy-lane worker to close the lane when
-/// it stops. Dropping it with a queued job that holds the state, as the stores' maintenance
-/// after a publish does, still releases the state and the directory's lock: the same process
-/// opens the directory again at once.
+/// #64: a headless state runs no heavy-lane worker to close the lane when it stops. Dropping
+/// it with a queued job that holds the state, as the stores' maintenance after a publish does,
+/// still releases the state and the directory's lock: the same process opens the directory
+/// again at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_headless_state_releases_its_directory() {
     use picket_core::scheduler::Priority;
