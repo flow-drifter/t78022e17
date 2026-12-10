@@ -333,18 +333,6 @@ impl Drop for ExportingEdge {
 /// Bytes an edge export keeps free for its truncation line.
 const TRUNCATED_ROOM: usize = 128;
 
-/// An edge export's text with the slot it holds ([`ExportingEdge`]).
-struct EdgeExportBody {
-    text: String,
-    _slot: ExportingEdge,
-}
-
-impl AsRef<[u8]> for EdgeExportBody {
-    fn as_ref(&self) -> &[u8] {
-        self.text.as_bytes()
-    }
-}
-
 /// How long an edge export may take in all: what it read by then is exported, marked.
 const EDGE_EXPORT_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long an edge export waits for the edge's slot (a viewer's read in flight) before a page.
@@ -481,11 +469,7 @@ pub async fn edge_export(
         text.push_str(line);
     }
     let file = format!("{name}-diagnostics-{edge}-{}.txt", now.strftime("%Y%m%dT%H%M%SZ"));
-    // The bytes hold the edge's export slot until the transport frees them, as core's export does.
-    let body = axum::body::Body::from(bytes::Bytes::from_owner(EdgeExportBody {
-        text,
-        _slot: exporting,
-    }));
+    let body = export_body(text, exporting, s.recovery.stream_idle());
     Ok((
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
@@ -537,22 +521,54 @@ impl Drop for Exporting {
     }
 }
 
-/// An export's text with the slot it holds ([`Exporting`]).
-struct ExportBody {
-    text: String,
-    _slot: Exporting,
-}
+/// Bytes an export sends at a time: each a copy, so a stalled response holds no more of the
+/// text than these once [`export_body`] has dropped it.
+const EXPORT_CHUNK: usize = 64 << 10;
 
-impl AsRef<[u8]> for ExportBody {
-    fn as_ref(&self) -> &[u8] {
-        self.text.as_bytes()
-    }
+/// An export's text as a response body, sent a chunk at a time while `slot` is held. When the
+/// client goes, or takes no chunk for `idle` (the download bound backups use), the text and the
+/// slot are dropped, and the response then fails rather than ending as if the file were whole.
+fn export_body<S: Send + 'static>(text: String, slot: S, idle: std::time::Duration) -> axum::body::Body {
+    let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(1);
+    let whole = std::sync::Arc::new(AtomicBool::new(false));
+    let sent = whole.clone();
+    tokio::spawn(async move {
+        let _slot = slot;
+        for chunk in text.as_bytes().chunks(EXPORT_CHUNK) {
+            let chunk = bytes::Bytes::copy_from_slice(chunk);
+            match tokio::time::timeout(idle, tx.send(chunk)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    tracing::warn!(idle_s = idle.as_secs(), "a diagnostics export's download stalled");
+                    return;
+                }
+            }
+        }
+        // Stored while `tx` still holds the channel open: the body reads it once the channel closes.
+        sent.store(true, Ordering::Release);
+    });
+    let chunks = futures_util::stream::unfold(Some(rx), move |rx| {
+        let whole = whole.clone();
+        async move {
+            let mut rx = rx?;
+            match rx.recv().await {
+                Some(c) => Some((Ok(c), Some(rx))),
+                None if whole.load(Ordering::Acquire) => None,
+                None => Some((Err(std::io::Error::other("the export's download stalled")), None)),
+            }
+        }
+    });
+    axum::body::Body::from_stream(chunks)
 }
 
 /// `GET diagnostics/core/export`: the lines a filter matches from the last 72 hours, oldest
 /// first, as a text file of at most 10 MiB (the newest lines, after a line saying older ones
 /// were left out).
-pub async fn core_export(ApiQuery(q): ApiQuery<DiagExportQuery>) -> ApiResult<Response> {
+pub async fn core_export(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<DiagExportQuery>,
+) -> ApiResult<Response> {
     let filter = filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?;
     let exporting = Exporting::start().ok_or_else(|| {
         ApiError::new(
@@ -564,12 +580,7 @@ pub async fn core_export(ApiQuery(q): ApiQuery<DiagExportQuery>) -> ApiResult<Re
     // The buffer dates its lines by the host clock, so the window does too.
     let now = crate::clock::host_now();
     let text = BUFFER.export(&filter, now, EXPORT_BYTES);
-    // The bytes hold the slot until the transport frees them, once sent or the connection gone:
-    // an export is in progress while its bytes are still held.
-    let body = axum::body::Body::from(bytes::Bytes::from_owner(ExportBody {
-        text,
-        _slot: exporting,
-    }));
+    let body = export_body(text, exporting, s.recovery.stream_idle());
     let name = format!("picket-core-diagnostics-{}.txt", now.strftime("%Y%m%dT%H%M%SZ"));
     Ok((
         [
