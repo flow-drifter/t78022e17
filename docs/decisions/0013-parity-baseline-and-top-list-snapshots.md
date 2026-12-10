@@ -42,7 +42,8 @@ rules). A corpus group checks it against the oracle.
   stale.
 - **Run the live comparison in ordinary CI.** Rejected: it needs network access to five upstreams
   and a Go toolchain. A green PR would then depend on upstream feeds. The recorded tables and the
-  corpus stay the CI gate.
+  corpus stay the CI gate. `.github/workflows/live-parity.yml` runs the live comparison daily
+  instead, on a fresh snapshot (added by #442; PARITY.md §8).
 - **A baseline file, snapshot manifests and an explicit live mode** (chosen).
 
 ## Decision

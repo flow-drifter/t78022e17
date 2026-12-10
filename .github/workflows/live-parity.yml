@@ -1,0 +1,118 @@
+name: live-parity
+# The live AdGuard parity comparison on the day's top lists (#442; decision 0013,
+# crates/picket-rules/PARITY.md §8). Pull requests check the recorded tables offline, so without
+# this run a list that starts using syntax Picket reads differently from AdGuard would go unnoticed
+# until the next manual run. A parity failure opens an issue, or comments on the open one.
+on:
+  schedule:
+    - cron: '11 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+# One group per trigger. Within a group a waiting run is replaced by a newer one, and only a
+# scheduled run reports its failure, so a manual dispatch must never be the run that replaces it.
+concurrency:
+  group: live-parity-${{ github.event_name }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  RUST_BACKTRACE: '1'
+jobs:
+  # Read-only: this job builds and runs the workspace's code on lists from the internet, so it
+  # gets no write authority. The report job below, which runs no repository code, holds the one
+  # write.
+  parity:
+    name: Live AdGuard parity
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      # `failure` when the comparison ran and failed; `skipped` when a step before it failed,
+      # fetching the lists and building included.
+      parity: ${{ steps.parity.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      # Saved by `ci.yml`; this job only reads it, for the crate downloads: the live run builds
+      # the release profile, which the cached test build isn't.
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: false
+
+      # The upstream hosts are outside our control: a short outage is retried here, and a longer
+      # one fails this step, which opens no issue. The manifest in the log names the bytes compared.
+      - name: Fetch a fresh top-list snapshot
+        id: fetch
+        timeout-minutes: 30
+        env:
+          PICKET_TOP_LISTS_DIR: ${{ runner.temp }}/top-lists
+        run: |
+          for attempt in 1 2 3; do
+            if sh tools/urlfilter-oracle/fetch-top-lists.sh; then
+              cat "$PICKET_TOP_LISTS_DIR/current/MANIFEST.tsv"
+              exit 0
+            fi
+            echo "Fetching the top lists failed (attempt $attempt of 3)" >&2
+            [ "$attempt" = 3 ] || sleep $((attempt * 60))
+          done
+          exit 1
+
+      # Its own step, so a failed build or module download reports as a run that never compared
+      # anything, not as a parity failure. The run below reuses the build.
+      - name: Build the oracle and the parity tests
+        run: sh tools/urlfilter-oracle/live-parity.sh build
+
+      - name: Run the live comparison
+        id: parity
+        env:
+          PICKET_TOP_LISTS_DIR: ${{ runner.temp }}/top-lists
+        run: sh tools/urlfilter-oracle/live-parity.sh
+
+  # A scheduled parity failure opens an issue, or comments on the one this workflow opened before.
+  # Its own job, so issue-write authority goes only to a step that runs no repository code, and
+  # only on the schedule: a manual run's failure is in front of whoever started it. A run that
+  # failed before the comparison (most often an upstream list host is down) only shows as failed.
+  report:
+    name: Report a scheduled parity failure
+    needs: parity
+    if: failure() && github.event_name == 'schedule' && needs.parity.outputs.parity == 'failure'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the parity issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="The daily live AdGuard parity run failed"
+          body="The live AdGuard parity comparison failed on the day's top lists: $RUN_URL (the failed step's log names the differences; the fetch step prints the snapshot's MANIFEST.tsv, for \`fetch-top-lists.sh reproduce\`)"
+          # Only an issue this workflow opened: another issue that happens to carry the same
+          # title is somebody's own, and the notice doesn't belong on it.
+          number=$(gh issue list --state open --author "app/github-actions" \
+            --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
