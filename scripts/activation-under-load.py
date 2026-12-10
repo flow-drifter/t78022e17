@@ -148,6 +148,8 @@ def main():
                 crashed |= any(codes)
                 rows += [(n, *r) for r in got]
                 print(f"round {n}: exit codes {codes}, {time.monotonic() - began:.0f} s", flush=True)
+            if not all(p.is_alive() for p in load):
+                sys.exit("a load process ended early: the load was less than recorded")
         finally:
             stop.set()
             recorder.join()
