@@ -18,8 +18,8 @@ use crate::fsx::{self, Dir, ReadError, Root, is_link_or_not_dir};
 use crate::hostinfo;
 use crate::lock::{self, LOCK_WAIT, LockError};
 use crate::platform::{
-    Layout, Platform, Purpose, Settings, SsdMount, UNIT_DIR, check_root_only, check_ssd_dir,
-    check_ssd_mount_point, load_settings, unmounted_ssd_mount_state,
+    Layout, Platform, Purpose, SSD_ID, Settings, SsdMount, UNIT_DIR, check_root_only, check_ssd_dir,
+    check_ssd_mount_point, load_settings, ssd_recorded_in, unmounted_ssd_mount_state,
 };
 use crate::release::BINARIES;
 use crate::snapshot;
@@ -54,7 +54,6 @@ pub struct InstallReport {
 const BINARY_MAX: u64 = 256 * 1024 * 1024;
 const ID_MAX: u64 = 256;
 pub const SSD_MARKER: &str = ".picket-ssd";
-pub const SSD_ID: &str = "ssd-id";
 
 /// Runs `install`.
 pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<InstallReport> {
@@ -184,8 +183,13 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         // install never writes it (edge-unifi.md §2 step 4); say who does.
         Ok(false) => rep.warnings.push(format!(
             "{} doesn't exist yet: run `picket-edge setup` as root to write it. Until then the \
-             units use the platform's data_dir and no ssd_dir; re-run install if you set either",
-            layout.edge_json
+             units use the platform's data_dir and {}. `picket-edge setup --ssd-dir` sets another \
+             SSD directory; re-run install if you set either",
+            layout.edge_json,
+            match platform {
+                Platform::Unifi => "the gateway's SSD if it has one",
+                Platform::Debian => "no SSD",
+            }
         )),
         Err(e) => rep
             .warnings
@@ -815,14 +819,14 @@ fn parse_id(bytes: &[u8]) -> Option<String> {
     .then(|| s.to_string())
 }
 
-/// Step 4's SSD part: only when `ssd_dir`'s resolved parent sits on a non-root mount point on
-/// another filesystem than `data_dir` (supporting direct children like `/volume/<uuid>/picket`,
-/// nested folders like `/volume/<uuid>/.srv/picket`, and symlinked parents like
-/// `/srv/picket -> /volume/<uuid>/.srv/picket`). Returns the [`SsdMount`] decision so Step 5
-/// renders `ReadWritePaths=-<mount>` from the same mount that was validated and prepared, falls
-/// back to the configured parent only when simply unmounted and safe, and omits `ReadWritePaths`
-/// whenever the target or containing mount is forbidden. Every problem is a warning; one bad entry
-/// doesn't stop the rest or the install.
+/// Step 4's SSD part: finds the drive, prepares `ssd_dir` on it and returns the [`SsdMount`]
+/// decision, so Step 5 renders `ReadWritePaths=-<mount>` from the same mount that was validated
+/// and prepared, falls back to the configured parent only when simply unmounted and safe, and
+/// omits `ReadWritePaths` whenever the target or containing mount is forbidden. Every problem is a
+/// warning; one bad entry doesn't stop the rest or the install.
+///
+/// Without an `ssd_dir` on UniFi, a gateway with no drive is no problem: unless an earlier install
+/// recorded one, it says nothing and the edge gets no SSD.
 fn ssd(
     root: &Root,
     sys: &dyn System,
@@ -834,126 +838,157 @@ fn ssd(
     let Some(ssd) = settings.ssd_dir.as_deref() else {
         return SsdMount::FallbackParent;
     };
-    if let Err(e) = sys.checkpoint("before_ssd") {
-        rep.warnings.push(format!("SSD: {e}"));
+    let drive = match find_drive(root, sys, layout, settings, ssd, data) {
+        Ok(d) => d,
+        Err(_) if settings.ssd_auto && !ssd_recorded_in(data) => return SsdMount::Forbidden,
+        Err((state, why)) => {
+            rep.warnings.push(format!("SSD: {why}"));
+            return state;
+        }
+    };
+    let prepared = prepare_ssd(sys, settings, ssd, &drive, data, rep);
+    // Without a recorded id, `units` and the edge use no drive they weren't told of.
+    if settings.ssd_auto && !ssd_recorded_in(data) {
         return SsdMount::Forbidden;
     }
+    prepared
+}
+
+/// The drive `ssd_dir` goes on.
+struct Drive {
+    /// `ssd_dir`'s resolved parent, held open.
+    parent: Dir,
+    mount: hostinfo::Mount,
+}
+
+/// Finds the drive: `ssd_dir`'s resolved parent must sit on a non-root mount point on another
+/// filesystem than `data_dir` (supporting direct children like `/volume/<uuid>/picket`, nested
+/// folders like `/volume/<uuid>/.srv/picket`, and symlinked parents like
+/// `/srv/picket -> /volume/<uuid>/.srv/picket`), and pass the stricter rules of
+/// [`hostinfo::auto_ssd_mount_usable`] if `edge.json` doesn't name it. Changes nothing. An error
+/// says what the units get and why.
+fn find_drive(
+    root: &Root,
+    sys: &dyn System,
+    layout: &Layout,
+    settings: &Settings,
+    ssd: &str,
+    data: &Dir,
+) -> std::result::Result<Drive, (SsdMount, String)> {
+    let refused = |why: String| (SsdMount::Forbidden, why);
+    let advice = if settings.ssd_auto {
+        "Check the SSD mount point with findmnt. Re-run install once the SSD is mounted, or run \
+         `picket-edge setup --ssd-dir none` if this gateway has none any more."
+    } else {
+        "Check the SSD mount point with findmnt. If it moved, update ssd_dir in edge.json \
+         (`picket-edge setup --ssd-dir`). Re-run install once the configured parent is mounted on \
+         the SSD."
+    };
+    sys.checkpoint("before_ssd").map_err(|e| refused(e.to_string()))?;
     let path = Path::new(ssd);
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return SsdMount::Forbidden;
+        return Err(refused(format!("{ssd} has no parent")));
     };
-    let name_s = name.to_string_lossy();
     let resolved_data = fsx::resolve_dir(root, Path::new(&settings.data_dir))
         .ok()
         .map(|d| d.logical().to_string_lossy().into_owned())
         .unwrap_or_else(|| settings.data_dir.clone());
-    let parent_dir = match fsx::resolve_dir(root, parent) {
-        Ok(d) => d,
-        Err(e) => {
-            rep.warnings.push(format!(
-                "SSD: can't resolve {}: {e}; not preparing {ssd}. Check the SSD mount point with findmnt. If it moved, update ssd_dir in edge.json. Re-run install once the SSD is mounted.",
-                parent.display()
-            ));
-            return if e.kind() == std::io::ErrorKind::NotFound {
-                unmounted_ssd_mount_state(root, layout, ssd, &settings.data_dir, &resolved_data)
-            } else {
-                SsdMount::Forbidden
-            };
-        }
-    };
-    if let Err(e) = sys.checkpoint("ssd_parent_opened") {
-        rep.warnings.push(format!("SSD: {e}"));
-        return SsdMount::Forbidden;
-    }
+    let unmounted = || unmounted_ssd_mount_state(root, layout, ssd, &settings.data_dir, &resolved_data);
+    let parent_dir = fsx::resolve_dir(root, parent).map_err(|e| {
+        let state = if e.kind() == std::io::ErrorKind::NotFound {
+            unmounted()
+        } else {
+            SsdMount::Forbidden
+        };
+        let parent = parent.display();
+        (
+            state,
+            format!("can't resolve {parent}: {e}; not preparing {ssd}. {advice}"),
+        )
+    })?;
+    sys.checkpoint("ssd_parent_opened")
+        .map_err(|e| refused(e.to_string()))?;
     let resolved_parent_s = parent_dir.logical().to_string_lossy().into_owned();
     let resolved_ssd = parent_dir.logical().join(name);
     let resolved_ssd_s = resolved_ssd.to_string_lossy();
-    if let Err(e) = check_ssd_dir(layout, &resolved_ssd_s, &settings.data_dir) {
-        rep.warnings.push(format!(
-            "SSD: {ssd} resolves to {resolved_ssd_s} ({e}); not preparing {ssd}."
-        ));
-        return SsdMount::Forbidden;
+    for data_dir in [&settings.data_dir, &resolved_data] {
+        check_ssd_dir(layout, &resolved_ssd_s, data_dir).map_err(|e| {
+            refused(format!(
+                "{ssd} resolves to {resolved_ssd_s} ({e}); not preparing {ssd}."
+            ))
+        })?;
     }
-    if resolved_data != settings.data_dir
-        && let Err(e) = check_ssd_dir(layout, &resolved_ssd_s, &resolved_data)
-    {
-        rep.warnings.push(format!(
-            "SSD: {ssd} resolves to {resolved_ssd_s} ({e}); not preparing {ssd}."
-        ));
-        return SsdMount::Forbidden;
-    }
-    let mounts = match sys.mountinfo() {
-        Ok(t) => hostinfo::parse_mountinfo(&t),
-        Err(e) => {
-            rep.warnings.push(format!("SSD: can't read the mount table: {e}"));
-            return SsdMount::Forbidden;
-        }
+    let mounts = sys
+        .mountinfo()
+        .map(|t| hostinfo::parse_mountinfo(&t))
+        .map_err(|e| refused(format!("can't read the mount table: {e}")))?;
+    let usable = if settings.ssd_auto {
+        hostinfo::auto_ssd_mount_usable(&mounts, &resolved_parent_s, &resolved_data)
+    } else {
+        hostinfo::ssd_mount_usable(&mounts, &resolved_parent_s, &resolved_data)
     };
-    let ssd_mount = match hostinfo::ssd_mount_usable(&mounts, &resolved_parent_s, &resolved_data) {
-        Ok(m) => m,
-        Err(why) => {
-            rep.warnings.push(format!(
-                "SSD: {why}; not preparing {ssd}. Check the SSD mount point with findmnt. If it moved, update ssd_dir in edge.json. Re-run install once the configured parent is mounted on the SSD."
-            ));
-            return match why {
-                hostinfo::SsdMountError::Unmounted(_) => {
-                    unmounted_ssd_mount_state(root, layout, ssd, &settings.data_dir, &resolved_data)
-                }
-                hostinfo::SsdMountError::UnsupportedFilesystem(_)
-                | hostinfo::SsdMountError::SameFilesystem(_) => SsdMount::Forbidden,
-            };
-        }
-    };
-    if let Err(e) = check_ssd_mount_point(layout, &ssd_mount.mount_point, &settings.data_dir, &resolved_data)
-    {
-        rep.warnings.push(format!(
-            "SSD: mount point {} for {ssd} is not safe for ReadWritePaths ({e}); not preparing {ssd}.",
-            ssd_mount.mount_point
-        ));
-        return SsdMount::Forbidden;
-    }
-    let parent_meta = match parent_dir.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            rep.warnings
-                .push(format!("SSD: can't stat {resolved_parent_s}: {e}"));
-            return SsdMount::Forbidden;
-        }
-    };
+    let mount = usable.map_err(|why| {
+        let state = match why {
+            hostinfo::SsdMountError::Unmounted(_) => unmounted(),
+            hostinfo::SsdMountError::UnsupportedFilesystem(_)
+            | hostinfo::SsdMountError::SameFilesystem(_)
+            | hostinfo::SsdMountError::NotAutomatic(_) => SsdMount::Forbidden,
+        };
+        (state, format!("{why}; not preparing {ssd}. {advice}"))
+    })?;
+    check_ssd_mount_point(layout, &mount.mount_point, &settings.data_dir, &resolved_data).map_err(|e| {
+        refused(format!(
+            "mount point {} for {ssd} is not safe for ReadWritePaths ({e}); not preparing {ssd}.",
+            mount.mount_point
+        ))
+    })?;
+    let parent_meta = parent_dir
+        .metadata()
+        .map_err(|e| refused(format!("can't stat {resolved_parent_s}: {e}")))?;
     let parent_mnt = sys.mount_id(parent_dir.file(), &parent_meta, parent_dir.logical());
-    if parent_mnt != Some(ssd_mount.id) {
-        rep.warnings.push(format!(
-            "SSD: {resolved_parent_s} is on mount {} instead of {} (id {}); not preparing {ssd}.",
+    if parent_mnt != Some(mount.id) {
+        return Err(refused(format!(
+            "{resolved_parent_s} is on mount {} instead of {} (id {}); not preparing {ssd}.",
             parent_mnt.map_or_else(|| "unknown".into(), |id| id.to_string()),
-            ssd_mount.mount_point,
-            ssd_mount.id,
-        ));
-        return SsdMount::Forbidden;
+            mount.mount_point,
+            mount.id,
+        )));
     }
-    let data_meta = match data.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            rep.warnings
-                .push(format!("SSD: can't stat {}: {e}", settings.data_dir));
-            return SsdMount::Forbidden;
-        }
-    };
+    let data_meta = data
+        .metadata()
+        .map_err(|e| refused(format!("can't stat {}: {e}", settings.data_dir)))?;
     if let Some(data_mnt) = sys.mount_id(data.file(), &data_meta, data.logical())
-        && (data_mnt == ssd_mount.id
-            || hostinfo::mount_by_id(&mounts, data_mnt).is_some_and(|dm| dm.dev == ssd_mount.dev))
+        && (data_mnt == mount.id
+            || hostinfo::mount_by_id(&mounts, data_mnt).is_some_and(|dm| dm.dev == mount.dev))
     {
-        rep.warnings.push(format!(
-            "SSD: {resolved_parent_s} is on the same filesystem as {} ({}); not preparing {ssd}.",
-            settings.data_dir, ssd_mount.dev,
-        ));
-        return SsdMount::Forbidden;
+        return Err(refused(format!(
+            "{resolved_parent_s} is on the same filesystem as {} ({}); not preparing {ssd}.",
+            settings.data_dir, mount.dev,
+        )));
     }
-    if let Err(e) = sys.checkpoint("ssd_parent_validated") {
-        rep.warnings.push(format!("SSD: {e}"));
+    sys.checkpoint("ssd_parent_validated")
+        .map_err(|e| refused(e.to_string()))?;
+    Ok(Drive {
+        mount: mount.clone(),
+        parent: parent_dir,
+    })
+}
+
+/// Makes `ssd_dir` and its folders on the drive, then the id and the marker.
+fn prepare_ssd(
+    sys: &dyn System,
+    settings: &Settings,
+    ssd: &str,
+    drive: &Drive,
+    data: &Dir,
+    rep: &mut InstallReport,
+) -> SsdMount {
+    let ssd_mount = &drive.mount;
+    let Some(name) = Path::new(ssd).file_name() else {
         return SsdMount::Forbidden;
-    }
+    };
     let picket = (PICKET_UID, PICKET_GID);
-    let ssd_dir = match ensure_own_dir(&parent_dir, sys, &name_s, picket, 0o750) {
+    let ssd_dir = match ensure_own_dir(&drive.parent, sys, &name.to_string_lossy(), picket, 0o750) {
         Ok((d, created)) => {
             if created {
                 rep.actions.push(format!("created {ssd}"));

@@ -2607,6 +2607,7 @@ dependencies = [
  "picket-bundle",
  "picket-edge",
  "picket-edge-helper",
+ "picket-edge-update",
  "picket-lookup",
  "picket-lookup-dns",
  "picket-lookup-http-json",

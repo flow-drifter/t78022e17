@@ -1380,3 +1380,275 @@ fn an_existing_logs_dir_the_edge_would_refuse_is_warned_about() {
         assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
     }
 }
+
+/// The SSD `install` finds on UniFi without an `ssd_dir`.
+mod auto_ssd {
+    use super::*;
+    use crate::platform::{Purpose, SsdMount, load_settings};
+
+    const VOL: &str = "/volume/01234567-89ab-cdef-0123-456789abcdef";
+    const ID: &str = "/data/picket/var/ssd-id";
+    const NO_DRIVE: &str = "\
+22 1 179:2 / / rw - ext4 /dev/root rw
+30 22 179:5 / /data rw - ext4 /dev/mmcblk0p5 rw
+";
+
+    fn mounted(vol: &str, fstype: &str, source: &str) -> String {
+        format!("{NO_DRIVE}40 22 259:1 / {vol} rw - {fstype} {source} rw\n")
+    }
+
+    /// A gateway with `/srv -> <vol>/.srv/` and this mount table.
+    fn world(vol: &str, mountinfo: &str) -> World {
+        let w = World::new(Platform::Unifi);
+        link_srv(&w, vol, mountinfo);
+        w
+    }
+
+    fn link_srv(w: &World, vol: &str, mountinfo: &str) {
+        std::fs::create_dir_all(w.real(format!("{vol}/.srv"))).unwrap();
+        if w.exists("/srv") {
+            std::fs::remove_file(w.real("/srv")).unwrap();
+        }
+        std::os::unix::fs::symlink(format!("{vol}/.srv/"), w.real("/srv")).unwrap();
+        w.sys.st.borrow_mut().mountinfo = mountinfo.into();
+    }
+
+    /// The SSD's `ReadWritePaths` in the installed unit, which `units` must print too.
+    fn granted(w: &World) -> Option<String> {
+        let unit = w.unit_text(EDGE).unwrap();
+        assert_eq!(w.units()[EDGE], unit, "units renders what install wrote");
+        unit.lines()
+            .find_map(|l| l.strip_prefix("ReadWritePaths=-"))
+            .map(str::to_owned)
+    }
+
+    /// No SSD and nothing said about one.
+    fn assert_no_ssd(w: &World, what: &str) {
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(
+            !rep.warnings.iter().any(|x| x.contains("SSD:")),
+            "{what}: {:?}",
+            rep.warnings
+        );
+        assert!(!w.exists(ID), "{what}");
+        assert!(!w.exists(format!("{VOL}/.srv/picket")), "{what}");
+        assert!(!w.exists("/srv/picket"), "{what}");
+        assert_eq!(granted(w), None, "{what}");
+    }
+
+    #[test]
+    fn a_fresh_install_without_edge_json_finds_the_drive() {
+        let w = world(VOL, &mounted(VOL, "ext4", "/dev/md3"));
+        std::fs::remove_file(w.real("/data/picket/etc/edge.json")).unwrap();
+        let rep = w.install("1.4.0", false).unwrap();
+        let [warning] = rep.warnings.as_slice() else {
+            panic!("{:?}", rep.warnings);
+        };
+        assert!(
+            warning.contains("the gateway's SSD if it has one") && warning.contains("--ssd-dir"),
+            "{warning}"
+        );
+        let id = std::fs::read_to_string(w.real(ID)).unwrap();
+        let marker = w.real(format!("{VOL}/.srv/picket/.picket-ssd"));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), id);
+        for sub in ["bundles", "spool", "verdicts", "logs"] {
+            assert!(w.exists(format!("{VOL}/.srv/picket/{sub}")), "{sub}");
+        }
+        assert_eq!(granted(&w).as_deref(), Some(VOL));
+
+        w.sys.clear_calls();
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(rep.actions.is_empty(), "{:?}", rep.actions);
+        assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
+    }
+
+    #[test]
+    fn a_gateway_without_a_usable_drive_is_quiet() {
+        assert_no_ssd(&World::new(Platform::Unifi), "/srv missing");
+
+        let w = world(VOL, NO_DRIVE);
+        std::fs::remove_dir_all(w.real("/volume")).unwrap();
+        assert_no_ssd(&w, "dangling /srv");
+
+        assert_no_ssd(&world(VOL, NO_DRIVE), "/srv on /");
+
+        for (fstype, source) in [
+            ("ext4", "/dev/mmcblk0p9"),
+            ("ext4", "/dev/mtdblock3"),
+            ("ext4", "/dev/loop0"),
+            ("ext4", "/dev/zram0"),
+            ("nfs4", "192.0.2.10:/export"),
+            ("tmpfs", "tmpfs"),
+        ] {
+            assert_no_ssd(&world(VOL, &mounted(VOL, fstype, source)), source);
+        }
+
+        // A drive UniFi OS doesn't keep /srv on: `ssd_dir` can still name it.
+        for vol in ["/mnt/usb", "/volume/usb"] {
+            let w = world(vol, &mounted(vol, "ext4", "/dev/sda1"));
+            assert_no_ssd(&w, vol);
+            assert!(!w.exists(format!("{vol}/.srv/picket")), "{vol}");
+        }
+
+        // Debian finds nothing on its own.
+        let w = World::new(Platform::Debian);
+        link_srv(&w, VOL, &mounted(VOL, "ext4", "/dev/md3"));
+        w.install("1.4.0", false).unwrap();
+        assert!(!w.exists(format!("{VOL}/.srv/picket")));
+        assert!(!w.exists("/var/lib/picket/ssd-id"));
+        assert_eq!(granted(&w), None);
+    }
+
+    /// Only `install` picks up a drive: `units`, which an automatic update runs, doesn't.
+    #[test]
+    fn a_drive_added_later_waits_for_install() {
+        let w = World::new(Platform::Unifi);
+        w.install("1.4.0", false).unwrap();
+        link_srv(&w, VOL, &mounted(VOL, "ext4", "/dev/md3"));
+        w.sys.st.borrow_mut().fail_mountinfo = true;
+        assert_eq!(granted(&w), None, "units doesn't look for a drive");
+        w.sys.st.borrow_mut().fail_mountinfo = false;
+        assert_eq!(granted(&w), None);
+
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert!(w.exists(ID));
+        assert_eq!(granted(&w).as_deref(), Some(VOL));
+        assert!(
+            rep.actions.contains(&format!("restarted {EDGE}")),
+            "{:?}",
+            rep.actions
+        );
+    }
+
+    /// A recorded drive that is gone is warned about. `/srv` stays granted only where the drive may
+    /// come back.
+    #[test]
+    fn a_recorded_drive_that_is_missing_is_warned_about() {
+        let drive = mounted(VOL, "ext4", "/dev/md3");
+        for (what, mountinfo, want) in [
+            ("unmounted", NO_DRIVE.to_string(), Some("/srv")),
+            ("missing", NO_DRIVE.to_string(), Some("/srv")),
+            ("dangling", NO_DRIVE.to_string(), Some("/srv")),
+            ("overlap", drive.clone(), None),
+            ("same filesystem", drive.clone(), None),
+            ("unsupported", mounted(VOL, "tmpfs", "tmpfs"), None),
+            ("flash", mounted(VOL, "ext4", "/dev/mmcblk0p9"), None),
+            ("another mount", mounted("/volume", "ext4", "/dev/md3"), None),
+        ] {
+            let w = world(VOL, &drive);
+            w.install("1.4.0", false).unwrap();
+            let id = std::fs::read_to_string(w.real(ID)).unwrap();
+            w.sys.st.borrow_mut().mountinfo = mountinfo;
+            let srv = w.real("/srv");
+            match what {
+                "missing" => std::fs::remove_file(&srv).unwrap(),
+                "dangling" => std::fs::remove_dir_all(w.real("/volume")).unwrap(),
+                "overlap" | "same filesystem" => {
+                    let to = if what == "overlap" {
+                        "/data/picket/helper"
+                    } else {
+                        "/data/other"
+                    };
+                    std::fs::create_dir_all(w.real(to)).unwrap();
+                    std::fs::remove_file(&srv).unwrap();
+                    std::os::unix::fs::symlink(to, &srv).unwrap();
+                }
+                _ => {}
+            }
+            let rep = w.install("1.4.0", false).unwrap();
+            let [warning] = rep.warnings.as_slice() else {
+                panic!("{what}: {:?}", rep.warnings);
+            };
+            assert!(warning.contains("SSD:"), "{what}: {warning}");
+            assert_eq!(granted(&w).as_deref(), want, "{what}");
+            assert_eq!(std::fs::read_to_string(w.real(ID)).unwrap(), id, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_replaced_drive_gets_the_same_id_unless_it_is_another_gateways() {
+        const NEW: &str = "/volume/fedcba98-7654-3210-fedc-ba9876543210";
+        let w = world(VOL, &mounted(VOL, "ext4", "/dev/md3"));
+        w.install("1.4.0", false).unwrap();
+        let id = std::fs::read_to_string(w.real(ID)).unwrap();
+        link_srv(&w, NEW, &mounted(NEW, "ext4", "/dev/md3"));
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert_eq!(granted(&w).as_deref(), Some(NEW));
+        let marker = w.real(format!("{NEW}/.srv/picket/.picket-ssd"));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), id);
+
+        let foreign = "0123456789abcdef0123456789abcdef\n";
+        std::fs::write(&marker, foreign).unwrap();
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(
+            rep.warnings.iter().any(|x| x.contains("another id")),
+            "{:?}",
+            rep.warnings
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), foreign);
+    }
+
+    /// Any entry at `ssd-id` counts as a recorded drive, so a damaged one doesn't hide it.
+    #[test]
+    fn a_damaged_id_still_counts_as_recorded() {
+        let w = world(VOL, &mounted(VOL, "ext4", "/dev/md3"));
+        w.install("1.4.0", false).unwrap();
+        std::fs::remove_file(w.real(ID)).unwrap();
+        std::os::unix::fs::symlink("/nowhere", w.real(ID)).unwrap();
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(
+            rep.warnings.iter().any(|x| x.contains("ssd-id")),
+            "{:?}",
+            rep.warnings
+        );
+        assert_eq!(granted(&w).as_deref(), Some(VOL));
+    }
+
+    /// A folder there that isn't picket's is warned about, and nothing is recorded, so `units`
+    /// agrees with `install`.
+    #[test]
+    fn someone_elses_folder_is_left_alone_and_not_recorded() {
+        let w = world(VOL, &mounted(VOL, "ext4", "/dev/md3"));
+        std::fs::create_dir(w.real(format!("{VOL}/.srv/picket"))).unwrap();
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(
+            rep.warnings.iter().any(|x| x.contains("owned by uid 0")),
+            "{:?}",
+            rep.warnings
+        );
+        assert!(!w.exists(ID));
+        assert_eq!(granted(&w), None);
+    }
+
+    #[test]
+    fn none_turns_it_off_and_a_path_overrides_it() {
+        let w = world(VOL, &mounted(VOL, "ext4", "/dev/md3"));
+        w.install("1.4.0", false).unwrap();
+        assert_eq!(granted(&w).as_deref(), Some(VOL));
+
+        w.write_edge_json(Some("none"));
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert!(w.exists(ID));
+        assert_eq!(granted(&w), None);
+
+        w.write_edge_json(Some(&format!("{VOL}/user/picket")));
+        std::fs::create_dir(w.real(format!("{VOL}/user"))).unwrap();
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert!(w.exists(format!("{VOL}/user/picket/.picket-ssd")));
+        assert_eq!(granted(&w).as_deref(), Some(VOL));
+    }
+
+    /// An update renders no units itself, so it neither looks for `ssd-id` nor reads the mounts.
+    #[test]
+    fn an_update_ignores_the_drive() {
+        let w = world(VOL, &mounted(VOL, "ext4", "/dev/md3"));
+        w.install("1.4.0", false).unwrap();
+        w.sys.st.borrow_mut().fail_mountinfo = true;
+        let s = load_settings(&w.root, &w.layout, &w.sys, Purpose::Update).unwrap();
+        assert_eq!((s.ssd_dir, s.ssd_mount), (None, SsdMount::FallbackParent));
+    }
+}

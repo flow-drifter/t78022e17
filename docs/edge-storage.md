@@ -1,16 +1,54 @@
 # Edge storage: SSD and eMMC
 
 On a UniFi gateway, `data_dir` (default `/data/picket/var`) is on the gateway's eMMC, which UniFi
-OS shares and which wears with every write. An edge configured with `ssd_dir` writes its bulky,
-frequent data to the SSD instead, while the SSD passes its checks: the mount, the marker
-`<ssd_dir>/.picket-ssd`, writability and free space. When the SSD doesn't pass, the edge falls
-back to `data_dir` (or memory) and reports why.
+OS shares and which wears with every write. An edge with an SSD writes its bulky, frequent data
+there instead, under `<ssd_dir>` ([below](#choosing-the-ssd)), while the SSD passes its checks: the
+mount, the marker `<ssd_dir>/.picket-ssd`, writability and free space. When the SSD doesn't pass,
+the edge falls back to `data_dir` (or memory) and reports why.
 
 | What | On the SSD while it passes | Otherwise |
 |---|---|---|
 | Bundle files, verdict sets | `<ssd_dir>/bundles`, `<ssd_dir>/verdicts` | memory, or the `data_dir` copy |
 | Log spool | `<ssd_dir>/spool` | `<data_dir>/spool` |
 | Diagnostics | `<ssd_dir>/logs/edge.log` | stderr: the system journal (the eMMC) |
+
+## Choosing the SSD
+
+`ssd_dir` in `edge.json` has three states. `picket-edge setup --ssd-dir` sets them:
+
+| `--ssd-dir` | `ssd_dir` | The edge uses |
+|---|---|---|
+| `auto` | absent or `null` | UniFi: `/srv/picket`, once `install` has found a drive. Debian: no SSD |
+| `none` | `"none"` | no SSD, even on UniFi with a drive |
+| a path | the path | that folder, on UniFi or Debian |
+
+UniFi OS mounts its drive at `/volume/<uuid>` and keeps `/srv` as a link to `.srv` on it. With no
+`ssd_dir` on UniFi, `picket-edge-update install` uses the drive if `/srv` is `/volume/<uuid>/.srv`
+on a mount at `/volume/<uuid>`, and that mount's source is a block device other than internal flash
+or a virtual one (`/dev/mmcblk*`, `/dev/mtdblock*`, `/dev/loop*`, `/dev/zram*`). It then prepares
+`/srv/picket` and records the drive in `<data_dir>/ssd-id`:
+
+- Only `install` looks for a drive, so run it again after adding one. An automatic update never
+  picks up a new drive.
+- `picket-edge-update units` and the edge use `/srv/picket` only if `<data_dir>/ssd-id` exists.
+- If `install` finds no usable drive and none is recorded, it says nothing and the edge runs
+  without an SSD. Use `--ssd-dir` with a path for a drive that doesn't meet the rules above.
+- If a drive is recorded but missing, `install` warns and the edge reports `ssd_unavailable`. After
+  replacing the drive, run `install` again: the new drive gets the recorded id. If the gateway no
+  longer has a drive, run `picket-edge setup --ssd-dir none`.
+
+`setup --ssd-dir` without `--core`, `--core-key` or `--name` changes only `ssd_dir`. It also works
+before the first `install`, for example to opt out. It refuses any path `install` would refuse. To
+apply a change:
+
+1. Run `picket-edge-update install` as root. It prepares the directory and updates the units, and
+   restarts the edge if its unit changed.
+2. If `install` didn't say it restarted `picket-edge.service`, run
+   `systemctl restart picket-edge.service`. The edge reads `edge.json` only when it starts, and the
+   unit doesn't change if, say, the new path is on the same drive.
+
+`picket-edge status` shows the SSD directory in use, or `-` without one (`null` with `--json`). Data
+in the previous directory isn't moved or deleted.
 
 ## Diagnostics
 
@@ -31,8 +69,8 @@ The edge service decides where diagnostic lines go. This covers its own lines, t
   to the service's relay socket, `/run/picket/diag.sock` (mode `0660`, in the service's runtime
   directory). The helper reaches it through its group `picket`; the updater runs as root. A line
   the socket doesn't take goes to the sender's own stderr. This happens when the service isn't
-  running or isn't routing (no `ssd_dir`), or when its queue is full. Only the update the
-  service runs relays its lines; `install` and `units` keep stderr.
+  running or isn't routing (no SSD), or when its queue is full. Only the update the service runs
+  relays its lines; `install` and `units` keep stderr.
 - A panic is written like any other line. This includes a start-up failure, and in the helper
   and the edge, a panic on any thread.
 - A run on a terminal keeps its lines on the terminal.

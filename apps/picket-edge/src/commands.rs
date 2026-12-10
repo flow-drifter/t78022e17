@@ -105,7 +105,7 @@ pub fn status(edge: &Edge) -> Value {
             "config": edge.config_path,
             "data_dir": edge.layout.root,
             "runtime_dir": edge.runtime_dir,
-            "ssd_dir": edge.local.ssd_dir,
+            "ssd_dir": edge.storage.ssd.as_ref().map(|s| &s.root),
         },
         "versions": active.versions.as_deref(),
         "config": active.config_version.as_deref().map(picket_api::ids::short_id),

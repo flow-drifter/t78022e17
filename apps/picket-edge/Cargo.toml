@@ -119,6 +119,8 @@ rustix = { workspace = true, features = ["param"] }
 tokio-util.workspace = true
 # release signatures (edge.md §14)
 minisign-verify.workspace = true
+# `setup --ssd-dir` refuses what `picket-edge-update install` would refuse
+picket-edge-update.workspace = true
 
 [dev-dependencies]
 # Let integration tests force hash collisions across worker threads.

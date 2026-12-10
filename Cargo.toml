@@ -209,6 +209,8 @@ allocation-counter = "0.8.1"
 picket-edge = { path = "apps/picket-edge" }
 # picket-edge's firewall-client tests run the real helper engine in process (dev-dependency only)
 picket-edge-helper = { path = "apps/picket-edge-helper" }
+# `picket-edge setup` checks an ssd_dir with the updater's own rules
+picket-edge-update = { path = "apps/picket-edge-update" }
 # picket-core's `/metrics` tests read the export with a Prometheus text parser (dev-dependency only,
 # build-and-test.md §5 Metrics)
 prometheus-scraper = { version = "0.2", default-features = false }

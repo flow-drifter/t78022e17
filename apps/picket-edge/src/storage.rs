@@ -68,7 +68,7 @@ impl SsdFailure {
 /// The SSD's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SsdState {
-    /// No `ssd_dir` in `edge.json`.
+    /// This edge has no SSD ([`crate::local_config::SsdSetting::dir`]).
     NotConfigured,
     /// Not checked yet.
     Unknown,

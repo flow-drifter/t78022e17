@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
+use picket_edge_update::platform::{AUTO_SSD_DIR, SSD_NONE, check_dir_setting, check_ssd_dir};
 use serde::Deserialize;
 
 use crate::fsutil::{self, Owner, WriteOpts};
-use crate::paths::HostPlatform;
+use crate::paths::{DataLayout, HostPlatform};
 use crate::users;
 
 // Compiled-in release public keys: the default `release_keys` (edge.md §2), populated at build
@@ -22,6 +23,54 @@ const MAX_EDGE_JSON: u64 = 256 << 10;
 /// Most `allowed_binds` / `release_keys` entries.
 const MAX_LIST: usize = 1024;
 
+/// `ssd_dir` in `edge.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SsdSetting {
+    /// Absent or null: the drive `picket-edge-update install` found on UniFi, none on Debian.
+    #[default]
+    Auto,
+    /// `"none"`: no SSD.
+    Off,
+    Path(PathBuf),
+}
+
+impl SsdSetting {
+    /// Reads `--ssd-dir <PATH|none|auto>`. A path must pass the checks `picket-edge-update` makes
+    /// before it uses one, with `data_dir` as `edge.json` (`cfg`) or the platform sets it.
+    pub fn from_flag(value: &str, cfg: &LocalConfig, platform: HostPlatform) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            SSD_NONE => Ok(Self::Off),
+            path => {
+                let data_dir = resolve_data_dir(None, cfg, platform);
+                check_dir_setting("ssd_dir", path)
+                    .and_then(|()| {
+                        check_ssd_dir(&platform.install_layout(), path, &data_dir.to_string_lossy())
+                    })
+                    .map_err(|e| anyhow!("--ssd-dir: {e}"))?;
+                Ok(Self::Path(path.into()))
+            }
+        }
+    }
+
+    /// The SSD directory this edge uses. With [`Self::Auto`] on UniFi that is `/srv/picket` once
+    /// `install` has recorded a drive in `<data_dir>/ssd-id`. Any entry there counts, and so does
+    /// any error but "not found", so a damaged file shows up as a fault and doesn't hide the drive.
+    pub fn dir(&self, platform: HostPlatform, data: &DataLayout) -> Option<PathBuf> {
+        match self {
+            Self::Path(p) => Some(p.clone()),
+            Self::Off => None,
+            Self::Auto => {
+                let recorded = || match std::fs::symlink_metadata(data.ssd_id()) {
+                    Ok(_) => true,
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                };
+                (platform == HostPlatform::Unifi && recorded()).then(|| AUTO_SSD_DIR.into())
+            }
+        }
+    }
+}
+
 /// The validated contents of `edge.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalConfig {
@@ -31,7 +80,7 @@ pub struct LocalConfig {
     pub core_key: Option<String>,
     /// `["*"]` (default) or exact `ip:port` strings.
     pub allowed_binds: Vec<String>,
-    pub ssd_dir: Option<PathBuf>,
+    pub ssd_dir: SsdSetting,
     pub updates_enabled: bool,
     /// Minisign public keys (base64 lines).
     pub release_keys: Vec<String>,
@@ -45,7 +94,7 @@ impl Default for LocalConfig {
             core_url: None,
             core_key: None,
             allowed_binds: vec!["*".into()],
-            ssd_dir: None,
+            ssd_dir: SsdSetting::Auto,
             updates_enabled: true,
             release_keys: default_release_keys(),
             data_dir: None,
@@ -188,14 +237,16 @@ pub fn parse(text: &[u8]) -> Result<LocalConfig> {
         }
         c.allowed_binds = b;
     }
-    if let Some(d) = raw.ssd_dir {
+    if raw.ssd_dir.as_deref() == Some(Path::new(SSD_NONE)) {
+        c.ssd_dir = SsdSetting::Off;
+    } else if let Some(d) = raw.ssd_dir {
         if !d.is_absolute() || d.parent().is_none_or(|p| p == Path::new("/")) {
             bail!(
-                "edge.json: ssd_dir {} must be an absolute folder under the SSD's mount point",
+                "edge.json: ssd_dir {} must be an absolute folder under the SSD's mount point, or \"none\"",
                 d.display()
             );
         }
-        c.ssd_dir = Some(d);
+        c.ssd_dir = SsdSetting::Path(d);
     }
     if let Some(u) = raw.updates_enabled {
         c.updates_enabled = u;
@@ -235,12 +286,17 @@ pub fn resolve_data_dir(flag: Option<&Path>, cfg: &LocalConfig, platform: HostPl
         .unwrap_or_else(|| platform.default_data_dir())
 }
 
-/// Rewrites `edge.json` with `core_url` and `core_key` set, keeping every other field (unknown
-/// ones included), and the existing file's owner, group and mode (root:picket 0640 under the
-/// updater, edge-unifi.md §2). The config directory is opened without following a symlink and
-/// the file is replaced atomically; a new file is created 0640, group `picket` when root.
-pub fn write_core_pin(path: &Path, core_url: &CoreUrl, core_key: &str) -> Result<()> {
+/// Rewrites `edge.json` with what `setup` was given: core's URL and key, the SSD setting, or both.
+/// Keeps every other field (unknown ones included), and the existing file's owner, group and mode
+/// (root:picket 0640 under the updater). The config directory is opened without following a
+/// symlink and the file is replaced atomically; a new file is created 0640, group `picket` when
+/// root.
+pub fn write_setup(path: &Path, pin: Option<(&CoreUrl, &str)>, ssd: Option<&SsdSetting>) -> Result<()> {
     let (dir, name) = fsutil::split(path)?;
+    // Before the first install, nothing has made the install directory yet.
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fsutil::create_dir_all_mode(parent, 0o755)?;
+    }
     let dir_owner = if users::is_root() {
         Owner {
             uid: Some(0),
@@ -281,11 +337,22 @@ pub fn write_core_pin(path: &Path, core_url: &CoreUrl, core_key: &str) -> Result
         }
         Err(e) => return Err(anyhow!("can't read {}: {}", path.display(), crate::diag::cap(e))),
     };
-    doc.insert(
-        "core_url".into(),
-        serde_json::Value::String(core_url.text.clone()),
-    );
-    doc.insert("core_key".into(), serde_json::Value::String(core_key.to_owned()));
+    if let Some((core_url, core_key)) = pin {
+        doc.insert("core_url".into(), core_url.text.clone().into());
+        doc.insert("core_key".into(), core_key.into());
+    }
+    match ssd {
+        None => {}
+        Some(SsdSetting::Auto) => {
+            doc.remove("ssd_dir");
+        }
+        Some(SsdSetting::Off) => {
+            doc.insert("ssd_dir".into(), SSD_NONE.into());
+        }
+        Some(SsdSetting::Path(p)) => {
+            doc.insert("ssd_dir".into(), p.to_string_lossy().into());
+        }
+    }
     let mut text = serde_json::to_vec_pretty(&serde_json::Value::Object(doc))?;
     text.push(b'\n');
     // Validate what we're about to write, so setup can't leave a file the edge refuses.
@@ -423,7 +490,7 @@ mod tests {
         let gid_before = std::fs::metadata(&p).unwrap().gid();
         let url = CoreUrl::parse("https://192.168.1.20:7443").unwrap();
         let key = picket_api::ids::fingerprint_spki(b"core");
-        write_core_pin(&p, &url, &key).unwrap();
+        write_setup(&p, Some((&url, &key)), None).unwrap();
         let m = std::fs::metadata(&p).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o640);
         assert_eq!(m.gid(), gid_before);
@@ -435,6 +502,91 @@ mod tests {
         assert_eq!(c.core_url.unwrap().addr, url.addr);
     }
 
+    /// `--ssd-dir` refuses exactly the paths `picket-edge-update install` would.
+    #[test]
+    fn ssd_dir_flag_refuses_what_the_updater_refuses() {
+        use picket_edge_update::{fsx::Root, platform, system::RealSystem};
+        let long = format!("/volume1/{}", "x".repeat(600));
+        let mut refused = 0;
+        for platform in [HostPlatform::Unifi, HostPlatform::Debian] {
+            let layout = platform.install_layout();
+            for data_dir in [None, Some("/mnt/data/picket")] {
+                for path in [
+                    "/volume1/.picket",
+                    "/mnt/ssd/picket",
+                    "/srv/picket",
+                    "",
+                    "/",
+                    "/picket",
+                    "rel/x",
+                    "/volume1/../x",
+                    "/volume1//x",
+                    "/volume1/x/",
+                    "/volume1/a b",
+                    "/volume1/%i",
+                    "/volume1/\u{e9}",
+                    &long,
+                    layout.install_dir,
+                    layout.bin_dir,
+                    layout.config_dir,
+                    layout.helper_dir,
+                    layout.default_data_dir,
+                    "/etc/systemd/system/x",
+                    "/mnt/data/picket/ssd",
+                    "/mnt/data",
+                ] {
+                    let d = tempfile::tempdir().unwrap();
+                    let text = serde_json::json!({"ssd_dir": path, "data_dir": data_dir}).to_string();
+                    let file = d.path().join(layout.edge_json.trim_start_matches('/'));
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(&file, text).unwrap();
+                    let updater = platform::load_settings(
+                        &Root::new(d.path()),
+                        &layout,
+                        &RealSystem::default(),
+                        platform::Purpose::Install,
+                    );
+                    let cfg = LocalConfig {
+                        data_dir: data_dir.map(Into::into),
+                        ..Default::default()
+                    };
+                    let flag = SsdSetting::from_flag(path, &cfg, platform);
+                    assert_eq!(
+                        flag.is_err(),
+                        updater.is_err(),
+                        "{platform:?} {data_dir:?} {path:?}: {flag:?}, {updater:?}"
+                    );
+                    refused += usize::from(flag.is_err());
+                }
+            }
+        }
+        assert!(refused > 40, "{refused}");
+    }
+
+    #[test]
+    fn the_ssd_follows_the_setting_and_the_recorded_id() {
+        let d = tempfile::tempdir().unwrap();
+        let data = DataLayout::new(d.path());
+        let (unifi, debian) = (HostPlatform::Unifi, HostPlatform::Debian);
+        let at = |text: &str, p| parse(text.as_bytes()).unwrap().ssd_dir.dir(p, &data);
+        let auto = Some(PathBuf::from("/srv/picket"));
+        let path = Some(PathBuf::from("/volume1/.picket"));
+        assert_eq!(at("{}", unifi), None, "no drive recorded");
+        // Any entry counts, here a link to nowhere.
+        std::os::unix::fs::symlink("/nowhere", data.ssd_id()).unwrap();
+        assert_eq!(at("{}", unifi), auto);
+        assert_eq!(at(r#"{"ssd_dir": null}"#, unifi), auto);
+        assert_eq!(at("{}", debian), None);
+        for p in [unifi, debian] {
+            assert_eq!(at(r#"{"ssd_dir": "none"}"#, p), None);
+            assert_eq!(at(r#"{"ssd_dir": "/volume1/.picket"}"#, p), path);
+        }
+        // So does any error but "not found".
+        std::fs::write(d.path().join("file"), "").unwrap();
+        let broken = DataLayout::new(d.path().join("file"));
+        assert_eq!(SsdSetting::Auto.dir(unifi, &broken), auto);
+    }
+
     #[test]
     fn setup_refuses_symlinked_config_dir() {
         let d = tempfile::tempdir().unwrap();
@@ -442,10 +594,10 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, d.path().join("etc")).unwrap();
         let url = CoreUrl::parse("https://192.168.1.20:7443").unwrap();
-        let e = write_core_pin(
+        let e = write_setup(
             &d.path().join("etc/edge.json"),
-            &url,
-            &picket_api::ids::fingerprint_spki(b"c"),
+            Some((&url, &picket_api::ids::fingerprint_spki(b"c"))),
+            None,
         )
         .unwrap_err();
         assert!(format!("{e:#}").contains("symlink"), "{e:#}");

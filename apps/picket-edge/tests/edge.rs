@@ -1237,9 +1237,17 @@ async fn tofu_setup_pins_only_a_verified_key() {
     std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
     std::fs::write(&d.config, br#"{"updates_enabled": false, "x-keep": 1}"#).unwrap();
     // Declined: nothing written.
-    let e = picket_edge::cli::setup(&common, Some(core.url()), None, None, false, &mut &b"n\n"[..])
-        .await
-        .unwrap_err();
+    let e = picket_edge::cli::setup(
+        &common,
+        Some(core.url()),
+        None,
+        None,
+        false,
+        None,
+        &mut &b"n\n"[..],
+    )
+    .await
+    .unwrap_err();
     assert!(e.to_string().contains("not trusted"));
     assert!(!std::fs::read_to_string(&d.config).unwrap().contains("core_key"));
     // Accepted: the verified fingerprint is pinned, other fields kept.
@@ -1249,6 +1257,7 @@ async fn tofu_setup_pins_only_a_verified_key() {
         None,
         Some("ucg-fiber".into()),
         false,
+        None,
         &mut &b"y\n"[..],
     )
     .await
@@ -1262,7 +1271,7 @@ async fn tofu_setup_pins_only_a_verified_key() {
     // quad (octal here: it would dial 192.168.1.16).
     for bad in ["https://core.lan:7443", "https://192.168.1.020:7443"] {
         assert!(
-            picket_edge::cli::setup(&common, Some(bad.into()), None, None, true, &mut &b""[..])
+            picket_edge::cli::setup(&common, Some(bad.into()), None, None, true, None, &mut &b""[..])
                 .await
                 .is_err(),
             "{bad}"
@@ -1272,6 +1281,108 @@ async fn tofu_setup_pins_only_a_verified_key() {
     let liar = MockCore::start_with(support::core_identity(), Some(())).await;
     let url = picket_edge::local_config::CoreUrl::parse(&liar.url()).unwrap();
     assert!(picket_edge::cli::tofu_fingerprint(&url, &id).await.is_err());
+}
+
+/// `setup --ssd-dir` on its own changes only `ssd_dir`, without contacting core or making this
+/// edge's identity; with core's address and key it goes in with them.
+#[tokio::test]
+async fn setup_ssd_dir_changes_only_that() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dirs();
+    let common = picket_edge::cli::Common {
+        config: Some(d.config.clone()),
+        data_dir: Some(d.data.clone()),
+        runtime_dir: d.run.clone(),
+    };
+    let setup = async |core: Option<&str>, key: Option<&str>, ssd: Option<&str>| {
+        picket_edge::cli::setup(
+            &common,
+            core.map(Into::into),
+            key.map(Into::into),
+            None,
+            false,
+            ssd.map(Into::into),
+            &mut &b""[..],
+        )
+        .await
+    };
+    let read = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&d.config).unwrap()).unwrap()
+    };
+
+    // Before the first install, to opt out of the SSD it would find: nothing exists yet.
+    setup(None, None, Some("none")).await.unwrap();
+    assert_eq!(read(), json!({"ssd_dir": "none"}));
+    assert!(!d.data.exists());
+
+    let mut want = json!({"data_dir": "/mnt/data/picket", "x-keep": {"a": 1}, "updates_enabled": false});
+    std::fs::write(&d.config, want.to_string()).unwrap();
+    std::fs::set_permissions(&d.config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    setup(None, None, Some("/mnt/ssd/picket")).await.unwrap();
+    want["ssd_dir"] = json!("/mnt/ssd/picket");
+    assert_eq!(read(), want);
+    let mode = std::fs::metadata(&d.config).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // The overlap is with edge.json's data_dir, whatever --data-dir says.
+    let e = setup(None, None, Some("/mnt/data/picket/ssd")).await.unwrap_err();
+    assert!(e.to_string().contains("overlaps data_dir"), "{e}");
+    assert_eq!(read(), want);
+
+    // With core's address and key: a refused path changes nothing; without the flag it stays.
+    let (url, key) = (
+        "https://192.0.2.20:7443",
+        picket_api::ids::fingerprint_spki(b"core"),
+    );
+    assert!(setup(Some(url), Some(&key), Some("rel/x")).await.is_err());
+    assert_eq!(read(), want);
+    assert!(!d.data.exists());
+    setup(Some(url), Some(&key), None).await.unwrap();
+    want["core_url"] = json!(url);
+    want["core_key"] = json!(key);
+    assert_eq!(read(), want);
+    setup(Some(url), Some(&key), Some("none")).await.unwrap();
+    want["ssd_dir"] = json!("none");
+    assert_eq!(read(), want);
+
+    setup(None, None, Some("auto")).await.unwrap();
+    want.as_object_mut().unwrap().remove("ssd_dir");
+    assert_eq!(read(), want);
+}
+
+/// Without an `ssd_dir`, a UniFi edge has an SSD once `install` recorded one in `ssd-id`, and
+/// `"none"` turns it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unifi_edge_uses_the_ssd_install_recorded() {
+    let d = dirs();
+    for (recorded, ssd_dir, want) in [
+        (false, json!(null), None),
+        (true, json!(null), Some("/srv/picket")),
+        (true, json!("none"), None),
+    ] {
+        write_edge_json(&d.config, None, json!({"ssd_dir": ssd_dir}));
+        std::fs::create_dir_all(&d.data).unwrap();
+        if recorded {
+            std::fs::write(d.data.join("ssd-id"), "0123456789abcdef0123456789abcdef\n").unwrap();
+        }
+        let mut t = tuning(&d);
+        t.platform = Some(picket_edge::paths::HostPlatform::Unifi);
+        let r = start(&d, t, |_| {}).await;
+        let unavailable = || {
+            let held = r.edge.conditions.snapshot();
+            held.iter().any(|c| c.kind == "ssd_unavailable")
+        };
+        // This host has no such drive: the edge says so only if it should have one.
+        assert!(wait_until(T, || unavailable() == want.is_some()).await);
+        let v = picket_edge::commands::status(&r.edge);
+        assert_eq!(v["paths"]["ssd_dir"], json!(want), "{recorded} {ssd_dir}");
+        assert_eq!(v["ssd"].is_null(), want.is_none());
+        let reason = r.edge.storage.diag_log().reason;
+        assert_eq!(reason.as_deref() == Some("not_configured"), want.is_none());
+        let waits = r.edge.storage.bundles_location() == picket_edge::storage::BundlesLocation::MemoryOnly;
+        assert_eq!(waits, want.is_some());
+        r.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
