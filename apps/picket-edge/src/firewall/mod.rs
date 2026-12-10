@@ -9313,20 +9313,36 @@ mod tests {
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
             let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
 
+            // Start-up settles first: the seed's two reconcile requests (the session's and the
+            // one after the clock syncs) are served, and with them every start-up bump of the
+            // helper epoch. A bump after catch-up 1 records its deferral would wake a second one.
             assert!(
                 until(Duration::from_secs(3), || {
-                    edge.fw.seeded.load(Relaxed) && edge.fw.helper_grant_ready()
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.reconcile_asked.load(Relaxed) >= 2
+                        && !edge.fw.reconcile_due()
                 })
                 .await
             );
             let hellos_before = f.st().hellos;
+            let state = || {
+                format!(
+                    "catch-ups {}, deferred helper epoch {:?}, helper epoch {}",
+                    bypass.catchups_completed_for_test(),
+                    bypass.deferred_helper_epoch_for_test(),
+                    edge.fw.helper_ready_epoch(),
+                )
+            };
             edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             assert!(
                 until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
                     == 1)
-                .await
+                .await,
+                "{}",
+                state()
             );
-            assert!(bypass.deferred_helper_epoch_for_test().is_some());
+            assert!(bypass.deferred_helper_epoch_for_test().is_some(), "{}", state());
             assert!(!edge.allows.list()[0].addresses.contains(&src_new.to_string()));
             f.event(kind::SET_FULL, serde_json::json!({"set": "picket4"}));
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -9344,7 +9360,8 @@ mod tests {
                 assert_eq!(
                     bypass.catchups_completed_for_test(),
                     1,
-                    "high/above-clear status ({entries}/100) must not trigger retry"
+                    "high/above-clear status ({entries}/100) must not trigger retry: {}",
+                    state()
                 );
             }
 
@@ -9460,20 +9477,36 @@ mod tests {
             let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
             let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
 
+            // Start-up settles first: the seed's two reconcile requests (the session's and the
+            // one after the clock syncs) are served, and with them every start-up bump of the
+            // helper epoch. A bump after catch-up 1 records its deferral would wake a second one.
             assert!(
                 until(Duration::from_secs(3), || {
-                    edge.fw.seeded.load(Relaxed) && edge.fw.helper_grant_ready()
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.reconcile_asked.load(Relaxed) >= 2
+                        && !edge.fw.reconcile_due()
                 })
                 .await
             );
             let hellos_before = f.st().hellos;
+            let state = || {
+                format!(
+                    "catch-ups {}, deferred helper epoch {:?}, helper epoch {}",
+                    bypass.catchups_completed_for_test(),
+                    bypass.deferred_helper_epoch_for_test(),
+                    edge.fw.helper_ready_epoch(),
+                )
+            };
             edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
             assert!(
                 until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
                     == 1)
-                .await
+                .await,
+                "{}",
+                state()
             );
-            assert!(bypass.deferred_helper_epoch_for_test().is_some());
+            assert!(bypass.deferred_helper_epoch_for_test().is_some(), "{}", state());
 
             // Reconcile while kernel dump is still 95/100 -> zero retries.
             let served_before = edge.fw.reconcile_served.load(Relaxed);
