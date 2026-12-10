@@ -213,6 +213,12 @@ describe("what is known about a draft listener on an edge", () => {
     const c = checkDraftOnEdge(loop, edge, never, fitOn(loop, never), []);
     expect(c.state).toBe("ok");
     expect(c.lines.find((l) => l.code === "inventory_ok")?.text).toBe("It needs nothing of the edge's interfaces: every edge holds this address, and it names none.");
+    // Until core answers, another listener may have the address: nothing is called fine (#538).
+    for (const core of [{ state: "checking" }, { state: "failed", reason: "HTTP 500" }] as CoreFit[]) {
+      const unasked = checkDraftOnEdge(loop, edge, never, core, []);
+      expect(unasked.state).toBe("unknown");
+      expect(unasked.lines.at(-1)?.text).toMatch(/^Not known whether another listener already uses the address on it: core /);
+    }
     // Core refuses the bind and the report is cut short: what the draft names may be in the part left out.
     const cut = edgeStatus({ interfaces: { ...INTERFACES, truncated: true } }, { binds: ["10.0.0.1:53"] });
     const br9 = { ...draft, interfaces: ["br9"] };

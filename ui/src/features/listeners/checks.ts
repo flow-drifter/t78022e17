@@ -145,18 +145,20 @@ function inventoryLines(draft: ListenerDraft, status: EdgeStatusView | undefined
   const needs = inventoryNeeds(draft.bind, draft.interfaces);
   const missing = missingLines(draft, core, opens);
   if (missing.length > 0) return missing;
+  const unknown = (what: string, why: string): CheckLine[] => [{ code: "inventory_unknown", tone: "unknown", text: `Not known whether ${what} on it: ${why}` }];
+  // Without core's answer a clash is not known either, so nothing is called fine.
+  const unasked = needs ?? "another listener already uses the address";
+  if (core.state === "checking") return unknown(unasked, "core is checking it against what the edge reports.");
+  if (core.state === "failed") return unknown(unasked, `core could not check it (${core.reason}).`);
   // A wildcard or loopback address with no interface named needs nothing of the report, as the
   // saved listener's check says (`fitLine`): nothing is unknown about it.
   const at = splitBind(draft.bind);
   if (needs === null && at !== null && isWildcardOrLoopback(at.ip)) return [{ code: "inventory_ok", tone: "fine", text: "It needs nothing of the edge's interfaces: every edge holds this address, and it names none." }];
-  const unknown = (why: string): CheckLine[] => [{ code: "inventory_unknown", tone: "unknown", text: `Not known whether ${needs ?? "the interfaces exist"} on it: ${why}` }];
-  if (core.state === "checking") return unknown("core is checking it against what the edge reports.");
-  if (core.state === "failed") return unknown(`core could not check it (${core.reason}).`);
   // A refused or taken bind makes core's answer `problem` and hides an `unknown` (something not in
   // a report cut short): "among those it reports" is said only when that cannot be.
   const inv = inventoryOf(status);
   const cut = core.fit.state !== "ok" && hasInventory(inv) && inv.truncated;
-  if (core.fit.inventory !== "ok" || core.fit.state === "unknown" || cut) return unknown(whyNotKnown(core.fit, online));
+  if (core.fit.inventory !== "ok" || core.fit.state === "unknown" || cut) return unknown(needs ?? "the interfaces exist", whyNotKnown(core.fit, online));
   return [{ code: "inventory_ok", tone: "fine", text: "The address and interfaces are among those it reports now." }];
 }
 
