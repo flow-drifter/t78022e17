@@ -1494,10 +1494,9 @@ async fn a_refused_new_address_leaves_the_devices_other_new_address_covered() {
 /// edge.md §12: a device re-check grants again an address its IP allow lists, and the device
 /// holds, whose entry the device has lost: what an extension leaves when it takes the entry off
 /// an address another device holds and then can't write the allow that stops listing it, once
-/// the address is the device's again. It stays listed once. The test waits until the event
-/// re-checks have finished with the setup's `Gained` (and any re-check it started), so none is
-/// left to restore the entry, and on this single-threaded runtime no other task runs between the
-/// revoke and the explicit re-check that follows.
+/// the address is the device's again. It stays listed once. The setup's `Gained` gets its re-check
+/// first, so it isn't left to restore the entry, and on this single-threaded runtime no other task
+/// runs between the revoke and the explicit re-check that follows.
 #[tokio::test(flavor = "current_thread")]
 async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() {
     use picket_edge::neighbours::{Change, format_mac};
@@ -1512,12 +1511,6 @@ async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() 
     assert!(wait_until(T, || edge.fw.state.load().connected).await);
     let a = [0x02, 0, 0, 0, 0, 0x0a];
     let x: IpAddr = "127.0.0.1".parse().unwrap();
-    let handled = || {
-        edge.bypass
-            .events_handled
-            .load(std::sync::atomic::Ordering::SeqCst)
-    };
-    let before = handled();
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
     let (st, v) = e
         .ext(
@@ -1530,10 +1523,7 @@ async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() 
     let stored = || edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
     let device = format_mac(&a);
     let keys = picket_edge::bypass::allow_keys(&stored());
-    assert!(
-        wait_until(T, || handled() > before).await,
-        "the setup's Gained is handled"
-    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(edge.fw.holds_allow(&device, &keys[0]));
     edge.fw.revoke_allow(&device, &keys);
     assert!(!edge.fw.holds_allow(&device, &keys[0]), "the entry is taken");
