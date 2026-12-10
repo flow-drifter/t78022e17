@@ -46,22 +46,27 @@ die() {
 }
 
 get() { # url out
+	from="$1"
+	to="$2"
 	# -q must come first, so a curlrc can't add another URL or redirect the output.
-	curl -q --globoff -fsSL --proto '=https' --retry 2 --max-time 300 --max-filesize 104857600 -o "$2" "$1" ||
-		die "could not fetch $1"
+	curl -q --globoff -fsSL --proto '=https' --retry 2 --max-time 300 --max-filesize 104857600 -o "$to" "$from" ||
+		die "could not fetch $from"
 }
 
 sha() { # file
-	sha256sum < "$1" | cut -d' ' -f1
+	file="$1"
+	sha256sum < "$file" | cut -d' ' -f1
 }
 
 size() { # file
-	wc -c < "$1" | tr -d ' '
+	file="$1"
+	wc -c < "$file" | tr -d ' '
 }
 
 # The snapshot id of manifest rows (see the header).
 rows_id() { # file
-	awk -F'\t' '!/^#/ { printf "%s  %s\n", $3, $1 }' < "$1" | sha256sum | cut -c1-16
+	file="$1"
+	awk -F'\t' '!/^#/ { printf "%s  %s\n", $3, $1 }' < "$file" | sha256sum | cut -c1-16
 }
 
 # Resolves "github:owner/repo/branch/path" to a raw URL at the branch's current commit.
@@ -82,8 +87,9 @@ pin() { # spec -> "url<TAB>revision"
 
 # The list's own version, as printable ASCII: it goes into a tab-separated manifest.
 header_version() { # file
-	v=$(head -n 40 "$1" | sed -n 's/^! *Version: *//p' | head -n 1 | tr -cd ' -~')
-	m=$(head -n 40 "$1" | sed -n 's/^! *Last modified: *//p' | head -n 1 | tr -cd ' -~')
+	file="$1"
+	v=$(head -n 40 "$file" | sed -n 's/^! *Version: *//p' | head -n 1 | tr -cd ' -~')
+	m=$(head -n 40 "$file" | sed -n 's/^! *Last modified: *//p' | head -n 1 | tr -cd ' -~')
 	if [ -n "$v" ]; then
 		printf 'version %s' "$v"
 	elif [ -n "$m" ]; then
@@ -97,7 +103,8 @@ header_version() { # file
 # $LISTS exactly once and nothing else (so no name leaves the snapshot directory), https URLs, and
 # the id of its rows in the first line. Sets $id.
 check_manifest() { # manifest
-	[ -f "$1" ] || die "no manifest $1"
+	manifest="$1"
+	[ -f "$manifest" ] || die "no manifest $manifest"
 	names=$(printf '%s\n' "$LISTS" | cut -d' ' -f1 | tr '\n' ' ')
 	why=$(awk -F'\t' -v names="$names" '
 		function bad(msg) { print msg; failed = 1; exit }
@@ -111,28 +118,29 @@ check_manifest() { # manifest
 		$4 !~ /^https:\/\/[!-~]+$/ { bad("not an https URL for " $1 ": " $4) }
 		$5 == "" { bad("no revision for " $1) }
 		END { if (!failed) for (name in want) print name " is missing" }
-	' < "$1") || die "could not read $1"
-	[ -z "$why" ] || die "bad manifest $1: $why"
-	id=$(rows_id "$1")
-	[ "$(head -n 1 "$1")" = "# picket top-lists snapshot $id" ] || die "bad manifest $1: its id isn't $id"
+	' < "$manifest") || die "could not read $manifest"
+	[ -z "$why" ] || die "bad manifest $manifest: $why"
+	id=$(rows_id "$manifest")
+	[ "$(head -n 1 "$manifest")" = "# picket top-lists snapshot $id" ] || die "bad manifest $manifest: its id isn't $id"
 }
 
 verify() { # snapshot-dir; sets $id
-	check_manifest "$1/MANIFEST.tsv"
+	snapshot="$1"
+	check_manifest "$snapshot/MANIFEST.tsv"
 	bad=0
 	while IFS="$tab" read -r name bytes sum _url _rev || [ -n "$name" ]; do
-		case "$name" in '#'*) continue ;; esac
-		if [ ! -f "$1/$name" ]; then
+		case "$name" in '#'*) continue ;; *) ;; esac
+		if [ ! -f "$snapshot/$name" ]; then
 			echo "$name: missing"
 			bad=1
-		elif [ "$(sha "$1/$name")" != "$sum" ] || [ "$(size "$1/$name")" != "$bytes" ]; then
+		elif [ "$(sha "$snapshot/$name")" != "$sum" ] || [ "$(size "$snapshot/$name")" != "$bytes" ]; then
 			echo "$name: differs from the manifest"
 			bad=1
 		else
 			echo "$name: ok"
 		fi
-	done < "$1/MANIFEST.tsv"
-	[ "$bad" -eq 0 ] || die "snapshot $1 doesn't match its manifest"
+	done < "$snapshot/MANIFEST.tsv"
+	[ "$bad" -eq 0 ] || die "snapshot $snapshot doesn't match its manifest"
 	echo "snapshot $id verified"
 }
 
@@ -197,13 +205,14 @@ fetch_all() {
 }
 
 reproduce() { # manifest
-	[ -f "$1" ] || die "no manifest $1"
+	input="$1"
+	[ -f "$input" ] || die "no manifest $input"
 	stage
-	cat < "$1" > "$staging/MANIFEST.tsv"
+	cat < "$input" > "$staging/MANIFEST.tsv"
 	check_manifest "$staging/MANIFEST.tsv"
 	moved=0
 	while IFS="$tab" read -r name _bytes sum url rev || [ -n "$name" ]; do
-		case "$name" in '#'*) continue ;; esac
+		case "$name" in '#'*) continue ;; *) ;; esac
 		get "$url" "$staging/$name"
 		if [ "$(sha "$staging/$name")" = "$sum" ]; then
 			echo "$name: same bytes ($rev)"
