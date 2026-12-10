@@ -28,6 +28,8 @@
 //!   takes the lines picket-edge-helper and picket-edge-update relay to it
 //!   ([`crate::diag_relay`]), and its panics ([`install_panic_hook`]): all follow the same rule.
 //! - A line whose stderr write fails too is lost: [`lost`] counts them for the heartbeat.
+//! - Every line is redacted before it goes anywhere ([`redacted`]): resolved secret values become
+//!   their references and credentials of known shapes are scrubbed, as core does (#418).
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, IsTerminal as _, Write};
@@ -268,7 +270,16 @@ fn start() -> Option<Global> {
     Some(Global { tx, router })
 }
 
+/// `line` as it may be written anywhere (#418): redacted ([`picket_lookup::secrets::redact_line`]),
+/// so the file, the journal and every reader get the same text.
+fn redacted(line: &[u8]) -> Vec<u8> {
+    picket_lookup::secrets::redact_line(&String::from_utf8_lossy(line)).into_bytes()
+}
+
+/// Every line, the service's own, relayed or a panic, is redacted here, then queued for the
+/// writer or written to stderr.
 fn dispatch(line: Vec<u8>) {
+    let line = redacted(&line);
     let refused = {
         let admit = ADMIT.read().unwrap_or_else(PoisonError::into_inner);
         match GLOBAL.get() {
@@ -738,6 +749,20 @@ mod tests {
 
     fn ts(s: &str) -> Timestamp {
         picket_api::time::parse(s).unwrap()
+    }
+
+    #[test]
+    fn lines_are_redacted_before_they_go_anywhere() {
+        let line =
+            b" WARN fetch https://ann:pw@feeds.example/l?token=t0k failed: authorization: Bearer abc\n";
+        let out = String::from_utf8(redacted(line)).unwrap();
+        assert_eq!(
+            out,
+            " WARN fetch https://[redacted]@feeds.example/l?token=[redacted] failed: authorization: [redacted]\n"
+        );
+        // A relayed line keeps its sender's name; invalid UTF-8 is replaced, not dropped.
+        let out = redacted(b"picket-edge-helper: \xff cookie=s3cr3t\n");
+        assert_eq!(out, "picket-edge-helper: \u{fffd} cookie=[redacted]\n".as_bytes());
     }
 
     fn small() -> Limits {
