@@ -31,17 +31,20 @@
 //!   logged by hickory (`debug!`), so the validation captures those events ([`ProofCapture`])
 //!   and names the first in the verdict; the RFC 8914 code is derived from it and the answer's
 //!   signatures ([`ede_for`]).
-//! - **CNAME chains** (issue #138): hickory judges a response by its question's name, so it
-//!   would check a target's NSEC records against the question's name, and it ignores the
-//!   authority section when there are answers. A CNAME chain ending in NXDOMAIN or NODATA is
-//!   judged part by part ([`Shape`]), once hickory has judged the whole response (a response it
-//!   refuses as a whole stays refused): each CNAME at its own owner as a positive answer (a
-//!   wildcard-expanded one with its zone's proof), then the target's denial as a response of its
-//!   own with the target zone's authority records. The worst part is the verdict, with that
-//!   part's proof error, response and signatures in its details. Every part is checked as of the
-//!   response's time (a logged answer's `received_at`, a fallback answer's arrival). NXDOMAIN
-//!   beside data of the question's type, or a CNAME with more than one target, is never Secure;
-//!   a loop or more than [`MAX_ALIAS_HOPS`] CNAMEs is Indeterminate.
+//! - **Alias chains** (issues #138, #270): hickory judges a response by its question's name, so
+//!   it would check a target's NSEC records against the question's name, it ignores the
+//!   authority section when there are answers, and it wants a signature over the CNAME
+//!   synthesised from a DNAME, which has none. A CNAME chain ending in NXDOMAIN or NODATA, and
+//!   any chain through a DNAME, is judged part by part ([`Shape`]), once hickory has judged the
+//!   whole response (a response it refuses as a whole stays refused): each CNAME or DNAME at its
+//!   own owner as a positive answer (a wildcard-expanded one with its zone's proof; a DNAME
+//!   stands for the CNAMEs synthesised from it, RFC 6672 §5.3), then the data or the denial at
+//!   the chain's end as a response of its own, then each answer RRset off the chain. The worst
+//!   part is the verdict, with that part's proof error, response and signatures in its details.
+//!   Every part is checked as of the response's time (a logged answer's `received_at`, a
+//!   fallback answer's arrival). NXDOMAIN beside data of the question's type, or an alias with
+//!   more than one target, is never Secure; a loop, more than [`MAX_ALIAS_HOPS`] aliases or more
+//!   than [`MAX_STRAYS`] RRsets off the chain is Indeterminate.
 //! - **Wildcard expansions** (issue #205): hickory 0.26.4 judges an answer expanded from a
 //!   wildcard one label below its parent Bogus. Where it does, a positive answer whose every
 //!   expansion has RFC 4035 §5.3.4's closest-encloser proof among the NSEC records hickory
@@ -68,6 +71,7 @@ use hickory_net::proto::op::{
 };
 use hickory_net::proto::rr::rdata::opt::EdnsCode;
 use hickory_net::proto::rr::{DNSClass, Name, RData, Record, RecordType};
+use hickory_net::proto::serialize::binary::BinDecodable;
 use hickory_net::runtime::{
     RuntimeProvider, Time, TokioHandle, TokioRuntimeProvider, iocompat::AsyncIoTokioAsStd,
 };
@@ -769,14 +773,14 @@ pub struct Adapter {
     logged: Option<Arc<(Query, Vec<u8>)>>,
     /// The fallback question (not cached: each admission does its own query).
     fallback: Option<Query>,
-    /// The part of a CNAME chain being judged ([`parts`]): it answers its own lookup's first
+    /// The part of an alias chain being judged ([`parts`]): it answers its own lookup's first
     /// request only, so hickory's chain lookups during it go to the chain, as of now.
     part: Arc<Mutex<Option<Part>>>,
     trace: Arc<Mutex<Trace>>,
     waits: Arc<RateWaits>,
 }
 
-/// One part of a CNAME chain ([`parts`]): a question and the response the adapter answers it
+/// One part of an alias chain ([`parts`]): a question and the response the adapter answers it
 /// with, as of the same time as the response it comes from.
 #[derive(Clone, Debug)]
 struct Part {
@@ -903,7 +907,7 @@ impl Adapter {
 
     /// Turns an answer into what hickory's own stack would hand the validator. `original`: the
     /// answer to the validated question (the logged wire, the fallback query's answer, or a
-    /// CNAME chain's target part); `of`: what it is checked as of (core.md §8): the logged wire
+    /// alias chain's denial); `of`: what it is checked as of: the logged wire
     /// and its parts as of its receive time, the fallback answer and its parts as of when it
     /// came (taken once), a chain answer as of now.
     fn respond(&self, q: &Query, wire: Vec<u8>, original: bool, of: Of) -> Result<DnsResponse, NetError> {
@@ -1164,97 +1168,192 @@ fn expansions_proved(m: &Message) -> bool {
     expansions.peek().is_some() && expansions.all(|(owner, sig)| proved(owner, sig))
 }
 
-/// The most CNAMEs a chain is followed through.
+/// The most aliases (CNAME and DNAME) a chain is followed through.
 pub const MAX_ALIAS_HOPS: usize = 16;
+/// The most answer RRsets off an alias chain that are judged.
+const MAX_STRAYS: usize = 16;
+
+/// An RRset of an answer section: its owner (lowercase) and type.
+type RrsetKey = (Name, RecordType);
 
 /// What a response's answer section says about its question (issue #138).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shape {
     /// hickory judges the response as it is: no alias, a CNAME chain ending in data, or a CNAME
-    /// question.
+    /// question without a DNAME.
     Plain,
-    /// A CNAME chain ending in a denial (NXDOMAIN or NODATA), judged part by part ([`parts`]):
-    /// each CNAME's owner, then the target whose denial ends the chain.
-    Aliased { owners: Vec<Name>, target: Name },
-    /// NXDOMAIN whose name, or the end of its chain, holds data of the question's type, or a
-    /// CNAME whose target can't be told. Judged as hickory judges the whole response, never
+    /// An alias chain judged part by part ([`parts`]): a CNAME chain ending in a denial
+    /// (NXDOMAIN or NODATA), or any chain through a DNAME.
+    Aliased {
+        /// The chain's signed RRsets, in order: each alias (a DNAME for the CNAMEs synthesised
+        /// from it), then the data at its end, if any.
+        chain: Vec<RrsetKey>,
+        /// The name whose denial ends the chain, if one does.
+        denied: Option<Name>,
+        /// The answer's RRsets off the chain.
+        strays: Vec<RrsetKey>,
+    },
+    /// NXDOMAIN whose name, or the end of its chain, holds data of the question's type, or an
+    /// alias whose target can't be told. Judged as hickory judges the whole response, never
     /// Secure.
     Contradicts(&'static str),
-    /// A chain not followed to its end: a loop, or more than [`MAX_ALIAS_HOPS`] CNAMEs.
+    /// An answer not followed to its end: a loop, more than [`MAX_ALIAS_HOPS`] aliases, or more
+    /// than [`MAX_STRAYS`] RRsets off the chain.
     Unfollowed(&'static str),
 }
 
-/// The CNAME at `name` in `m`'s answer section: its target. `Err` when the answer names more
-/// than one (a CNAME RRset holds a single record, RFC 2181 §10.1): no target can be told.
-fn cname_at(m: &Message, name: &Name) -> Result<Option<Name>, Ambiguous> {
+/// The target of a record that is an alias of type `rtype` (CNAME or DNAME). hickory reads a
+/// DNAME as an unknown type; its target is never compressed (RFC 6672 §2.5).
+fn alias_target(r: &Record, rtype: RecordType) -> Option<Name> {
+    match &r.data {
+        RData::CNAME(t) if rtype == RecordType::CNAME => Some(t.0.to_lowercase()),
+        RData::Unknown { code, rdata } if rtype == RecordType::DNAME && *code == rtype => {
+            let mut t = Name::from_bytes(&rdata.anything).ok()?;
+            t.set_fqdn(true);
+            Some(t.to_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/// The alias of type `rtype` (CNAME or DNAME) at `name` in `m`'s answer section: its target.
+/// `Err` when the answer names more than one (either RRset holds a single record, RFC 2181
+/// §10.1, RFC 6672 §2.4): no target can be told.
+fn alias_at(m: &Message, name: &Name, rtype: RecordType) -> Result<Option<Name>, Ambiguous> {
     let mut target: Option<Name> = None;
-    for r in &m.answers {
-        if let RData::CNAME(t) = &r.data
-            && r.name.to_lowercase() == *name
-        {
-            let t = t.0.to_lowercase();
-            match &target {
-                Some(seen) if *seen != t => return Err(Ambiguous),
-                _ => target = Some(t),
-            }
+    for r in m.answers.iter().filter(|r| r.name.to_lowercase() == *name) {
+        let Some(t) = alias_target(r, rtype) else {
+            continue;
+        };
+        match &target {
+            Some(seen) if *seen != t => return Err(Ambiguous),
+            _ => target = Some(t),
         }
     }
     Ok(target)
 }
 
-/// A CNAME whose target can't be told ([`cname_at`]).
+/// The closest DNAME above `name` in `m`'s answer section: the name it rewrites `name` to
+/// (RFC 6672 §2.2), and its owner.
+fn dname_above(m: &Message, name: &Name) -> Result<Option<(Name, Name)>, Ambiguous> {
+    let mut owner = name.clone();
+    let mut kept = 0;
+    while !owner.is_root() {
+        owner = owner.base_name();
+        kept += 1;
+        if let Some(target) = alias_at(m, &owner, RecordType::DNAME)? {
+            let to = Name::from_labels(name.iter().take(kept)).and_then(|n| n.append_domain(&target));
+            return Ok(to.ok().map(|to| (to, owner)));
+        }
+    }
+    Ok(None)
+}
+
+/// An alias whose target can't be told ([`alias_at`]).
 #[derive(Debug)]
 struct Ambiguous;
 
-const AMBIGUOUS: &str = "a CNAME with more than one target";
+const AMBIGUOUS: &str = "an alias with more than one target";
 
 const CONTRADICTS: &str = "NXDOMAIN with an answer of the question's type";
 
-/// Follows `m`'s CNAME chain from the question's name (module docs, [`Shape`]).
+/// Follows `m`'s alias chain from the question's name (module docs, [`Shape`]).
 fn shape(query: &Query, m: &Message) -> Shape {
     let qtype = query.query_type();
     let nx = m.metadata.response_code == ResponseCode::NXDomain;
     if qtype == RecordType::ANY || !(nx || m.metadata.response_code == ResponseCode::NoError) {
         return Shape::Plain;
     }
+    // The CNAME at a name, and the name a DNAME above it rewrites it to with that DNAME's owner.
+    let aliases = |name: &Name| -> Result<_, Ambiguous> {
+        Ok((alias_at(m, name, RecordType::CNAME)?, dname_above(m, name)?))
+    };
     let mut name = query.name().to_lowercase();
-    // A CNAME question: the CNAME at the name is its answer (hickory's judgement), followed no
-    // further.
+    // A CNAME question: the CNAME at the name is its answer, followed no further: hickory's
+    // judgement, unless a DNAME synthesises it.
     if qtype == RecordType::CNAME {
-        return match cname_at(m, &name) {
+        return match aliases(&name) {
             Err(Ambiguous) => Shape::Contradicts(AMBIGUOUS),
-            Ok(Some(_)) if nx => Shape::Contradicts(CONTRADICTS),
+            Ok((Some(_), _)) if nx => Shape::Contradicts(CONTRADICTS),
+            Ok((cname, Some((to, owner)))) if !nx && cname.as_ref().is_none_or(|t| *t == to) => {
+                aliased(m, vec![(owner, RecordType::DNAME)], &[name], None)
+            }
             Ok(_) => Shape::Plain,
         };
     }
-    let mut owners: Vec<Name> = Vec::new();
-    loop {
+    let mut chain: Vec<RrsetKey> = Vec::new();
+    // The names followed, and those whose CNAME a DNAME synthesises.
+    let mut seen: Vec<Name> = Vec::new();
+    let mut synthesised: Vec<Name> = Vec::new();
+    let denied = loop {
         if m.answers
             .iter()
             .any(|r| r.record_type() == qtype && r.name.to_lowercase() == name)
         {
-            return if nx {
-                Shape::Contradicts(CONTRADICTS)
-            } else {
-                Shape::Plain
-            };
+            if nx {
+                return Shape::Contradicts(CONTRADICTS);
+            }
+            if !chain.iter().any(|(_, t)| *t == RecordType::DNAME) {
+                return Shape::Plain;
+            }
+            chain.push((name, qtype));
+            break None;
         }
-        let Ok(next) = cname_at(m, &name) else {
-            return Shape::Contradicts(AMBIGUOUS);
+        let (next, alias) = match aliases(&name) {
+            Err(Ambiguous) => return Shape::Contradicts(AMBIGUOUS),
+            Ok((Some(t), dname)) if dname.as_ref().is_none_or(|(to, _)| *to != t) => {
+                (t, (name.clone(), RecordType::CNAME))
+            }
+            Ok((_, Some((to, owner)))) => {
+                synthesised.push(name.clone());
+                (to, (owner, RecordType::DNAME))
+            }
+            Ok(_) => break Some(name),
         };
-        let Some(next) = next else { break };
-        if owners.len() >= MAX_ALIAS_HOPS {
-            return Shape::Unfollowed("a CNAME chain longer than the 16 CNAMEs followed");
+        if seen.len() >= MAX_ALIAS_HOPS {
+            return Shape::Unfollowed("an alias chain longer than the 16 aliases followed");
         }
-        if next == name || owners.contains(&next) {
-            return Shape::Unfollowed("a CNAME loop");
+        if next == name || seen.contains(&next) {
+            return Shape::Unfollowed("an alias loop");
         }
-        owners.push(std::mem::replace(&mut name, next));
-    }
-    if owners.is_empty() {
+        seen.push(std::mem::replace(&mut name, next));
+        if !chain.contains(&alias) {
+            chain.push(alias);
+        }
+    };
+    if chain.is_empty() {
         Shape::Plain
     } else {
-        Shape::Aliased { owners, target: name }
+        aliased(m, chain, &synthesised, denied)
+    }
+}
+
+/// [`Shape::Aliased`] with the answer's RRsets off the chain: those that are neither in `chain`
+/// nor a CNAME at a `synthesised` name. An alias among them names one target too, or the answer
+/// is never Secure.
+fn aliased(m: &Message, chain: Vec<RrsetKey>, synthesised: &[Name], denied: Option<Name>) -> Shape {
+    let mut strays: Vec<RrsetKey> = Vec::new();
+    for r in &m.answers {
+        let key = (r.name.to_lowercase(), r.record_type());
+        if key.1 == RecordType::RRSIG
+            || chain.contains(&key)
+            || strays.contains(&key)
+            || (key.1 == RecordType::CNAME && synthesised.contains(&key.0))
+        {
+            continue;
+        }
+        if alias_at(m, &key.0, key.1).is_err() {
+            return Shape::Contradicts(AMBIGUOUS);
+        }
+        if strays.len() >= MAX_STRAYS {
+            return Shape::Unfollowed("more than the 16 answer RRsets off the alias chain that are judged");
+        }
+        strays.push(key);
+    }
+    Shape::Aliased {
+        chain,
+        denied,
+        strays,
     }
 }
 
@@ -1332,26 +1431,30 @@ fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
         .collect()
 }
 
-/// The CNAME at `owner` within `m`, as a positive answer of its own: the RRset with its
+/// The RRset `(owner, rtype)` within `m`, as a positive answer of its own: the RRset with its
 /// signatures and, when it was expanded from a wildcard, the NSEC/NSEC3 records of its zone that
 /// prove no closer name exists (RFC 4035 §5.3.4; no SOA: hickory searches for the closest
 /// encloser from the name).
-fn cname_part(m: &Message, owner: &Name, class: DNSClass) -> Message {
+fn positive_part(m: &Message, (owner, rtype): &RrsetKey, class: DNSClass) -> Message {
     let mut p = m.clone();
     p.metadata.response_code = ResponseCode::NoError;
-    p.queries = vec![question_in(owner, RecordType::CNAME, class)];
-    p.answers = m
-        .answers
-        .iter()
-        .filter(|r| {
-            r.name.to_lowercase() == *owner
-                && match &r.data {
-                    RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().type_covered == RecordType::CNAME,
-                    _ => r.record_type() == RecordType::CNAME,
-                }
-        })
-        .cloned()
-        .collect();
+    p.queries = vec![question_in(owner, *rtype, class)];
+    p.answers.retain(|r| {
+        r.name.to_lowercase() == *owner
+            && match &r.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().type_covered == *rtype,
+                _ => r.record_type() == *rtype,
+            }
+    });
+    // A DNAME is signed over its lowercase target (RFC 4034 §6.2), which hickory, reading it as
+    // an unknown type, leaves as it came. A label's length (at most 63) is never a letter.
+    for r in &mut p.answers {
+        if let RData::Unknown { code, rdata } = &mut r.data
+            && *code == RecordType::DNAME
+        {
+            rdata.anything.make_ascii_lowercase();
+        }
+    }
     let wildcard = p.answers.iter().any(|r| {
         matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().num_labels < owner.num_labels())
     });
@@ -1390,23 +1493,36 @@ fn denial_part(m: &Message, target: &Name, qtype: RecordType, class: DNSClass) -
     p
 }
 
-/// The questions and responses a CNAME chain is judged by: each CNAME, then the target's denial.
-fn parts(query: &Query, m: &Message, owners: &[Name], target: &Name) -> Option<Vec<Part>> {
+/// The questions and responses an alias chain is judged by ([`Shape::Aliased`]): the chain's
+/// RRsets, the denial that ends it, then the RRsets off the chain.
+fn parts(
+    query: &Query,
+    m: &Message,
+    chain: &[RrsetKey],
+    denied: Option<&Name>,
+    strays: &[RrsetKey],
+) -> Option<Vec<Part>> {
     let class = query.query_class();
-    let mut out = Vec::with_capacity(owners.len() + 1);
-    for o in owners {
-        out.push(Part {
-            question: question_in(o, RecordType::CNAME, class),
-            wire: cname_part(m, o, class).to_vec().ok()?,
+    let positive = |key: &RrsetKey| {
+        Some(Part {
+            question: question_in(&key.0, key.1, class),
+            wire: positive_part(m, key, class).to_vec().ok()?,
             target: false,
-        });
-    }
-    out.push(Part {
-        question: question_in(target, query.query_type(), class),
-        wire: denial_part(m, target, query.query_type(), class).to_vec().ok()?,
-        target: true,
-    });
-    Some(out)
+        })
+    };
+    let denial = |name: &Name| {
+        Some(Part {
+            question: question_in(name, query.query_type(), class),
+            wire: denial_part(m, name, query.query_type(), class).to_vec().ok()?,
+            target: true,
+        })
+    };
+    chain
+        .iter()
+        .map(positive)
+        .chain(denied.map(denial))
+        .chain(strays.iter().map(positive))
+        .collect()
 }
 
 /// What decided a component's verdict, for the verdict's details: the proof errors hickory
@@ -1423,8 +1539,8 @@ struct Diag {
 /// What hickory returned for a validation.
 enum Looked {
     Plain(Result<DnsResponse, NetError>),
-    /// A CNAME chain's parts ([`Shape::Aliased`]), in order: each CNAME, then the target's
-    /// denial. hickory judged the whole response first and didn't refuse it.
+    /// An alias chain's parts ([`parts`]), in order. hickory judged the whole response first and
+    /// didn't refuse it.
     Aliased(Vec<Result<DnsResponse, NetError>>),
     Contradicts(Result<DnsResponse, NetError>, &'static str),
     Unfollowed(&'static str),
@@ -1721,7 +1837,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         Subject::Logged { query, wire } => (query.clone(), Some(Arc::new((query, wire.to_vec()))), None),
         Subject::Fallback { query } => (query.clone(), None, Some(query)),
     };
-    // A logged answer's CNAME chain is read from its wire, a fallback answer's once it came.
+    // A logged answer's alias chain is read from its wire, a fallback answer's once it came.
     let logged_msg = logged.as_ref().and_then(|l| Message::from_vec(&l.1).ok());
     let trace = Arc::new(Mutex::new(Trace::default()));
     let waits = Arc::new(RateWaits::default());
@@ -1743,7 +1859,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     let captured: Arc<Mutex<Vec<String>>> = Arc::default();
     let opts = DnsRequestOptions::default();
     // hickory judges the whole response first (its response-wide checks, a fallback answer's
-    // fetch); a CNAME chain ending in a denial is then judged part by part ([`Shape::Aliased`]).
+    // fetch); an alias chain is then judged part by part ([`Shape::Aliased`]).
     // Each lookup's proof errors are kept apart, so the verdict's details are those of the
     // lookup that decided it ([`Diag`]).
     let fut = {
@@ -1777,10 +1893,14 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 Shape::Plain => (Looked::Plain(whole), vec![whole_diag]),
                 Shape::Contradicts(why) => (Looked::Contradicts(whole, why), vec![whole_diag]),
                 Shape::Unfollowed(why) => (Looked::Unfollowed(why), Vec::new()),
-                Shape::Aliased { owners, target } => {
-                    let Some(parts) = parts(&query, m, &owners, &target) else {
+                Shape::Aliased {
+                    chain,
+                    denied,
+                    strays,
+                } => {
+                    let Some(parts) = parts(&query, m, &chain, denied.as_ref(), &strays) else {
                         return (
-                            Looked::Plain(Err(NetError::from("the CNAME chain can't be written"))),
+                            Looked::Plain(Err(NetError::from("the alias chain can't be written"))),
                             Vec::new(),
                         );
                     };
@@ -2009,7 +2129,8 @@ mod tests {
     use hickory_net::proto::dnssec::{Algorithm, Proof};
     use hickory_net::proto::op::{MessageType, OpCode};
     use hickory_net::proto::rr::SerialNumber;
-    use hickory_net::proto::rr::rdata::{A, CNAME, SOA};
+    use hickory_net::proto::rr::rdata::{A, CNAME, NULL, SOA};
+    use hickory_net::proto::serialize::binary::BinEncodable;
 
     fn n(s: &str) -> Name {
         Name::from_ascii(s).unwrap()
@@ -2021,6 +2142,16 @@ mod tests {
 
     fn cname(owner: &str, target: &str) -> Record {
         r(owner, RData::CNAME(CNAME(n(target))))
+    }
+
+    fn dname(owner: &str, target: &str) -> Record {
+        r(
+            owner,
+            RData::Unknown {
+                code: RecordType::DNAME,
+                rdata: NULL::with(n(target).to_bytes().unwrap()),
+            },
+        )
     }
 
     fn a(owner: &str) -> Record {
@@ -2114,11 +2245,12 @@ mod tests {
                 vec![cname("a.test.", "B.test."), cname("b.test.", "c.test.")]
             ),
             Shape::Aliased {
-                owners: vec![n("a.test."), n("b.test.")],
-                target: n("c.test."),
+                chain: vec![(n("a.test."), TC), (n("b.test."), TC)],
+                denied: Some(n("c.test.")),
+                strays: vec![],
             }
         );
-        // NODATA for another type at the end of the chain is a denial.
+        // NODATA for another type at the end of the chain is a denial; the other type is off it.
         assert_eq!(
             shape_of(
                 "a.test.",
@@ -2127,8 +2259,9 @@ mod tests {
                 vec![cname("a.test.", "b.test."), a("b.test.")]
             ),
             Shape::Aliased {
-                owners: vec![n("a.test.")],
-                target: n("b.test."),
+                chain: vec![(n("a.test."), TC)],
+                denied: Some(n("b.test.")),
+                strays: vec![(n("b.test."), TA)],
             }
         );
         // The rcode contradicts the data.
@@ -2171,9 +2304,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         match shape_of("h0.test.", TA, NXDomain, chain(MAX_ALIAS_HOPS)) {
-            Shape::Aliased { owners, target } => {
-                assert_eq!(owners.len(), MAX_ALIAS_HOPS);
-                assert_eq!(target, n(&format!("h{MAX_ALIAS_HOPS}.test.")));
+            Shape::Aliased { chain, denied, .. } => {
+                assert_eq!(chain.len(), MAX_ALIAS_HOPS);
+                assert_eq!(denied, Some(n(&format!("h{MAX_ALIAS_HOPS}.test."))));
             }
             other => panic!("{other:?}"),
         }
@@ -2189,6 +2322,133 @@ mod tests {
                 shape_of("a.test.", TA, NoError, answers),
                 Shape::Unfollowed(_)
             ));
+        }
+    }
+
+    /// Issue #270: a DNAME stands for the CNAMEs synthesised from it, whatever ends the chain.
+    #[test]
+    fn dname_chains_take_their_shape() {
+        use RecordType::{A as TA, CNAME as TC, DNAME as TD};
+        use ResponseCode::{NXDomain, NoError};
+        let shape_of = |qname, qtype, rcode, answers| {
+            let (q, m) = msg(qname, qtype, rcode, answers);
+            shape(&q, &m)
+        };
+        let aliased = |chain: &[(&str, RecordType)], denied: Option<&str>, strays: &[(&str, RecordType)]| {
+            let keys = |l: &[(&str, RecordType)]| l.iter().map(|(o, t)| (n(o), *t)).collect();
+            Shape::Aliased {
+                chain: keys(chain),
+                denied: denied.map(n),
+                strays: keys(strays),
+            }
+        };
+        let d = || dname("d.test.", "O.test.");
+        let synthesised = || cname("x.d.test.", "x.o.test.");
+        let dn = ("d.test.", TD);
+        // Data or a denial at the end; the DNAME without its CNAME rewrites the name as well.
+        for answers in [
+            vec![d(), synthesised(), a("x.o.test.")],
+            vec![d(), a("x.o.test.")],
+        ] {
+            assert_eq!(
+                shape_of("X.d.test.", TA, NoError, answers),
+                aliased(&[dn, ("x.o.test.", TA)], None, &[])
+            );
+        }
+        assert_eq!(
+            shape_of("x.d.test.", TA, NXDomain, vec![d(), synthesised()]),
+            aliased(&[dn], Some("x.o.test."), &[])
+        );
+        assert_eq!(
+            shape_of(
+                "x.d.test.",
+                TA,
+                NXDomain,
+                vec![d(), synthesised(), a("x.o.test.")]
+            ),
+            Shape::Contradicts(CONTRADICTS)
+        );
+        // A CNAME question: answered by the synthesised CNAME, there or not.
+        for answers in [vec![d(), synthesised()], vec![d()]] {
+            assert_eq!(
+                shape_of("x.d.test.", TC, NoError, answers),
+                aliased(&[dn], None, &[])
+            );
+        }
+        // A CNAME the DNAME doesn't synthesise stands at its own owner, the DNAME off the chain.
+        let other = || cname("x.d.test.", "else.test.");
+        assert_eq!(
+            shape_of("x.d.test.", TA, NXDomain, vec![d(), other()]),
+            aliased(&[("x.d.test.", TC)], Some("else.test."), &[dn])
+        );
+        assert_eq!(
+            shape_of("x.d.test.", TC, NoError, vec![d(), other()]),
+            Shape::Plain
+        );
+        // A DNAME doesn't rewrite its own owner, and the closest one applies.
+        assert_eq!(
+            shape_of("d.test.", TA, NoError, vec![d()]),
+            Shape::Plain,
+            "no alias at the name"
+        );
+        assert_eq!(
+            shape_of(
+                "y.x.d.test.",
+                TA,
+                NXDomain,
+                vec![d(), dname("x.d.test.", "p.test.")]
+            ),
+            aliased(&[("x.d.test.", TD)], Some("y.p.test."), &[dn])
+        );
+        // The same DNAME twice in a chain is one part; a DNAME into itself never ends.
+        assert_eq!(
+            shape_of(
+                "x.d.test.",
+                TA,
+                NXDomain,
+                vec![d(), cname("x.o.test.", "y.d.test.")]
+            ),
+            aliased(&[dn, ("x.o.test.", TC)], Some("y.o.test."), &[])
+        );
+        assert!(matches!(
+            shape_of("x.d.test.", TA, NoError, vec![dname("d.test.", "d.d.test.")]),
+            Shape::Unfollowed(_)
+        ));
+        // More than one target.
+        for qtype in [TA, TC] {
+            assert_eq!(
+                shape_of(
+                    "x.d.test.",
+                    qtype,
+                    NoError,
+                    vec![d(), synthesised(), dname("d.test.", "p.test.")]
+                ),
+                Shape::Contradicts(AMBIGUOUS)
+            );
+        }
+    }
+
+    /// Issue #270: every answer RRset off an alias chain is a part, once, up to the cap; an
+    /// alias among them with more than one target is never Secure.
+    #[test]
+    fn rrsets_off_the_chain_are_parts() {
+        let shape_of = |extra: Vec<Record>| {
+            let mut answers = vec![cname("a.test.", "gone.test.")];
+            answers.extend(extra);
+            let (q, m) = msg("a.test.", RecordType::A, ResponseCode::NXDomain, answers);
+            shape(&q, &m)
+        };
+        let strays = |len: usize| (0..len).map(|i| a(&format!("s{i}.test."))).collect::<Vec<_>>();
+        match shape_of([strays(MAX_STRAYS), strays(MAX_STRAYS)].concat()) {
+            Shape::Aliased { strays, .. } => assert_eq!(strays.len(), MAX_STRAYS),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(shape_of(strays(MAX_STRAYS + 1)), Shape::Unfollowed(_)));
+        for two in [
+            vec![cname("s.test.", "b.test."), cname("s.test.", "c.test.")],
+            vec![dname("s.test.", "b.test."), dname("s.test.", "c.test.")],
+        ] {
+            assert_eq!(shape_of(two), Shape::Contradicts(AMBIGUOUS));
         }
     }
 
@@ -2224,14 +2484,14 @@ mod tests {
         assert!(d.answers.is_empty());
         assert_eq!(owners(&d.authorities), owners(&m.authorities[2..]));
         // The wildcard-expanded CNAME: NOERROR, its RRset, and test.'s NSEC (no SOA).
-        let p = cname_part(&m, &n("x.wild.test."), DNSClass::IN);
+        let p = positive_part(&m, &(n("x.wild.test."), RecordType::CNAME), DNSClass::IN);
         assert_eq!(p.metadata.response_code, ResponseCode::NoError);
         assert_eq!(owners(&p.answers), owners(&m.answers));
         assert_eq!(owners(&p.authorities), owners(&m.authorities[..2]));
         // A CNAME not expanded from a wildcard carries no proof.
         m.answers[1] = sig("x.wild.test.", RecordType::CNAME, "test.", 3);
         assert!(
-            cname_part(&m, &n("x.wild.test."), DNSClass::IN)
+            positive_part(&m, &(n("x.wild.test."), RecordType::CNAME), DNSClass::IN)
                 .authorities
                 .is_empty()
         );
