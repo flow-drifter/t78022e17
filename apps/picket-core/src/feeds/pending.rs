@@ -556,6 +556,7 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
     let _guard = super::JobGuard::new(s.clone(), feed);
     let f = feed.to_string();
     let alerts = s.alerts.clone();
+    let clock = s.clock.clone();
     let coalesced = s.events.coalesced().clone();
     let r = s
         .db
@@ -585,7 +586,7 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
                 return Ok(Err(superseded(run, newest)));
             }
             let held = row.status == Some(RunStatus::Held);
-            let resolution = Resolution::new("discarded", "admin", run, None);
+            let resolution = Resolution::new("discarded", "admin", run, None, clock.now_ts());
             if held {
                 tx.execute(
                     "UPDATE feed_runs SET status = 'rejected', gate = 'discarded', error = ?2, resolution_json = ?3 WHERE id = ?1",

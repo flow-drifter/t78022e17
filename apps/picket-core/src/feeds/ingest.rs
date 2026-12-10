@@ -154,6 +154,10 @@ pub(crate) fn dropped_reason(started: i64, refused: i64) -> String {
 /// while the feed is still the one it was received for, a rejected import run (gate
 /// `import_dropped`, changing nothing) says why, with `feed_held` raised as for an import run
 /// rejected at its start. Returns that run's `feed_run` event item.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one dropped import, recorded in the caller's transaction"
+)]
 pub(crate) fn record_dropped_import(
     tx: &rusqlite::Transaction<'_>,
     alerts: &crate::alerts::Alerts,
@@ -161,6 +165,7 @@ pub(crate) fn record_dropped_import(
     import: i64,
     source_gen: Option<i64>,
     reason: &str,
+    now: &str,
     ch: &mut AlertChanges,
 ) -> Result<Option<crate::web::events::FeedRunItem>> {
     let feed = def.id.as_str();
@@ -169,7 +174,6 @@ pub(crate) fn record_dropped_import(
         // Deleted, created again or retargeted since: the import went with its feed.
         return Ok(None);
     }
-    let now = ts(&crate::util::now());
     tx.execute(
         "INSERT INTO feed_run_ids(feed_id, at) VALUES (?1, ?2)",
         params![feed, now],
@@ -860,7 +864,7 @@ impl IngestJob {
         };
         let params = IngestParams::of(&def);
         let feed = self.feed.clone();
-        let now = crate::util::now();
+        let now = self.state.clock.now();
         // An import's record, and whether the feed's settings are still those it was checked
         // against (feeds.md §4).
         let mut import_blob: Option<String> = None;
@@ -973,6 +977,7 @@ impl IngestJob {
         let check_gen = import_id
             .map(|(_, source_gen)| source_gen)
             .or_else(|| self.work.source_gen());
+        let clock = self.state.clock.clone();
         let run_id = self
             .state
             .db
@@ -1015,12 +1020,12 @@ impl IngestJob {
                 };
                 tx.execute(
                     "INSERT INTO feed_run_ids(feed_id, at) VALUES (?1, ?2)",
-                    params![feed2, crate::util::now_ts()],
+                    params![feed2, clock.now_ts()],
                 )?;
                 let id = tx.last_insert_rowid();
                 tx.execute(
                     "INSERT OR REPLACE INTO feed_runs_open(run_id, feed_id, started_at) VALUES (?1, ?2, ?3)",
-                    params![id, feed2, crate::util::now_ts()],
+                    params![id, feed2, clock.now_ts()],
                 )?;
                 // The feed's store: created with its first run (a feed created again after a
                 // deletion gets a new one; the deleted feed's is closed).
@@ -1349,7 +1354,7 @@ impl IngestJob {
     /// of a held run that has waited `confirm_after` confirms it (applied); otherwise it holds,
     /// keeping the hold's start when it is within the held run's limit.
     fn hold_outcome(&self, run: &mut Run, reason: String, within_held: bool) -> Outcome {
-        let now = crate::util::now();
+        let now = self.state.clock.now();
         let since = run.held_since.or(run
             .held
             .as_ref()
@@ -1377,7 +1382,7 @@ impl IngestJob {
             run.supersede = Some(h.id);
         }
         if let (Work::Regate { .. }, Outcome::Held(_)) = (&self.work, &outcome) {
-            run.new_held_since = run.held_since.or(Some(crate::util::now()));
+            run.new_held_since = run.held_since.or(Some(self.state.clock.now()));
         }
         run.outcome = Some(outcome);
     }
@@ -1474,7 +1479,7 @@ impl IngestJob {
     async fn listing(&mut self, run: &mut Run, live_open: u64) -> Result<Listing> {
         if matches!(self.work, Work::Expire) {
             return Ok(Listing::Expire {
-                cutoffs: expiry_cutoffs(&run.params, crate::util::now()),
+                cutoffs: expiry_cutoffs(&run.params, self.state.clock.now()),
             });
         }
         let feed = self.feed.clone();
@@ -1564,7 +1569,7 @@ impl IngestJob {
                 .and_then(|r| r.kind)
                 .unwrap_or(RunKind::Download),
         };
-        let now = crate::util::now();
+        let now = self.state.clock.now();
         let (version, updated_at, downloaded_at, confirmed_at, new_last) = match &self.work {
             Work::Download(d) => (
                 Some(d.version.clone()),
@@ -1713,6 +1718,7 @@ impl IngestJob {
         let check_gen = self.work.source_gen();
         let coalesced = state.events.coalesced().clone();
         let stores = state.entries.registry().clone();
+        let clock = state.clock.clone();
         let written = state
             .db
             .write(move |c| {
@@ -1774,8 +1780,8 @@ impl IngestJob {
                     // another gate, or still held after a re-gate (nothing ended).
                     let by = judged_by.unwrap_or("check");
                     let resolution = match status {
-                        RunStatus::Accepted => Some(store::Resolution::new("accepted", by, run_id, None)),
-                        RunStatus::Rejected => Some(store::Resolution::new("rejected", by, old, gate)),
+                        RunStatus::Accepted => Some(store::Resolution::new("accepted", by, run_id, None, clock.now_ts())),
+                        RunStatus::Rejected => Some(store::Resolution::new("rejected", by, old, gate, clock.now_ts())),
                         _ => None,
                     }
                     .map(|r| r.json());
@@ -1873,7 +1879,7 @@ impl IngestJob {
                         params![
                             old,
                             format!("superseded by run {run_id}"),
-                            store::Resolution::new("superseded", "download", run_id, None).json()
+                            store::Resolution::new("superseded", "download", run_id, None, clock.now_ts()).json()
                         ],
                     )?;
                 }
@@ -1895,7 +1901,7 @@ impl IngestJob {
                         let (new_counts, samples) = if work_is_import {
                             (BTreeMap::new(), vec![])
                         } else {
-                            update_policy_drops(tx, &feed, run_id, &drops)?
+                            update_policy_drops(tx, &feed, run_id, &drops, &clock.now_ts())?
                         };
                         if new_counts.values().sum::<u64>() > 0 {
                             let spec = RaiseSpec::new(
@@ -2084,6 +2090,7 @@ fn update_policy_drops(
     feed: &str,
     run: i64,
     drops: &[(String, String)],
+    now: &str,
 ) -> rusqlite::Result<(BTreeMap<String, u64>, Vec<String>)> {
     let mut new_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut samples = Vec::new();
@@ -2115,7 +2122,7 @@ fn update_policy_drops(
     tx.execute(
         "UPDATE policy_drops SET status = 'resolved', resolved_at = ?3
          WHERE feed_id = ?1 AND status = 'open' AND last_seen_run < ?2",
-        params![feed, run, crate::util::now_ts()],
+        params![feed, run, now],
     )?;
     // At most MAX_DROPS_PER_FEED rows per feed: the oldest resolved ones go first.
     let n: i64 = tx.query_row(

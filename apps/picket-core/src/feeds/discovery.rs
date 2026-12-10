@@ -346,13 +346,14 @@ pub struct Reviewed {
 /// Records the review of `feed` and, for `keep`, resolves its `feed_added`.
 async fn mark(s: &SharedState, feed: &str, action: &'static str) -> anyhow::Result<()> {
     let alerts = s.alerts.clone();
+    let clock = s.clock.clone();
     let feed = feed.to_string();
     let ch =
         s.db.write(move |c| {
             let tx = c.transaction()?;
             tx.execute(
                 "UPDATE feed_state SET reviewed_at = ?2, review_action = ?3 WHERE feed_id = ?1",
-                params![feed, crate::util::now_ts(), action],
+                params![feed, clock.now_ts(), action],
             )?;
             let mut ch = AlertChanges::default();
             if action == "keep" {

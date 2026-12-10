@@ -409,10 +409,7 @@ fn set_state_column(
 /// A new generation id for `key` from `feed_run_ids`, whose AUTOINCREMENT never hands out an id
 /// twice; the id row is deleted at once, only the sequence moves ([`new_source_gen`]).
 fn next_generation(c: &Connection, key: &str) -> rusqlite::Result<i64> {
-    c.execute(
-        "INSERT INTO feed_run_ids(feed_id, at) VALUES (?1, ?2)",
-        params![key, crate::util::now_ts()],
-    )?;
+    c.execute("INSERT INTO feed_run_ids(feed_id, at) VALUES (?1, '')", [key])?;
     let g = c.last_insert_rowid();
     c.execute("DELETE FROM feed_run_ids WHERE id = ?1", [g])?;
     Ok(g)
@@ -525,6 +522,7 @@ pub fn add_import(
     blob: &str,
     source_gen: Option<i64>,
     binding: &ImportBinding,
+    now: &str,
 ) -> rusqlite::Result<i64> {
     c.execute(
         "INSERT INTO feed_imports(feed_id, blob, source_gen, params_json, at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -533,7 +531,7 @@ pub fn add_import(
             blob,
             source_gen,
             serde_json::to_string(binding).unwrap_or_else(|_| "{}".into()),
-            crate::util::now_ts()
+            now
         ],
     )?;
     Ok(c.last_insert_rowid())
@@ -808,13 +806,13 @@ pub struct Resolution {
 }
 
 impl Resolution {
-    pub fn new(how: &str, by: &str, run: i64, gate: Option<&str>) -> Self {
+    pub fn new(how: &str, by: &str, run: i64, gate: Option<&str>, at: String) -> Self {
         Self {
             how: how.into(),
             by: by.into(),
             run,
             gate: gate.map(str::to_string),
-            at: crate::util::now_ts(),
+            at,
         }
     }
 
@@ -1180,5 +1178,5 @@ pub fn manual_file(c: &Connection, feed: &str) -> rusqlite::Result<Option<(Strin
         },
     )
     .optional()
-    .map(|o| o.map(|(b, v, s)| (b, v, parse_ts(&s).unwrap_or_else(Timestamp::now))))
+    .map(|o| o.map(|(b, v, s)| (b, v, parse_ts(&s).unwrap_or_default())))
 }

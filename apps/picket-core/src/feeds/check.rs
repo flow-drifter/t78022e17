@@ -203,11 +203,11 @@ pub(crate) struct FeedBefore {
     pub source: Option<store::StoredSource>,
 }
 
-pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str) -> Result<FeedBefore> {
+pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp) -> Result<FeedBefore> {
     let st = store::load_state(c, f)?;
     let newest_download = store::newest_download(c, f)?;
     let newest_blob = store::newest_with_blob(c, f)?.and_then(|r| r.blob);
-    let since = crate::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 7)));
+    let since = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * 7)));
     let mean_unchanged_bytes: Option<f64> = c.query_row(
         "SELECT avg(bytes) FROM feed_checks WHERE feed_id = ?1 AND ok = 1 AND changed = 0 AND t >= ?2 AND method <> 'bootstrap'",
         rusqlite::params![f, since],
@@ -503,7 +503,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 let stored = store::stored_provider(&tx, &p)?;
                 let mut befores = HashMap::new();
                 for f in &fids {
-                    befores.insert(f.clone(), load_feed_before(&tx, f)?);
+                    befores.insert(f.clone(), load_feed_before(&tx, f, now)?);
                 }
                 // A nudge after this time makes the provider due again (feed-scheduling.md §7).
                 store::ensure_provider_state(&tx, &p)?;
@@ -1501,7 +1501,7 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
             alerts.resolve_in(
                 &tx,
                 &format!("feed_down:{f}"),
-                Some(&json!({"cleared": crate::util::now_ts()})),
+                Some(&json!({"cleared": s2.clock.now_ts()})),
                 &mut ch,
             )?;
             stale::after_check(&tx, &alerts, &stale_in, &mut ch)?;
@@ -1665,7 +1665,7 @@ async fn on_unchanged(
                     rusqlite::params![
                         h,
                         "superseded: the source serves an earlier version again",
-                        store::Resolution::new("superseded", "check", by_run, None).json()
+                        store::Resolution::new("superseded", "check", by_run, None, s2.clock.now_ts()).json()
                     ],
                 )?;
                 if n > 0 {
@@ -1681,7 +1681,7 @@ async fn on_unchanged(
             alerts.resolve_in(
                 &tx,
                 &format!("feed_down:{f}"),
-                Some(&json!({"cleared": crate::util::now_ts()})),
+                Some(&json!({"cleared": s2.clock.now_ts()})),
                 &mut ch,
             )?;
             stale::after_check(&tx, &alerts, &stale_in, &mut ch)?;

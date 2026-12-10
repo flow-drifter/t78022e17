@@ -1478,6 +1478,7 @@ impl Feeds {
                 let def = self.def(feed);
                 tokio::spawn(async move {
                     let alerts = s.alerts.clone();
+                    let clock = s.clock.clone();
                     let coalesced = s.events.coalesced().clone();
                     let f2 = f.clone();
                     let r =
@@ -1491,7 +1492,14 @@ impl Feeds {
                                 let reason = ingest::dropped_reason(n.started(), n.refused);
                                 event = match &def {
                                     Some(def) => ingest::record_dropped_import(
-                                        &tx, &alerts, def, id, sgen, &reason, &mut ch,
+                                        &tx,
+                                        &alerts,
+                                        def,
+                                        id,
+                                        sgen,
+                                        &reason,
+                                        &clock.now_ts(),
+                                        &mut ch,
                                     )?,
                                     None => {
                                         store::delete_import(&tx, id, &f2, sgen)?;
@@ -1919,10 +1927,11 @@ impl Feeds {
             .unwrap_or_default();
         for (id, provider) in feeds {
             let (f, p) = (id.clone(), provider.clone());
+            let clock = state.clock.clone();
             let loaded = state
                 .db
                 .read(move |c| {
-                    let obs = schedule::epoch_observations(c, &f, Timestamp::now())?;
+                    let obs = schedule::epoch_observations(c, &f, clock.now())?;
                     let k = store::load_provider_state(c, &p)?.k;
                     Ok::<_, anyhow::Error>((obs, k))
                 })

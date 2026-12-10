@@ -165,7 +165,7 @@ pub struct DelaySample {
 
 async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
     let id = def.id.clone();
-    let now = Timestamp::now();
+    let now = s.clock.now();
     let day = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24)));
     let week = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * 7)));
     let f = id.clone();
@@ -279,7 +279,7 @@ async fn feed_formats() -> Json<Vec<crate::config::applies::FormatInfo>> {
 }
 
 async fn hits_24h(s: &SharedState, feed: &str) -> Hits {
-    let since = (Timestamp::now() - jiff::SignedDuration::from_hours(24)).as_millisecond();
+    let since = (s.clock.now() - jiff::SignedDuration::from_hours(24)).as_millisecond();
     let f = feed.to_string();
     s.metrics_db
         .read(move |c| Ok::<_, anyhow::Error>(hits_in(c, &f, since)?))
@@ -420,6 +420,14 @@ impl RangedPageQuery {
     }
 }
 
+/// A range's ends in the storage form; none without a range.
+fn bounds(range: Option<crate::web::range::Range>) -> (Option<String>, Option<String>) {
+    (
+        range.map(|r| crate::util::ts(&r.from)),
+        range.map(|r| crate::util::ts(&r.to)),
+    )
+}
+
 /// A run's time for a range: when its content was downloaded, else when it was confirmed or
 /// applied (a confirmation, a re-gate, a re-ingest).
 const RUN_TIME: &str = "coalesce(downloaded_at, confirmed_at, updated_at)";
@@ -433,11 +441,8 @@ async fn runs(
     let page = q.page();
     let before = cursor_i64(&page)?;
     let lim = limit(&page)?;
-    let range = q.range.parse(false, crate::util::now())?;
-    let (from, to) = (
-        range.map(|r| crate::util::ts(&r.from)),
-        range.map(|r| crate::util::ts(&r.to)),
-    );
+    let range = q.range.parse(false, s.clock.now())?;
+    let (from, to) = bounds(range);
     let (mut items, oldest) =
         s.db.read(move |c| {
             let mut st = c.prepare(&format!(
@@ -825,7 +830,7 @@ async fn schedule_view(
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<ScheduleView>> {
     let def = def_of(&s, &id).await?;
-    let now = super::schedule::to_secs(Timestamp::now());
+    let now = super::schedule::to_secs(s.clock.now());
     let l = s.feeds.learner(&id);
     let provider = def.provider.as_deref().and_then(|p| s.feeds.provider_def(p));
     Ok(Json(ScheduleView {
@@ -2247,11 +2252,8 @@ async fn provider_checks(
     let page = q.page();
     let before = cursor_i64(&page)?;
     let lim = limit(&page)?;
-    let range = q.range.parse(false, crate::util::now())?;
-    let (from, to) = (
-        range.map(|r| crate::util::ts(&r.from)),
-        range.map(|r| crate::util::ts(&r.to)),
-    );
+    let range = q.range.parse(false, s.clock.now())?;
+    let (from, to) = bounds(range);
     let (mut items, oldest) =
         s.db.read(move |c| {
             let mut st = c.prepare(
