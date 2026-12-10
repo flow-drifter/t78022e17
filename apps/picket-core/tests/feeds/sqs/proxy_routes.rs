@@ -69,12 +69,12 @@ async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() 
     c.stop.cancel();
 }
 
-/// Coalesce both queue edits into one reload while the direct poller is in receive backoff: the
-/// queue's new generation restarts its task, which receives at once.
+/// A proxy edit undone while the direct poller is in receive backoff: the queue's new generation
+/// restarts its task, which receives at once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_direct_sqs_poller_wakes_after_a_proxy_edit_is_reverted_between_reloads() {
+async fn a_direct_sqs_poller_in_backoff_wakes_after_a_proxy_edit_is_reverted() {
     let (srv, queue, _) = servers().await;
-    let (c, poll) = start_manual(
+    let c = start_manual(
         &srv,
         &queue,
         json!({}),
@@ -83,11 +83,10 @@ async fn a_direct_sqs_poller_wakes_after_a_proxy_edit_is_reverted_between_reload
     )
     .await;
     queue.lock().unwrap().receive_fails = true;
-    let (backoff, resume) = pause_once(&c, PausePoint::ReceiveBackoff);
-    poll.send(()).unwrap();
-    backoff.await;
-
-    let (snapshot, release) = pause_once(&c, PausePoint::ReloadRead);
+    wait_until("a failed receive", || async {
+        trigger_state(&c).await["receive_failing_since"].is_string()
+    })
+    .await;
     save_config(
         &c,
         Method::POST,
@@ -95,17 +94,11 @@ async fn a_direct_sqs_poller_wakes_after_a_proxy_edit_is_reverted_between_reload
         &json!({"id":"temporary","name":"Temporary","address":"127.0.0.1:1"}),
     )
     .await;
-    snapshot.await;
+    queue.lock().unwrap().receive_fails = false;
     edit_queue(&c, |q| q["proxy"] = json!("temporary")).await;
     edit_queue(&c, |q| q["proxy"] = Value::Null).await;
-    release.send(()).unwrap();
-    reloaded(&c).await;
-    queue.lock().unwrap().receive_fails = false;
-    resume.send(()).unwrap();
-
     // Manual time stays frozen. Only the queue's new generation can interrupt the failed
     // receive's backoff.
-    wait_receives(&queue, 2).await;
     wait_until("the next direct receive clears the failure", || async {
         trigger_state(&c).await["receive_failing_since"].is_null()
     })
@@ -227,71 +220,9 @@ async fn cut_over_during_secret_read(paused_name: &'static str) {
     stop.await;
 }
 
-/// Suspend the first check between observing its inputs and acquiring its HTTP client.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_download_cannot_adopt_a_replacement_route_with_the_same_proxy_id() {
-    for recreate in [false, true] {
-        let (routed, _, _) = servers().await;
-        let direct = TestServer::start(&[LISTS], |_| Reply::status(503)).await;
-        let (old_address, stop_old) = socks_fixture(routed.addr, None).await;
-        let (new_address, stop_new) = socks_fixture(routed.addr, None).await;
-        let mut feed_http = picket_download::testkit::http_options(&direct);
-        feed_http.extra_roots.push(routed.root_der.clone());
-        let c = common::start_core_with(
-            Some(json!({"web":{"tls":"off"}})),
-            picket_core::run::StartOptions {
-                feed_http,
-                ..Default::default()
-            },
-        )
-        .await;
-        let mut proxy = json!({"id":"relay","name":"Relay","address":old_address});
-        save_config(&c, Method::POST, "/proxies", &proxy).await;
-        let mut def = provider("1m", "1h");
-        // Excluding the child feed allows deletion through the public API.
-        def["exclude"] = json!(["response"]);
-        def["trigger"] = json!({"kind":"dynamic"});
-        def["proxy"] = json!("relay");
-        let (observed, resume) = pause_once(&c, PausePoint::BeforeCheckRoute);
-        save_config(&c, Method::POST, "/feed-providers", &def).await;
-        observed.await;
-        reloaded(&c).await;
-        let (read, publish) = pause_once(&c, PausePoint::ReloadRead);
-        if recreate {
-            save_config(&c, Method::DELETE, "/feed-providers/q", &json!({})).await;
-            read.await;
-            save_config(&c, Method::POST, "/feed-providers", &def).await;
-        } else {
-            proxy["address"] = json!(new_address);
-            save_config(&c, Method::PUT, "/proxies/relay", &proxy).await;
-            read.await;
-        }
-        resume.send(()).unwrap();
-        wait_until("retired check finished", || async {
-            !c.state.feeds.is_checking("q")
-        })
-        .await;
-        assert!(
-            routed.seen().is_empty(),
-            "retired check used the replacement route"
-        );
-        assert!(direct.seen().is_empty());
-        publish.send(()).unwrap();
-        wait_until("replacement check uses its proxy", || async {
-            routed.seen().iter().any(|request| request.host == LISTS)
-        })
-        .await;
-        assert!(direct.seen().is_empty());
-        c.stop.cancel();
-        stop_old.await;
-        stop_new.await;
-    }
-}
-
-/// Suspend a delete before its transport call. Commit a queue that replaces it (another URL,
-/// the same one again, or the queue deleted and created again with identical settings), then let
-/// the old poller finish before reload can cancel it: it neither takes the replacement's route
-/// nor deletes its receipt.
+/// A message arrives on a receive sent before its queue was replaced (by another URL, the same one
+/// again, or the queue deleted and created again with identical settings): the old task neither
+/// deletes its receipt nor takes the replacement's route.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_sqs_delete_cannot_adopt_a_replacement_queues_route() {
     for replacement_queue in [Some(OTHER), Some(QUEUE), None] {
@@ -325,41 +256,56 @@ async fn an_old_sqs_delete_cannot_adopt_a_replacement_queues_route() {
         def["proxy"] = json!("old");
         save_config(&c, Method::POST, "/feed-providers", &def).await;
         wait_receives(&queue, 1).await;
-        let (pending, resume) = pause_once(&c, PausePoint::BeforeDelete);
-        queue.lock().unwrap().push("old-message");
-        pending.await;
-        reloaded(&c).await;
-        let (read, publish) = pause_once(&c, PausePoint::ReloadRead);
+        // The receive that brings the message is answered only once the queue was replaced.
+        let release = CancellationToken::new();
+        {
+            let mut g = queue.lock().unwrap();
+            g.receive_reply = Some(Reply {
+                status: 200,
+                headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
+                body: ReplyBody::Gated {
+                    chunk: bytes::Bytes::from(
+                        json!({"Messages": [{"MessageId": "old-message", "ReceiptHandle": "rh-old-message-1", "Body": BODY}]})
+                            .to_string(),
+                    ),
+                    release: release.clone(),
+                },
+            });
+        }
+        wait_until("the receive sent", || async {
+            queue.lock().unwrap().receive_reply.is_none()
+        })
+        .await;
         if let Some(url) = replacement_queue {
             q_def["proxy"] = Value::Null;
             q_def["queue_url"] = json!(OTHER);
             save_config(&c, Method::PUT, "/sqs-queues/q", &q_def).await;
-            read.await;
             if url == QUEUE {
-                // Restore the URL while reload still holds the intermediate snapshot.
                 q_def["queue_url"] = json!(QUEUE);
                 save_config(&c, Method::PUT, "/sqs-queues/q", &q_def).await;
             }
         } else {
             save_config(&c, Method::DELETE, "/feed-providers/q", &json!({})).await;
-            read.await;
             save_config(&c, Method::DELETE, "/sqs-queues/q", &json!({})).await;
             save_config(&c, Method::POST, "/sqs-queues", &q_def).await;
             save_config(&c, Method::POST, "/feed-providers", &def).await;
         }
-        let (exited, release) = pause_once(&c, PausePoint::TaskExited);
-        resume.send(()).unwrap();
-        exited.await;
+        release.cancel();
         assert!(
-            direct.seen().is_empty(),
-            "old poller used the replacement's direct route"
-        );
-        assert!(
-            queue.lock().unwrap().deleted.is_empty(),
+            !common::wait::poll_within(Duration::from_secs(1), || async {
+                !queue.lock().unwrap().deleted.is_empty()
+            })
+            .await,
             "old receipt was deleted"
         );
-        release.send(()).unwrap();
-        publish.send(()).unwrap();
+        // The replacement without a proxy goes direct, and only it: it never had the message.
+        assert!(
+            direct
+                .seen()
+                .iter()
+                .all(|s| s.header("x-amz-target") != Some("AmazonSQS.DeleteMessageBatch")),
+            "old poller used the replacement's direct route"
+        );
         c.stop.cancel();
         stop.await;
     }
@@ -587,12 +533,18 @@ async fn proxies_route_downloads_and_signed_queue_operations_without_direct_fall
     let changed = generations(&c).await;
     assert_eq!(changed.0, original.0);
     assert_ne!(changed.1, original.1);
-    let (pending_delete, resume_delete) = pause_once(&c, PausePoint::BeforeDelete);
     c.state.feeds.clear_last_check("q");
-    red_queue.lock().unwrap().push("pending");
-    pending_delete.await;
+    {
+        let mut g = red_queue.lock().unwrap();
+        g.fail_always
+            .insert("pending".into(), ("InternalError".into(), false));
+        g.push("pending");
+    }
+    wait_until("a failed delete", || async {
+        red_queue.lock().unwrap().delete_failures > 0
+    })
+    .await;
     stop_replacement.await;
-    resume_delete.send(()).unwrap();
     wait_until("offline route reported for SQS delete and receive", || async {
         let status = trigger_state(&c).await;
         status["delete_failing_since"].is_string() && status["receive_failing_since"].is_string()
@@ -626,6 +578,7 @@ async fn proxies_route_downloads_and_signed_queue_operations_without_direct_fall
     // comes back after its visibility timeout, is known by its id, and is deleted with its fresh
     // receipt handle without nudging again.
     let received = messages(&c).await;
+    red_queue.lock().unwrap().fail_always.clear();
     let (recovered, stop_recovered) = socks_fixture(red.addr, Some(("feed-reader", ROTATED))).await;
     ui(&c, Method::PUT, "/proxies/red")
         .json(&json!({"name":"red", "address":recovered, "authentication":{

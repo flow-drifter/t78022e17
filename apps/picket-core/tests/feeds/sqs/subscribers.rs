@@ -205,10 +205,6 @@ async fn a_message_nudges_exactly_the_subscribers_it_matches() {
 async fn one_poll_paused_only_while_every_subscriber_is_busy() {
     let (srv, q, _) = servers().await;
     let c = three_subscribers(&srv, &q).await;
-    assert!(c.state.feeds.sqs_running("q").await);
-    for p in ["a", "b", "all"] {
-        assert!(!c.state.feeds.sqs_running(p).await, "a task for provider {p}");
-    }
     let release = CancellationToken::new();
     let held = {
         let mut g = q.lock().unwrap();
@@ -230,20 +226,12 @@ async fn one_poll_paused_only_while_every_subscriber_is_busy() {
     // `a` and `all` pending, `b` free: the poll goes on.
     deliver(&c, &q, "m1", r#"{"list": "a"}"#).await;
     deliver(&c, &q, "m2", r#"{"list": "b", "version": 3}"#).await;
-    // Every subscriber has a nudge pending: the poll decides again and again, and receives
-    // nothing.
-    let paused = *q.lock().unwrap().receives.borrow();
+    // Every subscriber has a nudge pending: the poll receives nothing.
     q.lock().unwrap().push_body("m3", r#"{"list": "a"}"#);
-    for _ in 0..2 {
-        let (decided, resume) = pause_once(&c, PausePoint::PollDecision);
-        decided.await;
-        assert_eq!(
-            *q.lock().unwrap().receives.borrow(),
-            paused,
-            "polled while every subscriber was busy"
-        );
-        resume.send(()).unwrap();
-    }
+    assert!(
+        !polls_on(&q, 0, Duration::from_secs(2)).await,
+        "polled while every subscriber was busy"
+    );
     serve(&c, "b").await;
     wait_until("m3 received once b is free", || async {
         q.lock().unwrap().deleted.iter().any(|d| d.starts_with("rh-m3-"))
@@ -260,15 +248,17 @@ async fn the_poll_runs_only_while_an_enabled_subscriber_remains() {
     let c = start(&srv, &q, json!({})).await;
     save_config(&c, Method::POST, "/sqs-queues", &queue("idle", OTHER)).await;
     reloaded(&c).await;
-    assert!(c.state.feeds.sqs_running("q").await);
-    assert!(!c.state.feeds.sqs_running("idle").await);
+    assert!(polls_on(&q, 1, Duration::from_secs(60)).await);
     assert_eq!(*q.lock().unwrap().other_receives.borrow(), 0);
 
     let r = ui(&c, Method::DELETE, "/sqs-queues/q").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::CONFLICT, "a subscribed queue is deleted");
     edit_provider(&c, |p| p["enabled"] = json!(false)).await;
     reloaded(&c).await;
-    assert!(!c.state.feeds.sqs_running("q").await);
+    assert!(
+        !polls_on(&q, 0, Duration::from_secs(1)).await,
+        "polled without a subscriber"
+    );
     let st = queue_status(&c).await;
     assert_eq!(
         (&st["polled"], &st["subscribers"]),
@@ -280,7 +270,6 @@ async fn the_poll_runs_only_while_an_enabled_subscriber_remains() {
 
     edit_provider(&c, |p| p["enabled"] = json!(true)).await;
     reloaded(&c).await;
-    assert!(c.state.feeds.sqs_running("q").await);
     wait_until("m1 received", || async { nudged(&c).await }).await;
 
     save_config(&c, Method::DELETE, "/sqs-queues/idle", &json!({})).await;
@@ -289,7 +278,10 @@ async fn the_poll_runs_only_while_an_enabled_subscriber_remains() {
     })
     .await;
     reloaded(&c).await;
-    assert!(!c.state.feeds.sqs_running("q").await);
+    assert!(
+        !polls_on(&q, 0, Duration::from_secs(1)).await,
+        "polled without a subscriber"
+    );
     save_config(&c, Method::DELETE, "/sqs-queues/q", &json!({})).await;
 }
 

@@ -4,6 +4,7 @@
 //! decided in time.
 
 use super::*;
+use common::hold_writer;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn csr_signs_only_assigned_managed_listeners_with_names_from_core() {
@@ -2082,37 +2083,6 @@ fn suspended_registrations_and_their_windows_stay_bounded_while_an_id_cant_be_re
         f.csr.remaining(&kept, renewed),
         picket_core::edge_api::api::CSR_PER_WINDOW
     );
-}
-
-/// Holds core.db's writer with a task of its own (once this returns, it holds it) until `go` is
-/// sent, 30 s at most: what is queued behind it waits. Queued when first polled.
-async fn hold_writer(
-    c: &common::Core,
-) -> (
-    std::sync::mpsc::Sender<()>,
-    impl std::future::Future<Output = ()> + use<>,
-) {
-    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel::<()>();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let db = c.state.db.clone();
-    let mut task = Box::pin(async move {
-        db.write(move |_| {
-            busy_tx.send(()).ok();
-            go_rx
-                .recv_timeout(Duration::from_secs(30))
-                .map_err(anyhow::Error::from)
-        })
-        .await
-        .unwrap();
-    });
-    tokio::select! {
-        biased;
-        () = &mut task => unreachable!("held until `go` is sent"),
-        busy = tokio::time::timeout(Duration::from_secs(10), busy_rx) => {
-            busy.expect("the writer gets to it").expect("the writer is held");
-        }
-    }
-    (go_tx, task)
 }
 
 /// Holds every reader of core.db (once this returns) until the returned sender is dropped, 30 s at

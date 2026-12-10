@@ -112,11 +112,6 @@ async fn discover(
         proxy: shared_proxy(repo.iter())?.map(str::to_owned),
         revision: candidate.revision,
     };
-    #[cfg(feature = "testkit")]
-    s.feeds
-        .sqs
-        .checkpoint(crate::feeds::sqs::PausePoint::BeforeGithubDiscoveryRoute)
-        .await;
     let http = s.feeds.provider_http(s, &candidate.id, selection).await?;
     // The save rechecks this same resolver. A client prepared during an intervening
     // settings edit must not send discovery through a different one.

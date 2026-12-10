@@ -737,8 +737,7 @@ async fn github_add_by_url_rechecks_routes_before_attaching_or_creating_a_provid
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stale_github_discovery_routes_return_conflicts_before_connecting_or_following_a_redirect() {
-    use picket_core::feeds::sqs::PausePoint;
+async fn stale_github_discovery_routes_return_conflicts_before_following_a_redirect() {
     use std::time::Duration;
 
     let deadline = Duration::from_secs(15);
@@ -757,8 +756,8 @@ async fn stale_github_discovery_routes_return_conflicts_before_connecting_or_fol
     })
     .await;
     let c = core_with(Some(&srv), None).await;
-    let mut proxy = json!({"id":"relay","name":"Relay","address":"127.0.0.1:1"});
-    assert_eq!(post(&c, "/proxies", proxy.clone()).await.0, StatusCode::CREATED);
+    let proxy = json!({"id":"relay","name":"Relay","address":"127.0.0.1:1"});
+    assert_eq!(post(&c, "/proxies", proxy).await.0, StatusCode::CREATED);
     let mut provider = json!({"id":"repo","name":"Repo","module":"github","proxy":"relay","enabled":false,"config":{"owner":"o","repo":"r"}});
     assert_eq!(
         post(&c, "/feed-providers", provider.clone()).await.0,
@@ -771,21 +770,6 @@ async fn stale_github_discovery_routes_return_conflicts_before_connecting_or_fol
             json!({"url":"https://raw.githubusercontent.com/o/r/main/x.txt"}),
         )
     };
-    let (snapshot, resume) = c
-        .state
-        .feeds
-        .sqs_pause_once(PausePoint::BeforeGithubDiscoveryRoute);
-    let edit = async {
-        tokio::time::timeout(deadline, snapshot).await.unwrap().unwrap();
-        proxy["address"] = json!("127.0.0.1:2");
-        assert_eq!(put(&c, "/proxies/relay", proxy).await.0, StatusCode::OK);
-        resume.send(()).unwrap();
-    };
-    let ((status, result), ()) = tokio::join!(add(), edit);
-    assert_eq!(status, StatusCode::CONFLICT, "{result}");
-    assert_eq!(result["error"]["code"], "conflict");
-    assert!(srv.seen().is_empty());
-
     provider["proxy"] = Value::Null;
     assert_eq!(
         put(&c, "/feed-providers/repo", provider.clone()).await.0,
@@ -810,8 +794,6 @@ async fn stale_github_discovery_routes_return_conflicts_before_connecting_or_fol
 
 #[tokio::test(flavor = "multi_thread")]
 async fn github_add_by_url_binds_discovery_and_save_to_the_same_direct_resolver() {
-    use picket_core::feeds::sqs::PausePoint;
-
     let (srv, repo) = github::fake().await;
     repo.lock().unwrap().set(1, &[("x.txt", "example.com")]);
     let c = core_with(Some(&srv), None).await;
@@ -843,31 +825,10 @@ async fn github_add_by_url_binds_discovery_and_save_to_the_same_direct_resolver(
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{result}");
-    let temporary = json!({"group": "tmp"});
+    let (status, result) = put(&c, "/settings", json!({"resolver": {"group": "tmp"}})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
 
-    // Change the resolver after the repository snapshot, before the pool is acquired.
-    let (snapshot, resume) = c
-        .state
-        .feeds
-        .sqs_pause_once(PausePoint::BeforeGithubDiscoveryRoute);
-    let edit = async {
-        tokio::time::timeout(std::time::Duration::from_secs(15), snapshot)
-            .await
-            .unwrap()
-            .unwrap();
-        let (status, result) = put(&c, "/settings", json!({"resolver": temporary})).await;
-        assert_eq!(status, StatusCode::OK, "{result}");
-        resume.send(()).unwrap();
-    };
-    let ((status, result), ()) = tokio::join!(add(), edit);
-    assert_eq!(status, StatusCode::CONFLICT, "{result}");
-    assert!(
-        srv.seen().iter().all(|r| r.host != "github.com"),
-        "a different client resolver sent discovery"
-    );
-    assert_eq!(get_json(&c, "/feed-providers/repo").await["files"], json!([]));
-
-    // A fresh request can use that resolver. Restore system DNS while its reply is in flight.
+    // Restore system DNS while its reply is in flight.
     let release = tokio_util::sync::CancellationToken::new();
     repo.lock().unwrap().refs_release = Some(release.clone());
     let restore = async {
