@@ -125,9 +125,7 @@ pub fn random_password(len: usize) -> String {
 
 /// `n` random bytes from the thread CSPRNG.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
-    let mut b = [0u8; N];
-    rand::fill(&mut b[..]);
-    b
+    rand::random()
 }
 
 /// A random lowercase hex id of `bytes` bytes.
@@ -216,6 +214,12 @@ mod tests {
         assert_eq!(p.len(), 24);
         assert!(p.bytes().all(|b| ALNUM.contains(&b)));
         assert_ne!(p, random_password(24));
+    }
+
+    #[test]
+    fn random_bytes_differ() {
+        assert_ne!(random_bytes::<32>(), random_bytes::<32>());
+        assert_ne!(random_bytes::<24>(), random_bytes::<24>());
     }
 
     #[test]
