@@ -94,7 +94,10 @@ const PATHS: Partial<Record<keyof ListenerValues, string>> = {
 const DEFAULT_PORT: Record<Proto, string> = { dns: "53", dot: "853", doh: "443" };
 
 /** Where a bind's address listens, as core reads it: `::ffff:0.0.0.0` is every IPv4 address. */
-const whereOf = (ip: string): Where => (!isUnspecified(ip) ? "one" : canonicalIp(ip) === "::" ? "all" : "all4");
+function whereOf(ip: string): Where {
+  if (!isUnspecified(ip)) return "one";
+  return canonicalIp(ip) === "::" ? "all" : "all4";
+}
 
 const valuesOf = (l: ListenerDef | undefined, edge?: string): ListenerValues => {
   const at = l?.bind ? splitBind(l.bind) : null;
@@ -166,6 +169,35 @@ function distinctDeviceIps(entries: string[]): string[] {
   });
 }
 
+/** What keeps the address and port from being saved, or null. */
+function bindProblem(v: ListenerValues): string | null {
+  if (parsePort(v.port) === null) return "The port is a whole number from 1 to 65535.";
+  if (v.where !== "one") return null;
+  if (!isIpAddress(v.ip.trim())) return "Write the address the listener answers on, such as 192.168.1.1, or choose every address.";
+  return isUnspecified(v.ip.trim()) ? "0.0.0.0 and :: mean every address: choose that option instead." : null;
+}
+
+/** What keeps the accepted networks from being saved, or null. */
+function interfacesProblem(v: ListenerValues): string | null {
+  const badNames = v.interfaces.filter((n) => !isInterfaceName(n));
+  if (badNames.length > 0) return `Not an interface name: ${badNames.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
+  if (v.where !== "one" && v.edges.length > 0 && v.interfaces.length === 0) return "A listener on every address must say which networks it accepts queries from, so it is never an open resolver. List their interfaces, for example br0.";
+  return null;
+}
+
+/** What keeps an encrypted listener's certificate from being saved, or null. */
+function tlsProblem(v: ListenerValues, zones: string[] | undefined): string | null {
+  if (v.tls === "files") {
+    return v.cert_file.trim().startsWith("/") && v.key_file.trim().startsWith("/") ? null : "Give both files as absolute paths on the edge, such as /etc/picket/dns.crt and /etc/picket/dns.key.";
+  }
+  const n = v.managed.trim().toLowerCase();
+  if (n === "") return "Give the name devices use for this listener, such as dns.home.arpa.";
+  if (n.startsWith("*.") || !isDnsName(n)) return "Not a DNS name.";
+  if (zones && isZoneItself(n, zones)) return `${n} is a LAN CA zone itself: use a name under it, such as dns.${n}.`;
+  if (zones && !nameInZones(n, zones)) return `The LAN CA signs names under ${zones.join(", ")} only. Use a name under ${zones.length === 1 ? "it" : "one of them"}, or certificate files.`;
+  return null;
+}
+
 function validate(v: ListenerValues, isNew: boolean, zones: string[] | undefined, edges: EdgeView[] | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (v.name.trim() === "") out.name = "Give the listener a name.";
@@ -173,27 +205,16 @@ function validate(v: ListenerValues, isNew: boolean, zones: string[] | undefined
     const id = idProblem(v.id);
     if (id) out.id = id;
   }
-  if (parsePort(v.port) === null) out.bind = "The port is a whole number from 1 to 65535.";
-  else if (v.where === "one" && !isIpAddress(v.ip.trim())) out.bind = "Write the address the listener answers on, such as 192.168.1.1, or choose every address.";
-  else if (v.where === "one" && isUnspecified(v.ip.trim())) out.bind = "0.0.0.0 and :: mean every address: choose that option instead.";
+  const bind = bindProblem(v);
+  if (bind) out.bind = bind;
   const gone = edges ? v.edges.filter((id) => !edges.some((e) => e.id === id)) : [];
   if (gone.length > 0) out.edges = `No edge has the id ${gone.join(", ")}: clear it.`;
-  const badNames = v.interfaces.filter((n) => !isInterfaceName(n));
-  if (badNames.length > 0) out.interfaces = `Not an interface name: ${badNames.join(", ")}. A name has 1 to 15 characters without spaces, / or :.`;
-  else if (v.where !== "one" && v.edges.length > 0 && v.interfaces.length === 0) out.interfaces = "A listener on every address must say which networks it accepts queries from, so it is never an open resolver. List their interfaces, for example br0.";
+  const interfaces = interfacesProblem(v);
+  if (interfaces) out.interfaces = interfaces;
   const ipProblem = deviceIpProblem(v.ips);
   if (ipProblem) out.ips = ipProblem;
-  if (v.proto !== "dns") {
-    if (v.tls === "managed") {
-      const n = v.managed.trim().toLowerCase();
-      if (n === "") out.tls = "Give the name devices use for this listener, such as dns.home.arpa.";
-      else if (n.startsWith("*.") || !isDnsName(n)) out.tls = "Not a DNS name.";
-      else if (zones && isZoneItself(n, zones)) out.tls = `${n} is a LAN CA zone itself: use a name under it, such as dns.${n}.`;
-      else if (zones && !nameInZones(n, zones)) out.tls = `The LAN CA signs names under ${zones.join(", ")} only. Use a name under ${zones.length === 1 ? "it" : "one of them"}, or certificate files.`;
-    } else if (!v.cert_file.trim().startsWith("/") || !v.key_file.trim().startsWith("/")) {
-      out.tls = "Give both files as absolute paths on the edge, such as /etc/picket/dns.crt and /etc/picket/dns.key.";
-    }
-  }
+  const tls = v.proto === "dns" ? null : tlsProblem(v, zones);
+  if (tls) out.tls = tls;
   if (wholeNumber(v.max_connections, 1, 65_535) === null) out.max_connections = rangeText(1, 65_535);
   if (v.proto === "dns" && wholeNumber(v.udp_payload, 512, 4096) === null) out.udp_payload = rangeText(512, 4096, "bytes");
   if (idleMs(v.idle_timeout_s) === null) out.idle_timeout_s = "From 1 to 600 seconds.";
