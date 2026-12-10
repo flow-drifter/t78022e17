@@ -603,7 +603,7 @@ fn param_schema(defs: &Map<String, Value>, s: &Value) -> Value {
     if let Some(v) = values {
         out.insert("enum".into(), Value::Array(v));
     }
-    for k in ["minimum", "maximum"] {
+    for k in ["minimum", "maximum", "minLength"] {
         if let Some(v) = s.get(k) {
             out.insert(k.into(), v.clone());
         }

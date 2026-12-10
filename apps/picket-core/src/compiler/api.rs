@@ -145,6 +145,7 @@ pub struct SafetyFindingsQuery {
     /// Only this kind.
     pub kind: Option<SafetyFindingKind>,
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]
@@ -157,6 +158,7 @@ pub struct PublicSuffixQuery {
     /// Only this feed's suffixes.
     pub feed: Option<String>,
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]
@@ -171,6 +173,7 @@ pub struct PublicSuffixRulesQuery {
     /// The public suffix.
     pub suffix: String,
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]
@@ -371,10 +374,8 @@ async fn versions(
 ) -> ApiResult<Json<Page<VersionView>>> {
     let limit = q.limit()?;
     let after = match &q.cursor {
-        Some(c) if !c.is_empty() => {
-            Some(decode_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?)
-        }
-        _ => None,
+        Some(c) => Some(decode_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?),
+        None => None,
     };
     let b = id.clone();
     let (rows, current) =
@@ -459,10 +460,10 @@ async fn warnings(
         crate::web::api::MAX_LIMIT,
     )?;
     let after: i64 = match &q.cursor {
-        Some(c) if !c.is_empty() => decode_cursor(c)
+        Some(c) => decode_cursor(c)
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| ApiError::bad_request("bad cursor"))?,
-        _ => 0,
+        None => 0,
     };
     // A block bundle lists the warnings on its entries; a warn or allow bundle the ones it raised.
     let by = !matches!(def.purpose, crate::config::model::BundlePurpose::Block);
@@ -599,10 +600,10 @@ async fn public_suffixes(
         crate::web::api::MAX_LIMIT,
     )?;
     let (after_feed, after_suffix) = match &q.cursor {
-        Some(c) if !c.is_empty() => decode_cursor(c)
+        Some(c) => decode_cursor(c)
             .and_then(|s| s.split_once('\n').map(|(f, x)| (f.to_string(), x.to_string())))
             .ok_or_else(|| ApiError::bad_request("bad cursor"))?,
-        _ => (String::new(), String::new()),
+        None => (String::new(), String::new()),
     };
     let feed = q.feed.clone();
     let entries = s.entries.clone();
@@ -674,8 +675,8 @@ async fn public_suffix_rules(
         crate::web::api::MAX_LIMIT,
     )?;
     let after = match &q.cursor {
-        Some(c) if !c.is_empty() => decode_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?,
-        _ => String::new(),
+        Some(c) => decode_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?,
+        None => String::new(),
     };
     let entries = s.entries.clone();
     let (items, next_cursor) =

@@ -157,6 +157,7 @@ pub struct DeviceQuery {
     pub client: Option<String>,
     /// Records of this edge only.
     pub edge: Option<String>,
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 1000, 1 to 1000; else 400).
     #[schemars(range(min = 1, max = DEVICES_MAX))]
@@ -456,6 +457,7 @@ async fn trial_results(
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct EvidenceQuery {
     /// The `next_cursor` of the previous page (absent: the first page, the newest copies).
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Copies per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = query::EVIDENCE_PAGE_MAX))]

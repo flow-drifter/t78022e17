@@ -167,6 +167,7 @@ pub async fn skipped_counts(s: &SharedState, id: &str) -> ApiResult<SkippedCount
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct SkippedQuery {
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]
@@ -194,7 +195,7 @@ async fn skipped(
         crate::web::api::MAX_LIMIT,
     )?;
     let after = match q.cursor.as_deref() {
-        None | Some("") => None,
+        None => None,
         Some(c) => Some(
             crate::web::api::decode_cursor(c)
                 .and_then(|c| c.strip_prefix('k').map(str::to_string))

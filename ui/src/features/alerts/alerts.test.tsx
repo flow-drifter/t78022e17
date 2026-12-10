@@ -575,6 +575,16 @@ describe("alerts by origin", () => {
     expect(screen.getByRole("group", { name: "Filters" })).toHaveFocus();
   });
 
+  it("a kind core does not list, from the address, is said with a way to clear it; core is not asked for it (#413)", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockApi([alertsRoute([alert(1, "feed_down", { state: "resolved" })])]);
+    const { router } = renderApp("/alerts?tab=health&state=resolved&kind=kind_from_later");
+    await user.click(await screen.findByRole("button", { name: "Clear the kind filter" }, T));
+    await waitFor(() => expect(router.state.location.search).toEqual({ tab: "health", state: "resolved" }), T);
+    expect(await screen.findByText("alert 1", undefined, T)).toBeInTheDocument();
+    expect(gets(calls, "/alerts").some((c) => c.query.get("kind"))).toBe(false);
+  });
+
   it("counts the open alerts beside Alerts in the sidebar as 'at least' once the read reached its bound (unit)", () => {
     expect(openAlertsCount(0)).toEqual({ n: 0, label: "0 open alerts" });
     expect(openAlertsCount(1)).toEqual({ n: 1, label: "1 open alert" });

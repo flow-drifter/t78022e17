@@ -101,6 +101,7 @@ pub fn limit_param(limit: Option<usize>, default: usize, max: usize) -> ApiResul
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct PageQuery {
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = MAX_LIMIT))]
@@ -118,7 +119,6 @@ impl PageQuery {
     fn after(&self) -> ApiResult<Option<String>> {
         match &self.cursor {
             None => Ok(None),
-            Some(c) if c.is_empty() => Ok(None),
             Some(c) => decode_cursor(c)
                 .map(Some)
                 .ok_or_else(|| ApiError::bad_request("bad cursor")),
@@ -148,7 +148,12 @@ pub fn encode_cursor(key: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
 }
 
+/// The text a cursor carries; `None` for one this API can't have given, the empty one
+/// included (#413).
 pub fn decode_cursor(c: &str) -> Option<String> {
+    if c.is_empty() {
+        return None;
+    }
     let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(c).ok()?;
     String::from_utf8(b).ok()
 }
@@ -950,7 +955,6 @@ async fn allow_grants(
     let limit = limit_param(q.limit, DEFAULT_LIMIT, MAX_LIMIT)?;
     let after = match &q.cursor {
         None => None,
-        Some(c) if c.is_empty() => None,
         Some(c) => Some(decode_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?),
     };
     let (items, next) = s
@@ -1383,6 +1387,7 @@ pub struct ConfigChange {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct ConfigChangeQuery {
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = MAX_LIMIT))]
@@ -1497,6 +1502,7 @@ pub struct AlertQuery {
     // Not a flattened `PageQuery`: a flattened number arrives as text, which the query string
     // deserializer can't read as one.
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = MAX_LIMIT))]
@@ -1507,6 +1513,13 @@ async fn list_alerts(
     State(s): State<SharedState>,
     ApiQuery(mut q): ApiQuery<AlertQuery>,
 ) -> ApiResult<Json<RangedPage<Alert>>> {
+    if q.filter
+        .kind
+        .as_deref()
+        .is_some_and(|k| !crate::alerts::is_known_kind(k))
+    {
+        return Err(ApiError::bad_request("kind: an alert kind (GET alert-kinds)"));
+    }
     let range = q.range.parse(false, crate::util::now())?;
     q.filter.overlaps = range.map(|r| (crate::util::ts(&r.from), crate::util::ts(&r.to)));
     let page = PageQuery {

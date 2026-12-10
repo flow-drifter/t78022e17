@@ -105,7 +105,10 @@ export function AlertsPage() {
   // A link that names the kind alone, when the catalogue could not say its area: every area's
   // alerts of the kind are listed, rather than an empty tab that is not the kind's.
   const anyArea = !!search.kind && search.tab === undefined && !kinds.pending && kindArea === undefined;
-  const data = useAlertRows(search, whole, deciding || elsewhere, anyArea);
+  // A kind the catalogue does not list (a mistyped link, or another version's): core refuses it
+  // (#413), so the page says so with the way out instead of asking.
+  const unknownKind = !!search.kind && kinds.list !== undefined && kindArea === undefined;
+  const data = useAlertRows(search, whole, deciding || elsewhere || unknownKind, anyArea);
   const { outcome, run, clear, busy } = useOutcome();
   const [progress, setProgress] = React.useState<string | null>(null);
   // What another page left for this one to say (an alert deleted from its own page).
@@ -248,7 +251,16 @@ export function AlertsPage() {
   ];
 
   let body: React.ReactNode;
-  if (data.pending) body = <LoadingState rows={8} />;
+  if (unknownKind)
+    body = (
+      <Explain>
+        <SafeText mono>{search.kind}</SafeText> is not a kind of alert this version lists, so no alert has it.{" "}
+        <Button variant="link" className="h-auto p-0" onClick={() => set({ kind: undefined })}>
+          Clear the kind filter
+        </Button>
+      </Explain>
+    );
+  else if (data.pending) body = <LoadingState rows={8} />;
   else if (!data.loaded) body = <ErrorState error={data.error} onRetry={data.refetch} />;
   else
     body = (

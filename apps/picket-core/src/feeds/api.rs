@@ -65,7 +65,6 @@ fn limit(q: &PageQuery) -> ApiResult<usize> {
 fn cursor_i64(q: &PageQuery) -> ApiResult<i64> {
     match &q.cursor {
         None => Ok(i64::MAX),
-        Some(c) if c.is_empty() => Ok(i64::MAX),
         Some(c) => decode_cursor(c)
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| ApiError::bad_request("bad cursor")),
@@ -353,12 +352,7 @@ struct KeyPage {
 impl KeyPage {
     fn of(q: &PageQuery) -> ApiResult<Self> {
         Ok(Self {
-            after: q
-                .cursor
-                .as_deref()
-                .filter(|c| !c.is_empty())
-                .map(cursor_key)
-                .transpose()?,
+            after: q.cursor.as_deref().map(cursor_key).transpose()?,
             limit: limit(q)?,
         })
     }
@@ -408,6 +402,7 @@ where
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct RangedPageQuery {
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]
@@ -647,6 +642,7 @@ pub struct EntryQuery {
     /// A substring of the rule as written.
     pub q: Option<String>,
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]
@@ -684,7 +680,14 @@ async fn entries(
     };
     let lim = limit(&pq)?;
     let filter = super::browse::Filter {
-        rule_type: q.rule_type.as_deref().and_then(picket_rules::RuleType::parse),
+        rule_type: q
+            .rule_type
+            .as_deref()
+            .map(|t| {
+                picket_rules::RuleType::parse(t)
+                    .ok_or_else(|| ApiError::bad_request("rule_type: dns, ip or browser"))
+            })
+            .transpose()?,
         text: q
             .q
             .as_ref()
@@ -696,7 +699,7 @@ async fn entries(
     // (docs/decisions/0003-feed-storage.md, Views and readers).
     let filtered = filter.rule_type.is_some() || filter.text.is_some();
     let from = if filtered {
-        match pq.cursor.as_deref().filter(|c| !c.is_empty()) {
+        match pq.cursor.as_deref() {
             Some(c) => Some(place_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?),
             None => None,
         }
@@ -1986,6 +1989,7 @@ pub struct ListingQuery {
     /// Unicode), under prefix, no grouping; at most 256 characters, else 400.
     pub q: Option<String>,
     /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Entries per page, folders and files together (default 100, 1 to 500; else 400).
     #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]
