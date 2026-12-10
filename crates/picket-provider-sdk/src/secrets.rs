@@ -289,10 +289,15 @@ static CREDENTIALS: LazyLock<Vec<(regex::Regex, String)>> = LazyLock::new(|| {
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
             "[redacted private key]".to_owned(),
         ),
-        // A credential header's value, as `name: value`, `name=value` or `"name": "value"`:
-        // to the closing quote or the end of the line.
+        // A credential header's quoted value (`"name": "value"`, `name="value"`): to its closing
+        // quote, past escaped ones.
         (
-            r#"(?i)\b((?:proxy-)?authorization|set-cookie|cookie)("?\s*[:=]\s*"?)[^"\r\n]*"#,
+            r#"(?i)\b((?:proxy-)?authorization|set-cookie|cookie)("?[ \t]*[:=][ \t]*")(?:[^"\\\r\n]|\\.)*"#,
+            format!("${{1}}${{2}}{SCRUBBED}"),
+        ),
+        // An unquoted one (`name: value`, `name=value`): to the end of the line.
+        (
+            r#"(?i)\b((?:proxy-)?authorization|set-cookie|cookie)("?[ \t]*[:=][ \t]*)[^"\s][^\r\n]*"#,
             format!("${{1}}${{2}}{SCRUBBED}"),
         ),
         // A `Bearer` or `Basic` credential anywhere else.
@@ -300,9 +305,9 @@ static CREDENTIALS: LazyLock<Vec<(regex::Regex, String)>> = LazyLock::new(|| {
             r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+",
             format!("${{1}} {SCRUBBED}"),
         ),
-        // `user:password@` in a URL.
+        // `user:password@` in a URL's authority (not past its path, query or fragment).
         (
-            r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@:]+:[^/\s@]*@",
+            r"(?i)\b([a-z][a-z0-9+.-]*://)[^/?#\s@:]+:[^/?#\s@]*@",
             format!("${{1}}{SCRUBBED}@"),
         ),
         // A query parameter naming a token, key, secret, password or signature.
@@ -841,6 +846,13 @@ mod tests {
             ),
             ("Set-Cookie: sid=1; Path=/", "Set-Cookie: [redacted]"),
             ("cookie=a=b", "cookie=[redacted]"),
+            ("Cookie: sid=\"probe\"", "Cookie: [redacted]"),
+            ("Cookie: \"sid=probe\" x", "Cookie: \"[redacted]\" x"),
+            (
+                r#"{"cookie": "sid=\"probe\"", "a": 1}"#,
+                r#"{"cookie": "[redacted]", "a": 1}"#,
+            ),
+            ("https://h?x=ann:pw@other/p", "https://h?x=ann:pw@other/p"),
             (
                 "got 401 for Bearer eyJhbGc.x-y_z= at x",
                 "got 401 for Bearer [redacted] at x",
