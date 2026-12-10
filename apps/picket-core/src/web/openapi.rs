@@ -330,24 +330,12 @@ impl Op {
             op["parameters"] = Value::Array(params);
         }
         if !self.body.is_empty() {
-            let mut media = Map::new();
-            for b in &self.body {
-                if let Value::Object(m) = content(c, b) {
-                    media.extend(m);
-                }
-            }
-            op["requestBody"] = json!({"required": true, "content": media});
+            op["requestBody"] = json!({"required": true, "content": content(c, &self.body)});
         }
         let mut responses = Map::new();
         let mut ok = json!({"description": self.status_desc});
         if !self.ok.is_empty() {
-            let mut media = Map::new();
-            for b in &self.ok {
-                if let Value::Object(m) = content(c, b) {
-                    media.extend(m);
-                }
-            }
-            ok["content"] = Value::Object(media);
+            ok["content"] = content(c, &self.ok);
         }
         responses.insert(self.status.into(), ok);
         let error = c.define("Error", crate::web::error::error_schema);
@@ -381,24 +369,7 @@ impl Op {
             );
         }
         if dataset {
-            // The guard's answers, beside the operation's own codes for the status when it has any.
-            for (status, name, desc) in [
-                ("503", "Starting", STARTING),
-                ("409", "DatasetReplaced", DATASET_REPLACED),
-            ] {
-                match responses.get_mut(status) {
-                    Some(r) => {
-                        let own = r["description"].as_str().unwrap_or_default();
-                        r["description"] = json!(format!("{own} {desc}"));
-                    }
-                    None => {
-                        responses.insert(
-                            status.into(),
-                            json!({"$ref": format!("#/components/responses/{name}")}),
-                        );
-                    }
-                }
-            }
+            dataset_answers(&mut responses);
         }
         responses.insert(
             "default".into(),
@@ -412,14 +383,38 @@ impl Op {
     }
 }
 
-fn content(c: &mut Components, body: &Content) -> Value {
-    let schema = (body.schema)(c);
-    Value::Object(
-        body.media
-            .iter()
-            .map(|m| ((*m).to_string(), json!({"schema": schema.clone()})))
-            .collect(),
-    )
+/// A body's `content`: each media type of each of `bodies`, with its schema.
+fn content(c: &mut Components, bodies: &[Content]) -> Value {
+    let mut media = Map::new();
+    for body in bodies {
+        let schema = (body.schema)(c);
+        for m in body.media {
+            media.insert((*m).to_string(), json!({"schema": schema.clone()}));
+        }
+    }
+    Value::Object(media)
+}
+
+/// Adds the guard's dataset answers (`web::protect`) to a mutating operation's responses, beside
+/// its own codes for the status when it has any.
+fn dataset_answers(responses: &mut Map<String, Value>) {
+    for (status, name, desc) in [
+        ("503", "Starting", STARTING),
+        ("409", "DatasetReplaced", DATASET_REPLACED),
+    ] {
+        match responses.get_mut(status) {
+            Some(r) => {
+                let own = r["description"].as_str().unwrap_or_default();
+                r["description"] = json!(format!("{own} {desc}"));
+            }
+            None => {
+                responses.insert(
+                    status.into(),
+                    json!({"$ref": format!("#/components/responses/{name}")}),
+                );
+            }
+        }
+    }
 }
 
 /// The UI API's routes, each with its operation: the router serves them and the document
