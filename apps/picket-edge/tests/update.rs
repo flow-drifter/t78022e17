@@ -4,26 +4,14 @@
 //! the trusted comment naming that version and this architecture) and handed over in
 //! `pending.json`; a release whose signature names another version is never handed over.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod support;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::support::{MockCore, wait_until, write_edge_json};
 use picket_edge::service::{self, Options, Running, Tuning};
-use support::{MockCore, wait_until, write_edge_json};
 
 const T: Duration = Duration::from_secs(30);
 const REQ: &str = "0123456789abcdef";

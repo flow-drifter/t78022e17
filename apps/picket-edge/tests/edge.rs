@@ -2,17 +2,7 @@
 //! §5 rows: Edge conditions (edge side), Convergence, Edge requests, Development edge, Metrics,
 //! log shipping and spool, mTLS/TOFU on the edge side, self-update result import).
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,13 +12,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::json;
 
+use crate::support::{MockCore, wait_until, write_edge_json};
 use picket_api::edge_config::RevokedAllows;
 use picket_api::logs::Decision;
 use picket_api::time::Timestamp;
 use picket_edge::edge::{CoreState, Edge};
 use picket_edge::hooks::{RequestHandler, SelfCheck};
 use picket_edge::service::{self, Options, Running, Tuning};
-use support::{MockCore, wait_until, write_edge_json};
 
 const T: Duration = Duration::from_secs(10);
 

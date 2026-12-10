@@ -11,26 +11,14 @@
 //! is deferred infrastructure). A second test rebuilds every file in memory and
 //! requires byte-identical output (bundles.md §2 "Determinism").
 //!
-//! Regenerate with `PICKET_WRITE_GOLDEN_BUNDLES=1 cargo test -p picket-bundle --test golden golden_files_read_identically`.
-
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod common;
+//! Regenerate with `PICKET_WRITE_GOLDEN_BUNDLES=1 cargo test -p picket-bundle --test integration golden::golden_files_read_identically`.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use common::*;
+use crate::common::*;
 use picket_bundle::FORMAT;
 use picket_bundle::compile::{
     BuildOptions, BuiltBundle, CompileOptions, Compiled, build, compile_rules, load_bundle,
@@ -465,7 +453,7 @@ fn write_golden(d: &Path) {
     fs::write(
         d.join("README.md"),
         "# Golden bundle files\n\nWritten by `crates/picket-bundle/tests/golden.rs` (regenerate with \
-         `PICKET_WRITE_GOLDEN_BUNDLES=1 cargo test -p picket-bundle --test golden golden_files_read_identically`): a block bundle at its \
+         `PICKET_WRITE_GOLDEN_BUNDLES=1 cargo test -p picket-bundle --test integration golden::golden_files_read_identically`): a block bundle at its \
          second version (`block-head.json`: hot, cold and IP shard bases with a hot, a cold and an IP delta, \
          both segments, and `overrides.bin` with the head's `answers_digest` and `has_answers`) and a \
          verdict set (`verdict-head.json`: base and delta). Every blob is under `blobs/<blake3>`. \

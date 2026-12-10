@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+# Ordinary integration tests build as one binary (`tests/main.rs`); custom-allocator tests,
+# process-wide RLIMIT_NOFILE (`watchdog`) and the standalone activation gate (`activation`) stay
+# standalone binaries below.
+autotests = false
 
 [lib]
 path = "src/lib.rs"
@@ -11,6 +15,38 @@ path = "src/lib.rs"
 [[bin]]
 name = "picket-edge"
 path = "src/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[[test]]
+name = "activation"
+path = "tests/activation.rs"
+
+[[test]]
+name = "alloc"
+path = "tests/alloc.rs"
+
+[[test]]
+name = "fw_alloc"
+path = "tests/fw_alloc.rs"
+
+[[test]]
+name = "lookup_memory"
+path = "tests/lookup_memory.rs"
+
+[[test]]
+name = "peak"
+path = "tests/peak.rs"
+
+[[test]]
+name = "udp_listener"
+path = "tests/udp_listener.rs"
+
+[[test]]
+name = "watchdog"
+path = "tests/watchdog.rs"
 
 [lints]
 workspace = true

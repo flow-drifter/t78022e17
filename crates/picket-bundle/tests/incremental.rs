@@ -7,21 +7,9 @@
 //! diff each key's (part, value) per shard into deltas, diff IP runs per IP shard, keep `rich.json`
 //! indices stable ([`RichBuilder::from_previous`]) and write new segments.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod common;
-
 use std::sync::Arc;
 
-use common::*;
+use crate::common::*;
 use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, Compiled, build, compile_rules};
 use picket_bundle::head::RICH;
 use picket_bundle::ips::IpShardId;

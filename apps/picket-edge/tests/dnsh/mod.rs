@@ -583,6 +583,10 @@ impl FakeUpstream {
 
     /// UDP and TCP on one port (a port free for UDP may be taken for TCP: another is tried).
     pub async fn plain(h: impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static) -> Self {
+        Self::plain_inner(Arc::new(h)).await
+    }
+
+    async fn plain_inner(h: Handler) -> Self {
         let mut tries = 0;
         let (udp, addr, tcp) = loop {
             let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -594,7 +598,7 @@ impl FakeUpstream {
             }
         };
         let seen = Arc::new(Mutex::new(vec![]));
-        let handler: Arc<Mutex<Handler>> = Arc::new(Mutex::new(Arc::new(h)));
+        let handler: Arc<Mutex<Handler>> = Arc::new(Mutex::new(h));
         let udp = Arc::new(udp);
         let (s1, h1, u1) = (Arc::clone(&seen), Arc::clone(&handler), Arc::clone(&udp));
         let t1 = tokio::spawn(async move {
@@ -634,11 +638,15 @@ impl FakeUpstream {
     }
 
     pub async fn dot(h: impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static) -> Self {
+        Self::dot_inner(Arc::new(h)).await
+    }
+
+    async fn dot_inner(h: Handler) -> Self {
         let (acceptor, pem) = tls_server(&[]);
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(vec![]));
-        let handler: Arc<Mutex<Handler>> = Arc::new(Mutex::new(Arc::new(h)));
+        let handler: Arc<Mutex<Handler>> = Arc::new(Mutex::new(h));
         let (s2, h2) = (Arc::clone(&seen), Arc::clone(&handler));
         let t = tokio::spawn(async move {
             loop {
@@ -661,11 +669,15 @@ impl FakeUpstream {
     }
 
     pub async fn doh(h: impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static) -> Self {
+        Self::doh_inner(Arc::new(h)).await
+    }
+
+    async fn doh_inner(h: Handler) -> Self {
         let (acceptor, pem) = tls_server(&[b"h2"]);
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(vec![]));
-        let handler: Arc<Mutex<Handler>> = Arc::new(Mutex::new(Arc::new(h)));
+        let handler: Arc<Mutex<Handler>> = Arc::new(Mutex::new(h));
         let (s2, h2) = (Arc::clone(&seen), Arc::clone(&handler));
         let t = tokio::spawn(async move {
             loop {

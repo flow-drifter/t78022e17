@@ -450,12 +450,26 @@ jobs:
           rustup show active-toolchain || rustup toolchain install --no-self-update
 
       - name: Cargo cache (dependencies and their build output)
+        if: matrix.check != 'storage-bench'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Doctests and schedule tests reuse the test build cache. The bench checks the same CI profile as Clippy.
+          # Doctests and schedule tests reuse the test build cache.
           # The downstream fixture builds its own workspace in the default debug profile.
-          shared-key: ${{ (matrix.check == 'doctests' || matrix.check == 'schedule') && 'rust' || matrix.check == 'storage-bench' && 'rust-checks' || 'rust-provider' }}
+          shared-key: ${{ (matrix.check == 'doctests' || matrix.check == 'schedule') && 'rust' || 'rust-provider' }}
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.check == 'provider' }}
+
+      - name: Cargo cache (storage-bench dependencies)
+        if: matrix.check == 'storage-bench'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # storage-bench has its own Cargo.lock (diverging from root Cargo.lock) and writes
+          # into the repository's target/ directory (scripts/check-storage-bench.py).
+          workspaces: tools/storage-bench -> ../../target
+          shared-key: rust-storage-bench
+          cache-on-failure: true
+          # On main (push, schedule, workflow_dispatch), PICKET_STORAGE_BENCH_CHANGED_FILES is
+          # empty so scripts/check-storage-bench.py always compiles and populates target/ci.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest (pinned prebuilt)
         if: matrix.check == 'schedule'
@@ -1189,12 +1203,18 @@ jobs:
       - *cancel-run
 
   ui:
-    name: UI
+    name: UI (${{ matrix.check }})
     needs: changes
     if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions: *cancel-run-permissions
+    strategy:
+      # On a PR, a failing entry cancels its siblings (the job still reports failure to the CI
+      # gate). Main runs let every entry finish, to report every failure.
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        check: [lint-build, test-1, test-2, layout]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1207,10 +1227,14 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
-      - name: UI lint, typecheck, build and tests
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+
+      - name: UI schema, lint, typecheck and build
+        if: matrix.check == 'lint-build'
         working-directory: ui
         run: |
-          npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
           # The API types are openapi-typescript's output for the committed document, which core's
           # unit test keeps equal to the code's (#145).
           npm run gen:api
@@ -1220,7 +1244,21 @@ jobs:
           }
           npm run lint
           npm run build
-          npm test
+
+      - name: UI unit tests (shard 1/2)
+        if: matrix.check == 'test-1'
+        working-directory: ui
+        run: npm test -- --shard=1/2
+
+      - name: UI unit tests (shard 2/2)
+        if: matrix.check == 'test-2'
+        working-directory: ui
+        run: npm test -- --shard=2/2
+
+      - name: UI layout tests
+        if: matrix.check == 'layout'
+        working-directory: ui
+        run: |
           ./node_modules/.bin/playwright-core install --only-shell chromium
           npm run test:layout
 

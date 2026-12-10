@@ -2,21 +2,9 @@
 //! first step keeps every part it doesn't swap yet deciding as before, so a key moving between the
 //! parts is never in neither, and the IPv4 fast path follows the parts actually active.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod common;
-
 use std::sync::Arc;
 
-use common::*;
+use crate::common::*;
 use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, build, compile_rules};
 use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH};
 use picket_bundle::matcher::{Bundle, Cold};

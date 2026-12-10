@@ -37,7 +37,7 @@ use crate::fsutil::{self, Owner};
 use crate::hooks::Hooks;
 use crate::local_config::{self, LocalConfig};
 use crate::logs::shipper::{self, LogControl, LogSink, PostOutcome, Shipper};
-use crate::logs::{DropCounters, LogProducer};
+use crate::logs::{DropCounters, LogProducer, ProducerRx};
 use crate::metrics::Metrics;
 use crate::neighbours::Neighbours;
 use crate::paths::{self, DataLayout, HostPlatform};
@@ -170,9 +170,31 @@ pub fn resolve(opts: &Options, platform: HostPlatform) -> Result<(PathBuf, Local
     Ok((config, local, data_dir))
 }
 
+/// State prepared synchronously before the caller's `install` hook runs and tasks spawn.
+struct PreparedStart {
+    opts: Options,
+    tuning: Tuning,
+    edge: Arc<Edge>,
+    socket: PathBuf,
+    ended: crate::oom::Ended,
+    dropped: Arc<DropCounters>,
+    logs_rx: ProducerRx,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    fatal_rx: mpsc::UnboundedReceiver<Fatal>,
+    watch_neighbours: bool,
+    core_ready: bool,
+}
+
 /// Starts the edge: startup steps 1–5 and every task. `hooks` lets the caller install its own
 /// implementations before anything runs.
 pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) -> Result<Running> {
+    let prepared = prepare_start(opts, tuning)?;
+    install(&prepared.edge.hooks);
+    finish_start(prepared).await
+}
+
+fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let started = Instant::now();
     let platform = match tuning.platform {
         Some(p) => p,
@@ -271,7 +293,7 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         tuning.lookup_registry.clone(),
     );
     let watch_neighbours = tuning.neighbours.is_none();
-    let neighbours = tuning.neighbours.unwrap_or_else(Neighbours::new);
+    let neighbours = tuning.neighbours.take().unwrap_or_else(Neighbours::new);
     let fw = crate::firewall::FwClient::new(
         tuning.firewall.clone(),
         Arc::clone(&neighbours),
@@ -301,30 +323,30 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
     hooks.add_self_check(Arc::new(crate::dns::activation::ListenersCheck));
     hooks.add_self_check(Arc::new(crate::firewall::HelperCheck(Arc::clone(&fw))));
     hooks.add_self_check(Arc::new(crate::firewall::RedirectSelfCheck(Arc::clone(&fw))));
-    install(&hooks);
     let admin_reg = AdminRegistry::new();
     commands::register(&admin_reg);
     admin_reg.register("explain", crate::dns::explain::explain);
     let log_control = Arc::new(LogControl::default());
 
     let core_ready = local.core_url.is_some() && local.core_key.is_some();
+    let local_core_url = local.core_url.as_ref().map(|u| u.text.clone());
     let edge = Arc::new(Edge {
         boot,
         started,
         platform,
         config_path,
         firmware: firmware::read(platform, &tuning.firmware_file),
-        local: local.clone(),
-        layout: layout.clone(),
+        local,
+        layout,
         runtime_dir: opts.runtime_dir.clone(),
         identity,
-        state: Arc::clone(&state),
-        logs: logs.clone(),
-        log_control: Arc::clone(&log_control),
+        state,
+        logs,
+        log_control,
         metrics,
-        conditions: Arc::clone(&conditions),
-        clock: Arc::clone(&clock),
-        storage: Arc::clone(&storage),
+        conditions,
+        clock,
+        storage,
         allows,
         neighbours,
         core: arc_swap::ArcSwapOption::empty(),
@@ -335,7 +357,7 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         hooks,
         dns,
         watchdog: Watchdog::new(),
-        supervisor: Arc::clone(&sup),
+        supervisor: sup,
         active: ArcSwap::from_pointee(ActiveState::default()),
         publication_seq: std::sync::atomic::AtomicU64::new(1),
         session: ArcSwap::from_pointee(SessionStatus::new(
@@ -344,7 +366,7 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
             } else {
                 CoreState::NotSetUp
             },
-            local.core_url.as_ref().map(|u| u.text.clone()),
+            local_core_url,
         )),
         convergence: ArcSwap::from_pointee(ConvergenceStatus::default()),
         fetch_now,
@@ -352,6 +374,47 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         secrets,
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
+
+    Ok(PreparedStart {
+        opts,
+        tuning,
+        edge,
+        socket,
+        ended,
+        dropped,
+        logs_rx,
+        shutdown_tx,
+        shutdown_rx,
+        fatal_rx,
+        watch_neighbours,
+        core_ready,
+    })
+}
+
+async fn finish_start(prepared: PreparedStart) -> Result<Running> {
+    let PreparedStart {
+        opts,
+        tuning,
+        edge,
+        socket,
+        ended,
+        dropped,
+        logs_rx,
+        shutdown_tx,
+        shutdown_rx,
+        fatal_rx,
+        watch_neighbours,
+        core_ready,
+    } = prepared;
+    let state = &edge.state;
+    let conditions = &edge.conditions;
+    let layout = &edge.layout;
+    let local = &edge.local;
+    let storage = &edge.storage;
+    let log_control = &edge.log_control;
+    let sup = &edge.supervisor;
+    let clock = &edge.clock;
+    let platform = edge.platform;
 
     // `oom_killed` before any task runs, so the first hello carries it: its welcome is how the
     // edge knows core has it (#56). The memory task keeps it from then on.
@@ -392,8 +455,7 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         .update_result
         .clone()
         .or_else(|| paths::install_bin_dir().map(|b| b.join("update-result.json")));
-    if let Err(e) = update::record_startup_install_id(&state, &layout.releases_dir(), result_path.as_deref())
-    {
+    if let Err(e) = update::record_startup_install_id(state, &layout.releases_dir(), result_path.as_deref()) {
         tracing::warn!("recording the pending install id: {}", crate::diag::cap_chain(&e));
     }
     // `releases/<version>/` once applied (edge.md §2).
@@ -423,15 +485,15 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
     };
     let ship = Shipper::new(
         logs_rx,
-        Arc::clone(&storage) as Arc<dyn crate::logs::spool::SpoolEnv>,
+        Arc::clone(storage) as Arc<dyn crate::logs::spool::SpoolEnv>,
         sink,
-        Arc::clone(&log_control),
+        Arc::clone(log_control),
         dropped,
         tuning.shipper,
     );
     // The shipper owns the buffer; a panic there exits the process rather than lose it quietly.
     let shipper_handle = {
-        let sup = Arc::clone(&sup);
+        let sup = Arc::clone(sup);
         let rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let h = tokio::spawn(ship.run(rx));
@@ -445,9 +507,9 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
 
     // Background tasks.
     {
-        let s = Arc::clone(&storage);
+        let s = Arc::clone(storage);
         sup.spawn("storage", Kind::Background, move || Arc::clone(&s).run());
-        let c = Arc::clone(&clock);
+        let c = Arc::clone(clock);
         sup.spawn("clock", Kind::Background, move || Arc::clone(&c).run());
         if watch_neighbours {
             let n = Arc::clone(&edge.neighbours);
@@ -520,7 +582,7 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
     // instead of the wait running out (#69). A helper speaking another protocol stops the start
     // here, before the admin socket, any listener or `ready_version`: the shipper flushes the
     // `helper_protocol_mismatch` event to the spool and the process exits unsuccessfully.
-    let stored = convergence::load_stored(&layout, &state.get());
+    let stored = convergence::load_stored(layout, &state.get());
     let seeded = match stored.first() {
         Some((_, cfg, _)) if cfg.needs_helper() => edge.hooks.helper_seed().seed(&edge, cfg).await,
         _ => Ok(()),

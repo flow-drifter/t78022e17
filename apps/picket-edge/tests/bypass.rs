@@ -4,20 +4,7 @@
 //! `allows.json`, revocation by the extension and by core, the browser protections, and IP allows
 //! through the real helper engine (with the PTR probe).
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod bundlekit;
-mod dnsh;
-mod helperkit;
-mod support;
+use crate::helperkit;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -31,11 +18,11 @@ use rustls_pki_types::ServerName;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
-use bundlekit::*;
-use dnsh::*;
+use crate::bundlekit::*;
+use crate::dnsh::*;
+use crate::support::{CsrSigner, MockCore, wait_until, write_edge_json};
 use picket_api::time::Timestamp;
 use picket_edge::service::{self, Options, Running, Tuning};
-use support::{CsrSigner, MockCore, wait_until, write_edge_json};
 
 const T: Duration = Duration::from_secs(30);
 const SNI: &str = "dns.home.arpa";

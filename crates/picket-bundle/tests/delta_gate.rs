@@ -1,5 +1,4 @@
 //! Replay boundary and allocation regressions for the opt-in binary candidates.
-#![cfg(feature = "delta-bench")]
 
 use picket_bundle::{
     SetChecksum, Value,

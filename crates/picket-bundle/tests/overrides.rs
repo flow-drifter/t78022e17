@@ -6,21 +6,9 @@
 //! reader refuses what could add more than an allow, an unlinked entity included. A layer of the
 //! participating heads' overrides keeps an exception deciding while the part holding it swaps.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod common;
-
 use std::sync::Arc;
 
-use common::*;
+use crate::common::*;
 use picket_api::logs::BundleVersion;
 use picket_bundle::alloc::Allowance;
 use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, build, compile_rules};

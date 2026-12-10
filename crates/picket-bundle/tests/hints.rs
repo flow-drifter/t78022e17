@@ -2,19 +2,7 @@
 //! a from-scratch build and of a chain built on it, at boundary sizes (empty, one entry, a
 //! capacity step of the overlay table).
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod common;
-
-use common::*;
+use crate::common::*;
 use picket_bundle::alloc::{Allowance, CHAIN_RUN, Held, KeyLive, RangeLive, key_overlay_bytes, tolerance};
 use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, build, compile_rules};
 use picket_bundle::delta::{DeltaInput, DeltaSource};

@@ -173,10 +173,10 @@ impl Fs for RealFs {
 
 // --- the test file system ------------------------------------------------------------------------
 
-#[cfg(any(test, feature = "testkit"))]
+#[cfg(any(test, feature = "memfs"))]
 pub use mem::{Fault, MemFs, Op};
 
-#[cfg(any(test, feature = "testkit"))]
+#[cfg(any(test, feature = "memfs"))]
 mod mem {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::path::PathBuf;

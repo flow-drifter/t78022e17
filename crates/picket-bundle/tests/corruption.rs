@@ -3,21 +3,9 @@
 //! naming the file to refetch; a cold part that isn't loaded fails open; corrupted blobs are
 //! refused when loading.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::disallowed_methods,
-    reason = "integration test code: a failed unwrap or expect is the test's report, and it may cast freely"
-)]
-
-mod common;
-
 use std::sync::Arc;
 
-use common::*;
+use crate::common::*;
 use picket_bundle::ColdCheck;
 use picket_bundle::checksum::SetChecksum;
 use picket_bundle::compile::load_bundle;
