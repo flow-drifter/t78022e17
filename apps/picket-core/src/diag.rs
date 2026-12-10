@@ -169,7 +169,8 @@ fn contains_ignore_case(hay: &str, needle: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Gap {
-    /// The buffer was full and dropped them.
+    /// The buffer was full and dropped lines older than those it holds (some may fall outside
+    /// the page's filter).
     Dropped,
     /// The cursor came from an earlier run of core, whose lines are gone: the page is the
     /// newest instead.
@@ -304,13 +305,9 @@ impl Buffer {
             .then_some(last)
             .flatten()
             .map(|seq| Cursor { run: self.run, seq }.encode());
-        // Dropped lines are missing from the page only when it reaches the oldest line held and
-        // they fall in the filter's range.
-        let oldest = ring.records.front().map(|r| r.at);
-        let dropped_in_range = ring.dropped && filter.from.is_none_or(|f| oldest.is_none_or(|o| o > f));
         let gap = if restarted {
             Some(Gap::Restarted)
-        } else if !more && dropped_in_range {
+        } else if !more && ring.dropped {
             Some(Gap::Dropped)
         } else {
             None

@@ -6836,7 +6836,7 @@
         "oneOf": [
           {
             "const": "dropped",
-            "description": "The buffer was full and dropped them.",
+            "description": "The buffer was full and dropped lines older than those it holds (some may fall outside\nthe page's filter).",
             "type": "string"
           },
           {
