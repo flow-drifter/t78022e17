@@ -22,10 +22,12 @@ fixes its partition. While the clock isn't synchronised, a batch holding such a 
 and nothing of it is stored. The edge keeps the batch, spools behind it and retries (at most a
 minute apart), so it is stored once, in its own hour, soon after the clock synchronises.
 
-Every other batch is stored without waiting, because its records keep their own event times
-whatever the clock says. That matters in a long outage: the edge's spool is bounded and evicts its
-oldest records when full (counted as dropped). So only a clock that is wrong enough to misplace
-records, behind into an earlier hour or ahead by more than the retention window, holds logs back.
+Core stores any other batch it receives, because those records keep their own event times whatever
+the clock says. Refusing every batch would cost logs in a long outage: the edge's spool is bounded
+and evicts its oldest records when full (counted as dropped). The edge ships in order, though, so
+once a batch is refused, the ones behind it wait in the spool too, until that batch is stored or
+evicted. Only a clock wrong enough to misplace records starts such a wait: behind into an earlier
+hour, or ahead by more than the retention window.
 
 ## Initialization doesn't need the clock
 

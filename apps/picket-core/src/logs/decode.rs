@@ -1,16 +1,16 @@
-//! Decoding a `POST /v1/logs` body (api.md §2, §5): gzip JSON lines → checked records.
+//! Decoding a `POST /v1/logs` body: gzip JSON lines → checked records.
 //!
-//! Every edge is untrusted (README §2): the body is bounded compressed and decompressed, a batch
-//! holds at most [`picket_api::logs::MAX_BATCH_RECORDS`] lines, and each record is checked for
-//! size, syntax and range before use. A batch core can't read at all is refused whole
-//! ([`BatchError`]: `400` for bad gzip or too many records, `413` for too large), so the edge
-//! splits it (edge.md §11); a record core can't parse or validate is dropped and counted, and the
-//! rest of the batch still goes in (api.md §2). Timestamps are clamped to core's clock, and
-//! records older than the log retention window are dropped as `too_old` (core.md §6), except
-//! `answer` records: an answer is kept with the records that reference it, whatever its own time
-//! (core.md §6, storage.md §4), and its `ts` is only when the edge wrote that copy. A batch notes
-//! when one of these decisions rests on core's clock being right ([`Batch::clock_dependent`]):
-//! ingest stores no such batch while the clock isn't synchronised (docs/clocks-and-lan-ca.md).
+//! Every edge is untrusted: the body is bounded compressed and decompressed, a batch holds at
+//! most [`picket_api::logs::MAX_BATCH_RECORDS`] lines, and each record is checked for size,
+//! syntax and range before use. A batch core can't read at all is refused whole ([`BatchError`]:
+//! `400` for bad gzip or too many records, `413` for too large), so the edge splits it; a record
+//! core can't parse or validate is dropped and counted, and the rest of the batch still goes in.
+//! Timestamps are clamped to core's clock, and records older than the log retention window are
+//! dropped as `too_old`, except `answer` records: an answer is kept with the records that
+//! reference it, whatever its own time, and its `ts` is only when the edge wrote that copy. A
+//! batch notes when one of these decisions rests on core's clock being right
+//! ([`Batch::clock_dependent`]): ingest stores no such batch while the clock isn't synchronised
+//! (docs/clocks-and-lan-ca.md).
 //!
 //! Pure functions of their inputs: fuzzed (`fuzz/core`, `log_batch`).
 
