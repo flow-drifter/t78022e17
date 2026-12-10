@@ -814,6 +814,7 @@ pub async fn doh_server(
             &[tls_name.to_string()],
             &[],
             std::time::Duration::from_secs(86_400),
+            jiff::Timestamp::now(),
         )
         .unwrap();
     let chain: Vec<rustls_pki_types::CertificateDer<'static>> =
@@ -944,6 +945,7 @@ async fn dot_server_with(
             &[tls_name.to_string()],
             &[],
             std::time::Duration::from_secs(86_400),
+            jiff::Timestamp::now(),
         )
         .unwrap();
     let chain: Vec<rustls_pki_types::CertificateDer<'static>> =

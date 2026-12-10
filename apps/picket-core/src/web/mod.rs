@@ -39,6 +39,7 @@ use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use jiff::Timestamp;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use serde::Deserialize;
@@ -230,7 +231,7 @@ fn load_or_issue_web_cert(
 ) -> Result<Arc<CertifiedKey>> {
     let dir = lanca::lanca_dir(&state.data_dir);
     let (names, ips) = web_cert_sans(state);
-    let synced = state.clock.synced();
+    let now = state.clock.synced().then(|| state.clock.now());
     let crt = dir.join(lanca::WEB_CERT);
     let key = dir.join(lanca::WEB_KEY);
     let current = std::fs::read_to_string(&crt)
@@ -239,7 +240,7 @@ fn load_or_issue_web_cert(
     let lanca = state.lanca.load_full();
     if let Some((c, k)) = &current
         && crate::identity::pem_to_der(c, "CERTIFICATE")
-            .is_ok_and(|der| web_cert_current(&der, &names, &ips, synced, &lanca))
+            .is_ok_and(|der| web_cert_current(&der, &names, &ips, now, &lanca))
     {
         match certified_key(c, k, provider) {
             Ok(ck) if ck.keys_match().is_ok() => return Ok(ck),
@@ -252,7 +253,7 @@ fn load_or_issue_web_cert(
         }
     }
     let (issued, key_pem) = lanca
-        .issue_with_new_key(&names, &ips, lanca::LEAF_VALIDITY)
+        .issue_with_new_key(&names, &ips, lanca::LEAF_VALIDITY, state.clock.now())
         .map_err(|e| anyhow::anyhow!("issue the web certificate: {e}"))?;
     let chain = format!("{}{}", issued.cert_pem, issued.chain_pem);
     crate::util::write_atomic(&key, key_pem.as_bytes(), 0o600)?;
@@ -275,11 +276,11 @@ pub fn refresh_web_cert(state: &SharedState) -> Result<bool> {
     let (names, ips) = web_cert_sans(state);
     let current = swap.0.load_full();
     let lanca = state.lanca.load_full();
-    let synced = state.clock.synced();
+    let now = state.clock.synced().then(|| state.clock.now());
     if current
         .cert
         .first()
-        .is_some_and(|c| web_cert_current(c.as_ref(), &names, &ips, synced, &lanca))
+        .is_some_and(|c| web_cert_current(c.as_ref(), &names, &ips, now, &lanca))
     {
         return Ok(false);
     }
@@ -288,37 +289,36 @@ pub fn refresh_web_cert(state: &SharedState) -> Result<bool> {
     Ok(true)
 }
 
-/// True when the web certificate `der` needs no re-issue: it covers exactly these SANs and passes
-/// the time checks ([`der_matches`]), and, on a synchronised clock, the LAN CA's current root
-/// signed it. Issuing dates a certificate, so before the clock is synchronised only the names
-/// decide (README §2 Clocks): after a rotation the certificate from the previous root, dated while
-/// the clock was synchronised, stays (devices that trust that root keep accepting it) until the
-/// clock is synchronised again, and the minute refresh then re-issues it from the new root.
+/// True when the web certificate `der` needs no re-issue at `now` (`None`: the clock isn't
+/// synchronised): it covers exactly these SANs and passes the time checks ([`der_matches`]), and,
+/// on a synchronised clock, the LAN CA's current root signed it. Issuing dates a certificate, so
+/// before the clock is synchronised only the names decide (README §2 Clocks): after a rotation the
+/// certificate from the previous root, dated while the clock was synchronised, stays (devices that
+/// trust that root keep accepting it) until the clock is synchronised again, and the minute refresh
+/// then re-issues it from the new root.
 fn web_cert_current(
     der: &[u8],
     names: &[String],
     ips: &[IpAddr],
-    clock_synced: bool,
+    now: Option<Timestamp>,
     lanca: &lanca::LanCa,
 ) -> bool {
-    der_matches(der, names, ips, clock_synced) && (!clock_synced || lanca.signed(der))
+    der_matches(der, names, ips, now) && (now.is_none() || lanca.signed(der))
 }
 
 /// True when the DER certificate covers exactly these SANs and, on a synchronised clock, has over
 /// 30 days left and has started: one issued while the clock was ahead starts in the future and no
 /// browser accepts it yet. Before the clock is synchronised no date decides (README §2 Clocks), so
 /// a wrong clock never replaces a good certificate with a badly dated one.
-fn der_matches(der: &[u8], names: &[String], ips: &[IpAddr], clock_synced: bool) -> bool {
+fn der_matches(der: &[u8], names: &[String], ips: &[IpAddr], now: Option<Timestamp>) -> bool {
     let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
         return false;
     };
-    if clock_synced {
-        let now = jiff::Timestamp::now().as_second();
-        if cert.validity().not_after.timestamp() - now < 30 * 86_400
-            || cert.validity().not_before.timestamp() > now
-        {
-            return false;
-        }
+    if let Some(now) = now.map(|t| t.as_second())
+        && (cert.validity().not_after.timestamp() - now < 30 * 86_400
+            || cert.validity().not_before.timestamp() > now)
+    {
+        return false;
     }
     let mut have_names = Vec::new();
     let mut have_ips = Vec::new();
@@ -664,18 +664,11 @@ mod tests {
         let future = leaf(now + 2 * day, now + 399 * day);
         let ending = leaf(now - 380 * day, now + 10 * day);
         for synced in [true, false] {
-            assert!(der_matches(&good, &names, &[], synced));
-            assert_eq!(
-                der_matches(&future, &names, &[], synced),
-                !synced,
-                "synced={synced}"
-            );
-            assert_eq!(
-                der_matches(&ending, &names, &[], synced),
-                !synced,
-                "synced={synced}"
-            );
-            assert!(!der_matches(&good, &["other.home.arpa".into()], &[], synced));
+            let at = synced.then(Timestamp::now);
+            assert!(der_matches(&good, &names, &[], at));
+            assert_eq!(der_matches(&future, &names, &[], at), !synced, "synced={synced}");
+            assert_eq!(der_matches(&ending, &names, &[], at), !synced, "synced={synced}");
+            assert!(!der_matches(&good, &["other.home.arpa".into()], &[], at));
         }
     }
 

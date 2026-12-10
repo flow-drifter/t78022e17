@@ -848,7 +848,7 @@ async fn admitted(
         // synchronised while the listener was looked up.
         let signed = clock
             .synced()
-            .then(|| lanca.sign_leaf(&csr_pem, &names, &ips, crate::lanca::LEAF_VALIDITY));
+            .then(|| lanca.sign_leaf(&csr_pem, &names, &ips, crate::lanca::LEAF_VALIDITY, clock.now()));
         (signed, unit)
     });
     // A leaf signed too late is dropped unreleased.

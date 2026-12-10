@@ -22,7 +22,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     // Also wrap raw bytes as a PEM block, so the DER parser sees arbitrary input.
-    let _ = ca().sign_leaf(text, &["dns.home.arpa".into()], &[], LEAF_VALIDITY);
+    let _ = ca().sign_leaf(text, &["dns.home.arpa".into()], &[], LEAF_VALIDITY, jiff::Timestamp::UNIX_EPOCH);
     let wrapped = format!("-----BEGIN CERTIFICATE REQUEST-----\n{text}\n-----END CERTIFICATE REQUEST-----\n");
-    let _ = ca().sign_leaf(&wrapped, &["dns.home.arpa".into()], &[], LEAF_VALIDITY);
+    let _ = ca().sign_leaf(&wrapped, &["dns.home.arpa".into()], &[], LEAF_VALIDITY, jiff::Timestamp::UNIX_EPOCH);
 });

@@ -782,7 +782,8 @@ async fn chain_queries_go_from_core_to_the_groups_members() {
             &Default::default(),
         )));
     // A resolver run by the operator: its certificate comes from a private CA in a trust store.
-    let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA").unwrap();
+    let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA", Timestamp::now())
+        .unwrap();
     let (addr, paths) = common::zones::doh_server(s.world.clone(), &ca, "dns.home.arpa").await;
     let (dead, dead_hits) = dead_member().await;
     put_entity(
@@ -906,7 +907,8 @@ async fn fallback_queries_go_to_a_dot_member() {
         .set_client(Arc::new(picket_core::lookups::clients::CoreDns::new(
             &Default::default(),
         )));
-    let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA").unwrap();
+    let ca = picket_core::lanca::LanCa::generate(&["home.arpa".to_string()], "Operator CA", Timestamp::now())
+        .unwrap();
     let (addr, seen) = common::zones::dot_server(s.world.clone(), &ca, "dot.home.arpa").await;
     let (failing, failed_seen) = common::zones::servfail_dot_server(&ca, "dot.home.arpa").await;
     put_entity(
