@@ -538,6 +538,10 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
     let before = st.analysis.turns();
     st.analysis.set_paused(true);
     drop(go);
-    // The already-ready follow-up observes the pause and must then wait.
+    common::wait::poll("the already-ready follow-up", || async {
+        st.analysis.turns() > before
+    })
+    .await;
+    // It observes the pause and must then wait.
     settles(&st.analysis, before).await;
 }
