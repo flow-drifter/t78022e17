@@ -20,8 +20,9 @@ permissions:
   contents: read
 # One group per trigger. Within a group a waiting run is replaced by a newer one, and only a
 # scheduled run reports its failure, so a manual dispatch must never be the run that replaces it.
+# Nor does a load run replace a waiting run of the gates.
 concurrency:
-  group: activation-gates-${{ github.event_name }}
+  group: activation-gates-${{ github.event_name }}${{ inputs.load && '-load' || '' }}
   cancel-in-progress: false
 defaults:
   run:
