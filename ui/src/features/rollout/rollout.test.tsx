@@ -268,8 +268,9 @@ describe("following a change", () => {
     expect(here.result.current?.effects).toBeUndefined();
     act(() => followEffects("clients:list", effects(9), deletion));
     expect(here.result.current).toMatchObject({ what: "Client entry tablet deleted", effects: { revision: 9 } });
-    // What is followed now is readable outside React, so a save can tell whether another one started there.
-    expect(followed("clients:list")).toBe(here.result.current);
+    // What is followed now is readable outside React, as it was started, so a save can tell whether
+    // another one started there: its effects arriving don't make it another.
+    expect(followed("clients:list")).toBe(deletion);
     act(() => endFollow("clients:list"));
     expect(followed("clients:list")).toBeNull();
   });
