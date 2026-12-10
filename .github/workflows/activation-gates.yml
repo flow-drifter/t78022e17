@@ -4,16 +4,25 @@ name: activation-gates
 # and the within-bundle gates' long runs, where the test suite runs 8. Weekly, because a run takes
 # the better part of an hour and the gates' short runs guard every pull request already; a failure
 # opens an issue (or comments on the open one), as the nightly fuzzing campaign does.
+#
+# A manual run with `load` instead runs the activation tests that timed out on a busy machine
+# (#209) under a recorded CPU and disk load: `scripts/activation-under-load.py`.
 on:
   schedule:
     - cron: '47 1 * * 0'
   workflow_dispatch:
+    inputs:
+      load:
+        description: "Run the tests of #209 under load instead of the gates"
+        type: boolean
+        default: false
 permissions:
   contents: read
 # One group per trigger. Within a group a waiting run is replaced by a newer one, and only a
 # scheduled run reports its failure, so a manual dispatch must never be the run that replaces it.
+# Nor does a load run replace a waiting run of the gates.
 concurrency:
-  group: activation-gates-${{ github.event_name }}
+  group: activation-gates-${{ github.event_name }}${{ inputs.load && '-load' || '' }}
   cancel-in-progress: false
 defaults:
   run:
@@ -28,6 +37,7 @@ jobs:
   # report job below, which runs no repository code, holds the one write.
   gates:
     name: Activation gates (48 seeds)
+    if: ${{ !inputs.load }}
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     permissions:
@@ -70,6 +80,43 @@ jobs:
       - name: Run the gates at their long seed counts
         id: gates
         run: scripts/activation-gates-live.sh --cargo-profile ci
+
+  load:
+    name: Activation tests under load (${{ matrix.arch }})
+    if: ${{ inputs.load }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Build and run them under load
+        run: TMPDIR="$RUNNER_TEMP" scripts/activation-under-load.py target/load --rounds 3
+
+      - name: Upload the recorded load and results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: activation-load-${{ matrix.arch }}
+          path: target/load
+          if-no-files-found: error
+          retention-days: 30
 
   # A scheduled failure opens an issue, or comments on the one this workflow opened before. Its
   # own job, so issue-write authority goes only to a step that runs no repository code, and only
