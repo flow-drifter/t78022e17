@@ -1,8 +1,8 @@
 # Core memory after a restart (#158)
 
 Does core's higher memory use after a restart persist once it is idle? Yes. From `e56249f` to
-`a31d8d9` the restarted core's resident memory rose by 25 MiB (+27%) and stayed there through a
-30 s idle window.
+`a31d8d9` the restarted core's resident memory rose by 25 MiB (+27%), and the increase lasted through a 30 s
+idle window.
 
 **Raw data.** The harness (`.github/workflows/measure-core-memory-158.yml`,
 `tools/workload/measure-core-memory-158.sh`, `summarize-core-memory-158.py` and its tests), the
@@ -12,7 +12,8 @@ per-run output and the Heaptrack profile are in git history at
 
 ## Findings
 
-- **The increase persists.** RSS stays at its high-water mark through the window.
+- **The increase persists.** RSS is 25.1 MiB higher at both the start and the end of the window. On
+  each build it climbs about 3 MiB during the window, to its high-water mark.
 - **Most of it is anonymous memory.** Of +25.2 MiB of settled RSS, +21.0 MiB is anonymous and
   +3.8 MiB file-backed, of which `picket-core`'s text is +3.6 MiB.
 - **Without a restart it is smaller.** The `fanout` profile, which doesn't restart core, rose by
