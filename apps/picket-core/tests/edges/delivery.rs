@@ -701,7 +701,9 @@ async fn a_rotation_is_pending_before_its_render_and_through_a_hold() {
         .await
     );
 
-    // The source holds a new revision; no render has read it (nothing triggers one).
+    // The source holds a new revision; no render has read it (nothing triggers one once core's
+    // startup builds, each of which triggers one, have ended).
+    common::settled(&c).await;
     c.state
         .db
         .write(|conn| {

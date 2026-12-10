@@ -1609,8 +1609,25 @@ async fn old_hellos_are_reported_and_refusals_key_on_the_device() {
             mac,
         },
     ]);
-    for from in ["127.0.0.20", "127.0.0.21", "127.0.0.20"] {
-        let hello = tls12_client_hello("dns.home.arpa");
+    let refusals = || -> Vec<Value> {
+        env.core.with(|s| {
+            s.logs
+                .iter()
+                .filter(|l| l["t"] == "event" && l["kind"] == "tls_version_refused")
+                .cloned()
+                .collect()
+        })
+    };
+    let hello = tls12_client_hello("dns.home.arpa");
+    assert_eq!(refused_hello("127.0.0.20", dot_addr, &hello).await, 70);
+    // A client has its alert before the edge notes the refusal, so connections made back to back
+    // can be noted in either order: the device's other ones wait until its event is in.
+    assert!(
+        wait_until(T, || refusals().len() == 4).await,
+        "one event for each of the three clients and the device: {:?}",
+        refusals()
+    );
+    for from in ["127.0.0.21", "127.0.0.20"] {
         assert_eq!(refused_hello(from, dot_addr, &hello).await, 70, "{from}");
     }
     // Records ship in order: once a later query's record is in, every refusal's record is.
@@ -1625,13 +1642,7 @@ async fn old_hellos_are_reported_and_refusals_key_on_the_device() {
     .unwrap();
     assert_eq!(parse(&r[0]).rcode, 0);
     env.q_record("after-old.example").await;
-    let refusals: Vec<Value> = env.core.with(|s| {
-        s.logs
-            .iter()
-            .filter(|l| l["t"] == "event" && l["kind"] == "tls_version_refused")
-            .cloned()
-            .collect()
-    });
+    let refusals = refusals();
     let by_client = |c: &str| {
         refusals
             .iter()

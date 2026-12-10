@@ -533,7 +533,7 @@ impl CoreCounters {
 
     /// Drops the series of entities that no longer exist (values a late writer recorded after
     /// the entity's deletion go at the next prune: every 30 s and at each configuration change).
-    pub fn prune(&self) {
+    fn prune(&self) {
         let Some(e) = self.entities.lock().ok().and_then(|g| g.clone()) else {
             return;
         };
@@ -766,19 +766,22 @@ pub fn spawn_core_sampler(state: crate::state::SharedState) {
             }
             // Core's resources, lane depths and job durations (core.md §10).
             resources::write(&state, &cpu).await;
-            // Series a late writer recorded for an entity already deleted.
-            state.metrics.counters.prune();
         }
     });
 }
 
 /// Follows the configuration: after each change, the series of deleted lookup providers, feeds,
-/// bundles and profiles leave core's totals and gauges ([`CoreCounters::set_entities`]).
+/// bundles and profiles leave core's totals and gauges ([`CoreCounters::set_entities`]), and
+/// every 30 s those a late writer recorded for an entity already deleted.
 fn spawn_pruner(state: crate::state::SharedState) {
     tokio::spawn(async move {
         let mut rx = state.config.subscribe();
         loop {
+            rx.borrow_and_update();
             match state.config.model().await {
+                // Changed since it was read: an entity created meanwhile isn't in it, and its
+                // series would go as a deleted one's.
+                Ok(_) if rx.has_changed().unwrap_or(false) => continue,
                 Ok(m) => state.metrics.counters.set_entities(Entities::of(&m)),
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "cannot read the configuration for the metric series")
@@ -787,6 +790,7 @@ fn spawn_pruner(state: crate::state::SharedState) {
             tokio::select! {
                 _ = state.shutdown.cancelled() => return,
                 r = rx.changed() => if r.is_err() { return },
+                () = tokio::time::sleep(std::time::Duration::from_millis(store::CORE_BIN_MS as u64)) => {}
             }
         }
     });

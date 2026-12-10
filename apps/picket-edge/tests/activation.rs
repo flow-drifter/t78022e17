@@ -7791,17 +7791,27 @@ async fn after_degraded_rollback_to_leftover_keeps_attempt_open_until_o_restored
         "ActiveState.attempt_id must stay set while serving T1's leftover"
     );
 
-    // 3. Restore O's files and offer an uncached missing head T3 so the next activation runs
+    // 3. Offer an uncached missing head T3, then restore O's files so the next activation runs
     // `pending_revert` (restoring O, closing T2's open attempt via `activation_reverted`, and
     // clearing `ActiveState.attempt_id`), and T3 then fails preflight before publishing anything.
+    // The edge takes T3 up first: a retry of T2 that found O's files back would restore O, start
+    // T2 again and revert that attempt too.
     let t3_bad = "e".repeat(64);
     let t3_obj = case.core.set_config(&cfg(&case.up, &[("b", t3_bad)]));
+    case.core.changed(&t3_obj);
+    assert!(
+        wait_until(T, || {
+            case.r.edge.convergence.load().in_progress.as_deref() == Some(t3_obj.as_str())
+        })
+        .await,
+        "the edge should take T3 up: {:?}",
+        case.r.edge.convergence.load()
+    );
     case.core.with(|st| {
         for f in &o_files {
             st.unavailable.remove(&format!("blobs/{f}"));
         }
     });
-    case.core.changed(&t3_obj);
     assert!(
         wait_until(T, || !events(&case.core, "activation_reverted").is_empty()).await,
         "pending_revert should restore O once O's files return"

@@ -144,9 +144,13 @@ async fn retained_async_waterfall_follows_the_admitted_work() {
     );
     let observation = json!({"t":"delivery","ts":first["ts"],"boot":"b1","seq":9000,
         "query_seq":first["seq"],"delivery":{"outcome":"sent","start_us":42,"end_us":45}});
-    s.post(vec![observation.clone()]).await;
-    s.c.state.logs.drain_deliveries().await.unwrap();
-    assert_eq!(detail(&first).await["trace"]["delivery"]["end_us"], 45);
+    // Core drops a delivery timing rather than wait for a busy core.db: sent until it is kept.
+    wait_for("the delivery timing", 10, || async {
+        s.post(vec![observation.clone()]).await;
+        s.c.state.logs.drain_deliveries().await.unwrap();
+        detail(&first).await["trace"]["delivery"]["end_us"] == 45
+    })
+    .await;
     s.post(vec![observation]).await;
     assert!(detail(&second).await["trace"]["delivery"].is_null());
     s.post(batch).await;
