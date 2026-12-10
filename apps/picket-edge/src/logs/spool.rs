@@ -487,13 +487,16 @@ impl Spool {
         // Build the member against the open segment's answer set, then make room. Eviction may
         // take that very segment (it can be the oldest bulk one); the member is then rebuilt for
         // the new segment, so every answer stays in the segment of the records referencing it.
-        // With no open segment, one is created only once the member is known to fit, so a full
-        // location is never left with an empty segment.
+        // With no open segment, one is created only for a member that fits, so a full location is
+        // never left with an empty segment. While there is something to evict, it is created
+        // first (and removed again if there is still no room): records must not be evicted for a
+        // segment that then can't be created.
         let no_answers = HashSet::new();
         let mut built = None;
         for _ in 0..3 {
-            let open = self.open_segment(loc, class);
-            let seg = open.and_then(|k| self.segs.get(&k));
+            let mut target = self.open_segment(loc, class);
+            let fresh = target.is_none();
+            let seg = target.and_then(|k| self.segs.get(&k));
             let seg_raw = seg.map_or(0, |s| s.raw);
             let room = usize::try_from(SEGMENT_RAW.saturating_sub(seg_raw)).unwrap_or(usize::MAX);
             let (cap, space) = match loc {
@@ -519,35 +522,45 @@ impl Spool {
             if m.records == 0 {
                 return Ok(Some((m.taken, false)));
             }
+            if fresh && self.victim(loc).is_some() {
+                target = Some(self.create_segment(loc, root, class)?);
+            }
             if !self.make_room(loc, m.bytes.len() as u64, env, cap, space) {
+                if let Some(k) = target {
+                    self.discard_if_empty(k, env);
+                }
                 return Ok(None);
             }
-            if open.is_none_or(|k| self.segs.get(&k).is_some_and(|s| s.open)) {
-                built = Some((open, m));
+            let key = match target {
+                Some(k) => k,
+                None => self.create_segment(loc, root, class)?,
+            };
+            if self.segs.get(&key).is_some_and(|s| s.open) {
+                built = Some((key, m));
                 break;
             }
         }
-        let Some((open, m)) = built else {
+        let Some((key, m)) = built else {
             return Err(io::Error::other("spool segment kept vanishing while making room"));
         };
-        let (key, path, mut f) = match open {
-            Some(key) => {
-                let path = self
-                    .segs
-                    .get(&key)
-                    .map(|m| m.path.clone())
-                    .ok_or_else(|| io::Error::other("segment vanished"))?;
-                // The file exists: never create one here.
-                let f = OpenOptions::new()
-                    .append(true)
-                    .custom_flags(fsutil::o_nofollow())
-                    .open(&path)
-                    .map_err(|e| fsutil::annotate(e, &path))?;
-                (key, path, f)
-            }
-            None => self.create_segment(loc, root, class)?,
-        };
         self.seal_elsewhere(key);
+        let path = self
+            .segs
+            .get(&key)
+            .map(|m| m.path.clone())
+            .ok_or_else(|| io::Error::other("segment vanished"))?;
+        // The file exists (created by `create_segment`): never create one here.
+        let opened = OpenOptions::new()
+            .append(true)
+            .custom_flags(fsutil::o_nofollow())
+            .open(&path);
+        let mut f = match opened {
+            Ok(f) => f,
+            Err(e) => {
+                self.discard_if_empty(key, env);
+                return Err(fsutil::annotate(e, &path));
+            }
+        };
         let before = f.metadata()?;
         let written = self.write_member(&mut f, &m.bytes).and_then(|()| f.sync_data());
         if let Err(e) = written {
@@ -570,17 +583,7 @@ impl Spool {
                 meta.alloc = alloc;
             }
             self.seal(key);
-            // A new segment cut back to nothing holds no records: don't keep it as backlog.
-            if self.segs.get(&key).is_some_and(|m| m.len == 0)
-                && let Some(meta) = self.segs.remove(&key)
-            {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup; retried the next time the root is indexed"
-                )]
-                let _ = std::fs::remove_file(&path);
-                env.disk_delta(loc, fsutil::byte_delta(0, meta.alloc));
-            }
+            self.discard_if_empty(key, env);
             return Err(e);
         }
         let after_meta = f.metadata()?;
@@ -676,14 +679,24 @@ impl Spool {
         None
     }
 
+    /// Removes a segment created for a member that was then not written to it: it holds no
+    /// records, so it must not count as backlog or read as damaged.
+    fn discard_if_empty(&mut self, key: SegKey, env: &dyn SpoolEnv) {
+        if self.segs.get(&key).is_some_and(|m| m.len == 0)
+            && let Some(meta) = self.segs.remove(&key)
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup; retried the next time the root is indexed"
+            )]
+            let _ = std::fs::remove_file(&meta.path);
+            env.disk_delta(key.loc, fsutil::byte_delta(0, meta.alloc));
+        }
+    }
+
     /// Creates a segment for (loc, class): an empty file, with `O_EXCL`, under the next number
-    /// whose name is free. The caller writes its first member at once.
-    fn create_segment(
-        &mut self,
-        loc: Loc,
-        root: &Path,
-        class: Class,
-    ) -> io::Result<(SegKey, PathBuf, std::fs::File)> {
+    /// whose name is free. The caller writes its first member at once or discards it.
+    fn create_segment(&mut self, loc: Loc, root: &Path, class: Class) -> io::Result<SegKey> {
         let dir = root.join(class.dir_name());
         match std::fs::metadata(&dir) {
             Ok(m) if m.is_dir() => {}
@@ -709,12 +722,13 @@ impl Spool {
                 .open(&path)
             {
                 Ok(f) => {
+                    drop(f);
                     fsutil::fsync_dir(&dir)?;
                     let key = SegKey { n, loc, class };
                     self.segs.insert(
                         key,
                         SegMeta {
-                            path: path.clone(),
+                            path,
                             len: 0,
                             alloc: 0,
                             raw: 0,
@@ -728,7 +742,7 @@ impl Spool {
                             oldest_read: true,
                         },
                     );
-                    return Ok((key, path, f));
+                    return Ok(key);
                 }
                 // An earlier run's segment not indexed (yet): never append to it.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1620,6 +1634,8 @@ pub(crate) mod tests {
                 .iter()
                 .any(|k| k.loc == Loc::DataDir && k.class == Class::Security)
         );
+        assert!(s.keys().iter().all(|k| k.loc == Loc::DataDir), "{:?}", s.keys());
+        assert_eq!(std::fs::read_dir(ssd.join("security")).unwrap().count(), 0);
         assert_eq!(env.off.lock().unwrap()[Class::Security as usize], Some("no_room"));
         // Room again: the next write reaches the SSD and says so.
         *env.space.lock().unwrap() = Some(SsdSpace {
@@ -1630,6 +1646,35 @@ pub(crate) mod tests {
         s.append(Class::Security, &[&last], &env, &limits(), &hdr())
             .unwrap();
         assert_eq!(env.off.lock().unwrap()[Class::Security as usize], None);
+    }
+
+    #[test]
+    fn nothing_is_evicted_for_a_segment_that_cannot_be_created() {
+        let d = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(d.path());
+        let ssd = d.path().join("ssd/spool");
+        *env.ssd.lock().unwrap() = Some(ssd.clone());
+        *env.space.lock().unwrap() = Some(SsdSpace {
+            avail: 100 << 30,
+            floor: 1 << 30,
+        });
+        let dropped = Arc::new(DropCounters::default());
+        let mut s = Spool::open(&env, Arc::clone(&dropped));
+        let now = Timestamp::now();
+        let old = entry(1, Class::Bulk, now, None, 4096);
+        s.append(Class::Bulk, &[&old], &env, &limits(), &hdr()).unwrap();
+        let backlog = s.keys()[0];
+        // The SSD is at its cap, and a file is in the way of the other class's directory.
+        std::fs::write(ssd.join("security"), b"x").unwrap();
+        let full = Limits {
+            ssd_max: Some(s.bytes()),
+            ..limits()
+        };
+        let e = entry(2, Class::Security, now, None, 0);
+        s.append(Class::Security, &[&e], &env, &full, &hdr()).unwrap();
+        assert!(s.contains(&backlog), "the backlog stays");
+        assert_eq!(dropped.snapshot()["evicted"], 0);
+        assert!(s.keys().iter().any(|k| k.loc == Loc::DataDir));
     }
 
     #[test]
