@@ -92,7 +92,7 @@ impl Status {
     }
 }
 
-/// One stored match (core.md §6 step 3).
+/// One stored match.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Match {
     /// The bundle whose feed holds the rule.

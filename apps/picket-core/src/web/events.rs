@@ -600,14 +600,14 @@ pub const JOB_EVENT_GAP: std::time::Duration = std::time::Duration::from_millis(
 /// events at [`JOB_EVENT_GAP`].
 pub const MAX_PENDING_JOB_REPORTS: usize = 64;
 
-/// A `job` event's data (api.md §7): one heavy job's start or end, then the lanes' state as
+/// A `job` event's data: one heavy job's start or end, then the lanes' state as
 /// `GET jobs` returns it.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct JobEvent {
     /// `start` (its first step) or `end`.
     pub phase: &'static str,
     /// The heavy lane's id of this run: its start and end carry the same one; another run of the
-    /// same job another (a newer run can start before an older one ends: core.md §3).
+    /// same job another (a newer run can start before an older one ends).
     pub run: u64,
     /// `kind:target`, as `heavy_running` names it.
     pub job: String,
@@ -621,10 +621,10 @@ pub struct JobEvent {
     /// Earlier reports of this run this event stands for, not sent (its start, when its end came
     /// before the start's event could be sent).
     pub coalesced: u64,
-    /// Job reports dropped since the previous `job` event because at most 64 may wait (README §2
-    /// Bounded), with those they stood for: when not 0, some jobs' starts or ends were never sent
-    /// (refetch `GET jobs` and the runs). Every report is sent, counted in a sent event's
-    /// `coalesced`, or counted here.
+    /// Job reports dropped since the previous `job` event because at most 64 may wait, with those
+    /// they stood for: when not 0, some jobs' starts or ends were never sent (refetch `GET jobs`
+    /// and the runs). Every report is sent, counted in a sent event's `coalesced`, or counted
+    /// here.
     // The bound: MAX_PENDING_JOB_REPORTS (a test checks the number above).
     pub dropped: u64,
     #[serde(flatten)]
@@ -739,7 +739,7 @@ pub fn forward_jobs(state: &SharedState) {
     });
 }
 
-/// A `temp_allow` event's data (api.md §7): temporary allows changed since the previous
+/// A `temp_allow` event's data: temporary allows changed since the previous
 /// `temp_allow` event (coalesced: at most one a second). Refetch `GET temp-allows` (and a
 /// device's or profile's `query-summary`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
@@ -772,7 +772,7 @@ pub enum AllowChange {
     Granted,
 }
 
-/// A `dnssec` event's data (api.md §7): DNSSEC validation results stored since the previous
+/// A `dnssec` event's data: DNSSEC validation results stored since the previous
 /// `dnssec` event (coalesced: at most one a second). Refetch the DNSSEC queue and results.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct DnssecEvent {
@@ -781,33 +781,32 @@ pub struct DnssecEvent {
     pub outcomes: std::collections::BTreeMap<String, u64>,
 }
 
-/// A `dnssec_queued` event's data (api.md §7): the DNSSEC validation and cross-check queues
+/// A `dnssec_queued` event's data: the DNSSEC validation and cross-check queues
 /// changed since the previous `dnssec_queued` event (coalesced: at most one a second). Refetch
 /// the DNSSEC queue (`GET dnssec/queue`). Every change to what it shows sends one, except a
 /// validation result stored, which sends `dnssec` instead (the item leaves the queue then), and
 /// a recovery, which restarts core.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct DnssecQueuedEvent {
-    /// Answers queued for validation (`dnssec_queue`, core.md §8).
+    /// Answers queued for validation (`dnssec_queue`).
     pub validation: u64,
-    /// Names queued for the cross-check of unsigned answers (core.md §8 Cross-check).
+    /// Names queued for the cross-check of unsigned answers.
     pub crosscheck: u64,
     /// Records that joined a queued validation (its records, edges, clients and groups).
     pub joined: u64,
-    /// Validations rescheduled after a failed request (`attempts` moved; core.md §8 backoff).
+    /// Validations rescheduled after a failed request (`attempts` moved), with backoff.
     pub retried: u64,
-    /// Validations rescheduled to wait while no edge DoH listener is reachable (core.md §8): each
+    /// Validations rescheduled to wait while no edge DoH listener is reachable: each
     /// item's `next_at` moves 30 s on, no attempt used, so each comes again in the queue's order.
     pub waiting: u64,
-    /// Cross-checks rescheduled after a failed query (core.md §8 Cross-check: 3 attempts).
+    /// Cross-checks rescheduled after a failed query (3 attempts in all).
     pub crosscheck_retried: u64,
     /// Cross-checks that ended (agree, disagree or no answer) and left the queue.
     pub crosscheck_ended: u64,
     /// Items dropped from either queue: older than the retention window, or queued while the
-    /// cross-check is off (core.md §8).
+    /// cross-check is off.
     pub dropped: u64,
-    /// Items of either queue given their times once the wall clock was synchronised (README §2
-    /// Clocks).
+    /// Items of either queue given their times once the wall clock was synchronised.
     pub stamped: u64,
 }
 
@@ -829,7 +828,7 @@ impl DnssecQueuedEvent {
     }
 }
 
-/// A `lanca_served` event's data (api.md §7): edges' sessions started (a `hello`) or ended, or
+/// A `lanca_served` event's data: edges' sessions started (a `hello`) or ended, or
 /// their reports of the root each managed listener's certificate comes from changed, since the
 /// previous `lanca_served` event (coalesced: at most one a second). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,
 /// `other_root`, `none`, `offline`).
@@ -844,7 +843,7 @@ pub struct LancaServedEvent {
     pub reports: u64,
 }
 
-/// An `edge_status` event's data (api.md §7): an edge's session or live state changed.
+/// An `edge_status` event's data: an edge's session or live state changed.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct EdgeStatusEvent {
     pub edge: String,
@@ -852,7 +851,7 @@ pub struct EdgeStatusEvent {
     pub event: String,
 }
 
-/// A `bundle_version` event's data (api.md §7): a bundle build ended.
+/// A `bundle_version` event's data: a bundle build ended.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct BundleVersionEvent {
     pub bundle: String,
@@ -864,7 +863,7 @@ pub struct BundleVersionEvent {
     pub stats: serde_json::Value,
 }
 
-/// A `feed_run` event's data (api.md §7): feed runs stored since the previous `feed_run` event
+/// A `feed_run` event's data: feed runs stored since the previous `feed_run` event
 /// (coalesced: at most one a second). Refetch the feeds' and providers' statuses and runs;
 /// `GET feeds/{id}/runs/{run}` has each run's counts, errors and samples.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
@@ -881,7 +880,7 @@ pub struct FeedRunEvent {
     pub stored: u64,
 }
 
-/// One stored feed run in a `feed_run` event: what places it (feeds.md §1 manual feeds: the
+/// One stored feed run in a `feed_run` event: what places it (for a manual feed, the
 /// version and save time it read). Every field is always sent, null where it has no value.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[schemars(transform = crate::web::openapi::sent_always)]
@@ -902,7 +901,7 @@ pub struct FeedRunItem {
     pub source_run: Option<i64>,
 }
 
-/// An `alert` event's data (api.md §7): alerts raised, repeated, updated, resolved or deleted,
+/// An `alert` event's data: alerts raised, repeated, updated, resolved or deleted,
 /// or whose evidence changed, since the previous `alert` event (coalesced: at most one a second).
 /// Refetch the alert lists (and an alert's evidence that is shown, when `alerts` lists it not
 /// deleted, or is truncated).
@@ -1000,7 +999,7 @@ pub fn frame_schema(c: &mut Components) -> serde_json::Value {
         .collect();
     c.define("UiEventFrame", |_| {
         serde_json::json!({
-            "description": "One UI WebSocket frame (api.md §7 `/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
+            "description": "One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
             "oneOf": variants
         })
     })

@@ -337,7 +337,7 @@ fn exception_cancels(nr: &RewriteCandidate<'_>, exc: &RewriteCandidate<'_>) -> b
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RewriteAnswer {
-    /// A CNAME rewrite: answered as the CNAME plus the target's records (edge.md §4).
+    /// A CNAME rewrite: answered as the CNAME plus the target's records.
     Cname(String),
     /// An rcode other than NOERROR, with no records (`NXDOMAIN;;`, `REFUSED;;`, `SERVFAIL`).
     Rcode(u16),

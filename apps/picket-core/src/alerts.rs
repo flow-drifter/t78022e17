@@ -188,8 +188,8 @@ impl RaiseSpec {
         self.occurrences = n.max(1);
         self
     }
-    /// The edge the alert is about (an edge kind, or a per-edge key such as `wire_mismatch`'s):
-    /// a new one takes a share of [`MAX_PER_EDGE_KIND`].
+    /// The edge the alert is about (an edge kind, or a per-edge key such as `wire_mismatch`'s): a
+    /// new one takes a share of [`MAX_PER_EDGE_KIND`].
     pub fn edge(mut self, id: impl Into<String>) -> Self {
         self.edge_id = Some(id.into());
         self.edge_share = true;
@@ -238,7 +238,7 @@ impl RaiseSpec {
     }
 }
 
-/// An alert record (core.md §9).
+/// An alert record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Alert {
     pub id: i64,
@@ -251,11 +251,11 @@ pub struct Alert {
     pub area: Area,
     pub dedupe_key: String,
     pub title: String,
-    /// Kind-specific detail, rendered as text only (core.md §12).
+    /// Kind-specific detail, rendered as text only.
     pub details: Value,
     /// The edge the alert is about (an edge kind, or a per-edge key such as `wire_mismatch`'s), or
-    /// the edge whose log records raised it (a device's or a name's security alert, core.md §9
-    /// Grouping). Null when the alert has no edge (a feed, bundle or core alert), or when records
+    /// the edge whose log records raised it (a device's or a name's security alert).
+    /// Null when the alert has no edge (a feed, bundle or core alert), or when records
     /// from several edges raised it: those edges are then in `details` where the kind records
     /// them (`details.edges` of `dnssec_bogus` and `upstream_disagrees`).
     pub edge: Option<String>,

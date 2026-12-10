@@ -906,7 +906,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The UI WebSocket (api.md §7): a GET with the WebSocket upgrade headers and the page's own Origin; each text frame is one UiEventFrame */
+        /** The UI WebSocket: a GET with the WebSocket upgrade headers and the page's own Origin; each text frame is one UiEventFrame */
         get: operations["uiEvents"];
         put?: never;
         post?: never;
@@ -2831,7 +2831,7 @@ export interface components {
             feed?: unknown;
             file: string;
         };
-        /** @description Adding a feed by URL (providers.md §3, core.md §12). */
+        /** @description Adding a feed by URL. */
         AddUrl: {
             /**
              * @description The feed's settings (`format` required; default `adblock`).
@@ -2891,7 +2891,7 @@ export interface components {
             /** @description Profiles changed, added or removed, or reaching a changed object through what they name. */
             profiles: string[];
         };
-        /** @description An alert record (core.md §9). */
+        /** @description An alert record. */
         Alert: {
             /**
              * @description The kind's area (`GET alert-kinds`; docs/decisions/0002 §3): `traffic`, `lists` or
@@ -2902,12 +2902,12 @@ export interface components {
             /** Format: int64 */
             count: number;
             dedupe_key: string;
-            /** @description Kind-specific detail, rendered as text only (core.md §12). */
+            /** @description Kind-specific detail, rendered as text only. */
             details: unknown;
             /**
              * @description The edge the alert is about (an edge kind, or a per-edge key such as `wire_mismatch`'s), or
-             *     the edge whose log records raised it (a device's or a name's security alert, core.md §9
-             *     Grouping). Null when the alert has no edge (a feed, bundle or core alert), or when records
+             *     the edge whose log records raised it (a device's or a name's security alert).
+             *     Null when the alert has no edge (a feed, bundle or core alert), or when records
              *     from several edges raised it: those edges are then in `details` where the kind records
              *     them (`details.edges` of `dnssec_bogus` and `upstream_disagrees`).
              */
@@ -2953,7 +2953,7 @@ export interface components {
             history_dropped: number;
         };
         /**
-         * @description An `alert` event's data (api.md §7): alerts raised, repeated, updated, resolved or deleted,
+         * @description An `alert` event's data: alerts raised, repeated, updated, resolved or deleted,
          *     or whose evidence changed, since the previous `alert` event (coalesced: at most one a second).
          *     Refetch the alert lists (and an alert's evidence that is shown, when `alerts` lists it not
          *     deleted, or is truncated).
@@ -3050,10 +3050,10 @@ export interface components {
         AlertType: "security" | "operational";
         AlertsSettings: {
             /**
-             * @description Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)
+             * @description Alert kind → how long its condition must hold before it fires, 0 (at once)
              *     to 7d; 0 never disables an alert. Only kinds that wait on a condition take one
              *     (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
-             *     Kinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,
+             *     Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
              *     `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
              *     `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
              *     `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
@@ -3076,7 +3076,7 @@ export interface components {
             evidence_total_mib?: number;
             /**
              * Format: uint32
-             * @description The days per false `feed_stale` alert its threshold allows (feed-scheduling.md §8).
+             * @description The days per false `feed_stale` alert its threshold allows.
              * @default 30
              */
             feed_stale_days?: number;
@@ -3121,17 +3121,14 @@ export interface components {
             next_cursor: string | null;
         };
         /**
-         * @description A temporary allow's state as core knows it (core.md §12 Temporary allows; storage.md §3
-         *     `temp_allows`). Core learns an allow's end from the edge's log; until then an allow whose
-         *     revoke the edge acknowledged (`applied.revoked_allows` covered it, api.md §4) is `revoked`:
-         *     no longer in force on the edge, though core keeps the row open for the log's end record.
+         * @description A temporary allow's state as core knows it (`temp_allows`). Core learns an allow's end from the
+         *     edge's log; until then an allow whose revoke the edge acknowledged (`applied.revoked_allows`
+         *     covered it) is `revoked`: no longer in force on the edge, though core keeps the row open for
+         *     the log's end record.
          * @enum {string}
          */
         AllowState: "active" | "revoked" | "ended" | "expired";
-        /**
-         * @description One temporary allow on a device (core.md §12 device and profile views): those in force at
-         *     some time in the window, newest first.
-         */
+        /** @description One temporary allow on a device: those in force at some time in the window, newest first. */
         AllowView: {
             allow_id: string;
             /** @description The device it is for (its client name or MAC, else null: then `source_addr` names it). */
@@ -3222,7 +3219,7 @@ export interface components {
             ] | null;
             /** @description Every match with its feed, text, line, format and role. */
             matches: components["schemas"]["Match"][];
-            /** @description `ok`, `mismatch`, `unverified` or `skipped` (core.md §6 step 4). */
+            /** @description `ok`, `mismatch`, `unverified` or `skipped`. */
             self_check: string;
             /**
              * @description Why the self-check isn't `ok`: for `mismatch`, the check that failed (`ladder`,
@@ -3231,7 +3228,7 @@ export interface components {
              *     `unavailable` or `partial`. Null when `ok`, and for attributions stored before it.
              */
             self_check_reason?: string | null;
-            /** @description `complete`, `incomplete` or `unavailable` (storage.md §3 `attribution.status`). */
+            /** @description `complete`, `incomplete` or `unavailable`. */
             state: string;
             /** @description The versions or feed runs that are gone (state `unavailable`). */
             unavailable: components["schemas"]["UnavailableView"][];
@@ -3372,7 +3369,7 @@ export interface components {
         };
         BrowserList: {
             /**
-             * @description Publish this profile's pruned and full browser lists (bundles.md §8).
+             * @description Publish this profile's pruned and full browser lists.
              * @default false
              */
             enabled?: boolean;
@@ -3447,7 +3444,7 @@ export interface components {
             bundle: string;
             /**
              * @description A block bundle's last tiering dry run: how many blocks of the log window would have
-             *     come from cold under its proposed split (bundles.md §2 Tiering).
+             *     come from cold under its proposed split.
              */
             dry_run?: components["schemas"]["DryRun"] | null;
             /**
@@ -3555,7 +3552,7 @@ export interface components {
             counts: components["schemas"]["SafetyFindingCounts"];
             findings: components["schemas"]["Page"];
         };
-        /** @description What the UI shows for one bundle (core.md §12 Bundles). */
+        /** @description What the UI shows for one bundle. */
         BundleStatus: {
             /**
              * Format: int64
@@ -3603,7 +3600,7 @@ export interface components {
         BundleStatusList: components["schemas"]["BundleStatus"][];
         /** @description A plain short head id when every part of that head is active; otherwise the parts. */
         BundleVersion: string | components["schemas"]["BundleParts"];
-        /** @description A `bundle_version` event's data (api.md §7): a bundle build ended. */
+        /** @description A `bundle_version` event's data: a bundle build ended. */
         BundleVersionEvent: {
             bundle: string;
             /** @description The head it built, null when it built none. */
@@ -3867,7 +3864,7 @@ export interface components {
             query_logs: components["schemas"]["StoreCoverage"];
         };
         /**
-         * @description The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every
+         * @description The cross-check of unsigned answers. Off by default: the resolver sees every
          *     name checked.
          */
         Crosscheck: {
@@ -3879,7 +3876,7 @@ export interface components {
              * @description The upstream group that answers the cross-check: all DoT or DoH members, asked in the
              *     group's order. Each member must be independent of every upstream that forwards queries
              *     (a profile's or a forward zone's group): another operator, IP and registrable TLS domain,
-             *     and not one of them (core.md §8).
+             *     and not one of them.
              * @default null
              */
             group?: string | null;
@@ -3894,7 +3891,7 @@ export interface components {
             sinkhole?: boolean;
         };
         /**
-         * @description One queued cross-check of an unsigned answer (core.md §8 Cross-check; the DNSSEC page's
+         * @description One queued cross-check of an unsigned answer (the DNSSEC page's
          *     cross-check queue, `GET dnssec/queue`'s `crosscheck_items`, earliest due first). Each (qname,
          *     qtype, check) is queued once; later records the same check flags join it.
          */
@@ -3914,7 +3911,7 @@ export interface components {
             /**
              * @description When it is due: at once when queued, later after a failed query (backoff 30 s to 30 min).
              *     An item queued while core's wall clock wasn't synchronised waits, and its times are set
-             *     once the clock is (README §2 Clocks).
+             *     once the clock is.
              */
             next_at: string;
             /** @description The name the resolver is asked about. */
@@ -4028,7 +4025,7 @@ export interface components {
         DeliveryOutcome: "sent" | "failed" | "cancelled" | "http_handoff";
         /** @description Where one secret stands on one edge. */
         DeliveryState: "applied" | "pending" | "waiting_for_key" | "source_unavailable" | "no_value";
-        /** @description One device the edges have seen (core.md §12 Clients). */
+        /** @description One device the edges have seen. */
         Device: {
             /** @description Addresses it was seen with (most recent first, at most 32). */
             addresses: string[];
@@ -4162,7 +4159,7 @@ export interface components {
             enabled?: boolean;
         };
         /**
-         * @description A `dnssec` event's data (api.md §7): DNSSEC validation results stored since the previous
+         * @description A `dnssec` event's data: DNSSEC validation results stored since the previous
          *     `dnssec` event (coalesced: at most one a second). Refetch the DNSSEC queue and results.
          */
         DnssecEvent: {
@@ -4219,7 +4216,7 @@ export interface components {
             records: number;
         };
         /**
-         * @description A `dnssec_queued` event's data (api.md §7): the DNSSEC validation and cross-check queues
+         * @description A `dnssec_queued` event's data: the DNSSEC validation and cross-check queues
          *     changed since the previous `dnssec_queued` event (coalesced: at most one a second). Refetch
          *     the DNSSEC queue (`GET dnssec/queue`). Every change to what it shows sends one, except a
          *     validation result stored, which sends `dnssec` instead (the item leaves the queue then), and
@@ -4228,7 +4225,7 @@ export interface components {
         DnssecQueuedEvent: {
             /**
              * Format: uint64
-             * @description Names queued for the cross-check of unsigned answers (core.md §8 Cross-check).
+             * @description Names queued for the cross-check of unsigned answers.
              */
             crosscheck: number;
             /**
@@ -4238,13 +4235,13 @@ export interface components {
             crosscheck_ended: number;
             /**
              * Format: uint64
-             * @description Cross-checks rescheduled after a failed query (core.md §8 Cross-check: 3 attempts).
+             * @description Cross-checks rescheduled after a failed query (3 attempts in all).
              */
             crosscheck_retried: number;
             /**
              * Format: uint64
              * @description Items dropped from either queue: older than the retention window, or queued while the
-             *     cross-check is off (core.md §8).
+             *     cross-check is off.
              */
             dropped: number;
             /**
@@ -4254,28 +4251,27 @@ export interface components {
             joined: number;
             /**
              * Format: uint64
-             * @description Validations rescheduled after a failed request (`attempts` moved; core.md §8 backoff).
+             * @description Validations rescheduled after a failed request (`attempts` moved), with backoff.
              */
             retried: number;
             /**
              * Format: uint64
-             * @description Items of either queue given their times once the wall clock was synchronised (README §2
-             *     Clocks).
+             * @description Items of either queue given their times once the wall clock was synchronised.
              */
             stamped: number;
             /**
              * Format: uint64
-             * @description Answers queued for validation (`dnssec_queue`, core.md §8).
+             * @description Answers queued for validation (`dnssec_queue`).
              */
             validation: number;
             /**
              * Format: uint64
-             * @description Validations rescheduled to wait while no edge DoH listener is reachable (core.md §8): each
+             * @description Validations rescheduled to wait while no edge DoH listener is reachable: each
              *     item's `next_at` moves 30 s on, no attempt used, so each comes again in the queue's order.
              */
             waiting: number;
         };
-        /** @description One validation result (core.md §8 "Outcomes"). */
+        /** @description One validation result. */
         DnssecResult: {
             /** @description The logged answer and the time it was validated as of (null for core's own query). */
             answer_id?: string | null;
@@ -4398,13 +4394,13 @@ export interface components {
         /** @description A registered edge and its per-edge settings. */
         EdgeDef: {
             /**
-             * @description Install the offered release automatically (core.md §5).
+             * @description Install the offered release automatically.
              * @default true
              */
             auto_update?: boolean;
             /**
              * Format: uint32
-             * @description Per-edge total of in-memory bundle data in MiB (edge.md §17).
+             * @description Per-edge total of in-memory bundle data in MiB.
              * @default 384
              */
             bundle_budget_mib?: number;
@@ -4560,7 +4556,7 @@ export interface components {
         };
         /** @description Every edge (`"all"`), or the listed edge ids. */
         EdgeSet: components["schemas"]["AllEdges"] | string[];
-        /** @description An `edge_status` event's data (api.md §7): an edge's session or live state changed. */
+        /** @description An `edge_status` event's data: an edge's session or live state changed. */
         EdgeStatusEvent: {
             edge: string;
             /** @description `hello`, `heartbeat` or `session_ended`. */
@@ -4600,9 +4596,9 @@ export interface components {
             diag_log?: components["schemas"]["DiagLog"] | null;
             edge: string;
             events: components["schemas"]["EventView"][];
-            /** @description What the edge last reported it keeps (api.md §3 `have`). */
+            /** @description What the edge last reported it keeps. */
             have: unknown;
-            /** @description The last heartbeat as received (api.md §3). */
+            /** @description The last heartbeat as received. */
             heartbeat?: unknown;
             hello?: components["schemas"]["HelloInfo"] | null;
             /** @description The network interfaces the edge reports, and how current they are. */
@@ -4666,13 +4662,13 @@ export interface components {
         /** @description An edge with its status. */
         EdgeView: {
             /**
-             * @description Install the offered release automatically (core.md §5).
+             * @description Install the offered release automatically.
              * @default true
              */
             auto_update?: boolean;
             /**
              * Format: uint32
-             * @description Per-edge total of in-memory bundle data in MiB (edge.md §17).
+             * @description Per-edge total of in-memory bundle data in MiB.
              * @default 384
              */
             bundle_budget_mib?: number;
@@ -4780,7 +4776,7 @@ export interface components {
         };
         /**
          * @description The scope a profile's attachment of a lookup provider has, as the edge (sync) and core
-         *     (async) apply it (A-27; edge.md §10 Scope, `lookups::scope::in_scope`).
+         *     (async) apply it (A-27; `lookups::scope::in_scope`).
          */
         EffectiveScope: {
             /**
@@ -4848,7 +4844,7 @@ export interface components {
          */
         EntityKind: "edge" | "listener" | "client" | "profile" | "upstream" | "upstream_group" | "proxy" | "sqs_queue" | "trust_store" | "network" | "forward_zone" | "feed_provider" | "feed" | "bundle" | "lookup_provider" | "secret" | "settings";
         /**
-         * @description One entry of the feed's accepted version (storage.md §3 `feed_entries`): as its latest applied
+         * @description One entry of the feed's accepted version (`feed_entries`): as its latest applied
          *     run left it, never an unfinished run's (#185).
          */
         EntryView: {
@@ -4876,7 +4872,7 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
-        /** @description The error shape of every UI API error (api.md §2). */
+        /** @description The error shape of every UI API error. */
         Error: {
             error: {
                 code: string;
@@ -4895,7 +4891,7 @@ export interface components {
             reason: string;
             text: string;
         };
-        /** @description One recent edge event or condition change (72 h; core.md §9). */
+        /** @description One recent edge event or condition change (72 h). */
         EventView: {
             at: string;
             detail: unknown;
@@ -4920,14 +4916,11 @@ export interface components {
             /** @description The copy, as an item of `EvidenceView.items`. */
             item: components["schemas"]["EvidenceRecord"];
         };
-        /** @description One sync lookup's result on an evidence copy, as the edge logged it (api.md §5 `lookups[]`). */
+        /** @description One sync lookup's result on an evidence copy, as the edge logged it. */
         EvidenceLookup: {
             /** @description From the edge's RAM tier or verdict set. */
             cached: boolean;
-            /**
-             * @description The module's detail: a small JSON object (providers.md §4 "Detail"; ingest refuses
-             *     anything else), or null.
-             */
+            /** @description The module's detail: a small JSON object (ingest refuses anything else), or null. */
             detail?: {
                 [key: string]: unknown;
             } | null;
@@ -4948,10 +4941,9 @@ export interface components {
             verdict: string;
         };
         /**
-         * @description One evidence copy (core.md §9 "full copies of its related log records, `response`
-         *     included"): the record as the log search shows it, plus what the copy keeps beside it. The
-         *     type of `EvidenceView.items`; copies are served as stored (a copy made by an older release
-         *     lacks the fields it didn't write).
+         * @description One evidence copy (a full copy of a related log record, `response` included): the record as the
+         *     log search shows it, plus what the copy keeps beside it. The type of `EvidenceView.items`;
+         *     copies are served as stored (a copy made by an older release lacks the fields it didn't write).
          */
         EvidenceRecord: {
             /** Format: int64 */
@@ -4981,7 +4973,7 @@ export interface components {
             /** @description Only the preview is known (`truncated` or `answer_missing`). */
             incomplete: boolean;
             listener: string;
-            /** @description Each provider's verdict, reason and detail (api.md §5). */
+            /** @description Each provider's verdict, reason and detail. */
             lookups: components["schemas"]["EvidenceLookup"][];
             profile?: string | null;
             /** @description `udp`, `tcp`, `dot` or `doh`. */
@@ -4989,7 +4981,7 @@ export interface components {
             qname: string;
             qtype: string;
             rcode: string;
-            /** @description What decided (api.md §5 `reason`). */
+            /** @description What decided. */
             reason?: unknown;
             received_at?: string | null;
             /** @description The reply the edge made (base64), when it logged one: captured as the edge sent it. */
@@ -5014,7 +5006,7 @@ export interface components {
             ts: string;
             upstream?: unknown;
             us?: unknown;
-            /** @description The record's version block (api.md §5 `versions`). */
+            /** @description The record's version block. */
             versions?: unknown;
             /** @description The wire check's result: `ok`, `mismatch`, `skipped`, or null before it ran. */
             wire_check?: string | null;
@@ -5024,7 +5016,7 @@ export interface components {
             /**
              * @description Also records whose answer holds a name under `domain` (its CNAME chain and HTTPS/SVCB
              *     targets, from the referenced answer, else `response`, else the preview): an alert raised
-             *     for a target in the answer (`category_answered`, core.md §6 retro-match).
+             *     for a target in the answer (`category_answered`).
              */
             answers?: boolean;
             /** @description Only records with these decisions (empty: any). */
@@ -5044,7 +5036,7 @@ export interface components {
             /** @description Only records of these profiles (empty: any). */
             profiles?: string[];
         };
-        /** @description `GET alerts/{id}/evidence?cursor&limit` (core.md §9, §12; api.md §7 cursor pagination). */
+        /** @description `GET alerts/{id}/evidence?cursor&limit` (cursor pagination). */
         EvidenceView: {
             /**
              * @description The upstream answers this page's copies reference, once each (base64); on the first page
@@ -5073,7 +5065,7 @@ export interface components {
              * @description One page of the copied records, newest stored first (by the order core stored them, not
              *     their event times: a backfill or an edge's late spool stores older records later, and
              *     they come first here; the next pages hold the copies stored before): each the whole logged
-             *     record, as the log search shows it plus `lookups` (each provider's verdict, reason and detail, api.md §5),
+             *     record, as the log search shows it plus `lookups` (each provider's verdict, reason and detail),
              *     `versions` (the record's version block), `edns` (the client's OPT, when it sent one) and
              *     `response` (base64, when the edge made the reply).
              */
@@ -5117,7 +5109,7 @@ export interface components {
             represents: components["schemas"]["Represents"];
             step?: string | null;
         };
-        /** @description The settings an export carries (feeds.md §4). */
+        /** @description The settings an export carries. */
         ExportSettings: {
             /** @default mixed */
             category?: components["schemas"]["Category"];
@@ -5150,7 +5142,7 @@ export interface components {
             /** @default null */
             safety_check_against?: string[] | null;
         };
-        /** @description The size of a feed's export and of the file it would make (the UI's warning, feeds.md §4). */
+        /** @description The size of a feed's export and of the file it would make (the UI's warning). */
         ExportSize: {
             /**
              * Format: uint64
@@ -5178,7 +5170,7 @@ export interface components {
         /** @enum {string} */
         FailMode: "open" | "closed";
         /**
-         * @description A feed definition (feeds.md §1). Core stores and validates it; checking and ingest are the
+         * @description A feed definition. Core stores and validates it; checking and ingest are the
          *     feeds module's.
          *
          *     Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,
@@ -5222,7 +5214,7 @@ export interface components {
             /** @default  */
             name?: string;
             /**
-             * @description Its feed provider (providers.md §2), set when the provider adds the feed and never
+             * @description Its feed provider, set when the provider adds the feed and never
              *     changed (read-only); null for a manual feed.
              * @default null
              */
@@ -5270,7 +5262,7 @@ export interface components {
         FeedDraft: {
             [key: string]: unknown;
         };
-        /** @description A feed's JSON export (feeds.md §4): its settings, then each open entry as stored, entries last. */
+        /** @description A feed's JSON export: its settings, then each open entry as stored, entries last. */
         FeedExport: {
             entries?: {
                 first_seen_at?: string;
@@ -5284,7 +5276,7 @@ export interface components {
             /** @constant */
             picket_feed_export?: 1;
         };
-        /** @description A manual feed's file (providers.md §3). */
+        /** @description A manual feed's file. */
         FeedFile: {
             /** @description The file; bytes that aren't UTF-8 read as U+FFFD. */
             content: string;
@@ -5323,7 +5315,7 @@ export interface components {
             standalone_share_2min: number;
         };
         /**
-         * @description A feed provider (providers.md §2): a configured instance of a download module, which says
+         * @description A feed provider: a configured instance of a download module, which says
          *     where files come from and when to check them. Each file its `files` selects (minus
          *     `exclude`) is one feed.
          *
@@ -5405,7 +5397,7 @@ export interface components {
             [key: string]: unknown;
         };
         /**
-         * @description A `feed_run` event's data (api.md §7): feed runs stored since the previous `feed_run` event
+         * @description A `feed_run` event's data: feed runs stored since the previous `feed_run` event
          *     (coalesced: at most one a second). Refetch the feeds' and providers' statuses and runs;
          *     `GET feeds/{id}/runs/{run}` has each run's counts, errors and samples.
          */
@@ -5427,7 +5419,7 @@ export interface components {
             stored: number;
         };
         /**
-         * @description One stored feed run in a `feed_run` event: what places it (feeds.md §1 manual feeds: the
+         * @description One stored feed run in a `feed_run` event: what places it (for a manual feed, the
          *     version and save time it read). Every field is always sent, null where it has no value.
          */
         FeedRunItem: {
@@ -5465,7 +5457,7 @@ export interface components {
              */
             share_2min: number;
         };
-        /** @description A feed's status (feeds.md §6, feed-scheduling.md §6 UI). */
+        /** @description A feed's status. */
         FeedStatus: {
             /**
              * @description Which of its settings do something given its format and modes (A-10), by path
@@ -5512,7 +5504,7 @@ export interface components {
              */
             manual_retry_at?: string | null;
             name: string;
-            /** @description The feed's own ask (feed-scheduling.md §5). */
+            /** @description The feed's own ask. */
             next_ask?: string | null;
             /** @description The provider's next check (feeds are checked with their provider). */
             next_check?: string | null;
@@ -5530,7 +5522,7 @@ export interface components {
             pending_update?: components["schemas"]["PendingUpdate"] | null;
             /** @description Its feed provider (null for a manual feed). */
             provider?: string | null;
-            /** @description When that file was saved: the `updated_at` of the run that reads it (feeds.md §1). */
+            /** @description When that file was saved: the `updated_at` of the run that reads it. */
             saved_at?: string | null;
             /**
              * Format: int64
@@ -5570,7 +5562,7 @@ export interface components {
             max_download_mib?: number;
             /**
              * Format: uint32
-             * @description The most feeds one feed provider may have (feeds.md §1).
+             * @description The most feeds one feed provider may have.
              * @default 50
              */
             max_per_provider?: number;
@@ -5593,7 +5585,7 @@ export interface components {
             prefix: string;
         };
         /**
-         * @description One entry of a feed provider's `files` (feeds.md §1 "Provider feeds"): a glob for a module
+         * @description One entry of a feed provider's `files`: a glob for a module
          *     that lists files, a path for one that doesn't, and the settings of the feeds it adds.
          */
         FileSelect: {
@@ -5765,7 +5757,7 @@ export interface components {
             /** @default null */
             firmware?: string | null;
             /**
-             * @description When `firmware` last changed (core.md §4: shown with the firmware).
+             * @description When `firmware` last changed (shown with the firmware).
              * @default null
              */
             firmware_changed_at?: string | null;
@@ -5800,7 +5792,7 @@ export interface components {
             change: string;
             detail?: unknown;
         };
-        /** @description Hits from attribution in the last 24 h (core.md §6; the series `feed_hits{feed, role}`). */
+        /** @description Hits from attribution in the last 24 h (the series `feed_hits{feed, role}`). */
         Hits: {
             /** Format: double */
             also_matched: number;
@@ -5829,7 +5821,7 @@ export interface components {
             lanca_zones: string[];
             /**
              * @description True when this request came over plain HTTP (`web.tls` `off` when core started; a saved
-             *     change applies at the next start): credentials cross the network in clear (core.md §12).
+             *     change applies at the next start): credentials cross the network in clear.
              */
             plain_http: boolean;
             /**
@@ -6002,7 +5994,7 @@ export interface components {
         /** @enum {string} */
         ItemState: "applied" | "unconfirmed" | "pending" | "failed";
         /**
-         * @description A `job` event's data (api.md §7): one heavy job's start or end, then the lanes' state as
+         * @description A `job` event's data: one heavy job's start or end, then the lanes' state as
          *     `GET jobs` returns it.
          */
         JobEvent: {
@@ -6014,10 +6006,10 @@ export interface components {
             coalesced: number;
             /**
              * Format: uint64
-             * @description Job reports dropped since the previous `job` event because at most 64 may wait (README §2
-             *     Bounded), with those they stood for: when not 0, some jobs' starts or ends were never sent
-             *     (refetch `GET jobs` and the runs). Every report is sent, counted in a sent event's
-             *     `coalesced`, or counted here.
+             * @description Job reports dropped since the previous `job` event because at most 64 may wait, with those
+             *     they stood for: when not 0, some jobs' starts or ends were never sent (refetch `GET jobs`
+             *     and the runs). Every report is sent, counted in a sent event's `coalesced`, or counted
+             *     here.
              */
             dropped: number;
             /** Format: uint64 */
@@ -6051,7 +6043,7 @@ export interface components {
             /**
              * Format: uint64
              * @description The heavy lane's id of this run: its start and end carry the same one; another run of the
-             *     same job another (a newer run can start before an older one ends: core.md §3).
+             *     same job another (a newer run can start before an older one ends).
              */
             run: number;
             /**
@@ -6117,7 +6109,7 @@ export interface components {
             preferred_checks_per_day?: number | null;
         };
         /**
-         * @description A provider's last weekly `k` choice (feed-scheduling.md §5) as its status shows it
+         * @description A provider's last weekly `k` choice as its status shows it
          *     (`feed_provider_state.k_choice_json`): what the planning budget did to it. The budget only
          *     picks among replayed schedules; this record is how a compromise it forced is diagnosed.
          */
@@ -6158,7 +6150,7 @@ export interface components {
             missed: number;
         };
         /**
-         * @description A `lanca` UI event's data (api.md §7): the LAN CA's roots changed; refetch `GET settings`.
+         * @description A `lanca` UI event's data: the LAN CA's roots changed; refetch `GET settings`.
          *     A `rotated` event goes out before the rotating `PUT settings` is answered, so the tab that
          *     rotated can see it (and its refetch) first.
          */
@@ -6171,13 +6163,10 @@ export interface components {
             /** @description The new current root. */
             root: string;
         };
-        /**
-         * @description What a `lanca` UI event reports (api.md §7; the spec is silent on the event, so it follows the
-         *     other events' style).
-         */
+        /** @description What a `lanca` UI event reports. */
         LancaEventKind: "rotated";
         /**
-         * @description A `lanca_served` event's data (api.md §7): edges' sessions started (a `hello`) or ended, or
+         * @description A `lanca_served` event's data: edges' sessions started (a `hello`) or ended, or
          *     their reports of the root each managed listener's certificate comes from changed, since the
          *     previous `lanca_served` event (coalesced: at most one a second). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,
          *     `other_root`, `none`, `offline`).
@@ -6195,7 +6184,7 @@ export interface components {
         };
         LancaSettings: {
             /**
-             * @description The DNS names the LAN CA may sign (core.md §11; default `home.arpa`), first set at `init`.
+             * @description The DNS names the LAN CA may sign (default `home.arpa`), first set at `init`.
              *     Changing them rotates the LAN CA to a new root that every device must trust again: a
              *     `PUT settings` with other zones and `lanca.rotate_from` naming the current root
              *     (`lanca.fingerprint`). Nothing holds a rotation up: each edge re-issues from the new root,
@@ -6207,13 +6196,13 @@ export interface components {
             zones?: string[];
         };
         /**
-         * @description The LAN CA in `GET` and `PUT settings` (core.md §11, §12): its zones and root, and what each
+         * @description The LAN CA in `GET` and `PUT settings`: its zones and root, and what each
          *     assigned managed listener serves.
          */
         LancaView: {
             /**
              * @description Whether core's wall clock is synchronised: a rotation is refused (503) until it is, and so
-             *     is every listener certificate request (README §2 Clocks).
+             *     is every listener certificate request.
              */
             clock_synced: boolean;
             /** @description When the current root was made (at `init`, or by the last `lanca.zones` change). */
@@ -6244,7 +6233,7 @@ export interface components {
             /** @description The preset's title. */
             title?: string | null;
         };
-        /** @description Precedence levels inside one bundle, highest first (rules.md §4, urlfilter `IsHigherPriority`). */
+        /** @description Precedence levels inside one bundle, highest first (urlfilter's `IsHigherPriority`). */
         Level: "important_allow" | "important_block" | "allow" | "block";
         Limits: {
             /**
@@ -6387,7 +6376,7 @@ export interface components {
         };
         /**
          * @description A listener assigned to the edge, flagged when its bind isn't in the edge's reported
-         *     `allowed_binds` (core.md §4), with how it fits the interfaces the edge reports (#125).
+         *     `allowed_binds`, with how it fits the interfaces the edge reports (#125).
          */
         ListenerFlag: {
             /** @description `None` until the edge's hello reported `allowed_binds`. */
@@ -6513,10 +6502,10 @@ export interface components {
             qname: string;
             qtype: string;
             rcode: string;
-            /** @description What decided (api.md §5 `reason`). */
+            /** @description What decided. */
             reason?: unknown;
             received_at?: string | null;
-            /** @description The reply the client got (core.md §6). */
+            /** @description The reply the client got. */
             response: components["schemas"]["Reply"];
             /**
              * @description How the edge chose `profile`: `listener_endpoint` (a DoH path or DoT name),
@@ -6549,7 +6538,7 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor?: string | null;
         };
-        /** @description One query record as the log search returns it (api.md §5 `q` records). */
+        /** @description One query record as the log search returns it. */
         LogRecord: {
             /** Format: int64 */
             age_s?: number | null;
@@ -6582,7 +6571,7 @@ export interface components {
             qname: string;
             qtype: string;
             rcode: string;
-            /** @description What decided (api.md §5 `reason`). */
+            /** @description What decided. */
             reason?: unknown;
             received_at?: string | null;
             /**
@@ -6746,7 +6735,7 @@ export interface components {
              */
             rps?: number;
         };
-        /** @description A lookup module and its config form (api.md §7 `lookup-modules`). */
+        /** @description A lookup module and its config form (`GET lookup-modules`). */
         LookupModuleInfo: {
             /**
              * @description The `Config` JSON Schema (the UI renders the provider form from it; field warnings as
@@ -6757,13 +6746,13 @@ export interface components {
             presets: components["schemas"]["LookupPresetInfo"][];
         };
         LookupModuleInfoList: components["schemas"]["LookupModuleInfo"][];
-        /** @description A preset's built config (api.md §7): it fills the form and is saved like one typed by hand. */
+        /** @description A preset's built config: it fills the form and is saved like one typed by hand. */
         LookupPresetBuilt: {
             /** @description The category the preset suggests: `security`, `privacy` or `mixed`. */
             category?: string | null;
             config: unknown;
         };
-        /** @description A lookup module preset (providers.md §4 "Presets"). */
+        /** @description A lookup module preset. */
         LookupPresetInfo: {
             id: string;
             /** @description The parameters' JSON Schema (the UI renders the form from it). */
@@ -6921,7 +6910,7 @@ export interface components {
         LookupProviderDraft: {
             [key: string]: unknown;
         };
-        /** @description A provider's status on core (core.md §12 Lookup providers: status, queue). */
+        /** @description A lookup provider's status on core, with its queue. */
         LookupProviderStatus: {
             /** Format: int64 */
             blocks: number;
@@ -7026,15 +7015,15 @@ export interface components {
          */
         LookupTiming: "before_answer" | "after_answer";
         /**
-         * @description One lookup on the record (api.md §5 `lookups[]`). Every field is always sent, null where it
+         * @description One lookup on the record. Every field is always sent, null where it
          *     has no value.
          */
         LookupView: {
             /**
-             * @description The module's detail of the answer, a small JSON object as logged (providers.md §4, api.md
-             *     §5), null when the lookup has none (a cache hit, a timeout, a module that gives none): the
-             *     same value an alert's `details.providers[].detail` and an evidence copy's
-             *     `lookups[].detail` hold. The UI renders it as text only (core.md §12).
+             * @description The module's detail of the answer, a small JSON object as logged, null when the lookup has
+             *     none (a cache hit, a timeout, a module that gives none): the same value an alert's
+             *     `details.providers[].detail` and an evidence copy's `lookups[].detail` hold. The UI renders
+             *     it as text only.
              */
             detail: {
                 [key: string]: unknown;
@@ -7061,7 +7050,7 @@ export interface components {
         };
         /** @enum {string} */
         MacFrom: "device_key" | "client_first_mac" | "unknown";
-        /** @description One stored match (core.md §6 step 3). */
+        /** @description One stored match. */
         Match: {
             /** @description The bundle whose feed holds the rule. */
             bundle: string;
@@ -7119,7 +7108,7 @@ export interface components {
             value: string;
         };
         /**
-         * @description A series core records (core.md §10), by its base name: a heartbeat field path with map keys left out (`upstream.queries`; ask `upstream.<id>.queries` for one key), or core's own series name. A histogram (`histogram`, `corehistogram`) is charted as `<name>.p50` or `<name>.p99`. `x-picket-series` gives each one's kind, label keys and Prometheus family in `GET /metrics`; `x-picket-export-only` the families only the export holds (the job lanes, `GET jobs`; each bundle's current version's statistics, `GET bundles/{id}/versions`).
+         * @description A series core records, by its base name: a heartbeat field path with map keys left out (`upstream.queries`; ask `upstream.<id>.queries` for one key), or core's own series name. A histogram (`histogram`, `corehistogram`) is charted as `<name>.p50` or `<name>.p99`. `x-picket-series` gives each one's kind, label keys and Prometheus family in `GET /metrics`; `x-picket-export-only` the families only the export holds (the job lanes, `GET jobs`; each bundle's current version's statistics, `GET bundles/{id}/versions`).
          * @enum {string}
          */
         MetricSeries: "queries" | "by_decision.allow" | "by_decision.block" | "by_decision.rewrite" | "by_decision.refused" | "by_decision.servfail" | "rejected" | "refused" | "cache_hits" | "cache_misses" | "stale_served" | "latency_us" | "panics" | "fw_ack_late" | "fw_servfail" | "upstream.queries" | "upstream.hedges" | "upstream.rtt_ms" | "upstream.errors" | "upstream.invalid" | "upstream.scrubbed" | "lookups.calls" | "lookups.call_ms" | "lookups.timeouts" | "lookups.late" | "lookups.errors" | "lookups.rejected" | "lookups.breaker_open" | "lookups.paused" | "lookups.cache_hits" | "lookups.set_hits" | "lookups.cache_misses" | "lookups.evictions" | "lookups.entries" | "lookups.bytes" | "lookups.inflight" | "cold.blocks" | "cold.unchecked" | "cold.page_reads" | "spool.bytes" | "spool.oldest_ts" | "logs.dropped" | "rss" | "bundle_mem" | "mem_available" | "cpu_ms.edge" | "cpu_ms.helper" | "cgroup_mem.unit" | "cgroup_mem.helper_rss" | "disk.data_dir.used" | "disk.data_dir.free" | "disk.ssd_dir.used" | "disk.ssd_dir.free" | "disk.data_dir.size" | "disk.data_dir.reserved" | "disk.ssd_dir.size" | "disk.ssd_dir.reserved" | "disk.data_dir.floor" | "disk.ssd_dir.floor" | "disk.ssd_dir.parts" | "host_mem_size" | "host_swap_size" | "host_swap_used" | "host_zram_mem_used" | "host_cpu_busy_ratio" | "host_cpu_count" | "cgroup_mem_limit" | "cgroup_cpu_throttled_ms" | "fw.entries" | "fw.max" | "fw.rejects" | "fw.mon_rejects" | "log_records" | "log_dropped" | "log_answer_missing" | "log_checks" | "queries_by_transport" | "activations_failed" | "fw_repairs" | "tls_refused_unlogged" | "fw_drift" | "convergence_lag_s" | "feed_checks" | "feed_records_added" | "feed_records_deleted" | "feed_records" | "feed_parse_errors" | "feed_held_runs" | "lookup_calls" | "lookup_timeouts" | "lookup_errors" | "lookup_rejected" | "lookup_verdicts" | "lookup_dropped" | "lookup_queue" | "lookup_breaker_open" | "lookup_paused" | "rechecks" | "recheck_blocks" | "lookup_call_ms" | "queue_depth" | "queue_dropped" | "verdict_set_deltas" | "verdict_set_bases" | "verdict_set_records" | "verdict_set_overlay_bytes" | "feed_hits" | "trial_would_block" | "retro_hits" | "wire_mismatch" | "cold_missed_blocks" | "attribution_self_checks" | "evidence_bytes" | "analysis_skipped" | "dnssec_results" | "dnssec_fallback" | "dnssec_answers" | "dnssec_coverage" | "dnssec_dropped" | "crosscheck" | "core_rss" | "core_cpu_ms" | "core_disk_used" | "core_disk_free" | "core_disk_size" | "core_host_mem_size" | "core_host_mem_available" | "core_host_swap_size" | "core_host_swap_used" | "core_host_zram_mem_used" | "core_host_cpu_busy_ratio" | "core_host_cpu_count" | "core_cgroup_mem_limit" | "db_bytes" | "store_bytes" | "core_db_maintenance" | "job_ms";
@@ -7158,7 +7147,7 @@ export interface components {
              */
             ip?: components["schemas"]["ModeSpec"];
         };
-        /** @description A download module and its config form (api.md §7 `download-modules`). */
+        /** @description A download module and its config form (`GET download-modules`). */
         ModuleInfo: {
             /** @description The `Config` JSON Schema (the UI renders the provider form from it). */
             config_schema: unknown;
@@ -7352,7 +7341,7 @@ export interface components {
             /** @description Warnings about the configuration after the change. */
             warnings: components["schemas"]["Issue"][];
         };
-        /** @description Why a rule that matched didn't count (core.md §6 role `overridden`). */
+        /** @description Why a rule that matched didn't count (role `overridden`). */
         OverriddenBy: "exception" | "badfilter" | "rewrite_exception";
         /** @description A page of items. */
         Page: {
@@ -7400,8 +7389,8 @@ export interface components {
              */
             lines?: number;
             /**
-             * @description A `misp-warninglist` file's list `type` (feeds.md §3: another type replaces the feed's
-             *     entries; §4: exports and imports carry it).
+             * @description A `misp-warninglist` file's list `type` (another type replaces the feed's
+             *     entries; exports and imports carry it).
              */
             misp_type?: string | null;
             /** @description The first few of those rules: line, reason, text (cut). */
@@ -7453,7 +7442,7 @@ export interface components {
             files: string[];
             state: components["schemas"]["PendingState"];
         };
-        /** @description An unknown key that tried to connect (core.md §4: Edges → Pending). */
+        /** @description An unknown key that tried to connect (shown under Edges → Pending). */
         PendingEdge: {
             addr?: string | null;
             /** @description The CN of the key's certificate (`picket-edge setup --name`). */
@@ -8042,7 +8031,7 @@ export interface components {
             /** @description `files` selects it (minus `exclude`). */
             selected: boolean;
         };
-        /** @description A feed provider's status (feed-scheduling.md §6 UI). */
+        /** @description A feed provider's status. */
         ProviderStatus: {
             /** @description A check is in progress. */
             checking: boolean;
@@ -8303,7 +8292,7 @@ export interface components {
          * @enum {string}
          */
         QueueState: "unavailable" | "sampling" | "running" | "ready" | "waiting" | "idle";
-        /** @description An SQS queue's status (feed-scheduling.md §6, §7). */
+        /** @description An SQS queue's status. */
         QueueStatus: {
             /** @description Its `sqs_queue_down` alert is open. */
             alert: boolean;
@@ -8566,7 +8555,7 @@ export interface components {
             name?: string | null;
             role: string;
         };
-        /** @description A warn bundle (feeds.md §7, core.md §12 Safety checks page). */
+        /** @description A warn bundle (the Safety checks page). */
         ReferenceSafetyFindings: {
             bundle: string;
             /** @description The feeds whose `safety_check_against` names this bundle (checked against it where they block). */
@@ -8625,7 +8614,7 @@ export interface components {
             /** @description The release the edge reported running in its last hello. */
             running?: string | null;
         };
-        /** @description The reply a client got (core.md §6 "The reply a client got"). */
+        /** @description The reply a client got. */
         Reply: {
             /**
              * @description The `answer` rebuild applies this core's serving rules (picket-wire's scrub, the DO=0
@@ -8675,7 +8664,7 @@ export interface components {
         };
         /**
          * @description A request made to an edge (Update, a flush, a revoke): its id, pending until the edge's
-         *     `applied` carries it (core.md §4).
+         *     `applied` carries it.
          */
         RequestMade: {
             request_id: string;
@@ -8763,7 +8752,7 @@ export interface components {
         };
         /** @enum {string} */
         ResponseChecks: "skip_after_allow" | "all";
-        /** @description Retention windows per data class (storage.md §4; default 72 h, feed checks 60 days). */
+        /** @description Retention windows per data class (default 72 h, feed checks 60 days). */
         RetentionSettings: {
             /**
              * @description Bundle and verdict-set versions after the last edge stopped using them.
@@ -8827,7 +8816,7 @@ export interface components {
             /** @description The provider's feeds, 1 to 256. */
             feeds: string[];
         };
-        /** @description A new feed awaiting review (an open `feed_added`, feeds.md §1). */
+        /** @description A new feed awaiting review (an open `feed_added`). */
         ReviewItem: {
             /** Format: int64 */
             alert: number;
@@ -8900,7 +8889,7 @@ export interface components {
                 target: string;
             };
         };
-        /** @description A matching rule's role (core.md §6 attribution step 3). */
+        /** @description A matching rule's role. */
         Role: "decisive" | "also_matched" | {
             overridden: components["schemas"]["OverriddenBy"];
         };
@@ -8953,11 +8942,11 @@ export interface components {
             target: string;
         };
         /**
-         * @description Which rules beyond plain blocks a feed keeps (feeds.md §8). Left-out options take the
+         * @description Which rules beyond plain blocks a feed keeps. Left-out options take the
          *     default: `drop` for `redirects` and `client_rules`, `keep` for `browser_changes`; manual
          *     feeds keep all three. A dropped rule is dropped whole, never weakened into another.
          *
-         *     Each field's description is the UI's tooltip for its drop/keep switch (core.md §12): the
+         *     Each field's description is the UI's tooltip for its drop/keep switch: the
          *     rules it covers with examples, what `keep` lets the feed do, and the default.
          */
         RulePolicy: {
@@ -9040,7 +9029,7 @@ export interface components {
             version?: string | null;
         };
         /**
-         * @description A run's status (storage.md §3).
+         * @description A run's status.
          * @enum {string}
          */
         RunStatus: "accepted" | "held" | "rejected" | "entries_expired";
@@ -9086,7 +9075,7 @@ export interface components {
             reference: string;
             state: components["schemas"]["SafetyState"];
         };
-        /** @description One compile-time warning (bundles.md §3). */
+        /** @description One compile-time warning. */
         SafetyFinding: {
             bundle?: string | null;
             by_bundle?: string | null;
@@ -9136,13 +9125,13 @@ export interface components {
             changed: boolean;
             /**
              * @description When the file was saved, as `GET feeds/{id}/file` gives it: the run that reads this file
-             *     carries it as `updated_at` (feeds.md §1), so a save is matched to its run. An unchanged
+             *     carries it as `updated_at`, so a save is matched to its run. An unchanged
              *     write gives the current file's; null only when the feed still has no file.
              */
             saved_at?: string | null;
             version: string;
         };
-        /** @description The learned schedule (feed-scheduling.md §6 UI). */
+        /** @description The learned schedule. */
         ScheduleView: {
             /**
              * Format: uint
@@ -9314,7 +9303,7 @@ export interface components {
              */
             crosscheck?: components["schemas"]["Crosscheck"];
             /**
-             * @description The profile for clients no DoH path, DoT name or client entry assigns (edge.md §5).
+             * @description The profile for clients no DoH path, DoT name or client entry assigns.
              * @default null
              */
             default_profile?: string | null;
@@ -9386,7 +9375,7 @@ export interface components {
             metrics?: components["schemas"]["MetricsSettings"];
             /**
              * @description Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or
-             *     `{"group": "<id>"}`, a shared upstream group whose members are all DoT or DoH (README §3).
+             *     `{"group": "<id>"}`, a shared upstream group whose members are all DoT or DoH.
              * @default system
              */
             resolver?: components["schemas"]["Resolver"];
@@ -9429,14 +9418,14 @@ export interface components {
              */
             web?: components["schemas"]["WebSettings"];
         };
-        /** @description A PUT settings body: any part of Settings as a nested (or dotted) partial object, null resetting a key to its default, plus lanca.rotate_from to ask for a LAN CA rotation (core.md §11). */
+        /** @description A PUT settings body: any part of Settings as a nested (or dotted) partial object, null resetting a key to its default, plus lanca.rotate_from to ask for a LAN CA rotation. */
         SettingsPatch: {
             alerts?: {
                 /**
-                 * @description Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)
+                 * @description Alert kind → how long its condition must hold before it fires, 0 (at once)
                  *     to 7d; 0 never disables an alert. Only kinds that wait on a condition take one
                  *     (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
-                 *     Kinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,
+                 *     Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
                  *     `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
                  *     `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
                  *     `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
@@ -9448,11 +9437,11 @@ export interface components {
                 } | null;
                 evidence_per_alert?: number | null;
                 evidence_total_mib?: number | null;
-                /** @description The days per false `feed_stale` alert its threshold allows (feed-scheduling.md §8). */
+                /** @description The days per false `feed_stale` alert its threshold allows. */
                 feed_stale_days?: number | null;
             };
             /**
-             * @description The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every
+             * @description The cross-check of unsigned answers. Off by default: the resolver sees every
              *     name checked.
              */
             crosscheck?: {
@@ -9463,14 +9452,14 @@ export interface components {
                  * @description The upstream group that answers the cross-check: all DoT or DoH members, asked in the
                  *     group's order. Each member must be independent of every upstream that forwards queries
                  *     (a profile's or a forward zone's group): another operator, IP and registrable TLS domain,
-                 *     and not one of them (core.md §8).
+                 *     and not one of them.
                  */
                 group?: (string | null) | null;
                 max_per_minute?: number | null;
                 negative?: boolean | null;
                 sinkhole?: boolean | null;
             } | null;
-            /** @description The profile for clients no DoH path, DoT name or client entry assigns (edge.md §5). */
+            /** @description The profile for clients no DoH path, DoT name or client entry assigns. */
             default_profile?: (string | null) | null;
             dnssec?: {
                 audit?: {
@@ -9498,14 +9487,14 @@ export interface components {
             feeds?: {
                 /** @description The download size cap, counted decoded. */
                 max_download_mib?: number | null;
-                /** @description The most feeds one feed provider may have (feeds.md §1). */
+                /** @description The most feeds one feed provider may have. */
                 max_per_provider?: number | null;
             };
             lanca?: {
                 /** @description With other lanca.zones: the current LAN CA root's fingerprint (lanca.fingerprint in GET settings), confirming a rotation to a new root that every device must trust again. Other zones without it, or with null (the same as leaving it out), are refused (422); a root that is no longer the current one is refused (409, error.code lanca_root_changed). Ignored when lanca.zones doesn't change. */
                 rotate_from?: string | null;
                 /**
-                 * @description The DNS names the LAN CA may sign (core.md §11; default `home.arpa`), first set at `init`.
+                 * @description The DNS names the LAN CA may sign (default `home.arpa`), first set at `init`.
                  *     Changing them rotates the LAN CA to a new root that every device must trust again: a
                  *     `PUT settings` with other zones and `lanca.rotate_from` naming the current root
                  *     (`lanca.fingerprint`). Nothing holds a rotation up: each edge re-issues from the new root,
@@ -9534,7 +9523,7 @@ export interface components {
                 allow_networks?: components["schemas"]["NetworkRef"][] | null;
             };
             resolver?: components["schemas"]["Resolver"] | null;
-            /** @description Retention windows per data class (storage.md §4; default 72 h, feed checks 60 days). */
+            /** @description Retention windows per data class (default 72 h, feed checks 60 days). */
             retention?: {
                 /** @description A duration such as 30s, 2m, 24h, 7d or 1w */
                 bundle_versions?: components["schemas"]["Duration"] | null;
@@ -9602,8 +9591,8 @@ export interface components {
              */
             lanca: components["schemas"]["LancaView"];
             /**
-             * @description Keys the UI can't change: none now (a `lanca.zones` change rotates the LAN CA root,
-             *     core.md §11; see `lanca`).
+             * @description Keys the UI can't change: none now (a `lanca.zones` change rotates the LAN CA root;
+             *     see `lanca`).
              */
             read_only: string[];
             /** @description The compiled-in release keys (`release_keys`). */
@@ -9642,7 +9631,7 @@ export interface components {
             /** Format: uint32 */
             shard: number;
         };
-        /** @description A simulated stretch of checks (feed-scheduling.md §5 `k` choice, the `backtest` endpoint). */
+        /** @description A simulated stretch of checks (for the choice of `k` and the `backtest` endpoint). */
         SimResult: {
             /**
              * Format: uint
@@ -9740,7 +9729,7 @@ export interface components {
             path: string;
         };
         /**
-         * @description An AWS SQS queue that feed providers subscribe to (feed-scheduling.md §7): core long-polls it
+         * @description An AWS SQS queue that feed providers subscribe to: core long-polls it
          *     once, whatever the number of subscribers. The secret access key takes only a
          *     `${secret:name}` reference; the access key id, an identifier rather than a credential, is
          *     typed or a reference.
@@ -9769,7 +9758,7 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
-        /** @description An `sqs` trigger's subscription (feed-scheduling.md §6). */
+        /** @description An `sqs` trigger's subscription. */
         SqsSubscription: {
             /** @description Its last nudge, and the id of the message that made it. */
             last_nudge_at?: string | null;
@@ -9791,7 +9780,7 @@ export interface components {
             state: string;
             to: string;
         };
-        /** @description One edge's status summary (core.md §4: online/offline, open conditions). */
+        /** @description One edge's status summary (online/offline, open conditions). */
         StatusSummary: {
             /**
              * Format: uint64
@@ -9826,7 +9815,7 @@ export interface components {
              */
             sample_s?: number | null;
         };
-        /** @description `GET query-summary` (core.md §12 Clients: a view per device, and per profile for its devices). */
+        /** @description `GET query-summary` (a view per device, and per profile for its devices). */
         Summary: {
             /** Format: int64 */
             blocked: number;
@@ -9848,7 +9837,7 @@ export interface components {
             top_blocked: components["schemas"]["TopItem"][];
         };
         /**
-         * @description A `temp_allow` event's data (api.md §7): temporary allows changed since the previous
+         * @description A `temp_allow` event's data: temporary allows changed since the previous
          *     `temp_allow` event (coalesced: at most one a second). Refetch `GET temp-allows` (and a
          *     device's or profile's `query-summary`).
          */
@@ -9884,8 +9873,8 @@ export interface components {
             revoke_requested: number;
         };
         /**
-         * @description A temporary allow as core knows it from the edges' logs and its revoke requests (core.md §4,
-         *     §12; storage.md §3 `temp_allows`).
+         * @description A temporary allow as core knows it from the edges' logs and its revoke requests
+         *     (`temp_allows`).
          */
         TempAllowView: {
             allow_id: string;
@@ -9943,7 +9932,7 @@ export interface components {
             count: number;
             key: string;
         };
-        /** @description `GET top` (api.md §7). */
+        /** @description `GET top`. */
         TopList: {
             items: components["schemas"]["TopItem"][];
             /** @description The range read (A-1). Filled by the API. */
@@ -10034,7 +10023,7 @@ export interface components {
             what: string;
         };
         /**
-         * @description `GET trial-results` (core.md §12 Profiles → Trial bundles): would-blocks over the window, in
+         * @description `GET trial-results` (Profiles → Trial bundles): would-blocks over the window, in
          *     total, by name with the matching feeds and rules, and the devices affected.
          */
         TrialResults: {
@@ -10052,7 +10041,7 @@ export interface components {
              *     `devices` is partial.
              */
             devices_total?: number | null;
-            /** @description What the check can't see (core.md §6 "Limits"), worded for the profile's query log. */
+            /** @description What the check can't see, worded for the profile's query log. */
             limits: string[];
             /** @description The 100 names with the most would-blocks. */
             names: components["schemas"]["TrialName"][];
@@ -10090,7 +10079,7 @@ export interface components {
             rule: string;
         };
         /**
-         * @description When a feed provider is checked (feed-scheduling.md). One check covers every enabled feed of
+         * @description When a feed provider is checked. One check covers every enabled feed of
          *     the provider.
          *     A field it doesn't know (a typo, another kind's) is refused, never stored unread (#70).
          */
@@ -10206,7 +10195,7 @@ export interface components {
              */
             ip?: number;
         };
-        /** @description One UI WebSocket frame (api.md §7 `/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up. */
+        /** @description One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up. */
         UiEventFrame: {
             data: components["schemas"]["AlertEvent"];
             /** @constant */
@@ -10281,7 +10270,7 @@ export interface components {
             /** Format: int64 */
             t: number;
         };
-        /** @description Update gates per feed run (feeds.md §5). */
+        /** @description Update gates per feed run. */
         UpdateGates: {
             /** @default 1h */
             confirm_after?: components["schemas"]["Duration"];
@@ -10327,8 +10316,8 @@ export interface components {
             reject_drop_ratio?: number | null;
         };
         /**
-         * @description The latest terminal update outcome core holds for an edge (`edge_status.update_result_json`,
-         *     core.md §9), replaced only by a later `at`.
+         * @description The latest terminal update outcome core holds for an edge (`edge_status.update_result_json`),
+         *     replaced only by a later `at`.
          */
         UpdateRecord: {
             /** @default  */
@@ -10357,7 +10346,7 @@ export interface components {
         UpstreamDef: {
             /**
              * @description Addresses it answers with when it blocks a name (its block page), at most 16: the
-             *     cross-check treats an answer holding one like a sinkhole answer (core.md §8). Its preset
+             *     cross-check treats an answer holding one like a sinkhole answer. Its preset
              *     says what the service does; empty when it blocks without a block page.
              * @default []
              */
@@ -10374,7 +10363,7 @@ export interface components {
             name?: string;
             /**
              * @description Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
-             *     cross-check resolver independent (core.md §8); edges log it with the answers it gives.
+             *     cross-check resolver independent; edges log it with the answers it gives.
              * @default null
              */
             operator?: string | null;
@@ -16271,7 +16260,7 @@ export interface operations {
                 from?: string;
                 /**
                  * @description Series names, comma-separated (at most 32): the MetricSeries names, with map keys and
-                 *     .p50/.p99 as api.md §7 writes them
+                 *     .p50/.p99 added as MetricSeries describes
                  */
                 series: string;
                 /**

@@ -205,7 +205,7 @@ impl std::ops::BitAnd for Flags {
     }
 }
 
-/// Precedence levels inside one bundle, highest first (rules.md §4, urlfilter `IsHigherPriority`).
+/// Precedence levels inside one bundle, highest first (urlfilter's `IsHigherPriority`).
 #[derive(
     schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]

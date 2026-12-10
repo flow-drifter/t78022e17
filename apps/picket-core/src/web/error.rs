@@ -31,7 +31,7 @@ pub fn error_schema(c: &mut super::openapi::Components) -> serde_json::Value {
     let issue = c.schema::<Issue>();
     serde_json::json!({
         "type": "object",
-        "description": "The error shape of every UI API error (api.md §2).",
+        "description": "The error shape of every UI API error.",
         "properties": {"error": {"type": "object", "properties": {
             "code": {"type": "string"},
             "message": {"type": "string"},

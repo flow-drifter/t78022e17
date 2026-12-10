@@ -97,7 +97,7 @@ pub enum Step {
     Hosts,
 }
 
-/// Why a rule that matched didn't count (core.md §6 role `overridden`).
+/// Why a rule that matched didn't count (role `overridden`).
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverriddenBy {
@@ -109,7 +109,7 @@ pub enum OverriddenBy {
     RewriteException,
 }
 
-/// A matching rule's role (core.md §6 attribution step 3).
+/// A matching rule's role.
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {

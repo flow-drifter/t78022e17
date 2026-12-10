@@ -34,7 +34,7 @@ fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
-/// One query record as the log search returns it (api.md §5 `q` records).
+/// One query record as the log search returns it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LogRecord {
     /// The record's id in this API (its hour, edge, boot and seq).
@@ -60,7 +60,7 @@ pub struct LogRecord {
     pub rcode: String,
     /// `allow`, `block`, `rewrite`, `refused` or `servfail`.
     pub decision: String,
-    /// What decided (api.md §5 `reason`).
+    /// What decided.
     pub reason: Option<Json>,
     pub answers: Vec<String>,
     pub targets: Vec<String>,
@@ -575,7 +575,7 @@ pub fn search(
     })
 }
 
-/// The reply a client got (core.md §6 "The reply a client got").
+/// The reply a client got.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Reply {
     /// `response` (the reply the edge made), `tc` (cut to the header, question and OPT),
@@ -614,7 +614,7 @@ pub struct AnswerView {
     pub decoded: Option<DecodedMessage>,
 }
 
-/// One lookup on the record (api.md §5 `lookups[]`). Every field is always sent, null where it
+/// One lookup on the record. Every field is always sent, null where it
 /// has no value.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 #[schemars(transform = crate::web::openapi::sent_always)]
@@ -623,10 +623,10 @@ pub struct LookupView {
     pub verdict: Option<String>,
     pub score: Option<f64>,
     pub reason: Option<String>,
-    /// The module's detail of the answer, a small JSON object as logged (providers.md §4, api.md
-    /// §5), null when the lookup has none (a cache hit, a timeout, a module that gives none): the
-    /// same value an alert's `details.providers[].detail` and an evidence copy's
-    /// `lookups[].detail` hold. The UI renders it as text only (core.md §12).
+    /// The module's detail of the answer, a small JSON object as logged, null when the lookup has
+    /// none (a cache hit, a timeout, a module that gives none): the same value an alert's
+    /// `details.providers[].detail` and an evidence copy's `lookups[].detail` hold. The UI renders
+    /// it as text only.
     #[schemars(with = "Option<serde_json::Map<String, Json>>")]
     pub detail: Option<Json>,
     /// `cache` for a verdict from the edge's RAM tier or verdict set, else `provider`.
@@ -639,13 +639,13 @@ pub struct LookupView {
 /// A record's attribution as the detail shows it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct AttributionView {
-    /// `complete`, `incomplete` or `unavailable` (storage.md §3 `attribution.status`).
+    /// `complete`, `incomplete` or `unavailable`.
     pub state: String,
     /// Every match with its feed, text, line, format and role.
     pub matches: Vec<Match>,
     /// The ladder step and bundle replay found decisive.
     pub decisive: Option<(u8, String)>,
-    /// `ok`, `mismatch`, `unverified` or `skipped` (core.md §6 step 4).
+    /// `ok`, `mismatch`, `unverified` or `skipped`.
     pub self_check: String,
     /// Why the self-check isn't `ok`: for `mismatch`, the check that failed (`ladder`,
     /// `decision`, `stage`, `key`, `cold`); for `unverified`, the evidence missing
@@ -683,7 +683,7 @@ pub struct LogDetail {
     pub versions: Option<Json>,
     /// The upstream answer `answer_id` names (separate evidence for a CNAME rewrite).
     pub answer: Option<AnswerView>,
-    /// The reply the client got (core.md §6).
+    /// The reply the client got.
     pub response: Reply,
     pub would_blocks: Vec<WouldBlockView>,
     /// What the record was decided with and what changed since (A-17), typed, with whole ids.
@@ -1407,7 +1407,7 @@ pub struct TopItem {
     pub bundle: Option<String>,
 }
 
-/// `GET top` (api.md §7).
+/// `GET top`.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct TopList {
     pub items: Vec<TopItem>,
@@ -1534,7 +1534,7 @@ pub fn top(store: &LogStore, kind: &str, scope: &Scope, limit: usize) -> Result<
     Ok(TopList { items, range: None })
 }
 
-/// One device the edges have seen (core.md §12 Clients).
+/// One device the edges have seen.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Device {
     /// The device's key in logs: its client name, else its MAC, else its address.
@@ -1833,8 +1833,7 @@ pub fn devices(
     Ok((items, complete))
 }
 
-/// One temporary allow on a device (core.md §12 device and profile views): those in force at
-/// some time in the window, newest first.
+/// One temporary allow on a device: those in force at some time in the window, newest first.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct AllowView {
     pub allow_id: String,
@@ -1936,7 +1935,7 @@ pub struct DeviceCount {
     pub blocked: i64,
 }
 
-/// `GET query-summary` (core.md §12 Clients: a view per device, and per profile for its devices).
+/// `GET query-summary` (a view per device, and per profile for its devices).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Summary {
     pub queries: i64,
@@ -2186,7 +2185,7 @@ pub struct TrialCoverage {
     pub state: String,
 }
 
-/// `GET trial-results` (core.md §12 Profiles → Trial bundles): would-blocks over the window, in
+/// `GET trial-results` (Profiles → Trial bundles): would-blocks over the window, in
 /// total, by name with the matching feeds and rules, and the devices affected.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct TrialResults {
@@ -2210,7 +2209,7 @@ pub struct TrialResults {
     /// no device (of the matches read, see `partial`).
     pub unattributed: i64,
     pub coverage: TrialCoverage,
-    /// What the check can't see (core.md §6 "Limits"), worded for the profile's query log.
+    /// What the check can't see, worded for the profile's query log.
     pub limits: Vec<String>,
     /// When the bundle last joined the profile's trial bundles, from the change journal (A-19):
     /// records from before were checked only if core had not checked them yet. Null when the
@@ -2418,7 +2417,7 @@ fn trial_limits(log: Option<picket_api::edge_config::QueryLog>) -> Vec<String> {
     ]
 }
 
-/// One sync lookup's result on an evidence copy, as the edge logged it (api.md §5 `lookups[]`).
+/// One sync lookup's result on an evidence copy, as the edge logged it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EvidenceLookup {
     pub provider: String,
@@ -2437,23 +2436,21 @@ pub struct EvidenceLookup {
     pub timed_out: bool,
     pub rejected: Option<bool>,
     pub retry: bool,
-    /// The module's detail: a small JSON object (providers.md §4 "Detail"; ingest refuses
-    /// anything else), or null.
+    /// The module's detail: a small JSON object (ingest refuses anything else), or null.
     #[schemars(with = "Option<serde_json::Map<String, Json>>")]
     pub detail: Option<Json>,
 }
 
-/// One evidence copy (core.md §9 "full copies of its related log records, `response`
-/// included"): the record as the log search shows it, plus what the copy keeps beside it. The
-/// type of `EvidenceView.items`; copies are served as stored (a copy made by an older release
-/// lacks the fields it didn't write).
+/// One evidence copy (a full copy of a related log record, `response` included): the record as the
+/// log search shows it, plus what the copy keeps beside it. The type of `EvidenceView.items`;
+/// copies are served as stored (a copy made by an older release lacks the fields it didn't write).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EvidenceRecord {
     #[serde(flatten)]
     pub record: LogRecord,
-    /// Each provider's verdict, reason and detail (api.md §5).
+    /// Each provider's verdict, reason and detail.
     pub lookups: Vec<EvidenceLookup>,
-    /// The record's version block (api.md §5 `versions`).
+    /// The record's version block.
     pub versions: Option<Json>,
     /// The client's OPT, when it sent one (`{udp, pad}`).
     pub edns: Option<Json>,
@@ -2463,13 +2460,13 @@ pub struct EvidenceRecord {
     pub response_decoded: Option<DecodedMessage>,
 }
 
-/// `GET alerts/{id}/evidence?cursor&limit` (core.md §9, §12; api.md §7 cursor pagination).
+/// `GET alerts/{id}/evidence?cursor&limit` (cursor pagination).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EvidenceView {
     /// One page of the copied records, newest stored first (by the order core stored them, not
     /// their event times: a backfill or an edge's late spool stores older records later, and
     /// they come first here; the next pages hold the copies stored before): each the whole logged
-    /// record, as the log search shows it plus `lookups` (each provider's verdict, reason and detail, api.md §5),
+    /// record, as the log search shows it plus `lookups` (each provider's verdict, reason and detail),
     /// `versions` (the record's version block), `edns` (the client's OPT, when it sent one) and
     /// `response` (base64, when the edge made the reply).
     #[schemars(with = "Vec<EvidenceRecord>")]

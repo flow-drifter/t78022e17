@@ -822,7 +822,7 @@ fn period_words(p: u64) -> String {
     }
 }
 
-/// A simulated stretch of checks (feed-scheduling.md §5 `k` choice, the `backtest` endpoint).
+/// A simulated stretch of checks (for the choice of `k` and the `backtest` endpoint).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct SimResult {
     pub k: f64,

@@ -78,14 +78,14 @@ async fn def_of(s: &SharedState, id: &str) -> ApiResult<FeedDef> {
         .ok_or_else(|| ApiError::not_found(format!("no feed {id:?}")))
 }
 
-/// Hits from attribution in the last 24 h (core.md §6; the series `feed_hits{feed, role}`).
+/// Hits from attribution in the last 24 h (the series `feed_hits{feed, role}`).
 #[derive(Clone, Debug, Default, Serialize, JsonSchema)]
 pub struct Hits {
     pub decisive: f64,
     pub also_matched: f64,
 }
 
-/// A feed's status (feeds.md §6, feed-scheduling.md §6 UI).
+/// A feed's status.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct FeedStatus {
     pub feed: String,
@@ -100,7 +100,7 @@ pub struct FeedStatus {
     pub busy: bool,
     /// The provider's next check (feeds are checked with their provider).
     pub next_check: Option<String>,
-    /// The feed's own ask (feed-scheduling.md §5).
+    /// The feed's own ask.
     pub next_ask: Option<String>,
     pub last_check: Option<String>,
     pub last_ok: Option<String>,
@@ -134,7 +134,7 @@ pub struct FeedStatus {
     /// A manual feed's file version, as `GET feeds/{id}/file` gives it without the content
     /// (null for a provider feed, or before the first save).
     pub version: Option<String>,
-    /// When that file was saved: the `updated_at` of the run that reads it (feeds.md §1).
+    /// When that file was saved: the `updated_at` of the run that reads it.
     pub saved_at: Option<String>,
     /// A manual feed's run that couldn't start (a full heavy lane) or failed: when core tries it
     /// again. With `busy`, it tells "a run is coming" from "no run is coming".
@@ -649,7 +649,7 @@ pub struct EntryQuery {
     pub limit: Option<usize>,
 }
 
-/// One entry of the feed's accepted version (storage.md §3 `feed_entries`): as its latest applied
+/// One entry of the feed's accepted version (`feed_entries`): as its latest applied
 /// run left it, never an unfinished run's (#185).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EntryView {
@@ -804,7 +804,7 @@ async fn policy_drops(
     }))
 }
 
-/// The learned schedule (feed-scheduling.md §6 UI).
+/// The learned schedule.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ScheduleView {
     pub kind: String,
@@ -1082,7 +1082,7 @@ async fn install_preset(
     Ok(Json(presets::install(&s, &id, actor(peer)).await?))
 }
 
-/// A download module and its config form (api.md §7 `download-modules`).
+/// A download module and its config form (`GET download-modules`).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ModuleInfo {
     pub id: String,
@@ -1118,7 +1118,7 @@ async fn download_modules(State(s): State<SharedState>) -> Json<Vec<ModuleInfo>>
     )
 }
 
-/// A warn bundle (feeds.md §7, core.md §12 Safety checks page).
+/// A warn bundle (the Safety checks page).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ReferenceSafetyFindings {
     pub bundle: String,
@@ -1530,7 +1530,7 @@ fn feed_export_schema(c: &mut Components) -> Value {
     c.define("FeedExport", |_| {
         serde_json::json!({
             "type": "object",
-            "description": "A feed's JSON export (feeds.md §4): its settings, then each open entry as stored, entries last.",
+            "description": "A feed's JSON export: its settings, then each open entry as stored, entries last.",
             "properties": {
                 "picket_feed_export": {"type": "integer", "const": 1},
                 "exported_at": {"type": "string"},
@@ -1549,7 +1549,7 @@ fn feed_file_schema(c: &mut Components) -> Value {
     c.define("FeedFile", |_| {
         serde_json::json!({
             "type": "object",
-            "description": "A manual feed's file (providers.md §3).",
+            "description": "A manual feed's file.",
             "properties": {
                 "version": {"type": "string", "description": "Pass as base_version when saving an edit of it."},
                 "saved_at": {"type": "string"},
@@ -1691,7 +1691,7 @@ pub struct ListingSummary {
     pub whole: bool,
 }
 
-/// A feed provider's status (feed-scheduling.md §6 UI).
+/// A feed provider's status.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ProviderStatus {
     pub provider: String,
@@ -1804,7 +1804,7 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
     })
 }
 
-/// An `sqs` trigger's subscription (feed-scheduling.md §6).
+/// An `sqs` trigger's subscription.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct SqsSubscription {
     /// The SQS queue it subscribes to.
@@ -1817,7 +1817,7 @@ pub struct SqsSubscription {
     pub queue_status: Option<QueueStatus>,
 }
 
-/// An SQS queue's status (feed-scheduling.md §6, §7).
+/// An SQS queue's status.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct QueueStatus {
     pub queue: String,
@@ -2321,7 +2321,7 @@ async fn backtest(
     Ok(Json(r))
 }
 
-/// A new feed awaiting review (an open `feed_added`, feeds.md §1).
+/// A new feed awaiting review (an open `feed_added`).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ReviewItem {
     pub feed: String,
@@ -2358,7 +2358,7 @@ async fn review_queue(State(s): State<SharedState>) -> ApiResult<Json<Vec<Review
     Ok(Json(v))
 }
 
-/// Adding a feed by URL (providers.md §3, core.md §12).
+/// Adding a feed by URL.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct AddUrl {
     pub url: String,

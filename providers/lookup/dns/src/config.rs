@@ -100,7 +100,7 @@ impl RawServers {
     }
 }
 
-/// A server, by IP (never resolved), as for upstreams (edge.md §6).
+/// A server, by IP (never resolved), as for upstreams.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RawServer {

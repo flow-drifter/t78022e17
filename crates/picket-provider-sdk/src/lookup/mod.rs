@@ -70,7 +70,7 @@ pub enum Verdict {
     Unknown,
 }
 
-/// A self-test (providers.md §4 "Self-tests"): `cron` is UTC and parsed with `croner`.
+/// A self-test: `cron` is UTC and parsed with `croner`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SelfTest {
     pub name: String,

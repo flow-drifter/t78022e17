@@ -1709,7 +1709,7 @@ pub async fn resolve_listener_rejections(
 // The UI's view of one edge
 
 /// A listener assigned to the edge, flagged when its bind isn't in the edge's reported
-/// `allowed_binds` (core.md §4), with how it fits the interfaces the edge reports (#125).
+/// `allowed_binds`, with how it fits the interfaces the edge reports (#125).
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct ListenerFlag {
     pub id: String,
@@ -1804,7 +1804,7 @@ pub fn release_state(hello: Option<&HelloInfo>, offered: Option<&str>, auto_upda
     }
 }
 
-/// One recent edge event or condition change (72 h; core.md §9).
+/// One recent edge event or condition change (72 h).
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct EventView {
     pub at: String,
@@ -1826,7 +1826,7 @@ pub struct EdgeStatusView {
     pub alert_after_s: u64,
     pub session: Option<SessionInfo>,
     pub hello: Option<HelloInfo>,
-    /// The last heartbeat as received (api.md §3).
+    /// The last heartbeat as received.
     pub heartbeat: Option<Value>,
     /// Where the edge's diagnostic lines go, why not its SSD, and how many were lost, as its
     /// last heartbeat says (#248); null before one that says.
@@ -1868,7 +1868,7 @@ pub struct EdgeStatusView {
     /// object runs, is being activated, failed and is retried, or is refused. `None` from an
     /// edge that doesn't report it.
     pub activation: Option<picket_api::session::ActivationStatus>,
-    /// What the edge last reported it keeps (api.md §3 `have`).
+    /// What the edge last reported it keeps.
     pub have: Value,
     /// The versions the edge reports active, and those before them.
     pub versions: Option<Value>,

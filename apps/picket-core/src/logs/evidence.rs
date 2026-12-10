@@ -80,7 +80,7 @@ pub struct EvidenceRule {
     pub decisions: Vec<String>,
     /// Also records whose answer holds a name under `domain` (its CNAME chain and HTTPS/SVCB
     /// targets, from the referenced answer, else `response`, else the preview): an alert raised
-    /// for a target in the answer (`category_answered`, core.md §6 retro-match).
+    /// for a target in the answer (`category_answered`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answers: bool,
     /// Also records whose answer holds one of these addresses.

@@ -760,7 +760,7 @@ async fn edge_config(
 }
 
 /// A request made to an edge (Update, a flush, a revoke): its id, pending until the edge's
-/// `applied` carries it (core.md §4).
+/// `applied` carries it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct RequestMade {
     pub request_id: String,
@@ -977,7 +977,7 @@ async fn allow_grants(
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct MetricsQuery {
     /// Series names, comma-separated (at most 32): the MetricSeries names, with map keys and
-    /// .p50/.p99 as api.md §7 writes them
+    /// .p50/.p99 added as MetricSeries describes
     pub series: String,
     /// 1h, 6h, 24h or 72h, ending now (default 24h); not with from and to
     #[schemars(extend("enum" = crate::metrics::query::WINDOWS))]
@@ -1119,8 +1119,8 @@ pub struct SettingsView {
     pub version: String,
     /// The compiled-in release keys (`release_keys`).
     pub release_keys: Vec<String>,
-    /// Keys the UI can't change: none now (a `lanca.zones` change rotates the LAN CA root,
-    /// core.md §11; see `lanca`).
+    /// Keys the UI can't change: none now (a `lanca.zones` change rotates the LAN CA root;
+    /// see `lanca`).
     pub read_only: Vec<String>,
     /// The LAN CA: its zones, root fingerprint and the state of the last rotation (previous
     /// roots still in use, by which edges).
@@ -1210,7 +1210,7 @@ async fn put_settings(
                 None => {
                     return Err(ApiError::unprocessable(format!(
                         "lanca.zones {} would replace the LAN CA root (zones {}) with a new one that \
-                         every device must trust again (core.md §11). To rotate, send lanca.rotate_from \
+                         every device must trust again. To rotate, send lanca.rotate_from \
                          with the current root's fingerprint (lanca.fingerprint in GET settings) in \
                          the same request; to keep the root, leave lanca.zones out or send its zones. \
                          Nothing changed",
@@ -1262,7 +1262,7 @@ pub struct IdentityInfo {
     /// False while no UI is embedded in this build.
     pub ui_embedded: bool,
     /// True when this request came over plain HTTP (`web.tls` `off` when core started; a saved
-    /// change applies at the next start): credentials cross the network in clear (core.md §12).
+    /// change applies at the next start): credentials cross the network in clear.
     pub plain_http: bool,
     /// When this core process started (A-51): no delay that core counts itself (an edge
     /// offline, a condition it watches) is counted from before it.
@@ -1691,7 +1691,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/events",
                 "uiEvents",
-                "The UI WebSocket (api.md §7): a GET with the WebSocket upgrade headers and the page's own Origin; each text frame is one UiEventFrame",
+                "The UI WebSocket: a GET with the WebSocket upgrade headers and the page's own Origin; each text frame is one UiEventFrame",
                 "system",
             )
             .status("101")

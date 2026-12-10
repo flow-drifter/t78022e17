@@ -215,7 +215,7 @@ pub fn cost_factor(mean_unchanged_bytes: Option<f64>) -> f64 {
     (b / 600.0).sqrt().clamp(1.0, 10.0)
 }
 
-/// A provider's last weekly `k` choice (feed-scheduling.md §5) as its status shows it
+/// A provider's last weekly `k` choice as its status shows it
 /// (`feed_provider_state.k_choice_json`): what the planning budget did to it. The budget only
 /// picks among replayed schedules; this record is how a compromise it forced is diagnosed.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]

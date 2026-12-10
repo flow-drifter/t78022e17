@@ -665,7 +665,7 @@ fn metric_series_schema() -> Value {
     let export_only: Map<String, Value> = crate::metrics::export::export_only().map(|s| entry(&s)).collect();
     json!({
         "type": "string",
-        "description": "A series core records (core.md §10), by its base name: a heartbeat field path \
+        "description": "A series core records, by its base name: a heartbeat field path \
             with map keys left out (`upstream.queries`; ask `upstream.<id>.queries` for one key), or \
             core's own series name. A histogram (`histogram`, `corehistogram`) is charted as \
             `<name>.p50` or `<name>.p99`. `x-picket-series` gives each one's kind, label keys and \
@@ -682,7 +682,7 @@ fn metric_series_schema() -> Value {
 /// settings key (`settings::KEYS`) is its Settings schema or `null`, which resets it to the
 /// default; the groups above the keys are objects of their parts, never `null` (refused). Dotted
 /// keys (`"web.port"`) work too, so a group doesn't forbid other properties. `lanca.rotate_from`
-/// asks for a LAN CA rotation (core.md §11).
+/// asks for a LAN CA rotation.
 pub fn settings_patch(c: &mut Components) -> Value {
     c.schema::<crate::settings::Settings>();
     let schemas = c.derived().clone();
@@ -701,7 +701,7 @@ fn settings_patch_schema(schemas: &Map<String, Value>) -> Value {
     let group = || json!({"type": "object", "properties": {}});
     let mut root = group();
     root["description"] = json!(
-        "A PUT settings body: any part of Settings as a nested (or dotted) partial object, null resetting a key to its default, plus lanca.rotate_from to ask for a LAN CA rotation (core.md §11)."
+        "A PUT settings body: any part of Settings as a nested (or dotted) partial object, null resetting a key to its default, plus lanca.rotate_from to ask for a LAN CA rotation."
     );
     let settings = resolve(&json!({"$ref": "#/components/schemas/Settings"}));
     for key in crate::settings::KEYS {
@@ -770,7 +770,7 @@ fn document_of(routes: &Routes) -> Value {
         "info": {
             "title": "Picket core UI API",
             "version": picket_api::release_version(),
-            "description": "The UI API of picket-core (api.md §7). Every operation but signing in and out needs a session: `POST session` checks the administrator's password and sets the session cookie, which the browser then sends. Mutating requests need `X-Picket-UI: 1` and, when the browser sends an Origin, the page's own. Bodies are JSON (`application/json`), except a feed's file, sent as it is (`text/plain` or `application/octet-stream`); another media type is 415. Every response carries `Cache-Control: no-store`: what the API answers belongs to a session, and no cache between the browser and core may keep it.",
+            "description": "The UI API of picket-core. Every operation but signing in and out needs a session: `POST session` checks the administrator's password and sets the session cookie, which the browser then sends. Mutating requests need `X-Picket-UI: 1` and, when the browser sends an Origin, the page's own. Bodies are JSON (`application/json`), except a feed's file, sent as it is (`text/plain` or `application/octet-stream`); another media type is 415. Every response carries `Cache-Control: no-store`: what the API answers belongs to a session, and no cache between the browser and core may keep it.",
         },
         "paths": paths,
         "components": {

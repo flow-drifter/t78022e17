@@ -752,7 +752,7 @@ pub async fn by_name(db: &Db, name: &str) -> CoreResult<Option<String>> {
     .await
 }
 
-/// One edge's status summary (core.md §4: online/offline, open conditions).
+/// One edge's status summary (online/offline, open conditions).
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct StatusSummary {
     pub edge: String,

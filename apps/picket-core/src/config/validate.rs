@@ -1138,7 +1138,7 @@ fn listener_rules(m: &Model, o: &mut Out) {
                 Some("interfaces"),
                 "open_wildcard",
                 format!(
-                    "{} listens on every address: list the LAN interfaces it serves (e.g. br0), or bind a LAN address (edge.md §16: not an open resolver)",
+                    "{} listens on every address: list the LAN interfaces it serves (e.g. br0), or bind a LAN address (Picket is not an open resolver)",
                     l.bind
                 ),
             );

@@ -103,7 +103,7 @@ pub struct Settings {
     pub lanca: LancaSettings,
     pub retention: RetentionSettings,
     /// Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or
-    /// `{"group": "<id>"}`, a shared upstream group whose members are all DoT or DoH (README §3).
+    /// `{"group": "<id>"}`, a shared upstream group whose members are all DoT or DoH.
     pub resolver: Resolver,
     pub feeds: FeedsSettings,
     pub lookups: LookupsSettings,
@@ -111,7 +111,7 @@ pub struct Settings {
     pub crosscheck: Crosscheck,
     pub alerts: AlertsSettings,
     pub edges: EdgesSettings,
-    /// The profile for clients no DoH path, DoT name or client entry assigns (edge.md §5).
+    /// The profile for clients no DoH path, DoT name or client entry assigns.
     pub default_profile: Option<String>,
 }
 
@@ -229,7 +229,7 @@ impl Default for EdgeApiSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct LancaSettings {
-    /// The DNS names the LAN CA may sign (core.md §11; default `home.arpa`), first set at `init`.
+    /// The DNS names the LAN CA may sign (default `home.arpa`), first set at `init`.
     /// Changing them rotates the LAN CA to a new root that every device must trust again: a
     /// `PUT settings` with other zones and `lanca.rotate_from` naming the current root
     /// (`lanca.fingerprint`). Nothing holds a rotation up: each edge re-issues from the new root,
@@ -245,7 +245,7 @@ impl Default for LancaSettings {
     }
 }
 
-/// Retention windows per data class (storage.md §4; default 72 h, feed checks 60 days).
+/// Retention windows per data class (default 72 h, feed checks 60 days).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct RetentionSettings {
@@ -345,7 +345,7 @@ impl Default for Resolver {
 pub struct FeedsSettings {
     /// The download size cap, counted decoded.
     pub max_download_mib: u32,
-    /// The most feeds one feed provider may have (feeds.md §1).
+    /// The most feeds one feed provider may have.
     pub max_per_provider: u32,
 }
 
@@ -408,7 +408,7 @@ impl Default for DnssecSettings {
     }
 }
 
-/// The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every
+/// The cross-check of unsigned answers. Off by default: the resolver sees every
 /// name checked.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -417,7 +417,7 @@ pub struct Crosscheck {
     /// The upstream group that answers the cross-check: all DoT or DoH members, asked in the
     /// group's order. Each member must be independent of every upstream that forwards queries
     /// (a profile's or a forward zone's group): another operator, IP and registrable TLS domain,
-    /// and not one of them (core.md §8).
+    /// and not one of them.
     #[schemars(extend("x-picket-ref" = "upstream_group"))]
     pub group: Option<String>,
     pub negative: bool,
@@ -444,10 +444,10 @@ impl Default for Crosscheck {
 pub struct AlertsSettings {
     pub evidence_per_alert: u32,
     pub evidence_total_mib: u32,
-    /// Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)
+    /// Alert kind → how long its condition must hold before it fires, 0 (at once)
     /// to 7d; 0 never disables an alert. Only kinds that wait on a condition take one
     /// (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
-    /// Kinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,
+    /// Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
     /// `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
     /// `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
     /// `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
@@ -455,7 +455,7 @@ pub struct AlertsSettings {
     /// `lookup_provider_down` 15 min; any other kind at once.
     // The defaults: alerts::delayed (a test checks the list above).
     pub delays: BTreeMap<String, DurationStr>,
-    /// The days per false `feed_stale` alert its threshold allows (feed-scheduling.md §8).
+    /// The days per false `feed_stale` alert its threshold allows.
     pub feed_stale_days: u32,
 }
 

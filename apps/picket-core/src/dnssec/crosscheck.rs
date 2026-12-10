@@ -1079,7 +1079,7 @@ fn raise_disagreement(
     Ok(new)
 }
 
-/// One queued cross-check of an unsigned answer (core.md §8 Cross-check; the DNSSEC page's
+/// One queued cross-check of an unsigned answer (the DNSSEC page's
 /// cross-check queue, `GET dnssec/queue`'s `crosscheck_items`, earliest due first). Each (qname,
 /// qtype, check) is queued once; later records the same check flags join it.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
@@ -1096,7 +1096,7 @@ pub struct CrosscheckQueueItem {
     pub attempts: i64,
     /// When it is due: at once when queued, later after a failed query (backoff 30 s to 30 min).
     /// An item queued while core's wall clock wasn't synchronised waits, and its times are set
-    /// once the clock is (README §2 Clocks).
+    /// once the clock is.
     pub next_at: String,
     /// When it was queued (or stamped, for an item queued before the clock was synchronised).
     pub queued_at: String,
