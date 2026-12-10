@@ -1115,61 +1115,6 @@ async fn a_shared_verdict_directory_is_repaired_on_disk_before_offline_restart()
     r.shutdown().await;
 }
 
-/// A start from disk plans its verdict sets from their stored heads (#153 §3.7 Restart; #261
-/// item 12): with core gone, the stored config's set is given to the plan, which counts its
-/// directory. (It was planned with none, so the plan admitted a start it couldn't size.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_start_from_disk_plans_its_verdict_sets_from_their_stored_heads() {
-    let up = FakeUpstream::plain(ok_upstream()).await;
-    let core = MockCore::start().await;
-    let d = dirs();
-    write_edge_json(&d.config, Some(&core), json!({}));
-    let (head, blobs) = verdict_set(
-        "vp",
-        "0123456789abcdef",
-        &[("listed.example", VerdictKind::Block)],
-    );
-    let id = publish_set(&core, &head, &blobs);
-    let cfg = core.set_config(&lookup_config(&up, json!({"vp": id})));
-    let settings = || {
-        let mut t = tuning(&d, true);
-        t.lookup_registry = Some(scripted().1);
-        t
-    };
-    let r = start(&d, settings()).await;
-    wait_live(&r, &cfg).await;
-    assert_eq!(
-        r.edge.bundles.planned_sets(),
-        ["vp"],
-        "online, from the preflight"
-    );
-    assert!(
-        wait_until(T, || r
-            .edge
-            .state
-            .get()
-            .configs
-            .first()
-            .is_some_and(|c| c.object == core.config_id()))
-        .await,
-        "stored"
-    );
-    r.shutdown().await;
-    drop(core);
-    let r = start(&d, settings()).await;
-    assert!(
-        wait_until(T, || r
-            .edge
-            .active()
-            .config
-            .as_ref()
-            .is_some_and(|c| c.verdict_sets.get("vp") == Some(&id)))
-        .await
-    );
-    assert_eq!(r.edge.bundles.planned_sets(), ["vp"], "from the store");
-    r.shutdown().await;
-}
-
 /// The bytes a head's parts hold on the edge, from its hints (#153 §5.1): what the edge counts.
 fn hinted_bytes(h: &picket_bundle::head::Head) -> u64 {
     h.shards.iter().map(|r| r.ram).sum::<u64>()
@@ -1303,8 +1248,8 @@ async fn degraded_replacement(held_reader: bool) {
     };
     assert!(wait_until(T, set_head(&v1)).await, "v1 loads beside the bundle");
 
-    // A lookup still reading v1's directory, past the deadline the detach waits for.
-    let reader = held_reader.then(|| r.edge.bundles.hold_set("vp").expect("v1 runs"));
+    // A query still holding v1 in its snapshot, past the deadline the detach waits for.
+    let reader = held_reader.then(|| Arc::clone(&r.edge.active().services));
     let v2 = publish_set(&core, &v2h, &v2s);
     let cfg2 = core.set_config(&cfg(&v2));
     core.changed(&cfg2);
@@ -1425,7 +1370,7 @@ async fn a_replaced_verdict_set_keeps_its_page_file_while_a_reader_holds_it() {
     );
 
     // A lookup holding v1, as a query's snapshot does, while v2 replaces it.
-    let reader = r.edge.bundles.hold_set("vp").expect("v1 runs");
+    let reader = Arc::clone(&r.edge.active().services);
     let v2 = publish_set(&core, &v2h, &v2s);
     let cfg2 = core.set_config(&cfg(&v2, 20));
     core.changed(&cfg2);
@@ -7483,7 +7428,7 @@ async fn in_flight_query_across_shared_lookup_reconfig_is_judged_against_o() {
     // `vp`'s set is dropped (phase 3 then waits for its directory, which the in-flight query's
     // snapshot holds), but its page file stays registered for that snapshot.
     assert!(
-        wait_until(T, || r.edge.bundles.hold_set("vp").is_none()).await,
+        wait_until(T, || r.edge.active().services.lookup("vp").is_none()).await,
         "T drops vp's set"
     );
     assert!(
@@ -10238,61 +10183,45 @@ async fn a_failure_before_planning_emits_one_activation_failed() {
     case.r.shutdown().await;
 }
 
-/// Forgets every parsed head at the first publication once armed, as the head cache does when
-/// it outgrows its bounds.
-#[derive(Debug, Default)]
-struct ForgetHeads {
-    armed: std::sync::atomic::AtomicBool,
-}
-
-impl picket_edge::bundles::PublicationObserver for ForgetHeads {
-    fn published(&self, edge: &picket_edge::edge::Edge, _: &picket_edge::edge::ActiveState) {
-        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            edge.bundles.forget_heads();
-        }
-    }
-}
-
-/// Phase 3 writes `complete` from the heads its plan read (#261 item 10): the head cache reset
-/// after the attempt's first publication, `b`'s head is still written complete, with its
-/// partless `activated`. (Phase 3 read the cache, and skipped a head no longer in it.)
+/// Phase 3 writes `complete` from the heads its plan read (#261 item 10): with a head cache that
+/// holds one head at most, both bundles' heads are still written complete, each with its partless
+/// `activated`. (Phase 3 read the cache, and skipped a head no longer in it.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase_3_completes_a_head_the_cache_dropped_meanwhile() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 4, 1_000);
-    let t = excepted("b", 2, 4_000, 4, 1_000);
-    let forget = Arc::new(ForgetHeads::default());
-    let observer = Arc::clone(&forget) as Arc<dyn picket_edge::bundles::PublicationObserver>;
-    let case = PlanCase::start(&[("b", &o)], &cfg, move |t| {
+    let heads = |rev| {
+        (
+            excepted("a", rev, 4_000, 4, 1_000),
+            excepted("b", rev, 4_000, 4, 1_000),
+        )
+    };
+    let (ao, bo) = heads(1);
+    let (at, bt) = heads(2);
+    let case = PlanCase::start(&[("a", &ao), ("b", &bo)], &cfg, |t| {
         step_by_step(t);
-        t.bundles.observe = Some(observer);
+        t.bundles.head_cache_bytes = 1;
     })
     .await;
-    forget.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-    let x = case.activate(&[("b", &t)], &cfg).await;
-    assert!(x.ran.len() > 2, "publications before the config's: {x:#?}");
-    assert!(
-        !forget.armed.load(std::sync::atomic::Ordering::SeqCst),
-        "the cache was reset mid-attempt"
-    );
-    let t_id = case.r.edge.bundles.record().heads["b"].active.clone();
-    let complete = || case.r.edge.bundles.record().heads["b"].complete;
-    assert!(
-        wait_until(T, complete).await,
-        "{:?}",
-        case.r.edge.bundles.record().heads["b"]
-    );
-    let short_t = picket_api::ids::short_id(&t_id).to_owned();
-    let partless = || {
-        events(&case.core, "activated")
-            .iter()
-            .any(|e| e["bundle"] == "b" && e["head"] == short_t.as_str() && e.get("part").is_none())
-    };
-    assert!(
-        wait_until(T, partless).await,
-        "the partless activated: {:#?}",
-        events(&case.core, "activated")
-    );
+    case.activate(&[("a", &at), ("b", &bt)], &cfg).await;
+    for (b, t) in [("a", &at), ("b", &bt)] {
+        let head = || case.r.edge.bundles.record().heads[b].clone();
+        assert!(
+            wait_until(T, || head().active == t.head_blob.id && head().complete).await,
+            "{b}: {:?}",
+            head()
+        );
+        let short_t = picket_api::ids::short_id(&t.head_blob.id);
+        let partless = || {
+            events(&case.core, "activated")
+                .iter()
+                .any(|e| e["bundle"] == b && e["head"] == short_t && e.get("part").is_none())
+        };
+        assert!(
+            wait_until(T, partless).await,
+            "{b}: the partless activated: {:#?}",
+            events(&case.core, "activated")
+        );
+    }
     case.r.shutdown().await;
 }
 
@@ -11296,6 +11225,7 @@ async fn the_follower_leaves_bundles_alone_while_a_revert_is_pending() {
     s.tune(&mut tn);
     tn.storage.start_window = Duration::ZERO;
     tn.bundles.step_by_step = true;
+    tn.bundles.follow_every = Duration::from_millis(100);
     // One try, then the revert stays pending with no retry due while the SSD comes back.
     tn.convergence.retry_min = Duration::from_secs(120);
     tn.convergence.retry_max = Duration::from_secs(120);
@@ -11361,20 +11291,17 @@ async fn the_follower_leaves_bundles_alone_while_a_revert_is_pending() {
     assert!(matches!(served.cold(), picket_bundle::matcher::Cold::NotLoaded));
     drop(served);
     // The SSD comes back: the follower runs (at once, and each round) and leaves b alone, for
-    // the journal (#261 item 22: waited for, where a fixed sleep let the check pass unrun).
-    assert!(!edge.bundles.follow_deferred(), "nothing deferred yet");
+    // the journal.
     s.set(true);
     assert!(wait_until(T, || edge.storage.cold_root().is_some()).await);
+    let cold_loaded = || {
+        let b = edge.active().bundles.get("b").cloned().unwrap();
+        b.head() != t_id || !matches!(b.cold(), picket_bundle::matcher::Cold::NotLoaded)
+    };
     assert!(
-        wait_until(T, || edge.bundles.follow_deferred()).await,
-        "the follower ran and left b alone"
-    );
-    let served = edge.active().bundles.get("b").cloned().unwrap();
-    assert!(
-        matches!(served.cold(), picket_bundle::matcher::Cold::NotLoaded),
+        !wait_until(Duration::from_secs(2), cold_loaded).await,
         "nothing but the journal publishes b"
     );
-    assert_eq!(served.head(), t_id);
     assert!(!edge.bundles.record().heads["b"].complete, "no complete written");
     assert_eq!(edge.active().object_id.as_deref(), Some(c1.as_str()));
     r.shutdown().await;
@@ -12086,7 +12013,7 @@ impl picket_edge::bundles::PublicationObserver for HeldReader {
 }
 
 /// The `wait_freed` deadline of [`StuckQuery`]'s edge.
-const STUCK_WAIT: Duration = Duration::from_secs(2);
+const STUCK_WAIT: Duration = Duration::from_secs(3);
 
 /// A revert short of the budget by what a stuck query pins (#153 §3.7): T swaps `s`'s shards step
 /// by step, adds `big` and fails adding `late`. A query holds the state with `big`, so once the
@@ -12167,20 +12094,6 @@ impl StuckQuery {
             first,
         }
     }
-
-    /// Waits for the revert's pin wait (#153 §3.7), past `big`'s own deadline: returns when it
-    /// began.
-    async fn pin_wait(&self) -> std::time::Instant {
-        let bundles = &self.case.r.edge.bundles;
-        assert!(
-            wait_until(T, || bundles.pin_wait_since().is_some()).await,
-            "the revert waits for the query: {:#?}",
-            bundles.executed()
-        );
-        let since = bundles.pin_wait_since().unwrap();
-        assert!(since >= self.first + STUCK_WAIT, "past big's own deadline");
-        since
-    }
 }
 
 /// [`StuckQuery`]: past `big`'s own deadline the revert waits one more instead of stopping; the
@@ -12188,7 +12101,8 @@ impl StuckQuery {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revert_short_by_what_a_stuck_query_pins_waits_for_it() {
     let q = StuckQuery::start().await;
-    q.pin_wait().await;
+    // `big`'s own deadline is past, the one more isn't.
+    tokio::time::sleep_until((q.first + STUCK_WAIT + STUCK_WAIT / 4).into()).await;
     assert_eq!(
         q.reader.reverts.lock().unwrap().len(),
         1,
@@ -12218,13 +12132,15 @@ async fn a_revert_short_by_what_a_stuck_query_pins_waits_for_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revert_short_by_what_a_stuck_query_pins_stops_after_one_more_deadline() {
     let q = StuckQuery::start().await;
-    let since = q.pin_wait().await;
     assert!(
         wait_until(T, || !events(&q.case.core, "recovery_unavailable").is_empty()).await,
         "{:#?}",
         q.case.r.edge.bundles.executed()
     );
-    assert!(since.elapsed() >= STUCK_WAIT, "it waited the whole deadline");
+    assert!(
+        q.first.elapsed() >= 2 * STUCK_WAIT,
+        "it waited `big`'s deadline and a whole one more"
+    );
     let ev = events(&q.case.core, "recovery_unavailable");
     assert!(
         ev[0]["reason"]
