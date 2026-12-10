@@ -137,20 +137,6 @@ impl Default for IngestSeams {
     }
 }
 
-/// Tests: the places a batch can be held ([`Ingest::pause_at`]), each after one step committed.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IngestPoint {
-    /// After the boots' transaction.
-    AfterBoots,
-    /// After every partition write.
-    AfterPartitions,
-    /// After the events' transaction.
-    AfterEvents,
-    /// After the lookups' transaction, before the metrics.
-    AfterLookups,
-}
-
 /// The ingest service.
 pub struct Ingest {
     deliveries: super::delivery::Deliveries,
@@ -162,7 +148,6 @@ pub struct Ingest {
     /// ([`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`]; lower in tests).
     transition_only_cap: std::sync::atomic::AtomicI64,
     pub seams: IngestSeams,
-    pauses: std::sync::Mutex<HashMap<IngestPoint, Arc<super::analysis::Pause>>>,
 }
 
 /// An edge's one batch in progress ([`Ingest::admit`]), held from before its body is read
@@ -197,25 +182,6 @@ impl Ingest {
                 super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW,
             ),
             seams: IngestSeams::default(),
-            pauses: Default::default(),
-        }
-    }
-
-    /// Tests: the next batch to reach `point` signals `reached` and waits for `resume`.
-    #[doc(hidden)]
-    pub fn pause_at(&self, point: IngestPoint) -> Arc<super::analysis::Pause> {
-        let p = Arc::new(super::analysis::Pause::default());
-        if let Ok(mut m) = self.pauses.lock() {
-            m.insert(point, p.clone());
-        }
-        p
-    }
-
-    async fn paused_at(&self, point: IngestPoint) {
-        let p = self.pauses.lock().ok().and_then(|mut m| m.remove(&point));
-        if let Some(p) = p {
-            p.reached.notify_one();
-            p.resume.notified().await;
         }
     }
 
@@ -316,12 +282,6 @@ impl Ingest {
         self.store_batch_inner(state, edge, key, batch).await
     }
 
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub async fn drain_deliveries(&self) -> anyhow::Result<()> {
-        self.deliveries.drain().await
-    }
-
     async fn store_batch_inner(
         &self,
         state: &AppState,
@@ -357,8 +317,6 @@ impl Ingest {
                 "unknown boots over the edge's share; their records are kept as release unknown"
             );
         }
-
-        self.paused_at(IngestPoint::AfterBoots).await;
 
         // 4a. Records clamped from a later hour keep their first attempt's hour (core.md §6:
         // dedupe on (edge, boot, seq), whatever the clamp).
@@ -407,8 +365,6 @@ impl Ingest {
             .await?;
         }
 
-        self.paused_at(IngestPoint::AfterPartitions).await;
-
         // 5. Events, conditions and allows into core.db, with their alert effects.
         let ctx = OthersCtx::new(state, edge, key, &others, attempts, batch_boots).await;
         let mut effects = state
@@ -426,8 +382,6 @@ impl Ingest {
             state.edges.publisher.trigger(Some(edge));
         }
 
-        self.paused_at(IngestPoint::AfterEvents).await;
-
         // 5b. Async lookups (core.md §7): verdicts, Blocks, retries, async attachments, re-check
         // deadlines and answers checked against Blocks, in core.db before the ack.
         let lookup_records: Vec<LookupRecord> = lookups.iter().map(|(_, l)| l.clone()).collect();
@@ -442,7 +396,6 @@ impl Ingest {
         .map_err(|e| unavailable(&e))?;
         let check_count = applied.checks;
 
-        self.paused_at(IngestPoint::AfterLookups).await;
         let dropped = self.deliveries.enqueue(state, edge, key, deliveries);
         if dropped > 0 {
             *batch.dropped.entry(DropReason::StoreFailed).or_default() += dropped as u64;

@@ -155,21 +155,22 @@ pub fn is_idle(s: &SharedState) -> bool {
         && s.scheduler.heavy.idle()
 }
 
-/// Pauses the log analysis loop and waits until it has parked. `set_paused` alone leaves a turn
-/// that already passed its pause check running to its end, and that turn submits the tiering dry
-/// runs due (`logs::analysis`, every `DRY_RUN_EVERY`, and at its first turn): one the test hasn't
-/// accounted for. The wake makes the loop take a turn that sees the pause, so once it goes idle
-/// after that, any earlier turn is over. The pause is set before the turns are counted: counted
-/// first, a turn could start unpaused in between and an idle published before it would pass for
-/// the parked loop.
+/// Pauses the log analysis loop and waits until the turn it was in is over. `set_paused` alone
+/// leaves a turn that already passed its pause check running to its end, and that turn submits the
+/// tiering dry runs due (`logs::analysis`, every `DRY_RUN_EVERY`, and at its first turn): one the
+/// test hasn't accounted for. The wake makes the loop take another turn, which starts only once
+/// the one before it ended and, counted after the pause was set, sees the pause and does nothing.
+/// The pause is set before the turns are counted: counted first, an unpaused turn could start in
+/// between and pass for that one.
 pub async fn park_analysis(c: &Core) {
     let analysis = &c.state.analysis;
     analysis.set_paused(true);
     let before = analysis.turns();
     analysis.wake([]);
-    tokio::time::timeout(LIMIT, analysis.idle_after(before))
-        .await
-        .expect("the paused analysis loop parks");
+    poll("the paused analysis loop's next turn", || async {
+        analysis.turns() > before
+    })
+    .await;
 }
 
 /// Waits for [`is_idle`].

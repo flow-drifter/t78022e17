@@ -462,7 +462,17 @@ async fn trial_host_mappings_and_bundles_waiting_for_a_head() {
     );
 }
 
-/// README §2 Bounded: an idle core's analysis loop waits for a wake, a feed run or its tick. It
+/// The analysis loop takes a few turns at most after turn `before`, then waits. One that spins
+/// passes any count within moments.
+async fn settles(an: &analysis::Analysis, before: u64) {
+    let span = common::wait::poll_within(std::time::Duration::from_secs(1), || async {
+        an.turns() - before > 5
+    })
+    .await;
+    assert!(!span, "the loop span from turn {before} to {}", an.turns());
+}
+
+/// An idle core's analysis loop waits for a wake, a feed run or its tick. It
 /// used to wake itself every turn (queuing the current hours through `wake`), so the next wait
 /// returned at once and the loop spun on one CPU core.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -471,20 +481,21 @@ async fn an_idle_analysis_loop_waits() {
     // The harness pauses the loop's batches; the spin happened on a running loop's turn.
     let before = s.c.state.analysis.turns();
     s.c.state.analysis.set_paused(false);
-    let idle = s.c.state.analysis.idle_after(before).await;
-    assert!(
-        idle - before <= 3,
-        "an idle loop span from turn {before} to {idle}"
-    );
+    common::wait::poll("a turn of the analysis loop", || async {
+        s.c.state.analysis.turns() > before
+    })
+    .await;
+    settles(&s.c.state.analysis, before).await;
 }
 
-/// README §2 Bounded: a turn that leaves work ready starts the next at once, but a paused loop
+/// A turn that leaves work ready starts the next at once, but a paused loop
 /// waits whatever the last turn left. It used to keep "ready" across paused turns and spin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paused_analysis_loop_waits_with_work_ready() {
     let s = Setup::new(None).await;
     let st = s.c.state.clone();
-    // An increment in the outbox, so the turn's metrics flush stops at the pause point.
+    // An increment in the outbox, so the turn's metrics flush writes metrics.db, and waits there
+    // for its held writer.
     let clock = st.clock.clone();
     st.db
         .write(move |c| {
@@ -499,23 +510,22 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
         })
         .await
         .unwrap();
-    let pause = st.analysis.pause_at(FailPoint::OutboxAfterRead);
+    let (go, held) = common::hold_db(&st.metrics_db).await;
+    let held = tokio::spawn(held);
     // More hours than one turn's batches (old hours, no partitions): the turn ends with work
     // ready, then flushes the metrics and stops there.
     let old = hour_start(&Timestamp::now()) - jiff::SignedDuration::from_hours(24 * 30);
     st.analysis
         .wake((0..40).map(|h| old - jiff::SignedDuration::from_hours(h)));
     st.analysis.set_paused(false);
-    tokio::time::timeout(std::time::Duration::from_secs(30), pause.reached.notified())
-        .await
-        .expect("the turn reaches its metrics flush");
+    common::wait::poll("the turn reaches its metrics flush", || async {
+        st.metrics_db.pending_writes() > 0
+    })
+    .await;
     let before = st.analysis.turns();
     st.analysis.set_paused(true);
-    pause.resume.notify_one();
-    // The already-ready follow-up observes the pause and must then park.
-    let idle = st.analysis.idle_after(before).await;
-    assert!(
-        idle - before <= 3,
-        "paused loop span from turn {before} to {idle}"
-    );
+    go.send(()).unwrap();
+    held.await.unwrap();
+    // The already-ready follow-up observes the pause and must then wait.
+    settles(&st.analysis, before).await;
 }

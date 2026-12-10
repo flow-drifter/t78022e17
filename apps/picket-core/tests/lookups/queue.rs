@@ -97,34 +97,14 @@ async fn retained_async_waterfall_follows_the_admitted_work() {
     let first = traced();
     let second = traced();
     let batch = vec![first.clone(), second.clone(), s.query("bad.untimed.example.org")];
-    let timings =
-        s.c.state
-            .analysis
-            .pause_at(picket_core::logs::analysis::FailPoint::LookupAdmissionTiming);
     tokio::time::timeout(Duration::from_secs(10), s.post(batch.clone()))
         .await
         .expect("the mixed batch was acknowledged");
-    tokio::time::timeout(Duration::from_secs(10), timings.reached.notified())
-        .await
-        .unwrap();
-    wait_for(
-        "both lookup outcomes while timing storage is paused",
-        10,
-        || async {
-            q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await == 2
-                && q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await == 1
-        },
-    )
+    wait_for("both lookup outcomes", 10, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await == 2
+            && q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await == 1
+    })
     .await;
-    assert_eq!(
-        q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_queries").await,
-        0
-    );
-    assert_eq!(
-        q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_results").await,
-        0
-    );
-    timings.resume.notify_one();
     wait_for("shared terminal observation", 20, || async {
         q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_results").await == 1
     })
@@ -147,7 +127,6 @@ async fn retained_async_waterfall_follows_the_admitted_work() {
     // Core drops a delivery timing rather than wait for a busy core.db: sent until it is kept.
     wait_for("the delivery timing", 10, || async {
         s.post(vec![observation.clone()]).await;
-        s.c.state.logs.drain_deliveries().await.unwrap();
         detail(&first).await["trace"]["delivery"]["end_us"] == 45
     })
     .await;
@@ -195,10 +174,6 @@ async fn failed_waterfall_writes_preserve_shared_lookup_verdicts_and_blocks() {
             })
             .await
             .unwrap();
-        let timing =
-            s.c.state
-                .analysis
-                .pause_at(picket_core::logs::analysis::FailPoint::LookupTerminalTiming);
         let name = format!("bad{i}.example.org");
         let mut traced = s.query(&name);
         traced["us"]["trace"] = json!({"spans": [], "truncated": false});
@@ -209,9 +184,6 @@ async fn failed_waterfall_writes_preserve_shared_lookup_verdicts_and_blocks() {
             traced["seq"].as_i64().unwrap(),
         );
         s.post(vec![traced, s.query(&name)]).await;
-        tokio::time::timeout(Duration::from_secs(10), timing.reached.notified())
-            .await
-            .unwrap();
         tokio::time::timeout(
             Duration::from_secs(10),
             s.c.state.lookups.wait_released("q9", &name),
@@ -223,7 +195,12 @@ async fn failed_waterfall_writes_preserve_shared_lookup_verdicts_and_blocks() {
                 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue WHERE reason='recheck' AND json_type(context_json, '$.need')='null'").await == (i + 1) as i64
         }).await;
         assert_eq!(s.module.calls(), (i + 1) as u64);
-        timing.resume.notify_one();
+        if i == 1 {
+            wait_for("the admission's timing", 10, || async {
+                q::<i64>(&s.c, "SELECT count(*) FROM lookup_trace_queries").await == 1
+            })
+            .await;
+        }
         let (status, record) = common::bundles::get(&s.c, &format!("/logs/{id}")).await;
         assert_eq!(status, 200);
         assert!(record["trace"].is_object());

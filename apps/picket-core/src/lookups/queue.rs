@@ -1183,14 +1183,7 @@ where
         };
         tracing::warn!(%error, "retrying lookup reconciliation after a storage failure");
         let deadline = state.clock.instant() + delay;
-        let wait = async {
-            #[cfg(feature = "testkit")]
-            state
-                .analysis
-                .paused_at(crate::logs::analysis::FailPoint::LookupCommitRetry)
-                .await;
-            state.clock.sleep_until(deadline).await;
-        };
+        let wait = state.clock.sleep_until(deadline);
         let wait = async {
             if let Some(slot) = slot {
                 slot.released(wait).await;
@@ -1435,13 +1428,6 @@ async fn process_snapshot(
             .await;
         }
     }
-    #[cfg(feature = "testkit")]
-    if reserved.is_some() {
-        state
-            .analysis
-            .paused_at(crate::logs::analysis::FailPoint::LookupReserved)
-            .await;
-    }
     // A client still on an older generation than the provider's row (a flush or save whose
     // reload is pending) would make a call whose result is never used: wait for the reload.
     let row_gen = retry_commit(state, slot, || {
@@ -1617,11 +1603,6 @@ async fn process_snapshot(
                 }
                 discarded = rec.wrong_generation || rec.unsynced;
                 if rec.unsynced {
-                    #[cfg(feature = "testkit")]
-                    state
-                        .analysis
-                        .paused_at(crate::logs::analysis::FailPoint::LookupDiscarded)
-                        .await;
                     // The row stays due: the dispatcher calls again once the clock is
                     // synchronised (no wall-clock retry time is written).
                     tracing::debug!(

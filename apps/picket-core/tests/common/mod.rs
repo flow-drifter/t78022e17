@@ -261,17 +261,27 @@ pub async fn start_core_at(patch: Option<serde_json::Value>, time: &picket_core:
     .await
 }
 
-/// Holds core.db's writer with a task of its own (once this returns, it holds it) until `go` is
-/// sent, 30 s at most: what is queued behind it waits. Queued when first polled.
+/// Holds core.db's writer ([`hold_db`]).
 pub async fn hold_writer(
     c: &Core,
 ) -> (
     std::sync::mpsc::Sender<()>,
     impl std::future::Future<Output = ()> + use<>,
 ) {
+    hold_db(&c.state.db).await
+}
+
+/// Holds `db`'s writer with a task of its own (once this returns, it holds it) until `go` is
+/// sent, 30 s at most: what is queued behind it waits. Queued when first polled.
+pub async fn hold_db(
+    db: &picket_core::db::Db,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    impl std::future::Future<Output = ()> + use<>,
+) {
     let (busy_tx, busy_rx) = tokio::sync::oneshot::channel::<()>();
     let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let db = c.state.db.clone();
+    let db = db.clone();
     let mut task = Box::pin(async move {
         db.write(move |_| {
             busy_tx.send(()).ok();

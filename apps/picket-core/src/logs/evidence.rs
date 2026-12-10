@@ -954,11 +954,6 @@ pub fn start_backfills(state: &SharedState) {
                 if st.shutdown.is_cancelled() {
                     return;
                 }
-                #[cfg(feature = "testkit")]
-                tokio::select! {
-                    _ = st.shutdown.cancelled() => return,
-                    _ = st.analysis.paused_at(super::analysis::FailPoint::BeforeBackgroundBackfill) => {}
-                }
                 let st2 = st.clone();
                 let job = st.scheduler.light.spawn(Some("evidence_backfill"), async move {
                     backfill_step(&st2, id).await

@@ -1545,15 +1545,14 @@ async fn waterfall_batch_cost() {
             let start = std::time::Instant::now();
             assert_eq!(s.edge.post_raw_logs(bytes).await.status(), 200);
             let elapsed = start.elapsed();
-            s.c.state.logs.drain_deliveries().await.unwrap();
-            let stored = start.elapsed();
-            assert_eq!(
+            common::wait::poll("every delivery stored", || async {
                 s.part::<u64>(
                     at,
-                    "SELECT count(*) FROM events WHERE json_extract(trace_json,'$.delivery.outcome')='sent'"
-                ),
-                1000
-            );
+                    "SELECT count(*) FROM events WHERE json_extract(trace_json,'$.delivery.outcome')='sent'",
+                ) == 1000
+            })
+            .await;
+            let stored = start.elapsed();
             let size: u64 = s.part(
                 at,
                 "SELECT page_count*page_size FROM pragma_page_count, pragma_page_size",

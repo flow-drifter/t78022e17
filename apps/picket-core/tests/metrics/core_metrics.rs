@@ -273,10 +273,17 @@ async fn scan_reports_unavailability_and_recovers_at_the_next_sample() {
     let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
     let analysis = &c.state.analysis;
     let sample = async || {
-        let before = analysis.turns();
         time.advance(std::time::Duration::from_secs(60));
         analysis.set_paused(false);
-        analysis.idle_after(before).await;
+        // A turn counted from here on sees both.
+        let before = analysis.turns();
+        analysis.wake([]);
+        common::wait::poll("a turn of the analysis loop", || async {
+            analysis.turns() > before
+        })
+        .await;
+        // Parked, that turn and its sample are over.
+        common::wait::park_analysis(&c).await;
     };
 
     sample().await;
