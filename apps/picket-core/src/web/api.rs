@@ -466,7 +466,7 @@ pub struct ClientOrder {
 /// What a change without an entity of its own (the clients' order) sets in motion.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ChangeEffects {
-    /// As a configuration write's `Outcome.effects` (UI need A-3): null where core could not
+    /// As a configuration write's `Outcome.effects`: null where core could not
     /// work them out (the change is committed either way).
     pub effects: Option<crate::config::store::Effects>,
 }
@@ -1140,7 +1140,7 @@ pub struct SettingsView {
     /// (when picket-core restarts); a property without it applies at once.
     pub stored: Vec<String>,
     /// `PUT settings`: what the change sets in motion, as a configuration write's
-    /// `Outcome.effects` (UI need A-3). Null on a read, for an empty patch or a LAN CA
+    /// `Outcome.effects`. Null on a read, for an empty patch or a LAN CA
     /// rotation, and where core could not work them out.
     pub effects: Option<crate::config::store::Effects>,
 }

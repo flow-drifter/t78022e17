@@ -3652,7 +3652,7 @@ export interface components {
         /** @description What a change without an entity of its own (the clients' order) sets in motion. */
         ChangeEffects: {
             /**
-             * @description As a configuration write's `Outcome.effects` (UI need A-3): null where core could not
+             * @description As a configuration write's `Outcome.effects`: null where core could not
              *     work them out (the change is committed either way).
              */
             effects?: components["schemas"]["Effects"] | null;
@@ -9606,7 +9606,7 @@ export interface components {
         SettingsView: {
             /**
              * @description `PUT settings`: what the change sets in motion, as a configuration write's
-             *     `Outcome.effects` (UI need A-3). Null on a read, for an empty patch or a LAN CA
+             *     `Outcome.effects`. Null on a read, for an empty patch or a LAN CA
              *     rotation, and where core could not work them out.
              */
             effects?: components["schemas"]["Effects"] | null;

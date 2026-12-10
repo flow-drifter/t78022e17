@@ -2345,7 +2345,7 @@
                 "type": "null"
               }
             ],
-            "description": "As a configuration write's `Outcome.effects` (UI need A-3): null where core could not\nwork them out (the change is committed either way)."
+            "description": "As a configuration write's `Outcome.effects`: null where core could not\nwork them out (the change is committed either way)."
           }
         },
         "type": "object"
@@ -17954,7 +17954,7 @@
                 "type": "null"
               }
             ],
-            "description": "`PUT settings`: what the change sets in motion, as a configuration write's\n`Outcome.effects` (UI need A-3). Null on a read, for an empty patch or a LAN CA\nrotation, and where core could not work them out."
+            "description": "`PUT settings`: what the change sets in motion, as a configuration write's\n`Outcome.effects`. Null on a read, for an empty patch or a LAN CA\nrotation, and where core could not work them out."
           },
           "lanca": {
             "$ref": "#/components/schemas/LancaView",
