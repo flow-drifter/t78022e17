@@ -1244,3 +1244,35 @@ async fn the_watcher_raises_a_condition_alert_with_the_stored_reason() {
     assert_eq!(al.details["detail"]["reason"], "write_error");
     assert!(al.title.contains("writes to the SSD fail"), "{}", al.title);
 }
+
+/// The status the UI reads says where the edge's diagnostics go, why not its SSD and how many
+/// lines were lost, from the last heartbeat (#248); a reason that isn't a short code isn't kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_shows_where_an_edges_diagnostics_go() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let status = || async {
+        let r = common::feeds::ui(&c, reqwest::Method::GET, &format!("/edges/{}/status", a.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        r.json::<Value>().await.unwrap()
+    };
+    assert_eq!(status().await["diag_log"], Value::Null, "no heartbeat yet");
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["diag_log"] = json!({"destination": "journal", "reason": "dir_refused", "lost": 3});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { !status().await["diag_log"].is_null() }).await);
+    assert_eq!(
+        status().await["diag_log"],
+        json!({"destination": "journal", "reason": "dir_refused", "lost": 3})
+    );
+    let mut hb = heartbeat("b1", Timestamp::now(), 2000, 0);
+    hb["diag_log"] = json!({"destination": "journal", "reason": "not \"a\" code", "lost": 4});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { status().await["diag_log"]["lost"] == 4 }).await);
+    assert_eq!(status().await["diag_log"]["reason"], Value::Null);
+}

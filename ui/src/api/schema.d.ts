@@ -4099,6 +4099,32 @@ export interface components {
             /** Format: uint64 */
             window_s: number;
         };
+        /** @description The file the edge's diagnostic lines go to. */
+        DiagDestination: "ssd" | "journal";
+        /**
+         * @description Where the edge's diagnostic lines go (heartbeat `diag_log`, #248): its own, and those
+         *     picket-edge-helper and picket-edge-update relay to it.
+         */
+        DiagLog: {
+            /** @default journal */
+            destination?: components["schemas"]["DiagDestination"];
+            /**
+             * Format: uint64
+             * @description Lines lost since the edge started: the journal (stderr) refused them too, after the SSD
+             *     did or while lines go there.
+             * @default 0
+             */
+            lost?: number;
+            /**
+             * @description Why not the SSD, set exactly when `destination` is `journal`: `not_configured` (no
+             *     `ssd_dir`), `not_routed` (the service runs on a terminal, which keeps its lines),
+             *     `not_checked` (the SSD hasn't been checked since start), an `ssd_unavailable` reason
+             *     (`unmounted`, `stale_mount`, `no_marker`, `foreign`, `not_writable`, `low_space`) or a
+             *     `diag_off_ssd` reason (`dir_refused`, `floor`, `write_error`, `backlog`).
+             * @default null
+             */
+            reason?: string | null;
+        };
         /** @description `GET feed-providers/{id}/discoveries`. */
         Discoveries: {
             /** @description In feed id order. */
@@ -4547,6 +4573,11 @@ export interface components {
              *     it started; it doesn't move while a newer config is held back.
              */
             config_revision?: number | null;
+            /**
+             * @description Where the edge's diagnostic lines go, why not its SSD, and how many were lost, as its
+             *     last heartbeat says (#248); null before one that says.
+             */
+            diag_log?: components["schemas"]["DiagLog"] | null;
             edge: string;
             events: components["schemas"]["EventView"][];
             /** @description What the edge last reported it keeps (api.md §3 `have`). */

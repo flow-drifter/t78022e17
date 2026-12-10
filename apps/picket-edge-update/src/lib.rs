@@ -100,7 +100,80 @@ fn release_version() -> &'static str {
     VERSION
 }
 
-/// One line to the journal (stderr under systemd).
+/// Whether [`log`] relays to the edge ([`relay_logs`]).
+static RELAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on, [`log`] and panics go to the edge's diagnostics relay (#248,
+/// `picket_api::diag_relay`), which writes them to the SSD while it passes, else to the journal;
+/// a line the relay doesn't take goes to stderr. Only the update the service runs relays: the
+/// other commands' callers read their stderr. Not when stderr is a terminal (a manual run).
+pub fn relay_logs() {
+    use std::io::IsTerminal as _;
+    if std::io::stderr().is_terminal() {
+        return;
+    }
+    RELAY.store(true, std::sync::atomic::Ordering::Relaxed);
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let mut text = format!(
+            "picket-edge-update: thread '{}' {info}",
+            thread.name().unwrap_or("<unnamed>")
+        );
+        let bt = std::backtrace::Backtrace::capture();
+        if bt.status() == std::backtrace::BacktraceStatus::Captured {
+            text.push_str(&format!("\nstack backtrace:\n{bt}"));
+        }
+        emit(&text);
+    }));
+}
+
+/// One line to the journal (stderr under systemd), or to the edge's relay ([`relay_logs`]).
 pub fn log(msg: &str) {
-    eprintln!("picket-edge-update: {msg}");
+    emit(&format!("picket-edge-update: {msg}"));
+}
+
+fn emit(line: &str) {
+    let mut line = line.to_owned();
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    if RELAY.load(std::sync::atomic::Ordering::Relaxed)
+        && relay(std::path::Path::new(api::DIAG_SOCKET), line.as_bytes())
+    {
+        return;
+    }
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "nowhere left to report a failed stderr write; a panic here would abort"
+    )]
+    let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
+}
+
+/// Sends `line` (cut to the relay's limit) as one datagram to `socket`, never waiting on the
+/// edge.
+fn relay(socket: &std::path::Path, line: &[u8]) -> bool {
+    let cut = line.get(..api::MAX_DIAG_DATAGRAM).unwrap_or(line);
+    std::os::unix::net::UnixDatagram::unbound().is_ok_and(|s| {
+        s.set_nonblocking(true).is_ok() && s.send_to(cut, socket).is_ok_and(|n| n == cut.len())
+    })
+}
+
+#[cfg(test)]
+mod relay_tests {
+    #[test]
+    fn relays_one_datagram_or_reports_it_wasnt_taken() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("diag.sock");
+        assert!(!super::relay(&path, b"x\n"), "no edge: stderr");
+        let rx = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        assert!(super::relay(&path, b"picket-edge-update: one\n"));
+        let mut buf = vec![0u8; super::api::MAX_DIAG_DATAGRAM + 1];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"picket-edge-update: one\n");
+        assert!(super::relay(
+            &path,
+            &vec![b'x'; super::api::MAX_DIAG_DATAGRAM + 1]
+        ));
+        assert_eq!(rx.recv(&mut buf).unwrap(), super::api::MAX_DIAG_DATAGRAM);
+    }
 }

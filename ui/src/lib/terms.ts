@@ -408,6 +408,23 @@ export const SECRETS_UNAVAILABLE_REASON: Terms = {
   fetch: { label: "What core sent cannot be fetched", help: "The edge tries again on its next check." },
 };
 
+/** Why an edge's diagnostics go to the system journal instead of its SSD (`EdgeStatusView.diag_log.reason`). */
+export const DIAG_LOG_REASON: Terms = {
+  not_configured: { label: "no SSD is configured" },
+  not_routed: { label: "the edge runs in a terminal, which keeps them" },
+  not_checked: { label: "the SSD has not been checked since the edge started" },
+  unmounted: { label: "the SSD is not mounted" },
+  stale_mount: { label: "the SSD's mount is stale" },
+  no_marker: { label: "the SSD has no Picket marker" },
+  foreign: { label: "the SSD belongs to another Picket installation" },
+  not_writable: { label: "the SSD cannot be written" },
+  low_space: { label: "the SSD is low on space" },
+  dir_refused: { label: "the logs directory's owner or permissions are refused" },
+  floor: { label: "the SSD is down to its free-space floor" },
+  write_error: { label: "writes to the SSD fail" },
+  backlog: { label: "lines come faster than the SSD takes them" },
+};
+
 /** Something an edge reported happening (`EdgeStatusView.events[].kind`). */
 export const EDGE_EVENT: Terms = {
   activated: { label: "Applied a version", help: "The edge started using a configuration, bundle or lookup data version." },

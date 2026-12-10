@@ -34,6 +34,8 @@ object = { version = "=0.41.0", default-features = false, features = ["read", "s
 # the DoH path rule's test: `url` (core's client) and `http` (the edge's) read an accepted path alike
 url.workspace = true
 http.workspace = true
+# the diagnostics relay's test socket
+tempfile.workspace = true
 
 [features]
 package-ci = ["dep:object"]

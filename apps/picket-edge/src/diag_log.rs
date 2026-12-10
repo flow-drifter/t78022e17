@@ -24,14 +24,17 @@
 //!   may come from a wrong clock. The first synchronised prune dates every rotated file from
 //!   then and only then removes the flag, so a restart or a failure in between keeps it. Files are pruned at rotation and at the first write of each run.
 //! - Only the service routes here ([`route_to`]), and not when stderr is a terminal (an interactive
-//!   run keeps its lines there). Other subcommands, the helper and the updater use stderr.
+//!   run keeps its lines there). Other subcommands use stderr. While it routes, the service also
+//!   takes the lines picket-edge-helper and picket-edge-update relay to it
+//!   ([`crate::diag_relay`]), and its panics ([`install_panic_hook`]): all follow the same rule.
+//! - A line whose stderr write fails too is lost: [`lost`] counts them for the heartbeat.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, IsTerminal as _, Write};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -150,6 +153,19 @@ static GLOBAL: OnceLock<Option<Global>> = OnceLock::new();
 static ADMIT: RwLock<bool> = RwLock::new(false);
 /// The full queue sent a line to stderr since [`take_overflowed`] last looked.
 static OVERFLOWED: AtomicBool = AtomicBool::new(false);
+/// Lines lost since start: stderr refused them too ([`lost`]).
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Lines lost since start: their stderr write failed (after the SSD refused them, or while
+/// lines go to stderr).
+pub fn lost() -> u64 {
+    LOST.load(Ordering::Relaxed)
+}
+
+/// Whether the service's lines go through the writer thread now ([`route_to`], until [`flush`]).
+pub fn routed() -> bool {
+    *ADMIT.read().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// `diag_off_ssd`'s reason while the full queue sends lines to stderr (the writer can't keep up,
 /// e.g. a stalled SSD write). Read by [`crate::storage::Storage`]'s periodic check, not the
@@ -183,6 +199,13 @@ pub fn flush(timeout: Duration) {
     if !std::mem::replace(&mut *ADMIT.write().unwrap_or_else(PoisonError::into_inner), false) {
         return;
     }
+    if !barrier(g, timeout) {
+        to_stderr(INCOMPLETE);
+    }
+}
+
+/// Waits up to `timeout` for the writer to take every line queued before this call.
+fn barrier(g: &Global, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     let (tx, rx) = mpsc::channel();
     // A full queue is waited on within the budget: the lines in it are still to be written.
@@ -194,18 +217,37 @@ pub fn flush(timeout: Duration) {
                 msg = m;
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
-                to_stderr(INCOMPLETE);
-                return;
-            }
+            Err(_) => return false,
         }
     }
-    if rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .is_err()
-    {
-        to_stderr(INCOMPLETE);
-    }
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
+}
+
+/// The writer thread's name: a panic there can't wait for itself.
+const WRITER: &str = "diag-log";
+
+/// Sends the service's panics where its lines go ([`route_to`]) rather than straight to stderr,
+/// waiting up to a second for the writer to take one (the panic may end the process). Before
+/// routing, after [`flush`] and on the writer thread itself, the hook in place before runs.
+pub fn install_panic_hook() {
+    let earlier = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let on_writer = std::thread::current().name() == Some(WRITER);
+        match GLOBAL.get() {
+            Some(Some(g)) if routed() && !on_writer => {
+                let text = picket_api::diag_relay::panic_text(info);
+                dispatch(format!("picket-edge: {text}").into_bytes());
+                barrier(g, Duration::from_secs(1));
+            }
+            _ => earlier(info),
+        }
+    }));
+}
+
+/// A line picket-edge-helper or picket-edge-update relayed ([`crate::diag_relay`]).
+pub(crate) fn relayed(line: Vec<u8>) {
+    dispatch(line);
 }
 
 /// Said at exit when queued lines may not have reached the SSD in time.
@@ -216,7 +258,7 @@ fn start() -> Option<Global> {
     let router = Arc::new(Router::new(FileLog::new(Limits::default())));
     let r = Arc::clone(&router);
     std::thread::Builder::new()
-        .name("diag-log".into())
+        .name(WRITER.into())
         .spawn(move || r.run(&rx))
         .ok()?;
     Some(Global { tx, router })
@@ -245,11 +287,7 @@ fn dispatch(line: Vec<u8>) {
 }
 
 fn to_stderr(line: &[u8]) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "nowhere left to report a failed stderr write"
-    )]
-    let _ = io::stderr().lock().write_all(line);
+    to(&mut io::stderr().lock(), line);
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -347,12 +385,11 @@ impl Router {
     }
 }
 
+/// Writes `line` to the fallback, counting it lost if that fails too.
 fn to(fallback: &mut dyn Write, line: &[u8]) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "nowhere left to report a failed fallback write"
-    )]
-    let _ = fallback.write_all(line);
+    if fallback.write_all(line).is_err() {
+        LOST.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// `(available, floor)` bytes for the filesystem holding a path.
@@ -1096,6 +1133,31 @@ mod tests {
         let own = i64::try_from(own_bytes(&d.path().join("logs"))).unwrap();
         assert!(own > 0);
         assert_eq!(*lock(&ok.delta), own);
+    }
+
+    #[test]
+    fn counts_lines_the_fallback_refuses_too() {
+        struct Refusing;
+        impl Write for Refusing {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let router = Router::new(log_with(small()));
+        let before = lost();
+        // No target: the fallback refuses it.
+        router.write_line(b"one\n", &mut Refusing);
+        assert!(lost() > before);
+        // A line that reaches the file isn't lost, whatever the fallback.
+        let ok = fake(Some(d.path().join("logs")));
+        router.set_target(Arc::downgrade(&ok) as Weak<dyn Target>);
+        let mid = lost();
+        router.write_line(b"two\n", &mut Refusing);
+        assert_eq!(lost(), mid);
     }
 
     #[test]

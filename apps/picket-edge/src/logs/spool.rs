@@ -10,7 +10,7 @@
 //! - Segment numbers grow across both locations and across runs: the next free number is
 //!   reserved in `<data_dir>/spool/next-segment` (on the eMMC, there whether or not the SSD is),
 //!   so a segment a run writes to `data_dir` before the drive is mounted still sorts after the
-//!   drive's older backlog. Draining merges the two classes' oldest segments by record order
+//!   drive's older backlog (an accepted eMMC write, docs/edge-storage.md). Draining merges the two classes' oldest segments by record order
 //!   (`seq` within a run, segment number across runs), so delivery keeps the order records were
 //!   made in.
 //! - A class's records run in segment-number order, whichever location each segment is in: a

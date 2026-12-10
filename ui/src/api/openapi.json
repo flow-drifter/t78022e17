@@ -3427,6 +3427,46 @@
         ],
         "type": "object"
       },
+      "DiagDestination": {
+        "description": "The file the edge's diagnostic lines go to.",
+        "oneOf": [
+          {
+            "const": "ssd",
+            "description": "`<ssd_dir>/logs/edge.log`.",
+            "type": "string"
+          },
+          {
+            "const": "journal",
+            "description": "stderr: the system journal (on UniFi, the eMMC).",
+            "type": "string"
+          }
+        ]
+      },
+      "DiagLog": {
+        "description": "Where the edge's diagnostic lines go (heartbeat `diag_log`, #248): its own, and those\npicket-edge-helper and picket-edge-update relay to it.",
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/DiagDestination",
+            "default": "journal"
+          },
+          "lost": {
+            "default": 0,
+            "description": "Lines lost since the edge started: the journal (stderr) refused them too, after the SSD\ndid or while lines go there.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "default": null,
+            "description": "Why not the SSD, set exactly when `destination` is `journal`: `not_configured` (no\n`ssd_dir`), `not_routed` (the service runs on a terminal, which keeps its lines),\n`not_checked` (the SSD hasn't been checked since start), an `ssd_unavailable` reason\n(`unmounted`, `stale_mount`, `no_marker`, `foreign`, `not_writable`, `low_space`) or a\n`diag_off_ssd` reason (`dir_refused`, `floor`, `write_error`, `backlog`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Discoveries": {
         "description": "`GET feed-providers/{id}/discoveries`.",
         "properties": {
@@ -4362,6 +4402,17 @@
               "integer",
               "null"
             ]
+          },
+          "diag_log": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DiagLog"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the edge's diagnostic lines go, why not its SSD, and how many were lost, as its\nlast heartbeat says (#248); null before one that says."
           },
           "edge": {
             "type": "string"

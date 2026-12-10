@@ -20,6 +20,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The update the service runs sends its lines where the edge sends its own (#248).
+    if matches!(cli::parse(&args), Ok(cli::Command::Update { .. })) {
+        picket_edge_update::relay_logs();
+    }
     // `install` copies the three binaries next to this one.
     let exe_dir = std::env::current_exe()
         .ok()

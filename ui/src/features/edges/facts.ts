@@ -1,5 +1,5 @@
 import type { EdgeStatusView, EdgeView, LookupProviderDef, ProfileDef } from "@/api/types";
-import { EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, term } from "@/lib/terms";
+import { DIAG_LOG_REASON, EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, label, term } from "@/lib/terms";
 
 // What an edge's status says, as the pages word it. Pure, so the wording is tested by itself.
 
@@ -55,6 +55,20 @@ export function conditionWords(c: Condition): { title: string; effect: string } 
 /** Conditions that stop part of the edge's work rather than degrade it. */
 const CRITICAL = new Set(["upstream_down", "listener_failed", "redirect_missing", "helper_disabled", "fw_catch_all", "fw_layout_unknown"]);
 export const conditionTone = (kind: string): "critical" | "attention" => (CRITICAL.has(kind) ? "critical" : "attention");
+
+/**
+ * Where an edge's diagnostics go (#248), in words: on its SSD, or in the system journal (on UniFi,
+ * the gateway's own storage) and why; and lines lost when the journal refused them too.
+ */
+export function diagLogWords(d: EdgeStatusView["diag_log"]): { tone: "ok" | "neutral" | "attention"; text: string } | null {
+  if (!d) return null;
+  const where = d.destination === "ssd" ? "On its SSD" : `In the system journal${d.reason ? `: ${label(DIAG_LOG_REASON, d.reason)}` : ""}`;
+  const lost = d.lost ?? 0;
+  const loss = lost > 0 ? ` · ${lost} ${lost === 1 ? "line" : "lines"} lost since it started (the journal refused them too)` : "";
+  // An edge without an SSD keeps its diagnostics in the journal by design: nothing to attend to.
+  const tone = lost > 0 ? "attention" : d.destination === "ssd" ? "ok" : d.reason === "not_configured" ? "neutral" : "attention";
+  return { tone, text: `${where}${loss}` };
+}
 
 /** How an edge is connected, in words: never just a colour. */
 export function connectionWords(online: boolean | null | undefined, lastSeen: string | null | undefined): { tone: "ok" | "critical" | "attention"; word: string } {

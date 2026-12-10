@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use tokio::sync::{Notify, watch};
 
-use picket_api::session::{Disk, DiskUse, SsdParts, condition_kind};
+use picket_api::session::{DiagDestination, DiagLog, Disk, DiskUse, SsdParts, condition_kind};
 
 use crate::clock::Clock;
 use crate::conditions::Conditions;
@@ -743,6 +743,38 @@ impl Storage {
         }
     }
 
+    /// The heartbeat's `diag_log`: where the service's diagnostic lines go now, and why not the
+    /// SSD.
+    pub fn diag_log(&self) -> DiagLog {
+        self.diag_log_with(crate::diag_log::routed())
+    }
+
+    /// [`Self::diag_log`], `routed` saying whether the writer thread takes the lines.
+    fn diag_log_with(&self, routed: bool) -> DiagLog {
+        let reason = match self.ssd_state() {
+            SsdState::NotConfigured => Some("not_configured"),
+            _ if !routed => Some("not_routed"),
+            SsdState::Unknown => Some("not_checked"),
+            SsdState::Failing(f) => Some(f.as_str()),
+            SsdState::Passing => {
+                let failure = *self.diag_failure.lock().unwrap_or_else(|p| p.into_inner());
+                failure.or_else(|| {
+                    self.diag_backlog
+                        .load(Relaxed)
+                        .then_some(crate::diag_log::BACKLOG)
+                })
+            }
+        };
+        DiagLog {
+            destination: match reason {
+                None => DiagDestination::Ssd,
+                Some(_) => DiagDestination::Journal,
+            },
+            reason: reason.map(str::to_owned),
+            lost: crate::diag_log::lost(),
+        }
+    }
+
     /// Publishes a check result: the condition, the state, and what follows a change.
     fn apply(&self, st: SsdState) {
         let prev = self.ssd_state();
@@ -1384,6 +1416,51 @@ mod tests {
         });
         s.check_now();
         assert_eq!(reason(&conds), None);
+    }
+
+    #[test]
+    fn reports_where_diagnostics_go_and_why_not_the_ssd() {
+        use crate::diag_log::Target as _;
+        let d = tempfile::tempdir().unwrap();
+        let (p, _rx) = LogProducer::new("b".into(), Arc::default());
+        let storage = |ssd: Option<PathBuf>| {
+            Storage::new(
+                HostPlatform::Unifi,
+                DataLayout::new(d.path().join("var")),
+                ssd,
+                MountTables {
+                    host: d.path().join("none"),
+                    own: d.path().join("none"),
+                },
+                Conditions::new(p.clone()),
+                Clock::fixed(true),
+            )
+        };
+        let why = |s: &Storage, routed: bool| {
+            let r = s.diag_log_with(routed);
+            assert_eq!(r.destination == DiagDestination::Ssd, r.reason.is_none(), "{r:?}");
+            r.reason
+        };
+        assert_eq!(why(&storage(None), true).as_deref(), Some("not_configured"));
+        let s = storage(Some(d.path().join("volume1/.picket")));
+        assert_eq!(why(&s, true).as_deref(), Some("not_checked"));
+        assert_eq!(why(&s, false).as_deref(), Some("not_routed"));
+        let set = |check: SsdCheckFn| {
+            s.tune(&StorageTuning {
+                ssd_check: Some(check),
+                ..StorageTuning::default()
+            });
+            s.check_now();
+        };
+        set(Arc::new(|| Err(SsdFailure::Unmounted)));
+        assert_eq!(why(&s, true).as_deref(), Some("unmounted"));
+        set(Arc::new(|| Ok(())));
+        assert_eq!(why(&s, true), None);
+        s.off_ssd(Some("dir_refused"));
+        assert_eq!(why(&s, true).as_deref(), Some("dir_refused"));
+        s.off_ssd(None);
+        s.diag_backlog.store(true, Relaxed);
+        assert_eq!(why(&s, true).as_deref(), Some(crate::diag_log::BACKLOG));
     }
 
     #[tokio::test]

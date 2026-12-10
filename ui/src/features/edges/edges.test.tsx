@@ -14,7 +14,7 @@ import { edgeView } from "@/test/local-core";
 import { CONFIG, EDGE, EDGE_B, EDGE_ID, LISTENER, STATUS, edgeStatus, networkCore, page, releaseState } from "@/features/network/testing";
 import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
-import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, eventWords, overlayDefault, verdictTotal } from "./facts";
+import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, diagLogWords, eventWords, overlayDefault, verdictTotal } from "./facts";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "./search";
 import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallLists, withoutUnchangedUnifi } from "./settings";
 import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
@@ -69,6 +69,16 @@ describe("what an edge's status says, in words", () => {
     expect(connectionWords(true, "2026-11-23T10:00:00Z")).toEqual({ tone: "ok", word: "Online" });
     expect(connectionWords(false, "2026-11-23T10:00:00Z")).toEqual({ tone: "critical", word: "Offline" });
     expect(connectionWords(false, null)).toEqual({ tone: "attention", word: "Never connected" });
+  });
+
+  it("says where the edge's diagnostics go, why not its SSD, and what was lost", () => {
+    expect(diagLogWords(null)).toBeNull();
+    expect(diagLogWords({ destination: "ssd", reason: null, lost: 0 })).toEqual({ tone: "ok", text: "On its SSD" });
+    expect(diagLogWords({ destination: "journal", reason: "not_configured", lost: 0 })!.tone).toBe("neutral");
+    expect(diagLogWords({ destination: "journal", reason: "not_configured", lost: 2 })!.tone).toBe("attention");
+    expect(diagLogWords({ destination: "journal", reason: "dir_refused", lost: 0 })).toEqual({ tone: "attention", text: "In the system journal: the logs directory's owner or permissions are refused" });
+    expect(diagLogWords({ destination: "journal", reason: "some_new_code", lost: 1 })!.text).toBe("In the system journal: some new code · 1 line lost since it started (the journal refused them too)");
+    expect(diagLogWords({ destination: "ssd", reason: null, lost: 3 })).toEqual({ tone: "attention", text: "On its SSD · 3 lines lost since it started (the journal refused them too)" });
   });
 
   it("says each kind of event as a sentence", () => {

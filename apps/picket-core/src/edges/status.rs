@@ -1828,6 +1828,9 @@ pub struct EdgeStatusView {
     pub hello: Option<HelloInfo>,
     /// The last heartbeat as received (api.md §3).
     pub heartbeat: Option<Value>,
+    /// Where the edge's diagnostic lines go, why not its SSD, and how many were lost, as its
+    /// last heartbeat says (#248); null before one that says.
+    pub diag_log: Option<picket_api::session::DiagLog>,
     pub conditions: Vec<Value>,
     /// The config core serves the edge now (its id: what the edge reports running).
     pub config: Option<String>,
@@ -2015,6 +2018,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .heartbeat
             .as_ref()
             .and_then(|h| serde_json::to_value(&**h).ok()),
+        diag_log: live.heartbeat.as_ref().and_then(|h| h.diag_log.clone()),
         conditions: live
             .conditions
             .iter()

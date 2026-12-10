@@ -33,7 +33,7 @@ import { CopyValue } from "@/features/network/copy";
 import { useReadAgainWhenSilent } from "@/features/network/freshness";
 import { InterfaceInventory } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, ratioPercent, spoolAge, swapBackingLabel } from "./charts";
-import { conditionTone, conditionWords, conditionsOf, connectionWords, eventWords, pendingRequest, releaseNextWords, releaseOf } from "./facts";
+import { conditionTone, conditionWords, conditionsOf, connectionWords, diagLogWords, eventWords, pendingRequest, releaseNextWords, releaseOf } from "./facts";
 import { edgeFollowKey, type EdgeTab } from "./search";
 import { EdgeSettings } from "./settings";
 
@@ -239,6 +239,7 @@ function Overview({ edge, status: s, listeners }: Readonly<{ edge: EdgeView; sta
   const releaseNext = releaseNextWords(release);
   const c = connectionWords(s.online, s.last_seen);
   const versions = edgeVersions(s);
+  const diag = diagLogWords(s.diag_log);
   return (
     <div className="space-y-4">
       <div className="grid gap-4 lg:grid-cols-2">
@@ -311,6 +312,7 @@ function Overview({ edge, status: s, listeners }: Readonly<{ edge: EdgeView; sta
                   ] as [React.ReactNode, React.ReactNode][])
                 : []),
               ["Memory", s.hello?.mem_total ? formatBytes(s.hello.mem_total) : "Not reported"],
+              ["Diagnostics", diag ? <StatusText tone={diag.tone}>{diag.text}</StatusText> : "Not reported"],
             ]}
           />
         </Panel>

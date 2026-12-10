@@ -3,12 +3,13 @@
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::{RecursiveMode, Watcher};
+use picket_api::diag_relay::{self, Relay};
 use picket_api::helper::DEFAULT_SOCKET;
 use picket_edge_helper::backend::RealBackend;
 use picket_edge_helper::engine::{self, Cmd, Engine};
@@ -73,17 +74,87 @@ enum Command {
     },
 }
 
+/// Where `run`'s diagnostic lines go when stderr isn't a terminal: the edge's relay socket, else
+/// stderr (picket_api::diag_relay). Unset for `disable` and `enable`, whose callers read their
+/// stderr, and for a run on a terminal.
+static RELAY: OnceLock<Relay> = OnceLock::new();
+
+/// Whether `cmd` relays its diagnostics: only the service does.
+fn relays(cmd: &Command) -> bool {
+    matches!(cmd, Command::Run { .. })
+}
+
+/// One relayed line: the helper's name, one space, then the event as `tracing` formatted it
+/// (whose level is right-aligned, so `INFO` but not `ERROR` starts with a space).
+fn relay_line(event: &[u8]) -> Vec<u8> {
+    let mut line = b"picket-edge-helper: ".to_vec();
+    line.extend_from_slice(event.trim_ascii_start());
+    line
+}
+
+/// The `tracing` writer: each event is formatted into one buffer, written when dropped.
+#[derive(Clone, Copy)]
+struct RelayWriter;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RelayWriter {
+    type Writer = RelayLine;
+
+    fn make_writer(&'a self) -> RelayLine {
+        RelayLine(Vec::new())
+    }
+}
+
+/// One event's text.
+struct RelayLine(Vec<u8>);
+
+impl std::io::Write for RelayLine {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for RelayLine {
+    fn drop(&mut self) {
+        if let Some(relay) = RELAY.get() {
+            relay.send(&relay_line(&self.0));
+            return;
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "nowhere left to report a failed stderr write"
+        )]
+        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), &self.0);
+    }
+}
+
 fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if relays(&cli.cmd) {
+        let relay = Relay::new(diag_relay::DEFAULT_SOCKET);
+        if relay.relays() {
+            RELAY.get_or_init(|| relay);
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .without_time() // journald stamps each line
+        .with_writer(RelayWriter)
+        .with_ansi(RELAY.get().is_none() && std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .without_time() // journald or the edge stamps each line
         .init();
-    let cli = Cli::parse();
+    if let Some(relay) = RELAY.get() {
+        // Panics go the same way, not straight to stderr.
+        std::panic::set_hook(Box::new(move |info| {
+            relay.send(format!("picket-edge-helper: {}", diag_relay::panic_text(info)).as_bytes());
+        }));
+    }
     let res = match cli.cmd {
         Command::Run {
             state_dir,
@@ -98,7 +169,10 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("picket-edge-helper: {e:#}");
+            match RELAY.get() {
+                Some(relay) => relay.send(format!("picket-edge-helper: {e:#}\n").as_bytes()),
+                None => eprintln!("picket-edge-helper: {e:#}"),
+            }
             ExitCode::FAILURE
         }
     }
@@ -316,6 +390,20 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_service_relays_its_diagnostics() {
+        let cmd = |args: &[&str]| Cli::try_parse_from(args).unwrap().cmd;
+        assert!(relays(&cmd(&["picket-edge-helper", "run", "--state-dir", "/x"])));
+        assert!(!relays(&cmd(&["picket-edge-helper", "disable"])));
+        assert!(!relays(&cmd(&["picket-edge-helper", "enable"])));
+    }
+
+    #[test]
+    fn a_relayed_line_has_one_space_before_any_level() {
+        assert_eq!(relay_line(b" INFO a: b\n"), b"picket-edge-helper: INFO a: b\n");
+        assert_eq!(relay_line(b"ERROR a: b\n"), b"picket-edge-helper: ERROR a: b\n");
+    }
 
     #[test]
     fn version_flag_uses_release_version() {

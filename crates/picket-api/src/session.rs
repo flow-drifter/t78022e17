@@ -349,6 +349,38 @@ pub struct Heartbeat {
     /// The host the edge runs on (UI need A-15); left out by an edge that doesn't report it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<HostInfo>,
+    /// Where the edge's diagnostic lines go now, and how many were lost (#248); left out by an
+    /// edge that doesn't report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diag_log: Option<DiagLog>,
+}
+
+/// Where the edge's diagnostic lines go (heartbeat `diag_log`, #248): its own, and those
+/// picket-edge-helper and picket-edge-update relay to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct DiagLog {
+    pub destination: DiagDestination,
+    /// Why not the SSD, set exactly when `destination` is `journal`: `not_configured` (no
+    /// `ssd_dir`), `not_routed` (the service runs on a terminal, which keeps its lines),
+    /// `not_checked` (the SSD hasn't been checked since start), an `ssd_unavailable` reason
+    /// (`unmounted`, `stale_mount`, `no_marker`, `foreign`, `not_writable`, `low_space`) or a
+    /// `diag_off_ssd` reason (`dir_refused`, `floor`, `write_error`, `backlog`).
+    pub reason: Option<String>,
+    /// Lines lost since the edge started: the journal (stderr) refused them too, after the SSD
+    /// did or while lines go there.
+    pub lost: u64,
+}
+
+/// The file the edge's diagnostic lines go to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagDestination {
+    /// `<ssd_dir>/logs/edge.log`.
+    Ssd,
+    /// stderr: the system journal (on UniFi, the eMMC).
+    #[default]
+    Journal,
 }
 
 /// The host a process runs on ([`crate::host`]): each value left out when it can't be read,

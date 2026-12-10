@@ -31,6 +31,7 @@ pub mod core_client;
 pub mod desired;
 pub mod diag;
 pub mod diag_log;
+pub mod diag_relay;
 pub mod dns;
 pub mod edge;
 pub mod firewall;
