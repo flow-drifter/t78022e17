@@ -27190,7 +27190,7 @@
               },
               "text/plain": {
                 "schema": {
-                  "description": "The feed's entries as a file in its format, with picket-first-seen comment lines (feeds.md §4).",
+                  "description": "The feed's entries as a file in its format, with picket-first-seen comment lines.",
                   "type": "string"
                 }
               }

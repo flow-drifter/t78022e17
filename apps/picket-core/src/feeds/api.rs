@@ -1550,7 +1550,7 @@ fn feed_export_schema(c: &mut Components) -> Value {
 fn file_export_schema(_: &mut Components) -> Value {
     serde_json::json!({
         "type": "string",
-        "description": "The feed's entries as a file in its format, with picket-first-seen comment lines (feeds.md §4)."
+        "description": "The feed's entries as a file in its format, with picket-first-seen comment lines."
     })
 }
 
