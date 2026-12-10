@@ -418,21 +418,24 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
   const edges = edgeList.data ?? [];
   const bind = bindOf(v);
   const others = listeners.data ?? [];
-  const draft = { id: saved?.id ?? v.id, bind, edges: v.edges, interfaces: v.interfaces };
+  const draft = { bind, edges: v.edges, interfaces: v.interfaces };
   // Core checks the draft on its edges once the address, the interfaces and the edges have
-  // stood for a moment: not once per keystroke.
-  const wanted = JSON.stringify({ bind, interfaces: v.interfaces, edges: [...v.edges].sort() });
+  // stood for a moment: not once per keystroke. The edited listener's id keeps core from finding
+  // it in its own way; a new one has none saved.
+  const wanted = JSON.stringify({ id: saved?.id ?? "", bind, interfaces: v.interfaces, edges: [...v.edges].sort((a, b) => a.localeCompare(b)) });
   const askedText = useSettled(wanted, 300);
   const asked = React.useMemo(() => {
     const raw: unknown = JSON.parse(askedText);
     const o = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
     return {
+      id: typeof o.id === "string" ? o.id : "",
       bind: typeof o.bind === "string" ? o.bind : "",
       interfaces: Array.isArray(o.interfaces) ? o.interfaces.filter((x): x is string => typeof x === "string") : [],
       edges: Array.isArray(o.edges) ? o.edges.filter((x): x is string => typeof x === "string") : [],
     };
   }, [askedText]);
-  const fits = useListenerCheck(asked, asked.edges.length > 0);
+  // Not asked while a save runs: core would find the listener just created in its own draft's way.
+  const fits = useListenerCheck(asked, asked.edges.length > 0 && !form.submitting);
   const settled = askedText === wanted;
   const coreFit = (edge: string): CoreFit => {
     // A failed check keeps saying so while it is read again: the status region is not re-announced each time.

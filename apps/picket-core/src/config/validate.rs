@@ -1113,7 +1113,7 @@ fn listener_rules(m: &Model, o: &mut Out) {
         .filter_map(|a| a.parse().ok())
         .map(crate::net::canonical_ip)
         .collect();
-    let mut binds: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    let mut binds: BTreeMap<(&str, SocketAddr), &str> = BTreeMap::new();
     for (id, l) in &m.listeners {
         check_id(o, e, id);
         check_name(o, e, id, &l.name);
@@ -1302,21 +1302,37 @@ fn listener_rules(m: &Model, o: &mut Out) {
         for edge in &l.edges {
             if !m.edges.contains_key(edge) {
                 o.err(e, id, Some("edges"), "unknown_edge", format!("no edge {edge:?}"));
-            } else if let Some(other) = binds.insert((edge.as_str(), l.bind.as_str()), id.as_str())
+            } else if let Some(addr) = l.bind_addr()
+                && let Some(other) = binds.insert((edge.as_str(), addr), id.as_str())
                 && proto_overlap(m.listeners.get(other).map(|x| x.proto), l.proto)
             {
+                let bound = m.listeners.get(other).map_or(&l.bind, |x| &x.bind);
+                let same = if *bound == l.bind {
+                    String::new()
+                } else {
+                    format!(" (the same address as {})", l.bind)
+                };
                 o.err(
                     e,
                     id,
                     Some("bind"),
                     "bind_conflict",
-                    format!("listener {other:?} already binds {} on edge {edge:?}", l.bind),
+                    format!("listener {other:?} already binds {bound}{same} on edge {edge:?}"),
                 );
             }
         }
     }
     // A bind missing from an edge's reported `allowed_binds` is flagged from the edges' last
     // hellos ([`allowed_binds`], with the configuration issues).
+}
+
+/// The listener other than `draft` (by id) that already binds `draft`'s address on `edge`: what
+/// saving `draft` there would be refused for (`bind_conflict`).
+pub fn bind_conflict<'a>(m: &'a Model, draft: &ListenerDef, edge: &str) -> Option<&'a ListenerDef> {
+    let addr = draft.bind_addr()?;
+    m.listeners
+        .values()
+        .find(|l| l.id != draft.id && l.bind_addr() == Some(addr) && l.edges.iter().any(|e| e == edge))
 }
 
 /// Listeners whose bind an assigned edge's reported `allowed_binds` doesn't hold (core.md §4:

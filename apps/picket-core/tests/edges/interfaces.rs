@@ -373,3 +373,52 @@ async fn a_listener_draft_is_checked_against_each_edge() {
         json!([{"code": "interface_missing", "detail": "br7"}])
     );
 }
+
+/// The check names the listener that already binds the draft's address on an edge, as a save of
+/// the draft is refused for, however either is spelled; never the draft's own saved listener.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_draft_is_checked_against_the_other_listeners_of_each_edge() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let b = FakeEdge::registered(&c, "edge-b").await;
+    let saved = [
+        ("any", "[::]:53", "[0:0:0:0:0:0:0:0]:53"),
+        ("any4", "0.0.0.0:54", "[::ffff:0.0.0.0]:54"),
+        ("ula", "[fd00::1]:55", "[fd00:0::1]:55"),
+    ];
+    for (id, bind, _) in saved {
+        c.state
+            .config
+            .apply(
+                picket_core::config::model::EntityKind::Listener,
+                picket_core::config::Op::Create(json!({"id": id, "name": id, "proto": "dns",
+                    "bind": bind, "interfaces": ["br0"], "edges": [a.id]})),
+                picket_core::config::Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    for (id, bind, other) in saved {
+        for spelling in [bind, other] {
+            // A new listener (no id yet), on the edge that has one there and on one that doesn't.
+            let v = validate(&c, json!({"bind": spelling, "edges": [a.id, b.id]})).await;
+            for e in v["edges"].as_array().unwrap() {
+                let taken = e["edge"] == a.id.as_str();
+                let problems = if taken {
+                    json!([{"code": "bind_conflict", "detail": id}])
+                } else {
+                    json!([])
+                };
+                assert_eq!(e["problems"], problems, "{spelling}: {e}");
+                assert_eq!(e["state"], if taken { "problem" } else { "unknown" });
+            }
+            // An edit of the listener that has the address.
+            let v = validate(&c, json!({"id": id, "bind": spelling, "edges": [a.id]})).await;
+            assert_eq!(v["edges"][0]["problems"], json!([]), "{spelling}");
+        }
+    }
+    // Text that is no address clashes with nothing.
+    let v = validate(&c, json!({"bind": "nope", "edges": [a.id]})).await;
+    assert_eq!(v["edges"][0]["problems"], json!([]));
+}

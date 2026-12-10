@@ -8610,7 +8610,7 @@
           },
           "fit": {
             "$ref": "#/components/schemas/ListenerFit",
-            "description": "The same check `POST /listener-checks` makes for a draft."
+            "description": "The check `POST /listener-checks` makes for a draft, without `bind_conflict`: a save\nrefuses that."
           },
           "id": {
             "type": "string"
@@ -8653,7 +8653,7 @@
             "$ref": "#/components/schemas/ProblemCode"
           },
           "detail": {
-            "description": "What it concerns: the bind, the interface name or the address.",
+            "description": "What it concerns: the bind, the interface name, the address, or the id of the other\nlistener (`bind_conflict`).",
             "type": "string"
           }
         },
@@ -13556,6 +13556,11 @@
           {
             "const": "address_missing",
             "description": "The listener binds a specific address the edge doesn't hold: it can't bind.",
+            "type": "string"
+          },
+          {
+            "const": "bind_conflict",
+            "description": "Another listener already binds the same address and port on the edge, in any spelling:\nsaving this one is refused. Only in a draft's check (`POST /listener-checks`).",
             "type": "string"
           }
         ]

@@ -42,15 +42,15 @@ export function useEdgeInterfaceCheck(id: string, selection: string[], report: s
 }
 
 /**
- * Core's check of a listener draft against what each of its edges permits and reports
- * (`POST /listener-checks`, #125). It changes nothing, so it is read like a GET: keyed by what the
+ * Core's check of a listener draft against what each of its edges permits and reports, and the
+ * other listeners there (`POST /listener-checks`, #125): `id` is the edited listener's, "" for a new one. It changes nothing, so it is read like a GET: keyed by what the
  * check depends on. A session of one of its edges starting or ending reads it again (events.ts);
  * a heartbeat does not, so the check is not sent again every few seconds while the form is open.
  */
-export function useListenerCheck(draft: { bind: string; interfaces: string[]; edges: string[] }, enabled: boolean) {
+export function useListenerCheck(draft: { id: string; bind: string; interfaces: string[]; edges: string[] }, enabled: boolean) {
   return useQuery({
-    queryKey: qk.listenerCheck(draft.bind, draft.interfaces, draft.edges),
-    queryFn: ({ signal }) => unwrap(client.POST("/api/ui/v1/listener-checks", { body: { bind: draft.bind, interfaces: draft.interfaces, edges: draft.edges }, signal })),
+    queryKey: qk.listenerCheck(draft.bind, draft.interfaces, draft.edges, draft.id),
+    queryFn: ({ signal }) => unwrap(client.POST("/api/ui/v1/listener-checks", { body: { id: draft.id, bind: draft.bind, interfaces: draft.interfaces, edges: draft.edges }, signal })),
     enabled,
     retry: false,
   });

@@ -853,8 +853,8 @@ the address, the interfaces and the chosen edges have stood for a moment; the fo
 answer per edge. "Nothing in the way" is said only of an edge whose current report holds
 everything the draft names; a missing interface or address is a problem with what follows from
 it; what core could not check is "Not known", with why (no report yet, the edge cannot list its
-interfaces, it is offline, its report is cut short, or core could not be asked). What only the
-configuration knows is added (another listener on the address). The check never stops a save:
+interfaces, it is offline, its report is cut short, or core could not be asked). Another listener
+on the address is core's finding too, in any spelling of it. The check never stops a save:
 an interface may be planned. The interface pickers offer what the edges report
 (`EdgeStatusView.interfaces`) with each interface's link, kind and addresses per edge and when
 each edge reported; where they offer names, typing one by hand is behind **Add a planned or
