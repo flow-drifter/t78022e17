@@ -41,6 +41,8 @@ const MAX_DETAIL: usize = 4096;
 pub enum Incoming {
     Hello(Box<Hello>),
     Heartbeat(Box<Heartbeat>),
+    /// The page a `diag_request` asked for (#418), bounded ([`sanitize_diag_reply`]).
+    DiagReply(Box<picket_api::diag::Reply>),
     /// A message core doesn't act on (`welcome`, `changed`, or a type a newer edge sends).
     Other,
 }
@@ -71,8 +73,33 @@ pub fn decode(text: &str) -> Result<Incoming, MessageError> {
             sanitize_heartbeat(&mut hb)?;
             Incoming::Heartbeat(hb)
         }
-        SessionMessage::Welcome(_) | SessionMessage::Changed(_) | SessionMessage::Unknown => Incoming::Other,
+        SessionMessage::DiagReply(mut r) => {
+            sanitize_diag_reply(&mut r);
+            Incoming::DiagReply(r)
+        }
+        SessionMessage::Welcome(_)
+        | SessionMessage::Changed(_)
+        | SessionMessage::DiagRequest(_)
+        | SessionMessage::Unknown => Incoming::Other,
     })
+}
+
+/// The longest line id and cursor core passes on from an edge: the edge's are far shorter.
+const MAX_DIAG_TOKEN: usize = 256;
+
+/// Bounds a `diag_reply`: at most a page of lines, each cut to the edge's longest line, with ids
+/// and a cursor of bounded length (a longer cursor is left out: no older page to ask for).
+fn sanitize_diag_reply(r: &mut picket_api::diag::Reply) {
+    if let Some(p) = &mut r.page {
+        p.items.truncate(picket_api::diag::PAGE_RECORDS);
+        for l in &mut p.items {
+            cut(&mut l.id, MAX_DIAG_TOKEN);
+            cut(&mut l.text, picket_api::diag::MAX_LINE);
+        }
+        if p.next_cursor.as_ref().is_some_and(|c| c.len() > MAX_DIAG_TOKEN) {
+            p.next_cursor = None;
+        }
+    }
 }
 
 /// Cuts `s` to at most `max` bytes at a character boundary.
@@ -655,12 +682,29 @@ mod tests {
             let got = match decode(&msg.to_string()).unwrap() {
                 Incoming::Hello(h) => h.cert_roots,
                 Incoming::Heartbeat(h) => h.cert_roots,
-                Incoming::Other => panic!(),
+                Incoming::Other | Incoming::DiagReply(_) => panic!(),
             };
             assert_eq!(got.len(), MAX_CERT_ROOTS, "{kind}");
             assert!(got.values().all(|v| *v == fp), "{kind}");
             assert!(got.keys().all(|k| k.starts_with('l')), "{kind}");
         }
+
+        // diag_reply (#418): a page at most, ids and lines cut, an overlong cursor left out.
+        let line = |text: String| serde_json::json!({"id": "x".repeat(300), "at": "2026-12-10T10:00:00Z", "severity": "info", "text": text});
+        let mut items = vec![line("y".repeat(picket_api::diag::MAX_LINE + 10))];
+        items.extend((0..picket_api::diag::PAGE_RECORDS + 5).map(|_| line("z".into())));
+        let msg = serde_json::json!({"type": "diag_reply",
+                                     "data": {"id": 7, "page": {"items": items, "next_cursor": "c".repeat(300)}}});
+        let Ok(Incoming::DiagReply(r)) = decode(&msg.to_string()) else {
+            panic!("a diag_reply");
+        };
+        let page = r.page.unwrap();
+        assert_eq!(
+            (r.id, page.items.len(), page.next_cursor),
+            (7, picket_api::diag::PAGE_RECORDS, None)
+        );
+        assert_eq!(page.items[0].text.len(), picket_api::diag::MAX_LINE);
+        assert!(page.items.iter().all(|l| l.id.len() == MAX_DIAG_TOKEN));
 
         let bad = serde_json::json!({"type": "hello", "data": {"boot": "has space"}});
         assert_eq!(decode(&bad.to_string()), Err(MessageError::BadBoot));

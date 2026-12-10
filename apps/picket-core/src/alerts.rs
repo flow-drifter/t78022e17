@@ -49,6 +49,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::clock::Clock;
 use crate::db::Db;
 use crate::error::{CoreError, CoreResult};
 use crate::state::UiEvents;
@@ -400,6 +401,8 @@ const MAX_KEY: usize = 1024;
 pub struct Alerts {
     db: Db,
     events: UiEvents,
+    /// Dates every change.
+    clock: Arc<Clock>,
     /// Dedupe keys of open alerts, so condition updates don't hit the database every heartbeat.
     open: Arc<Mutex<Option<HashSet<String>>>>,
     per_kind_cap: i64,
@@ -486,10 +489,11 @@ fn edge_sets(spec: &RaiseSpec, param: &str) -> (String, bool) {
 }
 
 impl Alerts {
-    pub fn new(db: Db, events: UiEvents) -> Self {
+    pub fn new(db: Db, events: UiEvents, clock: Arc<Clock>) -> Self {
         Self {
             db,
             events,
+            clock,
             open: Arc::new(Mutex::new(None)),
             per_kind_cap: MAX_PER_KIND,
             total_cap: MAX_TOTAL,
@@ -626,7 +630,7 @@ impl Alerts {
             tracing::warn!(kind = %spec.kind, "alert with an unusable dedupe key ignored");
             return Ok(None);
         };
-        let now = crate::util::now_ts();
+        let now = self.clock.now_ts();
         let existing: Option<(i64, String)> = tx
             .query_row(
                 "SELECT id, state FROM alerts WHERE dedupe_key = ?1",
@@ -730,7 +734,7 @@ impl Alerts {
             )
             .optional()?;
         let Some(id) = id else { return Ok(None) };
-        let a = resolve_in_tx(tx, id, detail)?;
+        let a = resolve_in_tx(tx, id, detail, &self.clock.now_ts())?;
         ch.changed.push(a.clone());
         Ok(Some(a))
     }
@@ -930,7 +934,7 @@ impl Alerts {
         let note = serde_json::json!({"from": from, "to": s(severity)}).to_string();
         tx.execute(
             "INSERT INTO alert_history(alert_id, at, change, detail_json) VALUES (?1, ?2, 'reclassified', ?3)",
-            params![id, crate::util::now_ts(), note],
+            params![id, self.clock.now_ts(), note],
         )?;
         trim_history(tx, id, self.history_cap)?;
         let a = tx.query_row(
@@ -959,7 +963,7 @@ impl Alerts {
         let d = serde_json::to_string(detail).unwrap_or_else(|_| "null".into());
         tx.execute(
             "INSERT INTO alert_history(alert_id, at, change, detail_json) VALUES (?1, ?2, ?3, ?4)",
-            params![id, crate::util::now_ts(), change, d],
+            params![id, self.clock.now_ts(), change, d],
         )?;
         trim_history(tx, id, self.history_cap)?;
         Ok(true)
@@ -1114,6 +1118,7 @@ impl Alerts {
     pub async fn resolve_id(&self, id: i64) -> CoreResult<Alert> {
         let open = self.open.clone();
         let events = self.events.clone();
+        let clock = self.clock.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
@@ -1122,7 +1127,9 @@ impl Alerts {
                     .optional()?;
                 let a = match state.as_deref() {
                     None => return Err(CoreError::NotFound(format!("no alert {id}"))),
-                    Some("open") => resolve_in_tx(&tx, id, Some(&serde_json::json!({"by": "hand"})))?,
+                    Some("open") => {
+                        resolve_in_tx(&tx, id, Some(&serde_json::json!({"by": "hand"})), &clock.now_ts())?
+                    }
                     Some(_) => tx.query_row(
                         &format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE id = ?1"),
                         [id],
@@ -1146,6 +1153,7 @@ impl Alerts {
     pub async fn resolve_ids(&self, ids: Vec<i64>) -> CoreResult<(Vec<i64>, Vec<i64>)> {
         let open = self.open.clone();
         let events = self.events.clone();
+        let clock = self.clock.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
@@ -1157,7 +1165,12 @@ impl Alerts {
                     match state.as_deref() {
                         None => missing.push(id),
                         Some("open") => {
-                            let a = resolve_in_tx(&tx, id, Some(&serde_json::json!({"by": "hand"})))?;
+                            let a = resolve_in_tx(
+                                &tx,
+                                id,
+                                Some(&serde_json::json!({"by": "hand"})),
+                                &clock.now_ts(),
+                            )?;
                             done.push(id);
                             items.push(a);
                         }
@@ -1535,8 +1548,12 @@ fn trim_history(tx: &rusqlite::Transaction<'_>, id: i64, cap: usize) -> rusqlite
     Ok(())
 }
 
-fn resolve_in_tx(tx: &rusqlite::Transaction<'_>, id: i64, detail: Option<&Value>) -> rusqlite::Result<Alert> {
-    let now = crate::util::now_ts();
+fn resolve_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    detail: Option<&Value>,
+    now: &str,
+) -> rusqlite::Result<Alert> {
     tx.execute("UPDATE alerts SET state = 'resolved' WHERE id = ?1", [id])?;
     tx.execute(
         "INSERT INTO alert_history(alert_id, at, change, detail_json) VALUES (?1, ?2, 'resolved', ?3)",
@@ -1565,7 +1582,7 @@ mod tests {
         let db = Db::open(opts).unwrap();
         let events = UiEvents::new();
         let rx = events.subscribe();
-        (d, Alerts::new(db, events), rx)
+        (d, Alerts::new(db, events, Arc::default()), rx)
     }
 
     #[tokio::test]

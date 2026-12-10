@@ -1405,9 +1405,15 @@ async fn crud_validation_pending_and_secrets() {
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
     // Pending edges: listed, approved by the path form of the key.
     let fp = picket_api::ids::fingerprint_spki(b"pending edge");
-    picket_core::edges::record_pending(&c.state.db, &fp, Some("192.168.1.1".into()), Some("ucg".into()))
-        .await
-        .unwrap();
+    picket_core::edges::record_pending(
+        &c.state.db,
+        &c.state.clock,
+        &fp,
+        Some("192.168.1.1".into()),
+        Some("ucg".into()),
+    )
+    .await
+    .unwrap();
     let pend: Value = get(&c, "/api/ui/v1/edges/pending", Some(&pw))
         .await
         .json()

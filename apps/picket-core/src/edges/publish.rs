@@ -634,7 +634,7 @@ impl Publisher {
                 version: hello.map(|h| h.edge_version.clone()),
                 arch: hello.map(|h| h.arch.clone()),
             },
-            requests: crate::edges::requests(&state.db, edge).await?,
+            requests: crate::edges::requests(&state.db, &state.clock, edge).await?,
             secrets: shared.secrets.clone(),
             lanca_root: Some(shared.lanca_root.clone()),
         })
@@ -839,11 +839,12 @@ impl Publisher {
     ) -> CoreResult<()> {
         let current = self.current.clone();
         let hub = state.edges.hub.clone();
+        let clock = state.clock.clone();
         let published = state
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
-                let now = crate::util::now_ts();
+                let now = clock.now_ts();
                 let mut out = Vec::new();
                 for cand in changed {
                     let Candidate {
@@ -907,7 +908,7 @@ impl Publisher {
                     name_versions(&tx, &p, &now)?;
                     out.push((p, decision));
                 }
-                let retired = retire_in(&tx, &retire)?;
+                let retired = retire_in(&tx, &retire, &now)?;
                 // The served map is held across the commit and the swap: no reader sees the old
                 // manifest (with a request already retired in core.db) between the two.
                 let mut cur = current.lock().ok();
@@ -983,11 +984,12 @@ impl Publisher {
         }
         let seq = self.served_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (edge, id, named) = (p.edge.clone(), p.id.clone(), p.named());
+        let clock = state.clock.clone();
         state
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
-                let now = crate::util::now_ts();
+                let now = clock.now_ts();
                 tx.execute(
                     "UPDATE edge_manifests SET served_seq = ?1 WHERE manifest_id = ?2",
                     params![seq, id],
@@ -1200,11 +1202,12 @@ async fn retire_requests(
     if retire.is_empty() {
         return Ok(());
     }
+    let clock = state.clock.clone();
     let n = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let n = retire_in(&tx, &retire)?;
+            let n = retire_in(&tx, &retire, &clock.now_ts())?;
             tx.commit()?;
             Ok::<_, CoreError>(n)
         })
@@ -1218,8 +1221,8 @@ async fn retire_requests(
 fn retire_in(
     tx: &rusqlite::Transaction<'_>,
     retire: &[(String, super::render::Retire)],
+    now: &str,
 ) -> rusqlite::Result<usize> {
-    let now = crate::util::now_ts();
     let mut n = 0;
     for (edge, r) in retire {
         n += tx.execute(

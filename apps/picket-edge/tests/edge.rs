@@ -146,6 +146,46 @@ fn events(core: &MockCore, kind: &str) -> Vec<serde_json::Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_diag_request_is_answered_on_the_session() {
+    use picket_api::diag::{Query, ReplyError, Request, Source};
+    use picket_api::session::SessionMessage;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({"allowed_binds": ["127.0.0.1:0"]}));
+    core.set_config(&config_doc(8, None, json!({})));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    assert!(wait_until(T, || r.edge.session.load().state == CoreState::Connected).await);
+    // No SSD here: the page comes from the buffer of lines that went to stderr.
+    picket_edge::diag_read::BUFFER.push(b"picket-edge-helper: WARN probe-4e1 refused");
+    let ask = |id: u64, cursor: Option<&str>| {
+        SessionMessage::DiagRequest(Request {
+            id,
+            query: Query {
+                source: Source::Helper,
+                text: Some("PROBE-4E1".into()),
+                cursor: cursor.map(str::to_owned),
+                ..Query::default()
+            },
+        })
+    };
+    core.send(ask(41, None));
+    assert!(wait_until(T, || core.with(|s| !s.diag_replies.is_empty())).await);
+    let reply = core.with(|s| s.diag_replies[0].clone());
+    assert_eq!((reply.id, reply.error), (41, None));
+    let page = reply.page.unwrap();
+    assert_eq!(page.items.len(), 1, "{page:?}");
+    assert_eq!(page.items[0].text, "probe-4e1 refused");
+
+    core.send(ask(42, Some("not-a-cursor")));
+    assert!(wait_until(T, || core.with(|s| s.diag_replies.len() == 2)).await);
+    let reply = core.with(|s| s.diag_replies[1].clone());
+    assert_eq!(
+        (reply.id, reply.error, reply.page),
+        (42, Some(ReplyError::BadCursor), None)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_hello_welcome_heartbeats_and_changed() {
     let core = MockCore::start().await;
     let d = dirs();

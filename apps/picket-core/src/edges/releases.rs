@@ -267,6 +267,7 @@ impl Releases {
         let rows: Vec<ReleaseFile> = registered.values().cloned().collect();
         let (alerts, data_dir, version_s) =
             (state.alerts.clone(), state.data_dir.clone(), version.to_string());
+        let clock = state.clock.clone();
         let ch = state
             .db
             .write(move |c| {
@@ -277,8 +278,9 @@ impl Releases {
                      WHERE version = ?1 AND arch NOT IN (SELECT value FROM json_each(?2))",
                     params![version_s, serde_json::to_string(&keep)?],
                 )?;
+                let now = clock.now_ts();
                 for f in &rows {
-                    register_release(&tx, f)?;
+                    register_release(&tx, f, &now)?;
                 }
                 let mut ch = crate::alerts::Changes::default();
                 if let Some(spec) = &raise {
@@ -623,7 +625,7 @@ fn is_storage_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some())
 }
 
-fn register_release(tx: &rusqlite::Transaction<'_>, f: &ReleaseFile) -> anyhow::Result<()> {
+fn register_release(tx: &rusqlite::Transaction<'_>, f: &ReleaseFile, now: &str) -> anyhow::Result<()> {
     let existing: Option<String> = tx
         .query_row(
             "SELECT blob FROM edge_releases WHERE version = ?1 AND arch = ?2",
@@ -632,8 +634,7 @@ fn register_release(tx: &rusqlite::Transaction<'_>, f: &ReleaseFile) -> anyhow::
         )
         .optional()?;
     if existing.as_deref() != Some(f.blake3.as_str()) {
-        let now = crate::util::now_ts();
-        crate::blobs::register(tx, &f.blake3, crate::blobs::kind::RELEASE, f.size, &now)?;
+        crate::blobs::register(tx, &f.blake3, crate::blobs::kind::RELEASE, f.size, now)?;
         tx.execute(
             "INSERT INTO edge_releases(version, arch, blob, minisig, added_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(version, arch) DO UPDATE SET blob = excluded.blob, minisig = excluded.minisig,

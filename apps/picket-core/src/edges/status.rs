@@ -544,12 +544,10 @@ async fn firmware_check(state: &AppState, edge: &crate::config::model::EdgeDef, 
         json!({"edge": edge.id, "firmware": h.firmware, "problem": problem}),
     )
     .edge(&edge.id);
-    let since = problem.as_ref().map(|_| Timestamp::now());
+    let now = state.clock.now();
+    let since = problem.as_ref().map(|_| now);
     #[expect(clippy::let_underscore_must_use, reason = "best-effort alert state update")]
-    let _ = state
-        .alerts
-        .condition(spec, since, Duration::ZERO, Timestamp::now())
-        .await;
+    let _ = state.alerts.condition(spec, since, Duration::ZERO, now).await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -606,7 +604,7 @@ pub async fn on_hello(
     addr: SocketAddr,
     mut hello: Hello,
 ) -> CoreResult<bool> {
-    let now = Timestamp::now();
+    let now = state.clock.now();
     let now_s = crate::util::ts(&now);
     clamp_conditions(&mut hello.conditions, now);
     // A hello's interface report replaces the last one; a hello without one (the edge hasn't
@@ -631,6 +629,7 @@ pub async fn on_hello(
     let coalesced = state.events.coalesced().clone();
     let (edge_id, edge_name, fp) = (edge.id.clone(), edge.name.clone(), edge.fingerprint.clone());
     let (h, inf) = (hello.clone(), info.clone());
+    let clock = state.clock.clone();
     let window_start =
         crate::util::ts(&(now - jiff::SignedDuration::try_from(CRASH_LOOP_WINDOW).unwrap_or_default()));
     let out = state
@@ -692,8 +691,10 @@ pub async fn on_hello(
             if let Some(u) = &h.update {
                 fx.update = reconcile_update(&tx, &edge_id, update_record(u, now))?;
             }
-            fx.acked = crate::edges::requests::ack_revoke_list(&tx, &edge_id, h.applied.revoked_allows.as_deref())?;
-            fx.grants = crate::edges::grants::ack(&tx, &edge_id, &h.applied.grants)?;
+            // Not `now`: what is acknowledged may have been committed while this write waited.
+            let acked_at = clock.now_ts();
+            fx.acked = crate::edges::requests::ack_revoke_list(&tx, &edge_id, h.applied.revoked_allows.as_deref(), &acked_at)?;
+            fx.grants = crate::edges::grants::ack(&tx, &edge_id, &h.applied.grants, &acked_at)?;
             fx.rerender = fx.acked.changed || fx.grants;
             // The edge's secrets key, reported over this authenticated session: a new one has
             // its envelope sealed to it (decision record 0131).
@@ -830,7 +831,7 @@ pub async fn on_heartbeat(
         tracing::warn!(edge = %edge.id, "a heartbeat with another boot than its session's hello; ignored");
         return Ok(true);
     }
-    let now = Timestamp::now();
+    let now = state.clock.now();
     let now_s = crate::util::ts(&now);
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
     clamp_conditions(&mut hb.conditions, now);
@@ -875,6 +876,7 @@ pub async fn on_heartbeat(
     let coalesced = state.events.coalesced().clone();
     let (edge_id, fp) = (edge.id.clone(), edge.fingerprint.clone());
     let hb2 = hb.clone();
+    let clock = state.clock.clone();
     let out = state
         .db
         .write(move |c| {
@@ -918,12 +920,15 @@ pub async fn on_heartbeat(
             if let Some(u) = &hb2.update {
                 fx.update = reconcile_update(&tx, &edge_id, update_record(u, now))?;
             }
+            // Not `now`: what is acknowledged may have been committed while this write waited.
+            let acked_at = clock.now_ts();
             fx.acked = crate::edges::requests::ack_revoke_list(
                 &tx,
                 &edge_id,
                 hb2.applied.revoked_allows.as_deref(),
+                &acked_at,
             )?;
-            fx.grants = crate::edges::grants::ack(&tx, &edge_id, &hb2.applied.grants)?;
+            fx.grants = crate::edges::grants::ack(&tx, &edge_id, &hb2.applied.grants, &acked_at)?;
             fx.rerender = fx.acked.changed || fx.grants;
             fx.rerender |= enroll_key(&tx, &edge_id, hb2.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &hb2.have, &now_s)?;
@@ -1224,7 +1229,7 @@ fn spike_decision(
         .settings()
         .alerts
         .threshold(crate::alerts::delayed::UPSTREAM_INVALID_SPIKE);
-    let now = Timestamp::now();
+    let now = state.clock.now();
     let mono = tokio::time::Instant::now();
     let (since, resolve) = {
         let mut m = state.edges.spikes.edges.lock().ok()?;
@@ -1282,8 +1287,8 @@ pub fn offline_accounting(
         .alerts
         .threshold(crate::alerts::delayed::EDGE_OFFLINE)
         .as_secs();
-    let since =
-        (!online(&live, now)).then(|| last_seen(&live, created, state.edges.core_started_at(now), now));
+    let since = (!online(&live, now))
+        .then(|| last_seen(&live, created, state.edges.core_started_at(&state.clock), now));
     (since, after)
 }
 
@@ -1318,7 +1323,7 @@ pub fn spawn_watcher(state: SharedState) {
 pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
     let model = state.config.model().await?;
     let settings = state.settings();
-    let now = Timestamp::now();
+    let now = state.clock.now();
     let hour_ago = crate::util::ts(&(now - jiff::SignedDuration::from_hours(1)));
     for (id, def) in &model.edges {
         let live = state.edges.hub.live(id);
@@ -1455,6 +1460,7 @@ async fn crash_loop_tick(state: &AppState, edge: &str) -> CoreResult<()> {
         return Ok(());
     }
     let alerts = state.alerts.clone();
+    let clock = state.clock.clone();
     let edge = edge.to_string();
     let ch = state
         .db
@@ -1462,7 +1468,7 @@ async fn crash_loop_tick(state: &AppState, edge: &str) -> CoreResult<()> {
             let tx = c.transaction()?;
             let mut ch = Changes::default();
             let cutoff = crate::util::ts(
-                &(Timestamp::now() - jiff::SignedDuration::try_from(CRASH_LOOP_WINDOW).unwrap_or_default()),
+                &(clock.now() - jiff::SignedDuration::try_from(CRASH_LOOP_WINDOW).unwrap_or_default()),
             );
             let raised: Option<String> = tx
                 .query_row(
@@ -1500,7 +1506,7 @@ async fn tls_refused_tick(state: &AppState, edge: &str) -> CoreResult<()> {
     const QUIET_SQL: &str = "SELECT dedupe_key FROM alerts
          WHERE kind = 'edge_tls_version_refused' AND edge_id = ?1 AND state = 'open' AND last_seen < ?2
          LIMIT ?3";
-    let cutoff = crate::util::ts(&crate::util::window_start(Timestamp::now(), TLS_REFUSED_QUIET));
+    let cutoff = crate::util::ts(&crate::util::window_start(state.clock.now(), TLS_REFUSED_QUIET));
     // Most ticks have none: no writer transaction for them.
     let (e, c) = (edge.to_string(), cutoff.clone());
     let any = state
@@ -1561,13 +1567,14 @@ async fn offline_tick(
 ) -> CoreResult<()> {
     let hub = state.edges.hub.clone();
     let alerts = state.alerts.clone();
-    let core_started = state.edges.core_started_at(Timestamp::now());
+    let clock = state.clock.clone();
+    let core_started = state.edges.core_started_at(&state.clock);
     let (edge, name) = (edge.to_string(), name.to_string());
     let ch = state
         .db
         .write(move |c| {
             let live = hub.live(&edge);
-            let now = Timestamp::now();
+            let now = clock.now();
             let seen = last_seen(&live, created.as_deref(), core_started, now);
             let offline = !online(&live, now);
             let spec = RaiseSpec::new(
@@ -1596,6 +1603,7 @@ async fn offline_tick(
 async fn condition_tick(state: &AppState, edge: &str, live: &[Condition]) -> CoreResult<()> {
     let ctx = condition_context(state, edge, live).await;
     let alerts = state.alerts.clone();
+    let clock = state.clock.clone();
     let live: Vec<(String, Option<String>)> = live.iter().map(|c| (c.kind.clone(), c.key.clone())).collect();
     let ch = state
         .db
@@ -1617,7 +1625,7 @@ async fn condition_tick(state: &AppState, edge: &str, live: &[Condition]) -> Cor
                 .into_iter()
                 .filter(|c| live.iter().any(|(k, key)| *k == c.kind && *key == c.key))
                 .collect();
-            let now = Timestamp::now();
+            let now = clock.now();
             let mut ch = Changes::default();
             for a in ctx.alerts(&held) {
                 let since = picket_api::time::clamp_to_now(a.since, now);
@@ -1647,12 +1655,10 @@ pub fn fw_repairs_spec(edge: &str, name: &str, repairs_last_hour: i64) -> RaiseS
 /// `edge_fw_repairs`: more than 10 repairs in the last hour raises; an hour with ≤ 10 resolves.
 pub async fn fw_repairs_alert(state: &AppState, edge: &str, name: &str, repairs_last_hour: i64) {
     let spec = fw_repairs_spec(edge, name, repairs_last_hour);
-    let since = (repairs_last_hour > FW_REPAIRS_PER_HOUR).then(Timestamp::now);
+    let now = state.clock.now();
+    let since = (repairs_last_hour > FW_REPAIRS_PER_HOUR).then_some(now);
     #[expect(clippy::let_underscore_must_use, reason = "best-effort alert state update")]
-    let _ = state
-        .alerts
-        .condition(spec, since, Duration::ZERO, Timestamp::now())
-        .await;
+    let _ = state.alerts.condition(spec, since, Duration::ZERO, now).await;
 }
 
 /// Resolves `edge_listener_rejected` alerts of `edge` whose listener no longer asks the edge
@@ -1891,7 +1897,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
         .ok_or_else(|| CoreError::NotFound(format!("no edge {edge:?}")))?
         .clone();
     let live = state.edges.hub.live(edge);
-    let now = Timestamp::now();
+    let now = state.clock.now();
     let current = crate::edges::interfaces::current(&live);
     let (published, decision) = state.edges.publisher.served(edge);
     let (e1, applied) = (edge.to_string(), live.applied.clone());

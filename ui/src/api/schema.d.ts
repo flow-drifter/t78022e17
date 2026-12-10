@@ -607,6 +607,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/diagnostics/edges/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One page of a connected edge's diagnostic lines, newest first, read from the edge */
+        get: operations["getEdgeDiagnostics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/diagnostics/sources": {
         parameters: {
             query?: never;
@@ -4240,7 +4257,7 @@ export interface components {
         DiagSeverity: "trace" | "debug" | "info" | "warn" | "error";
         /** @description A source of diagnostic lines. */
         DiagSource: {
-            /** @description Whether its lines can be read now. Edges' lines can't yet. */
+            /** @description Whether its lines can be read now: core's always; an edge's while it has a session. */
             available: boolean;
             /** @description `core`, or the edge's id. */
             id: string;
@@ -4594,6 +4611,26 @@ export interface components {
              */
             verdict_budget_mib?: number;
         };
+        /** @description Why some of an edge's lines older than the cursor (or the newest, without one) are missing. */
+        EdgeDiagGap: "dropped" | "restarted" | "removed";
+        /** @description A page of an edge's lines, newest first. */
+        EdgeDiagPage: {
+            /** @description Lines are missing, and why; null when none are known to be. */
+            gap?: components["schemas"]["EdgeDiagGap"] | null;
+            items: components["schemas"]["EdgeDiagRecord"][];
+            /** @description Pass as `cursor` for older lines; null when the page reaches the oldest line held. */
+            next_cursor?: string | null;
+        };
+        /** @description One of an edge's lines. */
+        EdgeDiagRecord: {
+            /** @description When the edge wrote it (RFC 3339). */
+            at: string;
+            /** @description Opaque, unique among the edge's lines. */
+            id: string;
+            severity: components["schemas"]["DiagSeverity"];
+            /** @description The line, redacted where the edge wrote it. */
+            text: string;
+        };
         /** @description An edge as a save would send it: its identity, platform and host fields, and the settings it sets only. */
         EdgeDraft: {
             [key: string]: unknown;
@@ -4637,6 +4674,8 @@ export interface components {
             /** @description Names from this edge's firewall and port-53 redirect settings. */
             names: string[];
         };
+        /** @description Which of an edge's processes wrote a line. */
+        EdgeProcess: "edge" | "helper" | "updater";
         /** @description One edge in the fleet view (`GET /rollout`). */
         EdgeRollout: {
             /** @description The edge's own account of its newest object, as last reported. */
@@ -12566,6 +12605,80 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getEdgeDiagnostics: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page: older lines. */
+                cursor?: string;
+                /** @description Oldest line time (RFC 3339). */
+                from?: string;
+                /** @description Lines per page (default and most 200). */
+                limit?: number;
+                /** @description The process whose lines to give (default `edge`). */
+                process?: "edge" | "helper" | "updater";
+                /** @description Text the line holds, ignoring case. */
+                q?: string;
+                /** @description Lines of this severity or a worse one. */
+                severity?: "trace" | "debug" | "info" | "warn" | "error";
+                /** @description End of the range, exclusive (RFC 3339). */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EdgeDiagPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description `not_found`: no such edge. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `offline`: the edge isn't connected, or its session ended before it answered. `busy`: diagnostics are being read from this edge or others already. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `timed_out`: the edge didn't answer in time. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {

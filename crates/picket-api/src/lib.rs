@@ -16,6 +16,7 @@
 )]
 
 pub mod bypass;
+pub mod diag;
 pub mod diag_relay;
 pub mod duration;
 pub mod edge_api;

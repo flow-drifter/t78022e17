@@ -1006,9 +1006,17 @@ async fn allow_grants(
         None => None,
         Some(c) => Some(decode_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?),
     };
-    let (items, next) = s
-        .db
-        .read(move |c| Ok::<_, anyhow::Error>(crate::edges::grants::list(c, &q, limit, after.as_deref())?))
+    let clock = s.clock.clone();
+    let (items, next) =
+        s.db.read(move |c| {
+            Ok::<_, anyhow::Error>(crate::edges::grants::list(
+                c,
+                &q,
+                limit,
+                after.as_deref(),
+                &clock.now_ts(),
+            )?)
+        })
         .await?;
     Ok(Json(Page {
         items,
@@ -1336,7 +1344,7 @@ async fn identity(
         version: picket_api::release_version().into(),
         lanca_zones: s.lanca.load().zones().to_vec(),
         lanca_fingerprint: s.lanca.load().fingerprint(),
-        started_at: crate::util::ts(&s.edges.core_started_at(s.clock.now())),
+        started_at: crate::util::ts(&s.edges.core_started_at(&s.clock)),
         lanca_download: "/lanca/ca.crt".into(),
         ui_embedded: super::assets::embedded(),
         plain_http: !tls,
@@ -2276,6 +2284,15 @@ pub fn routes() -> Routes {
                 .query::<super::diagnostics::DiagQuery>()
                 .ok::<crate::diag::DiagPage>(),
             super::diagnostics::core,
+        )
+        .route(
+            Op::get("/diagnostics/edges/{id}", "getEdgeDiagnostics", "One page of a connected edge's diagnostic lines, newest first, read from the edge", "system")
+                .query::<super::diagnostics::EdgeDiagQuery>()
+                .err("404", "`not_found`: no such edge.")
+                .err("503", "`offline`: the edge isn't connected, or its session ended before it answered. `busy`: diagnostics are being read from this edge or others already.")
+                .err("504", "`timed_out`: the edge didn't answer in time.")
+                .ok::<super::diagnostics::EdgeDiagPage>(),
+            super::diagnostics::edge,
         )
         .route(
             Op::get("/diagnostics/core/export", "exportCoreDiagnostics", "Core's diagnostic lines from the last 72 hours as a text file of at most 10 MiB, oldest first", "system")

@@ -31,6 +31,13 @@
 //!   the rows, when its id can't be read), and the others keep their numbers. When the rows can't
 //!   be read at all, the numbers are doubted until they can, and every registration then gets a
 //!   new one.
+//! - **Diagnostics** (#418): core asks a connected edge for one page of its diagnostic lines at a
+//!   time over its session ([`Hub::diag_page`]): one request in flight per edge and
+//!   [`DIAG_IN_FLIGHT`] across edges (more are told `busy`), each with [`DIAG_DEADLINE`]. The
+//!   request goes through its own channel beside `changed`, and the reply is handed over without
+//!   waiting, so neither holds up `changed`, heartbeats or pings. A reply is taken only by the
+//!   session it was asked of: one from a replaced or ended session is dropped, and the reader
+//!   waiting on it is told the session ended.
 //! - Every map here holds at most one entry per registered edge.
 
 use std::collections::{HashMap, HashSet};
@@ -44,7 +51,7 @@ use picket_api::logs::Versions;
 use picket_api::session::{Applied, Condition, Have, Heartbeat, Hello};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 /// An edge's heartbeats are stored at most this often (README §2, Bounded). The edge sends one
@@ -56,6 +63,45 @@ pub const HELLO_BURST: f64 = 10.0;
 /// … and how often it earns one more. The edge reconnects with backoff from 1 s to 60 s, so a
 /// healthy edge never meets the limit. Policy choice: the spec gives no number.
 pub const HELLO_REFILL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Diagnostic pages being read from edges at once (one per edge at most).
+pub const DIAG_IN_FLIGHT: usize = 4;
+/// How long core waits for an edge's page.
+pub const DIAG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why [`Hub::diag_page`] got no page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagFailure {
+    /// The edge has no session.
+    Offline,
+    /// A page is being read from this edge already, or [`DIAG_IN_FLIGHT`] from edges.
+    Busy,
+    /// No reply within [`DIAG_DEADLINE`].
+    TimedOut,
+    /// The session ended (or was replaced) before it replied.
+    Ended,
+    /// The edge didn't know the cursor.
+    BadCursor,
+}
+
+/// Clears a diagnostic request from its session's slot when the reader stops waiting.
+struct DiagInFlight<'a> {
+    hub: &'a Hub,
+    edge: &'a str,
+    session: u64,
+    id: u64,
+}
+
+impl Drop for DiagInFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.hub.sessions.lock()
+            && let Some(slot) = s.get_mut(self.edge).filter(|slot| slot.id == self.session)
+            && slot.diag_pending.as_ref().is_some_and(|(id, _)| *id == self.id)
+        {
+            slot.diag_pending = None;
+        }
+    }
+}
 
 /// Why [`Hub::register`] gave a hello no session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +223,10 @@ struct Slot {
     boot: String,
     changed: watch::Sender<Option<String>>,
     close: CancellationToken,
+    /// Diagnostic requests for the session to send (at most the one in flight).
+    diag: mpsc::Sender<picket_api::diag::Request>,
+    /// The request in flight, and where its reply goes.
+    diag_pending: Option<(u64, oneshot::Sender<picket_api::diag::Reply>)>,
 }
 
 /// A session's link to the hub.
@@ -186,6 +236,8 @@ pub struct SessionHandle {
     pub changed: watch::Receiver<Option<String>>,
     /// Cancelled when a newer session replaces this one, or the edge's key goes away.
     pub close: CancellationToken,
+    /// Diagnostic requests to send to the edge ([`Hub::diag_page`]).
+    pub diag: mpsc::Receiver<picket_api::diag::Request>,
 }
 
 /// A connected session, for display.
@@ -482,6 +534,8 @@ pub struct Hub {
     /// Each edge's hello tokens and when they were last topped up.
     hellos: Mutex<HashMap<String, (tokio::time::Instant, f64)>>,
     hellos_refused: AtomicU64,
+    /// [`DIAG_IN_FLIGHT`] permits.
+    diag_slots: Arc<Semaphore>,
 }
 
 impl Default for Hub {
@@ -499,6 +553,7 @@ impl Default for Hub {
             heartbeat_every_ms: AtomicU64::new(picket_api::duration::as_millis_u64(HEARTBEAT_STORE_EVERY)),
             hellos: Default::default(),
             hellos_refused: AtomicU64::new(0),
+            diag_slots: Arc::new(Semaphore::new(DIAG_IN_FLIGHT)),
         }
     }
 }
@@ -785,6 +840,7 @@ impl Hub {
         confirmed: Option<&RegistryGeneration>,
         addr: SocketAddr,
         boot: &str,
+        now: Timestamp,
     ) -> Result<SessionHandle, Refused> {
         let mut sessions = self.sessions.lock().map_err(|_| Refused::NotRegistered)?;
         {
@@ -807,15 +863,18 @@ impl Hub {
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = watch::channel(None);
+        let (diag_tx, diag_rx) = mpsc::channel(1);
         let close = CancellationToken::new();
         let slot = Slot {
             id,
             fingerprint: fingerprint.to_string(),
             addr,
-            since: Timestamp::now(),
+            since: now,
             boot: boot.to_string(),
             changed: tx,
             close: close.clone(),
+            diag: diag_tx,
+            diag_pending: None,
         };
         if let Some(old) = sessions.insert(edge.to_string(), slot) {
             old.close.cancel();
@@ -825,6 +884,7 @@ impl Hub {
             id,
             changed: rx,
             close,
+            diag: diag_rx,
         })
     }
 
@@ -921,6 +981,74 @@ impl Hub {
             && let Some(slot) = s.get(edge)
         {
             slot.changed.send_replace(Some(etag.to_string()));
+        }
+    }
+
+    // -- diagnostics (#418) -----------------------------------------------------------------
+
+    /// One page of `edge`'s diagnostic lines, asked of its session (module docs).
+    pub async fn diag_page(
+        &self,
+        edge: &str,
+        query: picket_api::diag::Query,
+    ) -> Result<picket_api::diag::Page, DiagFailure> {
+        use picket_api::diag::{ReplyError, Request};
+        let Ok(_permit) = Arc::clone(&self.diag_slots).try_acquire_owned() else {
+            return Err(DiagFailure::Busy);
+        };
+        let (session, id, rx) = {
+            let mut sessions = self.sessions.lock().map_err(|_| DiagFailure::Offline)?;
+            let slot = sessions.get_mut(edge).ok_or(DiagFailure::Offline)?;
+            if slot.diag_pending.is_some() {
+                return Err(DiagFailure::Busy);
+            }
+            let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+            // Full only while the session hasn't sent an earlier request yet: still busy.
+            slot.diag
+                .try_send(Request { id, query })
+                .map_err(|_| DiagFailure::Busy)?;
+            let (tx, rx) = oneshot::channel();
+            slot.diag_pending = Some((id, tx));
+            (slot.id, id, rx)
+        };
+        // However this ends (a reply, the deadline, the caller gone), the request is no longer
+        // in flight.
+        let _clear = DiagInFlight {
+            hub: self,
+            edge,
+            session,
+            id,
+        };
+        let reply = match tokio::time::timeout(DIAG_DEADLINE, rx).await {
+            Err(_) => return Err(DiagFailure::TimedOut),
+            Ok(Err(_)) => return Err(DiagFailure::Ended),
+            Ok(Ok(r)) => r,
+        };
+        match (reply.error, reply.page) {
+            (Some(ReplyError::BadCursor), _) => Err(DiagFailure::BadCursor),
+            (Some(ReplyError::Busy), _) => Err(DiagFailure::Busy),
+            (None, Some(page)) => Ok(page),
+            // A reply with neither: the edge said nothing usable.
+            (None, None) => Err(DiagFailure::Ended),
+        }
+    }
+
+    /// Hands `reply`, from session `session` of `edge`, to the reader waiting on it; dropped when
+    /// that session isn't current or asked for no such page.
+    pub fn diag_reply(&self, edge: &str, session: u64, reply: picket_api::diag::Reply) {
+        let waiting = self.sessions.lock().ok().and_then(|mut s| {
+            let slot = s.get_mut(edge).filter(|slot| slot.id == session)?;
+            match &slot.diag_pending {
+                Some((id, _)) if *id == reply.id => slot.diag_pending.take().map(|(_, tx)| tx),
+                _ => None,
+            }
+        });
+        if let Some(tx) = waiting {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the reader may have stopped waiting"
+            )]
+            let _ = tx.send(reply);
         }
     }
 
@@ -1136,10 +1264,18 @@ mod tests {
             ("e4", "SHA256:e4"),
         ]))
         .unwrap();
-        let rotated = hub.register("e1", "SHA256:e1", None, addr(), "b1").unwrap();
-        let unread = hub.register("e2", "SHA256:e2", None, addr(), "b1").unwrap();
-        let deleted = hub.register("e3", "SHA256:e3", None, addr(), "b1").unwrap();
-        let unread_rotated = hub.register("e4", "SHA256:e4", None, addr(), "b1").unwrap();
+        let rotated = hub
+            .register("e1", "SHA256:e1", None, addr(), "b1", Timestamp::now())
+            .unwrap();
+        let unread = hub
+            .register("e2", "SHA256:e2", None, addr(), "b1", Timestamp::now())
+            .unwrap();
+        let deleted = hub
+            .register("e3", "SHA256:e3", None, addr(), "b1", Timestamp::now())
+            .unwrap();
+        let unread_rotated = hub
+            .register("e4", "SHA256:e4", None, addr(), "b1", Timestamp::now())
+            .unwrap();
         let c = edges(&[("e1", "SHA256:e1-new")]);
         c.execute("INSERT INTO edges VALUES ('e2', NULL, 'SHA256:e2')", [])
             .unwrap();
@@ -1197,18 +1333,19 @@ mod tests {
         // registers after it, before it takes a token; only a key the database confirmed since
         // registers.
         assert_eq!(
-            hub.register("e1", "SHA256:old", None, addr(), "b1").err(),
+            hub.register("e1", "SHA256:old", None, addr(), "b1", Timestamp::now())
+                .err(),
             Some(Refused::NotRegistered)
         );
         assert_eq!(
-            hub.register("e1", "SHA256:old", Some(&before), addr(), "b1")
+            hub.register("e1", "SHA256:old", Some(&before), addr(), "b1", Timestamp::now())
                 .err(),
             Some(Refused::NotRegistered),
             "confirmed by a read from before the mark"
         );
         let since = hub.registry_generation();
         assert!(
-            hub.register("e1", "SHA256:old", Some(&since), addr(), "b2")
+            hub.register("e1", "SHA256:old", Some(&since), addr(), "b2", Timestamp::now())
                 .is_ok()
         );
         hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
@@ -1223,19 +1360,26 @@ mod tests {
         let hub = Hub::new();
         hub.refresh_registry(&edges(&[("e1", "SHA256:old"), ("e2", "SHA256:e2")]))
             .unwrap();
-        let before = hub.register("e1", "SHA256:old", None, addr(), "b1").unwrap();
+        let before = hub
+            .register("e1", "SHA256:old", None, addr(), "b1", Timestamp::now())
+            .unwrap();
         hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
         assert!(before.close.is_cancelled());
         assert_eq!(
-            hub.register("e1", "SHA256:old", None, addr(), "b1").err(),
+            hub.register("e1", "SHA256:old", None, addr(), "b1", Timestamp::now())
+                .err(),
             Some(Refused::NotRegistered)
         );
         assert_eq!(
-            hub.register("e2", "SHA256:e2", None, addr(), "b1").err(),
+            hub.register("e2", "SHA256:e2", None, addr(), "b1", Timestamp::now())
+                .err(),
             Some(Refused::NotRegistered),
             "deleted"
         );
-        assert!(hub.register("e1", "SHA256:new", None, addr(), "b2").is_ok());
+        assert!(
+            hub.register("e1", "SHA256:new", None, addr(), "b2", Timestamp::now())
+                .is_ok()
+        );
     }
 
     #[test]

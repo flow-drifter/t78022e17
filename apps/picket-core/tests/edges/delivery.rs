@@ -1010,7 +1010,7 @@ async fn an_edges_render_failure_does_not_block_healthy_edges() {
         .await
         .unwrap();
     assert!(
-        picket_core::edges::requests(&c.state.db, "bad-edge")
+        picket_core::edges::requests(&c.state.db, &c.state.clock, "bad-edge")
             .await
             .is_err()
     );
@@ -1067,13 +1067,13 @@ async fn revoke_capacity_is_atomic_and_a_full_list_fits_the_manifest() {
                     rusqlite::params![format!("a-{n:04}"), picket_core::util::now_ts()],
                 )?;
             }
-            refresh_revoke_list(&tx, "new-edge")?;
+            refresh_revoke_list(&tx, "new-edge", &picket_core::util::now_ts())?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })
         .await
         .unwrap();
-    let original = picket_core::edges::requests(&c.state.db, "new-edge")
+    let original = picket_core::edges::requests(&c.state.db, &c.state.clock, "new-edge")
         .await
         .unwrap();
     let response = ui(&c, Method::POST, "/edges/new-edge/allows/extra/revoke")
@@ -1087,7 +1087,7 @@ async fn revoke_capacity_is_atomic_and_a_full_list_fits_the_manifest() {
         "revoke_list_full"
     );
     assert_eq!(
-        picket_core::edges::requests(&c.state.db, "new-edge")
+        picket_core::edges::requests(&c.state.db, &c.state.clock, "new-edge")
             .await
             .unwrap(),
         original
@@ -1151,7 +1151,12 @@ async fn revoke_capacity_is_atomic_and_a_full_list_fits_the_manifest() {
         .db
         .write(move |db| {
             let tx = db.transaction()?;
-            let ack = picket_core::edges::requests::ack_revoke_list(&tx, "new-edge", Some(&repeat))?;
+            let ack = picket_core::edges::requests::ack_revoke_list(
+                &tx,
+                "new-edge",
+                Some(&repeat),
+                &picket_core::util::now_ts(),
+            )?;
             assert_eq!(ack.allows, MAX_REVOKED_ALLOWS);
             assert!(ack.changed);
             let views = picket_core::edges::requests::views(&tx, "new-edge", &Default::default())?;
@@ -1182,7 +1187,7 @@ async fn revoking_a_logged_allow_preserves_its_history() {
     let id = picket_core::edges::requests::revoke_allow(&c.state, "new-edge", "logged-allow")
         .await
         .unwrap();
-    let pending = picket_core::edges::requests(&c.state.db, "new-edge")
+    let pending = picket_core::edges::requests(&c.state.db, &c.state.clock, "new-edge")
         .await
         .unwrap()
         .revoked_allows
@@ -1193,7 +1198,12 @@ async fn revoking_a_logged_allow_preserves_its_history() {
         .db
         .write(move |db| {
             let tx = db.transaction()?;
-            let ack = picket_core::edges::requests::ack_revoke_list(&tx, "new-edge", Some(&id))?;
+            let ack = picket_core::edges::requests::ack_revoke_list(
+                &tx,
+                "new-edge",
+                Some(&id),
+                &picket_core::util::now_ts(),
+            )?;
             assert_eq!(ack.allows, 1);
             let history: (String, String, bool) = tx.query_row(
                 "SELECT client, target, revoke_acked_at IS NOT NULL
