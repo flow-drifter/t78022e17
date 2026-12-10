@@ -27,6 +27,7 @@
 # The snapshot id is the first 16 hex digits of the SHA-256 of the manifest's "<sha256>  <name>"
 # lines, so it names the bytes, not the time.
 set -eu
+unset CDPATH
 LC_ALL=C
 export LC_ALL
 
@@ -101,7 +102,7 @@ header_version() { # file
 
 # Checks a manifest before any file it names is read or fetched: well-formed rows, each list of
 # $LISTS exactly once and nothing else (so no name leaves the snapshot directory), https URLs, and
-# the id of its rows in the first line. Sets $id.
+# the id of its rows in the first line, all in printable ASCII. Sets $id.
 check_manifest() { # manifest
 	manifest="$1"
 	[ -f "$manifest" ] || die "no manifest $manifest"
@@ -109,6 +110,7 @@ check_manifest() { # manifest
 	why=$(awk -F'\t' -v names="$names" '
 		function bad(msg) { print msg; failed = 1; exit }
 		BEGIN { n = split(names, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+		/[^\t -~]/ { bad("line " NR " isn\047t printable ASCII") }
 		/^#/ { next }
 		NF != 5 { bad("line " NR " has " NF " columns, not 5") }
 		!($1 in want) { bad("unexpected or repeated list name " $1) }
@@ -125,7 +127,9 @@ check_manifest() { # manifest
 }
 
 verify() { # snapshot-dir; sets $id
-	snapshot="$1"
+	named="$1"
+	# Resolved once: `current` can move to another snapshot meanwhile.
+	snapshot=$(cd -P -- "$named" && pwd) || die "no snapshot directory $named"
 	check_manifest "$snapshot/MANIFEST.tsv"
 	bad=0
 	while IFS="$tab" read -r name bytes sum _url _rev || [ -n "$name" ]; do

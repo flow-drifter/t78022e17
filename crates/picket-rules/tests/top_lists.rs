@@ -67,16 +67,20 @@ fn cache_root() -> PathBuf {
 }
 
 /// The snapshot directory: what `<root>/current` names, else `root` itself (a snapshot directory).
-/// `None` when `root` holds neither. The link is resolved here, once, so a later fetch can't change
-/// what a run reads.
+/// `None` when `root` holds neither. Links are resolved here, once, so a later fetch can't change what
+/// a run reads.
 fn snapshot_dir(root: &Path) -> Result<Option<PathBuf>, String> {
     let current = root.join("current");
-    if std::fs::symlink_metadata(&current).is_ok() {
-        return std::fs::canonicalize(&current)
-            .map(Some)
-            .map_err(|e| format!("{}: {e}", current.display()));
-    }
-    Ok(root.join(MANIFEST_NAME).exists().then(|| root.to_path_buf()))
+    let dir = if std::fs::symlink_metadata(&current).is_ok() {
+        current
+    } else if root.join(MANIFEST_NAME).exists() {
+        root.to_path_buf()
+    } else {
+        return Ok(None);
+    };
+    std::fs::canonicalize(&dir)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// A snapshot's `MANIFEST.tsv`: its id, and each list's size and SHA-256 as written there.
@@ -220,6 +224,17 @@ fn queries(names: &[Vec<Vec<u8>>], ips: &[IpAddr]) -> Vec<Query> {
     out
 }
 
+fn write_report(report: &str) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test report file write"
+    )]
+    let _ = std::fs::write(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("top-lists-report.txt"),
+        report,
+    );
+}
+
 #[test]
 fn top_lists_differential() {
     let Some(bin) = common::oracle_bin("top_lists_differential") else {
@@ -232,7 +247,9 @@ fn top_lists_differential() {
             root.display()
         );
         assert!(!common::live(), "PICKET_PARITY_LIVE=1: {missing}");
-        eprintln!("NO LIVE COMPARISON: {missing}");
+        let report = format!("NO LIVE COMPARISON: {missing}");
+        eprintln!("{report}");
+        write_report(&report);
         return;
     };
     let manifest = read_manifest(&dir).unwrap_or_else(|e| panic!("{e}"));
@@ -302,14 +319,7 @@ fn top_lists_differential() {
         }
     }
     eprintln!("{report}");
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test report file write"
-    )]
-    let _ = std::fs::write(
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join("top-lists-report.txt"),
-        &report,
-    );
+    write_report(&report);
     assert!(failures.is_empty(), "below 99.99 %: {failures:?}\n{report}");
 }
 
@@ -477,6 +487,11 @@ cat "$STUB/upstream/${3##*/}" > "$2.whole" && mv "$2.whole" "$2" || { rm "$2.who
             rig.ok(&["verify"])
                 .contains(&format!("snapshot {} verified", manifest.id))
         );
+        // The link itself, named as the snapshot, is resolved too.
+        assert_eq!(
+            snapshot_dir(&rig.cache().join("current")).unwrap(),
+            Some(first.clone())
+        );
 
         // The same bytes are the same snapshot, whose files (the fetch time too) stay as they were.
         rig.ok(&["fetch"]);
@@ -631,6 +646,11 @@ cat "$STUB/upstream/${3##*/}" > "$2.whole" && mv "$2.whole" "$2" || { rm "$2.who
             ),
             ("an http URL", edit("https://", "http://"), false),
             ("no revision", edit("\tversion v1", "\t"), false),
+            (
+                "a revision that isn't ASCII",
+                edit("version v1", "version \u{e9}"),
+                false,
+            ),
         ];
         let sum = first.split('\t').nth(2).unwrap();
         cases.push(("a bad digest", edit(sum, &sum.to_uppercase()), false));
