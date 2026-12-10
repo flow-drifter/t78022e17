@@ -8,6 +8,7 @@ import { mutations } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { checkSchema } from "@/test/contract";
 import doc from "@/api/openapi.json";
+import { invalidateConfig } from "@/api/queries";
 import { clearFollows } from "@/features/rollout/follow";
 import type { EdgeStatusView, EdgeView, ListenerDef, ListenerEdgeFit } from "@/api/types";
 import { hasInventory, inventoryOf, isInterfaceName, linkWords } from "@/features/network/inventory";
@@ -33,13 +34,13 @@ const INTERFACES = {
   items: [{ name: "br0", index: 3, up: true, carrier: true, kind: "bridge", mac: "02:00:00:00:00:01", addresses: ["192.168.1.1/24", "fd00::1/64"] }],
 };
 /** Core's check of a draft on an edge with this status, as the page gets it. */
-const fitOn = (d: { bind: string; interfaces: string[] }, status: EdgeStatusView | undefined): CoreFit => ({
+const fitOn = (d: { bind: string; interfaces: string[] }, status: EdgeStatusView | undefined, taken?: string): CoreFit => ({
   state: "read",
-  fit: { edge: EDGE_ID, name: "gw", ...listenerFit(d, status) } as ListenerEdgeFit,
+  fit: { edge: EDGE_ID, name: "gw", ...listenerFit(d, status, taken) } as ListenerEdgeFit,
 });
 const edge = EDGE as unknown as EdgeView;
 const listener = LISTENER as unknown as ListenerDef;
-const draft = { id: "new", bind: "192.168.1.1:53", edges: [EDGE_ID], interfaces: [] };
+const draft = { bind: "192.168.1.1:53", edges: [EDGE_ID], interfaces: [] };
 const FAILED = { kind: "listener_failed", key: "doh-lan", since: "2026-11-23T10:41:10Z", detail: "bind 192.168.1.1:443: Address already in use (os error 98)" };
 
 describe("what is known about a draft listener on an edge", () => {
@@ -201,7 +202,7 @@ describe("what is known about a draft listener on an edge", () => {
     expect(refused.state).toBe("problem");
     expect(refused.lines.find((l) => l.code === "interface_missing")).toMatchObject({ tone: "problem", text: "It reports no interface named lan0, so the listener would accept nothing from it." });
     // Another listener on the same address of this edge: core refuses it, so no other network is said to serve either.
-    const taken = checkDraftOnEdge(both, edge, st, fitOn(both, st), [{ ...listener, id: "other", bind: both.bind, edges: [EDGE_ID] }]);
+    const taken = checkDraftOnEdge(both, edge, st, fitOn(both, st, "other"), [{ ...listener, id: "other", bind: both.bind, edges: [EDGE_ID] }]);
     expect(taken.state).toBe("problem");
     expect(taken.lines.find((l) => l.code === "interface_missing")?.tone).toBe("problem");
   });
@@ -230,11 +231,16 @@ describe("what is known about a draft listener on an edge", () => {
   it("names the listener that already uses the address on the edge", () => {
     const st = edgeStatus();
     const taken = { ...draft, bind: "192.168.1.1:443" };
-    const c = checkDraftOnEdge(taken, edge, st, fitOn(taken, st), [listener]);
+    const c = checkDraftOnEdge(taken, edge, st, fitOn(taken, st, "doh-lan"), [listener]);
     expect(c.lines[0]).toMatchObject({ code: "bind_conflict", tone: "problem" });
     expect(c.lines[0]!.text).toMatch(/^The listener DoH LAN already uses 192\.168\.1\.1:443 on this edge/);
-    // The listener being edited is not a clash with itself.
-    expect(checkDraftOnEdge({ ...taken, id: "doh-lan" }, edge, st, fitOn(taken, st), [listener]).lines.some((l) => l.code === "bind_conflict")).toBe(false);
+    // Core found another spelling of the address: both are said.
+    const mapped = { ...draft, bind: "[::ffff:192.168.1.1]:443" };
+    expect(checkDraftOnEdge(mapped, edge, st, fitOn(mapped, st, "doh-lan"), [listener]).lines[0]!.text).toMatch(/already uses 192\.168\.1\.1:443 \(the same address as \[::ffff:192\.168\.1\.1\]:443\) on this edge/);
+    // A listener the page has not read is named by its id.
+    expect(checkDraftOnEdge(taken, edge, st, fitOn(taken, st, "fresh"), [listener]).lines[0]!.text).toMatch(/^The listener fresh already uses 192\.168\.1\.1:443 on this edge/);
+    // Core decides: the page compares nothing with the listeners it holds.
+    expect(checkDraftOnEdge(taken, edge, st, fitOn(taken, st), [listener]).lines.some((l) => l.code === "bind_conflict")).toBe(false);
   });
 });
 
@@ -622,7 +628,7 @@ describe("a listener's page", () => {
     expect(within(check()).getByText("Nothing in the way")).toBeInTheDocument();
     expect(within(check()).getByText("The address and interfaces are among those it reports now.")).toBeInTheDocument();
     const asked = () => calls.filter((c) => c.method === "POST" && c.path === "/listener-checks");
-    expect(asked().at(-1)?.body).toEqual({ bind: "192.168.1.1:443", interfaces: [], edges: [EDGE_ID] });
+    expect(asked().at(-1)?.body).toEqual({ id: "doh-lan", bind: "192.168.1.1:443", interfaces: [], edges: [EDGE_ID] });
     const before = asked().length;
     // An address the edge does not hold: typed in one go, asked once, and core's finding is shown.
     const ip = within(form).getByLabelText(/^IP address/);
@@ -635,6 +641,29 @@ describe("a listener's page", () => {
     expect(asked().at(-1)?.body).toMatchObject({ bind: "10.9.9.9:443" });
     // A check is a read: nothing was changed by it.
     expect(mutations(calls)).toHaveLength(0);
+  });
+
+  it.each([
+    ["[::]:53", "[0:0:0:0:0:0:0:0]:53"],
+    ["0.0.0.0:53", "[::ffff:0.0.0.0]:53"],
+    ["[fd00::1]:53", "[fd00:0::1]:53"],
+  ])("says core's clash of %s with another listener's %s on an edge", async (bind, other) => {
+    const status = edgeStatus({ interfaces: INTERFACES });
+    const dns = { ...LISTENER, proto: "dns", tls: null, api: false, interfaces: ["br0"] };
+    const mine = { ...dns, id: "mine", name: "Mine", bind, edges: [EDGE_ID, "e-b"] };
+    const { calls, state } = networkCore({ edges: [EDGE, EDGE_B], listeners: [mine, { ...dns, id: "other", name: "Other", bind: other, edges: [EDGE_ID] }], statuses: { [EDGE_ID]: status, "e-b": { ...status, edge: "e-b" } } });
+    const { queryClient } = renderApp("/listeners/mine");
+    const form = await screen.findByRole("form", { name: "Edit listener" }, T);
+    const check = (name: string) => document.getElementById(within(form).getByRole("checkbox", { name }).getAttribute("aria-describedby") ?? "") as HTMLElement;
+    // The other listener is on this edge only; on neither is the edited one in its own way.
+    await waitFor(() => expect(check("gw <img src=x onerror=alert(1)>")).toHaveTextContent(`The listener Other already uses ${other} (the same address as ${bind}) on this edge.`), T);
+    expect(check("gw <img src=x onerror=alert(1)>")).toHaveAttribute("data-check", "problem");
+    expect(check("Office")).toHaveAttribute("data-check", "ok");
+    expect(calls.filter((c) => c.method === "POST" && c.path === "/listener-checks").at(-1)?.body).toMatchObject({ id: "mine", bind });
+    // The other listener goes away: core is asked again.
+    state.listeners = [mine];
+    act(() => invalidateConfig(queryClient, "listeners"));
+    await waitFor(() => expect(check("gw <img src=x onerror=alert(1)>")).toHaveAttribute("data-check", "ok"), T);
   });
 
   it("says so when core cannot check the draft, and still lets it be saved", async () => {
@@ -906,8 +935,8 @@ describe("the mock core's listener check against core's contract", () => {
     expect(checkSchema({ $ref: "#/components/schemas/InterfacesView" }, { ...INTERFACES, state: "unavailable" }, "interfaces")).toEqual([]);
     const flag = { id: "doh-lan", bind: "[::]:53", allowed: true, fit: { state: "problem", inventory: "ok", problems: [{ code: "interface_missing", detail: "br7" }] } };
     expect(checkSchema({ $ref: "#/components/schemas/ListenerFlag" }, flag, "listener")).toEqual([]);
-    // Every code core states but a refused bind (said as "Refused") is worded for a saved listener.
-    for (const code of ProblemCodes.filter((c) => c !== "bind_not_permitted")) {
+    // Every code core states but a refused bind (said as "Refused") and a clash (only a draft's) is worded for a saved listener.
+    for (const code of ProblemCodes.filter((c) => c !== "bind_not_permitted" && c !== "bind_conflict")) {
       const l = { ...listener, bind: "10.9.9.9:53", interfaces: ["x"] };
       expect(fitLine(l, { state: "problem", inventory: "ok", problems: [{ code: code as "interface_missing", detail: code === "address_missing" ? "10.9.9.9" : "x" }] }), code).toMatchObject({ tone: "problem" });
     }

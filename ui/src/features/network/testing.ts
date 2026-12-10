@@ -3,6 +3,7 @@
 import fixtures from "@/test/fixtures/core.json";
 import { atPath, differing, putPath } from "@/test/helpers";
 import { edgeIntentView, edgeView } from "@/test/local-core";
+import { bindConflict } from "@/test/listener-core";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import type { EdgeStatusView } from "@/api/types";
 
@@ -63,9 +64,10 @@ export function releaseState(running: string | null, offered: string | null, nex
  * Core's check of a listener draft on one edge (edges/interfaces.rs `check_listener`), from the
  * edge's status as a test holds it: the bind against the hello's `allowed_binds`, and, only with
  * a current inventory (`interfaces.state: "ok"`), the names and the address against it. A report
- * that is cut short proves nothing missing.
+ * that is cut short proves nothing missing. `taken`: the id of another listener that has the
+ * address on the edge (`bindConflict`).
  */
-export function listenerFit(draft: { bind?: string; interfaces?: string[] }, status: Rec | undefined) {
+export function listenerFit(draft: { bind?: string; interfaces?: string[] }, status: Rec | undefined, taken?: string) {
   const hello = status?.hello as { allowed_binds?: string[] } | null | undefined;
   const inv = (status?.interfaces as { state?: string; truncated?: boolean; items?: { name: string; addresses?: string[] }[] } | undefined) ?? { state: "never", items: [] };
   const bind = draft.bind ?? "";
@@ -86,6 +88,7 @@ export function listenerFit(draft: { bind?: string; interfaces?: string[] }, sta
       else problems.push({ code: "address_missing", detail: ip });
     }
   }
+  if (taken !== undefined) problems.push({ code: "bind_conflict", detail: taken });
   return { state: problems.length > 0 ? "problem" : inv.state === "ok" && !unseen ? "ok" : "unknown", inventory: inv.state ?? "never", problems };
 }
 
@@ -125,9 +128,9 @@ export function networkCore(start: Partial<NetworkCore> = {}, extra: Route[] = [
       method: "POST",
       path: "/listener-checks",
       body: (c: Call) => {
-        const draft = c.body as { bind?: string; interfaces?: string[]; edges?: string[] };
+        const draft = c.body as { id?: string; bind?: string; interfaces?: string[]; edges?: string[] };
         const ids = [...new Set(draft.edges?.length ? draft.edges : state.edges.map((e) => e.id as string))].sort();
-        return { edges: ids.map((edge) => ({ edge, name: (state.edges.find((e) => e.id === edge)?.name as string | undefined) ?? null, ...listenerFit(draft, state.statuses[edge] as Rec | undefined) })) };
+        return { edges: ids.map((edge) => ({ edge, name: (state.edges.find((e) => e.id === edge)?.name as string | undefined) ?? null, ...listenerFit(draft, state.statuses[edge] as Rec | undefined, bindConflict(state.listeners as { id?: string; bind?: string; edges?: string[] }[], draft, edge)?.id) })) };
       },
     },
     {

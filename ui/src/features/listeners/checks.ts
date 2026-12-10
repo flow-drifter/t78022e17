@@ -10,8 +10,8 @@ import { hasInventory, inventoryOf } from "@/features/network/inventory";
 // before saving, what is known about the draft on each edge; after saving, what each edge reports.
 // Before saving, core checks the draft against what each edge permits (`hello.allowed_binds`,
 // matched as exact text or `*`) and against the interfaces and addresses it reports
-// (`POST /listener-checks`, #125): the page words core's answer and adds what only the
-// configuration says (another listener on the same address). "Permitted" is never shown as "this
+// (`POST /listener-checks`, #125), and against the other listeners of each edge: the page words
+// core's answer. "Permitted" is never shown as "this
 // will work": that is said only of an edge whose current report holds everything the draft names.
 // After saving, an edge reports a `listener_failed` condition with the reason when it could not
 // open a listener, and a `listener_rejected` event.
@@ -42,7 +42,6 @@ export interface EdgeCheck {
 
 /** What the listener form has, as far as the checks need it. */
 export interface ListenerDraft {
-  id: string;
   bind: string;
   edges: string[];
   interfaces: string[];
@@ -89,16 +88,22 @@ export function whyNotKnown(fit: Pick<ListenerFit, "inventory" | "state">, onlin
 }
 
 /**
- * What is known, before saving, about a draft listener on one edge: core's check of it in words,
- * with what the configuration itself says. Core decides what is missing; nothing is compared here.
+ * What is known, before saving, about a draft listener on one edge: core's check of it in words.
+ * Core decides what is missing and which listener clashes; nothing is compared here. `listeners`
+ * (the saved ones) only names the listener core says has the address.
  */
-export function checkDraftOnEdge(draft: ListenerDraft, edge: EdgeView, status: EdgeStatusView | undefined, core: CoreFit, others: ListenerDef[]): EdgeCheck {
+export function checkDraftOnEdge(draft: ListenerDraft, edge: EdgeView, status: EdgeStatusView | undefined, core: CoreFit, listeners: ListenerDef[]): EdgeCheck {
   const id = edge.id ?? "";
   const lines: CheckLine[] = [];
-  const clash = others.find((l) => l.id !== draft.id && l.bind === draft.bind && (l.edges ?? []).includes(id));
-  if (clash) lines.push({ code: "bind_conflict", tone: "problem", text: `The listener ${clash.name || clash.id} already uses ${draft.bind} on this edge. Core refuses two listeners on one address and port of an edge.` });
-
   const problems = core.state === "read" ? core.fit.problems : [];
+  const clash = problems.find((p) => p.code === "bind_conflict");
+  if (clash) {
+    const other = listeners.find((l) => l.id === clash.detail);
+    const bound = other?.bind ?? draft.bind;
+    const same = bound === draft.bind ? "" : ` (the same address as ${draft.bind})`;
+    lines.push({ code: "bind_conflict", tone: "problem", text: `The listener ${other?.name || clash.detail} already uses ${bound}${same} on this edge. Core refuses two listeners on one address and port of an edge.` });
+  }
+
   const allowed = permittedBinds(status);
   // Core's answer where there is one; until then the edge's own list, matched the same way.
   const refused = core.state === "read" ? problems.some((p) => p.code === "bind_not_permitted") : allowed !== null && !allowed.some((b) => b === "*" || b === draft.bind);
@@ -128,7 +133,7 @@ export function checkDraftOnEdge(draft: ListenerDraft, edge: EdgeView, status: E
   const needs = inventoryNeeds(draft.bind, draft.interfaces);
   const what = needs ?? "the interfaces exist";
   const unknown = (why: string): CheckLine => ({ code: "inventory_unknown", tone: "unknown", text: `Not known whether ${what} on it: ${why}` });
-  const problemsOf = core.state === "read" ? problems.filter((p) => p.code !== "bind_not_permitted") : [];
+  const problemsOf = core.state === "read" ? problems.filter((p) => p.code !== "bind_not_permitted" && p.code !== "bind_conflict") : [];
   // A wildcard or loopback address with no interface named needs nothing of the report, as the
   // saved listener's check says (`fitLine`): nothing is unknown about it.
   const at = splitBind(draft.bind);
@@ -149,7 +154,7 @@ export function checkDraftOnEdge(draft: ListenerDraft, edge: EdgeView, status: E
     }
     if (gone.length > 0) lines.push({ code: "address_missing", tone: "problem", text: `None of its interfaces has the address ${gone.join(", ")}, so it could not open the listener there.` });
     if (absent.length === 0 && gone.length === 0) {
-      // A refused bind makes core's answer `problem` and hides an `unknown` (something not in a
+      // A refused or taken bind makes core's answer `problem` and hides an `unknown` (something not in a
       // report cut short): "among those it reports" is said only when that cannot be.
       const inv = inventoryOf(status);
       const cut = core.fit.state !== "ok" && hasInventory(inv) && inv.truncated;

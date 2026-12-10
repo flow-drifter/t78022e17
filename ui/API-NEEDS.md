@@ -751,7 +751,7 @@ consistently (decision record 0070).
   "addresses": ["192.168.1.1/24", "fd00::1/64"] }] }`.
 - `POST /listener-checks` with a `ListenerDef` → `{ "edges": [{ "edge": "e-1", "name": "…",
   "state": "ok"|"problem"|"unknown", "inventory": "ok"|"stale"|"unavailable"|"never",
-  "problems": [{code: "interface_missing"|"bind_not_permitted"|"address_missing",
+  "problems": [{code: "interface_missing"|"bind_not_permitted"|"address_missing"|"bind_conflict",
   "detail": "…"}] }] }`; `unknown` when the edge's inventory is stale/never, or is cut short
   and doesn't list something the listener needs. (Not `/listeners/validate`: that would take
   the listener id `validate`.)
@@ -781,8 +781,8 @@ leaves some interfaces or addresses out. `features/network/inventory.ts` reads i
   redirect check), worked out in the UI as A-6's fallback is. The report as core sends it is on the Advanced tab, under the
   edge's own reports: core keeps it out of the stored heartbeat, so it is named there separately.
 
-The listener form asks `POST /listener-checks` for the draft (its `bind`, `interfaces` and
-`edges`; debounced, read like a GET) and words core's answer per edge
+The listener form asks `POST /listener-checks` for the draft (the edited listener's `id`, its
+`bind`, `interfaces` and `edges`; debounced, read like a GET) and words core's answer per edge
 (`features/listeners/checks.ts`): the page compares nothing itself, so a stale report is "not
 known" and not a problem, as core judges it; an edge that has only some of the names chosen is
 partly covered, not broken. After a save the page says what the edge reports (opened, failed with

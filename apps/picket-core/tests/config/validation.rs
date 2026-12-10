@@ -386,6 +386,55 @@ fn managed_names_under_lanca_zones() {
     );
 }
 
+/// Two listeners clash on one edge when they bind the same socket address, however each is
+/// spelled; the spelling itself is kept, as an edge's `allowed_binds` is matched as text.
+#[test]
+fn a_bind_clashes_with_another_spelling_of_its_address() {
+    let mut c = Cfg::new();
+    for e in ["e1", "e2"] {
+        let key = picket_api::ids::fingerprint_spki(e.as_bytes());
+        c.ok(EntityKind::Edge, json!({"id": e, "name": e, "key": key}));
+    }
+    let listener = |id: &str, bind: &str, edge: &str| json!({"id": id, "name": id, "proto": "dns", "bind": bind, "interfaces": ["br0"], "edges": [edge]});
+    for (id, saved, other) in [
+        ("any", "[::]:53", "[0:0:0:0:0:0:0:0]:53"),
+        ("any4", "0.0.0.0:54", "[::ffff:0.0.0.0]:54"),
+        ("ula", "[fd00::1]:55", "[fd00:0::1]:55"),
+        ("lan", "[::ffff:192.168.1.1]:56", "192.168.1.1:56"),
+    ] {
+        c.ok(EntityKind::Listener, listener(id, saved, "e1"));
+        let e = c
+            .create(EntityKind::Listener, listener("z", other, "e1"))
+            .unwrap_err();
+        let text = format!("{e:?}");
+        assert!(text.contains("bind_conflict"), "{other}: {text}");
+        assert!(
+            text.contains(&format!("already binds {saved} (the same address as {other})")),
+            "{other}: {text}"
+        );
+        // Saving a listener again, in either spelling, is no clash with itself.
+        for bind in [other, saved] {
+            let o = c
+                .update(EntityKind::Listener, id, listener(id, bind, "e1"))
+                .unwrap();
+            assert_eq!(o.entity.unwrap()["bind"], bind);
+        }
+        // Nor is the same address on another edge, or another port.
+        c.ok(EntityKind::Listener, listener(&format!("{id}-e2"), other, "e2"));
+        c.ok(
+            EntityKind::Listener,
+            listener(&format!("{id}-port"), &format!("{saved}53"), "e1"),
+        );
+    }
+    // One link-local address on two links is two addresses.
+    c.ok(EntityKind::Listener, listener("link2", "[fe80::1%2]:57", "e1"));
+    c.ok(EntityKind::Listener, listener("link3", "[fe80::1%3]:57", "e1"));
+    refused(
+        c.create(EntityKind::Listener, listener("z", "[fe80:0::1%3]:57", "e1")),
+        "bind_conflict",
+    );
+}
+
 #[test]
 fn safety_check_against_names_only_warn_bundles_in_either_order() {
     let mut c = Cfg::new();

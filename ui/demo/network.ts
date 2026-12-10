@@ -9,6 +9,7 @@ import { demoRetentionH } from "./system";
 import { createHash, X509Certificate } from "node:crypto";
 import type { EdgeDef, ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
+import { bindConflict } from "../src/test/listener-core";
 import { NetStore, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
 
 interface Answer {
@@ -279,11 +280,12 @@ function checkReportedInventory(l: { interfaces?: string[] }, bind: string, inv:
 }
 
 /** Core's check of a listener on one edge (edges/interfaces.rs `check_listener`). */
-function listenerFit(l: { bind?: string; interfaces?: string[] }, id: string, inv: Rec, connected: boolean): Rec {
+function listenerFit(l: { bind?: string; interfaces?: string[] }, id: string, inv: Rec, connected: boolean, taken?: string): Rec {
   const bind = l.bind ?? "";
   const problems: Rec[] = [];
   if (connected && !(ALLOWED[id] ?? ["*"]).some((b) => b === "*" || b === bind)) problems.push({ code: "bind_not_permitted", detail: bind });
   const unseen = inv.state === "ok" && checkReportedInventory(l, bind, inv, problems);
+  if (taken !== undefined) problems.push({ code: "bind_conflict", detail: taken });
   let state = "unknown";
   if (problems.length > 0) state = "problem";
   else if (inv.state === "ok" && !unseen) state = "ok";
@@ -543,11 +545,11 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
 
     if (seg[0] === "listeners") {
       const def = body as ListenerDef;
-      const clash = (id: string | undefined) =>
-        n.listeners.find((l) => l.id !== id && l.bind === def.bind && (l.edges ?? []).some((e) => (def.edges ?? []).includes(e)));
+      const clash = (id: string | undefined) => (def.edges ?? []).map((e) => bindConflict(n.listeners, { ...def, id }, e)).find((l) => l !== undefined);
       const issue = (other: ListenerDef) => {
         const edge = (other.edges ?? []).find((e) => (def.edges ?? []).includes(e)) ?? "";
-        const message = `listener "${other.id}" already binds ${def.bind} on edge "${edge}"`;
+        const same = other.bind === def.bind ? "" : ` (the same address as ${def.bind})`;
+        const message = `listener "${other.id}" already binds ${other.bind}${same} on edge "${edge}"`;
         return refuse(422, "invalid", message, [{ severity: "error", entity: "listener", id: def.id ?? "", field: "bind", code: "bind_conflict", message }]);
       };
       if (method === "POST" && seg.length === 1) {
@@ -617,7 +619,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       return ok({
         edges: ids.map((id) => {
           const e = s.edges.find((x) => x.def.id === id);
-          return { edge: id, name: e?.def.name ?? null, ...listenerFit(draft, id, e ? interfacesOf(id, e.online, e.lastSeen ? iso(e.lastSeen) : null, now) : { state: "never", items: [] }, !!e) };
+          return { edge: id, name: e?.def.name ?? null, ...listenerFit(draft, id, e ? interfacesOf(id, e.online, e.lastSeen ? iso(e.lastSeen) : null, now) : { state: "never", items: [] }, !!e, bindConflict(n.listeners, draft, id)?.id) };
         }),
       });
     }

@@ -6554,7 +6554,10 @@ export interface components {
             /** @description `None` until the edge's hello reported `allowed_binds`. */
             allowed?: boolean | null;
             bind: string;
-            /** @description The same check `POST /listener-checks` makes for a draft. */
+            /**
+             * @description The check `POST /listener-checks` makes for a draft, without `bind_conflict`: a save
+             *     refuses that.
+             */
             fit: components["schemas"]["ListenerFit"];
             id: string;
         };
@@ -6577,7 +6580,10 @@ export interface components {
         };
         ListenerProblem: {
             code: components["schemas"]["ProblemCode"];
-            /** @description What it concerns: the bind, the interface name or the address. */
+            /**
+             * @description What it concerns: the bind, the interface name, the address, or the id of the other
+             *     listener (`bind_conflict`).
+             */
             detail: string;
         };
         ListenerProto: ("dot" | "doh") | "dns";
@@ -7976,7 +7982,7 @@ export interface components {
         /** @description What a private-range PTR query that none of the profile's forward zones covers gets. */
         PrivateReverse: "nxdomain" | "upstream";
         /** @description Why a listener doesn't fit an edge. */
-        ProblemCode: "bind_not_permitted" | "interface_missing" | "address_missing";
+        ProblemCode: "bind_not_permitted" | "interface_missing" | "address_missing" | "bind_conflict";
         /** @description A profile: the edge's fields plus core-only ones. */
         ProfileDef: {
             /**

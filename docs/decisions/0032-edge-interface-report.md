@@ -70,9 +70,15 @@ what it concerns:
   loopback bind needs no address. A report that was cut short (`truncated`) proves nothing
   missing: what isn't in it may be among what was left out, so it gives `unknown`, not a
   problem.
+- `bind_conflict`: another listener saved on the edge already binds the draft's address and port,
+  in any spelling (an IPv4-mapped address is its IPv4 address); `detail` is that listener's id.
+  The listener with the draft's own `id` doesn't count, so an edit doesn't clash with itself. A
+  save is refused for the same clash. Only the comparison is canonical: a bind is kept and sent as
+  written, because `allowed_binds` is matched as text.
 
 It changes nothing and refuses nothing. A saved listener carries the same check as
-`EdgeStatusView.listeners[].fit`, so the edge page and the listener form agree.
+`EdgeStatusView.listeners[].fit`, without `bind_conflict` (no saved listener has one), so the edge
+page and the listener form agree.
 
 **Privacy.** The report names the device's networks. It is shown in the edge's status and used
 by the check, and goes nowhere else: it is taken out of the heartbeat before the heartbeat is

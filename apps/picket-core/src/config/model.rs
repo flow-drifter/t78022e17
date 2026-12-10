@@ -8,7 +8,7 @@
 //! `preset`; an edge's budgets.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use picket_api::DurationStr;
 use picket_api::edge_config::{
@@ -251,6 +251,18 @@ pub struct ListenerDef {
     pub limits: ListenerLimits,
     /// The edges it is assigned to.
     pub edges: Vec<String>,
+}
+
+impl ListenerDef {
+    /// The socket address `bind` names, the same for every spelling of it: an IPv4-mapped IPv6
+    /// address is its IPv4 address. `None` when `bind` is not `ip:port`. Only for comparing
+    /// listeners: an edge's `allowed_binds` is matched against the text of `bind`.
+    pub fn bind_addr(&self) -> Option<SocketAddr> {
+        let mut addr: SocketAddr = self.bind.parse().ok()?;
+        // Keeps an IPv6 scope id: one link-local address on two links is two addresses.
+        addr.set_ip(addr.ip().to_canonical());
+        Some(addr)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

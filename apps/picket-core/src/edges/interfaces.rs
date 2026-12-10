@@ -239,12 +239,16 @@ pub enum ProblemCode {
     InterfaceMissing,
     /// The listener binds a specific address the edge doesn't hold: it can't bind.
     AddressMissing,
+    /// Another listener already binds the same address and port on the edge, in any spelling:
+    /// saving this one is refused. Only in a draft's check (`POST /listener-checks`).
+    BindConflict,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ListenerProblem {
     pub code: ProblemCode,
-    /// What it concerns: the bind, the interface name or the address.
+    /// What it concerns: the bind, the interface name, the address, or the id of the other
+    /// listener (`bind_conflict`).
     pub detail: String,
 }
 

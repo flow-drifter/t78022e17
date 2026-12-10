@@ -537,8 +537,9 @@ pub struct ListenerValidation {
     pub edges: Vec<ListenerEdgeFit>,
 }
 
-/// Checks a listener draft against what each of its edges reports and permits, before it is
-/// saved. It changes nothing and refuses no problem: a listener may be saved with problems (an
+/// Checks a listener draft against what each of its edges reports and permits, and against the
+/// other listeners saved there (all but the one with the draft's `id`), before it is saved. It
+/// changes nothing and refuses no problem: a listener may be saved with problems (an
 /// interface that isn't there yet), and the edge's own checks decide when it applies the config.
 /// It refuses a draft naming more distinct edges than are configured (at least one), rather than
 /// leave some of them out.
@@ -563,11 +564,18 @@ async fn validate_listener(
         .into_iter()
         .map(|id| {
             let live = s.edges.hub.live(&id);
-            let fit = crate::edges::interfaces::check_listener(
+            let mut fit = crate::edges::interfaces::check_listener(
                 &draft,
                 &live,
                 crate::edges::interfaces::current(&live),
             );
+            if let Some(other) = crate::config::validate::bind_conflict(&m, &draft, &id) {
+                fit.state = crate::edges::interfaces::FitState::Problem;
+                fit.problems.push(crate::edges::interfaces::ListenerProblem {
+                    code: crate::edges::interfaces::ProblemCode::BindConflict,
+                    detail: other.id.clone(),
+                });
+            }
             ListenerEdgeFit {
                 name: m.edges.get(&id).map(|e| e.name.clone()),
                 edge: id,

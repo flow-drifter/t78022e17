@@ -1729,7 +1729,8 @@ pub struct ListenerFlag {
     pub bind: String,
     /// `None` until the edge's hello reported `allowed_binds`.
     pub allowed: Option<bool>,
-    /// The same check `POST /listener-checks` makes for a draft.
+    /// The check `POST /listener-checks` makes for a draft, without `bind_conflict`: a save
+    /// refuses that.
     pub fit: crate::edges::interfaces::ListenerFit,
 }
 
