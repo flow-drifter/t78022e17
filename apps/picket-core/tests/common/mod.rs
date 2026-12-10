@@ -113,9 +113,16 @@ pub fn snapshot_dir(from: &Path, to: &Path) {
     copy_files(from, to);
 }
 
+/// The entries of `dir`, none when a running core removed it after its parent's listing named it.
+fn entries(dir: &Path) -> Vec<std::fs::DirEntry> {
+    match std::fs::read_dir(dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        r => r.unwrap().map(Result::unwrap).collect(),
+    }
+}
+
 fn snapshot_dbs(from: &Path, to: &Path) {
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
+    for e in entries(from) {
         let name = e.file_name().to_string_lossy().into_owned();
         let t = to.join(&name);
         if e.file_type().unwrap().is_dir() {
@@ -133,8 +140,7 @@ fn snapshot_dbs(from: &Path, to: &Path) {
 }
 
 fn copy_files(from: &Path, to: &Path) {
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
+    for e in entries(from) {
         let name = e.file_name().to_string_lossy().into_owned();
         let t = to.join(&name);
         let kind = e.file_type().unwrap();
