@@ -76,9 +76,9 @@ pub struct SelfTests {
 
 impl SelfTests {
     /// The provider was saved: its test runs now.
-    pub fn due_now(&self, provider: &str) {
+    pub fn due_now(&self, provider: &str, now: Timestamp) {
         if let Ok(mut n) = self.next.lock() {
-            n.insert(provider.to_string(), (crate::util::now(), "save"));
+            n.insert(provider.to_string(), (now, "save"));
         }
         self.wake.notify_one();
     }
@@ -97,10 +97,10 @@ impl SelfTests {
         let when = match &last {
             Some(l) if l.state == SelfTestState::Suspect => Some(suspect_retest_at(
                 crate::util::parse_ts(&l.at),
-                crate::util::now(),
+                state.clock.now(),
                 retest,
             )),
-            _ => next_scheduled(state, provider, crate::util::now()),
+            _ => next_scheduled(state, provider, state.clock.now()),
         };
         if let (Some(when), Ok(mut n)) = (when, self.next.lock()) {
             n.insert(provider.to_string(), (when, "schedule"));
@@ -158,13 +158,13 @@ pub async fn run(state: SharedState) {
             let model = state.lookups.model();
             for id in model.lookup_providers.keys() {
                 match state.lookups.selftests.next_of(id) {
-                    Some((_, "save")) => state.lookups.selftests.set_next(id, crate::util::now(), "save"),
+                    Some((_, "save")) => state.lookups.selftests.set_next(id, state.clock.now(), "save"),
                     _ => state.lookups.selftests.schedule_initial(&state, id),
                 }
             }
         }
         was_unsynced = !synced;
-        let now = crate::util::now();
+        let now = state.clock.now();
         let model = state.lookups.model();
         for id in model.lookup_providers.keys().filter(|_| synced) {
             let next = state.lookups.selftests.next_of(id);
@@ -284,7 +284,7 @@ pub async fn run_one(
             .await?
     };
     let (next_state, action) = picket_lookup::selftest::next_state(prior, &run.result);
-    let now = crate::util::now();
+    let now = state.clock.now();
     let next_at = match action {
         SelfTestAction::RetestIn(d) => {
             Some(now + jiff::SignedDuration::try_from(d).unwrap_or(jiff::SignedDuration::from_mins(5)))

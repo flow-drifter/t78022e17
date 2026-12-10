@@ -599,7 +599,7 @@ fn spawn_disk_watch(state: SharedState) {
                 continue;
             };
             let low = disk_low(free, total);
-            let now = crate::util::now();
+            let now = state.clock.now();
             let mono = tokio::time::Instant::now();
             low_since = if low { low_since.or(Some(mono)) } else { None };
             let since = crate::clock::held_since(low_since, mono, now);

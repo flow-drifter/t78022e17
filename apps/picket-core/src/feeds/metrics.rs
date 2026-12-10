@@ -27,7 +27,7 @@ fn labels(feed: &str, extra: &[(&str, &str)]) -> Labels {
 
 /// A check happened.
 pub async fn check(state: &AppState, feed: &str, ok: bool) {
-    let now = jiff::Timestamp::now().as_millisecond();
+    let now = state.clock.now().as_millisecond();
     state
         .metrics
         .count(
@@ -54,7 +54,7 @@ pub async fn run_stored(
     parse_errors: u64,
     download: bool,
 ) {
-    let now = jiff::Timestamp::now().as_millisecond();
+    let now = state.clock.now().as_millisecond();
     let mut items = Vec::new();
     if matches!(status, RunStatus::Accepted | RunStatus::EntriesExpired) {
         for t in picket_rules::RuleType::ALL {
@@ -95,6 +95,9 @@ pub async fn run_stored(
                 )
             })
             .collect();
-        state.metrics.gauges(&state.metrics_db, gauges).await;
+        state
+            .metrics
+            .gauges(&state.metrics_db, &state.clock, gauges)
+            .await;
     }
 }

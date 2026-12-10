@@ -85,7 +85,7 @@ async fn healthz(State(s): State<SharedState>, Query(q): Query<HealthQuery>) -> 
         return unavailable();
     }
     if q.edges.as_deref() == Some("1") {
-        match crate::edges::all_healthy(&s.db, crate::util::now()).await {
+        match crate::edges::all_healthy(&s.db, s.clock.now()).await {
             Ok(true) => {}
             _ => return unavailable(),
         }

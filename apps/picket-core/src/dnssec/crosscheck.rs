@@ -129,12 +129,12 @@ impl Check {
     }
 }
 
-/// `crosscheck{check, result}`.
-pub fn count(check: &str, result: &str) -> (String, crate::metrics::Labels, i64, f64) {
+/// `crosscheck{check, result}` at `at`.
+pub fn count(check: &str, result: &str, at: jiff::Timestamp) -> (String, crate::metrics::Labels, i64, f64) {
     (
         "crosscheck".into(),
         crate::metrics::labels("", &[("check", check), ("result", result)]),
-        jiff::Timestamp::now().as_millisecond(),
+        at.as_millisecond(),
         1.0,
     )
 }
@@ -654,7 +654,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
                 )?;
             }
             // The counts commit with the drop (README §2 Restarts).
-            let mut counts: Vec<_> = rows.iter().map(|(_, _, c)| count(c, "dropped")).collect();
+            let mut counts: Vec<_> = rows.iter().map(|(_, _, c)| count(c, "dropped", now)).collect();
             if !rows.is_empty() {
                 let reason = if cc.enabled && cc.group.is_some() { DropReason::TooOld } else { DropReason::NoLongerApplies };
                 counts.push(reason.metric("crosscheck", now, f64::from(u32::try_from(rows.len())?)));
@@ -900,7 +900,7 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                 changed.crosscheck_ended += 1;
                 if matches!(asked, Asked::Retry(..)) { counts.push(DropReason::Attempts.metric("crosscheck", now, 1.0)); }
                 let result = judge(it.check, asked, &block_page);
-                counts.push(count(it.check.as_str(), result));
+                counts.push(count(it.check.as_str(), result, now));
                 if result == "disagree"
                     && let Asked::Answer(a) = asked
                 {

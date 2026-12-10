@@ -504,7 +504,9 @@ impl RetentionJob {
                 m.wal_bytes_after as f64,
             ));
         }
-        self.metrics.gauges(&self.metrics_db, gauges).await;
+        self.metrics
+            .gauges(&self.metrics_db, &self.cx.clock, gauges)
+            .await;
     }
 
     /// Drops the deletes of this run (they need a synchronised clock); vacuum and `ANALYZE`

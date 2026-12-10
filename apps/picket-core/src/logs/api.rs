@@ -40,7 +40,7 @@ fn scope(
     range: &RangeQuery,
     edge: Option<&str>,
 ) -> ApiResult<(Scope, RangeUsed)> {
-    let now = jiff::Timestamp::now();
+    let now = s.clock.now();
     let retention = crate::util::sat_i64(s.settings().retention.query_logs.as_secs());
     let retained = now - jiff::SignedDuration::from_secs(retention);
     if let Some(r) = range.parse(window.is_some(), now)? {
@@ -75,11 +75,11 @@ async fn search(
 ) -> ApiResult<Json<query::LogPage>> {
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.query_logs.as_duration();
-    let page =
-        tokio::task::spawn_blocking(move || query::search(&store, &q, retention, jiff::Timestamp::now()))
-            .await
-            .map_err(|e| ApiError::from(anyhow::anyhow!("search task: {e}")))?
-            .map_err(map_err)?;
+    let clock = s.clock.clone();
+    let page = tokio::task::spawn_blocking(move || query::search(&store, &q, retention, clock.now()))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("search task: {e}")))?
+        .map_err(map_err)?;
     Ok(Json(page))
 }
 
@@ -90,7 +90,8 @@ async fn totals(
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.query_logs.as_duration();
     let q: query::LogQuery = q.into();
-    let t = tokio::task::spawn_blocking(move || query::totals(&store, &q, retention, jiff::Timestamp::now()))
+    let clock = s.clock.clone();
+    let t = tokio::task::spawn_blocking(move || query::totals(&store, &q, retention, clock.now()))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("totals task: {e}")))?
         .map_err(map_err)?;
@@ -182,9 +183,9 @@ async fn devices(
             .and_then(|c| c.strip_prefix('o').and_then(|n| n.parse::<usize>().ok()))
             .ok_or_else(|| ApiError::bad_request("cursor: not one this list gave"))?,
     };
-    let (range, used) = match q.range.parse(false, jiff::Timestamp::now())? {
+    let (range, used) = match q.range.parse(false, s.clock.now())? {
         Some(r) => {
-            let now = jiff::Timestamp::now();
+            let now = s.clock.now();
             let retention = crate::util::sat_i64(s.settings().retention.query_logs.as_secs());
             let retained = now - jiff::SignedDuration::from_secs(retention);
             let (r, clipped) = r.retained(retained)?;

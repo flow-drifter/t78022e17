@@ -1373,7 +1373,9 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
     let s = common::logs::Setup::new_at(None, &time).await;
     let c = &s.c;
     let edge = s.edge.id.clone();
-    let mut b = s.block("b1", 1, time.now(), "ads.example", "ads.example");
+    // Before now: a log search's range ends at now, exclusive, and the clock stands still.
+    let at = time.now() - jiff::SignedDuration::from_secs(1);
+    let mut b = s.block("b1", 1, at, "ads.example", "ads.example");
     b["reason"]["block_id"] = json!("blk1");
     s.post(vec![b]).await;
     let (_, logs) = get(c, "/logs?profile=p1&limit=10").await;

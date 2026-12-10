@@ -658,7 +658,7 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
                     Ok(saved) => {
                         retry = false;
                         for p in saved {
-                            state.lookups.selftests.due_now(&p);
+                            state.lookups.selftests.due_now(&p, state.clock.now());
                         }
                     }
                     Err(e) => {
@@ -724,7 +724,7 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             Ok::<_, anyhow::Error>(m)
         })
         .await?;
-    let now = crate::util::now();
+    let now = state.clock.now();
     let live = state.edges.hub.all_live();
     let mut gauges = Vec::new();
     let mut histograms = Vec::new();
@@ -870,7 +870,10 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             tracing::debug!(error = %e, "lookup_provider_down check failed");
         }
     }
-    state.metrics.gauges(&state.metrics_db, gauges).await;
+    state
+        .metrics
+        .gauges(&state.metrics_db, &state.clock, gauges)
+        .await;
     // Charted per sample and exported as totals since core started (api.md §7).
     state.metrics.histograms(&state.metrics_db, histograms).await;
     Ok(())

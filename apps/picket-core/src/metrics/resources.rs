@@ -355,7 +355,10 @@ pub async fn write(state: &AppState, base: &CpuBase) {
     for (part, bytes) in STORE_PARTS.iter().zip(s.store) {
         gauges.push(("store_bytes".into(), l(&[("part", part)]), bytes as f64));
     }
-    state.metrics.gauges(&state.metrics_db, gauges).await;
+    state
+        .metrics
+        .gauges(&state.metrics_db, &state.clock, gauges)
+        .await;
     if let Some(now) = s.cpu_ms {
         let prev = base.cpu_ms.lock().ok().and_then(|mut g| g.replace(now));
         if let Some(prev) = prev {
@@ -367,7 +370,7 @@ pub async fn write(state: &AppState, base: &CpuBase) {
                     vec![(
                         "core_cpu_ms".into(),
                         l(&[]),
-                        jiff::Timestamp::now().as_millisecond(),
+                        state.clock.now().as_millisecond(),
                         used as f64,
                     )],
                 )
@@ -376,7 +379,7 @@ pub async fn write(state: &AppState, base: &CpuBase) {
     }
     let jobs = state.metrics.jobs.take();
     if !jobs.is_empty() {
-        let ts = jiff::Timestamp::now().as_millisecond();
+        let ts = state.clock.now().as_millisecond();
         let items: Vec<(String, super::Labels, i64, Histogram)> = jobs
             .into_iter()
             .map(|(kind, mut h)| {

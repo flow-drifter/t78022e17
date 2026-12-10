@@ -177,7 +177,7 @@ async fn get_results(
         None => i64::MAX,
     };
     let outcome = q.outcome.clone();
-    let range = q.range.parse(false, crate::util::now())?;
+    let range = q.range.parse(false, s.clock.now())?;
     let (from, to) = (
         range.map(|r| crate::util::ts(&r.from)),
         range.map(|r| crate::util::ts(&r.to)),

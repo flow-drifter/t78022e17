@@ -683,6 +683,7 @@ pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Publish
         .metrics
         .gauge(
             &state.metrics_db,
+            &state.clock,
             "verdict_set_records",
             crate::metrics::labels("", &[("provider", provider)]),
             n as f64,
@@ -701,7 +702,7 @@ async fn metric(state: &AppState, name: &str, provider: &str) {
             vec![(
                 name.to_string(),
                 crate::metrics::labels("", &[("provider", provider)]),
-                crate::util::now().as_millisecond(),
+                state.clock.now().as_millisecond(),
                 1.0,
             )],
         )
@@ -1258,6 +1259,7 @@ impl DeltaBuild {
             .metrics
             .gauge(
                 &state.metrics_db,
+                &state.clock,
                 "verdict_set_overlay_bytes",
                 crate::metrics::labels("", &[("provider", provider)]),
                 bytes as f64,

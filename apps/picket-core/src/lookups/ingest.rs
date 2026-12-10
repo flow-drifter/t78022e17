@@ -565,7 +565,11 @@ async fn apply_batch(
         })
         .collect();
     let settings = state.settings();
-    let clock = store::RecordClock::now(synced, settings.retention.lookup_blocks.as_duration());
+    let clock = store::RecordClock::now(
+        &state.clock,
+        synced,
+        settings.retention.lookup_blocks.as_duration(),
+    );
     let log_window = settings.retention.query_logs.as_duration();
     let since = crate::util::ts(&crate::util::window_start(now, log_window));
     let lookups = state.lookups.clone();

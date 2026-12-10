@@ -1303,11 +1303,12 @@ const EXPIRY_LOOK: std::time::Duration = std::time::Duration::from_secs(60);
 fn watch_allow_expiry(state: &SharedState) {
     let weak = std::sync::Arc::downgrade(state);
     let shutdown = state.shutdown.clone();
+    let clock = state.clock.clone();
     tokio::spawn(async move {
-        let mut since = crate::util::now_ts();
+        let mut since = clock.now_ts();
         loop {
             let Some(state) = weak.upgrade() else { return };
-            let now = crate::util::now_ts();
+            let now = clock.now_ts();
             let from = since.clone();
             let to = now.clone();
             let r = state
@@ -1344,7 +1345,7 @@ fn watch_allow_expiry(state: &SharedState) {
                     }
                     since = now;
                     if let Some(at) = next.and_then(|t| crate::util::parse_ts(&t)) {
-                        let dt = std::time::Duration::try_from(at - crate::util::now()).unwrap_or_default();
+                        let dt = std::time::Duration::try_from(at - clock.now()).unwrap_or_default();
                         // Just past the expiry, so the next look counts it.
                         wait = wait.min(dt + std::time::Duration::from_millis(50));
                     }

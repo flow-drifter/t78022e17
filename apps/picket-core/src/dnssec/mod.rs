@@ -627,7 +627,7 @@ fn admit_negative_record(
         acc.newly.crosscheck += 1;
     }
     if res == crosscheck::Admitted::Dropped {
-        acc.counts.push(crosscheck::count("negative", "dropped"));
+        acc.counts.push(crosscheck::count("negative", "dropped", cx.now));
         acc.counts
             .push(crate::queues::DropReason::Full.metric("crosscheck", cx.now, 1.0));
     }
@@ -663,7 +663,7 @@ fn admit_sinkhole(
         acc.newly.crosscheck += 1;
     }
     if res == crosscheck::Admitted::Dropped {
-        acc.counts.push(crosscheck::count("sinkhole", "dropped"));
+        acc.counts.push(crosscheck::count("sinkhole", "dropped", cx.now));
         acc.counts
             .push(crate::queues::DropReason::Full.metric("crosscheck", cx.now, 1.0));
     }
@@ -1112,7 +1112,7 @@ fn store_result(
     {
         let res = crosscheck::admit_negative_in(tx, it, negative, &cx.now_s, cx.cc_from, &mut acc.cc_sizes)?;
         if res == crosscheck::Admitted::Dropped {
-            acc.counts.push(crosscheck::count("negative", "dropped"));
+            acc.counts.push(crosscheck::count("negative", "dropped", cx.now));
             acc.counts
                 .push(crate::queues::DropReason::Full.metric("crosscheck", cx.now, 1.0));
         }
