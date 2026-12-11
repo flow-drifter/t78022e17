@@ -1,7 +1,7 @@
 name: Dependency advisories
 # A new advisory shows up here the day it lands, instead of as a failure on some unrelated PR:
 # - cargo deny: RustSec (including the unmaintained, unsound and yanked kinds Dependabot alerts
-#   don't cover), against the root and every fuzz lockfile;
+#   don't cover), against every Cargo.lock;
 # - OSV-Scanner: every lockfile of every ecosystem, malicious packages included.
 # A failure opens an issue, or comments on the open one.
 on:
@@ -47,11 +47,13 @@ jobs:
       - name: Install cargo-deny (pinned prebuilt)
         run: scripts/install-ci-tool.sh cargo-deny
 
-      - name: Advisories for the workspace and each fuzz workspace
+      - name: Advisories for every Cargo workspace
         run: |
           status=0
           scripts/check-deny.sh advisories || status=1
-          for manifest in fuzz/*/Cargo.toml; do
+          # Every other tracked lockfile, so a new workspace is checked without a change here.
+          for lockfile in $(git ls-files '*/Cargo.lock'); do
+            manifest="${lockfile%.lock}.toml"
             echo "::group::$manifest"
             cargo deny --manifest-path "$manifest" --config deny.toml --all-features --locked check advisories || status=1
             echo "::endgroup::"
