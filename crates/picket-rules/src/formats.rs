@@ -20,19 +20,14 @@ use crate::rule::{Entry, Kind, Rule, RuleSpec, RuleType};
 /// Default line limit (64 KiB): long enough for uBlock Origin scriptlet and `$domain=` lines.
 pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// The text a line's rules keep in all when it holds several (a hosts line names several
-/// hosts): each keeps an equal share, and at least [`MIN_SHARED_RAW`] bytes.
+/// hosts): each keeps an equal share.
 const SHARED_RAW: usize = DEFAULT_MAX_LINE_LEN;
-/// The least of a line's text each of its rules keeps ([`SHARED_RAW`]).
-const MIN_SHARED_RAW: usize = 256;
 
 /// The text each of a line's `rules` keeps as its raw form: the whole line, unless it is long
 /// and names many rules. Every rule keeping the whole line would store it once per rule, so
 /// the bytes stored would grow with the square of the line's length.
 fn shared_raw(text: &str, rules: usize) -> &str {
-    let max = SHARED_RAW
-        .checked_div(rules)
-        .unwrap_or(SHARED_RAW)
-        .max(MIN_SHARED_RAW);
+    let max = SHARED_RAW.checked_div(rules).unwrap_or(SHARED_RAW);
     text.get(..text.floor_char_boundary(max)).unwrap_or(text)
 }
 
@@ -642,7 +637,7 @@ mod tests {
         assert_eq!(out.len(), 3000);
         let kept: usize = out.iter().map(|e| e.raw.len()).sum();
         assert!(
-            kept <= SHARED_RAW + MIN_SHARED_RAW * out.len(),
+            kept <= SHARED_RAW,
             "{kept} bytes kept for a line of {}",
             line.len()
         );
