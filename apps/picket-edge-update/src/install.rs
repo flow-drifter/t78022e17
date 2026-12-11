@@ -659,33 +659,48 @@ fn ensure_path(
 fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> {
     let mut chain: Vec<&Path> = logical.ancestors().collect();
     chain.reverse();
+    let mut held: Option<Dir> = None;
+    let mut creating = false;
     for dir in chain {
-        match Dir::open_follow(root, dir) {
-            Ok(d) => {
-                let md = d.metadata()?;
-                let (uid, _) = sys.owner(&md, dir);
-                let mode = md.permissions().mode();
-                if uid != 0 || mode & 0o022 != 0 {
-                    crate::bail!(
-                        "{} can be changed by a user other than root (owner uid {uid}, mode {:o}); \
-                         a directory the updater creates must be under directories only root \
-                         can change",
-                        dir.display(),
-                        mode & 0o7777
-                    );
+        if !creating {
+            match Dir::open_follow(root, dir) {
+                Ok(d) => {
+                    let md = d.metadata()?;
+                    let (uid, _) = sys.owner(&md, dir);
+                    let mode = md.permissions().mode();
+                    if uid != 0 || mode & 0o022 != 0 {
+                        crate::bail!(
+                            "{} can be changed by a user other than root (owner uid {uid}, mode {:o}); \
+                             a directory the updater creates must be under directories only root \
+                             can change",
+                            dir.display(),
+                            mode & 0o7777
+                        );
+                    }
+                    held = Some(d);
+                    continue;
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => creating = true,
+                Err(e) if is_link_or_not_dir(&e) => crate::bail!("{} is not a directory", dir.display()),
+                Err(e) => return Err(e).with_context(|| format!("can't open {}", dir.display())),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // The rest is missing: created by root, under directories just checked.
-                std::fs::create_dir_all(root.real(logical))
-                    .with_context(|| format!("can't create {}", logical.display()))?;
-                break;
-            }
-            Err(e) if is_link_or_not_dir(&e) => crate::bail!("{} is not a directory", dir.display()),
-            Err(e) => return Err(e).with_context(|| format!("can't open {}", dir.display())),
         }
+        // The rest is missing: created by root in the directory just checked or created, 0755
+        // whatever the umask (a group-writable one would be refused on the next run).
+        let (Some(parent), Some(name)) = (held.as_ref(), dir.file_name()) else {
+            crate::bail!("can't create {}", dir.display());
+        };
+        let name = name.to_string_lossy();
+        parent
+            .mkdir(&name, 0o755)
+            .with_context(|| format!("can't create {}", dir.display()))?;
+        let d = parent
+            .subdir(&name)
+            .with_context(|| format!("can't open {}", dir.display()))?;
+        d.file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        held = Some(d);
     }
-    Dir::open_follow(root, logical).with_context(|| format!("can't open {}", logical.display()))
+    held.ok_or_else(|| Error::msg(format!("can't open {}", logical.display())))
 }
 
 /// Opens `parent/name`, creating it (with `owner` and `mode`) if missing. A link or

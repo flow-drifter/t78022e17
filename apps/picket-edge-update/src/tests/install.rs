@@ -514,6 +514,26 @@ fn a_data_dir_under_a_directory_another_user_can_change_is_refused() {
     }
 }
 
+/// Missing parents of a custom `data_dir` are created 0755 whatever the umask, so the next run,
+/// which refuses a directory group or others can write, accepts them.
+#[test]
+fn a_data_dirs_missing_parents_are_created_0755_and_accepted_again() {
+    let w = World::new(Platform::Unifi);
+    std::fs::write(
+        w.real("/data/picket/etc/edge.json"),
+        format!(
+            "{{\"data_dir\": \"/srv/new/deep/picket\", \"release_keys\": [\"{}\"]}}",
+            w.keys.pub_b64
+        ),
+    )
+    .unwrap();
+    w.install("1.4.0", false).unwrap();
+    for dir in ["/srv/new", "/srv/new/deep"] {
+        assert_eq!(mode(&w.real(dir)), 0o755, "{dir}");
+    }
+    w.install("1.4.0", false).unwrap();
+}
+
 /// A re-run repairs `bin/current` when it points anywhere but `bin/<version>`, even at a
 /// directory of the same name elsewhere (edge-unifi.md §2).
 #[test]
