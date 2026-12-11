@@ -31,7 +31,16 @@ fn world() -> &'static World {
             .enable_all()
             .build()
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("picket-fuzz-{}", std::process::id()));
+        // A fresh private directory: `create` fails on anything already there (a tree or link
+        // another user planted) rather than writing through it.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("picket-fuzz-{}-{nanos}", std::process::id()));
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&dir)
+            .unwrap();
         std::fs::create_dir_all(dir.join("dev")).unwrap();
         std::fs::write(dir.join("dev/edge.json"), br#"{"updates_enabled": false}"#).unwrap();
         let (edge, running) = rt.block_on(async {

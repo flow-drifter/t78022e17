@@ -9,7 +9,17 @@ use libfuzzer_sys::fuzz_target;
 fn tarball() -> &'static std::path::Path {
     static P: OnceLock<std::path::PathBuf> = OnceLock::new();
     P.get_or_init(|| {
-        let p = std::env::temp_dir().join(format!("picket-fuzz-release-{}", std::process::id()));
+        // In a fresh private directory: `create` fails on anything already there (a tree or link
+        // another user planted) rather than writing through it.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("picket-fuzz-release-{}-{nanos}", std::process::id()));
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&dir)
+            .unwrap();
+        let p = dir.join("release.tar.gz");
         std::fs::write(&p, b"release bytes").unwrap();
         p
     })
