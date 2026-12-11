@@ -63,15 +63,14 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   extension, container, shell-lint and dependency-review jobs, use the shared
   `cancel-run-permissions` anchor (`contents: read`, `actions: write`). Because job permissions are
   static, those jobs receive `actions: write` for the whole job on every event (including pushes to
-  `main`, weekly runs and manual dispatches, even while automatic PR runs are temporarily paused):
+  `main`, weekly runs and manual dispatches):
   only their last step uses it, yet any earlier step or action in the job can reach `github.token`,
   and the token can act on other runs in the repository too.
 - `contents: read` only: all remaining jobs (`ci.yml` `changes`, `packages.yml` `assemble` and
   `edge-arm64`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`,
   `live-parity.yml` `parity`, and `sonar-sarif.yml` `test`).
 
-When pull-request triggers are enabled (automatic PR runs are temporarily paused),
-that last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run
+That last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run
 so the other jobs free their runners (the account runs at most 20 jobs at once). The `CI` job still
 runs and fails; GitHub shows the failed job as cancelled too, so `CI` names each job with a failed
 step. A fork PR's token is read-only, so its run isn't cancelled; a Dependabot PR's token starts
@@ -91,8 +90,9 @@ its native GitHub Code Scanning integration requires the SonarQube Cloud Enterpr
 Bugs, and Code Smells) into **Security → Code scanning** under the `SonarQube Cloud` tool
 (`category: sonarqube-cloud`):
 
-- Syncs `main` daily and accepts a branch or pull request number on manual dispatch.
-  Sync on check completion is temporarily paused because PR checks also emit that event.
+- Triggers when a `sonarqubecloud` check run completes (on `main` or a pull request), on a
+  daily schedule (so issues accepted or resolved in SonarQube Cloud propagate without a new
+  commit), and on manual `workflow_dispatch` for a branch or pull request number.
 - Runs `scripts/sonarcloud-to-sarif.py` from the default branch without checking out or
   executing pull request code. For this public project, it queries SonarQube Cloud's public
   API without requiring a secret; if the repository is ever made private, set a `SONAR_TOKEN`

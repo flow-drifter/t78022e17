@@ -216,12 +216,9 @@ real deployments.
 
 ## CI
 
-Automatic GitHub Actions runs for pull requests are temporarily paused. The PR checks
-described below resume when the triggers are restored. Pushes to `main`, scheduled runs,
-and manual runs are still enabled.
-
 `ci` and `packages` temporarily run their full suites on pushes to `main`, including docs-only
 pushes. CI, package builds, and CodeQL scans for different commits can run in parallel.
+A new push to a PR cancels that PR's older run.
 The first CI job, **Changes and lint**, runs typos and zizmor before the builds start.
 Weekly runs also select every build.
 Manual runs (**Actions → ci → Run workflow**) pick every job or a single group such as `rust`,
@@ -289,7 +286,8 @@ cargo-fuzz): `scripts/fuzz.sh build rules`, then `scripts/fuzz.sh check rules` o
 [0011](docs/decisions/0011-fuzz-execution.md) describes.
 
 `.github/workflows/packages.yml` checks the assembled packages (#166) with
-`scripts/check-packages.sh`. It runs on pushes to `main`, weekly, and by hand.
+`scripts/check-packages.sh`. It runs on pushes to `main`, on ready PRs that change package inputs
+(the path list in the workflow), weekly, and by hand.
 The package workflow runs the following stages.
 
 - **A, B** (one job): the UI, the extension packages, core's `.deb` and the x86_64 edge release
