@@ -1350,8 +1350,9 @@ jobs:
   # unselected jobs skip, which passes. `always()`, not `!cancelled()`:
   # it must still run, and fail, after a failed job cancels the run.
   ci:
-    # Draft PRs and scoped dispatches publish their own check names.
-    name: ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft) && 'Draft CI' || (github.event_name == 'workflow_dispatch' && inputs.jobs != 'all') && 'Partial CI' || 'CI' }}
+    # Draft PRs, PRs from forks and scoped dispatches publish their own check names. A skipped job
+    # passes a required check, so the gate a fork PR skips must not be called `CI`.
+    name: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'Fork CI' || (github.event_name == 'pull_request' && github.event.pull_request.draft) && 'Draft CI' || (github.event_name == 'workflow_dispatch' && inputs.jobs != 'all') && 'Partial CI' || 'CI' }}
     needs:
       - changes
       - shell-lint
