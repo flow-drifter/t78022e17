@@ -716,6 +716,22 @@ async fn invalid_backups_are_refused_and_change_nothing() {
         repack(&d, &m, |_| {}),
         "names more key-set files than the backup holds",
     ));
+    // An object this release's schema lacks, whose CHECK a row breaks: refused for its schema,
+    // before the integrity check would evaluate the uploader's expression.
+    let (d, m) = fresh("extra-check");
+    rusqlite::Connection::open(d.join("data/core.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE extra (x INTEGER CHECK (x > 0));
+             PRAGMA ignore_check_constraints = ON;
+             INSERT INTO extra VALUES (0);",
+        )
+        .unwrap();
+    cases.push((
+        "extra check",
+        repack(&d, &m, |_| {}),
+        "doesn't have this release's schema",
+    ));
     // A damaged database.
     let (d, m) = fresh("db");
     {

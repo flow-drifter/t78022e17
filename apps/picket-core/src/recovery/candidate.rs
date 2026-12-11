@@ -5,10 +5,10 @@
 //!    path, duplicates, the manifest's format and schema version, and room on the data disk for
 //!    what the manifest says it holds.
 //! 2. Each listed file against the manifest's size and BLAKE3.
-//! 3. `core.db`, opened defensively: `integrity_check`, its schema exactly this release's (every
-//!    table, index and trigger, so an archive can't bring SQL of its own), then every file the
-//!    database names (blobs, feed segments, key-set files) present with the size and hash its
-//!    row records, and no file it doesn't name.
+//! 3. `core.db`, opened defensively: its schema exactly this release's (every table, index and
+//!    trigger, so an archive can't bring SQL of its own, not even to `integrity_check`), then
+//!    `integrity_check`, then every file the database names (blobs, feed segments, key-set files)
+//!    present with the size and hash its row records, and no file it doesn't name.
 //! 4. The marker and the manifest name the same instance; core's identity key is its
 //!    certificate's and is the one the manifest names; the LAN CA's key is its root's, and that
 //!    root is the one `lanca_roots` holds (none in an instance that never started: core records
@@ -137,6 +137,12 @@ fn validate_in(
         .context("open the backup's core.db defensively")?;
     c.execute_batch("PRAGMA trusted_schema = OFF")
         .context("open the backup's core.db defensively")?;
+    // The schema first: the integrity check evaluates its CHECK and index expressions, which must
+    // be this release's and not the uploader's.
+    same_schema(&c).map_err(|e| match e {
+        Refusal::Other(e) => invalid(format!("the backup's core.db is damaged: {e:#}")),
+        e => e,
+    })?;
     let check: Vec<String> = {
         let mut st = c
             .prepare("PRAGMA integrity_check(20)")
@@ -151,7 +157,6 @@ fn validate_in(
             check.join("; ")
         )));
     }
-    same_schema(&c)?;
     index_rows(&c, index_path)?;
 
     // 4. The instance and its keys.
