@@ -1199,7 +1199,8 @@ impl Parser {
             }
             _ => d.op,
         };
-        clean_class(&mut class.ranges);
+        // Not cleaned here, as Go doesn't: sorting the growing class on every `|` made a long
+        // chain quadratic. `clean_alt` cleans it once the alternation ends.
         class.atoms = atoms;
         if let Some(n) = self.nm(dst) {
             n.op = op;
@@ -2551,6 +2552,19 @@ mod tests {
         let re = crate::analysis::build_regex(&t).unwrap();
         assert!(re.is_match(&runes[0].to_string()));
         assert!(re.is_match(&runes[runes.len() - 1].to_string()));
+        assert!(!re.is_match("\u{4E01}"));
+
+        // In reverse order, so a class sorted at each step would be resorted every time.
+        let go = runes
+            .iter()
+            .rev()
+            .map(char::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
+        let t = translate(&go).unwrap();
+        let re = crate::analysis::build_regex(&t).unwrap();
+        assert!(re.is_match(&runes[0].to_string()));
+        assert!(re.is_match(&runes[runes.len() / 2].to_string()));
         assert!(!re.is_match("\u{4E01}"));
     }
 }
