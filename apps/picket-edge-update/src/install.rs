@@ -690,14 +690,7 @@ fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> 
         let (Some(parent), Some(name)) = (held.as_ref(), dir.file_name()) else {
             crate::bail!("can't create {}", dir.display());
         };
-        let name = name.to_string_lossy();
-        parent
-            .mkdir(&name, 0o755)
-            .with_context(|| format!("can't create {}", dir.display()))?;
-        let d = parent
-            .subdir(&name)
-            .with_context(|| format!("can't open {}", dir.display()))?;
-        d.file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        let (d, _) = ensure_dir(parent, sys, &name.to_string_lossy(), (0, 0), 0o755, false)?;
         held = Some(d);
     }
     held.ok_or_else(|| Error::msg(format!("can't open {}", logical.display())))

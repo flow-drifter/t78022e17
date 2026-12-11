@@ -277,15 +277,13 @@ pub fn bind(path: &Path, service: bool) -> Result<UnixListener> {
         rustix::fs::renameat(&dirfd, tmp_name, &dirfd, name)?;
         Ok(listener)
     })();
-    match result {
-        Ok(listener) => Ok(listener),
-        Err(e) => {
+    result
+        .inspect_err(|_| {
             // The temporary name, if the rename didn't happen.
             #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
             let _ = std::fs::remove_file(&tmp);
-            Err(e.context(format!("setting up {}", path.display())))
-        }
-    }
+        })
+        .with_context(|| format!("setting up {}", path.display()))
 }
 
 /// The admin socket's backlog, as std's `UnixListener::bind` gives.
