@@ -373,11 +373,13 @@ const URL_SET: &AsciiSet = &NON_ALPHANUMERIC
 /// is this short (URL serialisation drops dot segments and tabs and line breaks).
 pub const MIN_SUBSTRING_SECRET: usize = 8;
 
-/// The forms a secret value can take in text the code produces (README §2 "Secrets"): as
-/// written; JSON-escaped (serde_json, details); Rust-debug-quoted (serde's error messages and
-/// config errors); serialised by the url crate as a path, a path segment, a query, a fragment
-/// and user info; form-encoded; and percent-encoded with RFC 3986's unreserved characters kept
-/// or with everything but letters and digits encoded. Empty and duplicate forms are left out.
+/// The forms a secret value can take in text the code produces: as written; JSON-escaped
+/// (serde_json, details); Rust-debug-quoted (serde's error messages and config errors);
+/// serialised by the url crate as a host, a path, a path segment, a query, a fragment and user
+/// info; form-encoded; percent-encoded with RFC 3986's unreserved characters kept or with
+/// everything but letters and digits encoded; and ASCII-lowercased, with and without a trailing
+/// dot, as a host or DNS name is normalised (a TLS server name, a lookup or self-test name).
+/// Empty and duplicate forms are left out.
 fn encodings(value: &str) -> Vec<String> {
     let quoted = |s: String| {
         s.strip_prefix('"')
@@ -392,7 +394,14 @@ fn encodings(value: &str) -> Vec<String> {
     ];
     forms.extend(serde_json::to_string(value).ok().and_then(quoted));
     forms.extend(quoted(format!("{value:?}")));
+    let lower = value.to_ascii_lowercase();
+    forms.extend(lower.strip_suffix('.').map(str::to_owned));
+    forms.push(lower);
     if let Ok(base) = url::Url::parse("https://h.invalid/") {
+        let mut u = base.clone();
+        if u.set_host(Some(value)).is_ok() {
+            forms.extend(u.host_str().map(str::to_owned));
+        }
         let mut u = base.clone();
         u.set_path(&format!("/{value}"));
         forms.extend(u.path().strip_prefix('/').map(str::to_owned));
@@ -810,6 +819,34 @@ mod tests {
         // Any other percent-encoding is caught on the decoded text.
         assert!(!red.redact("x a%20b%2fc y").contains("a b/c"));
         assert!(red.redact("x a%20b%2fc y").contains("${secret:k}"));
+    }
+
+    /// A secret used in a host or DNS name comes back lowercased (the url crate, a TLS server
+    /// name, a lookup or self-test name), and a DNS name without its trailing dot: those forms
+    /// are redacted too.
+    #[test]
+    fn redacts_host_and_dns_name_forms() {
+        let value = "Tenant-Abc123.Example.NET.";
+        let red = redactor(value);
+        let mut url = url::Url::parse("https://h.example/").unwrap();
+        url.set_host(Some("Tenant-Abc123.Example.NET")).unwrap();
+        for f in [
+            url.to_string(),
+            "tenant-abc123.example.net".to_owned(),
+            "tenant-abc123.example.net.".to_owned(),
+        ] {
+            let out = red.redact(&format!("tls error for {f}: refused"));
+            assert!(!out.to_ascii_lowercase().contains("abc123"), "{f} -> {out}");
+            assert!(out.contains("${secret:k}"), "{f} -> {out}");
+        }
+        // A non-ASCII host comes back in its IDNA form.
+        let red = redactor("Bücher-Tenant42.example");
+        let mut url = url::Url::parse("https://h.example/").unwrap();
+        url.set_host(Some("Bücher-Tenant42.example")).unwrap();
+        let host = url.host_str().unwrap().to_owned();
+        assert!(host.starts_with("xn--"), "{host}");
+        let out = red.redact(&format!("connect to {host} failed"));
+        assert!(!out.contains("tenant42"), "{out}");
     }
 
     /// A secret shorter than [`MIN_SUBSTRING_SECRET`] is redacted only as a whole token, so a
