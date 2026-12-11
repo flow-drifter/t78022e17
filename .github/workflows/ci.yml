@@ -45,6 +45,9 @@ env:
 jobs:
   changes:
     name: Changes and lint
+    # Nothing runs for a PR from a fork: this job, shell-lint and the `ci` gate skip themselves, and
+    # every other job needs this one.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Ready runs wait for this checkout and lint before any build can start.
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'ubuntu-slim' || 'ubuntu-26.04' }}
     timeout-minutes: 10
@@ -321,7 +324,9 @@ jobs:
   shell-lint:
     name: Shell and workflow lint
     # Scoped dispatches execute only their requested group.
-    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all'
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # Independent of change selection so lint failures cannot suppress security scans.
     runs-on: ubuntu-slim
     timeout-minutes: 10
@@ -368,7 +373,7 @@ jobs:
           if curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$CANCEL_URL"; then
             echo '::error title=PR fail-fast::This job failed and cancelled the rest of the run, so it shows as cancelled.'
           else
-            echo '::warning title=PR fail-fast::Could not cancel the run, so its other jobs keep running (a fork PR has a read-only token).'
+            echo '::warning title=PR fail-fast::Could not cancel the run, so its other jobs keep running.'
           fi
 
   rust:
@@ -1365,7 +1370,7 @@ jobs:
       - browser-extension
       - container
       - dependency-review
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-slim  # jq over the jobs' results
     timeout-minutes: 5
     permissions:

@@ -35,7 +35,7 @@ concurrency:
 jobs:
   test:
     name: Test SonarQube Cloud SARIF exporter
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository  # not on forks
     runs-on: ubuntu-slim  # Python standard-library unit tests
     timeout-minutes: 10
     steps:

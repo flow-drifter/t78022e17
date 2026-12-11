@@ -73,10 +73,15 @@ elevated access only where needed (unselected jobs skip before allocating a runn
 That last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run
 so the other jobs free their runners (the account runs at most 20 jobs at once). The `CI` job still
 runs and fails; GitHub shows the failed job as cancelled too, so `CI` names each job with a failed
-step. A fork PR's token is read-only, so its run isn't cancelled; a Dependabot PR's token starts
-read-only too, but the workflow's explicit `permissions` raise it, so Dependabot runs get
-`actions: write` and cancel like any other PR. Workflows that run on PRs use `pull_request`, which
-needs no repository secrets for Dependabot and fork PRs.
+step. A Dependabot PR's token starts read-only, but the workflow's explicit `permissions` raise it,
+so Dependabot runs get `actions: write` and cancel like any other PR. Workflows that run on PRs use
+`pull_request`, which needs no repository secrets for Dependabot PRs.
+
+Jobs skip themselves on PRs from forks. A fork PR can edit that condition, since `pull_request` runs
+the PR's own copy of the workflow, so the repository also requires approval before any external
+contributor's workflows run (**Settings → Actions → General**): don't approve one without reading
+its workflow changes. GitHub gives a fork PR a read-only token and no secrets either way.
+
 Actions are pinned to commit SHAs, checkout does not retain Git credentials, and Dependabot
 maintains those pins. Tool binaries (cargo-deny, cargo-zigbuild, cargo-nextest, typos, zizmor)
 are downloaded at pinned versions and checked against pinned SHA-256 sums
