@@ -125,8 +125,9 @@ fn seg_match(p: &[Seg], s: &[&str], i: usize, j: usize, memo: &mut [Vec<Option<b
     let r = if i == p.len() {
         j == s.len()
     } else if p[i] == Seg::Any {
-        // Zero or more whole segments.
-        (j..=s.len()).any(|k| seg_match(p, s, i + 1, k, memo))
+        // Zero or more whole segments: end the `**` here, or let it take one more segment. Two
+        // moves per state keep the walk at `segments × pattern segments` steps.
+        seg_match(p, s, i + 1, j, memo) || (j < s.len() && seg_match(p, s, i, j + 1, memo))
     } else if j == s.len() {
         false
     } else {
@@ -322,6 +323,47 @@ mod tests {
         assert!(!matches(p, &s));
         let p = vec!["**"; 100].join("/") + "/x";
         let s = vec!["d"; 100].join("/");
+        assert!(!matches(&p, &s));
+    }
+
+    /// Plain backtracking over the parsed segments (exponential, fine for tiny inputs): the
+    /// reference the memoised walk must agree with.
+    fn naive(p: &[Seg], s: &[&str]) -> bool {
+        match p.split_first() {
+            None => s.is_empty(),
+            Some((Seg::Any, rest)) => (0..=s.len()).any(|k| naive(rest, &s[k..])),
+            Some((seg, rest)) => s
+                .split_first()
+                .is_some_and(|(first, tail)| seg_one(seg, first.as_bytes()) && naive(rest, tail)),
+        }
+    }
+
+    #[test]
+    fn double_stars_agree_with_backtracking() {
+        let pat_segs = ["**", "a", "*", "b*", "*a"];
+        let path_segs = ["a", "b", "ab", "ba"];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(n).unwrap()).unwrap()
+        };
+        for _ in 0..5000 {
+            let pat: Vec<&str> = (0..=next(5)).map(|_| pat_segs[next(pat_segs.len())]).collect();
+            let path: Vec<&str> = (0..=next(6)).map(|_| path_segs[next(path_segs.len())]).collect();
+            let (pat, path) = (pat.join("/"), path.join("/"));
+            let s: Vec<&str> = path.split('/').collect();
+            assert_eq!(matches(&pat, &path), naive(&parse(&pat), &s), "{pat} vs {path}");
+        }
+    }
+
+    /// Many `**` against a deep path that doesn't match: each `**` state takes two moves, so
+    /// this stays at segments × pattern segments instead of scanning every suffix per state.
+    #[test]
+    fn many_double_stars_against_a_deep_path_take_two_moves_per_state() {
+        let p = vec!["**"; 200].join("/") + "/x";
+        let s = vec!["d"; 3000].join("/");
         assert!(!matches(&p, &s));
     }
 }
