@@ -1095,6 +1095,11 @@ impl Segment {
                 if s == Sect::Addr && first.len() != 16 {
                     return corrupt("address block without its first address");
                 }
+                // The writer cuts no empty block; an index of them would cost far more memory
+                // than the file's bytes.
+                if recs == 0 {
+                    return corrupt("block index names an empty block");
+                }
                 blocks.push(BlockRef {
                     off,
                     len,
@@ -2328,6 +2333,32 @@ pub(crate) mod tests {
         }
         assert_eq!(seg.by_id(1).unwrap(), None);
         assert!(!seg.filter().unwrap().may_contain(1));
+    }
+
+    /// A block holding no record is damage: the writer never cuts one, and each would cost a
+    /// block reference in memory for a few bytes of file.
+    #[test]
+    fn an_empty_block_is_damage() {
+        let (fs, _m) = mem();
+        let mut w = SegWriter::create(&fs, Path::new("/d/staging/e.seg"), Path::new("/d/staging")).unwrap();
+        w.add(&name(1, "a.example", 1)).unwrap();
+        w.cut().unwrap();
+        let off = w.pos;
+        let mut payload = vec![u8::try_from(w.sect.index()).unwrap()];
+        put_var(&mut payload, 0);
+        payload.push(0);
+        let len = w.emit_unit(&payload).unwrap();
+        let sect = w.sect.index();
+        w.index[sect].push(BlockRef {
+            off,
+            len,
+            records: 0,
+            features: 0,
+            first: Box::default(),
+        });
+        w.finish().unwrap();
+        let err = Segment::open(&fs, Path::new("/d/staging/e.seg"), None).unwrap_err();
+        assert!(err.is_corrupt(), "{err}");
     }
 
     #[test]
