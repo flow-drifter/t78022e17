@@ -262,11 +262,17 @@ async fn requests_ride_in_the_config_and_stay_pending_until_applied() {
     let id = picket_core::edges::requests::flush(&c.state, &a.id, None)
         .await
         .unwrap();
-    let etag1 = recv_changed(&mut ws, &etag0).await.expect("changed");
-    let (st, etag, cfg) = a.config(Some(&etag0)).await;
-    assert_eq!(st, 200);
-    assert_eq!(etag.as_deref(), Some(etag1.as_str()));
-    assert_eq!(cfg["requests"]["flush_dns"], id.as_str());
+    // A `changed` can name another publication (a start-up build's): the flush's is the one whose
+    // config holds the id.
+    let mut last = etag0.clone();
+    loop {
+        last = recv_changed(&mut ws, &last).await.expect("changed");
+        let (st, etag, cfg) = a.config(Some(&etag0)).await;
+        if st == 200 && etag.as_deref() == Some(last.as_str()) && cfg["requests"]["flush_dns"] == id.as_str()
+        {
+            break;
+        }
+    }
     let pending = |v: &picket_core::edges::status::EdgeStatusView, kind: &str| {
         v.requests.iter().find(|r| r.kind == kind).map(|r| r.pending)
     };
