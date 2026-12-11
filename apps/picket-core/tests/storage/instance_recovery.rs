@@ -271,6 +271,15 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
         .unwrap();
     let named_before = edge_named(&a).await;
     assert!(!named_before.is_empty());
+    // Retention runs ANALYZE daily, so a backup usually carries SQLite's statistics tables.
+    a.state
+        .db
+        .write(|db| {
+            db.execute_batch("ANALYZE")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     let bytes = backup_bytes(&a).await;
 
     // Changes after the backup: some to be undone by the recovery, some that stay local.
