@@ -391,11 +391,13 @@ impl Ingest {
         let applied = crate::lookups::ingest::apply(
             state,
             edge,
+            key,
             lookup_q.into_values().flatten().chain(checks).collect(),
             lookup_records,
         )
         .await
-        .map_err(|e| unavailable(&e))?;
+        .map_err(|e| unavailable(&e))?
+        .ok_or(IngestError::KeyGone)?;
         let check_count = applied.checks;
 
         let dropped = self.deliveries.enqueue(state, edge, key, deliveries);

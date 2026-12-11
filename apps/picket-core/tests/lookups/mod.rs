@@ -220,12 +220,14 @@ impl Setup {
         let record = serde_json::from_value(query).unwrap();
         apply_observed(
             &self.c.state,
-            "e1",
+            &self.edge.id,
+            &self.edge.fingerprint,
             vec![QueryInfo::of(&record, false)],
             Vec::new(),
         )
         .await
         .unwrap()
+        .expect("the edge key holds")
         .1
     }
 

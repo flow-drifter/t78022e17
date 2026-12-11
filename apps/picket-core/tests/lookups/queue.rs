@@ -927,9 +927,16 @@ async fn a_failed_outbox_flush_preserves_the_admission_receipts() {
         .unwrap();
     let queries = ["first.example", "second.example"]
         .map(|name| QueryInfo::of(&serde_json::from_value(s.query(name)).unwrap(), false));
-    let (applied, receipts) = apply_observed(&s.c.state, "e1", queries.into(), vec![])
-        .await
-        .unwrap();
+    let (applied, receipts) = apply_observed(
+        &s.c.state,
+        &s.edge.id,
+        &s.edge.fingerprint,
+        queries.into(),
+        vec![],
+    )
+    .await
+    .unwrap()
+    .expect("the edge key holds");
     assert_eq!((applied.queued, applied.dropped), (1, 1));
     let mut done = 0;
     let mut dropped = 0;

@@ -45,9 +45,11 @@ async fn a_flush_drops_verdicts_of_the_old_generation_at_once() {
         .await
         .unwrap();
     assert_ne!(generation, s.generation("q9"), "the runtime hasn't reloaded yet");
-    let applied = picket_core::lookups::ingest::apply(&s.c.state, "e1", vec![], vec![rec])
-        .await
-        .unwrap();
+    let applied =
+        picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &s.edge.fingerprint, vec![], vec![rec])
+            .await
+            .unwrap()
+            .expect("the edge key holds");
     {
         let (l, c) = &*gate;
         *l.lock().unwrap() = true;
@@ -252,4 +254,34 @@ async fn a_flush_during_a_block_scan_raises_nothing() {
         .await,
         2
     );
+}
+
+/// A batch sent with a key that is no longer the edge's (replaced, or the edge deleted, after
+/// its earlier steps committed) stores no lookup verdict: the check runs in the writer
+/// transaction that would store it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_ingest_from_a_replaced_key_stores_nothing() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let rec: picket_api::logs::LookupRecord =
+        serde_json::from_value(s.late("q9", "old-key.example.org", "block", &now_ts())).unwrap();
+    let old_key = picket_api::ids::fingerprint_spki(b"the edge's previous key");
+    let applied =
+        picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &old_key, vec![], vec![rec.clone()])
+            .await
+            .unwrap();
+    assert!(applied.is_none(), "a replaced key's batch was applied");
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 0);
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await, 0);
+    let applied =
+        picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &s.edge.fingerprint, vec![], vec![rec])
+            .await
+            .unwrap()
+            .expect("the edge key holds");
+    assert_eq!(applied.verdicts, 1);
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 1);
 }

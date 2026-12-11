@@ -315,11 +315,13 @@ async fn a_lookup_waiting_for_a_token_makes_no_call_once_sync_is_lost() {
     picket_core::lookups::ingest::apply(
         &s.c.state,
         &s.edge.id,
+        &s.edge.fingerprint,
         vec![picket_core::lookups::ingest::QueryInfo::of(&query, false)],
         vec![],
     )
     .await
-    .unwrap();
+    .unwrap()
+    .expect("the edge key holds");
     let client = s.c.state.lookups.client("q9").unwrap();
     // Another lookup takes the bucket's one token.
     client
