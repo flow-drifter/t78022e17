@@ -286,8 +286,9 @@ cargo-fuzz): `scripts/fuzz.sh build rules`, then `scripts/fuzz.sh check rules` o
 [0011](docs/decisions/0011-fuzz-execution.md) describes.
 
 `.github/workflows/packages.yml` checks the assembled packages (#166) with
-`scripts/check-packages.sh`. It runs on pushes to `main`, on ready PRs that change package inputs
-(the path list in the workflow), weekly, and by hand.
+`scripts/check-packages.sh`. It runs on pushes to `main`, on ready PRs that change the
+packaging itself (the path list in the workflow), weekly, and by hand. Other changes to what the
+packages contain, such as the UI or the edge, are tested in them once on `main`.
 The package workflow runs the following stages.
 
 - **A, B** (one job): the UI, the extension packages, core's `.deb` and the x86_64 edge release

@@ -158,7 +158,7 @@ administrator should verify these under **Settings → Security → Advanced Sec
    `ci.yml` runs on a PR (dependency review included) and passes only if change selection succeeded
    and each selected job passed; unselected jobs skip. It doesn't cover the `packages` workflow: a
    failure there shows on the PR without blocking the merge. Don't require the `packages` jobs
-   themselves: they never report on a PR that changes no package input, so it could never merge.
+   themselves: they never report on a PR that doesn't change the packaging, so it could never merge.
    A PR from a fork never reports `CI`, so requiring it blocks those PRs from merging. CodeQL
    doesn't analyze PRs: it detects problems after merging, on `main` and weekly, and its alerts are
    reported separately. Don't add a code-scanning merge-protection rule for CodeQL: PRs have no
