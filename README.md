@@ -360,7 +360,7 @@ to run outside CI unless `PICKET_PACKAGES_DISPOSABLE=1` says the machine is disp
 
 SonarQube Cloud findings (vulnerabilities, bugs, and code smells) are synced into GitHub Code
 Scanning via `.github/workflows/sonar-sarif.yml`. `.github/workflows/rustsec-advisories.yml`
-checks advisories daily (RustSec for the root and every fuzz lockfile, OSV for every lockfile) and
+checks advisories daily (RustSec for every `Cargo.lock`, OSV for every lockfile) and
 opens an issue (or comments on the open one) when one fails. Dependabot checks for version updates weekly, at
 staggered times on Mondays, for Cargo (including the separate workspaces), npm, Actions and the Docker
 base images, waits 3 days after a release before proposing it, and opens at most two
