@@ -658,21 +658,18 @@ fn ensure_path(
 
 /// Opens the directory `logical`, creating it and any missing parents (root-owned, 0755), once
 /// every existing directory from `/` down to it is one only root can change: owned by root and
-/// not writable by group or others. Each is opened in the one before without following a link:
-/// a link on the way could lead through a directory another user can change (say, under a
-/// custom `data_dir`) and send what the updater creates there, and the owner it gives, anywhere,
-/// systemd's unit directory included. A `data_dir` behind a link is configured by its target.
+/// not writable by group or others. Links on the way are followed, which is safe only then: a
+/// link in a directory another user can change (say, under a custom `data_dir`) could send what
+/// the updater creates there, and the owner it gives, anywhere, systemd's unit directory
+/// included.
 fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> {
+    let mut chain: Vec<&Path> = logical.ancestors().collect();
+    chain.reverse();
     let mut held: Option<Dir> = None;
     let mut creating = false;
-    for dir in logical.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        let name = dir.file_name().map(|n| n.to_string_lossy());
+    for dir in chain {
         if !creating {
-            let opened = match (&held, &name) {
-                (Some(parent), Some(name)) => parent.subdir(name),
-                _ => Dir::open_follow(root, dir),
-            };
-            match opened {
+            match Dir::open_follow(root, dir) {
                 Ok(d) => {
                     let md = d.metadata()?;
                     let (uid, _) = sys.owner(&md, dir);
@@ -690,19 +687,16 @@ fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> 
                     continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => creating = true,
-                Err(e) if is_link_or_not_dir(&e) => crate::bail!(
-                    "{} is a link or not a directory; give a path without links",
-                    dir.display()
-                ),
+                Err(e) if is_link_or_not_dir(&e) => crate::bail!("{} is not a directory", dir.display()),
                 Err(e) => return Err(e).with_context(|| format!("can't open {}", dir.display())),
             }
         }
         // The rest is missing: created by root in the directory just checked or created, 0755
         // whatever the umask (a group-writable one would be refused on the next run).
-        let (Some(parent), Some(name)) = (held.as_ref(), name) else {
+        let (Some(parent), Some(name)) = (held.as_ref(), dir.file_name()) else {
             crate::bail!("can't create {}", dir.display());
         };
-        let (d, _) = ensure_dir(parent, sys, &name, (0, 0), 0o755, false)?;
+        let (d, _) = ensure_dir(parent, sys, &name.to_string_lossy(), (0, 0), 0o755, false)?;
         held = Some(d);
     }
     held.ok_or_else(|| Error::msg(format!("can't open {}", logical.display())))

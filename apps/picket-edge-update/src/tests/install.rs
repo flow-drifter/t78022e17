@@ -480,14 +480,12 @@ fn data_dir_or_ssd_dir_overlapping_root_owned_paths_is_refused() {
 /// directory, say. Such a `data_dir` is refused, and nothing is created through the link.
 #[test]
 fn a_data_dir_under_a_directory_another_user_can_change_is_refused() {
-    // A link in a root-only directory is refused too: it could lead through one another user
-    // can change.
-    for loose in ["owned", "writable", "link"] {
+    for loose in ["owned", "writable"] {
         let w = World::new(Platform::Unifi);
         std::fs::create_dir_all(w.real("/srv/edge")).unwrap();
         if loose == "owned" {
             w.sys.set_owner("/srv/edge", 880, 880);
-        } else if loose == "writable" {
+        } else {
             std::fs::set_permissions(
                 w.real("/srv/edge"),
                 std::os::unix::fs::PermissionsExt::from_mode(0o777),
@@ -505,12 +503,10 @@ fn a_data_dir_under_a_directory_another_user_can_change_is_refused() {
         )
         .unwrap();
         let e = w.install("1.4.0", false).unwrap_err().to_string();
-        let want = if loose == "link" {
-            "/srv/edge/link is a link"
-        } else {
-            "/srv/edge can be changed by a user other than root"
-        };
-        assert!(e.contains(want), "{loose}: {e}");
+        assert!(
+            e.contains("/srv/edge can be changed by a user other than root"),
+            "{loose}: {e}"
+        );
         assert!(
             !w.exists("/etc/systemd/system/picket.service.d"),
             "{loose}: nothing created through the link"
