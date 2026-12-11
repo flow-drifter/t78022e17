@@ -275,8 +275,9 @@ mod erased {
     }
 }
 
-/// A provider config holding a credential in clear instead of a `${secret:name}` reference
-/// (README §2 Secrets; security.md §4).
+/// A provider config holding a credential in clear instead of a `${secret:name}` reference, or
+/// a reference in a header that is sent across redirects: secrets reach only the hosts they are
+/// configured for.
 fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg: &serde_json::Value) {
     if let Some(path) = super::credentials::find_literal(cfg) {
         o.err(
@@ -287,6 +288,17 @@ fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg
             format!(
                 "{field}.{path} may hold a credential in clear; store it as a secret and write ${{secret:name}} there (a header map takes literal values only for {})",
                 super::credentials::LITERAL_HEADERS.join(", ")
+            ),
+        );
+    }
+    if let Some(path) = super::credentials::find_secret_in_literal_header(cfg) {
+        o.err(
+            entity,
+            id,
+            Some(field),
+            "secret_in_plain_header",
+            format!(
+                "{field}.{path} is sent across redirects, so it can't hold a ${{secret:…}} reference; put the secret in another header"
             ),
         );
     }

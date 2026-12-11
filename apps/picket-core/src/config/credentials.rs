@@ -329,6 +329,33 @@ fn find(rules: Rules, v: &Value, path: String, ctx: Ctx) -> Option<String> {
     }
 }
 
+/// The JSON path (`headers.User-Agent`) of the first `${secret:name}` reference in a header that
+/// may be written in clear ([`LITERAL_HEADERS`]), if any. Those headers aren't credentials, so
+/// they follow a redirect to another host: a secret in one would go with them.
+pub fn find_secret_in_literal_header(v: &Value) -> Option<String> {
+    secret_in_literal_header(v, String::new(), Ctx::Plain)
+}
+
+fn secret_in_literal_header(v: &Value, path: String, ctx: Ctx) -> Option<String> {
+    match v {
+        Value::Object(m) => m.iter().find_map(|(k, x)| {
+            let path = join(&path, k);
+            if ctx == Ctx::Headers && LITERAL_HEADERS.iter().any(|h| k.eq_ignore_ascii_case(h)) {
+                return x
+                    .as_str()
+                    .is_some_and(|s| s.contains("${secret:"))
+                    .then_some(path);
+            }
+            secret_in_literal_header(x, path, child(Rules::Strict, ctx, k, x))
+        }),
+        Value::Array(a) => a
+            .iter()
+            .enumerate()
+            .find_map(|(i, x)| secret_in_literal_header(x, join(&path, &i.to_string()), ctx)),
+        _ => None,
+    }
+}
+
 /// A provider config `v` with every credential [`find_literal`] would report masked;
 /// references stay.
 pub fn mask(v: &Value) -> Value {
@@ -518,6 +545,27 @@ mod tests {
             assert_eq!(find_literal(&v).as_deref(), Some(path), "{v}");
             let m = mask(&v).to_string();
             assert!(!m.contains("abc") && !m.contains("12345"), "{m}");
+        }
+        // A reference in a plain header: those follow a redirect to another host.
+        for (v, path) in [
+            (
+                json!({"headers": {"User-Agent": "picket ${secret:k}"}}),
+                "headers.User-Agent",
+            ),
+            (json!({"headers": {"accept": "${secret:k}"}}), "headers.accept"),
+            (
+                json!({"inner": {"headers": {"Pragma": "${secret:k}"}}}),
+                "inner.headers.Pragma",
+            ),
+        ] {
+            assert_eq!(find_secret_in_literal_header(&v).as_deref(), Some(path), "{v}");
+            assert_eq!(find_literal(&v), None, "{v}");
+        }
+        for v in [
+            json!({"headers": {"X-Key": "${secret:k}", "User-Agent": "picket"}}),
+            json!({"user_agent": "${secret:k}"}),
+        ] {
+            assert_eq!(find_secret_in_literal_header(&v), None, "{v}");
         }
         for v in [
             json!({"headers": {"Accept": "application/json", "User-Agent": "picket", "content-type": "text/plain",
