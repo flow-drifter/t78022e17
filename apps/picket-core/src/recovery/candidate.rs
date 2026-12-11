@@ -157,7 +157,7 @@ fn validate_in(
             check.join("; ")
         )));
     }
-    index_rows(&c, index_path)?;
+    index_rows(&c, index_path, limits.entries)?;
 
     // 4. The instance and its keys.
     let marker: crate::instance::Marker =
@@ -262,9 +262,9 @@ fn same_schema(c: &Connection) -> Result<(), Refusal> {
 
 /// Every file `core.db` names was unpacked with the size and hash its row records, and nothing
 /// else was ([`archive::Kind`]).
-fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
+fn index_rows(c: &Connection, index_path: &Path, entries: u64) -> Result<(), Refusal> {
     c.execute("ATTACH DATABASE ?1 AS idx", [index_path.to_string_lossy()])?;
-    plain_names(c)?;
+    plain_names(c, entries)?;
     let first = |sql: &str| -> Result<Option<String>, Refusal> {
         let mut st = c.prepare(sql)?;
         let mut rows = st.query([])?;
@@ -380,7 +380,8 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
 /// Every file name a store row holds is a plain name, a damaged store's too: a rebuild or repair
 /// joins each to its store's directory and unlinks it, while the checks of [`index_rows`] that
 /// match names against the unpacked files skip a damaged store's (its files may be missing).
-fn plain_names(c: &Connection) -> Result<(), Refusal> {
+/// A damaged key set's lists name at most `entries` files in all, as many as an archive holds.
+fn plain_names(c: &Connection, entries: u64) -> Result<(), Refusal> {
     let mut st = c.prepare("SELECT dir, file FROM feed_segments")?;
     let mut rows = st.query([])?;
     while let Some(r) = rows.next()? {
@@ -393,9 +394,10 @@ fn plain_names(c: &Connection) -> Result<(), Refusal> {
     }
     let mut st = c.prepare("SELECT dir, files_json FROM bundle_store WHERE damaged IS NOT NULL")?;
     let mut rows = st.query([])?;
+    let mut left = entries;
     while let Some(r) = rows.next()? {
         let dir: i64 = r.get(0)?;
-        let files: Vec<crate::store::keys::FileRow> = serde_json::from_str(&r.get::<_, String>(1)?)
+        let files = key_set_files(&r.get::<_, String>(1)?, &mut left)
             .map_err(|e| invalid(format!("a bundle_store row of the backup is unreadable: {e}")))?;
         if let Some(f) = files.iter().find(|f| !archive::plain_name(&f.file)) {
             return Err(invalid(format!(
