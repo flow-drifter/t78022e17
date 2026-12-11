@@ -205,17 +205,14 @@ fn check_state_dir(dir: &Path) -> anyhow::Result<()> {
             if !md.is_dir() {
                 bail!("{} is not a directory", dir.display());
             }
-            if md.permissions().mode() & 0o022 != 0 {
-                bail!("{} is writable by group or others; expected 0700", dir.display());
+            match private_dir_problem(
+                md.uid(),
+                md.permissions().mode(),
+                rustix::process::geteuid().as_raw(),
+            ) {
+                Some(why) => bail!("{} {why}", dir.display()),
+                None => Ok(()),
             }
-            if md.uid() != rustix::process::geteuid().as_raw() && md.uid() != 0 {
-                bail!(
-                    "{} is owned by uid {}, neither this user nor root",
-                    dir.display(),
-                    md.uid()
-                );
-            }
-            Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::DirBuilder::new()
             .mode(0o700)
@@ -223,6 +220,19 @@ fn check_state_dir(dir: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("cannot create {}", dir.display())),
         Err(e) => Err(e).with_context(|| format!("cannot read {}", dir.display())),
     }
+}
+
+/// Why a directory with owner `uid` and `mode` isn't private to this process (effective uid
+/// `euid`), if it isn't: group or others may write to it, or it belongs to neither this user
+/// nor root.
+fn private_dir_problem(uid: u32, mode: u32, euid: u32) -> Option<String> {
+    if mode & 0o022 != 0 {
+        return Some("is writable by group or others; expected 0700".into());
+    }
+    if uid != euid && uid != 0 {
+        return Some(format!("is owned by uid {uid}, neither this user nor root"));
+    }
+    None
 }
 
 /// inotify on UniFi's state file (watching its directory, as UniFi may replace the file).
@@ -424,6 +434,12 @@ mod tests {
                 check_state_dir(root_owned).unwrap();
             }
         }
+        // The owner rule itself: this user or root, never another user, whatever the mode.
+        assert_eq!(private_dir_problem(881, 0o40700, 881), None);
+        assert_eq!(private_dir_problem(0, 0o40700, 881), None);
+        assert!(private_dir_problem(1000, 0o40700, 881).is_some_and(|w| w.contains("uid 1000")));
+        assert!(private_dir_problem(1000, 0o40700, 0).is_some_and(|w| w.contains("uid 1000")));
+        assert!(private_dir_problem(881, 0o40770, 881).is_some_and(|w| w.contains("writable")));
     }
 
     #[test]
