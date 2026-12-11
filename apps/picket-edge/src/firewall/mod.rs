@@ -414,6 +414,43 @@ struct Answer<'a> {
     /// flights for this answer, used after all waits finish to verify response-time TTL coverage
     /// across every key without surviving an intervening shortening or unconfirm.
     confirmed: HashMap<FwKey, (u64, u64)>,
+    /// The owner observation of each source address ([`FwClient::observe`]), made once per pass
+    /// over the answer's addresses: every key from that source reads the same one. Observing
+    /// per key instead visits the source's flights once per answer address, quadratic in an
+    /// answer with many address hints.
+    observed: Observed,
+}
+
+/// How many sources' observations an answer's pass keeps inline.
+const OBSERVED: usize = 8;
+
+/// The owner observations an answer's pass made, by source address. The first [`OBSERVED`] are
+/// held inline, so the usual answer allocates nothing for them; a device with more sources keeps
+/// the rest in a map.
+#[derive(Default)]
+struct Observed {
+    slots: [Option<(IpAddr, Option<Mac>, u64)>; OBSERVED],
+    more: HashMap<IpAddr, (Option<Mac>, u64)>,
+}
+
+impl Observed {
+    /// The pass's observation of `src`, made by `observe` the first time.
+    fn get_or(&mut self, src: IpAddr, observe: impl FnOnce() -> (Option<Mac>, u64)) -> (Option<Mac>, u64) {
+        if let Some((_, mac, at)) = self.slots.iter().flatten().find(|(ip, ..)| *ip == src) {
+            return (*mac, *at);
+        }
+        if let Some(seen) = self.more.get(&src) {
+            return *seen;
+        }
+        let seen = observe();
+        match self.slots.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => *slot = Some((src, seen.0, seen.1)),
+            None => {
+                self.more.insert(src, seen);
+            }
+        }
+        seen
+    }
 }
 
 impl Answer<'_> {
@@ -2045,9 +2082,10 @@ impl FwClient {
         // Without a MAC for `src` the requester can't be told from the address's last
         // owner; the pair is keyed by the address alone, and a later `Gained` for
         // another MAC still removes it (it's not adopted after a known move). The table is
-        // read as one observation ([`Self::observe`]), which the address's other flights get.
+        // read as one observation ([`Self::observe`]), which the address's other flights get;
+        // one per source for the answer's pass ([`Answer::observed`]).
         if let Some(src) = k.src
-            && let (Some(current), at) = self.observe(inf, src, false)
+            && let (Some(current), at) = a.observed.get_or(src, || self.observe(inf, src, false))
         {
             if owner_of_mac(&current) != owner {
                 a.failed.push((ip, FwRefusal::AddressChanged));
@@ -2381,6 +2419,7 @@ impl FwClient {
             helper: None,
             added: 0,
             confirmed: HashMap::new(),
+            observed: Observed::default(),
         };
         // Each op completes in the fast task whatever happens to this answer (edge-firewall.md
         // §3): its ack records the entry, so a dropped answer leaves nothing stuck in flight.
@@ -2417,6 +2456,7 @@ impl FwClient {
                 // at once more (held by now, or sent and awaited), within the same deadline.
                 {
                     a.now = self.now_s();
+                    a.observed = Observed::default();
                     let mut q = Outbox::new(self);
                     let mut sh = self.shadow();
                     let mut inf = self.inflight();
@@ -6587,6 +6627,69 @@ mod tests {
         c.grant_allow(&b_text, &[x], dst, 900).await.unwrap();
     }
 
+    /// Issue #601: every key of an answer from one source reads one owner observation, so an
+    /// answer with many addresses (an HTTPS record's hints) visits the source's flights once in
+    /// its pass over them, not once per address. (Each ack still observes once, by design: it
+    /// must see the owner as it is when the ack lands.) A device with more sources than are kept
+    /// inline gets one observation per source too.
+    #[tokio::test]
+    async fn an_answer_observes_each_source_once_per_pass() {
+        for sources in [1u8, 12] {
+            observes_each_source_once(sources).await;
+        }
+    }
+
+    async fn observes_each_source_once(sources: u8) {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let mac = [0x02, 0, 0, 0, 0, 2];
+        let ip: IpAddr = "192.168.1.50".parse().unwrap();
+        let own: Vec<(IpAddr, Mac)> = (0..sources)
+            .map(|i| (IpAddr::from([192, 168, 1, 50 + i]), mac))
+            .collect();
+        c.neighbours.replace(&own);
+        for &(ip, mac) in &own {
+            c.neighbour_event(NeighbourEvent::Gained { mac, ip });
+        }
+        // Acks held, so only the pass's observations count.
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let before = c.sightings.load(std::sync::atomic::Ordering::SeqCst);
+        let answer = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move {
+                let device = DeviceKey::Mac(mac);
+                let firewall = ProfileFirewall::default();
+                let addrs: Vec<FwAddr> = (0..=255u8)
+                    .map(|i| FwAddr {
+                        ip: IpAddr::from([100, 100, 100, i]),
+                        client_ttl: 600,
+                    })
+                    .collect();
+                c.ensure(&FwRequest {
+                    client: ip,
+                    device: &device,
+                    profile: "p",
+                    firewall: &firewall,
+                    addrs: &addrs,
+                })
+                .await
+            })
+        };
+        let last = pkey("192.168.1.50", "100.100.100.255");
+        assert!(until(Duration::from_secs(5), || c.inflight().contains_key(&last)).await);
+        let made = c.sightings.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(
+            made,
+            u64::from(sources),
+            "one observation per source for the pass, not one per address"
+        );
+        pause.notify_one();
+        answer.await.unwrap();
+        assert!(dns_granted(&c, &pkey("192.168.1.50", "100.100.100.7"), &mac));
+    }
+
     /// Two answers for one address, to two destinations, each checked against the table while
     /// it had a different owner (a move the watch missed in between): once the address has left
     /// the table, the earlier answer's ack, coming first, finds the later observation and is
@@ -10585,6 +10688,7 @@ mod tests {
             helper: None,
             added: 0,
             confirmed: HashMap::from([(k, (older_exp, seq0))]),
+            observed: Observed::default(),
         };
 
         {

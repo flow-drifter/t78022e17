@@ -3409,13 +3409,14 @@ pub struct RingHook {
     pub interfaces: Arc<Interfaces>,
     pub allows: Arc<AllowsStore>,
     pub clock: Arc<Clock>,
+    /// The data path's temporary-allow index: a probe reuses it rather than rebuilding it.
+    pub allow_index: Arc<crate::dns::AllowIndexCache>,
 }
 
 impl RingHook {
     fn allowed(&self, device: &DeviceKey, name: NameRef<'_>) -> bool {
-        let idx =
-            crate::dns::filter::AllowIndex::build(&self.allows.snapshot(), Some(Arc::clone(&self.clock)));
-        crate::dns::filter::TempAllows::find(&idx, device, name).is_some()
+        let idx = self.allow_index.get(&self.allows, &self.clock);
+        crate::dns::filter::TempAllows::find(&*idx, device, name).is_some()
     }
 }
 

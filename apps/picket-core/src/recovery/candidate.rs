@@ -5,10 +5,10 @@
 //!    path, duplicates, the manifest's format and schema version, and room on the data disk for
 //!    what the manifest says it holds.
 //! 2. Each listed file against the manifest's size and BLAKE3.
-//! 3. `core.db`, opened defensively: `integrity_check`, its schema exactly this release's (every
-//!    table, index and trigger, so an archive can't bring SQL of its own), then every file the
-//!    database names (blobs, feed segments, key-set files) present with the size and hash its
-//!    row records, and no file it doesn't name.
+//! 3. `core.db`, opened defensively: its schema exactly this release's (every table, index and
+//!    trigger, so an archive can't bring SQL of its own, not even to `integrity_check`), then
+//!    `integrity_check`, then every file the database names (blobs, feed segments, key-set files)
+//!    present with the size and hash its row records, and no file it doesn't name.
 //! 4. The marker and the manifest name the same instance; core's identity key is its
 //!    certificate's and is the one the manifest names; the LAN CA's key is its root's, and that
 //!    root is the one `lanca_roots` holds (none in an instance that never started: core records
@@ -137,6 +137,12 @@ fn validate_in(
         .context("open the backup's core.db defensively")?;
     c.execute_batch("PRAGMA trusted_schema = OFF")
         .context("open the backup's core.db defensively")?;
+    // The schema first: the integrity check evaluates its CHECK and index expressions, which must
+    // be this release's and not the uploader's.
+    same_schema(&c).map_err(|e| match e {
+        Refusal::Other(e) => invalid(format!("the backup's core.db is damaged: {e:#}")),
+        e => e,
+    })?;
     let check: Vec<String> = {
         let mut st = c
             .prepare("PRAGMA integrity_check(20)")
@@ -151,8 +157,7 @@ fn validate_in(
             check.join("; ")
         )));
     }
-    same_schema(&c)?;
-    index_rows(&c, index_path)?;
+    index_rows(&c, index_path, limits.entries)?;
 
     // 4. The instance and its keys.
     let marker: crate::instance::Marker =
@@ -240,16 +245,22 @@ fn same_schema(c: &Connection) -> Result<(), Refusal> {
     }
     let mut want = Connection::open_in_memory().context("an in-memory database")?;
     crate::db::schema::create(&mut want, &crate::db::schema::CORE)?;
-    let objects = |c: &Connection| -> rusqlite::Result<Vec<(String, String, Option<String>)>> {
-        let mut st = c.prepare(
-            // SQLite's own objects only: in LIKE, `_` would match any character.
-            "SELECT type, name, sql FROM sqlite_master WHERE lower(substr(name, 1, 7)) != 'sqlite_'
-             ORDER BY type, name",
-        )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    // Every row, SQLite's own included: a crafted file can hold an object named `sqlite_…` with
+    // expressions of its own. Core's own are those creating this release's tables makes
+    // (autoindexes, `sqlite_sequence`), plus the statistics tables once retention has run
+    // ANALYZE, exactly as this SQLite creates them.
+    type Object = (String, String, String, Option<String>);
+    let objects = |c: &Connection| -> rusqlite::Result<Vec<Object>> {
+        let mut st = c.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect()
     };
-    if objects(c)? != objects(&want)? {
+    let got = objects(c)?;
+    if got == objects(&want)? {
+        return Ok(());
+    }
+    want.execute_batch("ANALYZE")?;
+    if got != objects(&want)? {
         return Err(invalid("the backup's core.db doesn't have this release's schema"));
     }
     Ok(())
@@ -257,8 +268,9 @@ fn same_schema(c: &Connection) -> Result<(), Refusal> {
 
 /// Every file `core.db` names was unpacked with the size and hash its row records, and nothing
 /// else was ([`archive::Kind`]).
-fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
+fn index_rows(c: &Connection, index_path: &Path, entries: u64) -> Result<(), Refusal> {
     c.execute("ATTACH DATABASE ?1 AS idx", [index_path.to_string_lossy()])?;
+    plain_names(c, entries)?;
     let first = |sql: &str| -> Result<Option<String>, Refusal> {
         let mut st = c.prepare(sql)?;
         let mut rows = st.query([])?;
@@ -368,6 +380,38 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
     drop(rows);
     drop(st);
     c.execute("DETACH DATABASE idx", [])?;
+    Ok(())
+}
+
+/// Every file name a store row holds is a plain name, a damaged store's too: a rebuild or repair
+/// joins each to its store's directory and unlinks it, while the checks of [`index_rows`] that
+/// match names against the unpacked files skip a damaged store's (its files may be missing).
+/// A damaged key set's lists name at most `entries` files in all, as many as an archive holds.
+fn plain_names(c: &Connection, entries: u64) -> Result<(), Refusal> {
+    let mut st = c.prepare("SELECT dir, file FROM feed_segments")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let (dir, file): (i64, String) = (r.get(0)?, r.get(1)?);
+        if !archive::plain_name(&file) {
+            return Err(invalid(format!(
+                "the backup's feed store {dir} names a segment {file:?}, which isn't a plain file name"
+            )));
+        }
+    }
+    let mut st = c.prepare("SELECT dir, files_json FROM bundle_store WHERE damaged IS NOT NULL")?;
+    let mut rows = st.query([])?;
+    let mut left = entries;
+    while let Some(r) = rows.next()? {
+        let dir: i64 = r.get(0)?;
+        let files = key_set_files(&r.get::<_, String>(1)?, &mut left)
+            .map_err(|e| invalid(format!("a bundle_store row of the backup is unreadable: {e}")))?;
+        if let Some(f) = files.iter().find(|f| !archive::plain_name(&f.file)) {
+            return Err(invalid(format!(
+                "the backup's key set {dir} names a file {:?}, which isn't a plain file name",
+                f.file
+            )));
+        }
+    }
     Ok(())
 }
 

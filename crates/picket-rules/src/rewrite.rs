@@ -291,17 +291,18 @@ pub fn apply_rewrite_exceptions_by(cands: &[RewriteCandidate<'_>]) -> (Vec<usize
             continue;
         }
         live.remove(i);
-        let before = live.clone();
-        if exc.rewrite.is_empty() {
-            if exc.important {
-                live.clear();
+        // Record each removal as `retain` drops it: one pass over `live`, in its order.
+        live.retain(|&j| {
+            let keep = if exc.rewrite.is_empty() {
+                !exc.important && cands.get(j).is_some_and(|c| c.important)
             } else {
-                live.retain(|&j| cands.get(j).is_some_and(|c| c.important));
+                cands.get(j).is_none_or(|nr| !exception_cancels(nr, exc))
+            };
+            if !keep {
+                removed.push((j, idx));
             }
-        } else {
-            live.retain(|&j| cands.get(j).is_none_or(|nr| !exception_cancels(nr, exc)));
-        }
-        removed.extend(before.into_iter().filter(|j| !live.contains(j)).map(|j| (j, idx)));
+            keep
+        });
     }
     (live, removed)
 }
@@ -548,5 +549,99 @@ mod tests {
             },
         ];
         assert_eq!(apply_rewrite_exceptions(&cands).0, Vec::<usize>::new());
+    }
+
+    /// The algorithm before removals were recorded inside `retain`: the reference the one-pass
+    /// version must match, removal order included.
+    fn reference_by(cands: &[RewriteCandidate<'_>]) -> (Vec<usize>, Vec<(usize, usize)>) {
+        let mut live: Vec<usize> = (0..cands.len()).collect();
+        let mut removed = Vec::new();
+        let mut i = 0usize;
+        while let Some(&idx) = live.get(i) {
+            let exc = &cands[idx];
+            if !exc.exception {
+                i += 1;
+                continue;
+            }
+            live.remove(i);
+            let before = live.clone();
+            if exc.rewrite.is_empty() {
+                if exc.important {
+                    live.clear();
+                } else {
+                    live.retain(|&j| cands[j].important);
+                }
+            } else {
+                live.retain(|&j| !exception_cancels(&cands[j], exc));
+            }
+            removed.extend(before.into_iter().filter(|j| !live.contains(j)).map(|j| (j, idx)));
+        }
+        (live, removed)
+    }
+
+    #[test]
+    fn exceptions_match_the_reference_on_generated_sets() {
+        let pool = [
+            p(""),
+            p("1.2.3.4"),
+            p("1.2.3.5"),
+            p("NXDOMAIN"),
+            p("REFUSED"),
+            p("x.example"),
+            p("NOERROR;TXT;hi"),
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..2000 {
+            let n = usize::try_from(next() % 12).unwrap();
+            let cands: Vec<RewriteCandidate<'_>> = (0..n)
+                .map(|_| {
+                    let r = next();
+                    RewriteCandidate {
+                        rewrite: &pool[usize::try_from(r % 7).unwrap()],
+                        important: r & 0x100 != 0,
+                        exception: r & 0x200 != 0,
+                    }
+                })
+                .collect();
+            assert_eq!(
+                apply_rewrite_exceptions_by(&cands),
+                reference_by(&cands),
+                "{cands:?}"
+            );
+        }
+    }
+
+    /// Thousands of exceptions at one key that cancel nothing: one pass over the live rewrites
+    /// per exception. The old clone-and-`contains` attribution was cubic here and ran for minutes.
+    #[test]
+    fn many_non_cancelling_exceptions_take_one_pass_each() {
+        let rewrites: Vec<DnsRewrite> = (0..2000u32)
+            .map(|k| p(&format!("10.{}.{}.1", k / 256, k % 256)))
+            .collect();
+        let exceptions: Vec<DnsRewrite> = (0..2000u32)
+            .map(|k| p(&format!("10.200.{}.{}", k / 256, k % 256)))
+            .collect();
+        let cands: Vec<RewriteCandidate<'_>> = rewrites
+            .iter()
+            .map(|r| RewriteCandidate {
+                rewrite: r,
+                important: false,
+                exception: false,
+            })
+            .chain(exceptions.iter().map(|r| RewriteCandidate {
+                rewrite: r,
+                important: false,
+                exception: true,
+            }))
+            .collect();
+        let (left, removed) = apply_rewrite_exceptions_by(&cands);
+        assert_eq!(left, (0..2000).collect::<Vec<_>>());
+        assert!(removed.is_empty());
     }
 }

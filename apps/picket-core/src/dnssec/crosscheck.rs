@@ -453,7 +453,7 @@ pub fn sinkhole_candidate(
     if crate::psl::registrable_domain(&r.qname).is_none() {
         return Ok(None);
     }
-    if crate::lookups::scope::in_bundle(c, entries, model, "lookup-exclude", &r.qname)? {
+    if crate::lookups::scope::in_bundle(c, entries, model, "lookup-exclude", &r.qname, true)? {
         return Ok(None);
     }
     Ok(Some(addrs))

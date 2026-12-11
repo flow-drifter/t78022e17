@@ -600,4 +600,39 @@ mod tests {
         let idx = AllowIndex::build(&f, Some(crate::clock::Clock::fixed(false)));
         assert!(idx.find(&dev, q("expired.example.com").as_name()).is_some());
     }
+
+    /// Issue #601: the index is built once per `allows.json` snapshot and shared, so the data
+    /// path and every extension probe reuse it; a change to the allows rebuilds it.
+    #[test]
+    fn allow_index_cache_rebuilds_only_when_the_allows_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
+        let allows = crate::allows::AllowsStore::load(&dir.path().join("allows.json"), logs);
+        let clock = crate::clock::Clock::fixed(true);
+        let cache = crate::dns::AllowIndexCache::new();
+        let first = cache.get(&allows, &clock);
+        assert!(
+            Arc::ptr_eq(&first, &cache.get(&allows, &clock)),
+            "unchanged allows reuse it"
+        );
+        let mut a = crate::allows::tests::allow("a-1", picket_api::logs::AllowKind::Dns, 3600);
+        a.device = "aa:bb:cc:dd:ee:01".into();
+        a.target = "ads.example.com".into();
+        allows
+            .commit(
+                &[(a, picket_api::logs::AllowAction::Created)],
+                &[],
+                picket_api::logs::AllowAction::Revoked,
+                "cli",
+            )
+            .unwrap();
+        let second = cache.get(&allows, &clock);
+        assert!(!Arc::ptr_eq(&first, &second), "a change rebuilds it");
+        let dev = DeviceKey::Mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        assert!(
+            second
+                .find(&dev, QName::from_text("ads.example.com").unwrap().as_name())
+                .is_some()
+        );
+    }
 }

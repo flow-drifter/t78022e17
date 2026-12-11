@@ -42,15 +42,25 @@ function middleware(state: DemoState) {
       return;
     }
     if (!url.pathname.startsWith(`${PREFIX}/`)) return next();
-    void readBody(req).then((body) => {
-      const a = handle(state, req.method ?? "GET", url.pathname.slice(PREFIX.length), url.searchParams, body);
-      res.statusCode = a.status;
-      res.setHeader("cache-control", "no-store");
-      // An answer without a body (204) has no content type either.
-      if (a.body === undefined) return void res.end();
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify(a.body));
-    });
+    void readBody(req)
+      .then((body) => {
+        const a = handle(state, req.method ?? "GET", url.pathname.slice(PREFIX.length), url.searchParams, body);
+        res.statusCode = a.status;
+        res.setHeader("cache-control", "no-store");
+        // An answer without a body (204) has no content type either.
+        if (a.body === undefined) return void res.end();
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(a.body));
+      })
+      // A handler that throws on an unexpected request answers 500 rather than taking the dev
+      // server down with an unhandled rejection.
+      .catch((e: unknown) => {
+        console.error("demo API:", e);
+        if (res.headersSent) return void res.destroy();
+        res.statusCode = 500;
+        res.setHeader("cache-control", "no-store");
+        res.end();
+      });
   };
 }
 

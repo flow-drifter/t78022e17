@@ -37,7 +37,8 @@ struct Patterns {
     matcher: Option<Arc<BundleMatcher>>,
 }
 
-type PatternCache = Mutex<VecDeque<(String, Arc<Patterns>)>>;
+/// Each bundle's patterns, or the cap they exceed.
+type PatternCache = Mutex<VecDeque<(String, Arc<Result<Patterns, usize>>)>>;
 
 fn cache() -> &'static PatternCache {
     static C: std::sync::OnceLock<PatternCache> = std::sync::OnceLock::new();
@@ -54,13 +55,17 @@ pub fn in_forward_zone(model: &Model, profile: &ProfileDef, name: &str) -> bool 
     })
 }
 
-/// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing.
+/// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing. A bundle with
+/// more than [`MAX_PATTERNS`] pattern rules can't be decided, and answers `past_cap`: each
+/// caller passes the answer that makes no call (a name may be in an exclude or allow bundle, and
+/// may be outside an include bundle).
 pub fn in_bundle(
     c: &rusqlite::Connection,
     entries: &Entries,
     model: &Model,
     bundle: &str,
     name: &str,
+    past_cap: bool,
 ) -> crate::entries::Result<bool> {
     let Some(def) = model.bundles.get(bundle) else {
         return Ok(false);
@@ -95,23 +100,34 @@ pub fn in_bundle(
         .lock()
         .ok()
         .and_then(|q| q.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()));
-    let patterns = match cached {
+    let cached = match cached {
         Some(p) => p,
         None => {
-            let p: Vec<Rule> = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
-                Ok(rows) => rows.into_iter().map(|r| r.rule).collect(),
-                Err(_) => Vec::new(),
+            let p = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
+                Ok(rows) => {
+                    let p: Vec<Rule> = rows.into_iter().map(|r| r.rule).collect();
+                    let matcher = (!p.is_empty()).then(|| {
+                        Arc::new(
+                            BundleMatcher::new(spec.rules_action(), p.clone())
+                                .with_public_suffix_list(crate::psl::rules_list()),
+                        )
+                    });
+                    Ok(Patterns {
+                        rules: p.into(),
+                        matcher,
+                    })
+                }
+                Err(n) => {
+                    tracing::warn!(
+                        bundle,
+                        cap = n,
+                        "a lookup scope bundle has too many pattern rules to decide; no call is made for names it could exclude"
+                    );
+                    Err(n)
+                }
             };
-            let matcher = (!p.is_empty()).then(|| {
-                Arc::new(
-                    BundleMatcher::new(spec.rules_action(), p.clone())
-                        .with_public_suffix_list(crate::psl::rules_list()),
-                )
-            });
-            let p = Arc::new(Patterns {
-                rules: p.into(),
-                matcher,
-            });
+            // Cached past the cap too, so a name retried soon doesn't read the rules again.
+            let p = Arc::new(p);
             if let Ok(mut q) = cache().lock() {
                 q.retain(|(k, _)| !k.starts_with(&format!("{bundle}|")));
                 if q.len() >= CACHED {
@@ -121,6 +137,9 @@ pub fn in_bundle(
             }
             p
         }
+    };
+    let Ok(patterns) = &*cached else {
+        return Ok(past_cap);
     };
     let ctx = QueryCtx {
         qtype: 1,
@@ -162,7 +181,7 @@ pub fn in_scope(
         .iter()
         .chain(att.exclude_bundles.iter())
     {
-        if in_bundle(c, entries, model, b, name)? {
+        if in_bundle(c, entries, model, b, name, true)? {
             return Ok(false);
         }
     }
@@ -172,7 +191,7 @@ pub fn in_scope(
         }
         let mut any = false;
         for b in list {
-            if in_bundle(c, entries, model, b, name)? {
+            if in_bundle(c, entries, model, b, name, false)? {
                 any = true;
                 break;
             }

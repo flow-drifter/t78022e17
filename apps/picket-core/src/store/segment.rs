@@ -1079,8 +1079,10 @@ impl Segment {
             layout.runs_off,
         ];
         for s in Sect::ALL {
+            // Checked before the index is reserved: each block's entry takes 4 bytes at least
+            // and the block a record at least.
             let n = r.var_usize()?;
-            if n > part.len() {
+            if n > r.remaining() / 4 || !u64::try_from(n).is_ok_and(|n| n <= meta.by_sect[s.index()]) {
                 return corrupt("block index count past its bytes");
             }
             let mut off = layout.sect_off[s.index()];
@@ -1094,6 +1096,11 @@ impl Segment {
                 let first = r.len_bytes()?;
                 if s == Sect::Addr && first.len() != 16 {
                     return corrupt("address block without its first address");
+                }
+                // The writer cuts no empty block; an index of them would cost far more memory
+                // than the file's bytes.
+                if recs == 0 {
+                    return corrupt("block index names an empty block");
                 }
                 blocks.push(BlockRef {
                     off,
@@ -1109,8 +1116,9 @@ impl Segment {
                 return corrupt("block index does not cover its section");
             }
         }
+        // Each chunk's entry takes 2 bytes at least.
         let n = r.var_usize()?;
-        if n > part.len() {
+        if n > r.remaining() / 2 {
             return corrupt("id index count past its bytes");
         }
         let mut chunks = Vec::with_capacity(n);
@@ -2328,6 +2336,35 @@ pub(crate) mod tests {
         }
         assert_eq!(seg.by_id(1).unwrap(), None);
         assert!(!seg.filter().unwrap().may_contain(1));
+    }
+
+    /// A block holding no record is damage: the writer never cuts one, and each would cost a
+    /// block reference in memory for a few bytes of file.
+    #[test]
+    fn an_empty_block_is_damage() {
+        let (fs, _m) = mem();
+        let mut w = SegWriter::create(&fs, Path::new("/d/staging/e.seg"), Path::new("/d/staging")).unwrap();
+        // Two records, so the two blocks pass the count check and the empty one is reached.
+        w.add(&name(1, "a.example", 1)).unwrap();
+        w.add(&name(2, "b.example", 1)).unwrap();
+        w.cut().unwrap();
+        let off = w.pos;
+        let mut payload = vec![u8::try_from(w.sect.index()).unwrap()];
+        put_var(&mut payload, 0);
+        payload.push(0);
+        let len = w.emit_unit(&payload).unwrap();
+        let sect = w.sect.index();
+        w.index[sect].push(BlockRef {
+            off,
+            len,
+            records: 0,
+            features: 0,
+            first: Box::default(),
+        });
+        w.finish().unwrap();
+        let err = Segment::open(&fs, Path::new("/d/staging/e.seg"), None).unwrap_err();
+        assert!(err.is_corrupt(), "{err}");
+        assert!(err.to_string().contains("empty block"), "{err}");
     }
 
     #[test]

@@ -12,11 +12,12 @@
 //!   upstream; the query moves to another. An answer
 //!   carrying EDE 3 is a failure only for a caller that must not get stale data (a client that set
 //!   DO, edge.md §7 step 3), and doesn't count against health.
-//! - **Health** is passive (README §2 "Health": only timeouts, transport errors and malformed
-//!   answers count) plus a breaker per upstream. An answer refused for its size alone
+//! - **Health** is passive (only timeouts, transport errors and malformed answers count) plus a
+//!   breaker per upstream. An answer refused for its size alone
 //!   ([`Invalid::is_size_limit`]: too many records in a section, an RRset over
-//!   `limits.max_rrset_records`) or for an SVCB/HTTPS record's RFC 9460-forbidden parameters
-//!   ([`Invalid::BadSvcb`], one domain's data; [`Invalid::leaves_upstream_unjudged`]) fails the
+//!   `limits.max_rrset_records`) or for one domain's data (an SVCB/HTTPS record's RFC
+//!   9460-forbidden parameters, a valid record the edge can't decode;
+//!   [`Invalid::leaves_upstream_unjudged`]) fails the
 //!   attempt (counted as invalid, the query moving on) without judging the upstream: the breaker is
 //!   left as it was (no failure, so one large domain can't take a single-upstream group down; no
 //!   success, so a refused reply never erases earlier failures or closes a half-open breaker), and
@@ -904,8 +905,9 @@ impl UpstreamPool {
             Err(inv) => {
                 u.counters.invalid.get(inv.reason()).fetch_add(1, Relaxed);
                 if inv.leaves_upstream_unjudged() {
-                    // Refused by a size limit (issue #16) or for one domain's SVCB/HTTPS
-                    // parameters, not shown broken: no health signal.
+                    // Refused by a size limit (issue #16) or for one domain's data (SVCB/HTTPS
+                    // parameters, a record the edge can't decode), not shown broken: no health
+                    // signal.
                     return Attempt::Unjudged(u, Cause::Invalid);
                 }
                 u.breaker.failure(Instant::now());
@@ -1305,8 +1307,8 @@ mod tests {
 
     /// A fake UDP upstream on loopback answering by the question's first label: `bad`, an HTTPS
     /// ServiceMode record with an empty `ipv4hint` (RFC 9460 §7.3 forbids it: `bad_svcb`);
-    /// `broken`, a record whose RDLENGTH runs past the message (`undecodable`); anything else,
-    /// one A record.
+    /// `rp`, a valid RP record, a type the edge can't decode (`opaque_compressible`); `broken`, a
+    /// record whose RDLENGTH runs past the message (`undecodable`); anything else, one A record.
     async fn fake_svcb_upstream() -> u16 {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = sock.local_addr().unwrap().port();
@@ -1328,6 +1330,8 @@ mod tests {
                     b"bad" => a.extend_from_slice(&[
                         0xC0, 0x0C, 0, 65, 0, 1, 0, 0, 0, 60, 0, 7, 0, 1, 0, 0, 4, 0, 0,
                     ]),
+                    // RP (17) with two root names: valid, but opaque to the edge.
+                    b"rp" => a.extend_from_slice(&[0xC0, 0x0C, 0, 17, 0, 1, 0, 0, 0, 60, 0, 2, 0, 0]),
                     b"broken" => {
                         a.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 9, 10, 0, 0, 1])
                     }
@@ -1345,8 +1349,10 @@ mod tests {
 
     /// Issue #94: an answer refused for one domain's SVCB/HTTPS parameters (`bad_svcb`) is
     /// counted and the query moves to the next upstream, but the breaker is left alone, so
-    /// repeated refusals for that domain never take the upstream away from unrelated names. A
-    /// genuinely undecodable answer still counts against its health.
+    /// repeated refusals for that domain never take the upstream away from unrelated names. The
+    /// same holds for a valid record the edge can't decode (`opaque_compressible`, issue #601):
+    /// any client can ask for an RP record. A genuinely undecodable answer still counts against
+    /// its health.
     #[tokio::test]
     async fn semantic_svcb_refusals_fall_back_without_judging_the_upstream() {
         let (bad, good) = (fake_svcb_upstream().await, fake_upstream(1, 1).await);
@@ -1376,6 +1382,15 @@ mod tests {
         assert!(u.healthy(), "the breaker stays closed");
         assert_eq!(
             u.counters.invalid.get("bad_svcb").load(Relaxed),
+            u64::from(BREAKER_FAILURES * 2)
+        );
+        for _ in 0..BREAKER_FAILURES * 2 {
+            let ok = pool.resolve(&ask("rp.example", 17)).await.ok().unwrap();
+            assert_eq!(&*ok.upstream, "v", "the query fell back");
+        }
+        assert!(u.healthy(), "the breaker stays closed");
+        assert_eq!(
+            u.counters.invalid.get("opaque_compressible").load(Relaxed),
             u64::from(BREAKER_FAILURES * 2)
         );
         let ok = pool.resolve(&ask("ok.example", 1)).await.ok().unwrap();

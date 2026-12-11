@@ -205,10 +205,13 @@ pub fn decode_body(body: &[u8], gzip: bool, ctx: &Context, limits: &Limits) -> R
 
 /// Decodes JSON lines (already decompressed).
 pub fn decode_lines(text: &[u8], ctx: &Context, limits: &Limits) -> Result<Batch, BatchError> {
+    // Stop one past the limit: a decoded body of tiny lines would otherwise index millions of
+    // slices before being refused.
     let lines: Vec<&[u8]> = text
         .split(|b| *b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
         .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+        .take(limits.max_records.saturating_add(1))
         .collect();
     if lines.len() > limits.max_records {
         return Err(BatchError::TooManyRecords);
@@ -679,6 +682,11 @@ mod tests {
             Err(BatchError::TooManyRecords)
         );
         assert_eq!(BatchError::TooManyRecords.status(), 400);
+        // The whole decoded allowance of one-byte lines is refused the same way.
+        assert_eq!(
+            decode_lines(&b"a\n".repeat(LIMITS.max_decoded / 2), &c, &LIMITS),
+            Err(BatchError::TooManyRecords)
+        );
         let small = Limits {
             max_decoded: 100,
             ..LIMITS

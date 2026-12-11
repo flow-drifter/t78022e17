@@ -1168,6 +1168,9 @@ fn kept_records_that_cannot_be_kept() {
         check(&m, "x.example", rtype::RP).unwrap_err(),
         Invalid::OpaqueCompressible
     );
+    // One domain's data, which any client can ask for: not a sign the upstream is broken.
+    assert!(Invalid::OpaqueCompressible.leaves_upstream_unjudged());
+    assert!(!Invalid::Undecodable.leaves_upstream_unjudged());
     // ... but dropped, it does no harm.
     let mut m = Msg::response(ID, "x.example", rtype::A, 0);
     m.rr(1, &ptr(12), rtype::A, 60, &a("192.0.2.1"));

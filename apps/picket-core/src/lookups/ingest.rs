@@ -477,40 +477,45 @@ fn prepare(
 }
 
 /// Applies one batch's lookup work (module docs). `queries` are the batch's decoded `q` records
-/// (duplicates included); `records` its `lookup` records.
+/// (duplicates included); `records` its `lookup` records. `key` is the fingerprint the batch was
+/// sent with: `None` when it is no longer the edge's key (replaced, or the edge deleted), and
+/// then nothing changed.
 pub async fn apply(
     state: &AppState,
     edge: &str,
+    key: &str,
     queries: Vec<QueryInfo>,
     records: Vec<LookupRecord>,
-) -> anyhow::Result<Applied> {
-    apply_batch(state, edge, queries, records, false)
+) -> anyhow::Result<Option<Applied>> {
+    apply_batch(state, edge, key, queries, records, false)
         .await
-        .map(|(applied, _)| applied)
+        .map(|r| r.map(|(applied, _)| applied))
 }
 
 /// Applies the same ingest transaction and returns one post-commit receipt per admission.
 pub async fn apply_observed(
     state: &AppState,
     edge: &str,
+    key: &str,
     queries: Vec<QueryInfo>,
     records: Vec<LookupRecord>,
-) -> anyhow::Result<(Applied, Vec<super::receipts::Receipt>)> {
-    apply_batch(state, edge, queries, records, true).await
+) -> anyhow::Result<Option<(Applied, Vec<super::receipts::Receipt>)>> {
+    apply_batch(state, edge, key, queries, records, true).await
 }
 
 async fn apply_batch(
     state: &AppState,
     edge: &str,
+    key: &str,
     queries: Vec<QueryInfo>,
     records: Vec<LookupRecord>,
     observe: bool,
-) -> anyhow::Result<(Applied, Vec<super::receipts::Receipt>)> {
+) -> anyhow::Result<Option<(Applied, Vec<super::receipts::Receipt>)>> {
     let model = state.lookups.model();
     // `check` records always go through the ledger, so their count leaves out a resend's.
     let has_checks = queries.iter().any(|q| q.unrecorded);
     if model.lookup_providers.is_empty() && !has_checks {
-        return Ok((Applied::default(), Vec::new()));
+        return Ok(Some((Applied::default(), Vec::new())));
     }
     let now = state.clock.now();
     let synced = state.clock.synced();
@@ -550,7 +555,7 @@ async fn apply_batch(
         }
     }
     if verdicts.is_empty() && admissions.is_empty() && answers.is_empty() && !has_checks {
-        return Ok((Applied::default(), Vec::new()));
+        return Ok(Some((Applied::default(), Vec::new())));
     }
     // Every q record of the batch, for the ledger, and whether it is the first of its (boot, seq)
     // in the batch (a batch may repeat a record).
@@ -576,16 +581,21 @@ async fn apply_batch(
     let me = state.alerts.clone();
     let holds = state.lookups.scan_holds.clone();
     let edge_s = edge.to_string();
+    let key_s = key.to_string();
     let m2 = model.clone();
     let outbox_clock = state.clock.clone();
     let timing_writer = admissions
         .iter()
         .any(|a| a.trace_query.is_some())
         .then(|| super::waterfall::Writer::get(state).clone());
-    let (applied, ch, admitted, blocks_changed, new_rules, dropped, receipts, publish_timings) = state
+    let Some((applied, ch, admitted, blocks_changed, new_rules, dropped, receipts, publish_timings)) = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
+            // A key replaced, or the edge deleted, after the batch's earlier steps committed.
+            if !crate::edges::status::key_holds(&tx, &edge_s, &key_s)? {
+                return Ok(None);
+            }
             let mut out = Applied::default();
             let mut pending = Vec::new();
             let mut admitted: Vec<(String, Admitted)> = Vec::new();
@@ -869,7 +879,7 @@ async fn apply_batch(
             let publish_timings = timing_writer
                 .zip(queued)
                 .map(|(writer, queued)| writer.admissions(&edge_s, queued, timing_links));
-            Ok::<_, anyhow::Error>((
+            Ok::<_, anyhow::Error>(Some((
                 out,
                 ch,
                 admitted,
@@ -878,9 +888,12 @@ async fn apply_batch(
                 dropped,
                 receipts,
                 publish_timings,
-            ))
+            )))
         })
-        .await?;
+        .await?
+    else {
+        return Ok(None);
+    };
     state.alerts.announce(ch);
     if applied.dropped > 0 {
         crate::metrics::outbox::flush_committed(state).await;
@@ -924,7 +937,7 @@ async fn apply_batch(
     if let Some(publish) = publish_timings {
         publish.send_replace(true);
     }
-    Ok((applied, receipts))
+    Ok(Some((applied, receipts)))
 }
 
 #[cfg(test)]

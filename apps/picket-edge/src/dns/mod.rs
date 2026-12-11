@@ -276,7 +276,40 @@ pub struct Dns {
     pub cold: Arc<cold::Cold>,
     pub hooks: DnsHooks,
     pub tuning: DnsTuning,
-    allow_index: ArcSwap<AllowCache>,
+    /// Shared with the recent-blocks ring, whose probes look up temporary allows too.
+    pub allow_index: Arc<AllowIndexCache>,
+}
+
+/// The temporary-allow index, rebuilt only when `allows.json` changed: building it walks every
+/// allow, too much to repeat per query or per probe.
+pub struct AllowIndexCache(ArcSwap<AllowCache>);
+
+impl AllowIndexCache {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(ArcSwap::from_pointee(AllowCache {
+            snap: Arc::default(),
+            index: Arc::new(AllowIndex::build(&Default::default(), None)),
+        })))
+    }
+
+    /// The index for the allows' current snapshot.
+    pub fn get(
+        &self,
+        allows: &crate::allows::AllowsStore,
+        clock: &Arc<crate::clock::Clock>,
+    ) -> Arc<AllowIndex> {
+        let snap = allows.snapshot();
+        let cur = self.0.load();
+        if Arc::ptr_eq(&cur.snap, &snap) {
+            return Arc::clone(&cur.index);
+        }
+        let index = Arc::new(AllowIndex::build(&snap, Some(Arc::clone(clock))));
+        self.0.store(Arc::new(AllowCache {
+            snap,
+            index: Arc::clone(&index),
+        }));
+        index
+    }
 }
 
 /// The temporary-allow index and the `allows.json` snapshot it was built from. Holding the
@@ -330,26 +363,13 @@ impl Dns {
             cold,
             hooks: DnsHooks::default(),
             tuning,
-            allow_index: ArcSwap::from_pointee(AllowCache {
-                snap: Arc::default(),
-                index: Arc::new(AllowIndex::build(&Default::default(), None)),
-            }),
+            allow_index: AllowIndexCache::new(),
         })
     }
 
     /// The temporary-allow index for ladder step 1, rebuilt when `allows.json` changed.
     pub fn temp_allows(&self, edge: &Edge) -> Arc<dyn TempAllows> {
-        let snap = edge.allows.snapshot();
-        let cur = self.allow_index.load();
-        if Arc::ptr_eq(&cur.snap, &snap) {
-            return Arc::clone(&cur.index) as Arc<dyn TempAllows>;
-        }
-        let index = Arc::new(AllowIndex::build(&snap, Some(Arc::clone(&edge.clock))));
-        self.allow_index.store(Arc::new(AllowCache {
-            snap,
-            index: Arc::clone(&index),
-        }));
-        index
+        self.allow_index.get(&edge.allows, &edge.clock)
     }
 }
 

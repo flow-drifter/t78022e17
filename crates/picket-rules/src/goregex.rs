@@ -1146,12 +1146,23 @@ impl Parser {
     /// Go `mergeCharClass` (`dst |= src`; `dst` is at least as complex). The Rust atoms keep the
     /// exact union whatever Go's op becomes.
     fn merge_char_class(&mut self, dst: usize, src: usize) {
+        // `src` is the new alternative (it is the accumulated one only after a swap, and the op
+        // of the accumulated class only grows, so that happens a bounded number of times).
         let s = self.n(src).clone();
         let src_atoms = node_atoms(&s);
-        let d = self.n(dst).clone();
-        let mut atoms = node_atoms(&d);
+        let Some(d) = self.nm(dst) else { return };
+        // Take `dst`'s class instead of cloning it: an `a|b|c|…` chain grows it by one each step,
+        // and copying it every time made long chains quadratic.
+        let synthesized = d.op == Op::Literal
+            || (matches!(d.op, Op::AnyChar | Op::AnyCharNotNl) && d.class.atoms.is_empty());
+        let mut atoms = if synthesized {
+            node_atoms(d)
+        } else {
+            std::mem::take(&mut d.class.atoms)
+        };
         atoms.extend(src_atoms);
-        let mut class = d.class.clone();
+        let mut class = std::mem::take(&mut d.class);
+        let d = &*d;
         let op = match d.op {
             Op::AnyChar => Op::AnyChar,
             Op::AnyCharNotNl => {
@@ -1188,7 +1199,8 @@ impl Parser {
             }
             _ => d.op,
         };
-        clean_class(&mut class.ranges);
+        // Not cleaned here, as Go doesn't: sorting the growing class on every `|` made a long
+        // chain quadratic. `clean_alt` cleans it once the alternation ends.
         class.atoms = atoms;
         if let Some(n) = self.nm(dst) {
             n.op = op;
@@ -2525,5 +2537,34 @@ mod tests {
         let input = "a".repeat(10_000) + &"\\.".repeat(10_000);
         let t = translate(&input).unwrap();
         assert!(t.len() <= input.len() * 3);
+    }
+
+    /// A feed line can hold a chain of thousands of one-rune alternatives. Each `|` merges into
+    /// one class in place; copying the growing class at every step made this quadratic in
+    /// allocations.
+    #[test]
+    fn long_char_alternation_merges_in_place() {
+        let runes: Vec<char> = (0..12_000u32)
+            .filter_map(|i| char::from_u32(0x4E00 + 2 * i))
+            .collect();
+        let go = runes.iter().map(char::to_string).collect::<Vec<_>>().join("|");
+        let t = translate(&go).unwrap();
+        let re = crate::analysis::build_regex(&t).unwrap();
+        assert!(re.is_match(&runes[0].to_string()));
+        assert!(re.is_match(&runes[runes.len() - 1].to_string()));
+        assert!(!re.is_match("\u{4E01}"));
+
+        // In reverse order, so a class sorted at each step would be resorted every time.
+        let go = runes
+            .iter()
+            .rev()
+            .map(char::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
+        let t = translate(&go).unwrap();
+        let re = crate::analysis::build_regex(&t).unwrap();
+        assert!(re.is_match(&runes[0].to_string()));
+        assert!(re.is_match(&runes[runes.len() / 2].to_string()));
+        assert!(!re.is_match("\u{4E01}"));
     }
 }

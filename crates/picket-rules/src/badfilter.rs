@@ -379,9 +379,16 @@ fn scan<F: PartialEq>(
                 })
             })
             .collect();
-        if !cands.iter().any(|c| c.exception) {
+        let excs = cands.iter().filter(|c| c.exception).count();
+        if excs == 0 {
             continue;
         }
+        // Each exception passes over the rewrites still live.
+        budget.spend(
+            u64::try_from(excs)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(u64::try_from(cands.len()).unwrap_or(u64::MAX)),
+        )?;
         let (_, removed) = apply_rewrite_exceptions_by(&cands);
         for (rm, by) in removed {
             let (Some(&cancelled), Some(&canceller)) = (idx.get(rm), idx.get(by)) else {

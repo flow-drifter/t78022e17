@@ -2323,6 +2323,18 @@ fn credentials_only_as_secret_references() {
     p["config"] = json!({"url": "https://x/{domain}?api_key=${secret:k}", "headers": {"Authorization": "Bearer ${secret:k}"},
                          "verdict": {"path": "$.risk", "block_if": ">= 7"}});
     c.ok(EntityKind::LookupProvider, p);
+    // A plain header follows a redirect to another host, so it can't carry a secret.
+    refused(
+        c.create(
+            EntityKind::FeedProvider,
+            fp(
+                "h6",
+                "http",
+                json!({"url": "https://lists.example/l.txt", "headers": {"User-Agent": "picket ${secret:k}"}}),
+            ),
+        ),
+        "secret_in_plain_header",
+    );
 }
 
 #[test]

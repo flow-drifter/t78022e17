@@ -196,20 +196,23 @@ fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `<helper_dir>` must be a directory nobody else can write to (edge-firewall.md §4 "Unit").
+/// `<helper_dir>` must be a directory nobody else can write to: its rules and snapshot drive
+/// the host firewall. So it is a real directory (not a symlink), owned by this user or root,
+/// and not writable by group or others; the owner of a directory can replace the files in it.
 fn check_state_dir(dir: &Path) -> anyhow::Result<()> {
-    match std::fs::metadata(dir) {
+    match std::fs::symlink_metadata(dir) {
         Ok(md) => {
             if !md.is_dir() {
                 bail!("{} is not a directory", dir.display());
             }
-            if md.permissions().mode() & 0o022 != 0 {
-                bail!("{} is writable by group or others; expected 0700", dir.display());
+            match private_dir_problem(
+                md.uid(),
+                md.permissions().mode(),
+                rustix::process::geteuid().as_raw(),
+            ) {
+                Some(why) => bail!("{} {why}", dir.display()),
+                None => Ok(()),
             }
-            if md.uid() != rustix::process::geteuid().as_raw() {
-                tracing::warn!(dir = %dir.display(), "state directory is owned by another user");
-            }
-            Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::DirBuilder::new()
             .mode(0o700)
@@ -217,6 +220,19 @@ fn check_state_dir(dir: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("cannot create {}", dir.display())),
         Err(e) => Err(e).with_context(|| format!("cannot read {}", dir.display())),
     }
+}
+
+/// Why a directory with owner `uid` and `mode` isn't private to this process (effective uid
+/// `euid`), if it isn't: group or others may write to it, or it belongs to neither this user
+/// nor root.
+fn private_dir_problem(uid: u32, mode: u32, euid: u32) -> Option<String> {
+    if mode & 0o022 != 0 {
+        return Some("is writable by group or others; expected 0700".into());
+    }
+    if uid != euid && uid != 0 {
+        return Some(format!("is owned by uid {uid}, neither this user nor root"));
+    }
+    None
 }
 
 /// inotify on UniFi's state file (watching its directory, as UniFi may replace the file).
@@ -390,6 +406,41 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #601: the state directory is refused unless only this user (or root) can replace
+    /// what is in it, and a symlink to a directory doesn't stand in for one.
+    #[test]
+    fn the_state_directory_must_be_a_private_real_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let own = t.path().join("own");
+        check_state_dir(&own).unwrap();
+        assert_eq!(
+            std::fs::metadata(&own).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "created private"
+        );
+        check_state_dir(&own).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        assert!(check_state_dir(&link).is_err(), "a symlink is refused");
+        let open = t.path().join("open");
+        std::fs::DirBuilder::new().mode(0o777).create(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(check_state_dir(&open).is_err(), "group or others may write");
+        // Root's own directories pass on ownership (a foreign owner needs another uid to set up).
+        if rustix::process::geteuid().as_raw() != 0 {
+            let root_owned = Path::new("/");
+            if std::fs::metadata(root_owned).unwrap().uid() == 0 {
+                check_state_dir(root_owned).unwrap();
+            }
+        }
+        // The owner rule itself: this user or root, never another user, whatever the mode.
+        assert_eq!(private_dir_problem(881, 0o40700, 881), None);
+        assert_eq!(private_dir_problem(0, 0o40700, 881), None);
+        assert!(private_dir_problem(1000, 0o40700, 881).is_some_and(|w| w.contains("uid 1000")));
+        assert!(private_dir_problem(1000, 0o40700, 0).is_some_and(|w| w.contains("uid 1000")));
+        assert!(private_dir_problem(881, 0o40770, 881).is_some_and(|w| w.contains("writable")));
+    }
 
     #[test]
     fn only_the_service_relays_its_diagnostics() {

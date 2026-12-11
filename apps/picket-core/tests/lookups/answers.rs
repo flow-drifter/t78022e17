@@ -209,17 +209,25 @@ async fn answer_alerts_store_their_evidence_rule_with_the_alert() {
     let query: picket_api::logs::QueryRecord =
         serde_json::from_value(s.query("bad.evidence.example")).unwrap();
     let info = picket_core::lookups::ingest::QueryInfo::of(&query, false);
-    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, vec![info.clone()], vec![])
-        .await
-        .unwrap();
+    picket_core::lookups::ingest::apply(
+        &s.c.state,
+        &s.edge.id,
+        &s.edge.fingerprint,
+        vec![info.clone()],
+        vec![],
+    )
+    .await
+    .unwrap()
+    .expect("the edge key holds");
     let key = "category_answered:provider:q9:evidence.example";
     assert_eq!(alert_count(&s.c, key).await, 1);
     let rules = "SELECT count(*) FROM alert_evidence_rules r JOIN alerts a ON a.id = r.alert_id
                  WHERE a.kind = 'category_answered'";
     assert_eq!(q::<i64>(&s.c, rules).await, 1, "the rule came with the alert");
-    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, vec![info], vec![])
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &s.edge.fingerprint, vec![info], vec![])
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the edge key holds");
     assert_eq!(alert_count(&s.c, key).await, 1, "a resend adds nothing");
     assert_eq!(q::<i64>(&s.c, rules).await, 1);
 }
@@ -389,9 +397,16 @@ async fn an_answer_counts_once_whether_the_scan_or_the_ingest_sees_it_first() {
     let rec = answer_in_partition(&s.c, &s.edge.id, 9001, "bad.after.example");
     picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
     assert_eq!(alert_count(&s.c, key).await, 1);
-    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, vec![info(&rec)], vec![])
-        .await
-        .unwrap();
+    picket_core::lookups::ingest::apply(
+        &s.c.state,
+        &s.edge.id,
+        &s.edge.fingerprint,
+        vec![info(&rec)],
+        vec![],
+    )
+    .await
+    .unwrap()
+    .expect("the edge key holds");
     assert_eq!(
         alert_count(&s.c, key).await,
         1,
@@ -426,9 +441,16 @@ async fn an_answer_counts_once_whether_the_scan_or_the_ingest_sees_it_first() {
             == 1
     })
     .await;
-    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, vec![info(&rec)], vec![])
-        .await
-        .unwrap();
+    picket_core::lookups::ingest::apply(
+        &s.c.state,
+        &s.edge.id,
+        &s.edge.fingerprint,
+        vec![info(&rec)],
+        vec![],
+    )
+    .await
+    .unwrap()
+    .expect("the edge key holds");
     assert_eq!(alert_count(&s.c, key).await, 1, "the ingest counts it");
     for p in &held {
         p.conn.execute_batch("ROLLBACK").unwrap();
@@ -471,9 +493,10 @@ async fn answers_with_equal_times_are_counted_once() {
             picket_core::lookups::ingest::QueryInfo::of(&rec, false)
         })
         .collect();
-    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, infos, vec![])
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &s.edge.fingerprint, infos, vec![])
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the edge key holds");
     assert_eq!(alert_count(&s.c, key).await, 300);
     insert_block(&s.c, name, &generation).await;
     picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
@@ -508,9 +531,10 @@ async fn a_running_scan_keeps_the_counted_answers_it_holds() {
     let infos: Vec<_> = (1..=99)
         .map(|seq| info(&answer_in_partition(&s.c, &s.edge.id, seq, name)))
         .collect();
-    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, infos, vec![])
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &s.edge.fingerprint, infos, vec![])
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the edge key holds");
     assert_eq!(alert_count(&s.c, key).await, 99);
     let store = picket_core::logs::LogStore::new(&s.c.state.data_dir);
     let mut held = Vec::new();
@@ -549,9 +573,10 @@ async fn a_running_scan_keeps_the_counted_answers_it_holds() {
     let infos: Vec<_> = (100..=300)
         .map(|seq| info(&answer_in_partition(&s.c, &s.edge.id, seq, name)))
         .collect();
-    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, infos, vec![])
+    picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &s.edge.fingerprint, infos, vec![])
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the edge key holds");
     assert_eq!(alert_count(&s.c, key).await, 300);
     for p in &held {
         p.conn.execute_batch("ROLLBACK").unwrap();

@@ -230,8 +230,11 @@ async fn serve_conn(
     shutdown: watch::Receiver<bool>,
     kind: &Kind,
 ) {
+    let Ok(local) = tcp.local_addr() else {
+        return;
+    };
     match kind {
-        Kind::Tcp => serve_stream(edge, tcp, peer, spec, None, Proto::Tcp, shutdown).await,
+        Kind::Tcp => serve_stream(edge, tcp, peer, local, spec, None, Proto::Tcp, shutdown).await,
         Kind::Dot(cfg, slot) => {
             let id = Arc::clone(&spec.load().id);
             let transport = super::handshake::Transport::Dot;
@@ -243,7 +246,7 @@ async fn serve_conn(
             let sni = tls.get_ref().1.server_name().map(str::to_ascii_lowercase);
             let names = tls_names(&spec.load(), slot);
             let named = sni.as_deref().and_then(|s| profile_prefix(s, &names));
-            serve_stream(edge, tls, peer, spec, named, Proto::Dot, shutdown).await
+            serve_stream(edge, tls, peer, local, spec, named, Proto::Dot, shutdown).await
         }
     }
 }
@@ -340,11 +343,18 @@ impl Drop for Owed {
     }
 }
 
-/// Serves length-prefixed DNS messages on one connection with pipelining.
+/// Serves length-prefixed DNS messages on one connection with pipelining. Each query is admitted
+/// under the listener's current `interfaces` for `local`, the connection's own address: a
+/// connection admitted before an interface was removed (or moved address) ends at its next query.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one connection's context, passed once from the accept loop"
+)]
 pub async fn serve_stream<S>(
     edge: Arc<Edge>,
     io: S,
     peer: SocketAddr,
+    local: SocketAddr,
     spec: SharedSpec,
     named: Option<String>,
     proto: Proto,
@@ -407,6 +417,10 @@ pub async fn serve_stream<S>(
         }
         // Every complete frame in the buffer.
         while let Some(msg) = take_frame_pooled(&mut buf, &pool) {
+            let sp = spec.load_full();
+            if !interface_ok(&edge, &sp, local) {
+                break 'conn;
+            }
             progress.touch();
             let permit = tokio::select! {
                 p = Arc::clone(&inflight).acquire_owned() => match p { Ok(p) => p, Err(_) => break 'conn },
@@ -419,7 +433,6 @@ pub async fn serve_stream<S>(
             let owed = Owed::new(&progress);
             let edge = Arc::clone(&edge);
             let tx = tx.clone();
-            let sp = spec.load_full();
             let named = named.clone();
             let pool = Arc::clone(&pool);
             tokio::spawn(async move {

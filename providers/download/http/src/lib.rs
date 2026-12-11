@@ -3,8 +3,9 @@
 //!
 //! - **Config:** `{url, headers?, date_line_regex?}`. `url`: `https://`, a host, no user info, no
 //!   fragment; a query is part of it ([`check_feed_url`]). A header other than the plain ones
-//!   (`Accept`, `User-Agent`, …) carries a credential, written as `${secret:name}` (README §2
-//!   Secrets); headers go to the URL's host only, never across a redirect.
+//!   (`Accept`, `User-Agent`, …) carries a credential, written as `${secret:name}`, and goes to
+//!   the URL's host only, never across a redirect. The plain ones follow redirects, so core
+//!   refuses a `${secret:…}` reference in them.
 //! - **File:** one, [`FILE`], which `files` selects by default; its feed's id is the provider's id
 //!   and its default name the provider's name (feeds.md §1). **Location:** the URL (editing it
 //!   points the feed elsewhere). **Lists files:** no.

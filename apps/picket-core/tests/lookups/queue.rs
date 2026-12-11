@@ -680,6 +680,50 @@ async fn scope_follows_a_bundle_edit_that_leaves_the_runs_alone() {
     );
 }
 
+/// A scope bundle with more pattern rules than core reads can't decide a name: the check gives
+/// the caller's no-call answer, rather than reading an empty bundle that excludes nothing, or an
+/// error, which left the queue row due and retried on every pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_bundle_past_the_pattern_cap_answers_toward_no_call() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    common::bundles::manual_feed(&s.c, "many", json!({})).await;
+    let rules: String = (0..200_001).map(|i| format!("||p{i}*.example.org^\n")).collect();
+    common::bundles::save(&s.c, "many", &rules).await;
+    common::bundles::put_entity(
+        &s.c,
+        "bundles",
+        "manyb",
+        json!({"id": "manyb", "name": "manyb", "purpose": "block", "feeds": [{"feed": "many"}]}),
+    )
+    .await;
+    wait_for("the runtime to see the bundle", 10, || async {
+        s.c.state.lookups.model().bundles.contains_key("manyb")
+    })
+    .await;
+    let entries = s.c.state.entries.clone();
+    let model = s.c.state.lookups.model();
+    // A name none of its patterns holds, and one they do: the answer is the caller's either way.
+    for (past_cap, name) in [(true, "nothing.example.net"), (false, "p7x.example.org")] {
+        let (entries, model) = (entries.clone(), model.clone());
+        let r =
+            s.c.state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(picket_core::lookups::scope::in_bundle(
+                        c, &entries, &model, "manyb", name, past_cap,
+                    )?)
+                })
+                .await
+                .unwrap();
+        assert_eq!(r, past_cap, "{name}");
+    }
+}
+
 /// L3 — core.md §7 category_answered ("checked when either arrives"); README §2 Bounded: answers
 /// in one batch are grouped by name, so many answers for one known-bad name don't hide another's;
 /// the alert says how many answers the batch held, and (U9, core.md §9) its count goes up by
@@ -927,9 +971,16 @@ async fn a_failed_outbox_flush_preserves_the_admission_receipts() {
         .unwrap();
     let queries = ["first.example", "second.example"]
         .map(|name| QueryInfo::of(&serde_json::from_value(s.query(name)).unwrap(), false));
-    let (applied, receipts) = apply_observed(&s.c.state, "e1", queries.into(), vec![])
-        .await
-        .unwrap();
+    let (applied, receipts) = apply_observed(
+        &s.c.state,
+        &s.edge.id,
+        &s.edge.fingerprint,
+        queries.into(),
+        vec![],
+    )
+    .await
+    .unwrap()
+    .expect("the edge key holds");
     assert_eq!((applied.queued, applied.dropped), (1, 1));
     let mut done = 0;
     let mut dropped = 0;

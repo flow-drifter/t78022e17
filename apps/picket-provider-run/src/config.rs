@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use picket_core::config::credentials::find_literal;
+use picket_core::config::credentials::{find_literal, find_secret_in_literal_header};
 use picket_core::config::model::{ProxyAuth, ProxyDef, ProxyProtocol, TrustStoreDef};
 use picket_core::config::routes::{ProxyDialer, http_route};
 use picket_core::config::shared::ProxyRef;
@@ -180,6 +180,13 @@ impl Prepared {
         if let Some(path) = find_literal(module_config) {
             bail!(
                 "config.{path} may hold a credential in clear; store it as a secret and write ${{secret:name}} there"
+            );
+        }
+        // A plain header is sent across redirects, so a secret there would follow one to another
+        // host.
+        if let Some(path) = find_secret_in_literal_header(module_config) {
+            bail!(
+                "config.{path} is sent across redirects, so it can't hold a ${{secret:…}} reference; put the secret in another header"
             );
         }
         if let Some(p) = &cfg.proxy {

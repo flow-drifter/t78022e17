@@ -49,7 +49,7 @@ use tokio::sync::watch;
 use picket_api::logs::Proto;
 
 use super::SharedSpec;
-use super::stream::{HANDSHAKE_TIMEOUT, admit_conn};
+use super::stream::{HANDSHAKE_TIMEOUT, admit_conn, interface_ok};
 use crate::dns::pipeline::{self, Admitted, Inbound};
 use crate::dns::upstream::doh::DNS_MESSAGE;
 use crate::edge::Edge;
@@ -153,6 +153,9 @@ pub fn spawn(
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
                 let _guards = guards;
+                let Ok(local) = tcp.local_addr() else {
+                    return;
+                };
                 let id = Arc::clone(&spec.load().id);
                 let transport = super::handshake::Transport::Doh;
                 let Some(tls) =
@@ -160,16 +163,20 @@ pub fn spawn(
                 else {
                     return;
                 };
-                serve_conn(edge, tls, peer, spec, shutdown).await;
+                serve_conn(edge, tls, peer, local, spec, shutdown).await;
             });
         }
     }))
 }
 
+/// Serves one connection. `local` is its own address: each request is admitted under the
+/// listener's current `interfaces`, so a connection admitted before an interface was removed
+/// (or moved address) is refused and closed.
 async fn serve_conn<S>(
     edge: Arc<Edge>,
     io: S,
     peer: SocketAddr,
+    local: SocketAddr,
     spec: SharedSpec,
     mut shutdown: watch::Receiver<bool>,
 ) where
@@ -190,6 +197,9 @@ async fn serve_conn<S>(
             let busy = InFlight::new(&activity);
             async move {
                 let _busy = busy;
+                if !interface_ok(&edge, &spec.load(), local) {
+                    return Ok::<_, Infallible>(status(StatusCode::FORBIDDEN, ""));
+                }
                 Ok::<_, Infallible>(handle(&edge, req, peer, &spec).await)
             }
         })
@@ -219,8 +229,11 @@ async fn serve_conn<S>(
         tokio::select! {
             _ = conn.as_mut() => return,
             _ = tick.tick(), if !closing => {
-                // Idle: no request in flight, and none finished for the idle timeout.
-                if activity.quiet().is_some_and(|q| q >= idle) {
+                // Idle: no request in flight, and none finished for the idle timeout. Or no
+                // longer admitted under the listener's interfaces.
+                if activity.quiet().is_some_and(|q| q >= idle)
+                    || !interface_ok(&edge, &spec.load(), local)
+                {
                     conn.as_mut().graceful_shutdown();
                     closing = true;
                 }

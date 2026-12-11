@@ -1709,6 +1709,81 @@ async fn a_chain_signature_ending_during_a_validation_bounds_its_memo() {
     );
 }
 
+/// Pads each chain response with RRSIGs that cover nothing it holds, each with its own
+/// validity window (as many as fit one message: the validation's chain makes up the rest).
+struct Padding(ZoneResolver);
+
+#[async_trait::async_trait]
+impl picket_core::dnssec::validator::ChainResolver for Padding {
+    async fn query(
+        &self,
+        n: &hickory_proto::rr::Name,
+        t: RecordType,
+    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
+        use hickory_proto::dnssec::rdata::{DNSSECRData, RRSIG, SigInput};
+        use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+        let wire = self.0.query(n, t).await?;
+        let mut m = Message::from_bytes(&wire).unwrap();
+        for i in 0..1000u32 {
+            let input = SigInput {
+                type_covered: RecordType::TXT,
+                algorithm: hickory_proto::dnssec::Algorithm::ED25519,
+                num_labels: n.num_labels(),
+                original_ttl: 300,
+                sig_expiration: hickory_proto::rr::SerialNumber::new(2_000_000 + i),
+                sig_inception: hickory_proto::rr::SerialNumber::new(1_000_000 + i),
+                key_tag: 1,
+                signer_name: n.clone(),
+            };
+            m.authorities.push(Record::from_rdata(
+                n.clone(),
+                300,
+                RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, vec![0; 8]))),
+            ));
+        }
+        Ok(m.to_bytes().unwrap())
+    }
+}
+
+/// A validation that sees more signatures than it keeps validity boundaries for can't tell the
+/// cell its chain held in (the boundaries of the signatures after the cap would narrow it), so
+/// its verdict is never reused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_validation_past_its_signature_boundaries_is_not_memoised() {
+    use picket_core::dnssec::validator::{self, ChainCache, CryptoMemo, Limiter, Shared, Subject};
+    let time = picket_core::clock::ManualTime::new();
+    let t = u32::try_from(time.now().as_second()).unwrap();
+    let (root, test) = (Key::generate(), Key::generate());
+    let w = two_zones(
+        &root,
+        &test,
+        (t - 86_400, t + 30 * 86_400),
+        (t - 86_400, t + 3600),
+    );
+    let shared = Shared {
+        resolver: Arc::new(Padding(ZoneResolver(w.clone()))),
+        cache: Arc::new(ChainCache::default()),
+        limiter: Arc::new(Limiter::new(600)),
+        anchors: Arc::new(w.anchors()),
+        clock: Arc::new(picket_core::clock::Clock::with_time(Some(time.clone()))),
+    };
+    let received = u64::from(t) - 60;
+    let v = validator::validate(
+        &shared,
+        Subject::Logged {
+            query: validator::question(&name("www.test."), RecordType::A),
+            wire: &w.answer(&name("www.test."), RecordType::A),
+        },
+        received,
+    )
+    .await;
+    assert_eq!(v.outcome, Some(validator::Outcome::Secure), "{v:?}");
+    assert!(v.chain_cell.0 >= v.chain_cell.1, "no cell: {v:?}");
+    let memo = CryptoMemo::default();
+    memo.put("a1", &v);
+    assert!(memo.get("a1", received, u64::from(t)).is_none(), "not reused");
+}
+
 /// RFC 8914 §4.12: a zone signed by a key without the Zone Key bit is EDE 11.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_without_the_zone_bit_is_ede_11() {

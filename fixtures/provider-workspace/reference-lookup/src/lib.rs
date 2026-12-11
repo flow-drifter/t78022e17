@@ -13,7 +13,7 @@ pub struct Example;
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    /// The API's `https://` URL; the name is appended.
+    /// The API's `https://` URL with a path (`https://api.example/v1/`); the name is appended.
     url: String,
     /// The API key, as a `${secret:name}` reference.
     key: String,
@@ -24,12 +24,44 @@ struct Reply {
     verdict: String,
 }
 
+/// An `https://` URL with a host and a path right after it: the name appended
+/// to it lands in the path and can't extend or replace the host the API key is sent to
+/// (`https://api.example` followed by `evil.test` would be `https://api.exampleevil.test`).
+/// Whitespace, control characters and `\` are refused, as URL parsers differ on them (one drops
+/// a newline, another refuses it).
+fn check_url(url: &str) -> Result<(), String> {
+    let bad = || "url must be https:// with a host and a path, such as https://api.example/v1/".to_string();
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(bad());
+    }
+    let uri: http::Uri = url.parse().map_err(|_| bad())?;
+    let authority = uri
+        .authority()
+        .filter(|a| uri.scheme_str() == Some("https") && !a.host().is_empty() && !a.as_str().contains('@'))
+        .ok_or_else(bad)?;
+    let rest = url
+        .strip_prefix("https://")
+        .and_then(|r| r.strip_prefix(authority.as_str()))
+        .ok_or_else(bad)?;
+    if !rest.starts_with('/') {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// `s` parsed as the same type as `like`: the configured URL parsed as the request's is, so both
+/// hosts are compared in one canonical form (`[2001:0db8::1]` and `[2001:db8::1]` are one host).
+fn parsed_like<T: std::str::FromStr>(_like: &T, s: &str) -> Option<T> {
+    s.parse().ok()
+}
+
 /// Checks a stored config, its secrets replaced by placeholders: what the host runs on save.
 pub fn validate(cfg: &Value) -> Result<(), String> {
     let c: Config = serde_json::from_value(cfg.clone()).map_err(|e| e.to_string())?;
-    if !c.url.starts_with("https://") {
-        return Err("url must be https://".into());
-    }
+    check_url(&c.url)?;
     if c.key.is_empty() {
         return Err("key is required".into());
     }
@@ -47,6 +79,7 @@ impl LookupModule for Example {
     async fn lookup(&self, ctx: &LookupCtx, cfg: &Value, name: &str) -> Result<Answer, LookupError> {
         let failed = |e: String| LookupError::Failed(anyhow::anyhow!(e));
         let c: Config = serde_json::from_value(cfg.clone()).map_err(|e| failed(e.to_string()))?;
+        check_url(&c.url).map_err(failed)?;
         let url = format!("{}{name}", c.url)
             .parse()
             .map_err(|_| failed("bad url".into()))?;
@@ -54,18 +87,20 @@ impl LookupModule for Example {
         let mut key = http::HeaderValue::from_str(&c.key).map_err(|_| failed("bad key".into()))?;
         key.set_sensitive(true);
         headers.insert("x-api-key", key);
-        let resp = ctx
-            .http()
-            .send(HttpRequest {
-                method: http::Method::GET,
-                url,
-                headers,
-                body: None,
-                timeout: Duration::from_secs(5),
-                max_body: 4096,
-            })
-            .await
-            .map_err(|e| failed(e.to_string()))?;
+        let req = HttpRequest {
+            method: http::Method::GET,
+            url,
+            headers,
+            body: None,
+            timeout: Duration::from_secs(5),
+            max_body: 4096,
+        };
+        // The key goes only to the configured host, whatever the name holds.
+        let base = parsed_like(&req.url, &c.url).ok_or_else(|| failed("bad url".into()))?;
+        if req.url.scheme() != "https" || req.url.host() != base.host() {
+            return Err(failed("the name would change the url's host".into()));
+        }
+        let resp = ctx.http().send(req).await.map_err(|e| failed(e.to_string()))?;
         if resp.status == 429 {
             return Err(LookupError::Rejected { retry_after: None });
         }
@@ -132,5 +167,46 @@ mod tests {
         let answer = Example.lookup(&ctx, &cfg, &test.name).await.unwrap();
         assert!(matches!(answer.verdict, Verdict::Block { .. }));
         assert_eq!(http.sent()[0].headers["x-api-key"], "k");
+    }
+
+    /// A URL that ends at its host would let the name extend the host and take the key there.
+    #[tokio::test]
+    async fn the_name_never_reaches_the_host() {
+        for url in [
+            "https://api.example",
+            "https://api.example?q=",
+            "http://api.example/",
+            "https:///v1/",
+            "https://\n/",
+            "https://\t/v1/",
+            "https://api.example\n/v1/",
+            "https://?/",
+            "https://@/",
+            "https://user@evil.test/",
+            "https://api.example\\@evil.test/",
+        ] {
+            let cfg = serde_json::json!({"url": url, "key": "${secret:fixture}"});
+            assert!(validate(&with_placeholders(&cfg).unwrap()).is_err(), "{url}");
+        }
+        let http = MockHttp::new(|_| Ok(MockHttp::response(200, &[], br#"{"verdict":"clean"}"#)));
+        let ctx = LookupCtx::new(
+            "fixture",
+            connections(http.clone(), MockDns::new(|_, _| unreachable!())),
+            ManualClock::new("2026-12-01T00:00:00Z".parse().unwrap()),
+            Default::default(),
+        );
+        let cfg = serde_json::json!({"url": "https://api.example", "key": "k"});
+        assert!(Example.lookup(&ctx, &cfg, "evil.test").await.is_err());
+        assert!(http.sent().is_empty());
+        let cfg = serde_json::json!({"url": "https://api.example/v1/", "key": "k"});
+        Example.lookup(&ctx, &cfg, "evil.test").await.unwrap();
+        assert_eq!(http.sent()[0].url.host_str(), Some("api.example"));
+        // The host is compared as the URL parser normalises it.
+        let cfg = serde_json::json!({"url": "https://API.example/v1/", "key": "k"});
+        Example.lookup(&ctx, &cfg, "fine.test").await.unwrap();
+        assert_eq!(http.sent()[1].url.host_str(), Some("api.example"));
+        let cfg = serde_json::json!({"url": "https://[2001:0db8::1]/v1/", "key": "k"});
+        Example.lookup(&ctx, &cfg, "fine.test").await.unwrap();
+        assert_eq!(http.sent()[2].url.host_str(), Some("[2001:db8::1]"));
     }
 }

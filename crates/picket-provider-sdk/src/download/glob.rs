@@ -8,7 +8,8 @@
 //! only itself, never its siblings (`?` and `[` aren't wildcards here).
 //!
 //! Matching is bounded: at most [`MAX_PATTERN`] bytes per pattern, and the segment matcher
-//! memoises its states, so no pattern takes more than `segments × pattern segments` steps.
+//! fills one row of states per pattern segment, so no pattern takes more than
+//! `segments × pattern segments` steps.
 
 /// The longest pattern.
 pub const MAX_PATTERN: usize = 512;
@@ -113,27 +114,23 @@ pub fn matches(pattern: &str, path: &str) -> bool {
     }
     let p = parse(pattern);
     let s: Vec<&str> = path.split('/').collect();
-    // memo[i][j]: pattern segments from i match path segments from j.
-    let mut memo = vec![vec![None::<bool>; s.len() + 1]; p.len() + 1];
-    seg_match(&p, &s, 0, 0, &mut memo)
-}
-
-fn seg_match(p: &[Seg], s: &[&str], i: usize, j: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
-    if let Some(v) = memo[i][j] {
-        return v;
+    // Bottom-up over the pattern's segments, one row per segment: `next[j]` says the pattern
+    // segments after `i` match the path segments from `j`, `cur[j]` the same from `i`. Without
+    // recursion, a deep path can't exhaust the stack.
+    let mut next: Vec<bool> = (0..=s.len()).map(|j| j == s.len()).collect();
+    let mut cur = vec![false; s.len() + 1];
+    for seg in p.iter().rev() {
+        for j in (0..=s.len()).rev() {
+            cur[j] = if *seg == Seg::Any {
+                // Zero or more whole segments: end the `**` here, or let it take one more.
+                next[j] || (j < s.len() && cur[j + 1])
+            } else {
+                j < s.len() && next[j + 1] && seg_one(seg, s[j].as_bytes())
+            };
+        }
+        std::mem::swap(&mut next, &mut cur);
     }
-    let r = if i == p.len() {
-        j == s.len()
-    } else if p[i] == Seg::Any {
-        // Zero or more whole segments.
-        (j..=s.len()).any(|k| seg_match(p, s, i + 1, k, memo))
-    } else if j == s.len() {
-        false
-    } else {
-        seg_one(&p[i], s[j].as_bytes()) && seg_match(p, s, i + 1, j + 1, memo)
-    };
-    memo[i][j] = Some(r);
-    r
+    next[0]
 }
 
 fn seg_one(p: &Seg, s: &[u8]) -> bool {
@@ -323,5 +320,58 @@ mod tests {
         let p = vec!["**"; 100].join("/") + "/x";
         let s = vec!["d"; 100].join("/");
         assert!(!matches(&p, &s));
+    }
+
+    /// Plain backtracking over the parsed segments (exponential, fine for tiny inputs): the
+    /// reference the memoised walk must agree with.
+    fn naive(p: &[Seg], s: &[&str]) -> bool {
+        match p.split_first() {
+            None => s.is_empty(),
+            Some((Seg::Any, rest)) => (0..=s.len()).any(|k| naive(rest, &s[k..])),
+            Some((seg, rest)) => s
+                .split_first()
+                .is_some_and(|(first, tail)| seg_one(seg, first.as_bytes()) && naive(rest, tail)),
+        }
+    }
+
+    #[test]
+    fn double_stars_agree_with_backtracking() {
+        let pat_segs = ["**", "a", "*", "b*", "*a"];
+        let path_segs = ["a", "b", "ab", "ba"];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(n).unwrap()).unwrap()
+        };
+        for _ in 0..5000 {
+            let pat: Vec<&str> = (0..=next(5)).map(|_| pat_segs[next(pat_segs.len())]).collect();
+            let path: Vec<&str> = (0..=next(6)).map(|_| path_segs[next(path_segs.len())]).collect();
+            let (pat, path) = (pat.join("/"), path.join("/"));
+            let s: Vec<&str> = path.split('/').collect();
+            assert_eq!(matches(&pat, &path), naive(&parse(&pat), &s), "{pat} vs {path}");
+        }
+    }
+
+    /// Many `**` against a deep path that doesn't match: each `**` state takes two moves, so
+    /// this stays at segments × pattern segments instead of scanning every suffix per state.
+    #[test]
+    fn many_double_stars_against_a_deep_path_take_two_moves_per_state() {
+        // 169 `**` and `x`: 509 bytes, within MAX_PATTERN, so the matcher runs.
+        let p = vec!["**"; 169].join("/") + "/x";
+        assert!(check(&p).is_ok());
+        let s = vec!["d"; 3000].join("/");
+        assert!(!matches(&p, &s));
+        assert!(matches(&p, &(s + "/x")));
+    }
+
+    /// A path far deeper than any recursion could follow on a thread's stack.
+    #[test]
+    fn a_very_deep_path_is_matched_without_recursion() {
+        let s = vec!["d"; 50_000].join("/") + "/x";
+        assert!(matches("**/x", &s));
+        assert!(matches("d/**/d/x", &s));
+        assert!(!matches("**/y", &s));
     }
 }
