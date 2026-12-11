@@ -21,8 +21,9 @@ updates:
     directories:
       - /
       - /fuzz/*
-      - /fixtures/provider-workspace
       - /tools/workload
+      # Not /fixtures/provider-workspace: Dependabot fails there with "No Cargo.toml!"
+      # (dependabot/dependabot-core#15936), which stops the updates for every directory here.
     schedule:
       interval: weekly
       day: monday

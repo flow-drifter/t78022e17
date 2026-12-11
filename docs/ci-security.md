@@ -118,8 +118,10 @@ Bugs, and Code Smells) into **Security → Code scanning** under the `SonarQube 
 `.github/dependabot.yml` checks weekly (Mondays) for version updates to:
 
 - GitHub Actions in `.github/workflows`.
-- The root Cargo workspace and the independent workspaces and lockfiles in `fuzz/*`,
-  `fixtures/provider-workspace` and `tools/workload`.
+- The root Cargo workspace and the independent workspaces and lockfiles in `fuzz/*` and
+  `tools/workload`. `fixtures/provider-workspace` is updated by hand: a Dependabot bug
+  (dependabot/dependabot-core#15936) fails the whole Cargo job there. The daily advisories workflow
+  still checks its lockfile.
 - The npm manifests and lockfiles in `ui` and `browser-extension`.
 - The base images in `packaging/docker/Dockerfile` and `packaging/docker/provider-run/Dockerfile`.
   The second one's Rust image follows `rust-toolchain.toml`: change both in the same PR.
