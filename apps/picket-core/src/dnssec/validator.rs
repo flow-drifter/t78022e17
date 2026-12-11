@@ -224,7 +224,8 @@ pub struct Verdict {
     /// receive time (its own RRSIGs' boundaries).
     pub cell: (u64, u64),
     /// The wall-clock cell the chain's signatures held for when they were checked: `[lo, hi)`,
-    /// empty when a signature boundary fell between the first and the last chain check.
+    /// empty when a signature boundary fell between the first and the last chain check, or when
+    /// the validation saw more signatures than it keeps boundaries for.
     pub chain_cell: (u64, u64),
     /// Reused from the crypto memo.
     pub reused: bool,
@@ -650,6 +651,9 @@ struct Trace {
     bounds: Vec<u64>,
     /// The chain's RRSIG validity boundaries, checked against the wall clock.
     chain_bounds: Vec<u64>,
+    /// More boundaries came than `bounds` or `chain_bounds` keep: the cells they leave are
+    /// wider than the signatures allow, so the verdict isn't reused.
+    bounds_dropped: bool,
     /// When the first and the last chain responses were checked.
     chain_checked: Option<(u64, u64)>,
     /// RRSIGs seen, with the time each was checked against.
@@ -835,6 +839,8 @@ impl Adapter {
                     if bounds.len() < 4096 {
                         bounds.push(inc);
                         bounds.push(exp.saturating_add(1));
+                    } else {
+                        t.bounds_dropped = true;
                     }
                     if t.rrsigs.len() < 512 {
                         t.rrsigs.push(SigSeen {
@@ -1986,7 +1992,11 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         requests: t.requests,
         rcode: t.rcode.clone(),
         cell: cell(&t.bounds, as_of),
-        chain_cell: chain_cell(&t.chain_bounds, t.chain_checked.unwrap_or((as_of, as_of))),
+        chain_cell: if t.bounds_dropped {
+            (0, 0)
+        } else {
+            chain_cell(&t.chain_bounds, t.chain_checked.unwrap_or((as_of, as_of)))
+        },
         ..Verdict::default()
     };
     if v.unreachable {
