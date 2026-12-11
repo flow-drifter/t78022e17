@@ -1113,6 +1113,8 @@ fn listener_rules(m: &Model, o: &mut Out) {
         .filter_map(|a| a.parse().ok())
         .map(crate::net::canonical_ip)
         .collect();
+    // The listeners seen so far, by edge and port.
+    let mut binds: BTreeMap<(&str, u16), Vec<(SocketAddr, &ListenerDef)>> = BTreeMap::new();
     for (id, l) in &m.listeners {
         check_id(o, e, id);
         check_name(o, e, id, &l.name);
@@ -1301,27 +1303,28 @@ fn listener_rules(m: &Model, o: &mut Out) {
         for edge in &l.edges {
             if !m.edges.contains_key(edge) {
                 o.err(e, id, Some("edges"), "unknown_edge", format!("no edge {edge:?}"));
-            } else if let Some(other) =
-                // Only those before it, so each pair is reported once.
-                overlapping(m.listeners.range::<String, _>(..id).map(|(_, x)| x), l, edge)
-            {
-                let note = if other.bind == l.bind {
-                    String::new()
-                } else if other.bind_addr() == l.bind_addr() {
-                    format!(" (the same address as {})", l.bind)
-                } else {
-                    format!(" (which overlaps {})", l.bind)
-                };
-                o.err(
-                    e,
-                    id,
-                    Some("bind"),
-                    "bind_conflict",
-                    format!(
-                        "listener {:?} already binds {}{note} on edge {edge:?}",
-                        other.id, other.bind
-                    ),
-                );
+            } else if let Some(addr) = l.bind_addr() {
+                let earlier = binds.entry((edge.as_str(), addr.port())).or_default();
+                if let Some((bound, other)) = earlier.iter().find(|(a, _)| binds_overlap(*a, addr)) {
+                    let note = if other.bind == l.bind {
+                        String::new()
+                    } else if *bound == addr {
+                        format!(" (the same address as {})", l.bind)
+                    } else {
+                        format!(" (which overlaps {})", l.bind)
+                    };
+                    o.err(
+                        e,
+                        id,
+                        Some("bind"),
+                        "bind_conflict",
+                        format!(
+                            "listener {:?} already binds {}{note} on edge {edge:?}",
+                            other.id, other.bind
+                        ),
+                    );
+                }
+                earlier.push((addr, l));
             }
         }
     }
@@ -1332,18 +1335,12 @@ fn listener_rules(m: &Model, o: &mut Out) {
 /// The listener other than `draft` (by id) whose address on `edge` overlaps `draft`'s: what
 /// saving `draft` there would be refused for (`bind_conflict`).
 pub fn bind_conflict<'a>(m: &'a Model, draft: &ListenerDef, edge: &str) -> Option<&'a ListenerDef> {
-    overlapping(m.listeners.values().filter(|l| l.id != draft.id), draft, edge)
-}
-
-/// The first of `others` on `edge` whose bind overlaps `l`'s.
-fn overlapping<'a>(
-    mut others: impl Iterator<Item = &'a ListenerDef>,
-    l: &ListenerDef,
-    edge: &str,
-) -> Option<&'a ListenerDef> {
-    let addr = l.bind_addr()?;
-    others
-        .find(|o| o.edges.iter().any(|e| e == edge) && o.bind_addr().is_some_and(|a| binds_overlap(a, addr)))
+    let addr = draft.bind_addr()?;
+    m.listeners.values().find(|l| {
+        l.id != draft.id
+            && l.bind_addr().is_some_and(|a| binds_overlap(a, addr))
+            && l.edges.iter().any(|e| e == edge)
+    })
 }
 
 /// Whether an edge can't open listeners on both addresses ([`ListenerDef::bind_addr`]): they are

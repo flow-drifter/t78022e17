@@ -10,6 +10,8 @@ interface Bound {
 
 /** Core's `binds_overlap`: one port, and the same address or a wildcard that covers the other. */
 function bindsOverlap(a: string, b: string): boolean {
+  // `canonicalIp` reads no IPv6 zone, so the same text is compared first.
+  if (a === b) return true;
   const [x, y] = [splitBind(a), splitBind(b)];
   const [p, q] = [canonicalIp(x?.ip ?? ""), canonicalIp(y?.ip ?? "")];
   if (p === null || q === null || Number(x?.port) !== Number(y?.port)) return false;
