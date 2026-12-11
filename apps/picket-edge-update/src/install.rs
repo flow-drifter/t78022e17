@@ -122,10 +122,17 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         );
     }
 
-    // data_dir's parents are checked before a release is selected, so a refusal leaves
-    // bin/current, which the running units start from, as it was.
-    if let Some(parent) = Path::new(&settings.data_dir).parent() {
-        open_root_only(root, sys, parent)?;
+    // The parents of the directories created below are checked before a release is selected,
+    // so a refusal leaves bin/current, which the running units start from, as it was.
+    for dir in [
+        layout.config_dir,
+        settings.data_dir.as_str(),
+        layout.helper_dir,
+        UNIT_DIR,
+    ] {
+        if let Some(parent) = Path::new(dir).parent() {
+            open_root_only(root, sys, parent)?;
+        }
     }
 
     let mut owed = Owed::read(&bin, units::render(&layout, &settings).into_keys(), &mut rep);
