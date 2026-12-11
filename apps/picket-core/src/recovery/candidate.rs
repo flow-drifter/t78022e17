@@ -264,6 +264,7 @@ fn same_schema(c: &Connection) -> Result<(), Refusal> {
 /// else was ([`archive::Kind`]).
 fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
     c.execute("ATTACH DATABASE ?1 AS idx", [index_path.to_string_lossy()])?;
+    plain_names(c)?;
     let first = |sql: &str| -> Result<Option<String>, Refusal> {
         let mut st = c.prepare(sql)?;
         let mut rows = st.query([])?;
@@ -373,6 +374,36 @@ fn index_rows(c: &Connection, index_path: &Path) -> Result<(), Refusal> {
     drop(rows);
     drop(st);
     c.execute("DETACH DATABASE idx", [])?;
+    Ok(())
+}
+
+/// Every file name a store row holds is a plain name, a damaged store's too: a rebuild or repair
+/// joins each to its store's directory and unlinks it, while the checks of [`index_rows`] that
+/// match names against the unpacked files skip a damaged store's (its files may be missing).
+fn plain_names(c: &Connection) -> Result<(), Refusal> {
+    let mut st = c.prepare("SELECT dir, file FROM feed_segments")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let (dir, file): (i64, String) = (r.get(0)?, r.get(1)?);
+        if !archive::plain_name(&file) {
+            return Err(invalid(format!(
+                "the backup's feed store {dir} names a segment {file:?}, which isn't a plain file name"
+            )));
+        }
+    }
+    let mut st = c.prepare("SELECT dir, files_json FROM bundle_store WHERE damaged IS NOT NULL")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let dir: i64 = r.get(0)?;
+        let files: Vec<crate::store::keys::FileRow> = serde_json::from_str(&r.get::<_, String>(1)?)
+            .map_err(|e| invalid(format!("a bundle_store row of the backup is unreadable: {e}")))?;
+        if let Some(f) = files.iter().find(|f| !archive::plain_name(&f.file)) {
+            return Err(invalid(format!(
+                "the backup's key set {dir} names a file {:?}, which isn't a plain file name",
+                f.file
+            )));
+        }
+    }
     Ok(())
 }
 

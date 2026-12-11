@@ -732,6 +732,37 @@ async fn invalid_backups_are_refused_and_change_nothing() {
         repack(&d, &m, |_| {}),
         "doesn't have this release's schema",
     ));
+    // A damaged store's rows may name files the backup lacks, but not paths: a rebuild or repair
+    // unlinks each name under the store's directory.
+    let (d, m) = fresh("damaged-feed-store");
+    rusqlite::Connection::open(d.join("data/core.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE feed_store SET damaged = 'test';
+             UPDATE feed_segments SET file = '../../escape';",
+        )
+        .unwrap();
+    cases.push((
+        "damaged feed store",
+        repack(&d, &m, |_| {}),
+        "isn't a plain file name",
+    ));
+    let (d, m) = fresh("damaged-key-set");
+    let n = rusqlite::Connection::open(d.join("data/core.db"))
+        .unwrap()
+        .execute(
+            "UPDATE bundle_store SET damaged = 'test',
+                 files_json = json_set(files_json, '$[0].file', '/etc/escape')
+             WHERE json_array_length(files_json) > 0",
+            [],
+        )
+        .unwrap();
+    assert!(n > 0, "the instance has a key set with files");
+    cases.push((
+        "damaged key set",
+        repack(&d, &m, |_| {}),
+        "isn't a plain file name",
+    ));
     // A damaged database.
     let (d, m) = fresh("db");
     {

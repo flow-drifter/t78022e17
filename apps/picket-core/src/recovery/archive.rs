@@ -152,7 +152,7 @@ pub const OPTIONAL: &[&str] = &["lanca/web.key", "lanca/web.crt"];
 
 /// A file name the stores and blobs use: ASCII letters, digits, `.`, `_`, `-`, not starting with
 /// a dot, at most 128 bytes.
-fn plain_name(s: &str) -> bool {
+pub(super) fn plain_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && !s.starts_with('.')
