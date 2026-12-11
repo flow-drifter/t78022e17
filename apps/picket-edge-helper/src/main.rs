@@ -196,9 +196,11 @@ fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `<helper_dir>` must be a directory nobody else can write to (edge-firewall.md §4 "Unit").
+/// `<helper_dir>` must be a directory nobody else can write to: its rules and snapshot drive
+/// the host firewall. So it is a real directory (not a symlink), owned by this user or root,
+/// and not writable by group or others; the owner of a directory can replace the files in it.
 fn check_state_dir(dir: &Path) -> anyhow::Result<()> {
-    match std::fs::metadata(dir) {
+    match std::fs::symlink_metadata(dir) {
         Ok(md) => {
             if !md.is_dir() {
                 bail!("{} is not a directory", dir.display());
@@ -206,8 +208,12 @@ fn check_state_dir(dir: &Path) -> anyhow::Result<()> {
             if md.permissions().mode() & 0o022 != 0 {
                 bail!("{} is writable by group or others; expected 0700", dir.display());
             }
-            if md.uid() != rustix::process::geteuid().as_raw() {
-                tracing::warn!(dir = %dir.display(), "state directory is owned by another user");
+            if md.uid() != rustix::process::geteuid().as_raw() && md.uid() != 0 {
+                bail!(
+                    "{} is owned by uid {}, neither this user nor root",
+                    dir.display(),
+                    md.uid()
+                );
             }
             Ok(())
         }
@@ -390,6 +396,35 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #601: the state directory is refused unless only this user (or root) can replace
+    /// what is in it, and a symlink to a directory doesn't stand in for one.
+    #[test]
+    fn the_state_directory_must_be_a_private_real_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let own = t.path().join("own");
+        check_state_dir(&own).unwrap();
+        assert_eq!(
+            std::fs::metadata(&own).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "created private"
+        );
+        check_state_dir(&own).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        assert!(check_state_dir(&link).is_err(), "a symlink is refused");
+        let open = t.path().join("open");
+        std::fs::DirBuilder::new().mode(0o777).create(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(check_state_dir(&open).is_err(), "group or others may write");
+        // Root's own directories pass on ownership (a foreign owner needs another uid to set up).
+        if rustix::process::geteuid().as_raw() != 0 {
+            let root_owned = Path::new("/");
+            if std::fs::metadata(root_owned).unwrap().uid() == 0 {
+                check_state_dir(root_owned).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn only_the_service_relays_its_diagnostics() {
