@@ -38,6 +38,7 @@ on:
       - '!packaging/docker/**'
       # The provider runner's image is built and tested here, not by ci's container job.
       - 'packaging/docker/provider-run/**'
+      - scripts/check-image.sh
       - '!**/*.md'
   schedule:
     - cron: '37 3 * * 3'
@@ -395,6 +396,12 @@ jobs:
 
       - name: Proxy test (HTTP CONNECT, SOCKS5, and no proxy)
         run: packaging/docker/provider-run/proxy-test.sh picket-provider-run:ci
+
+      - name: Install OSV-Scanner (pinned prebuilt)
+        run: scripts/install-ci-tool.sh osv-scanner
+
+      - name: No package with a known vulnerability and a fix
+        run: scripts/check-image.sh picket-provider-run:ci
 
       - name: Save the image
         run: docker save picket-provider-run:ci | gzip > "$RUNNER_TEMP/picket-provider-run.tar.gz"

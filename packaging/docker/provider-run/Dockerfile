@@ -26,6 +26,10 @@ RUN cargo build --release --locked --manifest-path "${MANIFEST}" --bin "${BIN}" 
  && install -D -m 0755 "/target/release/${BIN}" /out/picket-provider-run
 
 FROM docker.io/library/debian:13-slim
+# The security fixes released since the base image was built.
+RUN apt-get update \
+ && apt-get upgrade -y \
+ && rm -rf /var/lib/apt/lists/*
 # A fixed UID/GID, so the volume's owner is the same across rebuilds.
 ARG UID=7444
 ARG GID=7444
