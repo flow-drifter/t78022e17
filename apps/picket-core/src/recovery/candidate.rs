@@ -245,13 +245,13 @@ fn same_schema(c: &Connection) -> Result<(), Refusal> {
     }
     let mut want = Connection::open_in_memory().context("an in-memory database")?;
     crate::db::schema::create(&mut want, &crate::db::schema::CORE)?;
-    let objects = |c: &Connection| -> rusqlite::Result<Vec<(String, String, Option<String>)>> {
-        let mut st = c.prepare(
-            // SQLite's own objects only: in LIKE, `_` would match any character.
-            "SELECT type, name, sql FROM sqlite_master WHERE lower(substr(name, 1, 7)) != 'sqlite_'
-             ORDER BY type, name",
-        )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    // Every row, SQLite's own included: a crafted file can hold an object named `sqlite_…` with
+    // expressions of its own, and core never runs ANALYZE, so its schema holds no such rows but
+    // those creating this release's tables makes (autoindexes, `sqlite_sequence`).
+    type Object = (String, String, String, Option<String>);
+    let objects = |c: &Connection| -> rusqlite::Result<Vec<Object>> {
+        let mut st = c.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect()
     };
     if objects(c)? != objects(&want)? {

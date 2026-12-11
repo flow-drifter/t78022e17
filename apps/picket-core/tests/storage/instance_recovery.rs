@@ -732,6 +732,23 @@ async fn invalid_backups_are_refused_and_change_nothing() {
         repack(&d, &m, |_| {}),
         "doesn't have this release's schema",
     ));
+    // The same under a name SQLite reserves for its own objects, which a crafted file can hold.
+    let (d, m) = fresh("internal-name-check");
+    rusqlite::Connection::open(d.join("data/core.db"))
+        .unwrap()
+        .execute_batch(
+            "PRAGMA writable_schema = ON;
+             CREATE TABLE sqlite_evil (x INTEGER CHECK (x > 0));
+             PRAGMA writable_schema = OFF;
+             PRAGMA ignore_check_constraints = ON;
+             INSERT INTO sqlite_evil VALUES (0);",
+        )
+        .unwrap();
+    cases.push((
+        "internal-name check",
+        repack(&d, &m, |_| {}),
+        "doesn't have this release's schema",
+    ));
     // A damaged store's rows may name files the backup lacks, but not paths: a rebuild or repair
     // unlinks each name under the store's directory.
     let (d, m) = fresh("damaged-feed-store");
