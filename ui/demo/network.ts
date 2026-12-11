@@ -9,6 +9,7 @@ import { demoRetentionH } from "./system";
 import { createHash, X509Certificate } from "node:crypto";
 import type { EdgeDef, ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
+import { clashNote } from "../src/features/network/addresses";
 import { bindConflict } from "../src/test/listener-core";
 import { NetStore, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
 
@@ -548,8 +549,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       const clash = (id: string | undefined) => (def.edges ?? []).map((e) => bindConflict(n.listeners, { ...def, id }, e)).find((l) => l !== undefined);
       const issue = (other: ListenerDef) => {
         const edge = (other.edges ?? []).find((e) => (def.edges ?? []).includes(e)) ?? "";
-        const same = other.bind === def.bind ? "" : ` (the same address as ${def.bind})`;
-        const message = `listener "${other.id}" already binds ${other.bind}${same} on edge "${edge}"`;
+        const message = `listener "${other.id}" already binds ${other.bind}${clashNote(other.bind ?? "", def.bind ?? "")} on edge "${edge}"`;
         return refuse(422, "invalid", message, [{ severity: "error", entity: "listener", id: def.id ?? "", field: "bind", code: "bind_conflict", message }]);
       };
       if (method === "POST" && seg.length === 1) {

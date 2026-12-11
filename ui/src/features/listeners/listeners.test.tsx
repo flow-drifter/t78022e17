@@ -243,6 +243,13 @@ describe("what is known about a draft listener on an edge", () => {
     // Core found another spelling of the address: both are said.
     const mapped = { ...draft, bind: "[::ffff:192.168.1.1]:443" };
     expect(checkDraftOnEdge(mapped, edge, st, fitOn(mapped, st, "doh-lan"), [listener]).lines[0]!.text).toMatch(/already uses 192\.168\.1\.1:443 \(the same address as \[::ffff:192\.168\.1\.1\]:443\) on this edge/);
+    // A wildcard that covers the address is another address: it overlaps, in either order.
+    for (const [bind, saved] of [["[::]:443", "192.168.1.1:443"], ["192.168.1.1:443", "0.0.0.0:443"]] as const) {
+      const wild = { ...draft, bind };
+      expect(checkDraftOnEdge(wild, edge, st, fitOn(wild, st, "doh-lan"), [{ ...listener, bind: saved }]).lines[0]!.text).toBe(
+        `The listener DoH LAN already uses ${saved} (which overlaps ${bind}) on this edge. Core refuses two listeners on one edge whose addresses overlap on the same port.`,
+      );
+    }
     // A listener the page has not read is named by its id.
     expect(checkDraftOnEdge(taken, edge, st, fitOn(taken, st, "fresh"), [listener]).lines[0]!.text).toMatch(/^The listener fresh already uses 192\.168\.1\.1:443 on this edge/);
     // Core decides: the page compares nothing with the listeners it holds.
@@ -650,10 +657,12 @@ describe("a listener's page", () => {
   });
 
   it.each([
-    ["[::]:53", "[0:0:0:0:0:0:0:0]:53"],
-    ["0.0.0.0:53", "[::ffff:0.0.0.0]:53"],
-    ["[fd00::1]:53", "[fd00:0::1]:53"],
-  ])("says core's clash of %s with another listener's %s on an edge", async (bind, other) => {
+    ["[::]:53", "[0:0:0:0:0:0:0:0]:53", "the same address as"],
+    ["0.0.0.0:53", "[::ffff:0.0.0.0]:53", "the same address as"],
+    ["[fd00::1]:53", "[fd00:0::1]:53", "the same address as"],
+    ["[::]:53", "[fd00::1]:53", "which overlaps"],
+    ["192.168.1.1:53", "0.0.0.0:53", "which overlaps"],
+  ])("says core's clash of %s with another listener's %s on an edge", async (bind, other, how) => {
     const status = edgeStatus({ interfaces: INTERFACES });
     const dns = { ...LISTENER, proto: "dns", tls: null, api: false, interfaces: ["br0"] };
     const mine = { ...dns, id: "mine", name: "Mine", bind, edges: [EDGE_ID, "e-b"] };
@@ -662,7 +671,7 @@ describe("a listener's page", () => {
     const form = await screen.findByRole("form", { name: "Edit listener" }, T);
     const check = (name: string) => document.getElementById(within(form).getByRole("checkbox", { name }).getAttribute("aria-describedby") ?? "") as HTMLElement;
     // The other listener is on this edge only; on neither is the edited one in its own way.
-    await waitFor(() => expect(check("gw <img src=x onerror=alert(1)>")).toHaveTextContent(`The listener Other already uses ${other} (the same address as ${bind}) on this edge.`), T);
+    await waitFor(() => expect(check("gw <img src=x onerror=alert(1)>")).toHaveTextContent(`The listener Other already uses ${other} (${how} ${bind}) on this edge.`), T);
     expect(check("gw <img src=x onerror=alert(1)>")).toHaveAttribute("data-check", "problem");
     expect(check("Office")).toHaveAttribute("data-check", "ok");
     expect(calls.filter((c) => c.method === "POST" && c.path === "/listener-checks").at(-1)?.body).toMatchObject({ id: "mine", bind });

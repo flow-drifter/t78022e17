@@ -422,3 +422,39 @@ async fn a_listener_draft_is_checked_against_the_other_listeners_of_each_edge() 
     let v = validate(&c, json!({"bind": "nope", "edges": [a.id]})).await;
     assert_eq!(v["edges"][0]["problems"], json!([]));
 }
+
+/// The check names a listener whose wildcard covers the draft's address, or whose address the
+/// draft's wildcard covers, as a save of the draft is refused for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_draft_is_checked_against_overlapping_wildcards() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    for (n, (x, y, clash)) in common::BIND_PAIRS.into_iter().enumerate() {
+        for (order, (saved, draft)) in [(x, y), (y, x)].into_iter().enumerate() {
+            let port = 1000 + n * 10 + order;
+            let (id, saved, draft) = (
+                format!("l{port}"),
+                format!("{saved}:{port}"),
+                format!("{draft}:{port}"),
+            );
+            c.state
+                .config
+                .apply(
+                    picket_core::config::model::EntityKind::Listener,
+                    picket_core::config::Op::Create(json!({"id": id, "name": id, "proto": "dns",
+                        "bind": saved, "interfaces": ["br0"], "edges": [a.id]})),
+                    picket_core::config::Actor::cli(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let v = validate(&c, json!({"bind": draft, "interfaces": ["br0"], "edges": [a.id]})).await;
+            let problems = if clash {
+                json!([{"code": "bind_conflict", "detail": id}])
+            } else {
+                json!([])
+            };
+            assert_eq!(v["edges"][0]["problems"], problems, "{draft} beside {saved}");
+        }
+    }
+}

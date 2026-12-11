@@ -1113,7 +1113,8 @@ fn listener_rules(m: &Model, o: &mut Out) {
         .filter_map(|a| a.parse().ok())
         .map(crate::net::canonical_ip)
         .collect();
-    let mut binds: BTreeMap<(&str, SocketAddr), &str> = BTreeMap::new();
+    // The listeners seen so far, by edge and port.
+    let mut binds: BTreeMap<(&str, u16), Vec<(SocketAddr, &ListenerDef)>> = BTreeMap::new();
     for (id, l) in &m.listeners {
         check_id(o, e, id);
         check_name(o, e, id, &l.name);
@@ -1302,23 +1303,28 @@ fn listener_rules(m: &Model, o: &mut Out) {
         for edge in &l.edges {
             if !m.edges.contains_key(edge) {
                 o.err(e, id, Some("edges"), "unknown_edge", format!("no edge {edge:?}"));
-            } else if let Some(addr) = l.bind_addr()
-                && let Some(other) = binds.insert((edge.as_str(), addr), id.as_str())
-                && proto_overlap(m.listeners.get(other).map(|x| x.proto), l.proto)
-            {
-                let bound = m.listeners.get(other).map_or(&l.bind, |x| &x.bind);
-                let same = if *bound == l.bind {
-                    String::new()
-                } else {
-                    format!(" (the same address as {})", l.bind)
-                };
-                o.err(
-                    e,
-                    id,
-                    Some("bind"),
-                    "bind_conflict",
-                    format!("listener {other:?} already binds {bound}{same} on edge {edge:?}"),
-                );
+            } else if let Some(addr) = l.bind_addr() {
+                let earlier = binds.entry((edge.as_str(), addr.port())).or_default();
+                if let Some((bound, other)) = earlier.iter().find(|(a, _)| binds_overlap(*a, addr)) {
+                    let note = if other.bind == l.bind {
+                        String::new()
+                    } else if *bound == addr {
+                        format!(" (the same address as {})", l.bind)
+                    } else {
+                        format!(" (which overlaps {})", l.bind)
+                    };
+                    o.err(
+                        e,
+                        id,
+                        Some("bind"),
+                        "bind_conflict",
+                        format!(
+                            "listener {:?} already binds {}{note} on edge {edge:?}",
+                            other.id, other.bind
+                        ),
+                    );
+                }
+                earlier.push((addr, l));
             }
         }
     }
@@ -1326,13 +1332,25 @@ fn listener_rules(m: &Model, o: &mut Out) {
     // hellos ([`allowed_binds`], with the configuration issues).
 }
 
-/// The listener other than `draft` (by id) that already binds `draft`'s address on `edge`: what
+/// The listener other than `draft` (by id) whose address on `edge` overlaps `draft`'s: what
 /// saving `draft` there would be refused for (`bind_conflict`).
 pub fn bind_conflict<'a>(m: &'a Model, draft: &ListenerDef, edge: &str) -> Option<&'a ListenerDef> {
     let addr = draft.bind_addr()?;
-    m.listeners
-        .values()
-        .find(|l| l.id != draft.id && l.bind_addr() == Some(addr) && l.edges.iter().any(|e| e == edge))
+    m.listeners.values().find(|l| {
+        l.id != draft.id
+            && l.bind_addr().is_some_and(|a| binds_overlap(a, addr))
+            && l.edges.iter().any(|e| e == edge)
+    })
+}
+
+/// Whether an edge can't open listeners on both addresses ([`ListenerDef::bind_addr`]): they are
+/// the same, or share a port and one is a wildcard that covers the other. The edge opens `::`
+/// dual-stack, so it covers every address; `0.0.0.0` covers the IPv4 ones. The protocols don't
+/// matter: each one opens a TCP socket on its port, without `SO_REUSEPORT`.
+fn binds_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    let covers =
+        |x: SocketAddr, y: SocketAddr| picket_api::is_unspecified(x.ip()) && (x.is_ipv6() || y.is_ipv4());
+    a == b || (a.port() == b.port() && (covers(a, b) || covers(b, a)))
 }
 
 /// Listeners whose bind an assigned edge's reported `allowed_binds` doesn't hold (core.md §4:
@@ -1395,11 +1413,6 @@ fn managed_name_conflict(name: &str, zones: &[String], web_names: &[String]) -> 
         }
     }
     None
-}
-
-fn proto_overlap(_a: Option<ListenerProto>, _b: ListenerProto) -> bool {
-    // Every protocol binds TCP on its port, so two listeners on one ip:port always collide.
-    true
 }
 
 fn client_rules(m: &Model, o: &mut Out) {

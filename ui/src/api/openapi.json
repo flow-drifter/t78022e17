@@ -13560,7 +13560,7 @@
           },
           {
             "const": "bind_conflict",
-            "description": "Another listener already binds the same address and port on the edge, in any spelling:\nsaving this one is refused. Only in a draft's check (`POST /listener-checks`).",
+            "description": "Another listener on the edge already binds the same port on an overlapping address: the\nsame one in any spelling, or either is a wildcard that covers the other (`::` covers every\naddress, `0.0.0.0` every IPv4 one). Saving this one is refused. Only in a draft's check\n(`POST /listener-checks`).",
             "type": "string"
           }
         ]

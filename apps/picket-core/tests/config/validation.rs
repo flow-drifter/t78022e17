@@ -435,6 +435,57 @@ fn a_bind_clashes_with_another_spelling_of_its_address() {
     );
 }
 
+/// A wildcard clashes with every address it covers on one edge and port, whichever is saved
+/// first: the edge can't open both.
+#[test]
+fn a_wildcard_bind_clashes_with_the_addresses_it_covers() {
+    let mut c = Cfg::new();
+    for e in ["e1", "e2"] {
+        let key = picket_api::ids::fingerprint_spki(e.as_bytes());
+        c.ok(EntityKind::Edge, json!({"id": e, "name": e, "key": key}));
+    }
+    let listener = |id: &str, bind: &str, edge: &str| json!({"id": id, "name": id, "proto": "dns", "bind": bind, "interfaces": ["br0"], "edges": [edge]});
+    for (n, (a, b, clash)) in common::BIND_PAIRS.into_iter().enumerate() {
+        // The issue is on the listener whose id sorts last: the saved one's sorts first, then last.
+        for (order, (first, second)) in [(a, b), (b, a)].into_iter().enumerate() {
+            for (i, (saved, new)) in [("m", "z"), ("m", "a")].into_iter().enumerate() {
+                let port = 1000 + n * 10 + order * 2 + i;
+                let id = |id: &str| format!("{id}{port}");
+                let (first, second) = (format!("{first}:{port}"), format!("{second}:{port}"));
+                c.ok(EntityKind::Listener, listener(&id(saved), &first, "e1"));
+                // On another edge it is no clash; nor are the other rounds' ports on this one.
+                c.ok(EntityKind::Listener, listener(&id("e2"), &second, "e2"));
+                let r = c.create(EntityKind::Listener, listener(&id(new), &second, "e1"));
+                if !clash {
+                    assert!(r.is_ok(), "{second} beside {first}: {r:?}");
+                    continue;
+                }
+                let text = format!("{:?}", r.unwrap_err());
+                let (other, bound, bind) = if new == "z" {
+                    (id(saved), &first, &second)
+                } else {
+                    (id(new), &second, &first)
+                };
+                assert!(text.contains("bind_conflict"), "{second} beside {first}: {text}");
+                assert!(
+                    text.contains(&format!("already binds {bound} (which overlaps {bind}) on edge"))
+                        && text.contains(&other),
+                    "{second} beside {first}: {text}"
+                );
+                // Nor may the listener on another edge be moved there.
+                refused(
+                    c.update(
+                        EntityKind::Listener,
+                        &id("e2"),
+                        listener(&id("e2"), &second, "e1"),
+                    ),
+                    "bind_conflict",
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn safety_check_against_names_only_warn_bundles_in_either_order() {
     let mut c = Cfg::new();
