@@ -7,6 +7,8 @@
 **/node_modules/
 /ui/dist/
 /browser-extension/dist/
+/ui/coverage/
+/browser-extension/coverage/
 *.swp
 .DS_Store
 /fuzz/*/target/

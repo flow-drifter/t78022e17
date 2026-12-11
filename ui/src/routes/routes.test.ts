@@ -5,6 +5,7 @@ import { NAV_GROUPS, type NavEntry } from "@/nav/types";
 import { navGroups, navItemFor } from "@/components/layout/nav";
 import { makeQueryClient } from "@/lib/query-client";
 import { createAppRouter } from "@/router";
+import { sourceTexts } from "@/test/sources";
 import { navEntries } from "./index";
 
 // The route tree and the sidebar as the areas declare them (DESIGN §5, §10).
@@ -12,7 +13,7 @@ import { navEntries } from "./index";
 const router = () => createAppRouter(makeQueryClient({ retry: false }), createMemoryHistory({ initialEntries: ["/"] }));
 
 /** Every source file of the UI, as text. */
-const sources = import.meta.glob<string>("/src/**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true });
+const sources = sourceTexts(["**/*.{ts,tsx}"]);
 
 /** The literal targets of links, navigations and redirects in a file: `to="/…"`, `to: "/…"`, `to={"/…"}`. */
 function literalTargets(text: string): string[] {
