@@ -159,7 +159,8 @@ job (with a probe package in place of core's `.deb`) and the provider runner's i
 fails only on a vulnerability with a fix available, because Debian's base image always has some that
 Debian hasn't fixed. Both Dockerfiles install Debian's security updates when they build, so a failure
 means a fix the build couldn't install, such as one that hasn't reached the Debian mirror yet. An
-image built earlier doesn't get later fixes: rebuild it.
+image built earlier doesn't get later fixes: rebuild it with `docker build --pull --no-cache`, because
+a plain rebuild can reuse the cached upgrade.
 
 ## Repository settings
 
