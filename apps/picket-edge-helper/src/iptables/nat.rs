@@ -4,7 +4,8 @@
 //! `PREROUTING` the way the kernel would for a packet arriving on the interface from any of its
 //! clients to any destination on port 53. The redirect counts as present only if **every** such
 //! packet is proven to end in a DNAT to one of the gateway's own addresses at the `dns`
-//! listener's port. The walk is conservative:
+//! listener's port; when the listener binds a specific address, to that address only, since a
+//! DNAT to another of the gateway's addresses never reaches it. The walk is conservative:
 //!
 //! - each match is `Always`, `Never` or `Maybe` for the whole class of packets; an option the
 //!   walk doesn't understand is `Maybe`;
@@ -105,8 +106,11 @@ struct Class<'a> {
     port: u16,
     /// The interface's on-link subnets in this family (clients' sources).
     subnets: Vec<IpNet>,
-    /// The gateway's own addresses (DNAT targets that count), loopback excluded.
+    /// The gateway's own addresses (DNAT targets that count), loopback excluded; only the
+    /// listener's address when it binds one.
     own: Vec<IpAddr>,
+    /// A REDIRECT on this interface reaches the listener.
+    redirect_reaches: bool,
 }
 
 /// Deepest jump nesting followed.
@@ -339,7 +343,7 @@ impl Class<'_> {
     }
 
     fn redirect_ok(&self, s: &Spec) -> bool {
-        // REDIRECT is a DNAT to the incoming interface's own primary address.
+        // REDIRECT is a DNAT to one of the incoming interface's own addresses.
         let Some(tg) = &s.target else { return false };
         if tg.opts.iter().any(|o| o.neg) {
             return false;
@@ -351,9 +355,9 @@ impl Class<'_> {
                     Some(_) => return false,
                     None => p.as_str(),
                 };
-                p.parse::<u16>().ok() == Some(self.port) && !self.subnets.is_empty()
+                p.parse::<u16>().ok() == Some(self.port) && self.redirect_reaches
             }
-            None => self.port == DNS_PORT && !self.subnets.is_empty(),
+            None => self.port == DNS_PORT && self.redirect_reaches,
         }
     }
 
@@ -449,15 +453,16 @@ struct Walk<'t> {
 }
 
 /// Is the redirect present for one family? `interfaces` are `redirect.interfaces`, `port` the
-/// listener's port.
+/// listener's port and `bind` its address when it binds a specific one.
 pub fn redirect_present(
     nat: &Table,
     family: Family,
     interfaces: &[String],
     port: u16,
+    bind: Option<IpAddr>,
     addrs: &[IfAddr],
 ) -> bool {
-    redirect_present_within(nat, family, interfaces, port, addrs, MAX_WALK_STEPS)
+    redirect_present_within(nat, family, interfaces, port, bind, addrs, MAX_WALK_STEPS)
 }
 
 /// [`redirect_present`] with `steps` per walk.
@@ -466,6 +471,7 @@ fn redirect_present_within(
     family: Family,
     interfaces: &[String],
     port: u16,
+    bind: Option<IpAddr>,
     addrs: &[IfAddr],
     steps: usize,
 ) -> bool {
@@ -481,14 +487,21 @@ fn redirect_present_within(
     let own: Vec<IpAddr> = addrs
         .iter()
         .map(|a| a.addr)
-        .filter(|a| fam_ok(a) && !a.is_loopback())
+        .filter(|a| fam_ok(a) && !a.is_loopback() && bind.is_none_or(|b| b == *a))
         .collect();
     for iface in interfaces {
-        let subnets: Vec<IpNet> = addrs
+        let on_iface: Vec<&IfAddr> = addrs
             .iter()
             .filter(|a| &a.ifname == iface && fam_ok(&a.addr))
+            .collect();
+        let subnets: Vec<IpNet> = on_iface
+            .iter()
             .filter_map(|a| IpNet::new(a.addr, a.prefix).ok().map(|n| n.trunc()))
             .collect();
+        // Which of the interface's addresses a REDIRECT picks depends on the packet, so it
+        // reaches a listener on a specific address only when that is the interface's only one.
+        let redirect_reaches =
+            !on_iface.is_empty() && bind.is_none_or(|b| on_iface.iter().all(|a| a.addr == b));
         for proto in [Proto::Udp, Proto::Tcp] {
             let class = Class {
                 family,
@@ -497,6 +510,7 @@ fn redirect_present_within(
                 port,
                 subnets: subnets.clone(),
                 own: own.clone(),
+                redirect_reaches,
             };
             let mut w = Walk {
                 memo: HashMap::new(),
@@ -538,7 +552,12 @@ mod tests {
 
     fn present(t: &Table, f: Family, ifs: &[&str], port: u16) -> bool {
         let ifs: Vec<String> = ifs.iter().map(|s| s.to_string()).collect();
-        redirect_present(t, f, &ifs, port, &addrs())
+        redirect_present(t, f, &ifs, port, None, &addrs())
+    }
+
+    fn present_at(t: &Table, f: Family, ifs: &[&str], port: u16, bind: &str, a: &[IfAddr]) -> bool {
+        let ifs: Vec<String> = ifs.iter().map(|s| s.to_string()).collect();
+        redirect_present(t, f, &ifs, port, Some(bind.parse().unwrap()), a)
     }
 
     const OK: &str = "-A HOOK -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination 192.168.1.1:5335\n\
@@ -704,6 +723,7 @@ mod tests {
             Family::V4,
             &ifs,
             5335,
+            None,
             &addrs(),
             1_000
         ));
@@ -713,6 +733,7 @@ mod tests {
             Family::V4,
             &ifs,
             5335,
+            None,
             &addrs(),
             1_010
         ));
@@ -741,15 +762,16 @@ mod tests {
         let ifs = vec!["br0".to_string()];
         let v6 = "-A HOOK -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [fd00::1]:5335\n\
 -A HOOK -i br0 -p tcp -m tcp --dport 53 -j DNAT --to-destination [fd00::1]:5335\n";
-        assert!(redirect_present(&nat(v6), Family::V6, &ifs, 5335, &a));
+        assert!(redirect_present(&nat(v6), Family::V6, &ifs, 5335, None, &a));
         let scoped = v6.replace("-i br0", "-s fd00::/64 -i br0");
-        assert!(!redirect_present(&nat(&scoped), Family::V6, &ifs, 5335, &a));
+        assert!(!redirect_present(&nat(&scoped), Family::V6, &ifs, 5335, None, &a));
         // A rule for every source after the scoped one proves it again.
         assert!(redirect_present(
             &nat(&format!("{scoped}{v6}")),
             Family::V6,
             &ifs,
             5335,
+            None,
             &a
         ));
     }
@@ -761,5 +783,79 @@ mod tests {
 -A HOOK -i br0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5335\n";
         assert!(present(&nat(r), Family::V4, &["br0"], 5335));
         assert!(!present(&nat(r), Family::V4, &["br0"], 5353));
+    }
+
+    #[test]
+    fn a_listener_on_a_specific_address_counts_only_dnats_to_it() {
+        // The listener binds br10's address; a DNAT on br0 to br0's own address never reaches it.
+        let a = addrs();
+        assert!(!present_at(
+            &nat(OK),
+            Family::V4,
+            &["br0"],
+            5335,
+            "192.168.10.1",
+            &a
+        ));
+        let to_listener = OK.replace("192.168.1.1:5335", "192.168.10.1:5335");
+        assert!(present_at(
+            &nat(&to_listener),
+            Family::V4,
+            &["br0"],
+            5335,
+            "192.168.10.1",
+            &a
+        ));
+        assert!(present_at(
+            &nat(OK),
+            Family::V4,
+            &["br0"],
+            5335,
+            "192.168.1.1",
+            &a
+        ));
+        // An IPv4 listener receives no IPv6 queries.
+        let v6 = "-A HOOK -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [fd00::1]:5335\n\
+-A HOOK -i br0 -p tcp -m tcp --dport 53 -j DNAT --to-destination [fd00::1]:5335\n";
+        assert!(!present_at(
+            &nat(v6),
+            Family::V6,
+            &["br0"],
+            5335,
+            "192.168.1.1",
+            &a
+        ));
+        assert!(present_at(&nat(v6), Family::V6, &["br0"], 5335, "fd00::1", &a));
+    }
+
+    #[test]
+    fn redirect_reaches_a_specific_listener_only_as_the_interface_s_only_address() {
+        let r = "-A HOOK -i br0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5335\n\
+-A HOOK -i br0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5335\n";
+        let mut a = addrs();
+        assert!(present_at(&nat(r), Family::V4, &["br0"], 5335, "192.168.1.1", &a));
+        // On br0, REDIRECT goes to br0's address, not br10's.
+        assert!(!present_at(
+            &nat(r),
+            Family::V4,
+            &["br0"],
+            5335,
+            "192.168.10.1",
+            &a
+        ));
+        // With a second address on br0, which one REDIRECT picks is not proven.
+        a.push(IfAddr {
+            ifname: "br0".into(),
+            addr: "192.168.2.1".parse().unwrap(),
+            prefix: 24,
+        });
+        assert!(!present_at(
+            &nat(r),
+            Family::V4,
+            &["br0"],
+            5335,
+            "192.168.1.1",
+            &a
+        ));
     }
 }

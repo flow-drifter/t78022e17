@@ -155,6 +155,7 @@ impl Desired {
                 Some(RedirectCheck {
                     interfaces: names.into_iter().collect(),
                     port: rd.port,
+                    addr: rd.addr,
                     ipv6: rd.ipv6,
                 })
             }

@@ -200,25 +200,39 @@ fn condition_steps(
     match c.kind.as_str() {
         "redirect_missing" => {
             let family = c.key.as_deref().unwrap_or("ipv4");
-            let nets = edge
-                .and_then(|e| e.settings.unifi.redirect.as_ref())
-                .map(|r| r.interfaces.join(", "))
-                .unwrap_or_default();
-            let port = model
-                .zip(edge)
-                .and_then(|(m, e)| {
-                    m.listeners
-                        .values()
-                        .filter(|l| {
-                            l.edges.contains(&e.id) && l.proto == picket_api::edge_config::ListenerProto::Dns
-                        })
-                        .find_map(|l| l.bind.parse::<SocketAddr>().ok().map(|a| a.port()))
-                })
-                .map(|p| p.to_string())
+            let redirect = edge.and_then(|e| e.settings.unifi.redirect.as_ref());
+            let nets = redirect.map(|r| r.interfaces.join(", ")).unwrap_or_default();
+            // The listener the edge checks against: the first `dns` one covering the redirect's
+            // interfaces.
+            let bind = model.zip(edge).zip(redirect).and_then(|((m, e), r)| {
+                m.listeners
+                    .values()
+                    .filter(|l| {
+                        l.edges.contains(&e.id) && l.proto == picket_api::edge_config::ListenerProto::Dns
+                    })
+                    .filter(|l| {
+                        l.interfaces.is_empty() || r.interfaces.iter().all(|i| l.interfaces.contains(i))
+                    })
+                    .find_map(|l| l.bind_addr())
+            });
+            let port = bind
+                .map(|a| a.port().to_string())
                 .unwrap_or_else(|| "the dns listener's port".into());
+            // A listener on a specific address is reached only through that address.
+            let target = match bind.map(|a| a.ip()).filter(|ip| !picket_api::is_unspecified(*ip)) {
+                Some(ip) if ip.is_ipv6() != (family == "ipv6") => {
+                    return Some(format!(
+                        "The dns listener the redirected networks ({nets}) use is bound to {ip} only, so \
+                         it can't receive {family} queries, and some queries on monitor and off networks \
+                         may be unfiltered."
+                    ));
+                }
+                Some(ip) => format!("{ip}, the address the dns listener is bound to,"),
+                None => format!("the gateway's own {family} address on that network,"),
+            };
             Some(format!(
                 "Picket couldn't verify that every TCP and UDP port-53 flow on the redirected networks ({nets}) \
-                 reaches the gateway's own {family} address on that network, port {port}, so some queries on \
+                 reaches {target} port {port}, so some queries on \
                  monitor and off networks may be unfiltered. In the UniFi Network app, under Settings → Policy \
                  Table, check that each of these networks has a Destination NAT rule for both TCP and UDP port \
                  53 to that address and port, and that no earlier NAT rule sends some port-53 traffic \
@@ -2133,6 +2147,48 @@ mod tests {
         );
         assert!(firmware_problem(Some("???"), &mins).is_some());
         assert!(firmware_problem(None, &mins).is_some());
+    }
+
+    #[test]
+    fn redirect_steps_name_a_specific_listener_address() {
+        let steps = |bind: &str, family: &str| {
+            let edge: crate::config::model::EdgeDef = serde_json::from_value(serde_json::json!({
+                "id": "e1", "unifi": {"redirect": {"interfaces": ["br0"]}},
+            }))
+            .unwrap();
+            let mut model = crate::config::Model::default();
+            model.listeners.insert(
+                "d".into(),
+                serde_json::from_value(serde_json::json!({
+                    "id": "d", "proto": "dns", "bind": bind, "interfaces": ["br0"], "edges": ["e1"],
+                }))
+                .unwrap(),
+            );
+            let c = Condition {
+                kind: "redirect_missing".into(),
+                key: Some(family.into()),
+                since: Timestamp::UNIX_EPOCH,
+                detail: None,
+            };
+            condition_steps(&c, Some(&edge), Some(&model)).unwrap()
+        };
+        let s = steps("10.20.1.1:5335", "ipv4");
+        assert!(
+            s.contains("reaches 10.20.1.1, the address the dns listener is bound to, port 5335"),
+            "{s}"
+        );
+        let s = steps("[::]:5335", "ipv4");
+        assert!(
+            s.contains("reaches the gateway's own ipv4 address on that network, port 5335"),
+            "{s}"
+        );
+        let s = steps("10.20.1.1:5335", "ipv6");
+        assert!(
+            s.contains("bound to 10.20.1.1 only, so it can't receive ipv6 queries"),
+            "{s}"
+        );
+        let s = steps("[fd00::1]:5335", "ipv4");
+        assert!(s.contains("can't receive ipv4 queries"), "{s}");
     }
 
     #[test]

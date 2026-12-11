@@ -1017,6 +1017,7 @@ fn dns6_reject_stays_above_the_firewall_jump_on_debian() {
     r.redirect = Some(picket_api::helper::RedirectCheck {
         interfaces: vec!["eth1".into()],
         port: 5335,
+        addr: None,
         ipv6: false,
     });
     assert!(e.apply(&r).unwrap().rules_ok);

@@ -743,7 +743,7 @@
  {
   "kind": "edge_redirect_missing",
   "title": "Port-53 redirect unverified",
-  "description": "An edge can't verify that every TCP and UDP port-53 flow is redirected to the gateway's own address at its DNS listener's port, so some queries on monitor and off networks may be unfiltered.",
+  "description": "An edge can't verify that every TCP and UDP port-53 flow is redirected to its DNS listener: its port, at the address it is bound to or, for a listener bound to all addresses, one of the gateway's own, so some queries on monitor and off networks may be unfiltered.",
   "area": "health",
   "type": "operational",
   "delay": {

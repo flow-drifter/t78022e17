@@ -159,6 +159,7 @@ pub fn redirect(ipv6: bool) -> RedirectCheck {
     RedirectCheck {
         interfaces: vec!["br0".into(), "br10".into()],
         port: 5335,
+        addr: None,
         ipv6,
     }
 }

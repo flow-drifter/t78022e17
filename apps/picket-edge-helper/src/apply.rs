@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::marker::PhantomData;
+use std::net::IpAddr;
 
 use ipnet::IpNet;
 use picket_api::edge_config::FwMode;
@@ -148,6 +149,7 @@ struct Redirect {
     #[serde(deserialize_with = "interfaces")]
     interfaces: Vec<Ifname>,
     port: u16,
+    addr: Option<IpAddr>,
     ipv6: bool,
 }
 
@@ -179,6 +181,7 @@ impl Apply {
             redirect: self.redirect.map(|r| RedirectCheck {
                 interfaces: r.interfaces.into_iter().map(|Ifname(s)| s).collect(),
                 port: r.port,
+                addr: r.addr,
                 ipv6: r.ipv6,
             }),
             ..ApplyRequest::default()

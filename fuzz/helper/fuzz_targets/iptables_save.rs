@@ -65,7 +65,7 @@ fuzz_target!(|data: &[u8]| {
         },
     ];
     for f in [Family::V4, Family::V6] {
-        let _ = redirect_present(&t, f, &["br0".to_string()], 5335, &addrs);
+        let _ = redirect_present(&t, f, &["br0".to_string()], 5335, None, &addrs);
     }
     let _ = layout::dnsfilter_active(&t);
     assert!(start.elapsed() < LIMIT, "checks took {:?}", start.elapsed());
