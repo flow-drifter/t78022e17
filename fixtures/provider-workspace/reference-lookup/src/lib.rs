@@ -13,7 +13,7 @@ pub struct Example;
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    /// The API's `https://` URL; the name is appended.
+    /// The API's `https://` URL with a path (`https://api.example/v1/`); the name is appended.
     url: String,
     /// The API key, as a `${secret:name}` reference.
     key: String,
@@ -24,12 +24,20 @@ struct Reply {
     verdict: String,
 }
 
+/// An `https://` URL whose host already ends in a `/`: the name appended to it lands in the path
+/// and can't extend or replace the host the API key is sent to (`https://api.example` followed
+/// by `evil.test` would be `https://api.exampleevil.test`).
+fn check_url(url: &str) -> Result<(), String> {
+    match url.strip_prefix("https://") {
+        Some(rest) if rest.split_once('/').is_some_and(|(host, _)| !host.is_empty()) => Ok(()),
+        _ => Err("url must be https:// with a path, such as https://api.example/v1/".into()),
+    }
+}
+
 /// Checks a stored config, its secrets replaced by placeholders: what the host runs on save.
 pub fn validate(cfg: &Value) -> Result<(), String> {
     let c: Config = serde_json::from_value(cfg.clone()).map_err(|e| e.to_string())?;
-    if !c.url.starts_with("https://") {
-        return Err("url must be https://".into());
-    }
+    check_url(&c.url)?;
     if c.key.is_empty() {
         return Err("key is required".into());
     }
@@ -47,6 +55,7 @@ impl LookupModule for Example {
     async fn lookup(&self, ctx: &LookupCtx, cfg: &Value, name: &str) -> Result<Answer, LookupError> {
         let failed = |e: String| LookupError::Failed(anyhow::anyhow!(e));
         let c: Config = serde_json::from_value(cfg.clone()).map_err(|e| failed(e.to_string()))?;
+        check_url(&c.url).map_err(failed)?;
         let url = format!("{}{name}", c.url)
             .parse()
             .map_err(|_| failed("bad url".into()))?;
@@ -132,5 +141,32 @@ mod tests {
         let answer = Example.lookup(&ctx, &cfg, &test.name).await.unwrap();
         assert!(matches!(answer.verdict, Verdict::Block { .. }));
         assert_eq!(http.sent()[0].headers["x-api-key"], "k");
+    }
+
+    /// A URL that ends at its host would let the name extend the host and take the key there.
+    #[tokio::test]
+    async fn the_name_never_reaches_the_host() {
+        for url in [
+            "https://api.example",
+            "https://api.example?q=",
+            "http://api.example/",
+            "https:///v1/",
+        ] {
+            let cfg = serde_json::json!({"url": url, "key": "${secret:fixture}"});
+            assert!(validate(&with_placeholders(&cfg).unwrap()).is_err(), "{url}");
+        }
+        let http = MockHttp::new(|_| Ok(MockHttp::response(200, &[], br#"{"verdict":"clean"}"#)));
+        let ctx = LookupCtx::new(
+            "fixture",
+            connections(http.clone(), MockDns::new(|_, _| unreachable!())),
+            ManualClock::new("2026-12-01T00:00:00Z".parse().unwrap()),
+            Default::default(),
+        );
+        let cfg = serde_json::json!({"url": "https://api.example", "key": "k"});
+        assert!(Example.lookup(&ctx, &cfg, "evil.test").await.is_err());
+        assert!(http.sent().is_empty());
+        let cfg = serde_json::json!({"url": "https://api.example/v1/", "key": "k"});
+        Example.lookup(&ctx, &cfg, "evil.test").await.unwrap();
+        assert_eq!(http.sent()[0].url.host_str(), Some("api.example"));
     }
 }
