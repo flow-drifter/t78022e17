@@ -3743,6 +3743,55 @@ async fn removing_an_interface_ends_its_open_stream_connections() {
     env.shutdown().await;
 }
 
+/// Issue #601: the same for DoH. A request on a connection whose interface left the listener
+/// is refused (403), and the connection is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_an_interface_ends_its_open_doh_connections() {
+    use http_body_util::BodyExt as _;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    let (c, k) = self_signed("dns.example.lan");
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("c.pem"), &c).unwrap();
+    std::fs::write(tmp.path().join("k.pem"), &k).unwrap();
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "interfaces": ["lo"],
+         "tls": {"cert_file": tmp.path().join("c.pem").to_str().unwrap(), "key_file": tmp.path().join("k.pem").to_str().unwrap()}},
+    ]);
+    let env = start(cfg.clone(), |_| {}).await;
+    let edge = Arc::clone(env.edge());
+    assert!(wait_until(T, || edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())).await);
+    let q = Q::new("x.example", 1).bytes();
+    let mut s = doh_conn(env.addr("lan-doh"), &c).await;
+    let r = s.send_request(doh_post(Some(q.len()), whole(&q))).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(parse(&body).rcode, 0, "served while `lo` is listed");
+
+    cfg["listeners"][1]["interfaces"] = json!(["no-such-if0"]);
+    env.set_config(&cfg).await;
+    assert!(
+        wait_until(T, || {
+            edge.dns
+                .listeners
+                .status()
+                .iter()
+                .any(|l| l.id == "lan-doh" && l.interfaces == ["no-such-if0"])
+        })
+        .await
+    );
+    // Refused if the request still gets through before the connection closes.
+    if let Ok(r) = s.send_request(doh_post(Some(q.len()), whole(&q))).await {
+        assert_eq!(r.status(), 403, "not served once `lo` left the listener");
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || s.is_closed()).await,
+        "the connection is closed"
+    );
+    env.shutdown().await;
+}
+
 /// D8 (edge.md §6, §8, §13): after an upstream's endpoint or a group's membership changes,
 /// neither cached answers nor in-flight work from the old servers are reused: the group's
 /// generation is part of the cache and coalescing keys. An unchanged group keeps its entries.
