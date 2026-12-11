@@ -19,9 +19,9 @@
 #                                              target of a reported workspace never ran
 #
 # Environment: FUZZ_OUT (default target/fuzz-out), FUZZ_CORPUS (default $FUZZ_OUT/corpus),
-# CARGO_TARGET_DIR (default target/fuzz), FUZZ_CHECK_RUNS (mutations per target in `check`,
-# default 5000), FUZZ_TIMEOUT (seconds per input, default 10), FUZZ_RSS_MB (default 2048),
-# FUZZ_MAX_LEN (default 8192).
+# CARGO_TARGET_DIR (default target/fuzz), CARGO_BUILD_JOBS (default 4), FUZZ_CHECK_RUNS (mutations
+# per target in `check`, default 5000), FUZZ_TIMEOUT (seconds per input, default 10), FUZZ_RSS_MB
+# (default 2048), FUZZ_MAX_LEN (default 8192).
 #
 # Every run appends a row to $FUZZ_OUT/results.tsv: workspace, target, mode, outcome (ok, crash,
 # timeout, oom, error, uninstrumented, not-built, build-failed), executions, coverage, corpus inputs,
@@ -34,6 +34,9 @@ triple=x86_64-unknown-linux-gnu
 out=${FUZZ_OUT:-target/fuzz-out}
 corpus_root=${FUZZ_CORPUS:-$out/corpus}
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target/fuzz}"
+# Cargo links one target per job, and each instrumented fuzz/core link takes about 1.4 GB: with a
+# job per CPU, a runner with many CPUs runs out of memory.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 check_runs=${FUZZ_CHECK_RUNS:-5000}
 timeout=${FUZZ_TIMEOUT:-10}
 rss=${FUZZ_RSS_MB:-2048}
