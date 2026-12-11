@@ -19,18 +19,6 @@ use crate::rule::{Entry, Kind, Rule, RuleSpec, RuleType};
 
 /// Default line limit (64 KiB): long enough for uBlock Origin scriptlet and `$domain=` lines.
 pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
-/// The text a line's rules keep in all when it holds several (a hosts line names several
-/// hosts): each keeps an equal share.
-const SHARED_RAW: usize = DEFAULT_MAX_LINE_LEN;
-
-/// The text each of a line's `rules` keeps as its raw form: the whole line, unless it is long
-/// and names many rules. Every rule keeping the whole line would store it once per rule, so
-/// the bytes stored would grow with the square of the line's length.
-fn shared_raw(text: &str, rules: usize) -> &str {
-    let max = SHARED_RAW.checked_div(rules).unwrap_or(SHARED_RAW);
-    text.get(..text.floor_char_boundary(max)).unwrap_or(text)
-}
-
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
@@ -331,15 +319,13 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
             Item::Notice(n) => Some(*n),
             _ => None,
         });
-        let rules = items.iter().filter(|i| matches!(i, Item::Rule(_))).count();
-        let raw = shared_raw(text, rules);
         for item in items {
             match item {
                 Item::Rule(rule) => {
                     stats.entries.add(Some(rule.rule_type));
                     sink(Entry {
                         rule,
-                        raw: raw.to_string(),
+                        raw: text.to_string(),
                         line_no,
                         first_seen,
                         notice,
@@ -625,31 +611,6 @@ mod tests {
             "! picket-first-seen: 2020-01-01\na.example\n",
         );
         assert_eq!(e[0].first_seen, Some(utc(2020, 1, 1, 0, 0)));
-    }
-
-    /// A line naming many hosts doesn't keep itself once per host: the raw text its rules keep
-    /// grows with the line, not with its square. A line of a few hosts keeps itself whole.
-    #[test]
-    fn a_line_of_many_hosts_shares_its_text() {
-        let names: Vec<String> = (0..3000).map(|i| format!("h{i}.example")).collect();
-        let line = format!("0.0.0.0 {}", names.join(" "));
-        let (out, _) = run(Format::Hosts, DomainsAs::Exact, &line);
-        assert_eq!(out.len(), 3000);
-        let kept: usize = out.iter().map(|e| e.raw.len()).sum();
-        assert!(
-            kept <= SHARED_RAW,
-            "{kept} bytes kept for a line of {}",
-            line.len()
-        );
-        assert!(out.iter().all(|e| line.starts_with(&e.raw)));
-
-        let (e, _) = run(
-            Format::Hosts,
-            DomainsAs::Exact,
-            "0.0.0.0 a.example b.example # two\n",
-        );
-        assert_eq!(e.len(), 2);
-        assert!(e.iter().all(|e| e.raw == "0.0.0.0 a.example b.example # two"));
     }
 
     #[test]
