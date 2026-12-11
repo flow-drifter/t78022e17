@@ -21,7 +21,7 @@ SPEC.loader.exec_module(mod)
 
 
 SAMPLE_SHA = "00968da03031748aa5fc9da16a1c4010de485359"
-PROJECT_KEY = "b34f5e993d80"
+PROJECT_KEY = "example-project"
 
 
 class ParseCheckRunUrlTests(unittest.TestCase):

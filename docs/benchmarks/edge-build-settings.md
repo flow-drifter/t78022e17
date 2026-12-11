@@ -30,7 +30,7 @@ Debug information is most of an unstripped edge: 134.6 MB on arm64 and 129.9 MB 
 
 Peak queries a second against `thin-4`, from `tools/workload` on GitHub's 4-CPU runners: medians of
 five runs a build, the order reversed every round
-([run](https://github.com/serge-mesh/b34f5e993d80/actions/runs/48526489188)). Bold: the two builds'
+([run](https://github.com/flow-drifter/t78022e17/actions/runs/48526489188)). Bold: the two builds'
 runs don't overlap. The profiles were trained on the harness's own query mix. The new mix has other
 names and proportions: half the queries blocked and 30% uncached, against 20% and 20%.
 
