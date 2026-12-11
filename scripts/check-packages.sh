@@ -822,7 +822,11 @@ helper_modules() {
 # The release unpacked as root into a new directory under /tmp, as install requires: it copies
 # the binaries only from a directory that root owns and nobody else can change, up to `/`
 # (sticky /tmp passes). The directory is recorded in $rel_root for the stage's cleanup.
+# install also creates /opt/picket only under directories only root can change, and GitHub's
+# runners leave /opt world-writable for their tool cache (Debian's is 0755): the stages run on
+# a disposable host, so /opt is made root's as on Debian.
 unpack_release() {
+	if [ -d /opt ]; then as_root chmod go-w /opt; fi
 	rel_root=$(as_root mktemp -d)
 	as_root chmod 755 "$rel_root"
 	as_root tar --no-same-owner -xzf "$(edge_tarball)" -C "$rel_root"
