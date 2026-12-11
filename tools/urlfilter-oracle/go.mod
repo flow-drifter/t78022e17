@@ -3,7 +3,7 @@ module github.com/picket/picket/tools/urlfilter-oracle
 go 1.27.5
 
 require (
-	github.com/AdguardTeam/golibs v0.35.21
+	github.com/AdguardTeam/golibs v0.35.22
 	github.com/AdguardTeam/urlfilter v0.23.4
 	github.com/miekg/dns v1.1.74
 )
