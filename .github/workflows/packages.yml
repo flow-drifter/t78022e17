@@ -16,6 +16,29 @@ on:
   push:
     branches:
       - main
+  # PRs that change the packaging itself: the units and maintainer scripts, the .deb's definition
+  # (picket-core's Cargo.toml), the shared build script code and this workflow's scripts. Changes to
+  # the code inside the packages are tested here on main: a run takes about 13 minutes, and most PRs
+  # touch such code.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    paths:
+      - 'packaging/**'
+      - 'build-support/**'
+      - apps/picket-core/Cargo.toml
+      - scripts/check-packages.sh
+      - scripts/stamp-package-version.py
+      - scripts/package-transitions.py
+      - scripts/test_package_transitions.py
+      - scripts/test_check_packages.py
+      - scripts/download-packages.sh
+      - scripts/test_download_packages.py
+      - scripts/core-curl.sh
+      - .github/workflows/packages.yml
+      - '!packaging/docker/**'
+      # The provider runner's image is built and tested here, not by ci's container job.
+      - 'packaging/docker/provider-run/**'
+      - '!**/*.md'
   schedule:
     - cron: '37 3 * * 3'
   workflow_dispatch:
@@ -41,7 +64,10 @@ env:
 jobs:
   assemble:
     name: Assemble and check contents
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Not on drafts or PRs from forks.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
     # The distribution the packages are installed on in C, D, E1 and E2 (a VM with systemd, not a
     # container). Its glibc (2.39) is older than Debian 13's (2.41), which B checks.
     runs-on: ubuntu-24.04
@@ -225,7 +251,10 @@ jobs:
 
   edge-arm64:
     name: D, E1, C reboot. Arm64 packages
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Not on drafts or PRs from forks.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
     # Native arm64 runner: builds and signs the aarch64 edge release in its own cargo invocation,
     # checks ELF/glibc/NEEDED invariants, builds the arm64 core .deb with embedded UI, runs
     # edge-install with readiness and allowed/blocked DNS checks, runs E1 updates, and runs
@@ -350,7 +379,10 @@ jobs:
   # and without one, which must fail (packaging/docker/provider-run/proxy-test.sh).
   provider-run:
     name: Provider runner image and its proxy test
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Not on drafts or PRs from forks.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

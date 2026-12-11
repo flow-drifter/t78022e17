@@ -63,21 +63,25 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   extension, container, shell-lint and dependency-review jobs, use the shared
   `cancel-run-permissions` anchor (`contents: read`, `actions: write`). Because job permissions are
   static, those jobs receive `actions: write` for the whole job on every event (including pushes to
-  `main`, weekly runs and manual dispatches, even while automatic PR runs are temporarily paused):
+  `main`, weekly runs and manual dispatches):
   only their last step uses it, yet any earlier step or action in the job can reach `github.token`,
   and the token can act on other runs in the repository too.
 - `contents: read` only: all remaining jobs (`ci.yml` `changes`, `packages.yml` `assemble` and
   `edge-arm64`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`,
   `live-parity.yml` `parity`, and `sonar-sarif.yml` `test`).
 
-When pull-request triggers are enabled (automatic PR runs are temporarily paused),
-that last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run
+That last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run
 so the other jobs free their runners (the account runs at most 20 jobs at once). The `CI` job still
 runs and fails; GitHub shows the failed job as cancelled too, so `CI` names each job with a failed
-step. A fork PR's token is read-only, so its run isn't cancelled; a Dependabot PR's token starts
-read-only too, but the workflow's explicit `permissions` raise it, so Dependabot runs get
-`actions: write` and cancel like any other PR. Workflows that run on PRs use `pull_request`, which
-needs no repository secrets for Dependabot and fork PRs.
+step. A Dependabot PR's token starts read-only, but the workflow's explicit `permissions` raise it,
+so Dependabot runs get `actions: write` and cancel like any other PR. Workflows that run on PRs use
+`pull_request`, which needs no repository secrets for Dependabot PRs.
+
+Jobs skip themselves on PRs from forks. A fork PR can edit that condition, since `pull_request` runs
+the PR's own copy of the workflow, so the repository also requires approval before any external
+contributor's workflows run (**Settings → Actions → General**): don't approve one without reading
+its workflow changes. GitHub gives a fork PR a read-only token and no secrets either way.
+
 Actions are pinned to commit SHAs, checkout does not retain Git credentials, and Dependabot
 maintains those pins. Tool binaries (cargo-deny, cargo-zigbuild, cargo-nextest, typos, zizmor)
 are downloaded at pinned versions and checked against pinned SHA-256 sums
@@ -91,8 +95,9 @@ its native GitHub Code Scanning integration requires the SonarQube Cloud Enterpr
 Bugs, and Code Smells) into **Security → Code scanning** under the `SonarQube Cloud` tool
 (`category: sonarqube-cloud`):
 
-- Syncs `main` daily and accepts a branch or pull request number on manual dispatch.
-  Sync on check completion is temporarily paused because PR checks also emit that event.
+- Triggers when a `sonarqubecloud` check run completes (on `main` or a pull request, except one
+  from a fork), on a daily schedule (so issues accepted or resolved in SonarQube Cloud propagate
+  without a new commit), and on manual `workflow_dispatch` for a branch or pull request number.
 - Runs `scripts/sonarcloud-to-sarif.py` from the default branch without checking out or
   executing pull request code. For this public project, it queries SonarQube Cloud's public
   API without requiring a secret; if the repository is ever made private, set a `SONAR_TOKEN`
@@ -149,12 +154,15 @@ administrator should verify these under **Settings → Security → Advanced Sec
    it to avoid conflicting analysis uploads. The Actions configuration that an earlier `codeql.yml`
    uploaded (`/language:actions`) is no longer uploaded; delete it under **Security → Code
    scanning → Tool status** if GitHub reports it as stale.
-3. Require the `CI` check in the `main` branch protection or ruleset. It covers every job a PR
-   runs (dependency review included) and passes only if change selection succeeded and each
-   selected job passed; unselected jobs skip. CodeQL doesn't analyze PRs: it detects problems
-   after merging, on `main` and weekly, and its alerts are reported separately. Don't add a
-   code-scanning merge-protection rule for CodeQL: PRs have no CodeQL results for it to check.
-   Restore PR analysis first if merges must wait on CodeQL alerts.
+3. Require the `CI` check in the `main` branch protection or ruleset. It covers every job
+   `ci.yml` runs on a PR (dependency review included) and passes only if change selection succeeded
+   and each selected job passed; unselected jobs skip. It doesn't cover the `packages` workflow: a
+   failure there shows on the PR without blocking the merge. Don't require the `packages` jobs
+   themselves: they never report on a PR that doesn't change the packaging, so it could never merge.
+   A PR from a fork never reports `CI`, so requiring it blocks those PRs from merging. CodeQL
+   doesn't analyze PRs: it detects problems after merging, on `main` and weekly, and its alerts are
+   reported separately. Don't add a code-scanning merge-protection rule for CodeQL: PRs have no
+   CodeQL results for it to check. Restore PR analysis first if merges must wait on CodeQL alerts.
 
 These features are available for this public GitHub repository. A move to a private repository
 may require GitHub Code Security for code scanning and dependency review.

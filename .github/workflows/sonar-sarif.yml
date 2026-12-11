@@ -1,6 +1,8 @@
 name: SonarQube Cloud SARIF sync
 
 on:
+  check_run:
+    types: [completed]
   schedule:
     # Daily sync of the default branch so status changes made in SonarQube Cloud
     # (such as accepting an issue) propagate to GitHub Code Scanning without a new commit.
@@ -17,6 +19,11 @@ on:
         required: false
         default: ''
         type: string
+  pull_request:
+    paths:
+      - '.github/workflows/sonar-sarif.yml'
+      - 'scripts/sonarcloud-to-sarif.py'
+      - 'scripts/test_sonarcloud_to_sarif.py'
 
 permissions:
   contents: read
@@ -28,7 +35,7 @@ concurrency:
 jobs:
   test:
     name: Test SonarQube Cloud SARIF exporter
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository  # not on forks
     runs-on: ubuntu-slim  # Python standard-library unit tests
     timeout-minutes: 10
     steps:
@@ -42,6 +49,7 @@ jobs:
 
   sync:
     name: Sync SonarQube Cloud findings
+    # GitHub gives a check on a fork's commit no head branch: those don't sync.
     if: >-
       github.event_name != 'pull_request' &&
       (
@@ -49,7 +57,8 @@ jobs:
         (
           github.event.check_run.app.slug == 'sonarqubecloud' &&
           github.event.check_run.conclusion != 'cancelled' &&
-          github.event.check_run.conclusion != 'stale'
+          github.event.check_run.conclusion != 'stale' &&
+          github.event.check_run.check_suite.head_branch != ''
         )
       )
     runs-on: ubuntu-slim  # Python standard library, jq and a SARIF upload
