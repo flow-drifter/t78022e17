@@ -23,14 +23,14 @@ ignored), then the basic network rule (`block` / `allow`), then hosts rules with
 It also has a response mode (§5) and a Go-regex mode (§6). The protocol is documented at the top of
 `main.go`.
 
-**Go versions.** `go.mod`'s `go 1.27.4` is the minimum the module (and its dependencies) needs
-(golibs v0.35.21 declares `go 1.27.4`): any Go from 1.27.4 builds it, and an older `go` command with
-`GOTOOLCHAIN=auto` (Go's default) fetches 1.27.4 itself. The recommended toolchain is the one the
-recorded tables and the results below were produced with, currently also Go 1.27.4: the oracle's
-Go-regex mode (§6) reports what the building Go's `regexp` accepts, so a different Go release can
-disagree on that mode's edge cases. The two are allowed to differ; raise the `go` line only when a
-dependency needs it, and record the Go release in the results when the tables are regenerated with
-a new one.
+**Go versions.** `go.mod`'s `go 1.27.5` is the minimum: golibs v0.35.21 needs 1.27.4, whose standard
+library has known vulnerabilities that 1.27.5 fixes. Any Go from 1.27.5 builds the oracle, and an
+older `go` command with `GOTOOLCHAIN=auto` (Go's default) fetches 1.27.5 itself. The recommended
+toolchain is the one the recorded tables and the latest results below were produced with, currently
+also Go 1.27.5: the oracle's Go-regex mode (§6) reports what the building Go's `regexp` accepts, so
+a different Go release can disagree on that mode's edge cases. The two are allowed to differ; raise
+the `go` line only when a dependency needs it or a vulnerability is fixed, and record the Go release
+in the results when the tables are regenerated with a new one.
 
 **Maintenance.** Dependabot proposes updates to the oracle's Go modules (`gomod`,
 `/tools/urlfilter-oracle`, weekly, grouped). `github.com/AdguardTeam/urlfilter` and `golibs` are
@@ -41,9 +41,9 @@ baseline (§8), which `tests/parity_baseline.rs` enforces.
 Build and run:
 
 ```sh
-# Go 1.27.4 (the minimum and the recommended toolchain), user-locally (no root): the official tarball, checked against go.dev's SHA-256
-curl -sSLO https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
-tar -C ~/.local/opt -xzf go1.27.4.linux-amd64.tar.gz
+# Go 1.27.5 (the minimum and the recommended toolchain), user-locally (no root): the official tarball, checked against go.dev's SHA-256
+curl -sSLO https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+tar -C ~/.local/opt -xzf go1.27.5.linux-amd64.tar.gz
 export PATH=$HOME/.local/opt/go/bin:$PATH
 
 (cd tools/urlfilter-oracle && go build -o /tmp/urlfilter-oracle .)
@@ -227,6 +227,13 @@ the same version lines with `urlfilter-oracle -version`.
   v1.0.0 pins v0.35.18): urlfilter is the behaviour compared, and golibs only supplies helpers.
 
 ## Results (2026-11-21, urlfilter v0.23.4, Go 1.27.4; review round 2)
+
+On 2026-12-11, `live-parity.sh` with Go 1.27.5 and x/net v0.64.0 (vulnerability fixes, #590) matched
+all 92,213 decisions in the main metric. The response phase all agreed (106,344), and the 40,000 Go
+regexes produced zero mismatches. All 55,677 queries across the five lists in snapshot
+`0d4f399d40ff5f82` agreed (AdGuard DNS filter 15,400 · EasyList 13,434 · HaGeZi Pro 12,190 · HaGeZi
+TIF 12,182 · FireHOL level 1 2,471). Regenerating all three expectation tables produced the same
+SHA-256 digests.
 
 On 2026-12-06, `live-parity.sh` with miekg/dns v1.1.74 and x/net v0.63.0 (Dependabot #187, Go
 1.27.4) matched all 92,213 decisions in the main metric. The response phase all agreed (106,344), and
