@@ -680,6 +680,47 @@ async fn scope_follows_a_bundle_edit_that_leaves_the_runs_alone() {
     );
 }
 
+/// A scope bundle with more pattern rules than core reads can't decide a name: the check is an
+/// error, so no call is made, rather than an empty bundle that excludes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_bundle_past_the_pattern_cap_is_not_read_as_empty() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    common::bundles::manual_feed(&s.c, "many", json!({})).await;
+    let rules: String = (0..200_001).map(|i| format!("||p{i}*.example.org^\n")).collect();
+    common::bundles::save(&s.c, "many", &rules).await;
+    common::bundles::put_entity(
+        &s.c,
+        "bundles",
+        "manyb",
+        json!({"id": "manyb", "name": "manyb", "purpose": "block", "feeds": [{"feed": "many"}]}),
+    )
+    .await;
+    wait_for("the runtime to see the bundle", 10, || async {
+        s.c.state.lookups.model().bundles.contains_key("manyb")
+    })
+    .await;
+    let entries = s.c.state.entries.clone();
+    let model = s.c.state.lookups.model();
+    let r =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(
+                    picket_core::lookups::scope::in_bundle(c, &entries, &model, "manyb", "p7x.example.org")
+                        .map_err(|e| e.to_string()),
+                )
+            })
+            .await
+            .unwrap();
+    let e = r.expect_err("the bundle was read as if it held no patterns");
+    assert!(e.contains("pattern rules"), "{e}");
+}
+
 /// L3 — core.md §7 category_answered ("checked when either arrives"); README §2 Bounded: answers
 /// in one batch are grouped by name, so many answers for one known-bad name don't hide another's;
 /// the alert says how many answers the batch held, and (U9, core.md §9) its count goes up by

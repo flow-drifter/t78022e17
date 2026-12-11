@@ -805,12 +805,14 @@ pub fn recheck_decision(
             why = "forward_zone";
             continue;
         }
-        if prof
-            .edge
-            .allow
-            .iter()
-            .any(|b| super::scope::in_bundle(c, entries, model, b, name).unwrap_or(false))
-        {
+        let mut allowed = false;
+        for b in &prof.edge.allow {
+            if super::scope::in_bundle(c, entries, model, b, name)? {
+                allowed = true;
+                break;
+            }
+        }
+        if allowed {
             why = "allow_bundle";
             continue;
         }

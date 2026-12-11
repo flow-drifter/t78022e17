@@ -98,9 +98,15 @@ pub fn in_bundle(
     let patterns = match cached {
         Some(p) => p,
         None => {
+            // Past the cap the bundle can't be decided: an error, so no call is made for a name
+            // the bundle may exclude (and none it may be needed to include).
             let p: Vec<Rule> = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
                 Ok(rows) => rows.into_iter().map(|r| r.rule).collect(),
-                Err(_) => Vec::new(),
+                Err(n) => {
+                    return Err(crate::entries::Error::Store(anyhow::anyhow!(
+                        "bundle {bundle} has more than {n} pattern rules"
+                    )));
+                }
             };
             let matcher = (!p.is_empty()).then(|| {
                 Arc::new(
