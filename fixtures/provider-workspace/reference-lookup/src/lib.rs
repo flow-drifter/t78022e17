@@ -24,14 +24,32 @@ struct Reply {
     verdict: String,
 }
 
-/// An `https://` URL whose host already ends in a `/`: the name appended to it lands in the path
-/// and can't extend or replace the host the API key is sent to (`https://api.example` followed
-/// by `evil.test` would be `https://api.exampleevil.test`).
-fn check_url(url: &str) -> Result<(), String> {
-    match url.strip_prefix("https://") {
-        Some(rest) if rest.split_once('/').is_some_and(|(host, _)| !host.is_empty()) => Ok(()),
-        _ => Err("url must be https:// with a path, such as https://api.example/v1/".into()),
+/// An `https://` URL with a host and a path right after it, returning the host: the name appended
+/// to it lands in the path and can't extend or replace the host the API key is sent to
+/// (`https://api.example` followed by `evil.test` would be `https://api.exampleevil.test`).
+/// Whitespace, control characters and `\` are refused, as URL parsers differ on them (one drops
+/// a newline, another refuses it).
+fn check_url(url: &str) -> Result<String, String> {
+    let bad = || "url must be https:// with a host and a path, such as https://api.example/v1/".to_string();
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(bad());
     }
+    let uri: http::Uri = url.parse().map_err(|_| bad())?;
+    let authority = uri
+        .authority()
+        .filter(|a| uri.scheme_str() == Some("https") && !a.host().is_empty() && !a.as_str().contains('@'))
+        .ok_or_else(bad)?;
+    let rest = url
+        .strip_prefix("https://")
+        .and_then(|r| r.strip_prefix(authority.as_str()))
+        .ok_or_else(bad)?;
+    if !rest.starts_with('/') {
+        return Err(bad());
+    }
+    Ok(authority.host().to_ascii_lowercase())
 }
 
 /// Checks a stored config, its secrets replaced by placeholders: what the host runs on save.
@@ -55,7 +73,7 @@ impl LookupModule for Example {
     async fn lookup(&self, ctx: &LookupCtx, cfg: &Value, name: &str) -> Result<Answer, LookupError> {
         let failed = |e: String| LookupError::Failed(anyhow::anyhow!(e));
         let c: Config = serde_json::from_value(cfg.clone()).map_err(|e| failed(e.to_string()))?;
-        check_url(&c.url).map_err(failed)?;
+        let host = check_url(&c.url).map_err(failed)?;
         let url = format!("{}{name}", c.url)
             .parse()
             .map_err(|_| failed("bad url".into()))?;
@@ -63,18 +81,19 @@ impl LookupModule for Example {
         let mut key = http::HeaderValue::from_str(&c.key).map_err(|_| failed("bad key".into()))?;
         key.set_sensitive(true);
         headers.insert("x-api-key", key);
-        let resp = ctx
-            .http()
-            .send(HttpRequest {
-                method: http::Method::GET,
-                url,
-                headers,
-                body: None,
-                timeout: Duration::from_secs(5),
-                max_body: 4096,
-            })
-            .await
-            .map_err(|e| failed(e.to_string()))?;
+        let req = HttpRequest {
+            method: http::Method::GET,
+            url,
+            headers,
+            body: None,
+            timeout: Duration::from_secs(5),
+            max_body: 4096,
+        };
+        // The key goes only to the configured host, whatever the name holds.
+        if req.url.scheme() != "https" || req.url.host_str() != Some(host.as_str()) {
+            return Err(failed("the name would change the url's host".into()));
+        }
+        let resp = ctx.http().send(req).await.map_err(|e| failed(e.to_string()))?;
         if resp.status == 429 {
             return Err(LookupError::Rejected { retry_after: None });
         }
@@ -151,6 +170,13 @@ mod tests {
             "https://api.example?q=",
             "http://api.example/",
             "https:///v1/",
+            "https://\n/",
+            "https://\t/v1/",
+            "https://api.example\n/v1/",
+            "https://?/",
+            "https://@/",
+            "https://user@evil.test/",
+            "https://api.example\\@evil.test/",
         ] {
             let cfg = serde_json::json!({"url": url, "key": "${secret:fixture}"});
             assert!(validate(&with_placeholders(&cfg).unwrap()).is_err(), "{url}");
@@ -168,5 +194,9 @@ mod tests {
         let cfg = serde_json::json!({"url": "https://api.example/v1/", "key": "k"});
         Example.lookup(&ctx, &cfg, "evil.test").await.unwrap();
         assert_eq!(http.sent()[0].url.host_str(), Some("api.example"));
+        // The host is compared as the URL parser normalises it.
+        let cfg = serde_json::json!({"url": "https://API.example/v1/", "key": "k"});
+        Example.lookup(&ctx, &cfg, "fine.test").await.unwrap();
+        assert_eq!(http.sent()[1].url.host_str(), Some("api.example"));
     }
 }
