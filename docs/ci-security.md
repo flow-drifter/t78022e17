@@ -66,9 +66,11 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   `main`, weekly runs and manual dispatches):
   only their last step uses it, yet any earlier step or action in the job can reach `github.token`,
   and the token can act on other runs in the repository too.
+- `code-quality: write` (nothing else): `coverage.yml` `publish`, which uploads the coverage reports
+  and runs no code from the repository.
 - `contents: read` only: all remaining jobs (`ci.yml` `changes`, `packages.yml` `assemble` and
   `edge-arm64`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`,
-  `live-parity.yml` `parity`, and `sonar-sarif.yml` `test`).
+  `live-parity.yml` `parity`, `sonar-sarif.yml` `test`, and `coverage.yml`'s other jobs).
 
 That last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run
 so the other jobs free their runners (the account runs at most 20 jobs at once). The `CI` job still
@@ -83,8 +85,8 @@ contributor's workflows run (**Settings → Actions → General**): don't approv
 its workflow changes. GitHub gives a fork PR a read-only token and no secrets either way.
 
 Actions are pinned to commit SHAs, checkout does not retain Git credentials, and Dependabot
-maintains those pins. Tool binaries (cargo-deny, cargo-zigbuild, cargo-nextest, typos, zizmor)
-are downloaded at pinned versions and checked against pinned SHA-256 sums
+maintains those pins. Tool binaries (cargo-deny, cargo-zigbuild, cargo-nextest, cargo-llvm-cov,
+typos, zizmor) are downloaded at pinned versions and checked against pinned SHA-256 sums
 (`scripts/install-ci-tool.sh`).
 
 ## SonarQube Cloud SARIF sync

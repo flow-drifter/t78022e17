@@ -1,11 +1,14 @@
 import "@testing-library/jest-dom/vitest";
 import { afterAll, afterEach, vi } from "vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { noteViolations, takeViolations } from "./mock-api";
 import { eventViolations } from "./contract";
 import { session } from "@/api/session";
 // Not api/http.ts: its client takes the Request class below when it is first imported.
 import { resetPageDataset } from "@/api/dataset";
+
+// A page's first render can take over the default 1 s on a loaded machine or with coverage on.
+configure({ asyncUtilTimeout: 8000 });
 
 function polyfill(target: object, key: PropertyKey, value: unknown) {
   if (Reflect.get(target, key) === undefined) Reflect.set(target, key, value);

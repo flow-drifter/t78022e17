@@ -1,0 +1,271 @@
+name: coverage
+# Line coverage of main for the repository's Code Quality page (Security → Code quality): daily and
+# on demand. It runs apart from `ci`: the instrumented builds and tests would slow every push.
+on:
+  schedule:
+    # A quiet hour: GitHub skips a report whose commit is no longer main's latest.
+    - cron: '7 19 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  RUST_BACKTRACE: '1'
+  # As in ci.yml: these packages run on arm64, the rest of the workspace on x86_64.
+  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api
+jobs:
+  rust-build:
+    name: Build instrumented tests (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Install cargo-nextest and cargo-llvm-cov (pinned prebuilts)
+        run: |
+          scripts/install-ci-tool.sh cargo-nextest
+          scripts/install-ci-tool.sh cargo-llvm-cov
+
+      # `cargo llvm-cov nextest-archive` builds in a target directory of its own, where the tests
+      # wouldn't find the binaries they start (build-time CARGO_BIN_EXE paths). Its environment
+      # around the plain build keeps target/.
+      - name: Compile and archive the instrumented tests
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          coverage_env=$(cargo llvm-cov show-env --sh --continuous-mode)
+          eval "$coverage_env"
+          archive="$RUNNER_TEMP/rust-tests.tar.zst"
+          if [ "$ARCH" = x86_64 ]; then
+            scripts/ci-rust-tests.sh archive --archive-file "$archive"
+          else
+            packages=()
+            for package in $EDGE_PACKAGES; do packages+=(--package "$package"); done
+            cargo nextest archive --profile ci --cargo-profile ci --locked "${packages[@]}" \
+              --archive-file "$archive"
+          fi
+
+      - name: Upload the test archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-tests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-tests.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  rust-tests:
+    name: Rust tests (${{ matrix.arch }}, shard ${{ matrix.shard }})
+    needs: rust-build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        arch: [x86_64, arm64]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        exclude:
+          - {arch: arm64, shard: 5}
+          - {arch: arm64, shard: 6}
+          - {arch: arm64, shard: 7}
+          - {arch: arm64, shard: 8}
+        include:
+          - {arch: x86_64, runner: ubuntu-latest, shards: 8}
+          - {arch: arm64, runner: ubuntu-24.04-arm, shards: 4}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Download the instrumented tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-tests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-tests
+
+      # %c writes the counters as the tests run, so a process a test kills is counted too. %4m
+      # shares four files per binary between the test processes instead of writing one for each.
+      # The long backtests are left out: counting makes them about eight times slower, over their
+      # time limit.
+      - name: Run the archived tests
+        env:
+          TESTS: not (package(picket-schedule) & test(/^backtest::tests::(grouped_feeds_|identical_feeds_|.*_each_catch_)/))
+          PARTITION: slice:${{ matrix.shard }}/${{ matrix.shards }}
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/%cshard-${{ matrix.shard }}-%4m.profraw
+        run: >-
+          cargo-nextest nextest run --profile ci --partition "$PARTITION" -E "$TESTS"
+          --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE"
+
+      - name: Upload the coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-data-${{ matrix.arch }}-${{ matrix.shard }}
+          path: target/*.profraw
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  rust-report:
+    name: Merge Rust coverage (${{ matrix.arch }})
+    needs: rust-tests
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain with the LLVM tools
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup component add llvm-tools
+
+      - name: Install cargo-llvm-cov (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-llvm-cov
+
+      - name: Download the instrumented tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-tests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-tests
+
+      - name: Download every shard's coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-data-${{ matrix.arch }}-*
+          path: target
+          merge-multiple: true
+
+      # build-support/ is compiled into build scripts, which the tests don't run. GitHub shows lines
+      # only, and without the functions the report is less than half the size.
+      - name: Merge into one Cobertura report
+        run: |
+          tar --zstd -xf "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst"
+          coverage_env=$(cargo llvm-cov show-env --sh --continuous-mode)
+          eval "$coverage_env"
+          cargo llvm-cov report --profile ci --ignore-filename-regex '/build-support/' \
+            --cobertura --skip-functions --output-path "$RUNNER_TEMP/rust-${{ matrix.arch }}.xml"
+
+      - name: Upload the report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-report-rust-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-${{ matrix.arch }}.xml
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  javascript:
+    name: ${{ matrix.package }} tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        package: [ui, browser-extension]
+    defaults:
+      run:
+        working-directory: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Pinned Node and npm cache
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: ${{ matrix.package }}/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+
+      - name: Unit tests with coverage
+        run: npm test -- --coverage
+
+      - name: Upload the report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-report-${{ matrix.package }}
+          path: ${{ matrix.package }}/coverage/cobertura-coverage.xml
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # All four reports or none: GitHub adds them up, and a missing one would move the total. The only
+  # job that can write runs no code from the repository.
+  publish:
+    name: Publish to Code Quality
+    needs: [rust-report, javascript]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    permissions:
+      code-quality: write  # uploads the coverage reports
+    steps:
+      - name: Download the reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-report-*
+
+      - name: Rust (x86_64)
+        uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1.4.4
+        with:
+          file: coverage-report-rust-x86_64/rust-x86_64.xml
+          language: Rust
+          label: code-coverage/rust-x86_64
+
+      - name: Rust (arm64)
+        uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1.4.4
+        with:
+          file: coverage-report-rust-arm64/rust-arm64.xml
+          language: Rust
+          label: code-coverage/rust-arm64
+
+      - name: UI
+        uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1.4.4
+        with:
+          file: coverage-report-ui/cobertura-coverage.xml
+          language: TypeScript
+          label: code-coverage/ui
+
+      - name: Browser extension
+        uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1.4.4
+        with:
+          file: coverage-report-browser-extension/cobertura-coverage.xml
+          language: TypeScript
+          label: code-coverage/browser-extension

@@ -2,3 +2,8 @@
 self-hosted-runner:
   labels:
     - ubuntu-26.04
+paths:
+  .github/workflows/coverage.yml:
+    ignore:
+      # A permission actionlint 1.7.12 doesn't know yet.
+      - 'unknown permission scope "code-quality"'

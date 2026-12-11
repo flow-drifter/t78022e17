@@ -2,7 +2,7 @@
 # Install checksum-pinned upstream binaries without compiling CI tooling from source.
 set -eu
 
-tool=${1:?usage: install-ci-tool.sh cargo-deny|cargo-zigbuild|cargo-nextest|typos|zizmor|shellcheck|actionlint}
+tool=${1:?usage: install-ci-tool.sh cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|typos|zizmor|shellcheck|actionlint}
 platform="$(uname -s)-$(uname -m)"
 case "$tool:$platform" in
     cargo-deny:Linux-x86_64)
@@ -29,6 +29,18 @@ case "$tool:$platform" in
         checksum=f168dbfe9c9c3a4b247cf10d9c260f3dac90a1373f5c4b1bfd3b0b8ac8d77095
         url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-aarch64-unknown-linux-musl.tar.gz"
         ;;
+    cargo-llvm-cov:Linux-x86_64)
+        version=0.9.4
+        requested=${CARGO_LLVM_COV_VERSION:-$version}
+        checksum=bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267
+        url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$version/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz"
+        ;;
+    cargo-llvm-cov:Linux-aarch64)
+        version=0.9.4
+        requested=${CARGO_LLVM_COV_VERSION:-$version}
+        checksum=b167ba9b715c7d250583b39e7f5c69ede91e68eafe0d40d2b447b13bb4278505
+        url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$version/cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz"
+        ;;
     typos:Linux-x86_64)
         version=1.52.2
         requested=${TYPOS_VERSION:-$version}
@@ -53,7 +65,7 @@ case "$tool:$platform" in
         checksum=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         url="https://github.com/rhysd/actionlint/releases/download/v$version/actionlint_${version}_linux_amd64.tar.gz"
         ;;
-    cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | typos:* | zizmor:* | shellcheck:* | actionlint:*)
+    cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | typos:* | zizmor:* | shellcheck:* | actionlint:*)
         echo "no pinned $tool binary for $platform" >&2
         exit 1
         ;;
@@ -85,7 +97,10 @@ if [ ! -x "$root/bin/$tool" ]; then
     mkdir -p "$root/bin"
     install -m 755 "$binary" "$root/bin/$tool"
 fi
-"$root/bin/$tool" --version
+case "$tool" in
+    cargo-llvm-cov) "$root/bin/$tool" llvm-cov --version ;;  # runs only as a cargo subcommand
+    *) "$root/bin/$tool" --version ;;
+esac
 if [ -n "${GITHUB_PATH:-}" ]; then
     echo "$root/bin" >> "$GITHUB_PATH"
 fi

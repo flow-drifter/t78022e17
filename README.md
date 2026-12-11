@@ -285,6 +285,12 @@ cargo-fuzz): `scripts/fuzz.sh build rules`, then `scripts/fuzz.sh check rules` o
 `scripts/fuzz.sh campaign rules 300`. Promote a failing input as
 [0011](docs/decisions/0011-fuzz-execution.md) describes.
 
+`.github/workflows/coverage.yml` measures line coverage of `main` daily (and by hand) for
+**Security → Code quality**: the Rust workspace, sharded and split between x86_64 and arm64 as in
+`ci`, the UI and the browser extension. It leaves out doctests, the fuzz targets, the browser
+tests, the edge helper's real-kernel tests and the longest feed-scheduling backtests. Locally, `npm
+test -- --coverage` in `ui/` or `browser-extension/` prints a summary.
+
 `.github/workflows/packages.yml` checks the assembled packages (#166) with
 `scripts/check-packages.sh`. It runs on pushes to `main`, on ready PRs that change the
 packaging itself (the path list in the workflow), weekly, and by hand. Other changes to what the

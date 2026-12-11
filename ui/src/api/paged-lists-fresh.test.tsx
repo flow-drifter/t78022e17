@@ -1,13 +1,15 @@
 // Every paged list reads again from its first page when an event says it changed.
 import { describe, expect, it } from "vitest";
+import { sourceTexts } from "@/test/sources";
 
 describe("every paged list reads again from its first page", () => {
   it("each Load more is held while any read of its list is out, not only its own next page", async () => {
     // A next page sent while an event's refresh is out replaces that refresh, and what the event
     // brought never comes (api/events.ts invalidateFresh); the evidence test above shows it.
-    const sources = import.meta.glob<string>(["./*.tsx", "../features/**/*.tsx", "!./*.test.tsx", "!../features/**/*.test.tsx"], { query: "?raw", import: "default", eager: true });
+    const sources = sourceTexts(["api/*.tsx", "features/**/*.tsx"]);
     const buttons: string[] = [];
     for (const [f, src] of Object.entries(sources)) {
+      if (f.endsWith(".test.tsx")) continue;
       for (const m of src.matchAll(/onClick=\{\(\) => void (\w+)\.fetchNextPage\(\)\} disabled=\{([^}]*)\}/g)) buttons.push(`${f}: ${m[1]} ${m[2]}`);
       // A rebuilt page hands its list's next page to the collection table (`more`), whose button is held while `loading`.
       for (const m of src.matchAll(/loading: (\w+)\.(\w+), onMore: \(\) => void (\w+)\.fetchNextPage\(\)/g)) buttons.push(`${f}: ${m[1]} ${m[1]}.${m[2]}`);
