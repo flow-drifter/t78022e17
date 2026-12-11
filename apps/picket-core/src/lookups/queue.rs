@@ -807,7 +807,7 @@ pub fn recheck_decision(
         }
         let mut allowed = false;
         for b in &prof.edge.allow {
-            if super::scope::in_bundle(c, entries, model, b, name)? {
+            if super::scope::in_bundle(c, entries, model, b, name, true)? {
                 allowed = true;
                 break;
             }

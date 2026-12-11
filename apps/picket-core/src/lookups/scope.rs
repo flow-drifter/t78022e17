@@ -55,13 +55,17 @@ pub fn in_forward_zone(model: &Model, profile: &ProfileDef, name: &str) -> bool 
     })
 }
 
-/// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing.
+/// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing. A bundle with
+/// more than [`MAX_PATTERNS`] pattern rules can't be decided, and answers `past_cap`: each
+/// caller passes the answer that makes no call (a name may be in an exclude or allow bundle, and
+/// may be outside an include bundle).
 pub fn in_bundle(
     c: &rusqlite::Connection,
     entries: &Entries,
     model: &Model,
     bundle: &str,
     name: &str,
+    past_cap: bool,
 ) -> crate::entries::Result<bool> {
     let Some(def) = model.bundles.get(bundle) else {
         return Ok(false);
@@ -113,7 +117,14 @@ pub fn in_bundle(
                         matcher,
                     })
                 }
-                Err(n) => Err(n),
+                Err(n) => {
+                    tracing::warn!(
+                        bundle,
+                        cap = n,
+                        "a lookup scope bundle has too many pattern rules to decide; no call is made for names it could exclude"
+                    );
+                    Err(n)
+                }
             };
             // Cached past the cap too, so a name retried soon doesn't read the rules again.
             let p = Arc::new(p);
@@ -127,15 +138,8 @@ pub fn in_bundle(
             p
         }
     };
-    // Past the cap the bundle can't be decided: an error, so no call is made for a name the
-    // bundle may exclude (and none it may be needed to include).
-    let patterns = match &*cached {
-        Ok(p) => p,
-        Err(n) => {
-            return Err(crate::entries::Error::Store(anyhow::anyhow!(
-                "bundle {bundle} has more than {n} pattern rules"
-            )));
-        }
+    let Ok(patterns) = &*cached else {
+        return Ok(past_cap);
     };
     let ctx = QueryCtx {
         qtype: 1,
@@ -177,7 +181,7 @@ pub fn in_scope(
         .iter()
         .chain(att.exclude_bundles.iter())
     {
-        if in_bundle(c, entries, model, b, name)? {
+        if in_bundle(c, entries, model, b, name, true)? {
             return Ok(false);
         }
     }
@@ -187,7 +191,7 @@ pub fn in_scope(
         }
         let mut any = false;
         for b in list {
-            if in_bundle(c, entries, model, b, name)? {
+            if in_bundle(c, entries, model, b, name, false)? {
                 any = true;
                 break;
             }

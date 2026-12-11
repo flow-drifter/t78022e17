@@ -680,10 +680,11 @@ async fn scope_follows_a_bundle_edit_that_leaves_the_runs_alone() {
     );
 }
 
-/// A scope bundle with more pattern rules than core reads can't decide a name: the check is an
-/// error, so no call is made, rather than an empty bundle that excludes nothing.
+/// A scope bundle with more pattern rules than core reads can't decide a name: the check gives
+/// the caller's no-call answer, rather than reading an empty bundle that excludes nothing, or an
+/// error, which left the queue row due and retried on every pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_scope_bundle_past_the_pattern_cap_is_not_read_as_empty() {
+async fn a_scope_bundle_past_the_pattern_cap_answers_toward_no_call() {
     let s = Setup::new(
         http_json(json!({})),
         json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
@@ -706,19 +707,21 @@ async fn a_scope_bundle_past_the_pattern_cap_is_not_read_as_empty() {
     .await;
     let entries = s.c.state.entries.clone();
     let model = s.c.state.lookups.model();
-    let r =
-        s.c.state
-            .db
-            .read(move |c| {
-                Ok::<_, anyhow::Error>(
-                    picket_core::lookups::scope::in_bundle(c, &entries, &model, "manyb", "p7x.example.org")
-                        .map_err(|e| e.to_string()),
-                )
-            })
-            .await
-            .unwrap();
-    let e = r.expect_err("the bundle was read as if it held no patterns");
-    assert!(e.contains("pattern rules"), "{e}");
+    // A name none of its patterns holds, and one they do: the answer is the caller's either way.
+    for (past_cap, name) in [(true, "nothing.example.net"), (false, "p7x.example.org")] {
+        let (entries, model) = (entries.clone(), model.clone());
+        let r =
+            s.c.state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(picket_core::lookups::scope::in_bundle(
+                        c, &entries, &model, "manyb", name, past_cap,
+                    )?)
+                })
+                .await
+                .unwrap();
+        assert_eq!(r, past_cap, "{name}");
+    }
 }
 
 /// L3 — core.md §7 category_answered ("checked when either arrives"); README §2 Bounded: answers
