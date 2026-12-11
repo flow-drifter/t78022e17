@@ -1079,8 +1079,10 @@ impl Segment {
             layout.runs_off,
         ];
         for s in Sect::ALL {
+            // Checked before the index is reserved: each block's entry takes 4 bytes at least
+            // and the block a record at least.
             let n = r.var_usize()?;
-            if n > part.len() {
+            if n > r.remaining() / 4 || !u64::try_from(n).is_ok_and(|n| n <= meta.by_sect[s.index()]) {
                 return corrupt("block index count past its bytes");
             }
             let mut off = layout.sect_off[s.index()];
@@ -1114,8 +1116,9 @@ impl Segment {
                 return corrupt("block index does not cover its section");
             }
         }
+        // Each chunk's entry takes 2 bytes at least.
         let n = r.var_usize()?;
-        if n > part.len() {
+        if n > r.remaining() / 2 {
             return corrupt("id index count past its bytes");
         }
         let mut chunks = Vec::with_capacity(n);
