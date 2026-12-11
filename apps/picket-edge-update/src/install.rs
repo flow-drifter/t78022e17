@@ -623,7 +623,8 @@ fn start_units(
 
 /// Creates the directory at `logical` if missing (missing parents root-owned, 0755) and opens it
 /// without following a link in its last component. With `fix_existing`, an existing directory
-/// also gets `owner` and `mode`.
+/// also gets `owner` and `mode`. Its parents must be ones only root can change
+/// ([`open_root_only`]).
 fn ensure_path(
     root: &Root,
     sys: &dyn System,
@@ -636,18 +637,7 @@ fn ensure_path(
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         crate::bail!("{logical} has no parent");
     };
-    let parent_real = root.real(parent);
-    match std::fs::metadata(&parent_real) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => crate::bail!("{} is not a directory", parent.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(&parent_real)
-                .with_context(|| format!("can't create {}", parent.display()))?;
-        }
-        Err(e) => return Err(e).with_context(|| format!("can't stat {}", parent.display())),
-    }
-    let parent_dir =
-        Dir::open_follow(root, parent).with_context(|| format!("can't open {}", parent.display()))?;
+    let parent_dir = open_root_only(root, sys, parent)?;
     let (dir, _) = ensure_dir(
         &parent_dir,
         sys,
@@ -658,6 +648,44 @@ fn ensure_path(
     )
     .with_context(|| logical.to_string())?;
     Ok(dir)
+}
+
+/// Opens the directory `logical`, creating it and any missing parents (root-owned, 0755), once
+/// every existing directory from `/` down to it is one only root can change: owned by root and
+/// not writable by group or others. Links on the way are followed, which is safe only then: a
+/// link in a directory another user can change (say, under a custom `data_dir`) could send what
+/// the updater creates there, and the owner it gives, anywhere, systemd's unit directory
+/// included.
+fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> {
+    let mut chain: Vec<&Path> = logical.ancestors().collect();
+    chain.reverse();
+    for dir in chain {
+        match Dir::open_follow(root, dir) {
+            Ok(d) => {
+                let md = d.metadata()?;
+                let (uid, _) = sys.owner(&md, dir);
+                let mode = md.permissions().mode();
+                if uid != 0 || mode & 0o022 != 0 {
+                    crate::bail!(
+                        "{} can be changed by a user other than root (owner uid {uid}, mode {:o}); \
+                         a directory the updater creates must be under directories only root \
+                         can change",
+                        dir.display(),
+                        mode & 0o7777
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // The rest is missing: created by root, under directories just checked.
+                std::fs::create_dir_all(root.real(logical))
+                    .with_context(|| format!("can't create {}", logical.display()))?;
+                break;
+            }
+            Err(e) if is_link_or_not_dir(&e) => crate::bail!("{} is not a directory", dir.display()),
+            Err(e) => return Err(e).with_context(|| format!("can't open {}", dir.display())),
+        }
+    }
+    Dir::open_follow(root, logical).with_context(|| format!("can't open {}", logical.display()))
 }
 
 /// Opens `parent/name`, creating it (with `owner` and `mode`) if missing. A link or
