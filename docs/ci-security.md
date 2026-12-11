@@ -95,9 +95,9 @@ its native GitHub Code Scanning integration requires the SonarQube Cloud Enterpr
 Bugs, and Code Smells) into **Security → Code scanning** under the `SonarQube Cloud` tool
 (`category: sonarqube-cloud`):
 
-- Triggers when a `sonarqubecloud` check run completes (on `main` or a pull request), on a
-  daily schedule (so issues accepted or resolved in SonarQube Cloud propagate without a new
-  commit), and on manual `workflow_dispatch` for a branch or pull request number.
+- Triggers when a `sonarqubecloud` check run completes (on `main` or a pull request, except one
+  from a fork), on a daily schedule (so issues accepted or resolved in SonarQube Cloud propagate
+  without a new commit), and on manual `workflow_dispatch` for a branch or pull request number.
 - Runs `scripts/sonarcloud-to-sarif.py` from the default branch without checking out or
   executing pull request code. For this public project, it queries SonarQube Cloud's public
   API without requiring a secret; if the repository is ever made private, set a `SONAR_TOKEN`
@@ -160,9 +160,9 @@ administrator should verify these under **Settings → Security → Advanced Sec
    failure there shows on the PR without blocking the merge. Don't require the `packages` jobs
    themselves: they never report on a PR that changes no package input, so it could never merge.
    A PR from a fork never reports `CI`, so requiring it blocks those PRs from merging. CodeQL
-   doesn't analyze PRs: it detects problems after merging, on `main` and weekly, and its alerts are reported separately. Don't add a
-   code-scanning merge-protection rule for CodeQL: PRs have no CodeQL results for it to check.
-   Restore PR analysis first if merges must wait on CodeQL alerts.
+   doesn't analyze PRs: it detects problems after merging, on `main` and weekly, and its alerts are
+   reported separately. Don't add a code-scanning merge-protection rule for CodeQL: PRs have no
+   CodeQL results for it to check. Restore PR analysis first if merges must wait on CodeQL alerts.
 
 These features are available for this public GitHub repository. A move to a private repository
 may require GitHub Code Security for code scanning and dependency review.
