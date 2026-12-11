@@ -33,7 +33,9 @@ RUN groupadd --system --gid "${GID}" picket-core \
         --shell /usr/sbin/nologin picket-core
 
 COPY ${DEB} /tmp/picket-core.deb
+# The upgrade adds the security fixes released since the base image was built.
 RUN apt-get update \
+ && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends /tmp/picket-core.deb \
  && rm -rf /var/lib/apt/lists/* /tmp/picket-core.deb \
  && install -d -o picket-core -g picket-core -m 0750 /var/lib/picket-core

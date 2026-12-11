@@ -154,6 +154,14 @@ needs an id and a reason in `osv-scanner.toml`. OSV-Scanner reads lockfiles, not
 so it also reports optional dependencies that no build uses. It knows only reported malware: the
 cooldown above, `npm ci --ignore-scripts` and pinned versions cover the time before a report.
 
+`scripts/check-image.sh` runs OSV-Scanner over both container images: core's in `ci.yml`'s container
+job (with a probe package in place of core's `.deb`) and the provider runner's in `packages.yml`. It
+fails only on a vulnerability with a fix available, because Debian's base image always has some that
+Debian hasn't fixed. Both Dockerfiles install Debian's security updates when they build, so a failure
+means a fix the build couldn't install, such as one that hasn't reached the Debian mirror yet. An
+image built earlier doesn't get later fixes: rebuild it with `docker build --pull --no-cache`, because
+a plain rebuild can reuse the cached upgrade.
+
 ## Repository settings
 
 Workflow files and `dependabot.yml` cannot enable repository-level security settings. An

@@ -214,6 +214,7 @@ jobs:
             container:
               - 'packaging/docker/**'
               - scripts/check-container.sh
+              - scripts/check-image.sh
               - .github/workflows/ci.yml
               - '!**/*.{md,rst,adoc}'
             deps:
@@ -1354,7 +1355,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and exercise the container entrypoint
+      - name: Install OSV-Scanner (pinned prebuilt)
+        run: scripts/install-ci-tool.sh osv-scanner
+
+      - name: Build the image, exercise its entrypoint and check its packages
         run: scripts/check-container.sh
 
       - *cancel-run

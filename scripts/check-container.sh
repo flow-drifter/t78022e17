@@ -1,5 +1,6 @@
 #!/bin/sh
-# Exercise the image's package install, runtime user, and entrypoint independently of a Rust build.
+# Exercise the image's package install, runtime user, and entrypoint independently of a Rust build,
+# and check its Debian packages for vulnerabilities (scripts/check-image.sh, which needs osv-scanner).
 set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
@@ -11,6 +12,7 @@ cat > "$work/probe/DEBIAN/control" <<'EOF'
 Package: picket-core
 Version: 0.0.1
 Architecture: all
+Depends: adduser
 Maintainer: Picket <picket@localhost>
 Description: Entrypoint probe for the container smoke test
 EOF
@@ -36,3 +38,4 @@ docker run --rm "$image" exit-code 78
 status=0
 docker run --rm "$image" exit-code 42 || status=$?
 [ "$status" -eq 42 ]
+scripts/check-image.sh "$image"
