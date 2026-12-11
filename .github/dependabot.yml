@@ -21,6 +21,8 @@ updates:
     directories:
       - /
       - /fuzz/*
+      - /fixtures/provider-workspace
+      - /tools/workload
     schedule:
       interval: weekly
       day: monday
@@ -111,7 +113,10 @@ updates:
         patterns:
           - '*'
   - package-ecosystem: docker
-    directory: /packaging/docker
+    directories:
+      - /packaging/docker
+      # Its Rust image follows rust-toolchain.toml: change both in the same PR.
+      - /packaging/docker/provider-run
     schedule:
       interval: weekly
       day: monday

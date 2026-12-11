@@ -1,7 +1,9 @@
-name: RustSec advisories
-# A new RustSec advisory (including the unmaintained, unsound and yanked kinds Dependabot alerts
-# don't cover) shows up here the day it lands, against the root and every fuzz lockfile, instead
-# of as a failure on some unrelated PR. A failure opens an issue, or comments on the open one.
+name: Dependency advisories
+# A new advisory shows up here the day it lands, instead of as a failure on some unrelated PR:
+# - cargo deny: RustSec (including the unmaintained, unsound and yanked kinds Dependabot alerts
+#   don't cover), against the root and every fuzz lockfile;
+# - OSV-Scanner: every lockfile of every ecosystem, malicious packages included.
+# A failure opens an issue, or comments on the open one.
 on:
   schedule:
     - cron: '41 3 * * *'
@@ -16,7 +18,7 @@ env:
   CARGO_NET_RETRY: '5'
 jobs:
   advisories:
-    name: cargo deny advisories
+    name: cargo deny and OSV-Scanner advisories
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
@@ -56,6 +58,15 @@ jobs:
           done
           exit "$status"
 
+      - name: Install OSV-Scanner (pinned prebuilt)
+        id: install-osv
+        if: ${{ !cancelled() }}
+        run: scripts/install-ci-tool.sh osv-scanner
+
+      - name: OSV advisories and malware reports for every lockfile
+        if: ${{ !cancelled() && steps.install-osv.outcome == 'success' }}
+        run: scripts/check-osv.sh
+
       - name: Open or update the advisories issue
         if: failure()
         env:
@@ -63,8 +74,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          title="RustSec advisories: cargo deny failed"
-          body="The daily \`cargo deny check advisories\` failed: $RUN_URL"
+          title="Dependency advisories: the daily check failed"
+          body="\`cargo deny check advisories\` or OSV-Scanner failed: $RUN_URL"
           number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
             --jq "map(select(.title == \"$title\")) | first | .number // empty")
           if [ -n "$number" ]; then
