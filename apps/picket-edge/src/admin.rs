@@ -222,9 +222,10 @@ pub fn edge_answers(socket: &Path) -> bool {
 }
 
 /// Binds the socket with its mode set before it appears under its name: bound to a temporary
-/// name, chmod/chown'd there, then renamed over `edge.sock`. A stale socket is replaced, but
-/// never one another edge still answers on; anything else at that path (a file, a symlink) is
-/// refused.
+/// name, chmod/chown'd there, renamed over `edge.sock`, and only then listening. Until `listen`,
+/// a connection to it is refused, never queued, so nobody connects while the file still has the
+/// mode the umask gave it. A stale socket is replaced, but never one another edge still answers
+/// on; anything else at that path (a file, a symlink) is refused.
 pub fn bind(path: &Path, service: bool) -> Result<UnixListener> {
     let (dir, name) = fsutil::split(path)?;
     match std::fs::symlink_metadata(path) {
@@ -244,9 +245,11 @@ pub fn bind(path: &Path, service: bool) -> Result<UnixListener> {
         Err(e) => return Err(anyhow!("{}: {e}", path.display())),
     }
     let tmp = dir.join(fsutil::tmp_name(name));
-    let listener =
-        UnixListener::bind(sun_path(&tmp)?).with_context(|| format!("binding {}", tmp.display()))?;
-    let result = (|| -> Result<()> {
+    let socket = tokio::net::UnixSocket::new_stream().context("admin socket")?;
+    socket
+        .bind(sun_path(&tmp)?)
+        .with_context(|| format!("binding {}", tmp.display()))?;
+    let result = (|| -> Result<UnixListener> {
         let dirfd = rustix::fs::open(
             dir,
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
@@ -270,15 +273,22 @@ pub fn bind(path: &Path, service: bool) -> Result<UnixListener> {
             )?;
         }
         rustix::fs::renameat(&dirfd, tmp_name, &dirfd, name)?;
-        Ok(())
+        Ok(socket.listen(LISTEN_BACKLOG)?)
     })();
-    if let Err(e) = result {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.context(format!("setting up {}", path.display())));
+    match result {
+        Ok(listener) => Ok(listener),
+        Err(e) => {
+            // The temporary name, if the rename didn't happen (a failed listen leaves the socket
+            // under its name for the next start to replace as stale).
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+            let _ = std::fs::remove_file(&tmp);
+            Err(e.context(format!("setting up {}", path.display())))
+        }
     }
-    Ok(listener)
 }
+
+/// The admin socket's backlog, as std's `UnixListener::bind` gives.
+const LISTEN_BACKLOG: u32 = 128;
 
 /// Serves the admin socket.
 pub async fn serve(edge: Arc<Edge>, listener: UnixListener) -> Result<()> {
@@ -442,6 +452,25 @@ mod tests {
         std::os::unix::fs::symlink(&f, &link).unwrap();
         assert!(bind(&link, false).is_err());
         assert_eq!(std::fs::read(&f).unwrap(), b"x");
+        // Issue #601: the mode is the socket's own, not the umask's, and the socket listens only
+        // under its final name, so no temporary name is left behind.
+        if users::picket_gid().is_none() {
+            let svc = d.path().join("svc.sock");
+            let _s = bind(&svc, true).unwrap();
+            assert_eq!(socket_mode(&svc).unwrap().0, 0o660);
+            assert!(edge_answers(&svc));
+        }
+        let mut names: Vec<String> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert!(
+            names
+                .iter()
+                .all(|n| ["edge.sock", "link.sock", "other.sock", "svc.sock"].contains(&n.as_str())),
+            "{names:?}"
+        );
     }
 
     #[test]
