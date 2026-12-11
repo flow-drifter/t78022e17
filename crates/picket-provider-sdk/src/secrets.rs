@@ -399,8 +399,11 @@ fn encodings(value: &str) -> Vec<String> {
     forms.push(lower);
     if let Ok(base) = url::Url::parse("https://h.invalid/") {
         let mut u = base.clone();
-        if u.set_host(Some(value)).is_ok() {
-            forms.extend(u.host_str().map(str::to_owned));
+        if u.set_host(Some(value)).is_ok()
+            && let Some(host) = u.host_str()
+        {
+            forms.extend(host.strip_suffix('.').map(str::to_owned));
+            forms.push(host.to_owned());
         }
         let mut u = base.clone();
         u.set_path(&format!("/{value}"));
@@ -845,6 +848,10 @@ mod tests {
         url.set_host(Some("Bücher-Tenant42.example")).unwrap();
         let host = url.host_str().unwrap().to_owned();
         assert!(host.starts_with("xn--"), "{host}");
+        let out = red.redact(&format!("connect to {host} failed"));
+        assert!(!out.contains("tenant42"), "{out}");
+        // The same with a trailing dot, which a DNS name loses.
+        let red = redactor("Bücher-Tenant42.example.");
         let out = red.redact(&format!("connect to {host} failed"));
         assert!(!out.contains("tenant42"), "{out}");
     }
