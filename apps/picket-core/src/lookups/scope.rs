@@ -37,7 +37,8 @@ struct Patterns {
     matcher: Option<Arc<BundleMatcher>>,
 }
 
-type PatternCache = Mutex<VecDeque<(String, Arc<Patterns>)>>;
+/// Each bundle's patterns, or the cap they exceed.
+type PatternCache = Mutex<VecDeque<(String, Arc<Result<Patterns, usize>>)>>;
 
 fn cache() -> &'static PatternCache {
     static C: std::sync::OnceLock<PatternCache> = std::sync::OnceLock::new();
@@ -95,29 +96,27 @@ pub fn in_bundle(
         .lock()
         .ok()
         .and_then(|q| q.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()));
-    let patterns = match cached {
+    let cached = match cached {
         Some(p) => p,
         None => {
-            // Past the cap the bundle can't be decided: an error, so no call is made for a name
-            // the bundle may exclude (and none it may be needed to include).
-            let p: Vec<Rule> = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
-                Ok(rows) => rows.into_iter().map(|r| r.rule).collect(),
-                Err(n) => {
-                    return Err(crate::entries::Error::Store(anyhow::anyhow!(
-                        "bundle {bundle} has more than {n} pattern rules"
-                    )));
+            let p = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
+                Ok(rows) => {
+                    let p: Vec<Rule> = rows.into_iter().map(|r| r.rule).collect();
+                    let matcher = (!p.is_empty()).then(|| {
+                        Arc::new(
+                            BundleMatcher::new(spec.rules_action(), p.clone())
+                                .with_public_suffix_list(crate::psl::rules_list()),
+                        )
+                    });
+                    Ok(Patterns {
+                        rules: p.into(),
+                        matcher,
+                    })
                 }
+                Err(n) => Err(n),
             };
-            let matcher = (!p.is_empty()).then(|| {
-                Arc::new(
-                    BundleMatcher::new(spec.rules_action(), p.clone())
-                        .with_public_suffix_list(crate::psl::rules_list()),
-                )
-            });
-            let p = Arc::new(Patterns {
-                rules: p.into(),
-                matcher,
-            });
+            // Cached past the cap too, so a name retried soon doesn't read the rules again.
+            let p = Arc::new(p);
             if let Ok(mut q) = cache().lock() {
                 q.retain(|(k, _)| !k.starts_with(&format!("{bundle}|")));
                 if q.len() >= CACHED {
@@ -126,6 +125,16 @@ pub fn in_bundle(
                 q.push_back((key, p.clone()));
             }
             p
+        }
+    };
+    // Past the cap the bundle can't be decided: an error, so no call is made for a name the
+    // bundle may exclude (and none it may be needed to include).
+    let patterns = match &*cached {
+        Ok(p) => p,
+        Err(n) => {
+            return Err(crate::entries::Error::Store(anyhow::anyhow!(
+                "bundle {bundle} has more than {n} pattern rules"
+            )));
         }
     };
     let ctx = QueryCtx {
