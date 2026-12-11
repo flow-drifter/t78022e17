@@ -154,11 +154,13 @@ administrator should verify these under **Settings → Security → Advanced Sec
    it to avoid conflicting analysis uploads. The Actions configuration that an earlier `codeql.yml`
    uploaded (`/language:actions`) is no longer uploaded; delete it under **Security → Code
    scanning → Tool status** if GitHub reports it as stale.
-3. Require the `CI` check in the `main` branch protection or ruleset. It covers every job a PR
-   runs (dependency review included) and passes only if change selection succeeded and each
-   selected job passed; unselected jobs skip. A PR from a fork never reports `CI`, so requiring it
-   blocks those PRs from merging. CodeQL doesn't analyze PRs: it detects problems
-   after merging, on `main` and weekly, and its alerts are reported separately. Don't add a
+3. Require the `CI` check in the `main` branch protection or ruleset. It covers every job
+   `ci.yml` runs on a PR (dependency review included) and passes only if change selection succeeded
+   and each selected job passed; unselected jobs skip. It doesn't cover the `packages` workflow: a
+   failure there shows on the PR without blocking the merge. Don't require the `packages` jobs
+   themselves: they never report on a PR that changes no package input, so it could never merge.
+   A PR from a fork never reports `CI`, so requiring it blocks those PRs from merging. CodeQL
+   doesn't analyze PRs: it detects problems after merging, on `main` and weekly, and its alerts are reported separately. Don't add a
    code-scanning merge-protection rule for CodeQL: PRs have no CodeQL results for it to check.
    Restore PR analysis first if merges must wait on CodeQL alerts.
 
