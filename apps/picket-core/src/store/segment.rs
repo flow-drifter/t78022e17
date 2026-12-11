@@ -2344,7 +2344,9 @@ pub(crate) mod tests {
     fn an_empty_block_is_damage() {
         let (fs, _m) = mem();
         let mut w = SegWriter::create(&fs, Path::new("/d/staging/e.seg"), Path::new("/d/staging")).unwrap();
+        // Two records, so the two blocks pass the count check and the empty one is reached.
         w.add(&name(1, "a.example", 1)).unwrap();
+        w.add(&name(2, "b.example", 1)).unwrap();
         w.cut().unwrap();
         let off = w.pos;
         let mut payload = vec![u8::try_from(w.sect.index()).unwrap()];
@@ -2362,6 +2364,7 @@ pub(crate) mod tests {
         w.finish().unwrap();
         let err = Segment::open(&fs, Path::new("/d/staging/e.seg"), None).unwrap_err();
         assert!(err.is_corrupt(), "{err}");
+        assert!(err.to_string().contains("empty block"), "{err}");
     }
 
     #[test]

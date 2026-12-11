@@ -358,9 +358,12 @@ mod tests {
     /// this stays at segments × pattern segments instead of scanning every suffix per state.
     #[test]
     fn many_double_stars_against_a_deep_path_take_two_moves_per_state() {
-        let p = vec!["**"; 200].join("/") + "/x";
+        // 169 `**` and `x`: 509 bytes, within MAX_PATTERN, so the matcher runs.
+        let p = vec!["**"; 169].join("/") + "/x";
+        assert!(check(&p).is_ok());
         let s = vec!["d"; 3000].join("/");
         assert!(!matches(&p, &s));
+        assert!(matches(&p, &(s + "/x")));
     }
 
     /// A path far deeper than any recursion could follow on a thread's stack.
