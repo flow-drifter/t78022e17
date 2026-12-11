@@ -456,6 +456,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             interfaces: Arc::clone(&edge.dns.interfaces),
             allows: Arc::clone(&edge.allows),
             clock: Arc::clone(&edge.clock),
+            allow_index: Arc::clone(&edge.dns.allow_index),
         })));
     // `active.json` (edge.md §2): the bundle heads a start from disk runs with.
     edge.bundles.load_record(&edge);
