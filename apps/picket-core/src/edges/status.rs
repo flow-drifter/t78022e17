@@ -227,7 +227,7 @@ fn condition_steps(
                     return Some(format!(
                         "The dns listener the redirected networks ({nets}) use is bound to {ip} only, so \
                          it can't receive {family} queries, and some queries on monitor and off networks \
-                         may be unfiltered. Bind it to all addresses ([::]:{port})."
+                         may be unfiltered."
                     ));
                 }
                 Some(ip) => format!("{ip}, the address the dns listener is bound to,"),
