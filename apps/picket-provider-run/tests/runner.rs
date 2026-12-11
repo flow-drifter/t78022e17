@@ -575,6 +575,27 @@ async fn configs_with_a_credential_in_clear_or_clashing_secret_names_are_refused
     assert!(err.contains("may hold a credential in clear"), "{err}");
     assert!(!err.contains("0123456789abcdef"), "{err}");
 
+    // A plain header follows a redirect to another host, so it holds no secret.
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({"config": {
+            "url": "https://lists.example/list.txt",
+            "headers": {"User-Agent": "picket ${secret:token}"}
+        }}),
+    );
+    let err = run(
+        &runner(&srv, &[("PICKET_SECRET_TOKEN", "value-1234567890")]),
+        &["check", "--module", "http", "--config", s(&cfg)],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("config.headers.User-Agent is sent across redirects"),
+        "{err}"
+    );
+    assert!(srv.seen().is_empty(), "nothing was fetched");
+
     let cfg = write_json(
         dir.path(),
         "cfg.json",
