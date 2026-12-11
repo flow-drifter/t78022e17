@@ -35,6 +35,10 @@ plus overflow checks and line tables. The build is release mode with an explicit
 macros. No sanitizer is used. Each run is bounded: `-timeout` 10 s per input, `-rss_limit_mb`
 2048, `-max_len` 8192.
 
+Builds use 4 cargo jobs unless `CARGO_BUILD_JOBS` says otherwise. Cargo links one target per job,
+and each of fuzz/core's 19 links takes about 1.4 GB. With 16 jobs they need more than 12 GB, and the
+nightly build was killed on a runner with many CPUs (#581); with 4 the build fits in 8 GB.
+
 **Guarding against blind runs.**
 - Every run's log must show non-zero inline 8-bit counters and a PC table; otherwise the run is
   recorded as `uninstrumented`, a failure.

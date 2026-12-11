@@ -306,6 +306,26 @@ fn malformed_svcb_off_the_chain() {
     assert_eq!(ans.removed.out_of_bailiwick, 1);
 }
 
+/// fuzz/wire `upstream_answer` found this (corpus
+/// `upstream_answer/crash-3ad6d81bae0eb7ee62bfc8ebaf33af013d534d82`): a DNAME substitution that
+/// would give a name over 255 bytes ends the chain (RFC 6672 §2.2) on both sides; one of exactly
+/// 255 bytes is followed.
+#[test]
+fn dname_substitution_over_255_bytes_ends_the_chain() {
+    let s = sent_for(9, "x.d.example", rtype::A);
+    for (last_label, followed) in [(59, true), (60, false)] {
+        let label = "t".repeat(63);
+        let target = n(&format!("{label}.{label}.{label}.{}", "t".repeat(last_label)));
+        assert_eq!(b"\x01x".len() + target.len(), if followed { 255 } else { 256 });
+        let mut m = Msg::response(9, "x.d.example", rtype::A, 0);
+        m.rr(1, &n("d.example"), rtype::DNAME, 60, &target);
+        let msg = m.build();
+        assert!(judge(&msg, &s), "{last_label}");
+        let ans = check_answer(&msg, &s.sent(), &AnswerLimits::default()).unwrap();
+        assert_eq!(ans.facts.chain.len(), usize::from(followed), "{last_label}");
+    }
+}
+
 /// RFC 9460 §2.4.2: both sides ignore an AliasMode record's SvcParams, so one carrying a 3-byte
 /// `port`, an empty `alpn` id and an `ipv4hint` is accepted with its target and no hints, kept or
 /// in the additional section; in ServiceMode the same parameters are refused.

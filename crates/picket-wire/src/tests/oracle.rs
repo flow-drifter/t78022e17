@@ -229,6 +229,8 @@ pub fn domain_facts(msg: &[u8]) -> Result<DomainFacts, String> {
                 && cur.ends_with(&r.owner)
                 && is_label_boundary(&cur, cur.len() - r.owner.len()))
             .then(|| [&cur[..cur.len() - r.owner.len()], &t[..]].concat())
+            // A substitution over 255 bytes gives no name, which ends the chain (RFC 6672 §2.2).
+            .filter(|n| n.len() <= 255)
         });
         match cname.or(dname) {
             Some(next) if !chain.contains(&next) => chain.push(next),
