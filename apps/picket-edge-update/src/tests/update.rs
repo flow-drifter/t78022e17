@@ -446,6 +446,11 @@ fn invalid_pending_is_handled_once() {
             Box::new(|w: &World| w.pending("1.5.0", Some(&"x".repeat(300)), false)),
         ),
         (
+            // Issue #601: it would be logged as written, forging a line of the root updater.
+            "a request id with a newline",
+            Box::new(|w: &World| w.pending("1.5.0", Some("req-1\npicket-edge-update: forged"), false)),
+        ),
+        (
             "too large",
             Box::new(|w: &World| std::fs::write(w.pending_path(), vec![b' '; 70_000]).unwrap()),
         ),

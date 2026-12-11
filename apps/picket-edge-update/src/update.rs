@@ -1107,6 +1107,13 @@ pub fn parse_pending_bytes(bytes: &[u8]) -> std::result::Result<Pending, String>
     if p.request_id.as_ref().is_some_and(|id| id.len() > REQUEST_ID_MAX) {
         return Err(format!("request_id longer than {REQUEST_ID_MAX} bytes"));
     }
+    // The id is logged as written: a newline in it would forge a log line of the root updater.
+    if p.request_id
+        .as_ref()
+        .is_some_and(|id| id.chars().any(char::is_control))
+    {
+        return Err("request_id holds a control character".into());
+    }
     Ok(p)
 }
 
