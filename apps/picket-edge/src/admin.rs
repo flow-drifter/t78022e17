@@ -222,10 +222,11 @@ pub fn edge_answers(socket: &Path) -> bool {
 }
 
 /// Binds the socket with its mode set before it appears under its name: bound to a temporary
-/// name, chmod/chown'd there, renamed over `edge.sock`, and only then listening. Until `listen`,
-/// a connection to it is refused, never queued, so nobody connects while the file still has the
-/// mode the umask gave it. A stale socket is replaced, but never one another edge still answers
-/// on; anything else at that path (a file, a symlink) is refused.
+/// name, chmod/chown'd there, listening only then, and renamed over `edge.sock` last. Until
+/// `listen`, a connection to it is refused, never queued, so nobody connects while the file still
+/// has the mode the umask gave it; and `edge.sock` never names a socket that isn't listening. A
+/// stale socket is replaced, but never one another edge still answers on; anything else at that
+/// path (a file, a symlink) is refused.
 pub fn bind(path: &Path, service: bool) -> Result<UnixListener> {
     let (dir, name) = fsutil::split(path)?;
     match std::fs::symlink_metadata(path) {
@@ -272,14 +273,14 @@ pub fn bind(path: &Path, service: bool) -> Result<UnixListener> {
                 rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
             )?;
         }
+        let listener = socket.listen(LISTEN_BACKLOG)?;
         rustix::fs::renameat(&dirfd, tmp_name, &dirfd, name)?;
-        Ok(socket.listen(LISTEN_BACKLOG)?)
+        Ok(listener)
     })();
     match result {
         Ok(listener) => Ok(listener),
         Err(e) => {
-            // The temporary name, if the rename didn't happen (a failed listen leaves the socket
-            // under its name for the next start to replace as stale).
+            // The temporary name, if the rename didn't happen.
             #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
             let _ = std::fs::remove_file(&tmp);
             Err(e.context(format!("setting up {}", path.display())))
@@ -452,8 +453,8 @@ mod tests {
         std::os::unix::fs::symlink(&f, &link).unwrap();
         assert!(bind(&link, false).is_err());
         assert_eq!(std::fs::read(&f).unwrap(), b"x");
-        // Issue #601: the mode is the socket's own, not the umask's, and the socket listens only
-        // under its final name, so no temporary name is left behind.
+        // Issue #601: the mode is the socket's own, not the umask's, the socket answers as soon
+        // as it has its final name, and no temporary name is left behind.
         if users::picket_gid().is_none() {
             let svc = d.path().join("svc.sock");
             let _s = bind(&svc, true).unwrap();
