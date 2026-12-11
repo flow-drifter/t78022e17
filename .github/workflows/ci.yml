@@ -169,6 +169,7 @@ jobs:
               - rustfmt.toml
               - scripts/fuzz.sh
               - .github/workflows/ci.yml
+              - .github/workflows/fuzz.yml
               - '!packaging/docker/**'
               - '!**/*.{md,rst,adoc}'
             # The workload harness (tools/workload, its own workspace). Rustup, rustfmt, clippy and
@@ -903,7 +904,8 @@ jobs:
   # Change-triggered fuzzing (#159, decision 0011): the canary proves the coverage flags work;
   # each workspace the change reaches is built instrumented, and each of its targets replays its
   # committed corpus and the nightly one (fuzz.yml), then runs a fixed number of mutations from
-  # seed 1. Workspaces the change doesn't reach are listed as left to the nightly campaign.
+  # seed 1. Workspaces the change doesn't reach are listed as left to the nightly campaign. A PR
+  # that reaches fuzz/core only through the code it builds just compiles it (#595).
   fuzz:
     name: Fuzz workspaces (${{ matrix.group }})
     needs: changes
@@ -974,6 +976,18 @@ jobs:
             printf '%s' "${FUZZ_FILES:-[]}" | jq -r '.[]' > "$list"
           fi
           affected=$(scripts/fuzz.sh affected "$list")
+          # Nearly every Rust change reaches fuzz/core through the code it builds. A PR that reaches
+          # it no other way only compiles it; the push to main and the nightly campaign run it.
+          compile_core=false
+          if [ "$EVENT" = pull_request ] && grep -Fxq core <<< "$affected"; then
+            rest="$RUNNER_TEMP/changed-outside-code.txt"
+            grep -vE '^(apps|crates|providers)/' "$list" > "$rest" || true
+            affected_by_rest=$(scripts/fuzz.sh affected "$rest")
+            if ! grep -Fxq core <<< "$affected_by_rest"; then
+              compile_core=true
+              affected=$(grep -Fxv core <<< "$affected" || true)
+            fi
+          fi
           all=$(scripts/fuzz.sh workspaces)
           selected=()
           skipped=()
@@ -983,6 +997,7 @@ jobs:
               *) group=other ;;
             esac
             [[ $GROUP == all || $GROUP == "$group" ]] || continue
+            if [[ $ws == core && $compile_core == true ]]; then continue; fi
             if grep -Fxq "$ws" <<< "$affected"; then selected+=("$ws"); else skipped+=("$ws"); fi
           done
           # Verify the instrumentation on each runner that will exercise targets.
@@ -996,6 +1011,7 @@ jobs:
           if [[ $GROUP == all && ${#selected[@]} -gt 0 && ${#skipped[@]} -eq 0 ]]; then scope=all; fi
           {
             echo "canary=$canary"
+            echo "compile_core=$compile_core"
             echo "workspaces=${selected[*]}"
             echo "cache_prefix=$CACHE_PREFIX"
             echo "cache_save_key=$CACHE_PREFIX-$scope"
@@ -1004,7 +1020,15 @@ jobs:
             echo "Fuzz workspaces selected for $GROUP: ${selected[*]:-none}"
             echo
             echo "Unaffected workspaces in this group: ${skipped[*]:-none}"
+            if [[ $GROUP == core && $compile_core == true ]]; then
+              echo
+              echo "Compiled but not run: core (main and the nightly campaign run it)"
+            fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Compile fuzz/core without running it
+        if: matrix.group == 'core' && steps.affected.outputs.compile_core == 'true'
+        run: cargo check --manifest-path fuzz/core/Cargo.toml --locked --bins
 
       - name: Restore compiled fuzz dependencies
         id: fuzz-build-cache
