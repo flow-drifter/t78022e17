@@ -24,12 +24,12 @@ struct Reply {
     verdict: String,
 }
 
-/// An `https://` URL with a host and a path right after it, returning the host: the name appended
+/// An `https://` URL with a host and a path right after it: the name appended
 /// to it lands in the path and can't extend or replace the host the API key is sent to
 /// (`https://api.example` followed by `evil.test` would be `https://api.exampleevil.test`).
 /// Whitespace, control characters and `\` are refused, as URL parsers differ on them (one drops
 /// a newline, another refuses it).
-fn check_url(url: &str) -> Result<String, String> {
+fn check_url(url: &str) -> Result<(), String> {
     let bad = || "url must be https:// with a host and a path, such as https://api.example/v1/".to_string();
     if url
         .chars()
@@ -49,7 +49,13 @@ fn check_url(url: &str) -> Result<String, String> {
     if !rest.starts_with('/') {
         return Err(bad());
     }
-    Ok(authority.host().to_ascii_lowercase())
+    Ok(())
+}
+
+/// `s` parsed as the same type as `like`: the configured URL parsed as the request's is, so both
+/// hosts are compared in one canonical form (`[2001:0db8::1]` and `[2001:db8::1]` are one host).
+fn parsed_like<T: std::str::FromStr>(_like: &T, s: &str) -> Option<T> {
+    s.parse().ok()
 }
 
 /// Checks a stored config, its secrets replaced by placeholders: what the host runs on save.
@@ -73,7 +79,7 @@ impl LookupModule for Example {
     async fn lookup(&self, ctx: &LookupCtx, cfg: &Value, name: &str) -> Result<Answer, LookupError> {
         let failed = |e: String| LookupError::Failed(anyhow::anyhow!(e));
         let c: Config = serde_json::from_value(cfg.clone()).map_err(|e| failed(e.to_string()))?;
-        let host = check_url(&c.url).map_err(failed)?;
+        check_url(&c.url).map_err(failed)?;
         let url = format!("{}{name}", c.url)
             .parse()
             .map_err(|_| failed("bad url".into()))?;
@@ -90,7 +96,8 @@ impl LookupModule for Example {
             max_body: 4096,
         };
         // The key goes only to the configured host, whatever the name holds.
-        if req.url.scheme() != "https" || req.url.host_str() != Some(host.as_str()) {
+        let base = parsed_like(&req.url, &c.url).ok_or_else(|| failed("bad url".into()))?;
+        if req.url.scheme() != "https" || req.url.host() != base.host() {
             return Err(failed("the name would change the url's host".into()));
         }
         let resp = ctx.http().send(req).await.map_err(|e| failed(e.to_string()))?;
@@ -198,5 +205,8 @@ mod tests {
         let cfg = serde_json::json!({"url": "https://API.example/v1/", "key": "k"});
         Example.lookup(&ctx, &cfg, "fine.test").await.unwrap();
         assert_eq!(http.sent()[1].url.host_str(), Some("api.example"));
+        let cfg = serde_json::json!({"url": "https://[2001:0db8::1]/v1/", "key": "k"});
+        Example.lookup(&ctx, &cfg, "fine.test").await.unwrap();
+        assert_eq!(http.sent()[2].url.host_str(), Some("[2001:db8::1]"));
     }
 }
