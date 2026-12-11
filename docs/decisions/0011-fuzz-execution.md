@@ -46,13 +46,20 @@ macros. No sanitizer is used. Each run is bounded: `-timeout` 10 s per input, `-
 
 **Change-triggered (`ci.yml`, job `Fuzz workspaces`).**
 - Selection: `fuzz/**`, `crates/**`, `apps/**`, the root `Cargo.toml` (workspace dependencies the
-  path crates inherit), `rust-toolchain.toml`, `rustfmt.toml`, the script and `ci.yml`.
+  path crates inherit), `rust-toolchain.toml`, `rustfmt.toml`, the script, `ci.yml` and
+  `fuzz.yml`.
 - The job takes the changed paths from the router. `scripts/fuzz.sh affected` keeps the
   workspaces whose path dependencies (`cargo metadata`) contain one of them. Global files, and
   scheduled or manual runs, take all workspaces.
 - For each affected workspace it builds the targets instrumented. Each target then replays its
   committed corpus and the nightly corpus (restore only), and runs 5,000 mutations from seed 1,
   capped at 60 s.
+- Exception: a PR that reaches `fuzz/core` only through the code it builds (`apps/`, `crates/`,
+  `providers/`) runs `cargo check --bins` on it instead, so an API change that breaks a target
+  still fails the PR (#595). `picket-core` depends on almost every crate, so most Rust PRs reached
+  its 19 targets. That job took about 8 minutes, was usually the last to finish, and found nothing
+  in 60 PR runs. The cost: a crash the short run would have found shows on `main` just after the
+  merge instead.
 - The step summary lists every target with outcome, runs, coverage and corpus inputs, and names
   the workspaces left to the nightly campaign.
 - `Cargo.lock` alone selects the job only for `scripts/fuzz.sh lockcheck`. It warns, without
@@ -83,12 +90,14 @@ macros. No sanitizer is used. Each run is bounded: `-timeout` 10 s per input, `-
   - add an ordinary unit or integration test in the crate where the bug was.
 - Bare 40-hex names are libFuzzer's generated corpus units, which `.gitignore` keeps out of the
   repository; promoted inputs never use them.
-- From then on every change that reaches the workspace replays the input.
+- From then on every change that reaches the workspace replays the input (for `fuzz/core`, with
+  the exception above).
 
 ## Consequences
 
-- Every implementation change that a target reaches gets an executed fuzz check. Changes it
-  doesn't reach are named in the summary, not silently skipped.
+- Every implementation change that a target reaches gets an executed fuzz check: on the PR, or for
+  most changes to what `fuzz/core` builds, on the push to `main`. Workspaces a change doesn't
+  reach, or only compiles, are named in the summary, not silently skipped.
 - Bundle, helper and update have no committed seeds yet, so their change-triggered runs start
   from the nightly corpus (once one exists) or from nothing. The cached corpus fills that in after
   the first nights.
