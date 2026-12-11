@@ -2,7 +2,7 @@
 # Install checksum-pinned upstream binaries without compiling CI tooling from source.
 set -eu
 
-tool=${1:?usage: install-ci-tool.sh cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|typos|zizmor|shellcheck|actionlint}
+tool=${1:?usage: install-ci-tool.sh cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|typos|zizmor|shellcheck|actionlint|osv-scanner}
 platform="$(uname -s)-$(uname -m)"
 case "$tool:$platform" in
     cargo-deny:Linux-x86_64)
@@ -65,7 +65,13 @@ case "$tool:$platform" in
         checksum=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         url="https://github.com/rhysd/actionlint/releases/download/v$version/actionlint_${version}_linux_amd64.tar.gz"
         ;;
-    cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | typos:* | zizmor:* | shellcheck:* | actionlint:*)
+    osv-scanner:Linux-x86_64)
+        version=2.7.1
+        requested=${OSV_SCANNER_VERSION:-$version}
+        checksum=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        url="https://github.com/google/osv-scanner/releases/download/v$version/osv-scanner_linux_amd64"
+        ;;
+    cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | osv-scanner:*)
         echo "no pinned $tool binary for $platform" >&2
         exit 1
         ;;
@@ -91,7 +97,10 @@ if [ ! -x "$root/bin/$tool" ]; then
         sleep 2
     done
     echo "$checksum  $tmp/archive" | sha256sum --check --strict
-    tar -xf "$tmp/archive" -C "$tmp"
+    case "$url" in
+        *.tar.*) tar -xf "$tmp/archive" -C "$tmp" ;;
+        *) mv "$tmp/archive" "$tmp/$tool" ;;  # the release asset is the binary itself
+    esac
     binary=$(find "$tmp" -type f -name "$tool" -print -quit)
     [ -n "$binary" ] || { echo "archive has no $tool binary" >&2; exit 1; }
     mkdir -p "$root/bin"

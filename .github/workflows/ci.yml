@@ -220,6 +220,14 @@ jobs:
               - '**/Cargo.lock'
               - '**/package.json'
               - '**/package-lock.json'
+              - '**/go.mod'
+              - '**/go.sum'
+              - '**/requirements*.txt'
+              - '**/pyproject.toml'
+              - '**/uv.lock'
+              - osv-scanner.toml
+              - scripts/check-osv.sh
+              - scripts/install-ci-tool.sh
               - '.github/workflows/**'
             workflows:
               - '.github/workflows/**'
@@ -1331,7 +1339,7 @@ jobs:
     name: Review dependency changes
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.deps == 'true'
-    runs-on: ubuntu-slim  # one API-backed action
+    runs-on: ubuntu-slim  # two API-backed checks
     timeout-minutes: 10
     permissions: *cancel-run-permissions
     steps:
@@ -1342,6 +1350,17 @@ jobs:
           fail-on-scopes: runtime, development, unknown
           license-check: false
           comment-summary-in-pr: never
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2  # the merge commit and its first parent, the base branch
+
+      - name: Install OSV-Scanner (pinned prebuilt)
+        run: scripts/install-ci-tool.sh osv-scanner
+
+      - name: OSV advisories and malware reports for the changed lockfiles
+        run: scripts/check-osv.sh HEAD^1
 
       - *cancel-run
 

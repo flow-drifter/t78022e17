@@ -243,7 +243,7 @@ review starts the full set of checks selected by its diff, including affected pa
 | UI | `ui/` | lint, typecheck, build, tests |
 | Browser extension | `browser-extension/` | build, lint, tests, reproducible packages, Chromium and Firefox tests in the Playwright image |
 | Core container smoke test | Docker packaging or its smoke script | installs a small probe package in the image and checks the runtime user, default arguments, writable data directory and exit codes |
-| Review dependency changes | PRs changing manifests, lockfiles or workflows | rejects new high/critical vulnerabilities |
+| Review dependency changes | PRs changing manifests, lockfiles or workflows | rejects new high/critical vulnerabilities, and any OSV advisory or malware report for a lockfile the PR changes (`scripts/check-osv.sh`) |
 | CodeQL (rust, javascript-typescript) | `codeql` workflow: all `main` pushes, weekly, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
 | CodeQL (rust, fuzz workspaces) | `codeql` workflow: all `main` pushes, weekly, or manually on `main` | `security-and-quality` for the harness code in `fuzz/`, under its own category (`.github/codeql/codeql-fuzz-config.yml`) |
 | CI | always | the one check to require: fails if change selection failed or a picked job didn't pass |
@@ -360,10 +360,10 @@ to run outside CI unless `PICKET_PACKAGES_DISPOSABLE=1` says the machine is disp
 
 SonarQube Cloud findings (vulnerabilities, bugs, and code smells) are synced into GitHub Code
 Scanning via `.github/workflows/sonar-sarif.yml`. `.github/workflows/rustsec-advisories.yml`
-checks RustSec advisories daily for the root and every fuzz lockfile and opens an issue (or
-comments on the open one) when one fails. Dependabot checks for version updates weekly, at
-staggered times on Mondays, for Cargo (including fuzz workspaces), npm, Actions and the Docker
-base image, waits 3 days after a release before proposing it, and opens at most two
+checks advisories daily (RustSec for the root and every fuzz lockfile, OSV for every lockfile) and
+opens an issue (or comments on the open one) when one fails. Dependabot checks for version updates weekly, at
+staggered times on Mondays, for Cargo (including the separate workspaces), npm, Actions and the Docker
+base images, waits 3 days after a release before proposing it, and opens at most two
 version-update PRs per ecosystem. Minor/patch and major groups are separate; security updates
 remain alert-driven and skip the schedule and the wait.
 See [CI security](docs/ci-security.md) for coverage and the
