@@ -421,16 +421,16 @@ struct Answer<'a> {
     observed: Observed,
 }
 
-/// How many sources' observations an answer's pass keeps.
+/// How many sources' observations an answer's pass keeps inline.
 const OBSERVED: usize = 8;
 
-/// The owner observations an answer's pass made, by source address. Held inline, so the usual
-/// answer allocates nothing for them; a device with more sources than [`OBSERVED`] has the oldest
-/// observed again when needed, which is as correct, only slower.
+/// The owner observations an answer's pass made, by source address. The first [`OBSERVED`] are
+/// held inline, so the usual answer allocates nothing for them; a device with more sources keeps
+/// the rest in a map.
 #[derive(Default)]
 struct Observed {
-    next: usize,
     slots: [Option<(IpAddr, Option<Mac>, u64)>; OBSERVED],
+    more: HashMap<IpAddr, (Option<Mac>, u64)>,
 }
 
 impl Observed {
@@ -439,12 +439,17 @@ impl Observed {
         if let Some((_, mac, at)) = self.slots.iter().flatten().find(|(ip, ..)| *ip == src) {
             return (*mac, *at);
         }
-        let (mac, at) = observe();
-        if let Some(slot) = self.slots.get_mut(self.next % OBSERVED) {
-            *slot = Some((src, mac, at));
+        if let Some(seen) = self.more.get(&src) {
+            return *seen;
         }
-        self.next = self.next.wrapping_add(1);
-        (mac, at)
+        let seen = observe();
+        match self.slots.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => *slot = Some((src, seen.0, seen.1)),
+            None => {
+                self.more.insert(src, seen);
+            }
+        }
+        seen
     }
 }
 
@@ -6625,16 +6630,28 @@ mod tests {
     /// Issue #601: every key of an answer from one source reads one owner observation, so an
     /// answer with many addresses (an HTTPS record's hints) visits the source's flights once in
     /// its pass over them, not once per address. (Each ack still observes once, by design: it
-    /// must see the owner as it is when the ack lands.)
+    /// must see the owner as it is when the ack lands.) A device with more sources than are kept
+    /// inline gets one observation per source too.
     #[tokio::test]
     async fn an_answer_observes_each_source_once_per_pass() {
+        for sources in [1u8, 12] {
+            observes_each_source_once(sources).await;
+        }
+    }
+
+    async fn observes_each_source_once(sources: u8) {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
         ready(&c).await;
         let mac = [0x02, 0, 0, 0, 0, 2];
         let ip: IpAddr = "192.168.1.50".parse().unwrap();
-        c.neighbours.replace(&[(ip, mac)]);
-        c.neighbour_event(NeighbourEvent::Gained { mac, ip });
+        let own: Vec<(IpAddr, Mac)> = (0..sources)
+            .map(|i| (IpAddr::from([192, 168, 1, 50 + i]), mac))
+            .collect();
+        c.neighbours.replace(&own);
+        for &(ip, mac) in &own {
+            c.neighbour_event(NeighbourEvent::Gained { mac, ip });
+        }
         // Acks held, so only the pass's observations count.
         let pause = Arc::new(Notify::new());
         f.st().pause_ensure = Some(Arc::clone(&pause));
@@ -6663,7 +6680,11 @@ mod tests {
         let last = pkey("192.168.1.50", "100.100.100.255");
         assert!(until(Duration::from_secs(5), || c.inflight().contains_key(&last)).await);
         let made = c.sightings.load(std::sync::atomic::Ordering::SeqCst) - before;
-        assert_eq!(made, 1, "one observation for the pass, not one per address");
+        assert_eq!(
+            made,
+            u64::from(sources),
+            "one observation per source for the pass, not one per address"
+        );
         pause.notify_one();
         answer.await.unwrap();
         assert!(dns_granted(&c, &pkey("192.168.1.50", "100.100.100.7"), &mac));
