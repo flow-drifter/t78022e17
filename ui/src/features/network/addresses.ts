@@ -73,6 +73,16 @@ export function joinBind(ip: string, port: string | number): string {
   return ip.includes(":") ? `[${ip}]:${port}` : `${ip}:${port}`;
 }
 
+/**
+ * What to add after `bound`, the bind of the listener core says is in the way of `bind`, as core
+ * words it: how the two relate, or nothing when they are the same text.
+ */
+export function clashNote(bound: string, bind: string): string {
+  if (bound === bind) return "";
+  const ip = (b: string) => canonicalIp(splitBind(b)?.ip ?? "");
+  return ip(bound) === ip(bind) ? ` (the same address as ${bind})` : ` (which overlaps ${bind})`;
+}
+
 /** A DNS name as core checks one: labels of letters, digits and hyphens, at most 253 characters. */
 export function isDnsName(name: string): boolean {
   const n = name.replace(/\.$/, "");

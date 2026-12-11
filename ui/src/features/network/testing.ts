@@ -80,8 +80,8 @@ function absentFrom(inv: Inventory, bind: string, interfaces: string[]): { code:
  * Core's check of a listener draft on one edge (edges/interfaces.rs `check_listener`), from the
  * edge's status as a test holds it: the bind against the hello's `allowed_binds`, and, only with
  * a current inventory (`interfaces.state: "ok"`), the names and the address against it. A report
- * that is cut short proves nothing missing. `taken`: the id of another listener that has the
- * address on the edge (`bindConflict`).
+ * that is cut short proves nothing missing. `taken`: the id of another listener whose
+ * address overlaps it on the edge (`bindConflict`).
  */
 export function listenerFit(draft: { bind?: string; interfaces?: string[] }, status: Rec | undefined, taken?: string) {
   const hello = status?.hello as { allowed_binds?: string[] } | null | undefined;

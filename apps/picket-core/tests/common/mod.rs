@@ -48,6 +48,19 @@ pub fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_picket-core"))
 }
 
+/// Two different addresses listeners may bind, as text before `:port`, and whether one edge can't
+/// open both on one port.
+pub const BIND_PAIRS: [(&str, &str, bool); 8] = [
+    ("0.0.0.0", "192.168.1.1", true),
+    ("[::]", "192.168.1.1", true),
+    ("[::]", "0.0.0.0", true),
+    ("[::]", "[fd00::1]", true),
+    ("0.0.0.0", "[::ffff:192.168.1.1]", true),
+    ("[::ffff:0.0.0.0]", "192.168.1.1", true),
+    ("0.0.0.0", "[fd00::1]", false),
+    ("192.168.1.1", "192.168.1.2", false),
+];
+
 /// A port nothing listens on right now (only for "nothing listening there" checks and `init`'s
 /// stored settings: cores in tests bind port 0 and report what they got, so tests never race for
 /// a port).

@@ -3,7 +3,7 @@ import type { components } from "@/api/schema";
 import type { EdgeStatusView, EdgeView, ListenerDef, ListenerEdgeFit } from "@/api/types";
 import { formatRelative } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
-import { canonicalIp, isWildcardOrLoopback, splitBind } from "@/features/network/addresses";
+import { canonicalIp, clashNote, isWildcardOrLoopback, splitBind } from "@/features/network/addresses";
 import { hasInventory, inventoryOf } from "@/features/network/inventory";
 
 // Journey 8 (DESIGN §9): whether a listener can work on each edge it is assigned to. Two moments:
@@ -90,14 +90,13 @@ export function whyNotKnown(fit: Pick<ListenerFit, "inventory" | "state">, onlin
 /** The problems core found with a draft on an edge; none while it has not answered. */
 const problemsOf = (core: CoreFit) => (core.state === "read" ? core.fit.problems : []);
 
-/** The other listener core says already has the draft's address; `listeners` (the saved ones) only names it. */
+/** The other listener core says has an address that overlaps the draft's; `listeners` (the saved ones) only names it. */
 function clashLine(draft: ListenerDraft, core: CoreFit, listeners: ListenerDef[]): CheckLine | null {
   const clash = problemsOf(core).find((p) => p.code === "bind_conflict");
   if (!clash) return null;
   const other = listeners.find((l) => l.id === clash.detail);
   const bound = other?.bind ?? draft.bind;
-  const same = bound === draft.bind ? "" : ` (the same address as ${draft.bind})`;
-  return { code: "bind_conflict", tone: "problem", text: `The listener ${other?.name || clash.detail} already uses ${bound}${same} on this edge. Core refuses two listeners on one address and port of an edge.` };
+  return { code: "bind_conflict", tone: "problem", text: `The listener ${other?.name || clash.detail} already uses ${bound}${clashNote(bound, draft.bind)} on this edge. Core refuses two listeners on one edge whose addresses overlap on the same port.` };
 }
 
 /** Whether the edge's own configuration permits the draft's address, and the addresses it permits when it does not. */
@@ -131,7 +130,7 @@ function missingLines(draft: ListenerDraft, core: CoreFit, opens: boolean): Chec
     // The names apply on every edge the listener is on: an edge that has some of them still
     // serves those, so one without the rest is partly covered, not broken.
     // Only while nothing else stops it opening: a refused bind, a missing address or another
-    // listener on the same address leaves no other network to serve.
+    // listener on an overlapping address leaves no other network to serve.
     const partly = absent.length < draft.interfaces.length && opens && gone.length === 0;
     const text = "It reports no interface named " + absent.join(", ") + ", so the listener would accept nothing from " + (absent.length === 1 ? "it" : "them");
     lines.push({ code: "interface_missing", tone: partly ? "partial" : "problem", text: text + (partly ? " on this edge, only from the other networks chosen." : ".") });

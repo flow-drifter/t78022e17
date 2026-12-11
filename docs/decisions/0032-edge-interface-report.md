@@ -70,8 +70,10 @@ what it concerns:
   loopback bind needs no address. A report that was cut short (`truncated`) proves nothing
   missing: what isn't in it may be among what was left out, so it gives `unknown`, not a
   problem.
-- `bind_conflict`: another listener saved on the edge already binds the draft's address and port,
-  in any spelling (an IPv4-mapped address is its IPv4 address); `detail` is that listener's id.
+- `bind_conflict`: another listener saved on the edge already binds the draft's port on an
+  overlapping address, so the edge couldn't open both; `detail` is that listener's id. The same
+  address overlaps in any spelling (an IPv4-mapped address is its IPv4 address), `[::]` overlaps
+  every address (the edge opens it dual-stack) and `0.0.0.0` every IPv4 address.
   The listener with the draft's own `id` doesn't count, so an edit doesn't clash with itself. A
   save is refused for the same clash. Only the comparison is canonical: a bind is kept and sent as
   written, because `allowed_binds` is matched as text.

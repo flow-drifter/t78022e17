@@ -239,8 +239,10 @@ pub enum ProblemCode {
     InterfaceMissing,
     /// The listener binds a specific address the edge doesn't hold: it can't bind.
     AddressMissing,
-    /// Another listener already binds the same address and port on the edge, in any spelling:
-    /// saving this one is refused. Only in a draft's check (`POST /listener-checks`).
+    /// Another listener on the edge already binds the same port on an overlapping address: the
+    /// same one in any spelling, or either is a wildcard that covers the other (`::` covers every
+    /// address, `0.0.0.0` every IPv4 one). Saving this one is refused. Only in a draft's check
+    /// (`POST /listener-checks`).
     BindConflict,
 }
 
