@@ -3690,6 +3690,59 @@ async fn wildcard_listeners_need_interfaces() {
     env.shutdown().await;
 }
 
+/// Issue #601: a listener's `interfaces` admit each query, not only the connection. Once the
+/// interface a TCP connection arrived on is removed from the list, the connection's next query
+/// isn't served and the connection ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_an_interface_ends_its_open_stream_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0", "interfaces": ["lo"]},
+    ]);
+    let env = start(cfg.clone(), |_| {}).await;
+    let edge = Arc::clone(env.edge());
+    let mut s = tokio::net::TcpStream::connect(env.dns()).await.unwrap();
+    let ask = |name: &str| {
+        let q = Q::new(name, 1).bytes();
+        let mut f = u16::try_from(q.len()).unwrap().to_be_bytes().to_vec();
+        f.extend_from_slice(&q);
+        f
+    };
+    s.write_all(&ask("x.example")).await.unwrap();
+    let mut len = [0u8; 2];
+    tokio::time::timeout(T, s.read_exact(&mut len))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut reply = vec![0u8; usize::from(u16::from_be_bytes(len))];
+    s.read_exact(&mut reply).await.unwrap();
+    assert_eq!(parse(&reply).rcode, 0, "served while `lo` is listed");
+
+    cfg["listeners"][0]["interfaces"] = json!(["no-such-if0"]);
+    env.set_config(&cfg).await;
+    assert!(
+        wait_until(T, || {
+            edge.dns
+                .listeners
+                .status()
+                .iter()
+                .any(|l| l.id == "lan-dns" && l.interfaces == ["no-such-if0"])
+        })
+        .await
+    );
+    s.write_all(&ask("y.example")).await.unwrap();
+    // Closed at once (well inside the 10 s idle timeout) and with no reply.
+    let mut b = [0u8; 1];
+    let r = tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await;
+    assert!(
+        matches!(r, Ok(Ok(0)) | Ok(Err(_))),
+        "the connection ends without serving the query: {r:?}"
+    );
+    env.shutdown().await;
+}
+
 /// D8 (edge.md §6, §8, §13): after an upstream's endpoint or a group's membership changes,
 /// neither cached answers nor in-flight work from the old servers are reused: the group's
 /// generation is part of the cache and coalescing keys. An unchanged group keeps its entries.
