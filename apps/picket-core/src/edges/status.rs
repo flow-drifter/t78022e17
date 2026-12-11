@@ -213,16 +213,13 @@ fn condition_steps(
                     .filter(|l| {
                         l.interfaces.is_empty() || r.interfaces.iter().all(|i| l.interfaces.contains(i))
                     })
-                    .find_map(|l| l.bind.parse::<SocketAddr>().ok())
+                    .find_map(|l| l.bind_addr())
             });
             let port = bind
                 .map(|a| a.port().to_string())
                 .unwrap_or_else(|| "the dns listener's port".into());
             // A listener on a specific address is reached only through that address.
-            let target = match bind
-                .map(|a| a.ip().to_canonical())
-                .filter(|ip| !picket_api::is_unspecified(*ip))
-            {
+            let target = match bind.map(|a| a.ip()).filter(|ip| !picket_api::is_unspecified(*ip)) {
                 Some(ip) if ip.is_ipv6() != (family == "ipv6") => {
                     return Some(format!(
                         "The dns listener the redirected networks ({nets}) use is bound to {ip} only, so \
