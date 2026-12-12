@@ -294,6 +294,13 @@ async fn a_write_is_checked_against_the_feed_it_is_stored_into() {
             json!({"id": id, "name": "Old", "provider": "manual", "format": "plain"}),
         )
         .await;
+        // The config watcher reloads the runtime after the creation's commit: let it finish, or it
+        // could load the edit below.
+        let generation = *c.state.config.subscribe().borrow();
+        wait_until("the creation's reload", || async {
+            c.state.feeds.config_seen().get() >= generation
+        })
+        .await;
         c.state
             .db
             .write(move |db| {
