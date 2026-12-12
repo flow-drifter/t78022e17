@@ -178,14 +178,16 @@ test("dense tables fit on either side of the sidebar breakpoint and expose their
     const table = page.locator("main table").first();
     assert.ok(await table.evaluate(el => {
       const parent = el.parentElement.getBoundingClientRect();
-      return el.getBoundingClientRect().right <= parent.right && document.documentElement.scrollWidth === innerWidth;
+      return el.getBoundingClientRect().right <= parent.right && document.documentElement.scrollWidth === document.documentElement.offsetWidth;
     }), route + " at " + width);
   }
   await page.close();
 });
 
+// Emulate mobile overlay scrollbars for phone width checks. Hiding desktop
+// scrollbars in headless Chromium still reserves a classic scrollbar gutter.
 test("the profile selector, its popup and row actions stay within a phone viewport", async () => {
-  const page = await browser.newPage({ baseURL, viewport: { width: 320, height: 720 } });
+  const page = await browser.newPage({ baseURL, isMobile: true, viewport: { width: 320, height: 720 } });
   await open(page, "/new/client");
   const select = page.getByRole("combobox", { name: "Profile", exact: true });
   const trigger = await select.boundingBox();
@@ -229,7 +231,7 @@ test("the profile selector, its popup and row actions stay within a phone viewpo
 });
 
 test("presets, a group's preset members and the new-group dialog fit a phone viewport (#12)", async () => {
-  const page = await browser.newPage({ baseURL, viewport: { width: 400, height: 800 } });
+  const page = await browser.newPage({ baseURL, isMobile: true, viewport: { width: 400, height: 800 } });
   const fits = async what => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 400, what);
   for (const tab of ["groups", "upstreams", "lookup", "feeds"]) {
     await open(page, `/presets?tab=${tab}`);
@@ -283,7 +285,7 @@ test("the secret picker is a dialog on a desktop and a full-height sheet at phon
   assert.ok(box.width <= 520 && box.x > 300 && box.y > 0, "a centred dialog on a desktop");
   assert.ok(await dialog.getByRole("textbox", { name: "Search secrets" }).evaluate(el => el === document.activeElement), "the search box has the focus");
   await page.close();
-  page = await browser.newPage({ baseURL, viewport: { width: 400, height: 800 } });
+  page = await browser.newPage({ baseURL, isMobile: true, viewport: { width: 400, height: 800 } });
   await open(page, "/feed-providers/hagezi?tab=settings");
   await page.getByRole("button", { name: "Change the secret for Token" }).click();
   dialog = page.getByRole("dialog", { name: "Choose a secret" });
@@ -527,7 +529,7 @@ test("linked Settings tabs stay visible and the resolver choice labels both its 
 });
 
 test("phone actions, badges and provider timestamps stay in their own table cells", async () => {
-  const page = await browser.newPage({ baseURL, hasTouch: true });
+  const page = await browser.newPage({ baseURL, isMobile: true, hasTouch: true });
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
     for (const [path, name, selector] of [
@@ -674,8 +676,10 @@ test("scrollbar changes and overlays preserve the background on long and short p
   await toggleOverlay(page, page.getByRole("button", { name: "New proxy" }), dialog, () =>
     toggleOverlay(page, dialog.getByRole("combobox", { name: "Protocol" }), page.getByRole("listbox")));
 
-  await page.setViewportSize({ width: 400, height: 800 });
+  await page.setViewportSize({ width: 320, height: 800 });
   await open(page, "/new/lookup-provider");
   await category.waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth === document.documentElement.offsetWidth),
+    "the narrow header fits beside a classic scrollbar");
   await toggleOverlay(page, page.getByRole("button", { name: "Open navigation" }), page.getByRole("dialog"));
 });
