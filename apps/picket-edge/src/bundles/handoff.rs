@@ -56,6 +56,10 @@ impl BundleManager {
     pub(crate) fn set_trial(&self, active: bool) {
         self.trial.store(active, Relaxed);
     }
+
+    pub(crate) fn in_trial(&self) -> bool {
+        self.trial.load(Relaxed)
+    }
 }
 
 /// Use full object IDs. The query log's short IDs are for display only.

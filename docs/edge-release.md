@@ -108,9 +108,12 @@ grants access to the admin socket.
 ## Offline startup during a switch
 
 While the rollback snapshot exists, the target loads its stored config and
-filters before binding DNS. It must reproduce the fingerprint using the
-objects it actually loaded. A mismatch leaves DNS closed and the updater
-rolls back locally. Ordinary starts retain the existing degraded startup rules.
+filters before binding DNS. With a stored policy it waits for the first SSD
+check within the updater's readiness window. The bundle follower cannot
+supply missing files during this check. The target must reproduce the
+fingerprint using the objects it actually loaded. A mismatch leaves DNS
+closed and the updater rolls back locally. Ordinary starts retain the
+existing degraded startup rules.
 
 Once a listener binds, the candidate writes its version and the run ID to
 `data_dir/.update-ready.json`. An edge awaiting its first policy can instead

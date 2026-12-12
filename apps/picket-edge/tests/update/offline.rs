@@ -57,13 +57,17 @@ impl Activator for MissingBundle {
 }
 
 async fn restart(d: &Dirs, missing: Option<&'static str>) -> Running {
+    restart_with(d, missing, tuning(d)).await
+}
+
+async fn restart_with(d: &Dirs, missing: Option<&'static str>, settings: Tuning) -> Running {
     service::start(
         Options {
             config: Some(d.config.clone()),
             data_dir: Some(d.data.clone()),
             runtime_dir: d.run.clone(),
         },
-        tuning(d),
+        settings,
         |hooks| {
             if let Some(name) = missing {
                 hooks.set_activator(Box::new(MissingBundle(name)));
@@ -72,6 +76,64 @@ async fn restart(d: &Dirs, missing: Option<&'static str>) -> Running {
     )
     .await
     .unwrap()
+}
+
+async fn offline_handoff(d: &Dirs, up: &FakeUpstream) -> [u8; 32] {
+    let core = MockCore::start().await;
+    let source = serving(d, &core, up, false).await;
+    answers(&source).await;
+    let handoff = picket_edge::release::update_command(&source.edge, true)
+        .await
+        .unwrap();
+    assert_eq!(handoff["handed_off"], true);
+    let policy = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
+    drop(core);
+    answers(&source).await;
+    source.shutdown().await;
+    policy
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trial_waits_for_a_slow_ssd_before_loading_its_only_copy_of_the_filters() {
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let policy = offline_handoff(&d, &up).await;
+
+    // Keep the same store, accessible only after the drive passes its first check.
+    let ssd = d.data.with_file_name("ssd");
+    fs::create_dir_all(&ssd).unwrap();
+    fs::rename(d.data.join("bundles"), ssd.join("bundles")).unwrap();
+    let mut config: Value = serde_json::from_slice(&fs::read(&d.config).unwrap()).unwrap();
+    config["ssd_dir"] = json!(ssd);
+    fs::write(&d.config, config.to_string()).unwrap();
+    trial(&d, policy);
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = std::sync::Mutex::new(blocked);
+    let mut settings = tuning(&d);
+    settings.storage.ssd_check = Some(Arc::new(move || {
+        assert_eq!(
+            blocked.lock().unwrap().recv_timeout(T),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        Ok(())
+    }));
+    let startup = restart_with(&d, None, settings);
+    tokio::pin!(startup);
+    // Hold the check past the two-second deadline for an ordinary boot.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2500), &mut startup)
+            .await
+            .is_err()
+    );
+    assert!(!d.data.join(READY_FILE).exists());
+    drop(release);
+    let candidate = tokio::time::timeout(T, startup).await.unwrap();
+    assert!(candidate.edge.storage.ssd_passing());
+    answers(&candidate).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    assert!(up.seen().iter().all(|q| !q.msg.qname.starts_with("blocked.")));
+    candidate.shutdown().await;
 }
 
 async fn answers(r: &Running) {
@@ -148,17 +210,7 @@ async fn offline_switch_preserves_allow_and_block_filters_through_rollback() {
     let up =
         FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
     let d = dirs();
-    let core = MockCore::start().await;
-    let source = serving(&d, &core, &up, false).await;
-    answers(&source).await;
-    let handoff = picket_edge::release::update_command(&source.edge, true)
-        .await
-        .unwrap();
-    assert_eq!(handoff["handed_off"], true);
-    let policy = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
-    drop(core);
-    answers(&source).await;
-    source.shutdown().await;
+    let policy = offline_handoff(&d, &up).await;
     let state = d.data.join("state.json");
     let record = d.data.join("bundles/active.json");
     for missing in ["a", "b"] {

@@ -188,7 +188,7 @@ fn place_of(edge: &Edge, p: &Path) -> Place {
 
 /// Deletes a file, keeping the disk-use count.
 pub fn remove(edge: &Edge, path: &Path) {
-    if edge.bundles.trial.load(std::sync::atomic::Ordering::Relaxed) {
+    if edge.bundles.in_trial() {
         return;
     }
     if let Ok(m) = std::fs::symlink_metadata(path)

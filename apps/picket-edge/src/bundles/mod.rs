@@ -1867,7 +1867,7 @@ impl BundleManager {
     }
 
     fn persist(&self, edge: &Edge) {
-        if self.trial.load(Relaxed) {
+        if self.in_trial() {
             return;
         }
         let Some(dir) = store::hot_write_root(edge) else {
@@ -6883,7 +6883,7 @@ impl BundleManager {
     /// active cold part (a union's retained version's included) or verdict set still reads
     /// (edge.md §2), a replaced or dropped set's while a snapshot holds it (#153 §3.6).
     async fn gc(&self, edge: &Edge) {
-        if self.trial.load(Relaxed) {
+        if self.in_trial() {
             return;
         }
         // It may delete a file a later head names again: placed files are checked again.
