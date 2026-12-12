@@ -215,6 +215,32 @@ fn an_unwritten_result_fails_the_service_and_keeps_the_request() {
     assert_eq!(w.current().as_deref(), Some("1.5.0"));
 }
 
+#[test]
+fn a_failed_edge_restart_retries_rollback_even_without_a_pending_request() {
+    let w = World::new(Platform::Unifi);
+    w.install("1.4.0", false).unwrap();
+    w.release("1.5.0", None);
+    w.pending("1.5.0", Some("req"), false);
+    w.sys.fail("systemctl restart picket-edge.service", 5); // switch, then four rollback attempts
+    let args = ["--platform", "unifi", "--data-dir", "/data/picket/var"];
+    w.sys.set_active(UPDATE_SERVICE, "activating");
+    assert_eq!(run(&w, None, &args).0, 1);
+    assert!(w.snapshot_exists());
+    assert!(!w.pending_path().exists());
+    let failed = w.result().unwrap();
+    assert_eq!(failed.stage.as_deref(), Some(crate::api::stage::ROLLBACK));
+
+    // Restart=on-failure runs the updater again, without another offer.
+    w.sys.clear_calls();
+    assert_eq!(run(&w, None, &args).0, 0);
+    assert!(!w.snapshot_exists());
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    assert_eq!(w.result(), Some(failed));
+    let calls = w.sys.calls();
+    assert!(calls.iter().any(|c| c == "systemctl restart picket-edge.service"));
+    assert!(!calls.iter().any(|c| c.starts_with("units ")));
+}
+
 /// An unreadable UniFi marker must fail platform detection instead of silently selecting the
 /// Debian install layout; an explicit `--platform` still works.
 #[test]

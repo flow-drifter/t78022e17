@@ -24,7 +24,6 @@ fn trial(d: &Dirs, policy: [u8; 32]) {
     }
     let handoff = Handoff {
         version: picket_api::release_version().to_owned(),
-        manifest: "1".repeat(64),
         result_id: RUN.into(),
         policy,
     };
@@ -203,6 +202,71 @@ async fn memory_only_filters_defer_the_switch_and_keep_serving() {
     assert!(!d.data.join("complete").exists());
     answers(&source).await;
     source.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_trial_cannot_reuse_its_first_readiness_report() {
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let policy = offline_handoff(&d, &up).await;
+    trial(&d, policy);
+    let first = restart(&d, None).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    first.shutdown().await;
+
+    // No updater result yet. The same attempt starts again without one required filter.
+    let second = restart(&d, Some("b")).await;
+    assert!(second.edge.dns.listeners.local_addrs("lan").is_empty());
+    assert!(!d.data.join(READY_FILE).exists());
+    second.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_load_finds_shared_rich_data_in_a_later_bundle() {
+    use picket_bundle::head::{Head, RICH};
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let source = serving(&d, &core, &up, false).await;
+    let root = d.data.join("bundles");
+    let rich = |name: &str| {
+        let id = source.edge.active().bundles.bundles[name].head().to_owned();
+        let bytes = fs::read(root.join(name).join("heads").join(format!("{id}.json"))).unwrap();
+        Head::from_bytes(&bytes)
+            .unwrap()
+            .segment(RICH)
+            .unwrap()
+            .to_owned()
+    };
+    let id = rich("a");
+    assert_eq!(id, rich("b"));
+    // Equivalent to activating b first and later adding a from the shared memory cache.
+    let first = root.join("a/blobs").join(&id);
+    let later = root.join("b/blobs").join(&id);
+    if first.exists() {
+        fs::rename(first, &later).unwrap();
+    }
+    assert!(later.exists());
+    let handoff = picket_edge::release::update_command(&source.edge, true)
+        .await
+        .unwrap();
+    assert_eq!(handoff["handed_off"], true);
+    let policy = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
+    drop(core);
+    source.shutdown().await;
+    trial(&d, policy);
+    let candidate = restart(&d, None).await;
+    assert_eq!(candidate.edge.active().bundles.bundles.len(), 2);
+    answers(&candidate).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    candidate.shutdown().await;
+
+    fs::remove_dir(d.data.join(NAME)).unwrap();
+    let previous = restart(&d, None).await;
+    answers(&previous).await;
+    previous.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

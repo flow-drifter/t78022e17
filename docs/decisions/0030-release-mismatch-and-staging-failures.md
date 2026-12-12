@@ -83,9 +83,10 @@ directory and storing the source's offline policy fingerprint. This happens
 before generating units or restarting. The edge records the request
 on acknowledgement or on a terminal updater result. A restart during download
 leaves the request eligible for another attempt. If activation is interrupted
-after handoff, the updater can finish the pending request from verified local
-files and the matching handoff receipt even when the edge has already acknowledged it. If recovery cannot clean
-up the old snapshot, the updater keeps the request pending and stops before
+after handoff, socket closure lets the serving edge change policy. The updater
+rechecks the local files and needs fresh approval from the serving edge before
+switching. Without a sender it reports a retryable staging failure. If recovery
+cannot clean up the old snapshot, the updater keeps the request pending and stops before
 another switch. Systemd waits 15 seconds before restarting a failed updater,
 longer than the service's 10-second start limit interval.
 
@@ -121,7 +122,10 @@ the same release again.
 A candidate must load the policy that was working at handoff before binding DNS.
 Only a source without an active or stored policy can authorize readiness without
 a DNS listener. The updater accepts a report only for the target version and its
-current run ID. The candidate waits for recorded success before replacing stored
-state or reclaiming policy files. If the updater cannot record success, it keeps
-the snapshot and request for interrupted-run recovery. The [release protocol](../edge-release.md)
+current run ID. Each candidate start clears the previous readiness report before
+loading the policy. The candidate waits for recorded success before replacing
+stored state or reclaiming policy files. If the updater cannot record success,
+it keeps the snapshot and request for interrupted-run recovery. If rollback
+cannot restore the link or restart the edge, systemd retries the updater from
+the saved snapshot even after the request ends. The [release protocol](../edge-release.md)
 describes the checks and the two socket acknowledgements.

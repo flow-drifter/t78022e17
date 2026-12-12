@@ -1173,18 +1173,30 @@ mod interrupted {
     }
 
     #[test]
-    fn cut_off_after_the_switch() {
+    fn cut_off_after_the_switch_needs_fresh_policy_but_no_more_payloads() {
+        use std::os::unix::fs::MetadataExt;
         let w = installed();
         w.release("1.5.0", None);
-        w.pending("1.5.0", None, false);
+        w.pending("1.5.0", Some("req"), false);
         w.update_crashing("switched", 1);
-        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        let path = w.real("/data/picket/bin/1.5.0/picket-edge");
+        let original = std::fs::File::open(&path).unwrap();
         w.sys.clear_calls();
-        w.sys.st.borrow_mut().payloads.clear();
-        w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
-        failed(&w, stage::READINESS);
+        let mut files = std::mem::take(&mut w.sys.st.borrow_mut().payloads);
+        // The source was free to activate another policy while the updater was down.
+        failed(&w, stage::STAGE);
         assert_eq!(w.current().as_deref(), Some("1.4.0"));
-        assert_eq!(w.version_dirs(), ["1.4.0"]);
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
+        assert!(w.exists("/data/picket/bin/.incoming"));
+
+        // The next sender can approve the policy but cannot provide any binaries.
+        for file in files.values_mut().next().unwrap() {
+            file.clear();
+        }
+        w.sys.st.borrow_mut().payloads = files;
+        w.pending("1.5.0", Some("req"), false);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+        assert_eq!(original.metadata().unwrap().ino(), path.metadata().unwrap().ino());
     }
 
     #[test]
@@ -1196,19 +1208,13 @@ mod interrupted {
         assert!(w.exists("/data/picket/bin/.units-prev.tmp"));
         assert!(!w.snapshot_exists());
         w.sys.clear_calls();
-        // The edge has retired the request and will not start another transfer.
         w.sys.st.borrow_mut().payloads.clear();
-        let r = result(w.update());
-        assert_eq!(r.outcome, Outcome::Ok);
+        let r = failed(&w, stage::STAGE);
         assert_eq!(r.request_id.as_deref(), Some("req"));
-        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
         assert!(!w.exists("/data/picket/bin/.units-prev.tmp"));
-        let calls = w.sys.calls();
-        let units = calls.iter().position(|c| c.starts_with("units 1.5.0")).unwrap();
-        assert!(
-            mutating(&calls[..units]).is_empty(),
-            "nothing to roll back: {calls:?}"
-        );
+        assert!(mutating(&w.sys.calls()).is_empty());
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
     }
 
     #[test]
@@ -1245,7 +1251,9 @@ mod interrupted {
         w.release("1.5.0", None);
         w.pending("1.5.0", Some("req"), false);
         w.update_crashing("switched", 1);
-        w.sys.st.borrow_mut().payloads.clear();
+        for file in w.sys.st.borrow_mut().payloads.values_mut().next().unwrap() {
+            file.clear();
+        }
         w.sys
             .st
             .borrow_mut()
@@ -1282,7 +1290,9 @@ mod interrupted {
         w.pending("1.5.0", Some("req"), false);
         w.update_crashing("snapshot-before-rename", 1);
         w.sys.clear_calls();
-        w.sys.st.borrow_mut().payloads.clear();
+        for file in w.sys.st.borrow_mut().payloads.values_mut().next().unwrap() {
+            file.clear();
+        }
         std::fs::remove_file(w.real("/data/picket/bin/1.5.0/picket-edge-helper")).unwrap();
         failed(&w, stage::STAGE);
         assert_eq!(w.current().as_deref(), Some("1.4.0"));
@@ -1463,7 +1473,12 @@ fn a_slow_failing_run_is_not_cut_short_by_systemd() {
     w.release("1.5.0", None);
     w.pending("1.5.0", None, false);
     let start = w.sys.st.borrow().clock;
-    failed(&w, stage::ROLLBACK);
+    let RunEnd::RestorePending(r) = w.update() else {
+        panic!("systemd must retry the failed edge restart");
+    };
+    assert_eq!(r.stage.as_deref(), Some(stage::ROLLBACK));
+    assert_eq!(w.result(), Some(r));
+    assert!(!w.pending_path().exists());
     let took = w.sys.st.borrow().clock - start;
     assert!(took > std::time::Duration::from_secs(30 * 60), "{took:?}");
     let unit = w.unit_text(UPDATE_SERVICE).unwrap();

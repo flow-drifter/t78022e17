@@ -1275,6 +1275,18 @@ impl BundleManager {
         }
     }
 
+    /// A cache hit during activation can leave the only copy of rich.json
+    /// under a different bundle. Search the same recorded paths at handoff
+    /// and cold start, without holding the record lock during disk reads.
+    fn rich_paths<'a>(&self, roots: &'a [PathBuf], id: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+        let scopes: Vec<_> = self.lock_record().heads.keys().cloned().collect();
+        scopes.into_iter().flat_map(move |scope| {
+            roots
+                .iter()
+                .map(move |root| store::blob_path(root, store::Tree::Hot, &scope, id))
+        })
+    }
+
     pub(crate) fn cached_rich(&self, id: &str) -> Option<Arc<RichSegment>> {
         self.rich
             .lock()

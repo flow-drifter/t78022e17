@@ -370,7 +370,22 @@ impl Loader<'_> {
         if let Some(r) = self.mgr.cached_rich(&id) {
             return Ok(r);
         }
-        let bytes = self.hot_blob(&id, self.cap(self.caps.file)).await?;
+        let max = self.cap(self.caps.file);
+        let bytes = match self.hot_blob(&id, max).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let bundles = Arc::clone(&self.edge.bundles);
+                let roots = store::hot_read_roots(self.edge);
+                let digest = id.clone();
+                blocking(move || {
+                    bundles
+                        .rich_paths(&roots, &digest)
+                        .find_map(|path| store::read_verified(store::Local::Path(path), &digest, max).ok())
+                })
+                .await?
+                .ok_or(e)?
+            }
+        };
         let held = self.hold(u64::try_from(bytes.len()).unwrap_or(u64::MAX), "rich.json")?;
         let (id2, a, entities) = (id.clone(), self.allowance.clone(), self.mgr.entity_cache());
         let r = blocking(move || load_rich_within_cached(&id2, &bytes, &a, Some(&entities)))

@@ -58,6 +58,8 @@ pub enum RunEnd {
     /// A result was due but couldn't be written, even after retries: the run kept
     /// `pending.json`, so a later run records the outcome once the write works.
     Unrecorded(UpdateResult),
+    /// The rollback result was recorded, but the previous edge still needs restoring.
+    RestorePending(UpdateResult),
 }
 
 /// The host and platform a run works on.
@@ -117,6 +119,9 @@ struct Run<'a> {
     gid: u32,
     /// The result couldn't be written: `pending.json` stays (see [`Run::write_result`]).
     unrecorded: Cell<bool>,
+    /// Restart the updater even if the request is gone. A trial cannot
+    /// resume normal operation until the previous edge is back.
+    restore_pending: Cell<bool>,
 }
 
 /// Runs one update.
@@ -154,12 +159,12 @@ pub fn run(env: &Env) -> Result<RunEnd> {
         bin,
         sd: Systemd { sys: env.sys },
         unrecorded: Cell::new(false),
+        restore_pending: Cell::new(false),
     };
     let end = match lock {
         Ok(_lock) => {
             let end = run.locked()?;
-            // The receipt is for interrupted runs only. A later request for
-            // this version needs a new policy from the serving edge.
+            // A candidate restarting during the trial still needs the handoff.
             if !run.unrecorded.get()
                 && matches!(run.bin.lstat(snapshot::NAME), Ok(None))
                 && let Err(e) = run.bin.remove(release::HANDOFF)
@@ -172,6 +177,7 @@ pub fn run(env: &Env) -> Result<RunEnd> {
     };
     Ok(match end {
         RunEnd::Result(r) if run.unrecorded.get() => RunEnd::Unrecorded(r),
+        RunEnd::Result(r) if run.restore_pending.get() => RunEnd::RestorePending(r),
         end => end,
     })
 }
@@ -734,10 +740,10 @@ impl Run<'_> {
         Ok(None)
     }
 
-    /// The rollback of edge.md §14 step 4. Each step is retried with backoff; a step that still
-    /// fails doesn't stop the others, so the system gets as close to the snapshot as it can, and
-    /// the run then reports stage `rollback` and keeps the snapshot.
+    /// Retry each step with backoff. Restore as much as possible, but never
+    /// restart a failed candidate if the link could not be switched back.
     fn roll_back(&self, snap: &Snapshot, same_boot: bool) -> std::result::Result<(), String> {
+        self.restore_pending.set(true);
         let m = &snap.manifest;
         let mut failures: Vec<String> = Vec::new();
         let mut step = |what: String, r: Result<()>| {
@@ -852,26 +858,24 @@ impl Run<'_> {
             && cur != "."
             && cur != ".."
         {
-            {
-                step(
-                    "point bin/current back".into(),
-                    sd.retry("point bin/current back", || {
-                        if self.read_current().as_deref() == Some(cur.as_str()) {
-                            return Ok(());
-                        }
-                        self.bin
-                            .symlink_atomic(self.sys, CURRENT, Path::new(cur))
-                            .map_err(Into::into)
-                    }),
-                );
-            }
+            sd.retry("point bin/current back", || {
+                if self.read_current().as_deref() == Some(cur.as_str()) {
+                    return Ok(());
+                }
+                self.bin
+                    .symlink_atomic(self.sys, CURRENT, Path::new(cur))
+                    .map_err(Into::into)
+            })
+            .map_err(|e| format!("can't restore bin/current: {e}"))?;
         }
+        self.restore_pending.set(false);
         for u in [HELPER, EDGE] {
             if m.units.contains_key(u) && !is_mask(u) {
-                step(
-                    format!("restart {u}"),
-                    sd.retry(&format!("restart {u}"), || sd.restart(u)),
-                );
+                let restart = sd.retry(&format!("restart {u}"), || sd.restart(u));
+                if u == EDGE && restart.is_err() {
+                    self.restore_pending.set(true);
+                }
+                step(format!("restart {u}"), restart);
             }
         }
         for name in m.units.keys() {

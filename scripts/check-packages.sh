@@ -1146,8 +1146,9 @@ edge_update() {
 	check "interrupted: the run reaches the switch" sh -c "
 		i=0; while [ \$i -lt 120 ]; do [ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ] && exit 0; i=\$((i + 1)); sleep 1; done; exit 1"
 	check "interrupted: killed active updater holding the snapshot" kill_interrupted_updater
-	# The sender has exited. The next run must reuse the verified files and reach readiness again.
-	check "interrupted update retries activation without a sender" expect_result e1-interrupted 400 failed readiness
+	# The sender has exited. Keep the verified files but require a fresh policy handoff.
+	check "interrupted update defers without fresh policy approval" expect_result e1-interrupted 400 failed stage
+	check "interrupted update keeps the staged binaries" as_root test -f /opt/picket/bin/.incoming/picket-edge
 	check "interrupted: a later run recovered from the snapshot" check_interrupted_recovery "$interrupted_cursor" "$vn"
 	check "interrupted: recovered to $v, services active" back_on_previous
 

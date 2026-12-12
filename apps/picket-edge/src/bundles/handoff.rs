@@ -181,17 +181,13 @@ fn stored_files(edge: &Edge, head: &Head, name: &str, roots: &[PathBuf], tree: T
         if head.overrides.as_ref().is_some_and(|o| o.blob == id) {
             continue;
         }
-        // The loader shares rich.json by digest across active bundles.
-        if head.segment(picket_bundle::head::RICH) == Some(&id)
-            && edge.active().bundles.bundles.keys().any(|other| {
-                roots
-                    .iter()
-                    .any(|root| stored(&store::blob_path(root, tree, other, &id)))
-            })
-        {
-            continue;
-        }
-        ensure!(path(&id).is_some(), "missing filter file {id}");
+        ensure!(
+            path(&id).is_some()
+                || (tree == Tree::Hot
+                    && head.segment(picket_bundle::head::RICH) == Some(&id)
+                    && edge.bundles.rich_paths(roots, &id).any(|p| stored(&p))),
+            "missing filter file {id}"
+        );
     }
     Ok(())
 }
@@ -230,6 +226,13 @@ impl Trial {
     }
 
     pub(crate) fn load_state(&self, path: &Path) -> Result<crate::state::StateStore> {
+        // Systemd may restart the same candidate within one updater run. A
+        // previous process's report must not survive a failed offline load.
+        if let Err(e) = std::fs::remove_file(path.with_file_name(picket_edge_update::update::READY_FILE))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).context("clearing previous trial readiness");
+        }
         let mut state = crate::state::StateStore::load(path)?;
         state.begin_trial(self.id.clone());
         Ok(state)

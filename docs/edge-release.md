@@ -96,19 +96,22 @@ grants access to the admin socket.
    sorted bundle names with full head IDs and cold-part presence, and sorted
    verdict set names with full head IDs. All zeros indicate an edge with no
    active or stored policy. The updater publishes the version directory by
-   rename and saves the fingerprint, version, manifest digest and run ID in
+   rename and saves the fingerprint, version and run ID in
    `bin/.update-handoff.json`. A second `0xff` acknowledges durable handoff.
    The source holds activation steady until restart or socket closure.
 6. The updater runs the unit generator, saves the old units and link, switches
    `bin/current` atomically and restarts the helper and edge. A pending retry
    after interruption restores the old units and link if needed and rechecks
-   all local files. It can proceed without the sender only with a matching
-   handoff receipt and complete files. A new attempt gets a fresh run ID.
+   all local files. The source may have changed policy since the socket closed.
+   Each attempt needs a fresh run ID and a live handoff, even if all files are
+   already present. A missing sender causes a retryable staging failure.
 
 ## Offline startup during a switch
 
-While the rollback snapshot exists, the target loads its stored config and
-filters before binding DNS. With a stored policy it waits for the first SSD
+While the rollback snapshot exists, the target clears any earlier readiness
+report on each start and loads its stored config and filters before binding DNS.
+A shared `rich.json` can be read from another recorded bundle after verifying
+its digest, regardless of load order. With a stored policy the target waits for the first SSD
 check within the updater's readiness window. The bundle follower cannot
 supply missing files during this check. The target must reproduce the
 fingerprint using the objects it actually loaded. A mismatch leaves DNS
@@ -124,8 +127,10 @@ from the same version cannot confirm the switch.
 Until the updater records success, the candidate holds state changes in memory
 and defers config updates, bundle record replacement and garbage collection.
 A failed start leaves the prior policy and files available for rollback, without
-copying the bundle store. Success retains the previous version in place for a
-later verified downgrade.
+copying the bundle store. If the updater cannot switch back to the previous
+release or restart its edge, it exits unsuccessfully so systemd retries recovery
+from the snapshot without another request. Success retains the previous version
+in place for a later verified downgrade.
 
 See [decision 0030](decisions/0030-release-mismatch-and-staging-failures.md)
 for failure handling and request retirement.

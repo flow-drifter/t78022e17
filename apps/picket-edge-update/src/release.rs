@@ -27,7 +27,6 @@ pub const HANDOFF: &str = ".update-handoff.json";
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Handoff {
     pub version: String,
-    pub manifest: String,
     pub result_id: String,
     pub policy: [u8; 32],
 }
@@ -125,7 +124,7 @@ pub fn stage(
     version: &str,
     manifest: &Manifest,
     result_id: &str,
-) -> io::Result<(bool, Option<UnixStream>)> {
+) -> io::Result<(bool, UnixStream)> {
     let existed = bin.lstat(version)?.is_some();
     // A retry after publication, or a requested rollback to the retained release.
     let installed = if let Ok(dir) = bin.subdir(version)
@@ -138,23 +137,23 @@ pub fn stage(
     } else {
         false
     };
-    // After an acknowledged handoff the edge has no reason to reconnect.
-    // Recovery can reuse a complete transfer and its recorded policy.
-    let mut stream = match sys.release_stream(bin, gid) {
-        Ok(mut stream) => {
-            bin.remove(HANDOFF)?;
-            stream.set_write_timeout(Some(STALL))?;
-            stream.write_all(manifest.id().as_bytes())?;
-            Some(stream)
-        }
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => None,
-        Err(e) => return Err(e),
-    };
+    // A socket loss releases the running edge's activation lock. Reuse
+    // verified files, but ask the live edge for its current policy on every run.
+    let mut stream = sys.release_stream(bin, gid)?;
+    stream.set_write_timeout(Some(STALL))?;
+    stream.write_all(manifest.id().as_bytes())?;
     if !installed {
-        transfer(bin, sys, gid, manifest, stream.as_mut())?;
+        transfer(bin, sys, gid, manifest, &mut stream)?;
     }
-    // A source that cannot restart offline leaves the files in private staging.
-    let handoff = offline_handoff(bin, stream.as_mut(), version, manifest, result_id)?;
+    stream.set_read_timeout(Some(STALL))?;
+    stream.write_all(&[u8::MAX])?;
+    let mut policy = [0; 32];
+    stream.read_exact(&mut policy)?;
+    let handoff = Handoff {
+        version: version.to_owned(),
+        result_id: result_id.to_owned(),
+        policy,
+    };
     if !installed {
         if existed {
             bin.remove(version)?;
@@ -163,44 +162,8 @@ pub fn stage(
         bin.sync()?;
     }
     bin.write_atomic(sys, HANDOFF, &serde_json::to_vec(&handoff)?, 0o640, (0, gid))?;
-    if let Some(sender) = &mut stream {
-        sender.write_all(&[u8::MAX])?;
-    }
+    stream.write_all(&[u8::MAX])?;
     Ok((!existed, stream))
-}
-
-fn offline_handoff(
-    bin: &Dir,
-    stream: Option<&mut UnixStream>,
-    version: &str,
-    manifest: &Manifest,
-    result_id: &str,
-) -> io::Result<Handoff> {
-    let digest = manifest.id().to_hex().to_string();
-    let policy = if let Some(sender) = stream {
-        sender.set_read_timeout(Some(STALL))?;
-        sender.write_all(&[u8::MAX])?;
-        let mut policy = [0; 32];
-        sender.read_exact(&mut policy)?;
-        policy
-    } else {
-        // Recovery without a sender needs both the verified files and the
-        // running edge's approval from the interrupted handoff.
-        let bytes = bin
-            .read_bounded(HANDOFF, 1024, true)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        let previous: Handoff = serde_json::from_slice(&bytes)?;
-        if previous.manifest != digest || previous.version != version {
-            return Err(io::Error::other("offline handoff belongs to another release"));
-        }
-        previous.policy
-    };
-    Ok(Handoff {
-        version: version.to_owned(),
-        manifest: digest,
-        result_id: result_id.to_owned(),
-        policy,
-    })
 }
 
 fn transfer(
@@ -208,7 +171,7 @@ fn transfer(
     sys: &dyn System,
     gid: u32,
     manifest: &Manifest,
-    mut stream: Option<&mut UnixStream>,
+    stream: &mut UnixStream,
 ) -> io::Result<()> {
     if bin.lstat(INCOMING)?.is_none() {
         bin.mkdir(INCOMING, 0o700)?;
@@ -225,7 +188,6 @@ fn transfer(
     )?;
     let deadline = Instant::now() + TRANSFER;
     for (index, name, size) in needed {
-        let stream = stream.as_deref_mut().ok_or(io::ErrorKind::TimedOut)?;
         let mut out = dir.create_new(name, 0o600)?;
         stream.write_all(&[index])?;
         receive(stream, &mut out, size, deadline)?;
