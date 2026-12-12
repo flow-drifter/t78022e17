@@ -432,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_sets_mode_and_refuses_non_sockets() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
         let p = d.path().join("edge.sock");
         let l = bind(&p, false).unwrap();
         assert_eq!(socket_mode(&p).unwrap().0, 0o600);

@@ -22,6 +22,8 @@ use picket_rules::matcher::BundlePurpose;
 
 struct Dirs {
     _tmp: tempfile::TempDir,
+    // Sockets need a short path: see `picket_api::socket_test_base`.
+    _run: tempfile::TempDir,
     config: PathBuf,
     data: PathBuf,
     run: PathBuf,
@@ -31,12 +33,14 @@ struct Dirs {
 fn dirs() -> Dirs {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
+    let run = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
     Dirs {
         config: root.join("dev/edge.json"),
         data: root.join("dev/edge"),
-        run: root.join("dev/run"),
+        run: run.path().join("run"),
         result: root.join("bin/update-result.json"),
         _tmp: tmp,
+        _run: run,
     }
 }
 

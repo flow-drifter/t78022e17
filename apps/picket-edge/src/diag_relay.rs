@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn binds_for_the_group_and_unlinks_at_stop() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
         let path = d.path().join(SOCKET_NAME);
         // A socket an earlier run left behind is replaced.
         drop(UnixDatagram::bind(&path).unwrap());
@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn stop_writes_what_is_queued_and_joins_the_reader() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
         let path = d.path().join(SOCKET_NAME);
         let got = Arc::new(Mutex::new(Vec::new()));
         let g = Arc::clone(&got);

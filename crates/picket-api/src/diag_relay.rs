@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn relays_whole_lines_and_cuts_long_ones() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in(crate::socket_test_base()).unwrap();
         let path = d.path().join(SOCKET_NAME);
         let rx = UnixDatagram::bind(&path).unwrap();
         // Built directly: the test runner's stderr may be a terminal.
