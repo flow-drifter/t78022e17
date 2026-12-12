@@ -3377,10 +3377,19 @@ impl Drop for StageDirGuard {
 }
 
 /// Exclusive advisory OS lock (`flock`) on `<out_dir>/.run.lock`.
-/// Acquired synchronously with no `.await` points so future cancellation cannot leak ownership,
-/// and released automatically by the kernel when the file descriptor closes or the process exits.
+/// Acquired synchronously with no `.await` points so future cancellation cannot leak ownership.
+/// Released explicitly on drop, and by the kernel if the process exits.
 struct OutDirLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for OutDirLock {
+    fn drop(&mut self) {
+        // Closing the descriptor alone is not enough: a process being spawned on another thread
+        // holds a copy of it between fork and exec, and the `flock` stays held until every copy
+        // closes. Unlocking releases it for all copies at once.
+        let _ = self.file.unlock();
+    }
 }
 
 fn acquire_out_dir_lock(dir: &Path) -> Result<OutDirLock> {
@@ -3397,7 +3406,7 @@ fn acquire_out_dir_lock(dir: &Path) -> Result<OutDirLock> {
             lock_path.display()
         )
     })?;
-    Ok(OutDirLock { _file: file })
+    Ok(OutDirLock { file })
 }
 
 fn rollback_staged_publish(
