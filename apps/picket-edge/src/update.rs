@@ -234,18 +234,28 @@ pub async fn import_once(edge: &Arc<Edge>, result_path: &Path) -> Result<Option<
             at: r.at,
         };
         let block = blocks_reinstall(&r).then(|| r.version.clone());
-        let applied = r.request_id.filter(|_| !retryable(r.stage.as_deref()));
-        edge.state
+        let retry = retryable(r.stage.as_deref());
+        let reopened = edge
+            .state
             .update_async(move |s| {
                 s.update = Some(outcome);
-                if let Some(id) = applied {
-                    s.record_install_result(id);
-                }
                 if let Some(v) = block {
                     s.rollback_from = Some(v);
                 }
+                if let Some(id) = r.request_id {
+                    if retry {
+                        // Interrupted activation may need the sender again. The
+                        // next offer must still pass the normal downgrade checks.
+                        return s.applied.install_now.take_if(|current| *current == id).is_some();
+                    }
+                    s.record_install_result(id);
+                }
+                false
             })
             .await?;
+        if reopened {
+            edge.fetch_now.notify_one();
+        }
     }
     Ok(Some(delivery))
 }

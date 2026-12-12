@@ -1,6 +1,5 @@
 # Written by picket-edge-update (edge-unifi.md §2); `picket-edge-update units` prints this text.
-# Started only by picket-edge-update.path. Nothing stops or restarts it, not even an update that
-# changes this file: a change applies from its next run (edge.md §14).
+# The path unit starts the first attempt. The updater never restarts its own service.
 # --platform and --data-dir are what these units were written for, so an update never re-detects
 # the platform and works in the data_dir this path unit watches, whatever edge.json says now.
 # No start timeout (TimeoutStartSec=infinity, a oneshot's default): systemd killing a run cuts a
@@ -11,9 +10,15 @@
 Description=Picket edge updater
 RequiresMountsFor={{INSTALL_DIR}} {{DATA_DIR}}
 After=picket-accounts.service
+StartLimitIntervalSec=10s
+StartLimitBurst=5
 
 [Service]
 Type=oneshot
+# A failed cleanup keeps pending.json. Space retries beyond the start
+# limit interval so a storage fault cannot disable the path trigger.
+Restart=on-failure
+RestartSec=15s
 ExecStart={{INSTALL_DIR}}/bin/current/picket-edge-update --platform {{PLATFORM}} --data-dir {{DATA_DIR}}
 Environment=MALLOC_ARENA_MAX=2
 TimeoutStartSec=infinity

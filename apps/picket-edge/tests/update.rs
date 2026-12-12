@@ -193,6 +193,51 @@ async fn install_now_downloads_verifies_and_hands_over_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_downgrade_can_retry_after_a_durable_handoff() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (rel, sig) = release("0.0.1");
+    serve(&core, "0.0.1", &rel, &sig);
+    core.set_config(&config(json!({
+        "auto_update": false, "version": "0.0.1", "blake3": rel.blake3,
+        "install_now": {"id": REQ, "version": "0.0.1", "blake3": rel.blake3,
+                        "downgrade_from": picket_api::VERSION}
+    })));
+    let r = start(&d, &core, &rel.pk).await;
+    let acknowledged = || r.edge.state.get().applied.install_now.as_deref() == Some(REQ);
+    assert!(wait_until(T, acknowledged).await);
+    let first = pending(&d).unwrap();
+    let hold = d.data.join("hold-ack");
+    std::fs::write(&hold, b"").unwrap();
+    let result = d.data.join("interrupted.json");
+    std::fs::write(
+        &result,
+        json!({
+            "result_id": "a1b2c3d4e5f60718", "request_id": REQ, "version": "0.0.1",
+            "outcome": "failed", "stage": "stage"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::remove_file(d.data.join("releases/pending.json")).unwrap();
+    picket_edge::update::import_once(&r.edge, &result).await.unwrap();
+    assert!(!acknowledged());
+    assert!(wait_until(T, || pending(&d).is_some()).await);
+    assert_eq!(pending(&d).unwrap(), first);
+    assert!(!acknowledged());
+    std::fs::remove_file(hold).unwrap();
+    assert!(wait_until(T, acknowledged).await);
+    assert!(
+        picket_edge::update::import_once(&r.edge, &result)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(acknowledged());
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_signed_for_another_version_is_never_handed_over() {
     let core = MockCore::start().await;
     let d = dirs();

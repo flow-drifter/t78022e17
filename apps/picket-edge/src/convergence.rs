@@ -1290,8 +1290,13 @@ impl Convergence {
             .as_ref()
             .is_some_and(|v| req.release.as_ref().is_some_and(|o| &o.version != v));
         if applied != state.applied || clear_rollback {
+            let install_changed = applied.install_now != state.applied.install_now;
             edge.state
                 .update_async(move |s| {
+                    // Result import can change this slot while a flush or grant is running.
+                    if !install_changed {
+                        applied.install_now.clone_from(&s.applied.install_now);
+                    }
                     s.set_applied(applied);
                     if clear_rollback {
                         s.rollback_from = None;

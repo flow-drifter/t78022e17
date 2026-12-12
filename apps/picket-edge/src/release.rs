@@ -47,7 +47,7 @@ struct HandoffState {
     busy: Option<(Key, u64)>,
     /// The last token handed out.
     seq: u64,
-    /// The last handoff: its offer and request id.
+    /// A completed handoff awaiting acknowledgement by convergence.
     handed: Option<(Key, Option<String>)>,
 }
 
@@ -337,6 +337,8 @@ impl ReleaseHandoff {
                 .as_ref()
                 .is_some_and(|(k, r)| *k == key && r.as_deref() == request_id)
         {
+            // Consume this receipt once. A later staging failure can reopen the same request.
+            g.handed = None;
             return Ok(Next::Done);
         }
         if g.busy.is_some() {

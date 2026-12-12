@@ -85,7 +85,13 @@ leaves the request eligible for another attempt. If activation is interrupted
 after handoff, the updater can finish the pending request from verified local
 files even when the edge has already acknowledged it. If recovery cannot clean
 up the old snapshot, the updater keeps the request pending and stops before
-another switch.
+another switch. Systemd waits 15 seconds before restarting a failed updater,
+longer than the service's 10-second start limit interval.
+
+If recovery needs a sender again after handoff, importing a retryable failure
+reopens only the matching acknowledgement. The edge checks the offer again,
+including the approved source version for a downgrade. An unrelated request
+such as a DNS flush leaves the current install acknowledgement intact.
 
 A terminal result can supply a missing acknowledgement. Request IDs carry no
 ordering information. When a different ID is already acknowledged, the edge

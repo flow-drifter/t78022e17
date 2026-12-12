@@ -407,11 +407,18 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "Before" && v.split_whitespace().any(|x| x == EDGE))
         );
-        assert!(
-            units[UPDATE_SERVICE]
-                .lines()
-                .any(|l| l == "Environment=MALLOC_ARENA_MAX=2")
-        );
+        for line in [
+            "Environment=MALLOC_ARENA_MAX=2",
+            "StartLimitIntervalSec=10s",
+            "StartLimitBurst=5",
+            "Restart=on-failure",
+            "RestartSec=15s",
+        ] {
+            assert!(
+                units[UPDATE_SERVICE].lines().any(|l| l == line),
+                "missing {line:?}"
+            );
+        }
         assert!(
             units[UPDATE_SERVICE]
                 .lines()
