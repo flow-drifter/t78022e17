@@ -32,8 +32,8 @@
 //!   ([`Publisher::restore`]).
 //! - **Holding back:** an edge keeps the config it has when the newer one doesn't fit its memory
 //!   budgets (its secrets, release offer and requests still go out, under the config it keeps),
-//!   and the manifest it has when the newer one needs a lookup module the edge lacks or is larger
-//!   than an edge accepts. The publisher records why (a [`Decision`]). The decision is kept with
+//!   and the last working policy when a module is missing, an object is too large or sealing
+//!   fails. A [`Decision`] records why and carries any separate update. The decision is kept with
 //!   the manifest served, under the same lock: a publication swaps both in one step, after its
 //!   commit, and a hold changes only the decision. The UI's configuration view reads both
 //!   together ([`Publisher::served`]), so it shows what is served with the reason that goes with
@@ -42,9 +42,8 @@
 //!   update to a release no longer offered) are retired in the same render, whether or not the
 //!   manifest changed, so none stays pending for ever (#154).
 //! - **Pins:** when the edge port serves an edge its manifest, core pins the config, the heads,
-//!   the verdict sets and the envelope it names for that edge, before the bytes go out
-//!   ([`Publisher::pin_served`]). A pin ends when a `have` report whose `fetched` was served at
-//!   or after it no longer lists it ([`end_pins`]).
+//!   the verdict sets, envelope and release it names before sending the bytes. A release-only
+//!   response can supersede earlier offers without lifting any policy pins ([`end_pins`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -53,7 +52,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use picket_api::EdgeConfig;
-use picket_api::edge_config::{Manifest, SecretsRef};
+use picket_api::edge_config::{InstallNow, Manifest, ReleaseOffer, SecretsRef};
 use picket_api::session::Have;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use schemars::JsonSchema;
@@ -260,6 +259,30 @@ pub struct KeptBundle {
     pub wanted: String,
 }
 
+/// A held render can change the update without publishing a policy. An explicit
+/// null config leaves the edge's current policy and its pins alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateOnly {
+    pub release: Option<ReleaseOffer>,
+    id: String,
+    bytes: Bytes,
+}
+
+impl UpdateOnly {
+    fn new(release: Option<ReleaseOffer>, install: Option<&InstallNow>) -> Self {
+        let bytes = picket_api::ids::canonical_json(&serde_json::json!({
+            "config": null,
+            "release": release,
+            "requests": {"install_now": install},
+        }));
+        Self {
+            id: picket_api::ids::object_id(&bytes),
+            bytes: bytes.into(),
+            release,
+        }
+    }
+}
+
 /// The publisher's last decision for one edge, from its latest render of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decision {
@@ -267,6 +290,7 @@ pub struct Decision {
     pub held: Option<Held>,
     /// Bundles its budgets keep on an older version or out (bundles.md §2 Budget).
     pub kept: Vec<KeptBundle>,
+    pub(crate) update: Option<UpdateOnly>,
 }
 
 impl Held {
@@ -344,7 +368,11 @@ impl Decision {
                 wanted: wanted.clone(),
             })
             .collect();
-        Decision { held, kept }
+        Decision {
+            held,
+            kept,
+            update: None,
+        }
     }
 }
 
@@ -506,10 +534,40 @@ impl Publisher {
         }
     }
 
-    /// Records `d` for `edge`, whose served manifest stays as it is.
-    fn decide(&self, edge: &str, d: Decision) {
-        if let Ok(mut s) = self.current.lock() {
-            s.decisions.insert(edge.to_owned(), d);
+    /// Publish just the update if a hold would otherwise freeze it. Keep the
+    /// last policy intact for budget calculations, offline use and recovery.
+    fn hold(
+        &self,
+        state: &AppState,
+        def: &crate::config::model::EdgeDef,
+        es: &EdgeState,
+        mut decision: Decision,
+        retire: &mut Vec<(String, super::render::Retire)>,
+    ) {
+        let (release, install, obsolete) = super::render::release_channel(def, es);
+        let edge = &def.id;
+        if let Some(request) = obsolete {
+            retire.push((edge.clone(), request));
+        }
+        if let Ok(mut cur) = self.current.lock() {
+            let current = cur.objects.get(edge);
+            if current
+                .is_none_or(|p| p.manifest.release != release || p.manifest.requests.install_now != install)
+            {
+                decision.update = Some(UpdateOnly::new(release, install.as_ref()));
+            }
+            let old = cur.decisions.get(edge).and_then(|d| d.update.as_ref());
+            if old != decision.update.as_ref() {
+                let id = decision
+                    .update
+                    .as_ref()
+                    .map(|u| &u.id)
+                    .or_else(|| current.map(|p| &p.id));
+                if let Some(id) = id {
+                    state.edges.hub.notify_changed(edge, id);
+                }
+            }
+            cur.decisions.insert(edge.clone(), decision);
         }
     }
 
@@ -705,9 +763,9 @@ impl Publisher {
                 // config and targets stay as they are, and the decision says why; its secrets,
                 // release offer and requests still go out (#154).
                 (Some(_), Some(p)) => keep(&model, edge, (*p.config).clone(), p.targets(), &es),
-                // Core serves the edge nothing yet: its first manifest waits.
+                // Its first policy waits, but an update can still go out.
                 (Some(_), None) => {
-                    self.decide(edge, decision);
+                    self.hold(state, def, &es, decision, &mut retire);
                     continue;
                 }
                 (None, _) => render(&model, edge, &es),
@@ -728,12 +786,15 @@ impl Publisher {
                     // The edge keeps the manifest it has, and the decision says why.
                     Some(held) => {
                         tracing::warn!(edge, error = %e, "keeping the previous edge configuration");
-                        self.decide(
-                            edge,
+                        self.hold(
+                            state,
+                            def,
+                            &es,
                             Decision {
                                 held: Some(held),
                                 ..decision
                             },
+                            &mut retire,
                         );
                         continue;
                     }
@@ -782,6 +843,10 @@ impl Publisher {
                         q.waiting_for_key = cand.waiting_for_key;
                         q.config_revision = cand.config_revision;
                         cur.objects.insert(edge.clone(), Arc::new(q));
+                    }
+                    // Returning to the same policy still replaces an update-only response.
+                    if cur.decisions.get(edge).is_some_and(|d| d.update.is_some()) {
+                        state.edges.hub.notify_changed(edge, &p.id);
                     }
                     cur.decisions.insert(edge.clone(), cand.decision);
                 }
@@ -957,18 +1022,45 @@ impl Publisher {
         Ok(())
     }
 
-    /// What core serves `edge`, rendering it first if core holds none yet.
-    pub async fn current_or_render(&self, state: &SharedState, edge: &str) -> CoreResult<Arc<Published>> {
-        if self.current(edge).is_none() {
+    /// Resolve and pin the exact response before sending any bytes.
+    pub(crate) async fn delivery(
+        &self,
+        state: &SharedState,
+        edge: &str,
+    ) -> CoreResult<(Bytes, String, Option<String>)> {
+        let (mut policy, mut decision) = self.served(edge);
+        if policy.is_none() && decision.update.is_none() {
             self.render(state, Some(BTreeSet::from([edge.to_string()])))
                 .await?;
+            (policy, decision) = self.served(edge);
         }
-        let published = self
-            .current(edge)
-            .ok_or_else(|| CoreError::NotFound(format!("no config for edge {edge:?}")))?;
+        let update = if let Some(update) = decision.update {
+            update
+        } else {
+            let p = policy.ok_or_else(|| CoreError::NotFound(format!("no config for edge {edge:?}")))?;
+            match Self::check_modules(state, &p).await {
+                Ok(()) => {
+                    self.pin_served(state, edge, &p.id, p.manifest.release.as_ref(), Some(&p))
+                        .await?;
+                    return Ok((p.bytes.clone(), p.id.clone(), Some(p.published_at.clone())));
+                }
+                Err(CoreError::Conflict(_)) if p.manifest.release.is_some() => UpdateOnly::new(
+                    p.manifest.release.clone(),
+                    p.manifest.requests.install_now.as_ref(),
+                ),
+                Err(e) => return Err(e),
+            }
+        };
+        self.pin_served(state, edge, &update.id, update.release.as_ref(), None)
+            .await?;
+        Ok((update.bytes, update.id, None))
+    }
+
+    async fn check_modules(state: &AppState, published: &Published) -> CoreResult<()> {
+        let edge = &published.edge;
         // A cached publication may precede a downgrade or replacement of the edge.
         if published.config.lookup_providers.is_empty() {
-            return Ok(published);
+            return Ok(());
         }
         let id = edge.to_owned();
         let hello = state
@@ -984,29 +1076,47 @@ impl Publisher {
                 )));
             }
         }
-        Ok(published)
+        Ok(())
     }
 
-    /// Pins what `p` names for its edge before its manifest is served (storage.md §4 Pins).
-    pub async fn pin_served(&self, state: &AppState, p: &Arc<Published>) -> CoreResult<()> {
+    /// Release pins use the response ETag. A release-only fetch must never
+    /// move the serving sequence of a policy the edge did not receive.
+    async fn pin_served(
+        &self,
+        state: &AppState,
+        edge: &str,
+        id: &str,
+        release: Option<&ReleaseOffer>,
+        policy: Option<&Published>,
+    ) -> CoreResult<()> {
         if self
             .last_pinned
             .lock()
             .ok()
-            .and_then(|m| m.get(&p.edge).cloned())
+            .and_then(|m| m.get(edge).cloned())
             .as_deref()
-            == Some(p.id.as_str())
+            == Some(id)
         {
             return Ok(());
         }
         let seq = self.served_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let (edge, id, named) = (p.edge.clone(), p.id.clone(), p.named());
+        let mut named = policy.map(Published::named).unwrap_or_default();
+        if release.is_some() || policy.is_none() {
+            // An empty version acknowledges a withdrawn offer.
+            named.push((
+                "release",
+                id.to_string(),
+                release.map(|r| r.version.clone()).unwrap_or_default(),
+            ));
+        }
+        let (owner, etag) = (edge.to_string(), id.to_string());
         let clock = state.clock.clone();
         state
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
                 let now = clock.now_ts();
+                let (edge, id) = (owner, etag);
                 tx.execute(
                     "UPDATE edge_manifests SET served_seq = ?1 WHERE manifest_id = ?2",
                     params![seq, id],
@@ -1018,18 +1128,21 @@ impl Publisher {
                         params![edge, kind, target, nid, seq, now],
                     )?;
                 }
-                tx.execute(
-                    "DELETE FROM edge_pins WHERE edge_id = ?1 AND served_seq < (
-                       SELECT min(s) FROM (SELECT DISTINCT served_seq AS s FROM edge_pins WHERE edge_id = ?1
-                                           ORDER BY served_seq DESC LIMIT ?2))",
-                    params![edge, MAX_PINNED_SERVES],
-                )?;
+                // A series of offers alone must never age out a still-needed policy.
+                for releases in [false, true] {
+                    tx.execute(
+                        "DELETE FROM edge_pins WHERE edge_id = ?1 AND (kind = 'release') = ?3 AND served_seq < (
+                           SELECT min(s) FROM (SELECT DISTINCT served_seq AS s FROM edge_pins
+                             WHERE edge_id = ?1 AND (kind = 'release') = ?3 ORDER BY served_seq DESC LIMIT ?2))",
+                        params![edge, MAX_PINNED_SERVES, releases],
+                    )?;
+                }
                 tx.commit()?;
                 Ok::<_, CoreError>(())
             })
             .await?;
         if let Ok(mut m) = self.last_pinned.lock() {
-            m.insert(p.edge.clone(), p.id.clone());
+            m.insert(edge.to_string(), id.to_string());
         }
         Ok(())
     }
@@ -1495,6 +1608,13 @@ pub fn end_pins(tx: &Transaction<'_>, edge: &str, have: &Have, now: &str) -> rus
         )
         .ok()
         .flatten();
+    // A release-only ETag acknowledges the offer alone. Keep the current
+    // offer pinned until the edge reports fetching a subsequent response.
+    tx.execute(
+        "DELETE FROM edge_pins WHERE edge_id = ?1 AND kind = 'release' AND served_seq < coalesce(?2,
+            (SELECT served_seq FROM edge_pins WHERE edge_id = ?1 AND kind = 'release' AND target = ?3))",
+        params![edge, seq, fetched],
+    )?;
     let Some(seq) = seq else { return Ok(0) };
     let rows: Vec<(String, String, String)> = {
         let mut st =

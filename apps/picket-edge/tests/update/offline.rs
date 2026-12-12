@@ -188,6 +188,37 @@ async fn serving(d: &Dirs, core: &MockCore, up: &FakeUpstream, memory_only: bool
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_changes_while_policy_is_held_keep_dns_filtering() {
+    use picket_edge::release::update_command;
+
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let r = serving(&d, &core, &up, false).await;
+    let active = r.edge.active().object_id.clone().unwrap();
+    let policy = core.with(|s| s.config.clone().unwrap());
+    answers(&r).await;
+
+    let replacement = json!({"auto_update":false,"version":"9.9.10","blake3":"a".repeat(64)});
+    for offer in [replacement, Value::Null] {
+        let id = update_only(&core, offer.clone(), Value::Null);
+        assert!(wait_until(T, || r.edge.convergence.load().fetched.as_ref() == Some(&id)).await);
+        let cli = update_command(&r.edge, false).await.unwrap();
+        assert_eq!(cli["offered"], offer["version"]);
+        assert_eq!(r.edge.active().object_id.as_ref(), Some(&active));
+        answers(&r).await;
+    }
+    core.with(|s| s.config = Some(policy));
+    core.changed(&active);
+    assert!(wait_until(T, || r.edge.convergence.load().fetched.as_ref() == Some(&active)).await);
+    assert_eq!(update_command(&r.edge, false).await.unwrap()["offered"], "9.9.9");
+    answers(&r).await;
+    assert!(up.seen().iter().all(|q| !q.msg.qname.starts_with("blocked.")));
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_only_filters_defer_the_switch_and_keep_serving() {
     let up =
         FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;

@@ -106,6 +106,10 @@ impl SessionStatus {
 pub struct ConvergenceStatus {
     /// The ETag of the newest manifest fetched.
     pub fetched: Option<String>,
+    /// Joined offer and install request from the last verified manifest.
+    /// Shared by automatic updates, operator requests and the local CLI.
+    #[serde(skip)]
+    pub release: Option<picket_api::edge_config::ReleaseOffer>,
     /// The object being activated, from its first attempt until it runs or is refused,
     /// whether its config changed or only what it names (#119).
     pub in_progress: Option<String>,

@@ -70,19 +70,25 @@ left pending.
 
 ## Holds
 
-A config held by the edge's budgets keeps its policy and its bundle and verdict-set targets.
-That is a bundle new to the edge that doesn't fit (bundles.md §2), or verdict directories larger
-than the bundle budget (#153). It does **not** hold the release offer, the secrets or the
-requests. A held edge still receives rotations and flushes, and across a core
-upgrade it is offered core's release. A release that a manifest core may still serve offers is
-kept as before: the edge may be acting on it. Its 72 hours start once none offers it.
+An edge over its memory budget keeps its published policy and its bundle and verdict-set
+targets. Core can still publish rotations, flushes, releases and install requests alongside
+that policy.
 
-The other two holds of decision record 0130 keep the whole manifest. These are a lookup module
-the edge doesn't report (`missing_module`) and an object past the edge's bounds (`too_large`).
-Here core can't make a manifest to send, so the edge keeps the one it has, with its requests
-and envelope. A budget hold's message says that secrets and requests still go out. An edge that
-core serves nothing yet has no manifest to keep. While a budget hold applies to it, such as a
-bundle held since a restore that doesn't fit, its first manifest waits, as in #153.
+A missing lookup module, an oversized object or a sealing failure can prevent publication.
+The first policy can also be over budget. When core has no usable manifest carrying the
+current offer, it sends a release-only response at the same authenticated URL. It contains
+`config: null`, `release` (null withdraws an offer) and `requests.install_now`. It has its
+own content ETag and uses the same change notifications. Core rebuilds it at startup from
+the registered release, edge report and persisted requests.
+
+The edge handles the offer before policy activation. Automatic updates, explicit requests
+and the local CLI use that same offer. A release-only response leaves DNS and secrets alone.
+An edge awaiting its first policy stays unconfigured. The next full manifest resumes normal
+convergence, even if its policy was published before the hold.
+
+Each response pins its offered release until the edge reports fetching a later response.
+An acknowledgement of a release-only ETag leaves policy pins intact. An old release's
+72-hour retention period begins once neither registration nor any edge pin keeps it.
 
 ## With decision record 0130
 
