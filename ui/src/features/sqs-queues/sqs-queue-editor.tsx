@@ -2,7 +2,7 @@ import * as React from "react";
 import { useSaveEntity } from "@/api/queries";
 import { errorMessage } from "@/api/errors";
 import type { SqsQueueDef } from "@/api/types";
-import { Field } from "@/components/patterns/field";
+import { Field, FieldGrid } from "@/components/patterns/field";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -37,12 +37,12 @@ export function SqsQueueEditor({ saved, onSaved, onClose }: Readonly<{ saved?: S
           <DialogDescription>Core reads the queue once for every feed provider that subscribes to it, and deletes each message it reads.</DialogDescription>
         </DialogHeader>
         <form className="space-y-3" onSubmit={(e) => void submit(e).catch(() => {})}>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <FieldGrid>
             <Field label="Name" required>{(c) => <Input {...c} required autoComplete="off" maxLength={128} value={name} onChange={(e) => setName(e.target.value)} />}</Field>
             {saved
               ? <Field label="ID">{(control) => <Input {...control} className="font-mono" disabled value={saved.id} />}</Field>
               : <IdField label="ID" state={id} />}
-          </div>
+          </FieldGrid>
           <Field label="Queue URL" required help="https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>">
             {(c) => <Input {...c} className="font-mono" required autoComplete="off" spellCheck={false} placeholder="https://sqs.eu-west-1.amazonaws.com/123456789012/lists" value={url} onChange={(e) => setUrl(e.target.value)} />}
           </Field>

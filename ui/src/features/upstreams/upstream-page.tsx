@@ -6,7 +6,7 @@ import * as React from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { InfoIcon, PencilIcon, XIcon } from "lucide-react";
 import { usePageDraftGuard } from "@/components/patterns/drafts";
-import { Field } from "@/components/patterns/field";
+import { Field, FieldGrid } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
 import { FormShell, useFormState } from "@/components/patterns/form-shell";
 import { ImpactNote, consumerKey } from "@/components/patterns/impact";
@@ -546,7 +546,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
             className={liveClass(liveState(true, prov("protocol")))}
             aside={<ProvenanceAside label="Protocol" provenance={prov("protocol")} onReset={resetProtocol} live />}
           />
-          <div className="grid max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
+          <FieldGrid className="max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_8rem]">
             <SettingField
               {...fieldProps("ip")}
               label="IP address"
@@ -565,7 +565,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
                 form.set("autoPort", false);
               }} inputMode="numeric" autoComplete="off" className="max-w-32 font-mono" />}
             </SettingField>
-          </div>
+          </FieldGrid>
           <When applies={encrypted}>
             <SettingField {...fieldProps("tls_host")} label="TLS name" required help="The name on the upstream's certificate, such as one.one.one.one. The edge refuses the upstream when its certificate does not carry this name.">
               {(control) => <Input {...control} value={shown.tls_host} onChange={(e) => setText("tls_host", e.target.value)} autoComplete="off" spellCheck={false} className="max-w-md font-mono" />}

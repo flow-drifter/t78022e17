@@ -4,7 +4,7 @@ import { client, unwrap } from "@/api/http";
 import { useEdges } from "@/api/queries";
 import type { components } from "@/api/schema";
 import { DetailSheet } from "@/components/patterns/detail-sheet";
-import { Field } from "@/components/patterns/field";
+import { Field, FieldGrid } from "@/components/patterns/field";
 import { FormShell, useFormState } from "@/components/patterns/form-shell";
 import { Explain, Panel } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
@@ -106,7 +106,7 @@ export function QueryPreview({ device = "", edge = "", address = "", profile, pr
     <Button type="button" variant="outline" className={compact ? undefined : "mt-2"} onClick={() => { setResult(); setOpen(true); }}>Preview a query</Button>
     <DetailSheet open={open} onClose={() => setOpen(false)} title="Preview a query" description={profile ? `Through profile ${profile}'s listener endpoint. Source admission still applies.` : "Using the profile chosen for a plain request from the device."}>
       <FormShell form={form} purpose="preview" label="Preview a query" labels={{ edge: "Edge", device: "Device", name: "Name", qtype: "Query type", head: "Bundle version", sample: "Sample answer" }} saveLabel="Preview query" savingLabel="Evaluating…">
-        <div className="grid gap-3 sm:grid-cols-2">
+        <FieldGrid>
           <Field {...form.field("edge")} label="Edge">
             {control => <IdSelect {...control} nullable noneLabel="Choose an edge" value={v.edge || null}
               options={(edges.data ?? []).flatMap(e => e.id ? [{ value: e.id, label: e.name || e.id }] : [])}
@@ -123,7 +123,7 @@ export function QueryPreview({ device = "", edge = "", address = "", profile, pr
             ]} onChange={value => { form.set("compare", value ?? "none"); setResult(); }} />}
           </Field>
           {compareOf(v) === "historical" && field("head", "Bundle version", "Other bundles and profile assignments remain those of the serving configuration.")}
-        </div>
+        </FieldGrid>
         <Field {...form.field("sample")} label="Sample answer (optional)" help="One record per line: example.org A 192.0.2.1 60. Up to 64 A, AAAA or CNAME records.">{(control) => <Textarea {...control} rows={3} value={v.sample} onChange={(e) => { form.set("sample", e.target.value); setResult(); }} />}</Field>
       </FormShell>
       {result && <div aria-live="polite" className="space-y-3"><div className="text-body">
