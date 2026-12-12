@@ -779,8 +779,11 @@ test("scrollbar changes and overlays preserve the background on long and short p
 
   await open(page, "/proxies");
   const dialog = page.getByRole("dialog", { name: "New proxy" });
-  await toggleOverlay(page, page.getByRole("button", { name: "New proxy" }), dialog, () =>
-    toggleOverlay(page, dialog.getByRole("combobox", { name: "Protocol" }), page.getByRole("listbox")));
+  await toggleOverlay(page, page.getByRole("button", { name: "New proxy" }), dialog, async () => {
+    await toggleOverlay(page, dialog.getByRole("combobox", { name: "Protocol" }), page.getByRole("listbox"));
+    assert.ok(await dialog.isVisible(), "Escape closes only the nested select");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).overflowY), "hidden");
+  });
 
   await page.setViewportSize({ width: 320, height: 800 });
   await open(page, "/new/lookup-provider");
@@ -788,4 +791,37 @@ test("scrollbar changes and overlays preserve the background on long and short p
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth === document.documentElement.offsetWidth),
     "the narrow header fits beside a classic scrollbar");
   await toggleOverlay(page, page.getByRole("button", { name: "Open navigation" }), page.getByRole("dialog"));
+});
+
+test("the lookup provider edge selector and Theme leave the page scrollbar usable", async t => {
+  const classic = await chromium.launch({ ignoreDefaultArgs: ["--hide-scrollbars"] });
+  t.after(() => classic.close());
+  const page = await classic.newPage({ baseURL, viewport: { width: 1150, height: 626 } });
+  await open(page, "/lookup-providers/q9");
+  const edge = page.getByRole("combobox", { name: /^Flush cached verdicts on/ });
+  await edge.evaluate(el => el.scrollIntoView({ block: "center" }));
+  const width = await page.evaluate(() => document.documentElement.clientWidth);
+  assert.ok(width < 1150, "a classic scrollbar is visible");
+
+  for (const [trigger, popup] of [[edge, page.getByRole("listbox")], [page.getByRole("button", { name: "Theme" }), page.getByRole("menu")]]) {
+    await trigger.click();
+    await popup.waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.clientWidth), width);
+    const before = await page.evaluate(() => scrollY);
+    await page.mouse.move(750, 250);
+    await page.mouse.wheel(0, 60);
+    await page.waitForFunction(y => scrollY > y, before);
+    assert.ok(await popup.isVisible(), "scrolling leaves the popup open");
+    await page.keyboard.press("Escape");
+    await popup.waitFor({ state: "hidden" });
+  }
+
+  await edge.focus();
+  await page.keyboard.press("Space");
+  await page.locator('[role="option"]:focus').waitFor();
+  await page.keyboard.press("ArrowDown");
+  await page.getByRole("option", { name: "Only the edge Home gateway" }).and(page.locator(":focus")).waitFor();
+  await page.keyboard.press("Enter");
+  await edge.and(page.locator(":focus")).waitFor();
+  assert.equal(await edge.innerText(), "Only the edge Home gateway");
 });
