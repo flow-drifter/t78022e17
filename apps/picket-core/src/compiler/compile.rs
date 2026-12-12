@@ -28,7 +28,7 @@ use picket_bundle::compile::CompiledPattern;
 use picket_bundle::head::IpPatternClass;
 use picket_bundle::patterns::PatternAdmit;
 use picket_bundle::runs::IpRuleInput;
-use picket_rules::badfilter::{BadfilterEffect, effective_rich, resolve};
+use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, TooManySuppressors, effective_rich, resolve};
 use picket_rules::compile::{KeyValue, can_match_ip_text};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
 use picket_rules::flags::Level;
@@ -75,6 +75,9 @@ pub struct CompileCounts {
     pub entity_refused: u64,
     /// Rich rules naming an entity the table lacks (they apply to nothing).
     pub unlinked: u64,
+    /// Suppressors copied into conditionally removed rules. Each step of a build starts from the
+    /// build's count so far, so the cap holds across the whole build.
+    pub suppressors: SuppressorCopies,
 }
 
 fn has_entities(r: &RichRule) -> bool {
@@ -82,32 +85,33 @@ fn has_entities(r: &RichRule) -> bool {
 }
 
 /// A rule's effective rich rule after `$badfilter`, rewrite order and entities: `None` when it
-/// doesn't take part, `Some(None)` for a plain rule, `Some(Some(rich))` for a rich one.
+/// doesn't take part, `Some(None)` for a plain rule, `Some(Some(rich))` for a rich one. Refused
+/// past the build's cap on suppressor copies.
 fn effective(
     wide: &BundleWide,
     row: &Row,
     effect: &BadfilterEffect,
     counts: &mut CompileCounts,
-) -> Option<Option<RichRule>> {
+) -> Result<Option<Option<RichRule>>, TooManySuppressors> {
     let r = &row.rule;
     if r.kind.is_browser() || r.rule_type == RuleType::Browser {
-        return None;
+        return Ok(None);
     }
     if wide.purpose.0 == BundlePurpose::LookupScope && r.rule_type != RuleType::Dns {
-        return None;
+        return Ok(None);
     }
     // A `$badfilter` rule takes part only as a rewrite (AdGuard computes rewrites without it).
     let mut rich = if r.is_badfilter() {
         if !r.is_rewrite() {
-            return None;
+            return Ok(None);
         }
         r.rich()
     } else {
-        match effective_rich(r, effect) {
+        match effective_rich(r, effect, &mut counts.suppressors)? {
             Some(x) => x,
             None => {
                 counts.badfiltered += 1;
-                return None;
+                return Ok(None);
             }
         }
     };
@@ -121,26 +125,30 @@ fn effective(
         if has_entities(rr) {
             if wide.refused.contains(&row.order) {
                 counts.entity_refused += 1;
-                return None;
+                return Ok(None);
             }
             if !wide.entities.link(rr) {
                 counts.unlinked += 1;
             }
         }
     }
-    Some(rich)
+    Ok(Some(rich))
 }
 
 /// Folds one domain key's rules (in bundle order) into its value; `None` when no rule takes
 /// part (every one removed or none left).
-pub fn compile_key(wide: &BundleWide, rows: &[Row], counts: &mut CompileCounts) -> Option<KeyValue> {
+pub fn compile_key(
+    wide: &BundleWide,
+    rows: &[Row],
+    counts: &mut CompileCounts,
+) -> Result<Option<KeyValue>, TooManySuppressors> {
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let effects = resolve(&rules);
     let mut kv = KeyValue::default();
     let mut any = false;
     for (i, row) in rows.iter().enumerate() {
         let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
-        let Some(rich) = effective(wide, row, &effect, counts) else {
+        let Some(rich) = effective(wide, row, &effect, counts)? else {
             continue;
         };
         let Some(key) = domain_key(&row.rule) else {
@@ -161,7 +169,7 @@ pub fn compile_key(wide: &BundleWide, rows: &[Row], counts: &mut CompileCounts) 
         kv.add(folded);
         any = true;
     }
-    any.then_some(kv)
+    Ok(any.then_some(kv))
 }
 
 /// The bundle's patterns, compiled with the reference's admission.
@@ -190,13 +198,13 @@ pub fn compile_patterns(
     budget: usize,
     counts: &mut CompileCounts,
     cached: Option<PatternAdmission>,
-) -> Patterns {
+) -> Result<Patterns, TooManySuppressors> {
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let effects = resolve(&rules);
     let mut patterns = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
-        let Some(rich) = effective(wide, row, &effect, counts) else {
+        let Some(rich) = effective(wide, row, &effect, counts)? else {
             continue;
         };
         let r = &row.rule;
@@ -241,19 +249,23 @@ pub fn compile_patterns(
             PatternAdmit::Free
         };
     }
-    Patterns {
+    Ok(Patterns {
         patterns,
         admission: adm,
         rows,
-    }
+    })
 }
 
 /// Compiles every IP rule (rows in bundle order) into the inputs runs fold from.
-pub fn compile_ips(wide: &BundleWide, rows: &[Row], counts: &mut CompileCounts) -> Vec<IpRuleInput> {
-    compile_ips_ordered(wide, rows, counts)
+pub fn compile_ips(
+    wide: &BundleWide,
+    rows: &[Row],
+    counts: &mut CompileCounts,
+) -> Result<Vec<IpRuleInput>, TooManySuppressors> {
+    Ok(compile_ips_ordered(wide, rows, counts)?
         .into_iter()
         .map(|(_, i)| i)
-        .collect()
+        .collect())
 }
 
 /// [`compile_ips`] with each input's place in bundle order. `$badfilter` only relates rules with
@@ -263,13 +275,13 @@ pub fn compile_ips_ordered(
     wide: &BundleWide,
     rows: &[Row],
     counts: &mut CompileCounts,
-) -> Vec<(OrderKey, IpRuleInput)> {
+) -> Result<Vec<(OrderKey, IpRuleInput)>, TooManySuppressors> {
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let effects = resolve(&rules);
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
-        let Some(rich) = effective(wide, row, &effect, counts) else {
+        let Some(rich) = effective(wide, row, &effect, counts)? else {
             continue;
         };
         let r = &row.rule;
@@ -297,7 +309,7 @@ pub fn compile_ips_ordered(
             },
         ));
     }
-    out
+    Ok(out)
 }
 
 /// The IP-text pattern classes of the rules given (rules.md §6; bundles.md §6
@@ -415,8 +427,13 @@ pub fn expand_entities(
 }
 
 /// The rules of a group whose effective rich rule names an entity (with orders not yet set:
-/// entities don't depend on them).
-pub fn entity_candidates(purpose: BundlePurpose, rows: &[Row]) -> Vec<(OrderKey, RichRule)> {
+/// entities don't depend on them). `copies` counts the bundle-wide pass's suppressor copies on
+/// their own: the key, pattern and IP passes make the same copies again.
+pub fn entity_candidates(
+    purpose: BundlePurpose,
+    rows: &[Row],
+    copies: &mut SuppressorCopies,
+) -> Result<Vec<(OrderKey, RichRule)>, TooManySuppressors> {
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let effects = resolve(&rules);
     let mut out = Vec::new();
@@ -435,7 +452,7 @@ pub fn entity_candidates(purpose: BundlePurpose, rows: &[Row]) -> Vec<(OrderKey,
             }
             r.rich()
         } else {
-            match effective_rich(r, &effect) {
+            match effective_rich(r, &effect, copies)? {
                 Some(x) => x,
                 None => continue,
             }
@@ -446,7 +463,7 @@ pub fn entity_candidates(purpose: BundlePurpose, rows: &[Row]) -> Vec<(OrderKey,
             out.push((row.order.clone(), rr));
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -491,6 +508,7 @@ mod tests {
             &rows(&["||example.org^", "|example.org^$important"]),
             &mut c,
         )
+        .unwrap()
         .unwrap();
         assert!(
             kv.flags
@@ -502,10 +520,13 @@ mod tests {
                 &rows(&["||example.org^", "||example.org^$badfilter"]),
                 &mut c
             )
+            .unwrap()
             .is_none()
         );
         assert_eq!(c.badfiltered, 1);
-        let kv = compile_key(&wide, &rows(&["||rw.example^$dnsrewrite=1.2.3.4"]), &mut c).unwrap();
+        let kv = compile_key(&wide, &rows(&["||rw.example^$dnsrewrite=1.2.3.4"]), &mut c)
+            .unwrap()
+            .unwrap();
         assert!(kv.flags.contains(Flags::HAS_RICH));
     }
 

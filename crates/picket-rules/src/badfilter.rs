@@ -19,6 +19,7 @@
 //! unrelated rules). Picket resolves each `$badfilter` on its own, as the spec says.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::analysis::{Budget, Exhausted, KeyMatcher, Overlap, patterns_overlap};
 use crate::flags::Flags;
@@ -26,15 +27,19 @@ use crate::modifiers::{ClientCond, TagCond};
 use crate::rewrite::{RewriteCandidate, apply_rewrite_exceptions_by};
 use crate::rule::{Kind, PatternSpec, Rule, Suppressor};
 
-/// What `$badfilter` does to one rule.
+/// What `$badfilter` does to one rule. The lists are shared by every target of one identity
+/// group, so resolving costs the rules' count, not targets × `$badfilter` rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BadfilterEffect {
     /// Untouched.
     Kept,
     /// Removed by these `$badfilter` rules (indices).
-    Removed { by: Vec<usize> },
+    Removed { by: Arc<[usize]> },
     /// Removed only for queries one of `unless` matches.
-    Suppressed { by: Vec<usize>, unless: Vec<Suppressor> },
+    Suppressed {
+        by: Arc<[usize]>,
+        unless: Arc<[Suppressor]>,
+    },
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -81,48 +86,119 @@ pub fn resolve(rules: &[Rule]) -> Vec<BadfilterEffect> {
             by_identity.entry(id).or_default().push(i);
         }
     }
+    // One effect per identity group, shared by its targets.
+    let groups: HashMap<Identity<'_>, BadfilterEffect> = by_identity
+        .into_iter()
+        .map(|(id, bs)| {
+            let sups: Vec<Suppressor> = bs
+                .iter()
+                .filter_map(|&b| rules.get(b))
+                .map(Suppressor::of)
+                .collect();
+            let effect = if sups.iter().any(Suppressor::is_unconditional) {
+                BadfilterEffect::Removed { by: bs.into() }
+            } else {
+                BadfilterEffect::Suppressed {
+                    by: bs.into(),
+                    unless: sups.into(),
+                }
+            };
+            (id, effect)
+        })
+        .collect();
     rules
         .iter()
         .map(|r| {
             if !is_target(r) {
                 return BadfilterEffect::Kept;
             }
-            let Some(bs) = identity(r).and_then(|id| by_identity.get(&id)) else {
-                return BadfilterEffect::Kept;
-            };
-            let sups: Vec<Suppressor> = bs
-                .iter()
-                .filter_map(|&b| rules.get(b))
-                .map(Suppressor::of)
-                .collect();
-            if sups.iter().any(Suppressor::is_unconditional) {
-                BadfilterEffect::Removed { by: bs.clone() }
-            } else {
-                BadfilterEffect::Suppressed {
-                    by: bs.clone(),
-                    unless: sups,
-                }
-            }
+            identity(r)
+                .and_then(|id| groups.get(&id))
+                .cloned()
+                .unwrap_or(BadfilterEffect::Kept)
         })
         .collect()
 }
 
+/// The most suppressor copies one build may make into the rich rules of conditionally removed
+/// rules, each copy weighted by its condition's size ([`suppressor_weight`]). Every target of a
+/// conditional `$badfilter` carries all the suppressors of its identity group, so N targets that
+/// differ only in `$dnstype` or `$denyallow` and M conditional `$badfilter` rules make N×M copies;
+/// a feed of a few hundred KB could exhaust core's memory before the bundle's own limits apply.
+/// Real lists stay far below it.
+pub const MAX_SUPPRESSOR_COPIES: u64 = 100_000;
+
+/// What one copy of `s` costs against [`MAX_SUPPRESSOR_COPIES`]: one, plus each name, entity and
+/// query type of its condition.
+pub fn suppressor_weight(s: &Suppressor) -> u64 {
+    let types = s
+        .dnstype
+        .as_ref()
+        .map_or(0, |c| c.permitted.len().saturating_add(c.restricted.len()));
+    let n = 1usize
+        .saturating_add(s.denyallow.len())
+        .saturating_add(s.denyallow_entities.len())
+        .saturating_add(types);
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// The suppressor copies a build has made, against its cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuppressorCopies {
+    /// Weighted copies made so far.
+    pub made: u64,
+    pub cap: u64,
+}
+
+impl Default for SuppressorCopies {
+    fn default() -> Self {
+        SuppressorCopies {
+            made: 0,
+            cap: MAX_SUPPRESSOR_COPIES,
+        }
+    }
+}
+
+/// A build's conditional `$badfilter` rules would copy more suppressors than its cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "conditional $badfilter rules would copy more than {cap} suppressor conditions into the rules \
+     they target (many rules differing only in $dnstype or $denyallow, and many $badfilter rules \
+     with $dnstype or $denyallow for them): the build is refused"
+)]
+pub struct TooManySuppressors {
+    pub cap: u64,
+}
+
 /// Applies a resolution for the compiler: `None` for a removed rule; a rule whose removal is
 /// conditional comes back with its [`crate::rule::RichRule`] carrying the suppressors (it then
-/// folds as a rich rule).
-pub fn effective_rich(rule: &Rule, effect: &BadfilterEffect) -> Option<Option<crate::rule::RichRule>> {
-    match effect {
+/// folds as a rich rule). The copied suppressors are charged to `copies` first; past its cap
+/// nothing is copied and the build is refused.
+pub fn effective_rich(
+    rule: &Rule,
+    effect: &BadfilterEffect,
+    copies: &mut SuppressorCopies,
+) -> Result<Option<Option<crate::rule::RichRule>>, TooManySuppressors> {
+    Ok(match effect {
         BadfilterEffect::Kept => Some(rule.rich()),
         BadfilterEffect::Removed { .. } => None,
         BadfilterEffect::Suppressed { unless, .. } => {
+            let cost = unless
+                .iter()
+                .fold(0u64, |n, s| n.saturating_add(suppressor_weight(s)));
+            let made = copies.made.saturating_add(cost);
+            if made > copies.cap {
+                return Err(TooManySuppressors { cap: copies.cap });
+            }
+            copies.made = made;
             let mut rich = rule.rich().unwrap_or_else(|| crate::rule::RichRule {
                 flags: rule.flags.and(Flags::ALL_LEVELS),
                 ..crate::rule::RichRule::default()
             });
-            rich.unless = unless.clone();
+            rich.unless = unless.to_vec();
             Some(Some(rich))
         }
-    }
+    })
 }
 
 /// How one rule cancels another.
@@ -324,7 +400,9 @@ fn scan<F: PartialEq>(
             BadfilterEffect::Removed { by } | BadfilterEffect::Suppressed { by, .. } => by,
             BadfilterEffect::Kept => continue,
         };
-        for &b in by {
+        // Each target meets every `$badfilter` rule of its group.
+        budget.spend(u64::try_from(by.len()).unwrap_or(u64::MAX))?;
+        for &b in by.iter() {
             if feed(b) != feed(i) {
                 c.add(CancelKind::Badfilter, b, i);
             }
@@ -815,18 +893,20 @@ mod tests {
             "||g.example^$badfilter",                       // 13
         ]);
         let eff = resolve(&r);
-        assert_eq!(eff[0], BadfilterEffect::Removed { by: vec![7] });
-        assert_eq!(eff[1], BadfilterEffect::Removed { by: vec![7] });
+        assert_eq!(eff[0], BadfilterEffect::Removed { by: [7].into() });
+        assert_eq!(eff[1], BadfilterEffect::Removed { by: [7].into() });
         for i in [2, 3, 4, 5, 6, 12] {
             assert_eq!(eff[i], BadfilterEffect::Kept, "{i}");
         }
-        assert_eq!(eff[8], BadfilterEffect::Removed { by: vec![9] });
+        assert_eq!(eff[8], BadfilterEffect::Removed { by: [9].into() });
         assert!(
-            matches!(&eff[10], BadfilterEffect::Suppressed { by, unless } if by == &vec![11] && unless.len() == 1)
+            matches!(&eff[10], BadfilterEffect::Suppressed { by, unless } if **by == [11] && unless.len() == 1)
         );
-        let rich = effective_rich(&r[10], &eff[10]).unwrap().unwrap();
+        let mut copies = SuppressorCopies::default();
+        let rich = effective_rich(&r[10], &eff[10], &mut copies).unwrap().unwrap().unwrap();
         assert_eq!(rich.unless.len(), 1);
-        assert!(effective_rich(&r[0], &eff[0]).is_none());
+        assert_eq!(copies.made, 2, "one suppressor, one query type");
+        assert!(effective_rich(&r[0], &eff[0], &mut copies).unwrap().is_none());
     }
 
     #[test]

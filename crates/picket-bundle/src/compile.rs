@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use picket_rules::Flags;
-use picket_rules::badfilter::{BadfilterEffect, effective_rich, resolve};
+use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, effective_rich, resolve};
 use picket_rules::compile::{KeyValue, Part, can_match_ip_text, covering_subs, is_subsumed};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
 use picket_rules::flags::Level;
@@ -147,6 +147,12 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
     let mut expander = opts.psl.map(|l| EntityExpander::new(l, opts.max_entities));
     let mut out = Compiled::default();
     let mut classes: BTreeSet<IpPatternClass> = BTreeSet::new();
+    // Not capped: this is the reference build of a rule list the caller holds; core refuses a
+    // build past `picket_rules::badfilter::MAX_SUPPRESSOR_COPIES`.
+    let mut copies = SuppressorCopies {
+        made: 0,
+        cap: u64::MAX,
+    };
     for (i, r) in rules.iter().enumerate() {
         if r.kind.is_browser() || r.rule_type == RuleType::Browser {
             continue;
@@ -162,9 +168,9 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
             }
             r.rich()
         } else {
-            match effective_rich(r, &effect) {
-                Some(x) => x,
-                None => continue,
+            match effective_rich(r, &effect, &mut copies) {
+                Ok(Some(x)) => x,
+                Ok(None) | Err(_) => continue,
             }
         };
         let mut rich = rich;
