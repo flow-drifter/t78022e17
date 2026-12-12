@@ -1702,6 +1702,67 @@ async fn a_failed_build_keeps_the_previous_version() {
     assert_eq!(alert(&c, "bundle_build_failed:fb").await.unwrap().0, "resolved");
 }
 
+/// Conditional `$badfilter` rules copy their suppressors into every rule they target: a build that
+/// would copy more than `MAX_SUPPRESSOR_COPIES` is refused and the previous version stays, whether
+/// the million target × `$badfilter` pairs sit in one identity group or are split across keys.
+/// Below the cap, a conditional `$badfilter` still removes its target only for its own queries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn too_many_suppressor_copies_refuse_the_build() {
+    let c = core().await;
+    manual_feed(&c, "sf", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "sb",
+        json!({"id": "sb", "name": "sb", "feeds": [{"feed": "sf"}]}),
+    )
+    .await;
+    save(&c, "sf", "||c.example^\n||c.example^$badfilter,dnstype=AAAA\n").await;
+    let h1 = build(&c, "sb").await.unwrap();
+    let (b, pages, _) = load(&c, &h1);
+    let aaaa = Q {
+        qtype: 28,
+        ..Q::name("c.example")
+    };
+    assert_eq!(decide(&b, &pages, &Q::name("c.example")), "block");
+    assert_ne!(decide(&b, &pages, &aaaa), "block");
+    let m = reference(&c, "sb").await;
+    assert_eq!(decide_ref(&m, &Q::name("c.example")), "block");
+    assert_ne!(decide_ref(&m, &aaaa), "block");
+    // A million pairs: (groups, targets and conditional `$badfilter` rules per group). Each of
+    // the hundred groups stays below the cap on its own.
+    for (groups, n) in [(1, 1_000), (100, 100)] {
+        let mut feed = String::new();
+        for g in 0..groups {
+            for t in 0..n {
+                feed.push_str(&format!("||g{g}.example^$denyallow=t{t}.example\n"));
+            }
+            for x in 0..n {
+                feed.push_str(&format!("||g{g}.example^$badfilter,denyallow=b{x}.example\n"));
+            }
+        }
+        save(&c, "sf", &feed).await;
+        let mut events = c.state.compiler.events();
+        c.state.compiler.request(
+            &picket_core::compiler::BuildCx::of(&c.state),
+            "sb",
+            picket_core::compiler::Request::default(),
+            picket_core::scheduler::Priority::P0,
+        );
+        match common::wait::next_build(&c, &mut events, "sb").await {
+            picket_core::compiler::BuildEvent::Failed { error, .. } => {
+                assert!(error.contains("suppressor"), "{groups}: {error}");
+            }
+            e => panic!("expected the build to be refused ({groups} groups): {e:?}"),
+        }
+        assert_eq!(
+            build_row(&c, "sb").await.unwrap().1.as_deref(),
+            Some(h1.as_str()),
+            "the previous version stays"
+        );
+    }
+}
+
 /// Publishing (bundles.md §7; core.md §4): a new version changes the head an edge's config object
 /// names; a head past the edge's `bundle_budget_mib` isn't named (the edge keeps its version) and
 /// `bundle_over_budget` names the edge and the bundle; serving the config pins what it names.
