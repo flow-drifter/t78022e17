@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 
 const { ESLint } = createRequire(resolve('package.json'))('eslint');
 const eslint = new ESLint();
-const files = execFileSync('git', ['ls-files', '-z', '*.ts', '*.tsx', '*.js', '*.mjs'], { encoding: 'utf8' });
+const files = execFileSync('/usr/bin/git', ['ls-files', '-z', '*.ts', '*.tsx', '*.js', '*.mjs'], { encoding: 'utf8' });
 const plugins = new Set();
 const enabled = new Set();
 const seen = new Set();
