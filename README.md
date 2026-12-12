@@ -217,14 +217,14 @@ real deployments.
 ## CI
 
 `ci` and `packages` temporarily run their full suites on pushes to `main`, including docs-only
-pushes. CI, package builds, and CodeQL scans for different commits can run in parallel.
+pushes. `ci` can run different commits in parallel. For pushes to `main`, `packages` and
+`codeql` each finish their active run and keep only the newest pending push.
 A new push to a PR cancels that PR's older run.
 The first CI job, **Changes and lint**, runs typos and zizmor before the builds start.
 Weekly runs also select every build.
 Manual runs (**Actions → ci → Run workflow**) pick every job or a single group such as `rust`,
 `edge`, `deny`, `fuzz`, `workload`, `ui`, `browser-extension` or `container`.
-CodeQL runs in its own `codeql` workflow, so a slow scan doesn't hold up the next `main` CI run;
-it scans every push to `main`, weekly, and on demand (**Actions → codeql → Run workflow**).
+CodeQL also runs weekly and on demand (**Actions → codeql → Run workflow**).
 
 Draft PRs run spelling, shell and workflow lint. Changes to the main Rust workspace also get a
 formatting check, and dependency changes get a vulnerability review. Marking a PR ready for
@@ -244,8 +244,8 @@ review starts the full set of checks selected by its diff, including affected pa
 | Browser extension | `browser-extension/` | build, lint, tests, reproducible packages, Chromium and Firefox tests in the Playwright image |
 | Core container smoke test | Docker packaging or its smoke script | installs a small probe package in the image and checks the runtime user, default arguments, writable data directory and exit codes, and that no Debian package has a known vulnerability with a fix available (`scripts/check-image.sh`) |
 | Review dependency changes | PRs changing manifests, lockfiles or workflows | rejects new high/critical vulnerabilities, and any OSV advisory or malware report for a lockfile the PR changes (`scripts/check-osv.sh`) |
-| CodeQL (rust, javascript-typescript) | `codeql` workflow: all `main` pushes, weekly, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
-| CodeQL (rust, fuzz workspaces) | `codeql` workflow: all `main` pushes, weekly, or manually on `main` | `security-and-quality` for the harness code in `fuzz/`, under its own category (`.github/codeql/codeql-fuzz-config.yml`) |
+| CodeQL (rust, javascript-typescript) | `codeql` on pushes to `main`, weekly, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
+| CodeQL (rust, fuzz workspaces) | `codeql` on pushes to `main`, weekly, or manually on `main` | `security-and-quality` for the harness code in `fuzz/`, under its own category (`.github/codeql/codeql-fuzz-config.yml`) |
 | CI | always | the one check to require: fails if change selection failed or a picked job didn't pass |
 
 In Picket CI, `ubuntu-latest` uses hybrid runners and
