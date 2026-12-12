@@ -15,7 +15,7 @@ that pulled it in.
 
 1. Keep the shell script.
 2. cargo-deny's `bans` check scoped to the updater, with an updater-specific config whose
-   `allow` list names every permitted crate. cargo-deny is already pinned (0.22.1) for the
+   `allow` list names every permitted crate. cargo-deny is already pinned (0.22.3) for the
    workspace-wide `deny` CI job.
 3. A small development-only Rust checker over `cargo metadata`, which could keep separate
    policies for normal and build dependencies.
@@ -54,4 +54,4 @@ listed. `scripts/check-updater-deps.sh` is still the entry point. It runs
 - Changing the allowlist means editing TOML that cargo-deny validates, not a line format that a
   `sed` expression has to match.
 - Contributors running the check locally need cargo-deny (`scripts/install-ci-tool.sh cargo-deny`,
-  or `cargo install cargo-deny --version 0.22.1 --locked`).
+  or `cargo install cargo-deny --version 0.22.3 --locked`).

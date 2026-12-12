@@ -170,11 +170,11 @@ details.
 
 Core serves the web UI from `ui/dist`, which a fresh checkout doesn't have: without it, core
 serves a placeholder page and the sign-in and enrollment steps above have no UI to use. Build the
-UI first. It needs Node.js 26.13.1 or later (the version in `.node-version`, which CI uses);
+UI first. It needs Node.js 26.15.0 or later (the version in `.node-version`, which CI uses);
 [ui/README.md](ui/README.md) has its other commands.
 
 ```sh
-(cd ui && npm ci && npm run build)  # writes ui/dist; Node.js >= 26.13.1
+(cd ui && npm ci && npm run build)  # writes ui/dist; Node.js >= 26.15.0
 cargo build --workspace          # toolchain pinned in rust-toolchain.toml
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings

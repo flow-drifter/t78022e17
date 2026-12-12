@@ -174,7 +174,7 @@ jobs:
                 name=$(basename "$ws")
                 rm -rf "target/fuzz-out/corpus/$name"
                 mkdir -p target/fuzz-out/corpus
-                cp -r "$ws" "target/fuzz-out/corpus/$name"
+                cp -R "$ws" "target/fuzz-out/corpus/$name"
               done
             fi
           done

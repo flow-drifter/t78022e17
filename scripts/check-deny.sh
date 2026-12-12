@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 
 if ! cargo deny --version >/dev/null 2>&1; then
     echo "check-deny: cargo-deny is missing; install it with" >&2
-    echo "  cargo install cargo-deny --version 0.22.1 --locked" >&2
+    echo "  cargo install cargo-deny --version 0.22.3 --locked" >&2
     exit 1
 fi
 if [ ! -f deny.toml ]; then

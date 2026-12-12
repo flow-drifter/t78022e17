@@ -12,9 +12,9 @@ case "$tool:$platform" in
         url="https://github.com/bnjbvr/cargo-machete/releases/download/v$version/cargo-machete-v$version-x86_64-unknown-linux-musl.tar.gz"
         ;;
     cargo-deny:Linux-x86_64)
-        version=0.22.1
+        version=0.22.3
         requested=${CARGO_DENY_VERSION:-$version}
-        checksum=13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d
+        checksum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
         url="https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/cargo-deny-$version-x86_64-unknown-linux-musl.tar.gz"
         ;;
     cargo-zigbuild:Linux-x86_64)
@@ -48,21 +48,21 @@ case "$tool:$platform" in
         url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$version/cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz"
         ;;
     typos:Linux-x86_64)
-        version=1.52.2
+        version=1.53.0
         requested=${TYPOS_VERSION:-$version}
-        checksum=3b13d1291281d39d01822e54035636487a7a0f228e70097899b1e33aeb0e7e93
+        checksum=e9f7ad767336661a22b4977e929bdb8fef3d3d1ddb630e0cace651058e762681
         url="https://github.com/crate-ci/typos/releases/download/v$version/typos-v$version-x86_64-unknown-linux-musl.tar.gz"
         ;;
     zizmor:Linux-x86_64)
-        version=1.32.0
+        version=1.33.1
         requested=${ZIZMOR_VERSION:-$version}
-        checksum=bb110cc765eca9cd7efb2e284a956be5974c60027b0970f16397d86208a9957b
+        checksum=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
         url="https://github.com/zizmorcore/zizmor/releases/download/v$version/zizmor-x86_64-unknown-linux-gnu.tar.gz"
         ;;
     shellcheck:Linux-x86_64)
-        version=0.11.0
+        version=0.12.0
         requested=${SHELLCHECK_VERSION:-$version}
-        checksum=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+        checksum=28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
         url="https://github.com/koalaman/shellcheck/releases/download/v$version/shellcheck-v$version.linux.x86_64.tar.xz"
         ;;
     actionlint:Linux-x86_64)
