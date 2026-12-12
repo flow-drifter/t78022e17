@@ -94,6 +94,18 @@ fn receive(stream: &mut UnixStream, out: &mut File, mut remaining: u64, deadline
     out.sync_all()
 }
 
+/// Undo publication without copying the executables. A previous recovery
+/// may already have renamed the directory before the snapshot was removed.
+pub(crate) fn restage(bin: &Dir, version: &str) -> io::Result<()> {
+    if bin.lstat(version)?.is_some() {
+        let dir = bin.subdir(version)?;
+        dir.file().set_permissions(Permissions::from_mode(0o700))?;
+        bin.rename(version, INCOMING)?;
+        bin.sync()?;
+    }
+    Ok(())
+}
+
 /// The only variable part of the handoff is which files to fetch. Request
 /// their indices in manifest order. An acknowledgement follows durable publication.
 pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Manifest) -> io::Result<bool> {
@@ -110,23 +122,27 @@ pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Ma
         false
     };
     // After an acknowledged handoff the edge has no reason to reconnect.
-    // Only a fully verified local release can finish without a sender.
+    // A sender is required only if a file still needs to be transferred.
     let mut stream = match sys.release_stream(bin, gid) {
-        Ok(stream) => stream,
-        Err(e) if installed && e.kind() == io::ErrorKind::TimedOut => return Ok(false),
+        Ok(mut stream) => {
+            stream.set_write_timeout(Some(STALL))?;
+            stream.write_all(manifest.id().as_bytes())?;
+            Some(stream)
+        }
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => None,
         Err(e) => return Err(e),
     };
-    stream.set_write_timeout(Some(STALL))?;
-    stream.write_all(manifest.id().as_bytes())?;
     if !installed {
-        transfer(bin, sys, gid, manifest, &mut stream)?;
+        transfer(bin, sys, gid, manifest, stream.as_mut())?;
         if existed {
             bin.remove(version)?;
         }
         bin.rename(INCOMING, version)?;
         bin.sync()?;
     }
-    stream.write_all(&[u8::MAX])?;
+    if let Some(mut stream) = stream {
+        stream.write_all(&[u8::MAX])?;
+    }
     Ok(!existed)
 }
 
@@ -135,7 +151,7 @@ fn transfer(
     sys: &dyn System,
     gid: u32,
     manifest: &Manifest,
-    stream: &mut UnixStream,
+    mut stream: Option<&mut UnixStream>,
 ) -> io::Result<()> {
     if bin.lstat(INCOMING)?.is_none() {
         bin.mkdir(INCOMING, 0o700)?;
@@ -152,6 +168,7 @@ fn transfer(
     )?;
     let deadline = Instant::now() + TRANSFER;
     for (index, name, size) in needed {
+        let stream = stream.as_deref_mut().ok_or(io::ErrorKind::TimedOut)?;
         let mut out = dir.create_new(name, 0o600)?;
         stream.write_all(&[index])?;
         receive(stream, &mut out, size, deadline)?;

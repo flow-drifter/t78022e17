@@ -1186,6 +1186,34 @@ mod interrupted {
     }
 
     #[test]
+    fn interrupted_switch_returns_incomplete_release_to_staging() {
+        use std::os::unix::fs::MetadataExt;
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        w.update_crashing("switched", 1);
+        let edge = w.real("/data/picket/bin/1.5.0/picket-edge");
+        let original = std::fs::File::open(&edge).unwrap();
+        std::fs::remove_file(w.real("/data/picket/bin/1.5.0/picket-edge-helper")).unwrap();
+        let mut payloads = std::mem::take(&mut w.sys.st.borrow_mut().payloads);
+        failed(&w, stage::STAGE);
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+        assert_eq!(w.version_dirs(), ["1.4.0"]);
+        assert_eq!(mode(&w.real("/data/picket/bin/.incoming")), 0o700);
+        assert!(!w.snapshot_exists());
+
+        // A sender returns. Only the missing helper needs to be transferred.
+        let files = payloads.values_mut().next().unwrap();
+        files[0].clear();
+        files[2].clear();
+        w.sys.st.borrow_mut().payloads = payloads;
+        w.pending("1.5.0", Some("req"), false);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+        assert_eq!(original.metadata().unwrap().ino(), edge.metadata().unwrap().ino());
+        assert!(!w.exists("/data/picket/bin/.incoming"));
+    }
+
+    #[test]
     fn interrupted_handoff_rechecks_local_files_before_running_units() {
         let w = installed();
         w.release("1.5.0", None);

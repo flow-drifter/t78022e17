@@ -188,11 +188,10 @@ impl Run<'_> {
         let existing = result::read(&self.bin);
 
         // Interrupted update: recover from bin/.units-prev/ first.
-        let resumed_version = match snapshot::read(&self.bin) {
-            Ok(None) => None,
-            Ok(Some(snap)) => match self.recover(&snap, existing.as_ref()) {
-                Ok(version) => version,
-                Err(e) => {
+        match snapshot::read(&self.bin) {
+            Ok(None) => {}
+            Ok(Some(snap)) => {
+                if let Err(e) = self.recover(&snap, existing.as_ref()) {
                     log(&format!("recovery from {} failed: {e}", snapshot::NAME));
                     let pending = self.open_data().map(|d| read_pending(&d));
                     // The result is this run's: for its pending.json, or with none, for the
@@ -205,7 +204,7 @@ impl Run<'_> {
                     self.delete_pending(pending.as_ref());
                     return Ok(RunEnd::Result(r));
                 }
-            },
+            }
             Err(e) => {
                 log(&format!(
                     "can't read {}: {e}; run install to repair",
@@ -217,7 +216,7 @@ impl Run<'_> {
                 self.delete_pending(pending.as_ref());
                 return Ok(RunEnd::Result(r));
             }
-        };
+        }
 
         let Some(data) = self.open_data() else {
             return Ok(RunEnd::Nothing);
@@ -308,7 +307,7 @@ impl Run<'_> {
                 }
             };
         let created_version_dir = match release::stage(&self.bin, self.sys, self.gid, &version, &manifest) {
-            Ok(created) => created || resumed_version.as_ref() == Some(&version),
+            Ok(created) => created,
             Err(e) => {
                 log(&format!("stage: {e}"));
                 return Ok(self.finish(
@@ -661,12 +660,7 @@ impl Run<'_> {
 
     /// Interrupted update: roll back from the snapshot (unit files, enablement, `bin/current`,
     /// active states), unless a result shows the run that wrote it finished.
-    /// Return the version directory the interrupted run created for a still-pending retry.
-    fn recover(
-        &self,
-        snap: &Snapshot,
-        existing: Option<&UpdateResult>,
-    ) -> std::result::Result<Option<String>, String> {
+    fn recover(&self, snap: &Snapshot, existing: Option<&UpdateResult>) -> std::result::Result<(), String> {
         let m = &snap.manifest;
         let recorded = existing.filter(|r| r.result_id == m.result_id);
         if let Some(r) = recorded
@@ -680,7 +674,7 @@ impl Run<'_> {
                 r.result_id
             ));
             self.forget_snapshot(snap);
-            return Ok(None);
+            return Ok(());
         }
         let same_boot = self.sys.boot_id().map(|b| b == m.boot_id).unwrap_or(false);
         log(&format!(
@@ -693,20 +687,22 @@ impl Run<'_> {
             }
         ));
         self.roll_back(snap, same_boot)?;
-        // The edge may already have retired this request. Keep its files for
-        // re-verification and let the retry own cleanup if activation fails.
+        // Return the interrupted run's own directory to staging. A retry
+        // can reuse its files without leaving a damaged release published.
         if recorded.is_none()
             && m.created_version_dir
+            && is_release_version(&m.version)
+            && self.read_current().as_deref() != Some(m.version.as_str())
             && self.open_data().is_some_and(|data| {
                 matches!(read_pending(&data).state, PendingState::Valid(p)
                     if p.request_id == m.request_id && p.version == m.version)
             })
         {
-            snapshot::delete(&self.bin, self.sys).map_err(|e| e.to_string())?;
-            return Ok(Some(m.version.clone()));
+            release::restage(&self.bin, &m.version).map_err(|e| e.to_string())?;
+            return snapshot::delete(&self.bin, self.sys).map_err(|e| e.to_string());
         }
         self.forget_snapshot(snap);
-        Ok(None)
+        Ok(())
     }
 
     /// The rollback of edge.md §14 step 4. Each step is retried with backoff; a step that still
