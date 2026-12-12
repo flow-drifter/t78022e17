@@ -480,6 +480,32 @@ async fn adblock_round_trips_through_both_exports() {
     );
 }
 
+/// A hosts line with several names is one line per name in both exports: each holds its own rule
+/// and no other, so importing one doesn't bring back a name the feed's line has since lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hosts_line_with_several_names_round_trips_through_both_exports() {
+    let c = core_with(None).await;
+    create_feed(&c, json!({"id": "src", "name": "Hosts", "format": "hosts"})).await;
+    save(&c, "src", "0.0.0.0 a.example gone.example b.example\n").await;
+    runs_done(&c, "src", 1).await;
+    assert_eq!(entries(&c, "src").len(), 3);
+    save(&c, "src", "0.0.0.0 a.example b.example\n").await;
+    runs_done(&c, "src", 2).await;
+    let src = entries(&c, "src");
+    let raws: Vec<&str> = src.iter().map(|e| e.1.as_str()).collect();
+    assert_eq!(raws, ["0.0.0.0 a.example", "0.0.0.0 b.example"]);
+    for (id, export) in [
+        ("json", "/feeds/src/export"),
+        ("file", "/feeds/src/export?as=file"),
+    ] {
+        let body = get(&c, export).await.bytes().await.unwrap().to_vec();
+        let (st, v) = import(&c, &format!("/feeds/import?id={id}"), body).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        runs_done(&c, id, 1).await;
+        assert_eq!(entries(&c, id), src, "{export}");
+    }
+}
+
 /// A MISP warninglist: both exports imported with their `misp_type` and `picket_first_seen`
 /// dates; an empty feed's export too; a bad date is a parse error of its value, a key not in
 /// `list` ignored.

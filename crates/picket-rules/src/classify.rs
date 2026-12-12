@@ -281,9 +281,9 @@ pub fn is_block_address(ip: IpAddr) -> bool {
     }
 }
 
-/// urlfilter `NewHostRule`. Its comment stripping cuts the line one byte before the first `#`
-/// (`ruleText[0 : commentIndex-1]`), as AdGuard does. `None` when the line isn't a host rule.
-pub(crate) fn host_rule_items(line: &str, strict: bool) -> Option<Vec<Item>> {
+/// A host rule's tokens: its address and names, or a single name. The comment stripping cuts the
+/// line one byte before the first `#` (`ruleText[0 : commentIndex-1]`), as AdGuard does.
+fn host_rule_tokens(line: &str) -> impl Iterator<Item = &str> {
     let mut text = line;
     if let Some(idx) = line.find('#')
         && idx > 0
@@ -291,7 +291,20 @@ pub(crate) fn host_rule_items(line: &str, strict: bool) -> Option<Vec<Item>> {
         let cut = idx.saturating_sub(1);
         text = line.get(..cut).unwrap_or_else(|| line.get(..idx).unwrap_or(""));
     }
-    let mut tokens = text.split([' ', '\t']).filter(|t| !t.is_empty());
+    text.split([' ', '\t']).filter(|t| !t.is_empty())
+}
+
+/// The address of a hosts line and its names as written, one for each item of
+/// [`host_rule_items`]. `None` when the line doesn't start with an address.
+pub(crate) fn hosts_line_names(line: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
+    let mut tokens = host_rule_tokens(line);
+    let address = tokens.next().filter(|t| parse_go_ip(t).is_some())?;
+    Some((address, tokens))
+}
+
+/// urlfilter `NewHostRule`. `None` when the line isn't a host rule.
+pub(crate) fn host_rule_items(line: &str, strict: bool) -> Option<Vec<Item>> {
+    let mut tokens = host_rule_tokens(line);
     let first = tokens.next()?;
     let rest: Vec<&str> = tokens.collect();
     if rest.is_empty() {

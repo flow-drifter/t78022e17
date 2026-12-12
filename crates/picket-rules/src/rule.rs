@@ -264,7 +264,8 @@ pub struct Rule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub rule: Rule,
-    /// The line as written (trimmed).
+    /// The line as written (trimmed); for a hosts line with several names, its address and this
+    /// rule's name as written, a line that gives this rule alone.
     pub raw: String,
     /// 1-based line number (for MISP, the 1-based index in `list`).
     pub line_no: u64,
