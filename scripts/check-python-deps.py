@@ -62,10 +62,10 @@ def scanned(file: str) -> bool:
 
 def pip_reads_only_files(args: str) -> bool:
     """Whether `pip install` names requirements files the scan reads, and no package."""
-    words, files = iter(args.replace("--requirement=", "-r ").split()), 0
+    words, files = iter(args.replace("--requirement", "-r").split()), 0
     for word in words:
-        if word in ("-r", "--requirement"):
-            if not scanned(next(words, "")):
+        if word.startswith("-r"):  # `-r FILE`, `-rFILE` or `-r=FILE`
+            if not scanned(word[2:].lstrip("=") or next(words, "")):
                 return False
             files += 1
         elif not word.startswith("-"):
