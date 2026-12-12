@@ -80,6 +80,14 @@ export function parseCoreUrl(raw: string): UrlCheck | { ok: true; url: null } {
 }
 
 /**
+ * Core UI's Browser extension page, on the origin of core's UI URL: it lists the builds core
+ * serves for its release, with their SHA-256 sums and install steps.
+ */
+export function coreExtensionPage(coreUrl: string): string {
+  return new URL('/browser-extension', coreUrl).href;
+}
+
+/**
  * The host permission pattern for an origin. Match patterns carry no port (Firefox ignores ports;
  * Chromium matches every port when none is given), so the edge's port needs nothing extra.
  */

@@ -8,7 +8,7 @@ import browser from 'webextension-polyfill';
 import { describeError } from '../shared/api';
 import { send } from '../shared/messages';
 import { DETECTION_ON, DETECTION_ON_AFTER_RESTART, DETECTION_PERMISSIONS } from '../shared/permissions';
-import { originPattern, parseCoreUrl, parseEdgeUrl, type UrlCheck } from '../shared/settings';
+import { coreExtensionPage, originPattern, parseCoreUrl, parseEdgeUrl, type UrlCheck } from '../shared/settings';
 import { byId, setText } from './dom';
 
 interface Permissions {
@@ -101,11 +101,25 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
   const listOut = byId('list-url', HTMLInputElement);
   const listStatus = byId('list-status', HTMLElement);
   const copy = byId('copy-url', HTMLButtonElement);
+  const updateNone = byId('update-none', HTMLElement);
+  const updateRow = byId('update-link-row', HTMLElement);
+  const updateLink = byId('update-link', HTMLAnchorElement);
 
   const show = (el: HTMLElement, text: string, kind: 'info' | 'error' | 'ok' = 'info'): void => {
     el.hidden = text.length === 0;
     el.className = `status ${kind}`;
     setText(el, text);
+  };
+
+  /** Links core's Browser extension page for the saved core UI URL, if any. */
+  const showUpdateLink = (coreUrl: string | null): void => {
+    updateNone.hidden = coreUrl !== null;
+    updateRow.hidden = coreUrl === null;
+    if (coreUrl === null) {
+      updateLink.removeAttribute('href');
+    } else {
+      updateLink.href = coreExtensionPage(coreUrl);
+    }
   };
 
   let savedEdge: string | null = null;
@@ -159,6 +173,7 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
         await env.removePermissions({ origins: [originPattern(savedEdge)] }).catch(() => false);
       }
       savedEdge = r.value.edgeUrl;
+      showUpdateLink(r.value.coreUrl);
       if (listBase.value.trim() === '' && r.value.coreUrl !== null) {
         listBase.value = new URL(r.value.coreUrl).origin;
         refreshList();
@@ -238,6 +253,7 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
     if (ui.acted) {
       return;
     }
+    showUpdateLink(s.value.coreUrl);
     edgeInput.value = s.value.edgeUrl ?? '';
     coreInput.value = s.value.coreUrl ?? '';
     detection.checked = s.value.detection;

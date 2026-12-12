@@ -34,6 +34,19 @@ describe('setup', () => {
     expect($<HTMLInputElement>('core-url').value).toBe('https://core.home.arpa:8443/');
     expect($<HTMLInputElement>('detection').checked).toBe(true);
     expect($<HTMLInputElement>('list-base').value).toBe('https://core.home.arpa:8443');
+    expect($('update-link-row').hidden).toBe(false);
+    expect($('update-none').hidden).toBe(true);
+    expect($<HTMLAnchorElement>('update-link').href).toBe('https://core.home.arpa:8443/browser-extension');
+  });
+
+  it("asks for core's UI URL to link the updates", async () => {
+    background({ getState: () => state({ coreUrl: null }) });
+    startOptions(env());
+    await vi.waitFor(() => {
+      expect($('update-none').hidden).toBe(false);
+    });
+    expect($('update-link-row').hidden).toBe(true);
+    expect($<HTMLAnchorElement>('update-link').hasAttribute('href')).toBe(false);
   });
 
   it("requests the edge origin's permission within the user's action, saves, then tests GET /v1/temporary-allows", async () => {
