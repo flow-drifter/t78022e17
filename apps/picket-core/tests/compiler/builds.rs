@@ -1339,7 +1339,10 @@ async fn heads_are_those_the_table_store_gave() {
 /// store numbered them in the order its chunked insert read the staging table, which was by
 /// key inside a chunk, so the ids of the two differ inside a run. The digest was recorded on
 /// the commit that added it; an id that changes from there on fails this test.
-const ORACLE_ENTRIES: (usize, &str, &str) = (1830, "be46f8b64536c1f0", "9d7f12cb70c982e5");
+///
+/// Both were regenerated when each rule of a hosts line with several names got a line of its own
+/// as its raw text (#609): only the raw text of `h2.example` and `h3.example` changed.
+const ORACLE_ENTRIES: (usize, &str, &str) = (1830, "55ff7b49179b5beb", "26610b0d146705ca");
 
 /// One line of [`oracle_entries`] after the feed and the id: what a stored entry is, its line,
 /// its runs, and whether its source dropped it.
