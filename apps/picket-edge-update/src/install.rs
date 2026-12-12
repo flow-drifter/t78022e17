@@ -664,49 +664,43 @@ fn ensure_path(
 }
 
 /// Opens the directory `logical`, creating it and any missing parents (root-owned, 0755), once
-/// every existing directory from `/` down to it is one only root can change: owned by root and
-/// not writable by group or others. Links on the way are followed, which is safe only then: a
-/// link in a directory another user can change (say, under a custom `data_dir`) could send what
-/// the updater creates there, and the owner it gives, anywhere, systemd's unit directory
-/// included.
+/// every existing directory the path passes through is one only root can change: owned by root
+/// and not writable by group or others. Links on the way are followed one component at a time
+/// ([`fsx::resolve_dir_checked`]), so the directories a link's target passes through are checked
+/// too, not just where it ends. Following them is safe only then: a link in a directory another
+/// user can change (say, under a custom `data_dir`) could send what the updater creates there,
+/// and the owner it gives, anywhere, systemd's unit directory included.
 fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> {
-    let mut chain: Vec<&Path> = logical.ancestors().collect();
-    chain.reverse();
-    let mut held: Option<Dir> = None;
-    let mut creating = false;
-    for dir in chain {
-        if !creating {
-            match Dir::open_follow(root, dir) {
-                Ok(d) => {
-                    let md = d.metadata()?;
-                    let (uid, _) = sys.owner(&md, dir);
-                    let mode = md.permissions().mode();
-                    if uid != 0 || mode & 0o022 != 0 {
-                        crate::bail!(
-                            "{} can be changed by a user other than root (owner uid {uid}, mode {:o}); \
-                             a directory the updater creates must be under directories only root \
-                             can change",
-                            dir.display(),
-                            mode & 0o7777
-                        );
-                    }
-                    held = Some(d);
-                    continue;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => creating = true,
-                Err(e) if is_link_or_not_dir(&e) => crate::bail!("{} is not a directory", dir.display()),
-                Err(e) => return Err(e).with_context(|| format!("can't open {}", dir.display())),
-            }
+    let (mut held, missing) = fsx::resolve_dir_checked(root, logical, &mut |d| {
+        let md = d.metadata()?;
+        let (uid, _) = sys.owner(&md, d.logical());
+        let mode = md.permissions().mode();
+        if uid != 0 || mode & 0o022 != 0 {
+            return Err(std::io::Error::other(format!(
+                "{} can be changed by a user other than root (owner uid {uid}, mode {:o}); \
+                 a directory the updater creates must be under directories only root can change",
+                d.logical().display(),
+                mode & 0o7777
+            )));
         }
-        // The rest is missing: created by root in the directory just checked or created, 0755
-        // whatever the umask (a group-writable one would be refused on the next run).
-        let (Some(parent), Some(name)) = (held.as_ref(), dir.file_name()) else {
-            crate::bail!("can't create {}", dir.display());
-        };
-        let (d, _) = ensure_dir(parent, sys, &name.to_string_lossy(), (0, 0), 0o755, false)?;
-        held = Some(d);
+        Ok(())
+    })
+    .map_err(|e| {
+        if is_link_or_not_dir(&e) {
+            Error::msg(format!(
+                "{} is not a directory, or has too many links",
+                logical.display()
+            ))
+        } else {
+            Error::msg(format!("can't open {}: {e}", logical.display()))
+        }
+    })?;
+    // The rest is missing: created by root in the directory just checked or created, 0755
+    // whatever the umask (a group-writable one would be refused on the next run).
+    for name in missing {
+        held = ensure_dir(&held, sys, &name.to_string_lossy(), (0, 0), 0o755, false)?.0;
     }
-    held.ok_or_else(|| Error::msg(format!("can't open {}", logical.display())))
+    Ok(held)
 }
 
 /// Opens `parent/name`, creating it (with `owner` and `mode`) if missing. A link or

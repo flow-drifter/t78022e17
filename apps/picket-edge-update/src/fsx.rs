@@ -9,6 +9,7 @@
 //! Every path is handled as a *logical* absolute path (as the units and the spec name it) under a
 //! [`Root`] prefix, which is `/` in production and a temporary directory in tests.
 
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -439,6 +440,12 @@ pub fn is_normal_absolute(p: &Path) -> bool {
             .all(|c| !c.is_empty() && c != b"." && c != b".." && !c.contains(&0))
 }
 
+enum ResolvedDir {
+    Open(Dir),
+    /// The last directory opened and the names still to come, the first of them missing.
+    Missing(Dir, Vec<OsString>),
+}
+
 /// Resolves symlinks in an absolute logical directory path under `root`, opening each component
 /// relative to the previous open directory handle (`O_DIRECTORY | O_NOFOLLOW` via
 /// `/proc/self/fd/<fd>/<name>`) and returning the retained open [`Dir`] handle alongside its
@@ -450,15 +457,15 @@ pub fn is_normal_absolute(p: &Path) -> bool {
 /// Fails with `NotFound` if a component is missing, `ENOTDIR` if any component (including the
 /// final one, with or without a trailing slash) is not a directory, `ELOOP` after
 /// [`MAX_SYMLINKS`] symlinks or depth [`MAX_RESOLVE_DEPTH`], or `InvalidInput` if `logical` isn't
-/// absolute or contains NUL.
-enum ResolvedDir {
-    Open(Dir),
-    Missing(PathBuf),
-}
-
-fn resolve_dir_inner(root: &Root, logical: &Path, allow_missing: bool) -> io::Result<ResolvedDir> {
+/// absolute or contains NUL. `check` is called on every directory opened on the way, `root`'s
+/// `/` included, before anything is opened in it; its error ends the walk.
+fn resolve_dir_inner(
+    root: &Root,
+    logical: &Path,
+    allow_missing: bool,
+    check: &mut dyn FnMut(&Dir) -> io::Result<()>,
+) -> io::Result<ResolvedDir> {
     use std::collections::VecDeque;
-    use std::ffi::OsString;
     use std::path::Component;
 
     enum Step {
@@ -495,6 +502,7 @@ fn resolve_dir_inner(root: &Root, logical: &Path, allow_missing: bool) -> io::Re
     };
 
     let root_dir = Dir::open_follow(root, "/")?;
+    check(&root_dir)?;
     let mut stack: Vec<Dir> = Vec::new();
     let mut pending: VecDeque<Step> = VecDeque::new();
     push_front(&mut pending, logical)?;
@@ -527,11 +535,12 @@ fn resolve_dir_inner(root: &Root, logical: &Path, allow_missing: bool) -> io::Re
                 entry_path.push(&name);
                 match open_dir_nofollow(&entry_path) {
                     Ok(file) => {
-                        let next_logical = cur.logical.join(&name);
-                        stack.push(Dir {
+                        let next = Dir {
                             file,
-                            logical: next_logical,
-                        });
+                            logical: cur.logical.join(&name),
+                        };
+                        check(&next)?;
+                        stack.push(next);
                     }
                     Err(e) if is_link_or_not_dir(&e) => match fs::read_link(&entry_path) {
                         Ok(target) => {
@@ -549,14 +558,14 @@ fn resolve_dir_inner(root: &Root, logical: &Path, allow_missing: bool) -> io::Re
                         // append only remaining plain components onto `cur`; traversing `..`
                         // through a nonexistent directory is invalid on POSIX and could otherwise
                         // bypass symlink resolution on an existing ancestor.
-                        let mut out = cur.logical.join(name);
+                        let mut names = vec![name];
                         while let Some(rem) = pending.pop_front() {
                             match rem {
-                                Step::Name(n) => out.push(n),
+                                Step::Name(n) => names.push(n),
                                 Step::Root | Step::Parent => return Err(e),
                             }
                         }
-                        return Ok(ResolvedDir::Missing(out));
+                        return Ok(ResolvedDir::Missing(stack.pop().unwrap_or(root_dir), names));
                     }
                     Err(e) => return Err(e),
                 }
@@ -567,9 +576,9 @@ fn resolve_dir_inner(root: &Root, logical: &Path, allow_missing: bool) -> io::Re
 }
 
 pub fn resolve_dir(root: &Root, logical: &Path) -> io::Result<Dir> {
-    match resolve_dir_inner(root, logical, false)? {
+    match resolve_dir_inner(root, logical, false, &mut |_| Ok(()))? {
         ResolvedDir::Open(d) => Ok(d),
-        ResolvedDir::Missing(_) => unreachable!("allow_missing is false"),
+        ResolvedDir::Missing(..) => unreachable!("allow_missing is false"),
     }
 }
 
@@ -578,9 +587,23 @@ pub fn resolve_dir(root: &Root, logical: &Path) -> io::Result<Dir> {
 /// into an unmounted SSD or an uncreated path under `/data/picket/helper`), appends the remaining
 /// lexical components instead of failing.
 pub fn resolve_logical_allowing_missing(root: &Root, logical: &Path) -> io::Result<PathBuf> {
-    match resolve_dir_inner(root, logical, true)? {
+    match resolve_dir_inner(root, logical, true, &mut |_| Ok(()))? {
         ResolvedDir::Open(d) => Ok(d.logical().to_path_buf()),
-        ResolvedDir::Missing(p) => Ok(p),
+        ResolvedDir::Missing(d, names) => Ok(names.iter().fold(d.logical, |p, n| p.join(n))),
+    }
+}
+
+/// Like [`resolve_logical_allowing_missing`], but returns the last directory opened, held open,
+/// with the names still missing below it (empty when `logical` exists), and calls `check` on
+/// every directory it opens, including those a link's target passes through.
+pub fn resolve_dir_checked(
+    root: &Root,
+    logical: &Path,
+    check: &mut dyn FnMut(&Dir) -> io::Result<()>,
+) -> io::Result<(Dir, Vec<OsString>)> {
+    match resolve_dir_inner(root, logical, true, check)? {
+        ResolvedDir::Open(d) => Ok((d, Vec::new())),
+        ResolvedDir::Missing(d, names) => Ok((d, names)),
     }
 }
 

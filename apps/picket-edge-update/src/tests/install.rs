@@ -538,6 +538,78 @@ fn a_data_dirs_missing_parents_are_created_0755_and_accepted_again() {
     w.install("1.4.0", false).unwrap();
 }
 
+/// Writes an `edge.json` naming `data_dir`.
+fn set_data_dir(w: &World, data_dir: &str) {
+    std::fs::write(
+        w.real("/data/picket/etc/edge.json"),
+        format!(
+            "{{\"data_dir\": \"{data_dir}\", \"release_keys\": [\"{}\"]}}",
+            w.keys.pub_b64
+        ),
+    )
+    .unwrap();
+}
+
+/// A root-owned link that leads through a directory another user can change is refused, even
+/// when the chain ends in a directory only root can change: that user could aim the link it
+/// controls anywhere, systemd's unit directory included.
+#[test]
+fn a_data_dir_through_a_link_into_a_directory_another_user_can_change_is_refused() {
+    let w = World::new(Platform::Unifi);
+    std::fs::create_dir_all(w.real("/etc/systemd/system")).unwrap();
+    std::fs::create_dir_all(w.real("/home/picket")).unwrap();
+    w.sys.set_owner("/home/picket", 880, 880);
+    std::os::unix::fs::symlink("/etc/systemd/system", w.real("/home/picket/anchor")).unwrap();
+    std::fs::create_dir_all(w.real("/srv")).unwrap();
+    std::os::unix::fs::symlink("/home/picket/anchor", w.real("/srv/state-link")).unwrap();
+    set_data_dir(&w, "/srv/state-link/picket.service.d");
+    let e = w.install("1.4.0", false).unwrap_err().to_string();
+    assert!(
+        e.contains("/home/picket can be changed by a user other than root"),
+        "{e}"
+    );
+    assert!(
+        !w.exists("/etc/systemd/system/picket.service.d"),
+        "nothing created through the link"
+    );
+    assert!(
+        std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err(),
+        "refused before a release is selected"
+    );
+}
+
+/// A `data_dir` behind links only root can change installs, and its missing parents, wherever
+/// the links lead, are created there.
+#[test]
+fn a_data_dir_behind_root_only_links_installs_with_missing_parents() {
+    let w = World::new(Platform::Unifi);
+    std::fs::create_dir_all(w.real("/vol/a")).unwrap();
+    std::os::unix::fs::symlink("vol/a", w.real("/state-link")).unwrap();
+    std::os::unix::fs::symlink("/state-link", w.real("/via-link")).unwrap();
+    set_data_dir(&w, "/via-link/new/deep/var");
+    w.install("1.4.0", false).unwrap();
+    for dir in ["/vol/a/new", "/vol/a/new/deep"] {
+        assert_eq!(mode(&w.real(dir)), 0o755, "{dir}");
+    }
+    assert!(w.exists("/vol/a/new/deep/var"));
+    w.install("1.4.0", false).unwrap();
+}
+
+/// A link loop on the way to `data_dir` fails with an error, before a release is selected.
+#[test]
+fn a_data_dir_behind_a_link_loop_is_refused() {
+    let w = World::new(Platform::Unifi);
+    std::os::unix::fs::symlink("/loop-b", w.real("/loop-a")).unwrap();
+    std::os::unix::fs::symlink("/loop-a", w.real("/loop-b")).unwrap();
+    set_data_dir(&w, "/loop-a/picket");
+    let e = w.install("1.4.0", false).unwrap_err().to_string();
+    assert!(
+        e.contains("/loop-a is not a directory, or has too many links"),
+        "{e}"
+    );
+    assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+}
+
 /// A re-run repairs `bin/current` when it points anywhere but `bin/<version>`, even at a
 /// directory of the same name elsewhere (edge-unifi.md §2).
 #[test]
