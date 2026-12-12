@@ -683,6 +683,17 @@ fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> 
                 mode & 0o7777
             )));
         }
+        if mode & 0o7777 == UNFINISHED_DIR {
+            fix_meta(
+                sys,
+                d.file(),
+                d.logical(),
+                (0, 0),
+                0o755,
+                &mut InstallReport::default(),
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
         Ok(())
     })
     .map_err(|e| {
@@ -709,8 +720,15 @@ fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> 
     Ok(held)
 }
 
+/// The mode [`ensure_dir`] creates a directory with, before it gives it its owner and then its
+/// mode. Only the owner (root) can use it, and the sticky bit, which no directory the updater
+/// makes keeps, marks it as unfinished: a run cut short leaves it so, and the next run finishes
+/// it. A umask clears only group and other bits, so the mode is exact.
+const UNFINISHED_DIR: u32 = 0o1700;
+
 /// Opens `parent/name`, creating it (with `owner` and `mode`) if missing. A link or
-/// non-directory there is refused, never followed. Returns whether it was created.
+/// non-directory there is refused, never followed. Returns whether it was created, or found
+/// unfinished ([`UNFINISHED_DIR`]) and finished.
 fn ensure_dir(
     parent: &Dir,
     sys: &dyn System,
@@ -721,19 +739,25 @@ fn ensure_dir(
 ) -> Result<(Dir, bool)> {
     match parent.subdir(name) {
         Ok(d) => {
-            if fix_existing {
+            // Ours if root (before the chown) or `owner` (after it) owns it; anyone else's
+            // directory is left as it is.
+            let md = d.metadata()?;
+            let uid = sys.owner(&md, d.logical()).0;
+            let unfinished = md.mode() & 0o7777 == UNFINISHED_DIR && (uid == 0 || uid == owner.0);
+            if fix_existing || unfinished {
                 let mut scratch = InstallReport::default();
                 fix_meta(sys, d.file(), d.logical(), owner, mode, &mut scratch)?;
             }
-            Ok((d, false))
+            Ok((d, unfinished))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             parent
-                .mkdir(name, mode)
+                .mkdir(name, UNFINISHED_DIR)
                 .with_context(|| format!("can't create {}", parent.logical_at(name).display()))?;
             let d = parent.subdir(name)?;
-            d.file().set_permissions(std::fs::Permissions::from_mode(mode))?;
+            // The owner first and the mode last, so the mode says whether both are done.
             sys.chown(d.file(), d.logical(), owner.0, owner.1)?;
+            d.file().set_permissions(std::fs::Permissions::from_mode(mode))?;
             Ok((d, true))
         }
         Err(e) if is_link_or_not_dir(&e) => Err(Error::msg(format!(
