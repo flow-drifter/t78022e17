@@ -260,7 +260,7 @@ assemble() {
 		check "edge release $vn signed with the run's key" sign_release "$vn" "$out/next/edge"
 		rm -rf "$keydir"
 	else
-		check "edge manifest ready for signing" create_release_manifest "$v" "$out/edge"
+		check "edge manifest ready for signing" create_release_manifest "$v" "$out/edge/picket-edge-$v-$arch"
 	fi
 	cp browser-extension/dist/*.zip browser-extension/dist/*.xpi browser-extension/dist/*.sha256 "$out/extension/"
 	cp -R ui/dist "$out/ui/dist"
@@ -401,10 +401,13 @@ edge_symbols() ( # version
 )
 
 # Reproducible archive of the named directory.
-tar_gz() { # staging directory, name, output directory
-	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$1" -cf - "$2" |
-		gzip -n -9 > "$3/$2.tar.gz"
-}
+tar_gz() (
+	source_dir=$1
+	archive_name=$2
+	output_dir=$3
+	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$source_dir" -cf - "$archive_name" |
+		gzip -n -9 > "$output_dir/$archive_name.tar.gz"
+)
 
 edge_symbols_match() ( # version
 	unpacked=$(mktemp -d)
@@ -429,20 +432,25 @@ edge_symbols_match() ( # version
 	done
 )
 
-create_release_manifest() { # version, dir
-	cargo run --locked --quiet -p picket-release -- create "$1" "$arch" "$2/picket-edge-$1-$arch"
-}
+create_release_manifest() (
+	release_version=$1
+	release_dir=$2
+	cargo run --locked --quiet -p picket-release -- create "$release_version" "$arch" "$release_dir"
+)
 
 # Sign the standalone installer and the exact stripped files for online updates.
 # Verify the latter with the same code the privileged updater can use.
-sign_release() ( # version, dir
-	dir="$2/picket-edge-$1-$arch"
-	minisign -S -s "$keydir/release.key" -m "$dir.tar.gz" -x "$dir.tar.gz.minisig" \
-		-t "picket-edge $1 $arch" > /dev/null || return 1
-	create_release_manifest "$1" "$2" || return 1
-	minisign -S -s "$keydir/release.key" -m "$dir/manifest.json" -x "$dir/manifest.json.minisig" \
-		-t "picket-edge-manifest $1 $arch" > /dev/null || return 1
-	cargo run --locked --quiet -p picket-release -- verify "$1" "$arch" "$dir" "$PICKET_RELEASE_PUB"
+sign_release() (
+	release_version=$1
+	output_dir=$2
+	release_dir="$output_dir/picket-edge-$release_version-$arch"
+	minisign -S -s "$keydir/release.key" -m "$release_dir.tar.gz" -x "$release_dir.tar.gz.minisig" \
+		-t "picket-edge $release_version $arch" > /dev/null || return 1
+	create_release_manifest "$release_version" "$release_dir" || return 1
+	manifest="$release_dir/manifest.json"
+	minisign -S -s "$keydir/release.key" -m "$manifest" -x "$manifest.minisig" \
+		-t "picket-edge-manifest $release_version $arch" > /dev/null || return 1
+	cargo run --locked --quiet -p picket-release -- verify "$release_version" "$arch" "$release_dir" "$PICKET_RELEASE_PUB"
 )
 
 # Reuse the four executables. The synthetic core package uses independent Cargo-deb staging.
