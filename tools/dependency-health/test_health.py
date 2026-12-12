@@ -40,6 +40,25 @@ source = "registry"
         self.assertEqual(report.inventory("package-lock.json", json.dumps({"packages": packages})),
                          {("actual", "2"): "MIT"})
 
+    @patch("upstream.fetch", return_value={"Version": "v1.2.3"})
+    @patch("upstream.GO")
+    def test_go_inventory_and_weekly_check_use_the_same_requirements(self, go, fetch):
+        go.read_text.return_value = """
+require example.org/lib v1.0.0
+require (
+    github.com/org/pkg v1.2.3 // indirect
+)
+exclude (
+    example.org/lib v0.9.0
+)
+"""
+        expected = {("example.org/lib", "v1.0.0"), ("github.com/org/pkg", "v1.2.3")}
+        self.assertEqual(set(report.inventory("go.mod", go.read_text())), expected)
+        repos = {}
+        self.assertEqual(list(upstream.go_packages(repos)), ["Go example.org/lib v1.0.0, latest v1.2.3"])
+        self.assertEqual(repos, {"example.org/lib": None, "github.com/org/pkg": "github.com/org/pkg"})
+        self.assertEqual(fetch.call_count, 2)
+
     def test_base_commit_is_not_an_empty_inventory(self):
         self.assertIn("Cargo.lock", report.files("HEAD"))
         self.assertIn("browser-extension/package-lock.json", report.files("HEAD"))

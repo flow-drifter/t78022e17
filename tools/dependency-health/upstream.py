@@ -10,7 +10,7 @@ import subprocess
 import time
 import urllib.parse
 
-from report import GO, NODE_ROOTS, files, read_json, toml
+from report import GO, NODE_ROOTS, files, go_requirements, read_json, toml
 
 
 def fetch(url):
@@ -135,11 +135,13 @@ def rust_packages(repos):
 
 
 def go_packages(repos):
-    for name, pin in re.findall(r"^\s*(\S+) (v\S+)", GO.read_text(), re.M):
+    for name, pin in go_requirements(GO.read_text()):
         if name.startswith("github.com/"):
             repos[name] = name
         elif name.startswith("golang.org/x/"):
             repos[name] = "github.com/golang/" + name.split("/")[-1]
+        else:
+            repos[name] = None
         path = re.sub("[A-Z]", lambda m: "!" + m[0].lower(), name)
         latest = fetch(f"https://proxy.golang.org/{path}/@latest")["Version"]
         if pin != latest:

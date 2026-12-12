@@ -91,11 +91,27 @@ def npm_exclusive(packages):
     return Counter(next(iter(roots)) for roots in owners.values() if len(roots) == 1)
 
 
+def go_requirements(data):
+    """Read single and grouped requirements, ignoring replace and exclude blocks."""
+    grouped = False
+    for line in data.splitlines():
+        fields = line.partition("//")[0].split()
+        if not fields:
+            continue
+        if fields == ["require", "("]:
+            grouped = True
+        elif fields == [")"]:
+            grouped = False
+        elif fields[0] == "require" or grouped:
+            name, version = fields if grouped else fields[1:]
+            yield name.strip('"'), version
+
+
 def inventory(file, data):
     if file.endswith("Cargo.lock"):
         return {(p["name"], p["version"]): "" for p in tomllib.loads(data)["package"] if "source" in p}
     if file.endswith("go.mod"):
-        return {pair: "" for pair in re.findall(r"^\s*(\S+) (v\S+)", data, re.M)}
+        return dict.fromkeys(go_requirements(data), "")
     return {(p.get("name", k.split("node_modules/")[-1]), p["version"]): p.get("license", "unknown")
             for k, p in json.loads(data)["packages"].items() if k}
 

@@ -5,6 +5,12 @@ steps to the application builds or required CI job. Queueing and contention for 
 runners can still affect elapsed time. This PR also changes the shared tool installer,
 so existing path filters select extra checks for this particular change.
 
+On [the first hosted run](https://github.com/flow-drifter/t78022e17/actions/runs/48938627203/job/150517931173)
+at `53de8192`, the job took 28.1 s from the first runner log to cleanup, excluding
+queue time. With an empty npm cache, installing tools and dependencies took 12.4 s,
+the report took 5.6 s and the other steps took 10.1 s. Required CI was still running
+when this job finished. The scheduled issue job skipped as expected on the PR.
+
 Local Linux x86-64 timings against `1a105388` with Node 26.13.1, npm 11.20.0 and
 cargo-machete 0.10.1, one run per cache state, rounded to tenths of a second.
 
