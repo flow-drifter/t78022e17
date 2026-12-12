@@ -74,8 +74,11 @@ grants access to the admin socket.
 1. The edge fetches `manifest.json` and `manifest.json.minisig` under
    `/objects/releases/<version>/<arch>/` over its existing mTLS connection.
    It checks the offer digest and signature, then atomically writes
-   `releases/pending.json` with the signed strings, digest, version, optional
-   request ID and optional `downgrade_from`. This wakes the updater.
+   `releases/pending.json` with the signed strings, digest, version, a fresh
+   random 64-bit `transfer_id`, optional request ID and optional `downgrade_from`.
+   This wakes the updater. The rollback snapshot records the transfer ID so
+   recovery can distinguish the original file from a new automatic attempt
+   at the same version. Only an explicit core request has a request ID.
 2. The updater checks the request against `bin/current` and verifies the
    manifest independently against its own keys and host architecture. It opens
    `bin/.update.sock` for one edge connection (root and group picket only).

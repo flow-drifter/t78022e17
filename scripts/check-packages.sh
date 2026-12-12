@@ -1024,9 +1024,9 @@ offer() (
 	if [ "$kind" = bad ]; then printf ' ' >> "$manifest"; fi
 	digest=$(b3sum --no-names "$manifest")
 	python3 -I - "$manifest" "$digest" "$ver" "$request" > "$work/pending.json" <<-'EOF'
-		import json, sys
+		import json, secrets, sys
 		path, digest, version, request = sys.argv[1:]
-		print(json.dumps(dict(version=version, request_id=request, blake3=digest,
+		print(json.dumps(dict(transfer_id=secrets.randbits(64), version=version, request_id=request, blake3=digest,
 		    manifest=open(path).read(), minisig=open(path + ".minisig").read())))
 	EOF
 	as_root install -d -o picket -g picket -m 0750 /var/lib/picket/releases

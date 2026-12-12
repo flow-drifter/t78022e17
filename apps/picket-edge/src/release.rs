@@ -190,6 +190,7 @@ impl Job {
         let manifest = Manifest::verify(&bytes[..], &sig[..], &self.release_keys, version, self.arch)
             .map_err(|e| JobError::Refused(e.into()))?;
         let pending = Pending {
+            transfer_id: rand::random(),
             version: version.clone(),
             blake3: id.clone(),
             manifest: String::from_utf8(bytes.to_vec())?,

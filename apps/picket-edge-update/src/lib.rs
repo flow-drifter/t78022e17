@@ -10,7 +10,8 @@
 //!
 //! **The edge writes** (under `data_dir`, from `edge.json`, default `/data/picket/var`):
 //! - `releases/pending.json` carries the signed manifest, signature, offer digest,
-//!   target version, request ID and optional downgrade source. The edge writes it
+//!   target version, local transfer ID, optional request ID and downgrade source.
+//!   The edge writes it
 //!   atomically (up to 512 KiB including JSON escaping) only while no
 //!   `pending.json` exists (`picket-edge-update.path` starts the updater on `PathExists=`). The
 //!   lock owner retires the request once the result is durable and the edge no longer

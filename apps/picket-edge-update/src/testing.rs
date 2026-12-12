@@ -898,6 +898,7 @@ impl World {
 
     pub fn pending(&self, version: &str, request_id: Option<&str>, rollback: bool) {
         let p = crate::api::Pending {
+            transfer_id: self.sys.random_u64().unwrap(),
             version: version.into(),
             request_id: request_id.map(Into::into),
             downgrade_from: if rollback { self.current() } else { None },

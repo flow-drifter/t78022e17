@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pending {
+    /// Fresh for each local handoff, including automatic ones with no install_now ID.
+    pub transfer_id: u64,
     pub version: String,
     pub blake3: String,
     pub manifest: String,
@@ -249,6 +251,7 @@ mod tests {
                 ("", Some(""), false),
             ] {
                 let ours = Pending {
+                    transfer_id: u64::MAX,
                     version: version.into(),
                     request_id: request_id.map(Into::into),
                     blake3: "aa".repeat(32),
@@ -257,6 +260,7 @@ mod tests {
                     downgrade_from: rollback.then(|| "1.6.0".into()),
                 };
                 let theirs = api::Pending {
+                    transfer_id: u64::MAX,
                     version: version.into(),
                     request_id: request_id.map(Into::into),
                     blake3: "aa".repeat(32),

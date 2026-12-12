@@ -11,6 +11,8 @@ use crate::time::Timestamp;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pending {
+    /// Fresh for each local handoff, including automatic ones with no install_now ID.
+    pub transfer_id: u64,
     pub version: String,
     pub blake3: String,
     pub manifest: String,

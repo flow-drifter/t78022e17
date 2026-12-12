@@ -1362,6 +1362,34 @@ mod interrupted {
     }
 
     #[test]
+    fn a_finished_snapshot_cannot_consume_a_new_automatic_attempt_at_the_same_version() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
+        w.sys
+            .st
+            .borrow_mut()
+            .fail_checkpoint
+            .insert("snapshot-delete".into());
+        let first = failed(&w, stage::READINESS);
+        assert!(w.snapshot_exists());
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+
+        // Core has since offered a different release and then offered 1.5.0 again.
+        w.sys.st.borrow_mut().fail_checkpoint.clear();
+        w.sys.st.borrow_mut().ready = Ready::All;
+        w.pending("1.5.0", None, false);
+        let retry = result(w.update());
+        assert_eq!(retry.outcome, Outcome::Ok);
+        assert_ne!(retry.result_id, first.result_id);
+        assert!(retry.request_id.is_none());
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        assert!(!w.pending_path().exists());
+        assert!(!w.snapshot_exists());
+    }
+
+    #[test]
     fn cut_off_between_the_result_and_the_snapshot_delete() {
         let w = installed();
         w.release("1.5.0", None);

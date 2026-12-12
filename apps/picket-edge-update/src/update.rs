@@ -341,20 +341,15 @@ impl Run<'_> {
         };
 
         // Snapshot.
-        let (snap, masked) = match self.take_snapshot(
-            &new_units,
-            &version,
-            request_id.clone(),
-            created_version_dir,
-            current.clone(),
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                let _ = self.bin.remove(snapshot::TEMP_NAME);
-                return fail_before_snapshot(format!("snapshot: {e}"));
-            }
-        };
+        let (snap, masked) =
+            match self.take_snapshot(&new_units, &pending, created_version_dir, current.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                    let _ = self.bin.remove(snapshot::TEMP_NAME);
+                    return fail_before_snapshot(format!("snapshot: {e}"));
+                }
+            };
         if let Err(e) = self.sys.checkpoint("snapshot-written") {
             return Ok(self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file));
         }
@@ -452,8 +447,7 @@ impl Run<'_> {
     fn take_snapshot(
         &self,
         new_units: &BTreeMap<String, String>,
-        version: &str,
-        request_id: Option<String>,
+        pending: &Pending,
         created_version_dir: bool,
         current: Option<String>,
     ) -> Result<(Snapshot, BTreeSet<String>)> {
@@ -478,8 +472,9 @@ impl Run<'_> {
         let manifest = Manifest {
             format: snapshot::FORMAT,
             result_id: self.result_id.clone(),
-            request_id,
-            version: version.to_string(),
+            transfer_id: pending.transfer_id,
+            request_id: pending.request_id.clone(),
+            version: pending.version.clone(),
             created_version_dir,
             current,
             boot_id: self.sys.boot_id().context("can't read the boot id")?,
@@ -670,7 +665,7 @@ impl Run<'_> {
         let pending = self.open_data().map(|d| read_pending(&d));
         let duplicate = pending.as_ref().is_some_and(|file| {
             matches!(&file.state, PendingState::Valid(p)
-                if p.request_id == m.request_id && p.version == m.version)
+                if p.transfer_id == m.transfer_id && p.request_id == m.request_id && p.version == m.version)
         });
         if duplicate {
             self.delete_pending(pending.as_ref());
