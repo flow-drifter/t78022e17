@@ -357,6 +357,7 @@ pub async fn start_core_in(
     init: InitOutcome,
     opts: picket_core::run::StartOptions,
 ) -> Core {
+    init_http_provider();
     log_edge_sessions();
     let stop = CancellationToken::new();
     // Deterministic across hosts: the clock counts as synchronised unless a test says
@@ -419,8 +420,18 @@ pub fn new_session(state: &SharedState) -> String {
         .0
 }
 
+// The test process also uses reqwest's default clients, including reqwest::get.
+// Some tests use client() against a subprocess without starting an in-process core.
+fn init_http_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // Installation only fails if another thread has already set the default.
+        drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
+    }
+}
+
 /// An HTTP client that accepts the LAN-CA certificate without trusting it.
 pub fn client() -> reqwest::Client {
+    init_http_provider();
     reqwest::Client::builder()
         .no_proxy()
         .tls_danger_accept_invalid_certs(true)

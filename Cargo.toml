@@ -97,7 +97,9 @@ http-body-util = "0.1.5"
 http = "1.5"
 axum = { version = "0.8.9", features = ["ws"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "brotli", "json", "stream", "http2"] }
+# Avoid locking unused Quinn via reqwest's weak rustls feature (Cargo #10801, revert in #679).
+# Production clients supply their own rustls configuration with AWS-LC.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "gzip", "brotli", "json", "stream", "http2"] }
 tokio-util = { version = "0.7.20", features = ["codec", "io", "rt"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
