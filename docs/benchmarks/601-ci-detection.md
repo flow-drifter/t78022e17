@@ -1,6 +1,6 @@
 # Regression checks for #601
 
-The result alone missed several regressions in #608. The old log decoder
+Checking results alone missed the extra work that #608 removed. The old log decoder
 returned the expected error after indexing the whole input. The old regex,
 rewrite and glob implementations also returned the right results within
 the test timeout. The checks in #640 put limits on the work itself.
@@ -45,6 +45,25 @@ that adds CPU work without allocating can still pass.
   through the new assertion failed on the reference and passed on the fixed
   snapshot. A valid ID passed on both. The [corpus](../../fuzz/update/corpus/pending/control-character)
   now includes this case so the existing fuzz job replays it before mutation.
+
+## Validation and cost
+
+The four new Rust allocation tests failed on the reference at the counts
+above. The rewrite budget test failed on the missing cap. The demo lint
+flagged just the old middleware chain, and the committed seed tripped the
+new updater assertion. All seven checks passed on the fixed code.
+
+On a native GitHub Actions ARM64 runner, both runs of the allocation tests
+gave exactly the fixed byte counts above. A cold build took 2m45s. Core's
+tests normally run on x86-64, so the ARM64 run was a one-off validation.
+
+With dependencies built, compiling and linking the extra test binary took
+0.78s on local x86-64 and 3.93s on hosted ARM64. The four tests together
+ran in 0.01s or less on each. The additional x86-64 binary compressed to
+29.3 MiB with zstd level 3. The existing test shards each fetch the archive.
+Full UI lint took 35.9s before and 35.5s after in one local pair, too close
+to claim a speed change. The checks add no CI jobs or extra fuzzing time
+budget.
 
 ## Repeating the checks
 
