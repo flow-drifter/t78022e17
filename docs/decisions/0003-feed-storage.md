@@ -750,6 +750,11 @@ BLAKE3               of everything before it
   number when the text is exactly what the template renders from the key (`||name^`,
   `0.0.0.0 name`, a bare name, …) and verbatim otherwise, so the raw text read back is always
   byte-for-byte the line.
+  A hosts line with several names is the exception: each of its entries has the line's address
+  and its own name, as written, for its raw text (`0.0.0.0 name`), not the whole line. The whole
+  line in every entry would take space growing with the square of the line (about 1 GiB for one
+  of 64 KiB), and an export, which writes each entry's raw text, would repeat the line per name
+  and list names the feed no longer has.
 * **Newest wins**: a feed is its base plus its deltas, oldest first. A delta holds the complete
   new state of every record a run touched (added, closed, re-listed, no longer listed, earlier
   first-seen). The state of an entry is its record in the newest segment that has one. An entry

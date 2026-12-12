@@ -319,13 +319,24 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
             Item::Notice(n) => Some(*n),
             _ => None,
         });
+        // Each rule of a hosts line with several names gets a line of its own: with the whole line
+        // in every rule, the text kept would grow with the square of the line.
+        let mut hosts = (items.len() > 1)
+            .then(|| classify::hosts_line_names(text))
+            .flatten();
         for item in items {
+            let name = hosts
+                .as_mut()
+                .and_then(|(address, names)| Some((*address, names.next()?)));
             match item {
                 Item::Rule(rule) => {
                     stats.entries.add(Some(rule.rule_type));
                     sink(Entry {
                         rule,
-                        raw: text.to_string(),
+                        raw: match name {
+                            Some((address, name)) => format!("{address} {name}"),
+                            None => text.to_string(),
+                        },
                         line_no,
                         first_seen,
                         notice,
@@ -629,6 +640,47 @@ mod tests {
             ]
         );
         assert_eq!(s.errors, 2);
+    }
+
+    #[test]
+    fn a_hosts_line_gives_each_name_its_own_line() {
+        let text = "0.0.0.0\tAds.example  bad..name a!b.example 2001:db8::1 last.example#x\n192.0.2.10 a.example b.example # note\n0.0.0.0  one.example # kept\n";
+        for format in [Format::Hosts, Format::Adblock] {
+            let (e, s) = run(format, DomainsAs::Exact, text);
+            let raws: Vec<(&str, u64)> = e.iter().map(|e| (e.raw.as_str(), e.line_no)).collect();
+            assert_eq!(
+                raws,
+                vec![
+                    ("0.0.0.0 Ads.example", 1),
+                    ("0.0.0.0 a!b.example", 1),
+                    ("0.0.0.0 2001:db8::1", 1),
+                    ("0.0.0.0 last.exampl", 1),
+                    ("192.0.2.10 a.example", 2),
+                    ("192.0.2.10 b.example", 2),
+                    ("0.0.0.0  one.example # kept", 3),
+                ]
+            );
+            assert_eq!(s.errors, 1);
+            // Each is the rule it came with when read again, as an import of an export does.
+            for e in &e {
+                let (again, _) = run(format, DomainsAs::Exact, &e.raw);
+                assert_eq!(again.len(), 1, "{}", e.raw);
+                assert_eq!(again[0].rule, e.rule, "{}", e.raw);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_hosts_lines_text_is_kept_once() {
+        let mut line = "0.0.0.0".to_string();
+        while line.len() < DEFAULT_MAX_LINE_LEN - 8 {
+            line.push_str(" a.b");
+        }
+        let (e, s) = run(Format::Hosts, DomainsAs::Exact, &line);
+        assert_eq!(s.errors, 0);
+        assert!(e.len() > 16_000);
+        let kept: usize = e.iter().map(|e| e.raw.len()).sum();
+        assert!(kept < 4 * line.len(), "{kept} bytes from {}", line.len());
     }
 
     #[test]
