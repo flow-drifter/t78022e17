@@ -896,7 +896,8 @@ async fn a_held_config_keeps_the_secrets_the_model_no_longer_references() {
 }
 
 /// Decision record 0131: deleting an edge deletes its secrets key, the envelopes sealed to it and
-/// its manifests.
+/// its manifests, also when the deletion commits between a render's read of the model and its
+/// publication. The other edges of that publication are published.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_an_edge_deletes_its_key_envelopes_and_manifests() {
     let c = common::start_core(plain()).await;
@@ -912,6 +913,10 @@ async fn deleting_an_edge_deletes_its_key_envelopes_and_manifests() {
     let kp = KeyPair::generate().unwrap();
     let (_ws, _) = a.session(hello_with_key("b1", &kp)).await;
     assert!(eventually(|| async { opened(&a, &kp).await.is_some() }).await);
+    let b = FakeEdge::registered(&c, "edge-b").await;
+    let kp_b = KeyPair::generate().unwrap();
+    let (_ws_b, _) = b.session(hello_with_key("b1", &kp_b)).await;
+    assert!(eventually(|| async { opened(&b, &kp_b).await.is_some() }).await);
     let rows = |id: String| {
         let db = c.state.db.clone();
         async move {
@@ -923,19 +928,78 @@ async fn deleting_an_edge_deletes_its_key_envelopes_and_manifests() {
                         |r| r.get(0),
                     )
                 };
-                Ok::<_, anyhow::Error>((n("edge_keys")?, n("edge_envelopes")?, n("edge_manifests")?))
+                Ok::<_, anyhow::Error>([
+                    n("edge_keys")?,
+                    n("edge_envelopes")?,
+                    n("edge_manifests")?,
+                    n("edge_named")?,
+                ])
             })
             .await
             .unwrap()
         }
     };
-    let (keys, envelopes, manifests) = rows(a.id.clone()).await;
+    let before = rows(a.id.clone()).await;
+    assert!(before[0] == 1 && before.iter().all(|n| *n >= 1), "{before:?}");
+    common::settled(&c).await;
+
+    // Both edges get a request, so a new manifest to publish, which no trigger renders.
+    let publisher = &c.state.edges.publisher;
+    let b_before = publisher.current(&b.id).unwrap().id.clone();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (db, ids) = (c.state.db.clone(), [a.id.clone(), b.id.clone()]);
+    let blocker = tokio::spawn(async move {
+        db.write(move |conn| {
+            for id in ids {
+                conn.execute(
+                    "INSERT INTO edge_requests(edge_id, kind, request_id, requested_at)
+                     VALUES (?1, 'flush_dns', '0123456789abcdef', ?2)",
+                    [id, picket_core::clock::host_now_ts()],
+                )?;
+            }
+            entered_tx.send(()).expect("the test waits for the writer");
+            // Returns also when a failed test dropped the sender.
+            held.recv().unwrap_or_default();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    entered.await.expect("the writer is held");
+
+    // The writer runs its queue in order: the deletion, then the publication of a render that
+    // read the model while the edge was still there.
+    let queued = c.state.db.pending_writes();
+    let (config, id) = (c.state.config.clone(), a.id.clone());
+    let delete = tokio::spawn(async move {
+        config
+            .apply(EntityKind::Edge, Op::Delete(id), Actor::cli(), None)
+            .await
+    });
+    common::wait::poll("the deletion waits for the writer", || async {
+        c.state.db.pending_writes() > queued
+    })
+    .await;
+    let queued = c.state.db.pending_writes();
+    let st = c.state.clone();
+    let render = tokio::spawn(async move { st.edges.publisher.render(&st, None).await });
+    common::wait::poll("the publication waits for the writer", || async {
+        c.state.db.pending_writes() > queued
+    })
+    .await;
+    release.send(()).unwrap();
+    blocker.await.unwrap().unwrap();
+    delete.await.unwrap().unwrap();
+    render.await.unwrap().unwrap();
+
+    assert_eq!(rows(a.id.clone()).await, [0; 4]);
     assert!(
-        keys == 1 && envelopes >= 1 && manifests >= 1,
-        "{keys} {envelopes} {manifests}"
+        publisher.current(&a.id).is_none(),
+        "the deleted edge is still served"
     );
-    apply(&c, EntityKind::Edge, Op::Delete(a.id.clone())).await;
-    assert_eq!(rows(a.id.clone()).await, (0, 0, 0));
+    let b_now = publisher.current(&b.id).unwrap();
+    assert_ne!(b_now.id, b_before, "the other edge is published");
+    assert!(b_now.envelope.is_some());
 }
 
 /// Insert without a config-change trigger so a test can exercise the first publication.

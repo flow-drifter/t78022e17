@@ -830,7 +830,8 @@ impl Publisher {
     }
 
     /// Stores, swaps in and announces changed manifests, in one writer transaction (module
-    /// docs). Each manifest's decision is swapped in with it.
+    /// docs). Each manifest's decision is swapped in with it. An edge deleted since the render
+    /// read the model gets nothing stored and is no longer served.
     async fn publish(
         &self,
         state: &SharedState,
@@ -846,7 +847,19 @@ impl Publisher {
                 let tx = c.transaction()?;
                 let now = clock.now_ts();
                 let mut out = Vec::new();
+                let mut deleted = Vec::new();
                 for cand in changed {
+                    // Deleted since the render read the model: what the deletion removed must not
+                    // come back.
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM edges WHERE id = ?1)",
+                        [&cand.edge],
+                        |row| row.get(0),
+                    )?;
+                    if !exists {
+                        deleted.push(cand.edge);
+                        continue;
+                    }
                     let Candidate {
                         edge,
                         r,
@@ -919,6 +932,10 @@ impl Publisher {
                 // Right after the commit, in commit order (module docs).
                 let mut names = Vec::new();
                 if let Some(cur) = cur.as_mut() {
+                    for edge in &deleted {
+                        cur.objects.remove(edge);
+                        cur.decisions.remove(edge);
+                    }
                     for (p, decision) in out {
                         hub.notify_changed(&p.edge, &p.id);
                         names.push((p.edge.clone(), p.config_id.clone(), p.envelope.as_ref().map(|e| e.id.clone())));
