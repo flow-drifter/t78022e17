@@ -31,6 +31,7 @@ class Commands(unittest.TestCase):
             "pip install .",
             "uv pip install foo",
             "uv tool install foo",
+            "uv tool run foo",
             "uv run --with foo script.py",
             "uv run --with=foo script.py",
             "uv run --with-editable foo script.py",
@@ -38,6 +39,7 @@ class Commands(unittest.TestCase):
             "uv run --with-requirements requirements.txt --with foo script.py",
             "uvx foo",
             "pipx run foo",
+            "pipx install foo",
         ]:
             with self.subTest(line):
                 self.assertEqual([n for n, _ in check.check_text(f"first\n  {line}\n")], [2])

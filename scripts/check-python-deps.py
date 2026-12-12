@@ -36,9 +36,7 @@ HINT = "declare the package in a pyproject.toml, commit its uv.lock and install 
 # Quotes, commas and brackets become spaces, so `["pip", "install", "foo"]` reads as a command.
 PLAIN = str.maketrans("\"'`,[]()", " " * 8)
 PIP = re.compile(r"(?<![\w-])pip[\d.]*[ \t]+(?:-\S+[ \t]+)*install\b(?P<args>[^\n;&|#]*)")
-RUNNER = re.compile(
-    r"(?<![\w-])(?:pipx[ \t]+(?:install|inject|run)\b|uvx[ \t]+\S|uv[ \t]+tool[ \t]+(?:install|run)\b)"
-)
+RUNNER = re.compile(r"(?<![\w-])(?:uvx[ \t]+\S|(?:pipx|uv[ \t]+tool)[ \t]+(?:install|inject|run)\b)")
 UV_RUN = re.compile(r"(?<![\w-])uv[ \t]+run\b(?P<args>[^\n;&|#]*)")
 INLINE = re.compile(r"^#[ \t]*///[ \t]*script\b", re.M)
 
