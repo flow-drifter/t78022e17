@@ -26,6 +26,7 @@ on:
       - 'packaging/**'
       - 'build-support/**'
       - apps/picket-core/Cargo.toml
+      - 'crates/picket-release/**'
       - scripts/check-packages.sh
       - scripts/stamp-package-version.py
       - scripts/package-transitions.py

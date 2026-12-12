@@ -13,8 +13,7 @@ use crate::api::parse_trusted_comment;
 use crate::fsx::{self, Dir, ReadError};
 use crate::system::System;
 
-/// The binaries a release tarball carries (build-and-test.md §3).
-pub const BINARIES: [&str; 3] = ["picket-edge", "picket-edge-helper", "picket-edge-update"];
+pub use picket_release::BINARIES;
 
 /// Size bounds (README §2, Bounded).
 #[derive(Clone, Copy, Debug)]
@@ -30,8 +29,8 @@ pub struct Limits {
 
 pub const LIMITS: Limits = Limits {
     tarball: 256 * 1024 * 1024,
-    signature: 64 * 1024,
-    entry: 256 * 1024 * 1024,
+    signature: picket_release::MAX_SIGNATURE,
+    entry: picket_release::MAX_BINARY,
     decompressed: 768 * 1024 * 1024,
     entries: 256,
 };

@@ -92,17 +92,7 @@ pub fn parse_trusted_comment(comment: &str) -> Option<(&str, &str)> {
     Some((version, arch))
 }
 
-/// True when `v` matches `^[0-9]+\.[0-9]+\.[0-9]+$` (edge.md §14).
-pub fn is_release_version(v: &str) -> bool {
-    let mut parts = 0;
-    for p in v.split('.') {
-        parts += 1;
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    parts == 3
-}
+pub use picket_release::is_release_version;
 
 /// Compares two release versions numerically; `None` if either is malformed (or a part
 /// overflows `u64`).

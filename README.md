@@ -30,6 +30,7 @@ See [edge activation](docs/edge-activation.md) for staged updates, recovery and 
 | `crates/picket-lookup` | Lookup module registry, `LookupClient`, self-tests, cron |
 | `providers/download/<id>`, `providers/lookup/<id>` | The built-in modules, one crate each, depending on the SDK (`dns` also on `picket-wire`) |
 | `crates/picket-api` | Serde types for every interface |
+| `crates/picket-release` | [Signed edge release manifest](docs/edge-release.md), packaging tool and file verifier |
 | `crates/picket-schedule` | The `dynamic` feed scheduler's learner and its backtests (core re-exports them) |
 | `apps/picket-edge` | The edge service and CLI |
 | `apps/picket-edge-helper` | The ipset/iptables helper |
@@ -306,7 +307,8 @@ The package workflow runs the following stages.
   hashed asset, not the placeholder, and accept a sign-in with the first password
   (`POST /api/ui/v1/session`). The edge release's binaries are stripped too, with their symbols in
   `edge-dbgsym/` (the `picket-edge-dbgsym` artifact, kept 30 days; arm64's are with its release in
-  `packages-edge-arm64`, kept 7 days).
+  `packages-edge-arm64`, kept 7 days). The signing step also checks the [release manifest](docs/edge-release.md)
+  against all three stripped files using the run's public key.
 - **C** (its own runner, systemd): core is installed, init runs once, the password stays out of
   the journal, both units are restarted, and the package is reinstalled, removed and purged. The
   data, identity and password must survive. Then `core-reboot` runs a real reboot (on both `amd64`
