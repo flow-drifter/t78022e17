@@ -20,18 +20,16 @@ concurrency:
 
 jobs:
   check:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.event.schedule == '37 5 * * 2' || inputs.mode == 'weekly'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: read
     env:
-      MODE: ${{ inputs.mode || (github.event_name == 'pull_request' && 'pr') || (github.event.schedule == '37 5 * * 2' && 'weekly') || 'daily' }}
+      MODE: ${{ github.event_name == 'pull_request' && 'pr' || 'inventory' }}
       RAYON_NUM_THREADS: '8'
     outputs:
       count: ${{ steps.scan.outputs.count }}
-      security: ${{ steps.scan.outputs.security }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -42,7 +40,6 @@ jobs:
         run: python3 -m unittest discover -s tools/dependency-health
 
       - name: Pinned Node and npm cache
-        if: env.MODE != 'daily'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
@@ -53,25 +50,45 @@ jobs:
             browser-extension/package-lock.json
 
       - name: Install pinned analysis tools and project dependencies
-        if: env.MODE != 'daily'
         run: |
           scripts/install-ci-tool.sh cargo-machete
           for root in tools/dependency-health ui browser-extension; do
             npm ci --prefix "$root" --ignore-scripts --prefer-offline --no-audit --no-fund
           done
 
-      - name: Report dependency health
+      - name: Report local inventory
+        id: scan
+        run: python3 tools/dependency-health/check.py "$MODE" >> "$GITHUB_STEP_SUMMARY"
+
+  # Keep authenticated lookups on a fresh runner that never installs or runs packages.
+  upstream:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      count: ${{ steps.scan.outputs.count }}
+      security: ${{ steps.scan.outputs.security }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Report upstream status
         id: scan
         env:
-          GH_TOKEN: ${{ github.event_name != 'pull_request' && github.token || '' }}
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ (inputs.mode == 'weekly' || github.event.schedule == '37 5 * * 2') && 'weekly' || 'daily' }}
         run: python3 tools/dependency-health/check.py "$MODE" >> "$GITHUB_STEP_SUMMARY"
 
   # A scheduled run alone may publish. Keep write access away from project code and packages.
   report:
-    needs: check
+    needs: [check, upstream]
     if: >-
       github.event_name == 'schedule' && !cancelled() &&
-      (failure() || needs.check.outputs.count != '0')
+      (failure() || needs.upstream.outputs.count != '0' ||
+       (github.event.schedule == '37 5 * * 2' && needs.check.outputs.count != '0'))
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
@@ -82,15 +99,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RESULT: ${{ needs.check.result }}
-          COUNT: ${{ needs.check.outputs.count }}
+          RESULT: ${{ needs.upstream.result }}
+          COUNT: ${{ needs.upstream.outputs.count }}
+          INVENTORY_RESULT: ${{ needs.check.result }}
+          INVENTORY_COUNT: ${{ needs.check.outputs.count }}
           MODE: ${{ github.event.schedule == '37 5 * * 2' && 'weekly' || 'daily' }}
-          SECURITY: ${{ needs.check.outputs.security }}
+          SECURITY: ${{ needs.upstream.outputs.security }}
         run: |
           title="Dependency health review ($MODE)"
-          if [ "$RESULT" = success ] && [[ "$COUNT" =~ ^[0-9]+$ ]]; then
+          if [ "$MODE" = daily ]; then
+            INVENTORY_RESULT=success
+            INVENTORY_COUNT=0
+          fi
+          if [[ "$RESULT" = success && "$INVENTORY_RESULT" = success &&
+                "$COUNT" =~ ^[0-9]+$ && "$INVENTORY_COUNT" =~ ^[0-9]+$ ]]; then
             complete=true
-            body="Review the $COUNT candidates in the [latest report]($RUN_URL). Confirm applicability and track agreed changes separately."
+            body="Review the $((10#$COUNT + 10#$INVENTORY_COUNT)) candidates in the [latest report]($RUN_URL). Confirm applicability and track agreed changes separately."
           else
             complete=false
             body="The [scheduled check]($RUN_URL) failed. Restore coverage before treating the report as complete."

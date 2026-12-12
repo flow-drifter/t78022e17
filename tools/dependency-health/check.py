@@ -7,17 +7,19 @@ from upstream import daily, weekly
 
 
 def collect(mode):
-    versions = pins()
-    yield from inconsistent(versions)
-    if mode != "daily":
+    if mode in ("pr", "inventory"):
         print("### Dependency footprint\n")
         # Actions checks out a synthetic merge commit. Local checkouts use the remote base.
         base = "HEAD^1" if os.getenv("GITHUB_EVENT_NAME") == "pull_request" else "origin/main"
         footprint(base if mode == "pr" else None)
         yield from unused()
+    if mode == "inventory":
+        return  # The weekly upstream job reports pin consistency.
+    versions = pins()
+    yield from inconsistent(versions)
     if mode == "daily":
         yield from daily(versions)
-    if mode == "weekly":
+    elif mode == "weekly":
         yield from weekly()
 
 
@@ -37,7 +39,7 @@ def summary(findings, complete):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["pr", "daily", "weekly"])
+    parser.add_argument("mode", choices=["pr", "inventory", "daily", "weekly"])
     args = parser.parse_args()
     findings = set()
     complete = False

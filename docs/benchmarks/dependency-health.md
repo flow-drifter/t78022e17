@@ -23,7 +23,9 @@ cargo-machete 0.10.1, one run per cache state, rounded to tenths of a second.
 The daily remote scan took about 5 s. The weekly scan took about 141 s plus npm
 installs, mostly registry and repository requests. Crate lookups are paced at one
 per second. At seven daily runs and one weekly run this is about three minutes of
-local work per week outside PRs. Actual Actions time also includes provisioning,
+local work per week outside PRs. The weekly workflow now runs the local inventory
+and authenticated lookups on two parallel runners, adding one runner setup per
+week. The PR and daily runs each use one scan job. Actual Actions time also includes provisioning,
 checkout, tool downloads, caching, network variability and a separate issue job
 when scheduled findings or failures need reporting. These measurements exclude
 those costs and are not billable-minute estimates.

@@ -56,7 +56,7 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   (`contents: read`, `issues: write`), `fuzz.yml` `report` (`contents: read`, `actions: read`,
   `issues: write`), `packages.yml` `report` (`issues: write` only), `activation-gates.yml`
   `report` (`issues: write` only), and `live-parity.yml` `report` (`issues: write` only).
-- `actions: read`: `dependency-health.yml` `check` (with `contents: read`), the CodeQL jobs and `fuzz.yml` `report` above, the artifact-downloading jobs in
+- `actions: read`: `dependency-health.yml` `upstream` (with `contents: read`), the CodeQL jobs and `fuzz.yml` `report` above, the artifact-downloading jobs in
   `packages.yml` (`core`, `edge` and `transitions`: `contents: read`, `actions: read`), and the
   `CI` gate job (`actions: read` only, to list jobs with a failed step).
 - `actions: write`: the jobs in `ci.yml` that use the fail-fast cancellation step, including the Rust, edge,
@@ -189,10 +189,12 @@ advisory, licence and updater checks retain their own gates.
 - **Daily** checks compare Node security and version releases on the pinned major, Rust,
   Go, Zig and pinned CI tools against published versions. The latest completed Dependabot
   group run per ecosystem must have succeeded within eight days. This allows a day for
-  scheduling delays. A targeted update cannot clear a group failure. All modes check
+  scheduling delays. A targeted update cannot clear a group failure. Each run checks
   Node, Rust, Playwright and CI installer pins for consistency.
-- **Weekly** repeats the full inventory and unused checks, looks up direct versions,
-  checks all locked npm versions for deprecations and lists holds and exceptions for review.
+- **Weekly** runs two jobs in parallel. One repeats the inventory and unused checks.
+  A separate runner performs authenticated lookups without installing or executing
+  project packages. It checks direct versions, all locked npm versions for deprecations
+  and lists holds and exceptions for review.
   For mapped GitHub projects it checks archival, recent pushes and phrases in the default
   README indicating maintenance has ended. Review unmapped projects and upstream issues
   manually. A quiet project or a version difference alone is no reason to replace a package.
@@ -202,8 +204,9 @@ one bot-owned issue per cadence. If a scan fails without confirming a new Node s
 alert, it posts a comment on the existing issue so the previous report and any warning
 stay visible. Keep triage notes in comments and close after confirming resolution.
 Keep the generated title so the next run can find the issue. If you close it during
-publication, check the latest run and reopen the issue if a report arrived after closure.
-A later finding can open a new issue.
+publication, check the latest run and wait for publication to finish. Look for a
+replacement tracker before reopening. If two are open, keep the newer one, link the
+older issue, carry over unresolved warnings and triage notes, then close the older one.
 PRs and manual dispatches never write issues. Use a manual dispatch for a fresh scheduled
 report. Run `python3 -m unittest discover -s tools/dependency-health` for offline tests.
 

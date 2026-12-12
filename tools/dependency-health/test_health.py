@@ -15,6 +15,20 @@ import upstream
 
 
 class HealthTests(unittest.TestCase):
+    @patch("check.footprint")
+    @patch("check.unused", return_value=["local"])
+    @patch("check.weekly", return_value=["remote"])
+    @patch("check.inconsistent", return_value=["pins"])
+    def test_weekly_lookups_never_run_local_analysis(self, pins, weekly, unused, footprint):
+        self.assertEqual(list(check.collect("weekly")), ["pins", "remote"])
+        unused.assert_not_called()
+        footprint.assert_not_called()
+        with redirect_stdout(StringIO()):
+            self.assertEqual(list(check.collect("inventory")), ["local"])
+        footprint.assert_called_once_with(None)
+        weekly.assert_called_once()
+        pins.assert_called_once()
+
     @patch("report.npm_footprint")
     def test_changed_licence_already_used_by_another_package(self, _footprint):
         old = {("first", "1"): "MIT", ("second", "2"): "Apache-2.0"}
