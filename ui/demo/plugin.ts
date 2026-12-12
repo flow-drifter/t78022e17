@@ -8,6 +8,7 @@ import type { Duplex } from "node:stream";
 import path from "node:path";
 import type { Plugin } from "vite";
 import { handle } from "./api";
+import { packagedBuilds } from "./extension";
 import { rootFile } from "./network";
 import { seed, type DemoState } from "./seed";
 
@@ -39,6 +40,17 @@ function middleware(state: DemoState) {
       res.setHeader("content-type", root.type);
       res.setHeader("cache-control", "no-store");
       res.end(root.body);
+      return;
+    }
+    // A listed extension build, which core serves outside the UI API without a session.
+    const name = /^\/browser-extension\/([^/]+)$/.exec(url.pathname)?.[1];
+    if (name !== undefined) {
+      const b = state.extension().find((x) => x.view.file === name);
+      res.statusCode = b ? 200 : 404;
+      res.setHeader("cache-control", "no-store");
+      if (!b) return void res.end("not found\n");
+      res.setHeader("content-type", "application/octet-stream");
+      res.end(b.body);
       return;
     }
     if (!url.pathname.startsWith(`${PREFIX}/`)) return next();
@@ -83,6 +95,9 @@ export function picketDemo(): Plugin {
     "/alert-kinds": JSON.parse(readFileSync(path.resolve(__dirname, "../src/test/fixtures/alert-kinds.json"), "utf8")) as unknown,
   };
   const state = seed(fixtures);
+  // The archives `npm run package` leaves in browser-extension/dist, when there are any.
+  const dist = path.resolve(__dirname, "../../browser-extension/dist");
+  state.extension = () => packagedBuilds(dist);
   return {
     name: "picket-demo",
     configureServer(server) {

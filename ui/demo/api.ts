@@ -349,6 +349,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
 
   if (method === "GET") {
     if (path === "/identity") return ok({ ...(s.fixtures["/identity"] as object), version: "0.1.0-demo" });
+    if (path === "/browser-extension") return ok({ items: s.extension().map((b) => b.view) });
     if (path === "/settings") {
       const v = s.fixtures["/settings"] as { settings: Record<string, unknown> };
       return ok({ ...v, settings: { ...v.settings, default_profile: s.defaultProfile } });

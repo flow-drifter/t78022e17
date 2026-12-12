@@ -994,7 +994,10 @@ case, one without a value; a delete is refused while the GitHub provider names t
 says in its warning that the demo restores no more than that, the password change (the current
 password "wrong" is refused), the job queues, and plausible series for core's own resources so
 the evidence limit has a value beside it. Its screens are taken by `rework/ui-shots-system.cjs`
-into `rework/ui-screens/system/`.
+into `rework/ui-screens/system/`. The browser extension builds come from `demo/extension.ts`:
+an empty placeholder archive per browser, replaced by the real archives once `npm run package`
+has run in `browser-extension/` (read on each request, so no restart), listed and downloaded as
+core lists and serves its builds.
 
 The Investigate area's module is `demo/investigate.ts`, the first one called. It keeps alerts
 with their history and evidence copies (one history row per raise; resolve and delete, one or

@@ -3,6 +3,7 @@
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
 import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, NetworkDef, NetworkRef, ProfileDef, SeenDevice } from "../src/api/types";
+import { placeholderBuilds, type DemoBuild } from "./extension";
 import { initInvestigate } from "./investigate";
 
 /** Deterministic descending comparison for keyset pagination in the demo adapter. */
@@ -78,6 +79,8 @@ export interface DemoState {
   /** The configuration each edge is served: its id, when core named it and when the edge applied it. */
   config: Record<string, { id: string; namedAt: number; activeAt: number | null }>;
   configSeq: number;
+  /** The browser extension builds core lists and serves: placeholders unless the dev server reads packaged ones (demo/extension.ts). */
+  extension: () => DemoBuild[];
 }
 
 type LogInsertListener = (added: readonly LogRecord[]) => void;
@@ -437,7 +440,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1 };
+  const state: DemoState = { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   initInvestigate(state, now);
   return state;
