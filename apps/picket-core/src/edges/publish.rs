@@ -590,10 +590,10 @@ impl Publisher {
         let edge = &def.id;
         let (release, install, obsolete) = super::render::release_channel(def, es);
         retire.extend(obsolete.map(|r| (edge.clone(), r)));
+        let current = current.filter(|p| p.compatible(es.lookup_modules.as_deref()));
         if current.is_none_or(|p| p.manifest.release != release || p.manifest.requests.install_now != install)
         {
             if let Some(p) = current
-                && p.compatible(es.lookup_modules.as_deref())
                 && let Some(c) = p.with_update(release.clone(), install.clone(), decision.clone())
             {
                 return Some(c);

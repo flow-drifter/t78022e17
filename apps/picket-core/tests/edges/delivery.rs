@@ -658,13 +658,20 @@ async fn pinned(c: &common::Core) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn incompatible_policy_still_delivers_a_withdrawal() {
-    let (c, _dir, edge, _ws) = edge_with_incompatible_policy().await;
+    let (c, _dir, edge, mut ws) = edge_with_incompatible_policy().await;
     let (_, tag, before) = edge.manifest(None).await;
     assert_eq!(before["release"]["version"], picket_api::VERSION);
+    let tag = tag.unwrap();
+    // Drain any earlier notification from enrolment through the offer we're withdrawing.
+    let mut seen = String::new();
+    while seen != tag {
+        seen = recv_changed(&mut ws, &seen).await.unwrap();
+    }
     offer(&c, "0.0.2").await;
-    let (status, withdrawn, body) = edge.manifest(tag.as_deref()).await;
+    let announced = recv_changed(&mut ws, &tag).await.unwrap();
+    let (status, withdrawn, body) = edge.manifest(Some(&tag)).await;
     assert_eq!(status, 200);
-    assert_ne!(withdrawn, tag);
+    assert_eq!(withdrawn, Some(announced));
     assert_eq!(body.get("config"), Some(&Value::Null));
     assert_eq!(body.get("release"), Some(&Value::Null));
     assert!(body["requests"]["install_now"].is_null());
