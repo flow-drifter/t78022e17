@@ -547,25 +547,41 @@ struct Flight {
     owner: u64,
     reserved: bool,
     generation: u64,
-    /// The device the neighbour table had the address as when an answer last checked the key
-    /// against it, and that observation's order ([`FwClient::next_sighting`]): the owner the ack is checked against if the
-    /// address has left the table by then, unless a sighting since says otherwise (the
-    /// last-seen record is bounded, and can be cleared meanwhile). A move the watch handles
-    /// clears it.
-    seen: Option<(Mac, u64)>,
     /// A delete or a shorter `ensure` for the key was queued behind this flight's `ensure` (a
     /// revoke, a shortening, an undone grant): its ack is followed by a correction, and the
     /// flight's waiters are settled by the correction's ack, as after a takeover.
     undercut: bool,
 }
 
-/// The flights by key, indexed by source address too, so a sighting reaches its address's
-/// flights without visiting the others ([`FwClient::share_sighting`]). Reads go through the map;
-/// changes through these methods, which keep the index (only adding a flight allocates).
+/// What the pending flights from one source address share.
+#[derive(Default)]
+struct SourceFlights {
+    /// How many there are.
+    count: usize,
+    /// The device the neighbour table last had the address as while they were pending, and that
+    /// observation's order ([`FwClient::next_sighting`]): the owner their acks are checked
+    /// against if the address has left the table by then, unless a sighting since says otherwise
+    /// (the last-seen record is bounded, and can be cleared meanwhile).
+    seen: Option<(Mac, u64)>,
+}
+
+impl SourceFlights {
+    /// Takes a sighting, never over a later one.
+    fn saw(&mut self, sighting: (Mac, u64)) {
+        if self.seen.is_none_or(|(_, since)| since < sighting.1) {
+            self.seen = Some(sighting);
+        }
+    }
+}
+
+/// The flights by key, and what those from one source address share, so neither a sighting nor
+/// an ack visits the source's other flights (an answer with many address hints has one flight
+/// for each). Reads go through the map; flights come and go through these methods, which keep
+/// `by_src` (only adding a flight allocates).
 #[derive(Default)]
 struct Flights {
     map: HashMap<FwKey, Flight>,
-    by_src: HashMap<IpAddr, Vec<FwKey>>,
+    by_src: HashMap<IpAddr, SourceFlights>,
 }
 
 impl std::ops::Deref for Flights {
@@ -576,24 +592,31 @@ impl std::ops::Deref for Flights {
 }
 
 impl Flights {
-    fn insert(&mut self, k: FwKey, f: Flight) -> Option<Flight> {
+    /// Adds a flight; `seen` is the latest sighting of its source it was checked against.
+    fn insert(&mut self, k: FwKey, f: Flight, seen: Option<(Mac, u64)>) -> Option<Flight> {
         let old = self.map.insert(k, f);
-        if old.is_none()
-            && let Some(src) = k.src
-        {
-            self.by_src.entry(src).or_default().push(k);
+        if let Some(src) = k.src {
+            let from = self.by_src.entry(src).or_default();
+            if old.is_none() {
+                from.count += 1;
+            }
+            if let Some(seen) = seen {
+                from.saw(seen);
+            }
         }
         old
     }
 
+    /// Takes a flight out. Its source's sighting goes with the last one: read it first
+    /// ([`Self::seen`]).
     fn remove(&mut self, k: &FwKey) -> Option<Flight> {
         let old = self.map.remove(k);
         if old.is_some()
             && let Some(src) = k.src
-            && let Some(keys) = self.by_src.get_mut(&src)
+            && let Some(from) = self.by_src.get_mut(&src)
         {
-            keys.retain(|x| x != k);
-            if keys.is_empty() {
+            from.count -= 1;
+            if from.count == 0 {
                 self.by_src.remove(&src);
             }
         }
@@ -608,15 +631,9 @@ impl Flights {
         self.map.iter_mut()
     }
 
-    /// Runs `f` on each flight of a key from `src`, and on no other.
-    fn each_from(&mut self, src: &IpAddr, mut f: impl FnMut(&mut Flight)) {
-        if let Some(keys) = self.by_src.get(src) {
-            for k in keys {
-                if let Some(flight) = self.map.get_mut(k) {
-                    f(flight);
-                }
-            }
-        }
+    /// The latest sighting of `src` its pending flights have.
+    fn seen(&self, src: &IpAddr) -> Option<(Mac, u64)> {
+        self.by_src.get(src)?.seen
     }
 }
 
@@ -1636,6 +1653,7 @@ impl FwClient {
             // which every observation of the table holds ([`Self::observe`]): one made meanwhile
             // has reached the flight, or comes after the decision.
             let mut held = Some(self.inflight());
+            let seen = op.key.src.zip(held.as_ref()).and_then(|(ip, fl)| fl.seen(&ip));
             let mut flight = match op.record {
                 Some(_) => held.as_mut().and_then(|g| g.remove(&op.key)),
                 None => None,
@@ -1659,7 +1677,6 @@ impl FwClient {
                 });
                 let mut dns_owner = flight.as_ref().map_or(r.dns_owner, |f| f.dns_owner);
                 let revoked = flight.as_ref().is_some_and(|f| f.revoked);
-                let seen = flight.as_ref().and_then(|f| f.seen);
                 let (current, from_flight) = op
                     .key
                     .src
@@ -1677,7 +1694,7 @@ impl FwClient {
                         known.insert(ip, mac);
                     }
                     drop(known);
-                    // The flight's owner, taken for an address out of the table, is a sighting
+                    // The flights' owner, taken for an address out of the table, is a sighting
                     // too: a later lookup finds it rather than an older one.
                     if !stale
                         && from_flight
@@ -1768,7 +1785,7 @@ impl FwClient {
                             },
                             reserved: false,
                         });
-                        self.inflight().insert(op.key, f);
+                        self.inflight().insert(op.key, f, seen);
                         follow.push(&mut sh, fix);
                         confirmed = false;
                     } else if exp != r.sent_exp
@@ -2149,7 +2166,6 @@ impl FwClient {
                     } else {
                         f.want = f.want.max(desired);
                     }
-                    f.seen = seen.or(f.seen);
                     a.waits.push(Wait {
                         key: k,
                         ip,
@@ -2184,9 +2200,9 @@ impl FwClient {
                         owner: rec_owner,
                         reserved: fresh,
                         generation: 0,
-                        seen,
                         undercut: false,
                     },
+                    seen,
                 );
                 if fresh {
                     sh.reserve(rec_owner, k.set);
@@ -2812,9 +2828,9 @@ impl FwClient {
     }
 
     /// The owner an answer's ack is checked against: [`Self::owner_mac`], except that for an
-    /// address out of the table the owner the answer's flight saw it with (`seen`, with the
-    /// `sightings` count then) goes ahead of a last-seen record made before it, and of the
-    /// watch's record. Also says whether the flight's owner was taken.
+    /// address out of the table the owner its flights saw it with (`seen`, with that
+    /// observation's order) goes ahead of a last-seen record made before it, and of the
+    /// watch's record. Also says whether the flights' owner was taken.
     fn ack_owner(&self, flights: &mut Flights, ip: &IpAddr, seen: Option<(Mac, u64)>) -> (Option<Mac>, bool) {
         let ip = ip.to_canonical();
         if let (Some(mac), _) = self.observe(flights, ip, true) {
@@ -2831,7 +2847,7 @@ impl FwClient {
             .unwrap_or_else(|p| p.into_inner())
             .get(&ip)
             .copied();
-        // Past the bound of departures: the newer of the flight's owner and the last sighting,
+        // Past the bound of departures: the newer of the flights' owner and the last sighting,
         // settled against the watch's record ([`Self::settle_with_watch`]).
         let (candidate, from_flight) = match (seen, last) {
             (Some((_, since)), Some((mac, at))) if at > since => (Some(mac), false),
@@ -2986,16 +3002,14 @@ impl FwClient {
         }
     }
 
-    /// Gives the observation `at` of `ip` with `mac` to the address's flights in `inflight` (by
-    /// its index, not visiting the others), never over a later one: their acks are checked
-    /// against it ([`Self::ack_owner`]) however `last_seen` fares meanwhile (an eviction at its
-    /// bound, or no room on the query path). Doesn't allocate.
+    /// Gives the observation `at` of `ip` with `mac` to the address's flights in `inflight` (held
+    /// once for them all), never over a later one: their acks are checked against it
+    /// ([`Self::ack_owner`]) however `last_seen` fares meanwhile (an eviction at its bound, or
+    /// no room on the query path). Doesn't allocate.
     fn share_sighting(inflight: &mut Flights, ip: IpAddr, mac: Mac, at: u64) {
-        inflight.each_from(&ip, |f| {
-            if f.seen.is_none_or(|(_, since)| since < at) {
-                f.seen = Some((mac, at));
-            }
-        });
+        if let Some(from) = inflight.by_src.get_mut(&ip) {
+            from.saw((mac, at));
+        }
     }
 
     /// Makes room in `last_seen` at its bound: keeps the newer half of the sightings, and every
@@ -3446,7 +3460,7 @@ impl FwClient {
             // past the bound), the records as they stand ([`Self::last_owner`], disputed when
             // they disagree) go ahead of the event, whose order is unknown, and the event isn't
             // written over the watch's record; only with no record at all is it taken.
-            let (now_mac, _) = self.observe(&mut self.inflight(), ip, true);
+            let (now_mac, at) = self.observe(&mut self.inflight(), ip, true);
             let live = now_mac.is_some();
             let known = now_mac.or_else(|| self.neighbours.departed(&ip));
             let recorded = known.is_none().then(|| self.last_owner(&ip)).flatten();
@@ -3474,9 +3488,14 @@ impl FwClient {
                 } else if flight.dns_owner != Some(owner) {
                     flight.revoked = true;
                     flight.correct = true;
-                    // What it saw is the owner the address moved from.
-                    flight.seen = None;
                 }
+            }
+            // What the flights saw before this is the owner the address moved from. With the
+            // owner taken from the records alone nothing says which came later, so it stays.
+            if known.is_some()
+                && let Some(from) = inflight.by_src.get_mut(&ip)
+            {
+                from.seen = from.seen.filter(|&(seen, since)| seen == mac || since > at);
             }
             for k in keys {
                 let force = inflight.get(&k).is_some_and(|f| f.revoked);
@@ -4677,6 +4696,7 @@ mod tests {
     use crate::dns::profiles::DeviceKey;
     use picket_api::edge_config::ProfileFirewall;
 
+    mod acks;
     mod confirm;
 
     /// What the fake helper does and saw.
@@ -5253,9 +5273,9 @@ mod tests {
                 owner: 7,
                 reserved: true,
                 generation: 0,
-                seen: None,
                 undercut: false,
             },
+            None,
         );
         let mut op = FwClient::op(OpKind::Ensure, k, 600, None);
         op.record = Some(Record {
@@ -5596,9 +5616,9 @@ mod tests {
                 owner: 7,
                 reserved: false,
                 generation: 0,
-                seen: None,
                 undercut: false,
             },
+            None,
         );
         let mut op = FwClient::op(OpKind::Ensure, k, 600, None);
         op.record = Some(Record {
@@ -6884,11 +6904,7 @@ mod tests {
         // ip moves to m; the watch's event for it never arrives, but a lookup sees m.
         c.neighbours.replace(&[(ip, m)]);
         assert_eq!(c.owner_mac(&ip), Some(m));
-        assert!(
-            c.inflight()
-                .get(&k)
-                .is_some_and(|f| f.seen.is_some_and(|(o, _)| o == m))
-        );
+        assert!(c.inflight().seen(&ip).is_some_and(|(o, _)| o == m));
         // Evicted at the bound before b's ack.
         c.last_seen.lock().unwrap().remove(&ip);
         c.neighbours.replace(&[]);
@@ -7341,10 +7357,10 @@ mod tests {
         );
     }
 
-    /// The flights are indexed by source address as they come and go: a sighting reaches the
-    /// flights of its address and no other.
+    /// What a source's flights share follows them as they come and go: their count, and the
+    /// latest sighting, which goes with the last of them.
     #[test]
-    fn the_flights_index_follows_their_keys() {
+    fn a_sources_entry_follows_its_flights() {
         let flight = || Flight {
             tx: watch::channel(None).0,
             want: 0,
@@ -7354,7 +7370,6 @@ mod tests {
             owner: 0,
             reserved: false,
             generation: 0,
-            seen: None,
             undercut: false,
         };
         let (a1, a2, b1) = (
@@ -7362,24 +7377,73 @@ mod tests {
             pkey("192.168.1.50", "100.100.100.101"),
             pkey("192.168.1.51", "100.100.100.100"),
         );
+        let (a, b) = (a1.src.unwrap(), b1.src.unwrap());
+        let (old, new) = (([2, 0, 0, 0, 0, 8], 1), ([2, 0, 0, 0, 0, 9], 2));
         let mut fl = Flights::default();
-        for k in [a1, a2, b1] {
-            assert!(fl.insert(k, flight()).is_none());
-        }
-        assert!(fl.insert(a1, flight()).is_some(), "a replaced flight");
-        let mut n = 0;
-        fl.each_from(&a1.src.unwrap(), |f| {
-            f.seen = Some(([2, 0, 0, 0, 0, 9], 1));
-            n += 1;
-        });
-        assert_eq!(n, 2);
-        assert!(fl.get(&b1).unwrap().seen.is_none());
+        assert!(fl.insert(a1, flight(), None).is_none());
+        assert!(fl.insert(a2, flight(), Some(new)).is_none());
+        assert!(fl.insert(b1, flight(), None).is_none());
+        assert!(fl.insert(a1, flight(), Some(old)).is_some(), "a replaced flight");
+        assert_eq!((fl.by_src[&a].count, fl.seen(&a)), (2, Some(new)));
+        assert_eq!((fl.by_src[&b].count, fl.seen(&b)), (1, None));
         assert!(fl.remove(&a1).is_some());
-        assert_eq!(fl.by_src[&a1.src.unwrap()], vec![a2]);
+        assert!(fl.remove(&a1).is_none());
+        assert_eq!((fl.by_src[&a].count, fl.seen(&a)), (1, Some(new)));
         assert!(fl.remove(&a2).is_some());
-        assert!(!fl.by_src.contains_key(&a1.src.unwrap()));
-        assert!(fl.remove(&a2).is_none());
-        assert_eq!(fl.by_src[&b1.src.unwrap()], vec![b1]);
+        assert!(!fl.by_src.contains_key(&a));
+        assert!(fl.by_src.contains_key(&b));
+    }
+
+    /// A move handled once the address has left the table clears what its flights saw before:
+    /// the owner it moved from doesn't go on to dispute the new owner's answer, made while the
+    /// earlier flight is still out.
+    #[tokio::test]
+    async fn a_handled_move_clears_what_the_sources_flights_saw() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
+        let (k1, k2) = (
+            pkey("192.168.1.50", "100.100.100.100"),
+            pkey("192.168.1.50", "100.100.100.101"),
+        );
+        let ip = k1.src.unwrap();
+        c.neighbours.replace(&[(ip, b)]);
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let first = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { ensure_mac(&c, ip, b, k1.dst, 600).await })
+        };
+        assert!(until(Duration::from_secs(5), || !ops_on(&f, &k1).is_empty()).await);
+        assert!(c.inflight().seen(&ip).is_some_and(|(o, _)| o == b));
+        // ip moves to m and leaves the table before the watch's event for it arrives.
+        c.neighbours.replace(&[(ip, m)]);
+        c.neighbours.replace(&[]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: m, ip });
+        assert_eq!(c.inflight().seen(&ip), None);
+        // Its departure is pushed out by others', and the last-seen record evicted.
+        for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 {
+            let ip = IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+            c.neighbours.apply(&[
+                crate::neighbours::Change::Upsert {
+                    ip,
+                    mac: [0x02, 0, 0, 0, 0, 9],
+                },
+                crate::neighbours::Change::Remove { ip },
+            ]);
+        }
+        c.last_seen.lock().unwrap().remove(&ip);
+        let second = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { ensure_mac(&c, ip, m, k2.dst, 600).await })
+        };
+        assert!(until(Duration::from_secs(5), || c.inflight().contains_key(&k2)).await);
+        pause.notify_one();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert!(!dns_granted(&c, &k1, &b), "the address moved from b");
+        assert!(dns_granted(&c, &k2, &m), "the watch's record says m");
     }
 
     /// Whether `mac`'s device holds a live DNS grant on `k`.
