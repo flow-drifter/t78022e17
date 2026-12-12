@@ -253,6 +253,12 @@ impl Dir {
         self.file.sync_all()
     }
 
+    /// Whether this directory has no entries, whatever their names.
+    pub fn is_empty(&self) -> io::Result<bool> {
+        let mut entries = fs::read_dir(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?;
+        Ok(entries.next().is_none())
+    }
+
     /// The names in this directory (bounded by `max`; more is an error).
     pub fn names(&self, max: usize) -> io::Result<Vec<String>> {
         let mut out = Vec::new();

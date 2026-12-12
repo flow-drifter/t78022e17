@@ -731,7 +731,7 @@ const UNFINISHED_DIR: u32 = 0o1700;
 /// a directory before it is finished, so finishing one that only looks unfinished exposes or
 /// hands over nothing.
 fn is_unfinished(d: &Dir, md: &std::fs::Metadata) -> bool {
-    md.mode() & 0o5777 == UNFINISHED_DIR && d.names(1).is_ok_and(|n| n.is_empty())
+    md.mode() & 0o5777 == UNFINISHED_DIR && d.is_empty().unwrap_or(false)
 }
 
 /// Opens `parent/name`, creating it (with `owner` and `mode`) if missing. A link or

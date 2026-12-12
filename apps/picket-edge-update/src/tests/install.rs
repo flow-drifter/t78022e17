@@ -668,12 +668,21 @@ fn a_data_dir_left_unfinished_is_finished_by_the_rerun() {
 /// else owns nor a 1700 one with something in it is taken for an unfinished one.
 #[test]
 fn an_existing_data_dir_keeps_its_mode_and_owner() {
-    for (uid, m, file) in [(0, 0o700, false), (1000, 0o1700, false), (0, 0o1700, true)] {
+    use std::os::unix::ffi::OsStrExt;
+    let utf8: &[u8] = b"kept";
+    let not_utf8: &[u8] = b"kept\xff";
+    for (uid, m, file) in [
+        (0, 0o700, None),
+        (1000, 0o1700, None),
+        (0, 0o1700, Some(utf8)),
+        (0, 0o1700, Some(not_utf8)),
+    ] {
         let w = World::new(Platform::Unifi);
         let data = "/data/picket/var";
         std::fs::create_dir(w.real(data)).unwrap();
-        if file {
-            std::fs::write(w.real(format!("{data}/kept")), "").unwrap();
+        if let Some(name) = file {
+            let name = std::ffi::OsStr::from_bytes(name);
+            std::fs::write(w.real(data).join(name), "").unwrap();
         }
         std::fs::set_permissions(w.real(data), std::fs::Permissions::from_mode(m)).unwrap();
         w.sys.set_owner(data, uid, uid);
@@ -681,6 +690,19 @@ fn an_existing_data_dir_keeps_its_mode_and_owner() {
         assert_eq!(mode(&w.real(data)), m, "{uid}");
         assert_eq!(w.sys.owner_of(data), (uid, uid));
     }
+
+    // The same for a parent on the way to a custom `data_dir`.
+    let w = World::new(Platform::Unifi);
+    std::fs::create_dir_all(w.real("/srv/private")).unwrap();
+    std::fs::write(
+        w.real("/srv/private").join(std::ffi::OsStr::from_bytes(not_utf8)),
+        "",
+    )
+    .unwrap();
+    std::fs::set_permissions(w.real("/srv/private"), std::fs::Permissions::from_mode(0o1700)).unwrap();
+    set_data_dir(&w, "/srv/private/new/picket");
+    w.install("1.4.0", false).unwrap();
+    assert_eq!(mode(&w.real("/srv/private")), 0o1700);
 }
 
 /// The same for a missing parent of a custom `data_dir` that the cut-short run created.
