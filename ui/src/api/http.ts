@@ -61,7 +61,7 @@ function method<M extends Operation["method"]>(verb: M) {
   return async <P extends Routes["data"]["url"]>(template: P, ...[options]: Args<At<Routes, P>["data"]>) => {
     const { params, body, signal } = options ?? {};
     const values: Record<string, string | number> | undefined = params?.path;
-    const path = template.slice(API_BASE.length).replace(/\{([^}]+)\}/g, (_, key: string) => {
+    const path = template.slice(API_BASE.length).replace(/\{([^{}]+)\}/g, (_, key: string) => {
       const value = values?.[key];
       if (value === undefined) throw new Error(`Missing path parameter: ${key}`);
       return encodeURIComponent(value);

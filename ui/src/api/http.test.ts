@@ -67,10 +67,10 @@ describe("UI API client protections (core.md §12)", () => {
     await expect(unwrap(client.GET("/api/ui/v1/identity"))).rejects.toMatchObject({ status: 0 });
   });
 
-  it("encodes path parameters as parameters of the API's own routes", async () => {
+  it("encodes each path parameter once and keeps numeric segments separate", async () => {
     const { calls } = mockApi([{ method: "GET", path: /^\/feeds\//, body: {} }]);
-    await unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id: "a/../b?x" } } }));
-    expect(calls[0]!.path).toBe("/feeds/a%2F..%2Fb%3Fx/status");
+    await unwrap(client.GET("/api/ui/v1/feeds/{id}/runs/{run}", { params: { path: { id: "a/../b?x{run}", run: 42 } } }));
+    expect(calls[0]!.path).toBe("/feeds/a%2F..%2Fb%3Fx%7Brun%7D/runs/42");
   });
 });
 
