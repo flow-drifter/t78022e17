@@ -119,16 +119,14 @@ pub trait RequestHandler: Send + Sync {
     }
 }
 
-/// Called after the installation rules allow an update. Only durable handoff
-/// to the updater returns `Ok(true)` and counts the request as applied.
+/// Called after the installation rules allow an update. The transfer task
+/// records the request when the updater acknowledges durable handoff.
 #[async_trait]
 pub trait UpdateHandoff: Send + Sync {
-    async fn hand_off(&self, edge: &Edge, req: &InstallNow, offer: &ReleaseOffer) -> anyhow::Result<bool>;
-    /// `auto_update` (edge.md §14 When): hand over the offered release with no request id,
-    /// called only when the foundation's rules allow it ([`crate::release::auto_due`]).
-    /// `Ok(true)` once handed over.
-    async fn auto_update(&self, _edge: &Edge, _offer: &ReleaseOffer) -> anyhow::Result<bool> {
-        Ok(false)
+    async fn hand_off(&self, edge: &Edge, req: &InstallNow, offer: &ReleaseOffer) -> anyhow::Result<()>;
+    /// Start an automatic update without a request ID when [`crate::release::auto_due`] allows it.
+    async fn auto_update(&self, _edge: &Edge, _offer: &ReleaseOffer) -> anyhow::Result<()> {
+        Ok(())
     }
     /// `picket-edge update --install` (edge.md §14 When): hand over the offered release here and
     /// now, through the same handoff as the two above, so one download runs at a time.
@@ -249,8 +247,8 @@ pub struct NoHandoff;
 
 #[async_trait]
 impl UpdateHandoff for NoHandoff {
-    async fn hand_off(&self, _edge: &Edge, _req: &InstallNow, _offer: &ReleaseOffer) -> anyhow::Result<bool> {
-        Ok(false)
+    async fn hand_off(&self, _edge: &Edge, _req: &InstallNow, _offer: &ReleaseOffer) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 

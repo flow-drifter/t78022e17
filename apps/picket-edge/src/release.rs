@@ -47,32 +47,21 @@ struct HandoffState {
     busy: Option<(Key, u64)>,
     /// The last token handed out.
     seq: u64,
-    /// A completed handoff awaiting acknowledgement by convergence.
-    handed: Option<(Key, Option<String>)>,
 }
 
 impl HandoffState {
     /// Records a finished download: the handoff, a refusal or the failure backoff.
-    fn record(
-        &mut self,
-        key: &Key,
-        request_id: Option<&str>,
-        auto: bool,
-        r: &std::result::Result<bool, JobError>,
-    ) {
+    fn record(&mut self, key: &Key, auto: bool, r: &std::result::Result<bool, JobError>) {
         match r {
             Ok(handed) => {
                 self.failed.remove(key);
-                if *handed {
-                    self.handed = Some((key.clone(), request_id.map(str::to_owned)));
-                    if auto {
-                        let delay = self
-                            .auto
-                            .get(key)
-                            .map_or(AUTO_FIRST, |(_, d)| (*d * 2).min(AUTO_MAX));
-                        self.auto.retain(|k, _| k == key);
-                        self.auto.insert(key.clone(), (Instant::now() + delay, delay));
-                    }
+                if *handed && auto {
+                    let delay = self
+                        .auto
+                        .get(key)
+                        .map_or(AUTO_FIRST, |(_, d)| (*d * 2).min(AUTO_MAX));
+                    self.auto.retain(|k, _| k == key);
+                    self.auto.insert(key.clone(), (Instant::now() + delay, delay));
                 }
             }
             Err(JobError::Refused(_)) => {
@@ -120,11 +109,11 @@ impl Reservation {
     }
 
     /// Records the job's outcome and frees the slot.
-    fn finish(mut self, request_id: Option<&str>, auto: bool, r: &std::result::Result<bool, JobError>) {
+    fn finish(mut self, auto: bool, r: &std::result::Result<bool, JobError>) {
         self.open = false;
         let mut g = lock_state(&self.st);
         self.free(&mut g);
-        g.record(&self.key, request_id, auto, r);
+        g.record(&self.key, auto, r);
     }
 }
 
@@ -169,6 +158,7 @@ impl<E: Into<anyhow::Error>> From<E> for JobError {
 struct Job {
     key: Key,
     request_id: Option<String>,
+    state: Arc<crate::state::StateStore>,
     /// For the journal: what asked for it.
     what: String,
     downgrade_from: Option<String>,
@@ -190,6 +180,7 @@ impl Job {
     }
 
     async fn run(&self) -> std::result::Result<bool, JobError> {
+        let before = self.state.get();
         let (version, id) = &self.key;
         let bytes = self.metadata("manifest.json", MAX_MANIFEST).await?;
         if picket_api::ids::object_id(&bytes) != *id {
@@ -232,6 +223,18 @@ impl Job {
             .await
             .context("updater timed out")??;
         tracing::info!("release {version} verified and durable");
+        if let Some(id) = self.request_id.clone() {
+            // Commit the receipt while we own the transfer slot. If an updater
+            // result or a different request got there first, let result import
+            // settle this request. A fresh attempt takes its own snapshot.
+            self.state
+                .update_async(move |s| {
+                    if s.update == before.update && s.applied.install_now == before.applied.install_now {
+                        s.set_install(id);
+                    }
+                })
+                .await?;
+        }
         Ok(true)
     }
 
@@ -279,8 +282,6 @@ impl Job {
 
 /// What to do about an offer now.
 enum Next {
-    /// Already handed over for this request.
-    Done,
     /// Nothing now (why); ask again later.
     Later(&'static str),
     /// Download it, holding the slot.
@@ -332,15 +333,6 @@ impl ReleaseHandoff {
         let pending_path = releases.join("pending.json");
         // Everything below runs under the lock, the pending-file check included, so no other caller can start a download in between.
         let mut g = self.lock();
-        if request_id.is_some()
-            && g.handed
-                .as_ref()
-                .is_some_and(|(k, r)| *k == key && r.as_deref() == request_id)
-        {
-            // Consume this receipt once. A later staging failure can reopen the same request.
-            g.handed = None;
-            return Ok(Next::Done);
-        }
         if g.busy.is_some() {
             return Ok(Next::Later("a download is in progress"));
         }
@@ -378,6 +370,7 @@ impl ReleaseHandoff {
             Box::new(Job {
                 key,
                 request_id: request_id.map(str::to_owned),
+                state: Arc::clone(&edge.state),
                 what,
                 downgrade_from: offer
                     .install_now
@@ -397,9 +390,8 @@ impl ReleaseHandoff {
         ))
     }
 
-    /// Runs `job` in a task of its own, holding `slot`: whoever waits for it (an admin command
-    /// cut off at its timeout, edge.md §15) can't cancel it, and it records its outcome and wakes
-    /// convergence when it ends, so the next round records an `install_now` handoff.
+    /// Run independently so an admin command timeout cannot cancel a transfer.
+    /// Wake convergence once the download slot is free.
     fn spawn(
         &self,
         job: Box<Job>,
@@ -412,7 +404,7 @@ impl ReleaseHandoff {
             if let Err(JobError::Refused(e) | JobError::Retry(e)) = &r {
                 tracing::warn!("{}: {}", job.what, crate::diag::cap_chain(e));
             }
-            slot.finish(job.request_id.as_deref(), auto, &r);
+            slot.finish(auto, &r);
             if let Some(w) = wake {
                 w.notify_one();
             }
@@ -428,7 +420,6 @@ impl ReleaseHandoff {
     /// is in progress.
     pub async fn hand_off_release(&self, edge: &Edge, offer: &ReleaseOffer) -> Result<HandOff> {
         let (job, slot) = match self.next(edge, None, offer, true)? {
-            Next::Done => return Ok(HandOff::Done),
             Next::Later(why) => return Ok(HandOff::Later(why)),
             Next::Go(j, s) => (j, s),
         };
@@ -443,17 +434,12 @@ impl ReleaseHandoff {
         }
     }
 
-    /// Starts the download in the background (convergence never waits for it). `Ok(true)` once
-    /// a handoff for this request has happened.
-    fn start(&self, edge: &Edge, request_id: Option<&str>, offer: &ReleaseOffer, auto: bool) -> Result<bool> {
-        match self.next(edge, request_id, offer, false)? {
-            Next::Done => Ok(true),
-            Next::Later(_) => Ok(false),
-            Next::Go(job, slot) => {
-                drop(self.spawn(job, slot, auto));
-                Ok(false)
-            }
+    /// Start the download in the background so convergence can continue.
+    fn start(&self, edge: &Edge, request_id: Option<&str>, offer: &ReleaseOffer) -> Result<()> {
+        if let Next::Go(job, slot) = self.next(edge, request_id, offer, false)? {
+            drop(self.spawn(job, slot, request_id.is_none()));
         }
+        Ok(())
     }
 }
 
@@ -486,11 +472,11 @@ pub fn auto_due_for(
 
 #[async_trait]
 impl UpdateHandoff for ReleaseHandoff {
-    async fn hand_off(&self, edge: &Edge, req: &InstallNow, offer: &ReleaseOffer) -> Result<bool> {
-        self.start(edge, Some(&req.id), offer, false)
+    async fn hand_off(&self, edge: &Edge, req: &InstallNow, offer: &ReleaseOffer) -> Result<()> {
+        self.start(edge, Some(&req.id), offer)
     }
 
-    async fn auto_update(&self, edge: &Edge, offer: &ReleaseOffer) -> Result<bool> {
+    async fn auto_update(&self, edge: &Edge, offer: &ReleaseOffer) -> Result<()> {
         let key = (offer.version.clone(), offer.blake3.clone());
         if self
             .lock()
@@ -498,9 +484,9 @@ impl UpdateHandoff for ReleaseHandoff {
             .get(&key)
             .is_some_and(|(next, _)| Instant::now() < *next)
         {
-            return Ok(false);
+            return Ok(());
         }
-        self.start(edge, None, offer, true)
+        self.start(edge, None, offer)
     }
 
     async fn hand_off_now(&self, edge: &Edge, offer: &ReleaseOffer) -> Result<HandOff> {
@@ -642,9 +628,9 @@ mod tests {
         let st = Arc::new(Mutex::new(HandoffState::default()));
         let first = reserve(&st, &key());
         let second = reserve(&st, &key());
-        first.finish(None, false, &Ok(true));
+        first.finish(false, &Ok(true));
         assert_eq!(lock_state(&st).busy, Some((key(), second.token)));
-        second.finish(None, false, &Ok(true));
+        second.finish(false, &Ok(true));
         let g = lock_state(&st);
         assert!(g.busy.is_none());
         assert!(g.failed.is_empty(), "finished jobs don't back off");

@@ -88,10 +88,14 @@ up the old snapshot, the updater keeps the request pending and stops before
 another switch. Systemd waits 15 seconds before restarting a failed updater,
 longer than the service's 10-second start limit interval.
 
-If recovery needs a sender again after handoff, importing a retryable failure
-reopens only the matching acknowledgement. The edge checks the offer again,
-including the approved source version for a downgrade. An unrelated request
-such as a DNS flush leaves the current install acknowledgement intact.
+The transfer task records the acknowledgement before releasing the download
+slot. If an updater result or another install acknowledgement arrived during
+the transfer, the edge leaves that state intact and relies on the updater
+result for this request. A delayed socket receipt therefore cannot undo a
+retryable failure. If the receipt arrived first, importing the failure reopens
+only the matching acknowledgement. Each retry checks the offer again,
+including the approved source version for a downgrade. An unrelated DNS flush
+leaves the current install acknowledgement intact.
 
 A terminal result can supply a missing acknowledgement. Request IDs carry no
 ordering information. When a different ID is already acknowledged, the edge

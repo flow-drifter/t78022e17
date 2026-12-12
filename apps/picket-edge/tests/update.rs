@@ -194,6 +194,15 @@ async fn install_now_downloads_verifies_and_hands_over_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_downgrade_can_retry_after_a_durable_handoff() {
+    retry_interrupted_downgrade(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retryable_result_before_handoff_ack_does_not_strand_the_downgrade() {
+    retry_interrupted_downgrade(true).await;
+}
+
+async fn retry_interrupted_downgrade(delay_first_ack: bool) {
     let core = MockCore::start().await;
     let d = dirs();
     let (rel, sig) = release("0.0.1");
@@ -203,12 +212,22 @@ async fn interrupted_downgrade_can_retry_after_a_durable_handoff() {
         "install_now": {"id": REQ, "version": "0.0.1", "blake3": rel.blake3,
                         "downgrade_from": picket_api::VERSION}
     })));
+    let hold = d.data.join("hold-ack");
+    if delay_first_ack {
+        std::fs::create_dir_all(&d.data).unwrap();
+        std::fs::write(&hold, b"").unwrap();
+    }
     let r = start(&d, &core, &rel.pk).await;
     let acknowledged = || r.edge.state.get().applied.install_now.as_deref() == Some(REQ);
-    assert!(wait_until(T, acknowledged).await);
+    if delay_first_ack {
+        // Deliver the retryable result before the edge processes the socket receipt.
+        let last = format!("releases/0.0.1/{}/picket-edge-update", std::env::consts::ARCH);
+        assert!(wait_until(T, || gets(&core, &last) == 1).await);
+    } else {
+        assert!(wait_until(T, acknowledged).await);
+        std::fs::write(&hold, b"").unwrap();
+    }
     let first = pending(&d).unwrap();
-    let hold = d.data.join("hold-ack");
-    std::fs::write(&hold, b"").unwrap();
     let result = d.data.join("interrupted.json");
     std::fs::write(
         &result,
@@ -222,10 +241,15 @@ async fn interrupted_downgrade_can_retry_after_a_durable_handoff() {
     std::fs::remove_file(d.data.join("releases/pending.json")).unwrap();
     picket_edge::update::import_once(&r.edge, &result).await.unwrap();
     assert!(!acknowledged());
-    assert!(wait_until(T, || pending(&d).is_some()).await);
-    assert_eq!(pending(&d).unwrap(), first);
-    assert!(!acknowledged());
-    std::fs::remove_file(hold).unwrap();
+    if delay_first_ack {
+        std::fs::remove_file(&hold).unwrap();
+    }
+    assert!(wait_until(T, || pending(&d).is_some() || acknowledged()).await);
+    assert_eq!(pending(&d), Some(first), "the same request must be retried");
+    if !delay_first_ack {
+        assert!(!acknowledged());
+        std::fs::remove_file(hold).unwrap();
+    }
     assert!(wait_until(T, acknowledged).await);
     assert!(
         picket_edge::update::import_once(&r.edge, &result)
