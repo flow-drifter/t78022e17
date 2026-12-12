@@ -72,8 +72,7 @@ pub const DEBOUNCE: Duration = Duration::from_millis(300);
 pub const RENDER_EVERY: Duration = Duration::from_secs(60);
 /// Edges named in the dirty set before it becomes "all" (README §2, Bounded).
 const MAX_DIRTY: usize = 4096;
-/// Pins are kept for the objects of this many most recent serves per edge (README §2,
-/// Bounded: an edge that fetches but never reports `have` can't grow the table for ever).
+/// Keep policy pins for this many recent serves per edge, even without a `have` report.
 pub const MAX_PINNED_SERVES: i64 = 64;
 
 /// A sealed secrets envelope (`secrets/<fp>/<id>.json`).
@@ -157,16 +156,11 @@ impl Published {
         }
     }
 
-    fn check_modules(&self, reported: Option<&[String]>) -> CoreResult<()> {
-        for (id, provider) in &self.config.lookup_providers {
-            if !super::render::supports_lookup(reported, &provider.module) {
-                return Err(CoreError::Conflict(format!(
-                    "edge {:?} needs lookup module {:?} for synchronous provider {id:?}",
-                    self.edge, provider.module
-                )));
-            }
-        }
-        Ok(())
+    fn compatible(&self, reported: Option<&[String]>) -> bool {
+        self.config
+            .lookup_providers
+            .values()
+            .all(|p| super::render::supports_lookup(reported, &p.module))
     }
 
     /// A replacement edge may need to fetch the previous policy from scratch.
@@ -479,7 +473,7 @@ pub struct Publisher {
     wake: Notify,
     render_lock: tokio::sync::Mutex<()>,
     served_seq: AtomicI64,
-    last_pinned: Mutex<HashMap<String, String>>,
+    last_pinned: Mutex<HashMap<String, (String, i64)>>,
     debounce: Duration,
     /// Bumped when edges are marked and when a render ends ([`Publisher::activity`]).
     activity: tokio::sync::watch::Sender<u64>,
@@ -593,15 +587,13 @@ impl Publisher {
         mut decision: Decision,
         retire: &mut Vec<(String, super::render::Retire)>,
     ) -> Option<Candidate> {
-        let (release, install, obsolete) = super::render::release_channel(def, es);
         let edge = &def.id;
-        if let Some(request) = obsolete {
-            retire.push((edge.clone(), request));
-        }
+        let (release, install, obsolete) = super::render::release_channel(def, es);
+        retire.extend(obsolete.map(|r| (edge.clone(), r)));
         if current.is_none_or(|p| p.manifest.release != release || p.manifest.requests.install_now != install)
         {
             if let Some(p) = current
-                && p.check_modules(es.lookup_modules.as_deref()).is_ok()
+                && p.compatible(es.lookup_modules.as_deref())
                 && let Some(c) = p.with_update(release.clone(), install.clone(), decision.clone())
             {
                 return Some(c);
@@ -610,15 +602,11 @@ impl Publisher {
         }
         if let Ok(mut cur) = self.current.lock() {
             let old = cur.decisions.get(edge).and_then(|d| d.update.as_ref());
-            if old != decision.update.as_ref() {
-                let id = decision
-                    .update
-                    .as_ref()
-                    .map(|u| &u.id)
-                    .or_else(|| current.map(|p| &p.id));
-                if let Some(id) = id {
-                    state.edges.hub.notify_changed(edge, id);
-                }
+            let next = decision.update.as_ref();
+            if old != next
+                && let Some(id) = next.map(|u| &u.id).or_else(|| current.map(|p| &p.id))
+            {
+                state.edges.hub.notify_changed(edge, id);
             }
             cur.decisions.insert(edge.clone(), decision);
         }
@@ -1086,7 +1074,7 @@ impl Publisher {
         &self,
         state: &SharedState,
         edge: &str,
-    ) -> CoreResult<(Bytes, String, Option<String>)> {
+    ) -> CoreResult<(Bytes, String, Option<String>, i64)> {
         let (mut policy, mut decision) = self.served(edge);
         if policy.is_none() && decision.update.is_none() {
             self.render(state, Some(BTreeSet::from([edge.to_string()])))
@@ -1097,40 +1085,39 @@ impl Publisher {
             update
         } else {
             let p = policy.ok_or_else(|| CoreError::NotFound(format!("no config for edge {edge:?}")))?;
-            match Self::check_modules(state, &p).await {
-                Ok(()) => {
-                    self.pin_served(state, edge, &p.id, p.manifest.release.as_ref(), Some(&p))
-                        .await?;
-                    return Ok((p.bytes.clone(), p.id.clone(), Some(p.published_at.clone())));
-                }
-                Err(CoreError::Conflict(_)) if p.manifest.release.is_some() => UpdateOnly::new(
-                    p.manifest.release.clone(),
-                    p.manifest.requests.install_now.as_ref(),
-                ),
-                Err(e) => return Err(e),
+            if Self::can_serve(state, &p).await? {
+                let seq = self
+                    .pin_served(state, edge, &p.id, p.manifest.release.as_ref(), Some(&p))
+                    .await?;
+                return Ok((p.bytes.clone(), p.id.clone(), Some(p.published_at.clone()), seq));
             }
+            // An incompatible policy must not prevent an explicit withdrawal.
+            UpdateOnly::new(
+                p.manifest.release.clone(),
+                p.manifest.requests.install_now.as_ref(),
+            )
         };
-        self.pin_served(state, edge, &update.id, update.release.as_ref(), None)
+        let seq = self
+            .pin_served(state, edge, &update.id, update.release.as_ref(), None)
             .await?;
-        Ok((update.bytes, update.id, None))
+        Ok((update.bytes, update.id, None, seq))
     }
 
-    async fn check_modules(state: &AppState, published: &Published) -> CoreResult<()> {
-        let edge = &published.edge;
+    async fn can_serve(state: &AppState, published: &Published) -> CoreResult<bool> {
         // A cached publication may precede a downgrade or replacement of the edge.
         if published.config.lookup_providers.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let id = edge.to_owned();
+        let id = published.edge.clone();
         let hello = state
             .db
             .read(move |c| crate::config::store::lookup_report(c, &id, None))
             .await?;
-        published.check_modules(hello.as_ref().map(|h| h.lookup_modules.as_slice()))
+        Ok(published.compatible(hello.as_ref().map(|h| h.lookup_modules.as_slice())))
     }
 
-    /// Release pins use the response ETag. A release-only fetch must never
-    /// move the serving sequence of a policy the edge did not receive.
+    /// Pin once per release version, even across policy changes and repeated
+    /// install requests. An empty version represents a withdrawal.
     async fn pin_served(
         &self,
         state: &AppState,
@@ -1138,35 +1125,28 @@ impl Publisher {
         id: &str,
         release: Option<&ReleaseOffer>,
         policy: Option<&Published>,
-    ) -> CoreResult<()> {
-        if self
-            .last_pinned
-            .lock()
-            .ok()
-            .and_then(|m| m.get(edge).cloned())
-            .as_deref()
-            == Some(id)
+    ) -> CoreResult<i64> {
+        if let Ok(last) = self.last_pinned.lock()
+            && let Some((etag, seq)) = last.get(edge)
+            && etag == id
         {
-            return Ok(());
+            return Ok(*seq);
         }
-        let seq = self.served_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let publisher = state.edges.publisher.clone();
         let mut named = policy.map(Published::named).unwrap_or_default();
-        if release.is_some() || policy.is_none() {
-            // An empty version acknowledges a withdrawn offer.
-            named.push((
-                "release",
-                id.to_string(),
-                release.map(|r| r.version.clone()).unwrap_or_default(),
-            ));
-        }
-        let (owner, etag) = (edge.to_string(), id.to_string());
+        named.push((
+            "release",
+            String::new(),
+            release.map(|r| r.version.clone()).unwrap_or_default(),
+        ));
+        let (edge, id) = (edge.to_string(), id.to_string());
         let clock = state.clock.clone();
         state
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
                 let now = clock.now_ts();
-                let (edge, id) = (owner, etag);
+                let seq = publisher.served_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 tx.execute(
                     "UPDATE edge_manifests SET served_seq = ?1 WHERE manifest_id = ?2",
                     params![seq, id],
@@ -1178,23 +1158,21 @@ impl Publisher {
                         params![edge, kind, target, nid, seq, now],
                     )?;
                 }
-                // A series of offers alone must never age out a still-needed policy.
-                for releases in [false, true] {
-                    tx.execute(
-                        "DELETE FROM edge_pins WHERE edge_id = ?1 AND (kind = 'release') = ?3 AND served_seq < (
-                           SELECT min(s) FROM (SELECT DISTINCT served_seq AS s FROM edge_pins
-                             WHERE edge_id = ?1 AND (kind = 'release') = ?3 ORDER BY served_seq DESC LIMIT ?2))",
-                        params![edge, MAX_PINNED_SERVES, releases],
-                    )?;
-                }
+                // Only policy pins have a serve limit. A request alone cannot
+                // retire a release the edge may still be using.
+                tx.execute(
+                    "DELETE FROM edge_pins WHERE edge_id = ?1 AND kind <> 'release' AND served_seq < (
+                       SELECT min(s) FROM (SELECT DISTINCT served_seq AS s FROM edge_pins
+                         WHERE edge_id = ?1 AND kind <> 'release' ORDER BY served_seq DESC LIMIT ?2))",
+                    params![edge, MAX_PINNED_SERVES],
+                )?;
                 tx.commit()?;
-                Ok::<_, CoreError>(())
+                if let Ok(mut last) = publisher.last_pinned.lock() {
+                    last.insert(edge, (id, seq));
+                }
+                Ok::<_, CoreError>(seq)
             })
-            .await?;
-        if let Ok(mut m) = self.last_pinned.lock() {
-            m.insert(edge.to_string(), id.to_string());
-        }
-        Ok(())
+            .await
     }
 }
 
@@ -1658,13 +1636,15 @@ pub fn end_pins(tx: &Transaction<'_>, edge: &str, have: &Have, now: &str) -> rus
         )
         .ok()
         .flatten();
-    // A release-only ETag acknowledges the offer alone. Keep the current
-    // offer pinned until the edge reports fetching a subsequent response.
-    tx.execute(
-        "DELETE FROM edge_pins WHERE edge_id = ?1 AND kind = 'release' AND served_seq < coalesce(?2,
-            (SELECT served_seq FROM edge_pins WHERE edge_id = ?1 AND kind = 'release' AND target = ?3))",
-        params![edge, seq, fetched],
-    )?;
+    // An ETag may recur after a rollback. Only a receipt matching a
+    // current pin on this edge can retire earlier release versions.
+    if let Some(receipt) = have.release_receipt {
+        tx.execute(
+            "DELETE FROM edge_pins WHERE edge_id = ?1 AND kind = 'release' AND served_seq < ?2
+             AND EXISTS (SELECT 1 FROM edge_pins WHERE edge_id = ?1 AND kind = 'release' AND served_seq = ?2)",
+            params![edge, receipt],
+        )?;
+    }
     let Some(seq) = seq else { return Ok(0) };
     let rows: Vec<(String, String, String)> = {
         let mut st =

@@ -616,6 +616,110 @@ async fn held_install(
     request
 }
 
+async fn edge_with_incompatible_policy() -> (common::Core, tempfile::TempDir, FakeEdge, common::edge::Ws) {
+    let (c, dir, _) = super::release::core_with_releases(&["0.0.1", picket_api::VERSION]).await;
+    require_http_lookup(&c).await;
+    let edge = FakeEdge::registered(&c, "held").await;
+    offer(&c, "0.0.2").await;
+    let (ws, _) = edge.session(hello("compatible")).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, policy) = edge.manifest(None).await;
+    assert!(policy["config"].is_string());
+    assert!(policy["release"].is_null());
+    drop(ws);
+    let mut h = hello("missing");
+    h["lookup_modules"] = json!([]);
+    let (ws, _) = edge.session(h).await;
+    offer(&c, picket_api::VERSION).await;
+    (c, dir, edge, ws)
+}
+
+async fn offer(c: &common::Core, version: &str) {
+    c.state
+        .edges
+        .releases
+        .register_version(&c.state, version)
+        .await
+        .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+}
+
+async fn pinned(c: &common::Core) -> Vec<String> {
+    c.state
+        .db
+        .read(|db| {
+            let mut st =
+                db.prepare("SELECT id FROM edge_pins WHERE kind='release' AND id <> '' ORDER BY id")?;
+            Ok::<_, anyhow::Error>(st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incompatible_policy_still_delivers_a_withdrawal() {
+    let (c, _dir, edge, _ws) = edge_with_incompatible_policy().await;
+    let (_, tag, before) = edge.manifest(None).await;
+    assert_eq!(before["release"]["version"], picket_api::VERSION);
+    offer(&c, "0.0.2").await;
+    let (status, withdrawn, body) = edge.manifest(tag.as_deref()).await;
+    assert_eq!(status, 200);
+    assert_ne!(withdrawn, tag);
+    assert_eq!(body.get("config"), Some(&Value::Null));
+    assert_eq!(body.get("release"), Some(&Value::Null));
+    assert!(body["requests"]["install_now"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unacknowledged_release_survives_reissued_requests() {
+    let (c, _dir, edge, _ws) = edge_with_incompatible_policy().await;
+    let (_, _, before) = edge.manifest(None).await;
+    assert_eq!(before["release"]["version"], picket_api::VERSION);
+    offer(&c, "0.0.1").await;
+    for _ in 0..=picket_core::edges::publish::MAX_PINNED_SERVES {
+        picket_core::edges::requests::install_now(&c.state, &edge.id, true)
+            .await
+            .unwrap();
+        c.state.edges.publisher.render(&c.state, None).await.unwrap();
+        let r = edge
+            .http
+            .head(edge.url(&edge.config_path()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    assert_eq!(pinned(&c).await, ["0.0.1", picket_api::VERSION]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_receipt_for_identical_bytes_cannot_retire_the_intervening_offer() {
+    let (c, _dir, edge, _ws) = edge_with_incompatible_policy().await;
+    let (_, first, _, receipt) = edge.manifest_with_receipt(None).await;
+    offer(&c, "0.0.1").await;
+    let (_, _, second) = edge.manifest(None).await;
+    assert_eq!(second["release"]["version"], "0.0.1");
+    offer(&c, picket_api::VERSION).await;
+    let (status, again, _, latest) = edge.manifest_with_receipt(first.as_deref()).await;
+    assert_eq!(status, 304);
+    assert_eq!(again, first);
+    let acknowledge = |seq| {
+        let id = edge.id.clone();
+        let have = serde_json::from_value(json!({"fetched": first, "release_receipt":seq})).unwrap();
+        c.state.db.write(move |db| {
+            let tx = db.transaction()?;
+            picket_core::edges::publish::end_pins(&tx, &id, &have, &picket_core::clock::host_now_ts())?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    acknowledge(receipt).await.unwrap();
+    assert_eq!(pinned(&c).await, ["0.0.1", picket_api::VERSION]);
+    assert_ne!(receipt, latest);
+    acknowledge(latest).await.unwrap();
+    assert_eq!(pinned(&c).await, [picket_api::VERSION]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn update_only_pin_ends_on_receipt_of_the_next_offer_without_releasing_policy() {
     const OLD: &str = "0.0.1";
@@ -650,7 +754,7 @@ async fn update_only_pin_ends_on_receipt_of_the_next_offer_without_releasing_pol
 
     c.state.edges.releases.register(&c.state).await.unwrap();
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
-    let (_, etag, new) = edge.manifest(None).await;
+    let (_, etag, new, receipt) = edge.manifest_with_receipt(None).await;
     assert_eq!(new["release"]["version"], picket_api::VERSION);
     assert!(new["requests"]["install_now"].is_null());
     let view = picket_core::edges::status::view(&c.state, &edge.id)
@@ -668,9 +772,9 @@ async fn update_only_pin_ends_on_receipt_of_the_next_offer_without_releasing_pol
                 [OLD], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)))?)
         }).await.unwrap()
     };
-    assert_eq!(pins().await, (2, 1));
+    assert_eq!(pins().await, (1, 1));
     let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
-    hb["have"] = json!({"fetched": etag.unwrap()});
+    hb["have"] = json!({"fetched": etag.unwrap(), "release_receipt":receipt.unwrap()});
     send(&mut ws, json!({"type":"heartbeat","data":hb})).await;
     assert!(eventually(|| async { pins().await == (0, 1) }).await);
 }

@@ -366,7 +366,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
                     )?;
                     // Manifests: each edge's newest (served after a restart) and last served
                     // (what its `fetched` names), and those a policy acknowledgement can
-                    // still use to end outstanding pins. Release pins carry their own ETags.
+                    // still use to end outstanding pins. Release receipts are independent.
                     n += tx.execute(
                         "DELETE FROM edge_manifests WHERE manifest_id IN (
                            SELECT m.manifest_id FROM edge_manifests m

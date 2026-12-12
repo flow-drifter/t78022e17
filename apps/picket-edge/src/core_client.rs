@@ -242,6 +242,17 @@ impl CoreClient {
         if_none_match: Option<&str>,
         max: u64,
     ) -> Result<ObjectReply, ClientError> {
+        self.get_with_receipt(key, if_none_match, max)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    pub(crate) async fn get_with_receipt(
+        &self,
+        key: &str,
+        if_none_match: Option<&str>,
+        max: u64,
+    ) -> Result<(ObjectReply, Option<i64>), ClientError> {
         check_key(key)?;
         let path = format!("{}{key}", paths::OBJECTS);
         let inm = if_none_match.map(|e| format!("\"{e}\""));
@@ -255,6 +266,10 @@ impl CoreClient {
                 self.request(Method::GET, &path, Bytes::new(), &extra)
             })
             .await?;
+        let receipt = resp
+            .headers()
+            .get(picket_api::session::RELEASE_RECEIPT)
+            .and_then(|v| v.to_str().ok()?.parse().ok());
         match resp.status() {
             StatusCode::NOT_MODIFIED => {
                 #[expect(
@@ -269,7 +284,7 @@ impl CoreClient {
                 )
                 .await;
                 self.give_back(sender);
-                Ok(ObjectReply::NotModified)
+                Ok((ObjectReply::NotModified, receipt))
             }
             StatusCode::OK => {
                 if content_length(&resp).is_some_and(|l| l > max) {
@@ -288,7 +303,7 @@ impl CoreClient {
                 )
                 .await?;
                 self.give_back(sender);
-                Ok(ObjectReply::Body { bytes, etag })
+                Ok((ObjectReply::Body { bytes, etag }, receipt))
             }
             s => Err(status_error(s)),
         }

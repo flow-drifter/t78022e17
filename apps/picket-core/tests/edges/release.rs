@@ -655,10 +655,10 @@ async fn a_held_config_gets_the_new_release_and_the_one_it_was_offered_stays() {
 
     // The edge fetches the new manifest and reports running what it names: nothing it may act
     // on offers OLD from here, so OLD stays 72 h more, then goes.
-    let (_, _, cfg) = e.config(None).await;
+    let (_, _, cfg, receipt) = e.manifest_with_receipt(None).await;
     assert_eq!(cfg["release"]["version"], VERSION);
     let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
-    hb["have"] = json!({"config": [now.config_id], "fetched": now.id});
+    hb["have"] = json!({"config": [now.config_id], "fetched": now.id, "release_receipt":receipt.unwrap()});
     send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
     let unoffered = || async {
         let db = c.state.db.clone();
@@ -746,7 +746,8 @@ async fn release_bytes_a_feed_run_also_names_are_served_and_kept() {
     assert!(eventually(|| async { e.config(None).await.2["release"]["version"] == VERSION }).await);
     let p = c.state.edges.publisher.current(&e.id).unwrap();
     let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
-    hb["have"] = json!({"config": [p.config_id], "fetched": p.id});
+    let (_, _, _, receipt) = e.manifest_with_receipt(Some(&p.id)).await;
+    hb["have"] = json!({"config": [p.config_id], "fetched": p.id, "release_receipt":receipt.unwrap()});
     send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
     let rows = || async {
         c.state

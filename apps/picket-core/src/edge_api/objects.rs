@@ -84,7 +84,6 @@ fn segment_ok(s: &str) -> bool {
 
 /// Why a key resolves to nothing servable.
 enum Miss {
-    Incompatible,
     Forbidden,
     NotFound,
     Internal,
@@ -160,7 +159,12 @@ async fn blob_object(
     })
 }
 
-async fn resolve(state: &SharedState, peer: &EdgePeer, key: &str) -> Result<Object, Miss> {
+async fn resolve(
+    state: &SharedState,
+    peer: &EdgePeer,
+    key: &str,
+    headers: &mut HeaderMap,
+) -> Result<Object, Miss> {
     let parts: Vec<&str> = key.split('/').collect();
     match parts.as_slice() {
         ["configs", file] => {
@@ -170,18 +174,13 @@ async fn resolve(state: &SharedState, peer: &EdgePeer, key: &str) -> Result<Obje
             if own.as_deref() != Some(*file) {
                 return Err(Miss::Forbidden);
             }
-            let (bytes, etag, last_modified) = state
+            let (bytes, etag, last_modified, receipt) = state
                 .edges
                 .publisher
                 .delivery(state, &peer.edge_id)
                 .await
-                .map_err(|err| match err {
-                    crate::error::CoreError::Conflict(reason) => {
-                        tracing::warn!(edge = peer.edge_id, %reason, "edge cannot receive its published configuration");
-                        Miss::Incompatible
-                    }
-                    _ => Miss::Internal
-                })?;
+                .map_err(|_| Miss::Internal)?;
+            headers.insert(picket_api::session::RELEASE_RECEIPT, HeaderValue::from(receipt));
             Ok(Object {
                 source: Source::Memory(bytes),
                 etag,
@@ -379,16 +378,15 @@ pub async fn handle(
     if key.len() > 512 {
         return bare(StatusCode::NOT_FOUND);
     }
-    let obj = match resolve(&state, &peer, &key).await {
+    let mut base = HeaderMap::new();
+    let obj = match resolve(&state, &peer, &key, &mut base).await {
         Ok(o) => o,
-        Err(Miss::Incompatible) => return bare(StatusCode::CONFLICT),
         Err(Miss::Forbidden) => return bare(StatusCode::FORBIDDEN),
         Err(Miss::NotFound) => return bare(StatusCode::NOT_FOUND),
         Err(Miss::Internal) => return bare(StatusCode::INTERNAL_SERVER_ERROR),
     };
     let len = obj.len();
     let etag = format!("\"{}\"", obj.etag);
-    let mut base = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&etag) {
         base.insert(header::ETAG, v);
     }

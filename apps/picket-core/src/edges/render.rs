@@ -662,6 +662,30 @@ pub fn keep(
     finish(edge, config, targets, state)
 }
 
+/// The offer and request follow the same rules even when the policy cannot be published.
+pub(super) fn release_channel(
+    edge: &EdgeDef,
+    state: &EdgeState,
+) -> (Option<ReleaseOffer>, Option<InstallNow>, Option<Retire>) {
+    let (release, install_now) = release_offer(edge, state);
+    // The architecture can be unknown just after a restart. Keep a matching
+    // request until the edge reports which binary it needs.
+    let obsolete = if let Some(req) = &state.requests.install_now
+        && install_now.is_none()
+        && (state.running.arch.is_some() || state.release.as_ref().is_none_or(|r| r.version != req.version))
+    {
+        Some(Retire {
+            kind: super::requests::kind::INSTALL_NOW,
+            provider: String::new(),
+            request_id: req.id.clone(),
+            reason: retired::RELEASE_NOT_OFFERED,
+        })
+    } else {
+        None
+    };
+    (release, install_now, obsolete)
+}
+
 /// The manifest for `cfg` and `targets`: the secrets `cfg` references, the release offer and
 /// the requests that apply to `cfg`, with those that stopped applying retired.
 fn finish(
@@ -780,36 +804,6 @@ pub fn release_relation(running: Option<&str>, offered: &str) -> ReleaseRelation
         Some(Less) => ReleaseRelation::EdgeOlder,
         None => ReleaseRelation::Unknown,
     }
-}
-
-/// An install request depends only on the registered release and the edge's
-/// report. The same decision applies even when no policy can be published.
-pub(super) fn release_channel(
-    edge: &EdgeDef,
-    state: &EdgeState,
-) -> (Option<ReleaseOffer>, Option<InstallNow>, Option<Retire>) {
-    let (release, install_now) = release_offer(edge, state);
-    // A restart can temporarily leave the architecture unknown. Keep a
-    // matching request until the edge reports which binary it needs.
-    let obsolete = state
-        .requests
-        .install_now
-        .as_ref()
-        .filter(|req| {
-            install_now.is_none()
-                && (state.running.arch.is_some()
-                    || state
-                        .release
-                        .as_ref()
-                        .is_none_or(|rel| rel.version != req.version))
-        })
-        .map(|req| Retire {
-            kind: super::requests::kind::INSTALL_NOW,
-            provider: String::new(),
-            request_id: req.id.clone(),
-            reason: retired::RELEASE_NOT_OFFERED,
-        });
-    (release, install_now, obsolete)
 }
 
 /// The release offer (core.md §5): core's version for the edge's architecture, and the

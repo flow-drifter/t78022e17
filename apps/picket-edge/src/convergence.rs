@@ -777,6 +777,7 @@ impl Convergence {
         };
         let mut st = ConvergenceStatus::clone(&edge.convergence.load());
         st.fetched = None;
+        st.release_receipt = None;
         st.release = None;
         st.activation = Some(status.clone());
         edge.convergence.store(Arc::new(st));
@@ -1164,7 +1165,11 @@ impl Convergence {
     async fn fetch(&mut self) -> std::result::Result<(), ClientError> {
         let key = keys::config(&self.edge.identity.fp_path());
         let inm = self.edge.convergence.load().fetched.clone();
-        let reply = match self.client.get_object(&key, inm.as_deref(), MAX_CONFIG).await {
+        let (reply, receipt) = match self
+            .client
+            .get_with_receipt(&key, inm.as_deref(), MAX_CONFIG)
+            .await
+        {
             Ok(r) => r,
             Err(ClientError::Forbidden) => {
                 if !self.forbidden_logged {
@@ -1244,6 +1249,7 @@ impl Convergence {
                 }
             },
         }
+        st.release_receipt = receipt;
         self.edge.convergence.store(Arc::new(st));
         Ok(())
     }

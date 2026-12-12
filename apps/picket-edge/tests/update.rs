@@ -147,6 +147,35 @@ fn pending(d: &Dirs) -> Option<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_receipt_follows_verified_fetches_including_304() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (rel, _) = release("9.9.9");
+    let id = core.update_only(
+        json!({"version":"9.9.9","auto_update":false,"blake3":rel.blake3}),
+        Value::Null,
+    );
+    let mut fetches = core.step_config_fetches();
+    let mut t = tuning(&d);
+    t.convergence.every = Duration::ZERO;
+    let r = start_t(&d, &core, &rel.pk, t).await;
+    for expected in [None, Some(41), Some(42)] {
+        let (etag, reply) = tokio::time::timeout(T, fetches.recv()).await.unwrap().unwrap();
+        let have = picket_edge::report::have(&r.edge);
+        assert_eq!(have.release_receipt, expected);
+        assert_eq!(have.fetched, etag);
+        assert_eq!(etag.as_ref(), expected.map(|_| &id));
+        if expected == Some(42) {
+            core.update_only(Value::Null, Value::Null);
+        }
+        reply.send(()).unwrap();
+    }
+    assert!(wait_until(T, || r.edge.convergence.load().release.is_none()).await);
+    drop(fetches);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn release_only_retries_saving_the_running_policy_on_304() {
     let core = MockCore::start().await;
     let d = dirs();

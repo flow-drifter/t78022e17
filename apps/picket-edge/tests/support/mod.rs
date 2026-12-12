@@ -451,6 +451,21 @@ fn resp(status: u16, body: impl Into<Bytes>) -> Response<Body> {
         .unwrap()
 }
 
+fn manifest_response(cfg: Vec<u8>, inm: Option<&str>) -> Response<Body> {
+    let id = picket_api::ids::object_id(&cfg);
+    let unchanged = inm == Some(&id);
+    Response::builder()
+        .status(if unchanged { 304 } else { 200 })
+        .header(header::ETAG, format!("\"{id}\""))
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(
+            picket_api::session::RELEASE_RECEIPT,
+            if unchanged { 42 } else { 41 },
+        )
+        .body(Full::new(if unchanged { Bytes::new() } else { Bytes::from(cfg) }))
+        .unwrap()
+}
+
 async fn handle(
     req: Request<Incoming>,
     st: Arc<Mutex<MockState>>,
@@ -564,16 +579,7 @@ async fn handle(
                 let Some(cfg) = config else {
                     return Ok(resp(404, ""));
                 };
-                let id = picket_api::ids::object_id(&cfg);
-                if inm.as_deref() == Some(id.as_str()) {
-                    return Ok(resp(304, ""));
-                }
-                return Ok(Response::builder()
-                    .status(200)
-                    .header(header::ETAG, format!("\"{id}\""))
-                    .header(header::CACHE_CONTROL, "no-store")
-                    .body(Full::new(Bytes::from(cfg)))
-                    .unwrap());
+                return Ok(manifest_response(cfg, inm.as_deref()));
             }
             if let Some(steps) = steps {
                 let (reply, permit) = oneshot::channel();
@@ -593,16 +599,7 @@ async fn handle(
             let Some(cfg) = s.config.clone() else {
                 return Ok(resp(404, ""));
             };
-            let id = picket_api::ids::object_id(&cfg);
-            if inm.as_deref() == Some(id.as_str()) {
-                return Ok(resp(304, ""));
-            }
-            return Ok(Response::builder()
-                .status(200)
-                .header(header::ETAG, format!("\"{id}\""))
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(Full::new(Bytes::from(cfg)))
-                .unwrap());
+            return Ok(manifest_response(cfg, inm.as_deref()));
         }
         let (body, delay) = {
             let mut s = st.lock().unwrap();

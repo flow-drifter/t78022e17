@@ -106,6 +106,8 @@ impl SessionStatus {
 pub struct ConvergenceStatus {
     /// The ETag of the newest manifest fetched.
     pub fetched: Option<String>,
+    #[serde(skip)]
+    pub release_receipt: Option<i64>,
     /// Joined offer and install request from the last verified manifest.
     /// Shared by automatic updates, operator requests and the local CLI.
     #[serde(skip)]

@@ -91,9 +91,15 @@ The edge still retries saving its running policy and undoing any partial activat
 An edge awaiting its first policy stays unconfigured. The next full manifest resumes normal
 convergence, even if its policy was published before the hold.
 
-Each response pins its offered release until the edge reports fetching a later response.
-An acknowledgement of a release-only ETag leaves policy pins intact. An old release's
-72-hour retention period begins once neither registration nor any edge pin keeps it.
+Core keeps one pin per edge and offered release version, independent of the 64-serve
+policy window. Reissuing an install request only refreshes that version's pin.
+Each manifest response, including a 304, carries a `Picket-Release-Receipt` header.
+After verifying the response, the edge echoes the receipt in `have.release_receipt`.
+Core uses the receipt to retire earlier release pins for that edge. A withdrawal has
+its own receipt. Identical bytes offered again after a different response have the
+same ETag but a new receipt, so a delayed acknowledgement cannot retire the intervening
+version. A release-only fetch leaves policy pins intact. The 72-hour retention period
+begins once neither registration nor any edge pin keeps the version.
 
 ## With decision record 0130
 
