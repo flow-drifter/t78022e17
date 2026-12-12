@@ -132,6 +132,8 @@ pub enum Cmd {
         #[arg(long)]
         strict_hostnames: bool,
     },
+    /// Print the release version and compiled upgrade floor, separated by a space.
+    ReleaseInfo,
     /// Print the UI API's OpenAPI document (as `/api/ui/v1/openapi.json` serves it) to stdout,
     /// without an instance: `ui/scripts/update-openapi.sh` writes `ui/src/api/openapi.json` from it.
     Openapi,
@@ -304,6 +306,14 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             }
             Ok(())
         }
+        Cmd::ReleaseInfo => {
+            println!(
+                "{} {}",
+                picket_api::release_version(),
+                crate::instance::UPGRADE_FLOOR
+            );
+            Ok(())
+        }
         Cmd::Openapi => {
             let mut o = std::io::stdout().lock();
             o.write_all(crate::web::openapi::document_pretty().as_bytes())
@@ -411,12 +421,11 @@ fn retry_upgrade(dir: &Path) -> Result<(), ExitError> {
             "finish the pending recovery before retrying an upgrade",
         ));
     }
-    if state.blocked_upgrade.as_deref() != Some(target) {
+    if !state.blocked_upgrades.remove(target) {
         return Err(ExitError::config(format!(
             "no rolled-back upgrade to {target} awaits a retry"
         )));
     }
-    state.blocked_upgrade = None;
     crate::recovery::write_state(dir, &state)
         .map_err(|e| ExitError::failed(format!("cannot allow retry of {target}: {e:#}")))?;
     println!("The next start of {target} can retry the upgrade.");

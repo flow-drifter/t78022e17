@@ -51,9 +51,9 @@ device. A supported hello resumes normal publication.
 6. To retry the same release after fixing a transient problem, such as a busy port,
    stop core and run `picket-core retry-upgrade --data-dir DIR` with the failed release's
    binary as the service user. Start core normally. The command requires a completed
-   rollback and preserves its history. Restoring a backup does not authorize a retry.
-   Another failed attempt blocks automatic retries again. Keep this command out of the
-   service's automatic restart sequence.
+   rollback and preserves its history. Each failed release stays blocked independently,
+   even after a backup restore or another rollback. A failed retry blocks that release
+   again. Keep this command out of the service's automatic restart sequence.
 
 The deployment system owns all binary and image changes. The previous upgrade snapshot
 is eligible for cleanup on a start after 72 hours or when the next replacement confirms.
@@ -92,7 +92,10 @@ cargo run --locked -p picket-edge --example archive_release -- \
 ```
 
 A failed archive step blocks publication. It verifies the signatures, version and
-preceding release history. For each architecture it checks both the bundled executables
+preceding release history. Use a runner that can execute the packaged core. After
+verifying the package signature, the job runs `picket-core release-info` without an
+instance and compares its version and compiled floor with the release config.
+For each architecture it checks both the bundled executables
 and the standalone installer contents against the same signed manifest. It publishes
 the version directory by rename and refuses to replace one. It needs `dpkg-deb`, `tar`
 and `sha256sum`. The store contains the exact packages and signatures, public key,

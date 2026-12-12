@@ -811,6 +811,16 @@ fn set_confirmed_release(dir: &Path, version: &str) {
 }
 
 #[test]
+fn release_info_reports_the_compiled_upgrade_floor_without_an_instance() {
+    let out = run_bin(&["release-info"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!("{} {}\n", picket_api::VERSION, instance::UPGRADE_FLOOR)
+    );
+}
+
+#[test]
 fn upgrade_floor_refuses_before_cleanup_or_writes() {
     let (d, init, _, _) = init_dir();
     assert_eq!(init.marker.confirmed_release, picket_api::VERSION);
@@ -909,17 +919,21 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
     // Recreate the durable journal just after Unpark, before at_start settles it.
     let mut interrupted = picket_core::recovery::read_state(dir).unwrap();
     interrupted.current = Some(interrupted.recent.remove(0));
-    interrupted.blocked_upgrade = None;
+    // A different release had already rolled back. Settling this failure and
+    // authorizing a retry must both preserve the earlier release's block.
+    let earlier = std::collections::BTreeSet::from(["0.0.1".to_owned()]);
+    interrupted.blocked_upgrades.clone_from(&earlier);
     picket_core::recovery::write_state(dir, &interrupted).unwrap();
     assert!(retry().status.success());
     let (child, _) = spawn_run(dir);
     kill(child);
     let state = picket_core::recovery::read_state(dir).unwrap();
+    assert_eq!(state.blocked_upgrades, earlier);
     assert_eq!(state.recent[0].phase, picket_core::recovery::Phase::Completed);
     assert_eq!(state.recent[1].phase, picket_core::recovery::Phase::Failed);
     assert_eq!(
         instance::require_marker(dir).unwrap().confirmed_release,
         picket_api::VERSION
     );
-    assert_eq!(retry().status.code(), Some(78), "no failed upgrade remains");
+    assert_eq!(retry().status.code(), Some(78), "this release already retried");
 }

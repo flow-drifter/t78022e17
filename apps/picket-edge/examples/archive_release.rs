@@ -136,7 +136,7 @@ struct Policy {
     releases: Vec<String>,
 }
 
-fn policy(store: &Path, out: &Path, config: &[u8]) -> Result<()> {
+fn policy(store: &Path, out: &Path, config: &[u8]) -> Result<String> {
     let mut next: Policy = serde_json::from_slice(config)?;
     ensure!(
         next.releases.pop().as_deref() == Some(VERSION),
@@ -177,7 +177,7 @@ fn policy(store: &Path, out: &Path, config: &[u8]) -> Result<()> {
         );
     }
     fs::write(out.join("upgrade.json"), config)?;
-    Ok(())
+    Ok(next.upgrade_floor)
 }
 
 fn main() -> Result<()> {
@@ -192,7 +192,7 @@ fn archive(args: &Archive, config: &[u8]) -> Result<()> {
     ensure!(!dest.try_exists()?, "release {VERSION} already archived");
     let stage = tempfile::tempdir_in(&args.store)?;
     let out = stage.path();
-    policy(&args.store, out, config)?;
+    let floor = policy(&args.store, out, config)?;
     fs::copy(&args.public_key, out.join("release.pub"))?;
     let key = PublicKey::from_file(out.join("release.pub"))?;
     let deb = out.join(format!("picket-core-{VERSION}.deb"));
@@ -220,9 +220,14 @@ fn archive(args: &Archive, config: &[u8]) -> Result<()> {
             .success(),
         "cannot extract core package"
     );
+    // The package version alone cannot distinguish builds with different floors.
+    // Run only the core extracted from the verified package.
+    let core = tree.path().join("usr/bin/picket-core");
+    ensure!(fs::symlink_metadata(&core)?.is_file(), "missing core binary");
+    let info = Command::new(core).arg("release-info").output()?;
     ensure!(
-        fs::symlink_metadata(tree.path().join("usr/bin/picket-core"))?.is_file(),
-        "missing core binary"
+        info.status.success() && info.stdout == format!("{VERSION} {floor}\n").as_bytes(),
+        "packaged core version or upgrade floor differs from the release config"
     );
     for arch in ["x86_64", "aarch64"] {
         let name = format!("picket-edge-{VERSION}-{arch}.tar.gz");
@@ -260,6 +265,7 @@ fn archive(args: &Archive, config: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn config(floor: &str, releases: &[&str]) -> Vec<u8> {
         serde_json::json!({"upgrade_floor": floor, "releases": releases})
@@ -313,7 +319,12 @@ mod tests {
             ),
         )?;
         fs::create_dir_all(tree.join("usr/bin"))?;
-        fs::write(tree.join("usr/bin/picket-core"), "core")?;
+        let core = tree.join("usr/bin/picket-core");
+        fs::write(
+            &core,
+            format!("#!/bin/sh\n[ \"$1\" = release-info ] && echo '{VERSION} {VERSION}'\n"),
+        )?;
+        fs::set_permissions(core, fs::Permissions::from_mode(0o700))?;
         for arch in ["x86_64", "aarch64"] {
             let name = format!("picket-edge-{VERSION}-{arch}");
             let path = tree.join(format!("usr/share/picket-core/edge/{VERSION}/{name}"));
@@ -379,9 +390,16 @@ mod tests {
         assert!(fs::read_dir(&args.store)?.next().is_none());
         fs::write(&installer, good)?;
         sign(&installer, &comment)?;
-        archive(&args, &initial)?;
+        let previous = args.store.join("0.0.1");
+        fs::create_dir(&previous)?;
+        fs::write(previous.join("upgrade.json"), config("0.0.1", &["0.0.1"]))?;
+        let versions = ["0.0.1", VERSION];
+        let err = archive(&args, &config("0.0.1", &versions)).unwrap_err();
+        assert!(err.to_string().contains("upgrade floor differs"), "{err:#}");
+        assert!(!args.store.join(VERSION).try_exists()?);
+        archive(&args, &config(VERSION, &versions))?;
         let out = args.store.join(VERSION);
-        assert!(archive(&args, &initial).is_err());
+        assert!(archive(&args, &config(VERSION, &versions)).is_err());
         ensure!(
             Command::new("sha256sum")
                 .current_dir(&out)
