@@ -389,6 +389,7 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
 /// guardrails, the IP-text classes.
 async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Result<()> {
     let (spec, runs, wide) = (ctx.spec.clone(), ctx.runs.clone(), ctx.wide.clone());
+    let suppressors = ctx.counts.suppressors;
     let mut rich = ctx.rich.take().ok_or_else(|| anyhow!("rich builder missing"))?;
     let st2 = cx.clone();
     let entries = cx.entries.clone();
@@ -414,8 +415,11 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                 if numeric.is_err() {
                     classes = super::compile::all_ip_pattern_classes();
                 }
-                let mut counts = super::compile::CompileCounts::default();
-                let compiled = super::compile::compile_patterns(&wide, rows, budget, &mut counts, admission);
+                let mut counts = super::compile::CompileCounts {
+                    suppressors,
+                    ..Default::default()
+                };
+                let compiled = super::compile::compile_patterns(&wide, rows, budget, &mut counts, admission)?;
                 st2.compiler
                     .remember_admission(&bundle, adm_digest, compiled.admission.clone());
                 let inputs: Vec<PatternInput> = compiled
@@ -462,6 +466,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
     let (inputs, classes, count, counts, bad, mappings, over, large) = res?;
     ctx.counts.badfiltered += counts.badfiltered;
     ctx.counts.entity_refused += counts.entity_refused;
+    ctx.counts.suppressors = counts.suppressors;
     ctx.bad_rows += bad;
     let digest = {
         let mut s = String::new();

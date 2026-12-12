@@ -1207,6 +1207,7 @@ impl BuildJob {
             cutoffs: ctx.state.tier.clone(),
             edge: ctx.spec.has_edge_bundle(),
             ancestor_cache_cap: cache_cap,
+            suppressors: ctx.counts.suppressors,
         };
         let mut rich = ctx.rich.take().ok_or_else(|| anyhow!("rich builder missing"))?;
         let mut ordered = match ctx.keys_src.take() {
@@ -1229,6 +1230,7 @@ impl BuildJob {
         ctx.counts.badfiltered += out.counts.badfiltered;
         ctx.counts.entity_refused += out.counts.entity_refused;
         ctx.counts.unlinked += out.counts.unlinked;
+        ctx.counts.suppressors = out.counts.suppressors;
         ctx.bad_rows += out.bad;
         ctx.stats.pruned += out.pruned;
         for o in &out.ops {
@@ -1485,6 +1487,9 @@ pub struct WidePass {
     pattern_group: bool,
     ip_group: bool,
     candidates: Vec<(source::OrderKey, picket_rules::rule::RichRule)>,
+    /// The candidates' suppressor copies (counted apart from the key, pattern and IP passes',
+    /// which copy the same suppressors again).
+    copies: picket_rules::badfilter::SuppressorCopies,
     ordered: Option<OrderedEntries>,
 }
 
@@ -1500,6 +1505,7 @@ impl WidePass {
             pattern_group: false,
             ip_group: false,
             candidates: Vec::new(),
+            copies: Default::default(),
             ordered: None,
         }
     }
@@ -1577,7 +1583,8 @@ impl WidePass {
                 let last = page.last().cloned();
                 if !page.is_empty() {
                     let ordered_in = self.ordered.take();
-                    let (cands, bad, ordered_back) = cx
+                    let mut copies = self.copies;
+                    let (cands, bad, ordered_back, copies) = cx
                         .db
                         .read(move |_c| {
                             let view = View::new(&entries, &spec, &runs);
@@ -1589,11 +1596,12 @@ impl WidePass {
                             let mut out = Vec::new();
                             for k in &page {
                                 let group = view.key_rules_ordered(&mut ordered, k, &mut bad)?;
-                                out.extend(compile::entity_candidates(purpose, &group));
+                                out.extend(compile::entity_candidates(purpose, &group, &mut copies)?);
                             }
-                            Ok::<_, anyhow::Error>((out, bad, ordered))
+                            Ok::<_, anyhow::Error>((out, bad, ordered, copies))
                         })
                         .await?;
+                    self.copies = copies;
                     ctx.bad_rows += bad;
                     self.candidates.extend(cands);
                     if last.is_some() {
@@ -1617,7 +1625,8 @@ impl WidePass {
                 };
             }
             WideAt::Patterns => {
-                let (cands, bad) = cx
+                let mut copies = self.copies;
+                let (cands, bad, copies) = cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
@@ -1625,9 +1634,11 @@ impl WidePass {
                         let pats = view
                             .patterns(c, MAX_PATTERN_RULES, &mut bad)?
                             .map_err(|n| anyhow!("more than {n} pattern rules"))?;
-                        Ok::<_, anyhow::Error>((compile::entity_candidates(purpose, &pats), bad))
+                        let cands = compile::entity_candidates(purpose, &pats, &mut copies)?;
+                        Ok::<_, anyhow::Error>((cands, bad, copies))
                     })
                     .await?;
+                self.copies = copies;
                 ctx.bad_rows += bad;
                 self.candidates.extend(cands);
                 self.at = if self.ip_group {
@@ -1649,7 +1660,8 @@ impl WidePass {
                 let bundle = ctx.spec.id.clone();
                 let rows = cx.compiler.step_rows(super::ipfold::FOLD_ROWS);
                 let b2 = bundle.clone();
-                let (cands, next, bad) = cx
+                let mut copies = self.copies;
+                let (cands, next, bad, copies) = cx
                     .keys
                     .with_work(&b2, move |c| {
                         let mut bad = 0u64;
@@ -1657,7 +1669,7 @@ impl WidePass {
                             super::ipfold::read_groups(c, &bundle, &cursor, rows, &mut bad)?;
                         let mut out = Vec::new();
                         for g in &groups {
-                            out.extend(compile::entity_candidates(purpose, g));
+                            out.extend(compile::entity_candidates(purpose, g, &mut copies)?);
                         }
                         let next = next.map(|(fam, _)| {
                             if fam == cur.0 {
@@ -1666,9 +1678,10 @@ impl WidePass {
                                 super::ipfold::fam_start(fam)
                             }
                         });
-                        Ok::<_, anyhow::Error>((out, next, bad))
+                        Ok::<_, anyhow::Error>((out, next, bad, copies))
                     })
                     .await?;
+                self.copies = copies;
                 ctx.bad_rows += bad;
                 self.candidates.extend(cands);
                 self.at = match next {
@@ -1755,6 +1768,8 @@ struct KeyPass {
     cutoffs: Option<store::TierCutoffs>,
     edge: bool,
     ancestor_cache_cap: usize,
+    /// The build's suppressor copies so far.
+    suppressors: picket_rules::badfilter::SuppressorCopies,
 }
 
 struct KeyPassOut {
@@ -1792,7 +1807,10 @@ fn key_pass(
             None
         },
         local: HashMap::new(),
-        counts: CompileCounts::default(),
+        counts: CompileCounts {
+            suppressors: p.suppressors,
+            ..CompileCounts::default()
+        },
         bad: 0,
         pruned: 0,
     };
@@ -1806,7 +1824,7 @@ fn key_pass(
             continue;
         }
         let rows = view.key_rules_ordered(ordered, &key, &mut out.bad)?;
-        let kv = compile::compile_key(&p.wide, &rows, &mut out.counts);
+        let kv = compile::compile_key(&p.wide, &rows, &mut out.counts)?;
         let old = if p.mode == Mode::Fresh {
             None
         } else {

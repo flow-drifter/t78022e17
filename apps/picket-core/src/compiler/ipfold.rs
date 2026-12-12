@@ -476,7 +476,10 @@ impl IpFold {
                 recomputed: true,
                 ..Default::default()
             },
-            counts: CompileCounts::default(),
+            counts: CompileCounts {
+                suppressors: ctx.counts.suppressors,
+                ..CompileCounts::default()
+            },
         }
     }
 
@@ -515,7 +518,7 @@ pub async fn fold_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         f.cursor = cursor;
         f.next = next;
         for rows in groups {
-            for (order, rule) in super::compile::compile_ips_ordered(&ctx.wide, &rows, &mut f.counts) {
+            for (order, rule) in super::compile::compile_ips_ordered(&ctx.wide, &rows, &mut f.counts)? {
                 f.out.rules += 1;
                 f.sweep.push(Input { order, rule });
             }
@@ -622,6 +625,7 @@ pub async fn fold_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         }
         ctx.counts.badfiltered += f.counts.badfiltered;
         ctx.counts.entity_refused += f.counts.entity_refused;
+        ctx.counts.suppressors = f.counts.suppressors;
         ctx.ips = Some(std::mem::take(&mut f.out));
         return Ok(true);
     }
