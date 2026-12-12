@@ -108,7 +108,7 @@ fn spawn_ensure(
 }
 
 /// A client without its tasks: the test takes the ops from the fast queue and completes them.
-fn manual() -> (Arc<FwClient>, mpsc::Receiver<Op>, tempfile::TempDir) {
+pub(super) fn manual() -> (Arc<FwClient>, mpsc::Receiver<Op>, tempfile::TempDir) {
     let d = tempfile::tempdir().unwrap();
     let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
     let c = FwClient::new(
@@ -500,9 +500,9 @@ async fn ops_the_queue_refused_are_failed_even_when_their_caller_panics() {
                 owner: 1,
                 reserved: true,
                 generation: 0,
-                seen: None,
                 undercut: false,
             },
+            None,
         );
         sh.reserve(1, k.set);
         let mut op = FwClient::op(OpKind::Ensure, k, 420, None);
