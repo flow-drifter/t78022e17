@@ -915,12 +915,10 @@ edge_install() {
 	unpack_release >"$work/rel"
 	rel=$(cat "$work/rel")
 	check "install --platform debian" as_root "$rel/picket-edge-update" install --platform debian
-	check "binaries in /opt/picket/bin/$v, root 0755; current -> $v" sh -c "
-		for b in picket-edge picket-edge-helper picket-edge-update; do
-			[ \"\$(stat -c '%a %U:%G' /opt/picket/bin/$v/\$b)\" = '755 root:root' ] || exit 1
-			cmp -s /opt/picket/bin/$v/\$b '$rel'/\$b || exit 1
-		done
-		[ \"\$(readlink /opt/picket/bin/current)\" = '$v' ]"
+	check "binaries installed as root:picket 0750 and current points to $v" installed_release "$v"
+	for b in picket-edge picket-edge-helper picket-edge-update; do
+		check "$b matches the installation archive" as_root cmp -s "/opt/picket/bin/$v/$b" "$rel/$b"
+	done
 	check "accounts picket 880 and picket-helper 881" sh -c "
 		getent passwd picket | grep -q '^picket:x:880:880:' && getent passwd picket-helper | grep -q '^picket-helper:x:881:881:'"
 	check "directories: /var/lib/picket 0750 picket, /var/lib/picket-helper 0700 picket-helper, /etc/picket 0750 root:picket" sh -c "
@@ -929,7 +927,7 @@ edge_install() {
 		[ \"\$(stat -c '%a %U:%G' /etc/picket)\" = '750 root:picket' ]"
 	check "units on disk are what \`units\` prints" units_match
 	# shellcheck disable=SC2086 # the unit list
-	check "units pass systemd-analyze verify" sh -c "cd /etc/systemd/system && $(command -v systemd-analyze) verify --man=no $EDGE_UNITS > '$work/verify' 2>&1; s=\$?; cat '$work/verify' >&2; [ \$s -eq 0 ] && [ ! -s '$work/verify' ]"
+	check "units pass systemd-analyze verify" sh -c "cd /etc/systemd/system && $SUDO systemd-analyze verify --man=no $EDGE_UNITS > '$work/verify' 2>&1; s=\$?; cat '$work/verify' >&2; [ \$s -eq 0 ] && [ ! -s '$work/verify' ]"
 	check "helper, edge and update path active" wait_active 60 picket-edge-helper.service picket-edge.service picket-edge-update.path
 	edge_pid=$(systemctl show -P MainPID picket-edge.service)
 	stamp_before=$(edge_stamp)
@@ -941,11 +939,22 @@ edge_install() {
 	fi
 }
 
+# Check both the initial installation and a streamed update, including the directory.
+installed_release() (
+	expected_version=$1
+	version_dir=/opt/picket/bin/$expected_version
+	[ "$(readlink /opt/picket/bin/current)" = "$expected_version" ] || return 1
+	for path in "$version_dir" "$version_dir/picket-edge" "$version_dir/picket-edge-helper" "$version_dir/picket-edge-update"; do
+		[ "$(as_root stat -c '%a %U:%G' "$path")" = '750 root:picket' ] || return 1
+	done
+)
+
 # Identity of what install manages: inode and mtime of the binaries and units.
 edge_stamp() {
 	# shellcheck disable=SC2086 # the unit list
 	(cd /etc/systemd/system && stat -c '%n %i %Y' $EDGE_UNITS) 2>/dev/null
-	stat -L -c '%n %i %Y' /opt/picket/bin/current/* 2>/dev/null
+	as_root stat -L -c '%n %i %Y' /opt/picket/bin/current/picket-edge \
+		/opt/picket/bin/current/picket-edge-helper /opt/picket/bin/current/picket-edge-update
 }
 
 units_match() {
@@ -1301,6 +1310,7 @@ core_offline() {
 	e2_answers "at the update's success"
 	check "updated: bin/current -> $vn, services active" \
 		current_and_active "$vn" picket-edge-helper.service picket-edge.service
+	check "streamed release installed as root:picket 0750" installed_release "$vn"
 	check "updated: the edge reports $vn" e2 wait-running "$edge" "$vn" 180
 	check "updated: release state same" e2 versions "$edge" "$vn" "$vn" same none
 	e2_answers "core $vn, edge $vn"
@@ -2126,8 +2136,9 @@ core_reboot() {
 		[ \"\$(stat -c '%a %U:%G' /var/lib/picket-helper)\" = '700 picket-helper:picket-helper' ]
 		[ \"\$(stat -c '%a %U:%G' /etc/picket)\" = '750 root:picket' ]
 		[ \"\$(stat -c '%a %U:%G' /etc/picket/edge.json)\" = '640 root:picket' ]
+		[ \"\$(stat -c '%a %U:%G' /opt/picket/bin/$v)\" = '750 root:picket' ]
 		for b in picket-edge picket-edge-helper picket-edge-update; do
-			[ \"\$(stat -c '%a %U:%G' /opt/picket/bin/$v/\$b)\" = '755 root:root' ]
+			[ \"\$(stat -c '%a %U:%G' /opt/picket/bin/$v/\$b)\" = '750 root:picket' ]
 		done
 		[ \"\$(readlink /opt/picket/bin/current)\" = '$v' ]"
 	check "boot 2: core identity and initial password unchanged across reboot" guest_run /bin/sh -c "

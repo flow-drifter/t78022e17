@@ -22,18 +22,23 @@ fn fresh_unifi_install_every_step() {
     let rep = w.install("1.4.0", false).unwrap();
     assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
 
-    // Step 2: binaries and bin/current.
+    // The same service group can run both a fresh install and a streamed release.
+    assert_eq!(mode(&w.real("/data/picket/bin/1.4.0")), 0o750);
+    assert_eq!(w.sys.owner_of("/data/picket/bin/1.4.0"), (0, PICKET_GID));
     assert_eq!(w.current().as_deref(), Some("1.4.0"));
     for b in crate::release::BINARIES {
         let p = w.real(format!("/data/picket/bin/1.4.0/{b}"));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("#!{b} 1.4.0\n"));
-        assert_eq!(mode(&p), 0o755);
-        assert_eq!(w.sys.owner_of(&format!("/data/picket/bin/1.4.0/{b}")), (0, 0));
+        assert_eq!(mode(&p), 0o750);
+        assert_eq!(
+            w.sys.owner_of(&format!("/data/picket/bin/1.4.0/{b}")),
+            (0, PICKET_GID)
+        );
     }
     assert_eq!(mode(&w.real("/data/picket/bin")), 0o755);
     assert_eq!(mode(&w.real("/data/picket/bin/.lock")), 0o600);
 
-    // Step 3: accounts.
+    // Accounts.
     assert_eq!(
         std::fs::read_to_string(w.real("/data/picket/etc/sysusers.conf")).unwrap(),
         SYSUSERS_CONF
@@ -1444,7 +1449,7 @@ fn a_rerun_makes_the_restarts_an_interrupted_install_owed() {
     assert!(rep.actions.is_empty(), "{:?}", rep.actions);
     assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
 
-    // Stopped at step 3, after the switch: the accounts conflict, then the admin frees the IDs.
+    // An account conflict leaves the installed version intact until the admin frees the IDs.
     let passwd = std::fs::read_to_string(w.real("/etc/passwd")).unwrap();
     let without_picket: String = passwd
         .lines()
@@ -1455,7 +1460,8 @@ fn a_rerun_makes_the_restarts_an_interrupted_install_owed() {
     w.sys.st.borrow_mut().sysusers_conflict = true;
     w.sys.clear_calls();
     assert!(w.install("1.7.0", false).is_err());
-    assert_eq!(w.current().as_deref(), Some("1.7.0"));
+    assert_eq!(w.current().as_deref(), Some("1.5.0"));
+    assert!(!w.exists("/data/picket/bin/1.7.0"));
     std::fs::write(w.real("/etc/passwd"), &without_picket).unwrap();
     w.sys.st.borrow_mut().sysusers_conflict = false;
     w.sys.clear_calls();

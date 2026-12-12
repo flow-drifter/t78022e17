@@ -30,8 +30,8 @@
 //!   `result_id`. A terminal result retires the request. Transport and local staging
 //!   failures are retryable. See docs/edge-release.md for the socket protocol and
 //!   the difference between starting a download and completing a handoff.
-//! - `/data/picket/bin/<version>/{picket-edge, picket-edge-helper, picket-edge-update}` and the
-//!   `bin/current` symlink (relative, `<version>`), root-owned 0755; only the current and
+//! - `/data/picket/bin/<version>/` and the three binaries inside it are `root:picket` 0750.
+//!   The root-owned `bin/current` symlink points to `<version>`. Only the current and
 //!   previous versions are kept.
 //! - The units in `/etc/systemd/system` ([`units`]): the edge runs as
 //!   `bin/current/picket-edge run --config <edge.json> --data-dir <data_dir>`, `Type=notify`; the

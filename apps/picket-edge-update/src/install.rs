@@ -135,25 +135,7 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         }
     }
 
-    let mut owed = Owed::read(&bin, units::render(&layout, &settings).into_keys(), &mut rep);
-
-    // Step 2: binaries into bin/<version>/, and bin/current. The restarts this owes the running
-    // units are recorded before any binary is copied.
-    let differing = binaries_differing(&bin, &mut source, current.as_deref())?;
-    owed.add(&bin, sys, differing.iter().map(|b| b.to_string()), [])?;
-    copy_binaries(&bin, sys, &mut source, &opts.version, &mut rep)?;
-    if current.as_deref() != Some(opts.version.as_str()) {
-        bin.symlink_atomic(sys, CURRENT, Path::new(&opts.version))
-            .context("can't point bin/current")?;
-        rep.actions.push(format!("bin/current -> {}", opts.version));
-        // Only the current and previous versions are kept; with no valid previous link there
-        // is no previous version to tell apart, so nothing is deleted.
-        if let Some(c) = &current {
-            prune(&bin, &[opts.version.as_str(), c], &mut rep);
-        }
-    }
-
-    // Step 3: accounts.
+    // Confirm the service group before granting it access or switching bin/current.
     let config = ensure_path(root, sys, layout.config_dir, (0, 0), 0o750, false)?;
     let conf_changed = write_if_different(
         &config,
@@ -181,6 +163,23 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
             layout.config_dir
         ))
     })?;
+
+    let mut owed = Owed::read(&bin, units::render(&layout, &settings).into_keys(), &mut rep);
+
+    // Record the restarts we owe before copying any binary or switching bin/current.
+    let differing = binaries_differing(&bin, &mut source, current.as_deref())?;
+    owed.add(&bin, sys, differing.iter().map(|b| b.to_string()), [])?;
+    copy_binaries(&bin, sys, &mut source, &opts.version, &mut rep)?;
+    if current.as_deref() != Some(opts.version.as_str()) {
+        bin.symlink_atomic(sys, CURRENT, Path::new(&opts.version))
+            .context("can't point bin/current")?;
+        rep.actions.push(format!("bin/current -> {}", opts.version));
+        // Only the current and previous versions are kept; with no valid previous link there
+        // is no previous version to tell apart, so nothing is deleted.
+        if let Some(c) = &current {
+            prune(&bin, &[opts.version.as_str(), c], &mut rep);
+        }
+    }
 
     // Step 4: directories and ownership.
     fix_meta(
@@ -400,7 +399,7 @@ fn copy_binaries(
     version: &str,
     rep: &mut InstallReport,
 ) -> Result<()> {
-    let (vdir, _) = ensure_dir(bin, sys, version, (0, 0), INSTALLED_MODE, true)?;
+    let (vdir, _) = ensure_dir(bin, sys, version, (0, PICKET_GID), INSTALLED_MODE, true)?;
     for (b, src) in &mut source.files {
         let b: &'static str = b;
         src.rewind()?;
@@ -410,7 +409,7 @@ fn copy_binaries(
         };
         src.rewind()?;
         if same_dest {
-            fix_file(&vdir, sys, b, (0, 0), INSTALLED_MODE, rep)
+            fix_file(&vdir, sys, b, (0, PICKET_GID), INSTALLED_MODE, rep)
                 .with_context(|| format!("bin/{version}/{b}"))?;
             continue;
         }
@@ -420,7 +419,7 @@ fn copy_binaries(
             fsx::copy_capped(src, &mut out, BINARY_MAX)?;
             out.flush()?;
             out.set_permissions(std::fs::Permissions::from_mode(INSTALLED_MODE))?;
-            sys.chown(&out, &vdir.logical_at(b), 0, 0)?;
+            sys.chown(&out, &vdir.logical_at(b), 0, PICKET_GID)?;
             out.sync_all()?;
             vdir.rename(&tmp, b)
         })();

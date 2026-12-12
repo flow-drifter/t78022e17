@@ -14,9 +14,9 @@ use crate::api::Pending;
 use crate::fsx::Dir;
 use crate::system::System;
 
-/// The standalone installer and updater publish identical root-owned release trees.
-/// Both service accounts need to traverse the directory and execute its binaries.
-pub(crate) const INSTALLED_MODE: u32 = 0o755;
+/// The edge and admin socket use group picket. The helper has it as a
+/// supplementary group. Only root may change the installed release.
+pub(crate) const INSTALLED_MODE: u32 = 0o750;
 
 const INCOMING: &str = ".incoming";
 pub const SOCKET: &str = ".update.sock";
@@ -107,7 +107,7 @@ pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Ma
     stream.set_write_timeout(Some(STALL))?;
     stream.write_all(manifest.id().as_bytes())?;
     if !installed {
-        transfer(bin, sys, manifest, &mut stream)?;
+        transfer(bin, sys, gid, manifest, &mut stream)?;
         if existed {
             bin.remove(version)?;
         }
@@ -120,13 +120,19 @@ pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Ma
     Ok(!existed)
 }
 
-fn transfer(bin: &Dir, sys: &dyn System, manifest: &Manifest, stream: &mut UnixStream) -> io::Result<()> {
+fn transfer(
+    bin: &Dir,
+    sys: &dyn System,
+    gid: u32,
+    manifest: &Manifest,
+    stream: &mut UnixStream,
+) -> io::Result<()> {
     if bin.lstat(INCOMING)?.is_none() {
         bin.mkdir(INCOMING, 0o700)?;
         bin.sync()?;
     }
     let dir = bin.subdir(INCOMING)?;
-    sys.chown(dir.file(), dir.logical(), 0, 0)?;
+    sys.chown(dir.file(), dir.logical(), 0, gid)?;
     dir.file().set_permissions(Permissions::from_mode(0o700))?;
     let needed = missing(&dir, manifest)?;
     let stat = rustix::fs::fstatvfs(dir.file())?;
@@ -137,7 +143,6 @@ fn transfer(bin: &Dir, sys: &dyn System, manifest: &Manifest, stream: &mut UnixS
     let deadline = Instant::now() + TRANSFER;
     for (index, name, size) in needed {
         let mut out = dir.create_new(name, 0o600)?;
-        sys.chown(&out, &dir.logical_at(name), 0, 0)?;
         stream.write_all(&[index])?;
         receive(stream, &mut out, size, deadline)?;
         let mut end = [0];
@@ -150,6 +155,7 @@ fn transfer(bin: &Dir, sys: &dyn System, manifest: &Manifest, stream: &mut UnixS
     manifest.verify_files(|name| open(&dir, name))?;
     for name in BINARIES {
         let file = open(&dir, name)?;
+        sys.chown(&file, &dir.logical_at(name), 0, gid)?;
         file.set_permissions(Permissions::from_mode(INSTALLED_MODE))?;
         file.sync_all()?;
     }

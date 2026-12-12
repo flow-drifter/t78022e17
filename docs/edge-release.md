@@ -59,6 +59,14 @@ the corresponding Rust target, GNU cross compiler, libc headers and binutils.
 Each runner uses one temporary key for all its artifacts. E2 checks the release
 rows from a real installation on x86_64, including the aarch64 offer.
 
+## Installed permissions
+
+Fresh installs and updates publish the version directory and its three binaries
+as `root:picket` with mode `0750`. Only root can change the installation. The edge
+runs with group `picket` and the helper unit includes it as a supplementary group.
+Run the installed CLI as root or an existing member of `picket`. This group also
+grants access to the admin socket.
+
 ## Live transfer
 
 1. The edge fetches `manifest.json` and `manifest.json.minisig` under
