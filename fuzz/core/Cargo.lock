@@ -1311,7 +1311,7 @@ dependencies = [
  "jni",
  "lru-cache",
  "parking_lot",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls",
  "rustls-pki-types",
  "thiserror",
@@ -1337,7 +1337,7 @@ dependencies = [
  "jni",
  "once_cell",
  "prefix-trie",
- "rand 0.10.4",
+ "rand 0.10.5",
  "ring",
  "rustls-pki-types",
  "thiserror",
@@ -1361,7 +1361,7 @@ dependencies = [
  "moka",
  "once_cell",
  "parking_lot",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls",
  "smallvec",
  "thiserror",
@@ -2089,7 +2089,7 @@ dependencies = [
  "blake3",
  "jiff",
  "picket-provider-sdk",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls-pki-types",
  "schemars",
  "serde",
@@ -2166,7 +2166,7 @@ dependencies = [
  "picket-schedule",
  "picket-wire",
  "publicsuffix",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rcgen",
  "regex",
  "reqwest",
@@ -2312,7 +2312,7 @@ dependencies = [
  "picket-api",
  "picket-provider-sdk",
  "quick_cache",
- "rand 0.10.4",
+ "rand 0.10.5",
  "schemars",
  "serde",
  "serde_json",
@@ -2369,7 +2369,7 @@ dependencies = [
  "http",
  "jiff",
  "percent-encoding",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "schemars",
  "serde",
@@ -2431,7 +2431,7 @@ dependencies = [
  "base64 0.23.1",
  "hickory-proto",
  "picket-api",
- "rand 0.10.4",
+ "rand 0.10.5",
  "smallvec",
  "thiserror",
 ]
@@ -2580,9 +2580,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.4",
@@ -3341,7 +3341,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
