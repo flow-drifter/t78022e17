@@ -190,8 +190,15 @@ tools and dependencies with npm lifecycle scripts disabled only for relevant cha
   separately. Compare both revisions with cargo-machete, Knip and ESLint. Only new
   unused candidates with no tracked reference, or plugins newly left with no enabled
   rules across the tracked files, block. Verify static results against build scripts,
-  feature flags, tests and configuration. ESLint runs project configuration and plugins
-  from both revisions. The usage check assumes those tools report honestly. It cannot
+  feature flags, tests and configuration.
+
+  Cargo-machete can flag a dependency used only for its features or imported under
+  a different name. For example, if the crate imports `md-5` as `md5`, add
+  `ignored = ["md-5"]` under `[package.metadata.cargo-machete]` in the declaring
+  crate's `Cargo.toml` and explain the exception in a comment.
+
+  ESLint runs project configuration and plugins from both revisions. The usage
+  check assumes those tools report honestly. It cannot
   establish the integrity of the packages it runs. Metadata and the existing security
   checks run independently.
 - **Warn** on ten or more net new versions per lockfile, new duplicate names, yanked
