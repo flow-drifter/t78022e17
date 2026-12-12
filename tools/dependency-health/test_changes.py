@@ -37,6 +37,16 @@ class ChangeTests(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request"):
             self.assertEqual(changes.base_revision(), "HEAD^1")
 
+    @patch("report.files", return_value=set())
+    @patch("changes.git", side_effect=["b" * 40 + "\n", ""])
+    def test_usage_receives_the_exact_metadata_base(self, git, files):
+        with NamedTemporaryFile() as out, patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_OUTPUT=out.name):
+            changes.metadata(self.result)
+            self.assertIn("base=" + "b" * 40, out.read().decode().splitlines())
+        git.assert_any_call("rev-parse", "--verify", "HEAD^1")
+        self.assertEqual(git.call_args.args[-2:], ("b" * 40, "HEAD"))
+        files.assert_any_call("b" * 40)
+
     @patch("report.npm_footprint")
     def test_promoted_transitive_is_new_but_existing_direct_is_not(self, _footprint):
         previous = npm_lock(["existing"], ["promoted"])

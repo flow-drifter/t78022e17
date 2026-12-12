@@ -189,7 +189,9 @@ def inspect_dependency(result, kind, name, version, licence):
 
 
 def metadata(result):
-    base = base_revision()
+    # Use one immutable baseline for both the lockfile diff and the usage checkout.
+    base = git("rev-parse", "--verify", base_revision()).strip()
+    output("base", base)
     paths = git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
     output("scope", ",".join(usage_scope(paths)) or "none")
     if any(path.endswith((".yml", ".node-version", "rust-toolchain.toml", "Dockerfile",

@@ -19,6 +19,7 @@ jobs:
     # Missing results are handled by the final job, including setup failures.
     continue-on-error: true
     outputs:
+      base: ${{ steps.scan.outputs.base }}
       scope: ${{ steps.scan.outputs.scope }}
       status: ${{ steps.scan.outputs.status }}
       blocked: ${{ steps.scan.outputs.blocked }}
@@ -39,7 +40,7 @@ jobs:
   usage:
     needs: metadata
     if: >-
-      !cancelled() && needs.metadata.result != 'skipped' && needs.metadata.outputs.scope != 'none'
+      !cancelled() && needs.metadata.outputs.base != '' && needs.metadata.outputs.scope != 'none'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     continue-on-error: true
@@ -57,7 +58,7 @@ jobs:
         with:
           persist-credentials: false
           path: base
-          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ref: ${{ needs.metadata.outputs.base }}
       - name: Test dependency checks
         working-directory: head
         run: python3 -B -m unittest discover -s tools/dependency-health
@@ -103,7 +104,7 @@ jobs:
     env:
       BLOCKED: ${{ needs.metadata.outputs.blocked == 'yes' || needs.usage.outputs.blocked == 'yes' }}
       INCOMPLETE: >-
-        ${{ needs.metadata.outputs.status != 'complete' ||
+        ${{ needs.metadata.outputs.base == '' || needs.metadata.outputs.status != 'complete' ||
             (needs.metadata.outputs.scope != 'none' && needs.usage.outputs.status != 'complete') }}
       WARN: ${{ needs.metadata.outputs.warning == 'yes' || needs.usage.outputs.warning == 'yes' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
