@@ -53,7 +53,7 @@ export function BoundaryLegend({ boundaries, format }: { boundaries: Boundary[];
           <span>{boundaryText(b, format)}</span>
         </li>
       ))}
-      <li>Reference values are from the current settings, also where the chart shows the past.</li>
+      <li>Reference values are from the current settings, even where the chart shows the past.</li>
     </ul>
   );
 }

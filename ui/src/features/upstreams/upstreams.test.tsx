@@ -539,7 +539,7 @@ describe("an upstream group", () => {
     expect(within(users).getByRole("link", { name: "DNSSEC audit" })).toHaveAttribute("href", "/settings?tab=dnssec");
     expect(within(users).queryByRole("link", { name: "Other" })).toBeNull();
     const form = screen.getByRole("form", { name: "Edit upstream group" });
-    expect(form).toHaveTextContent("Core's resolver, Cross-check and DNSSEC audit use the changed upstreams from the save on, on core.");
+    expect(form).toHaveTextContent("Core's resolver, Cross-check and DNSSEC audit use the changed upstreams on core as soon as the group is saved.");
     expect(form).toHaveTextContent("The lookup provider Cloudflare check asks the changed upstreams once core and the edges have the change");
   });
 

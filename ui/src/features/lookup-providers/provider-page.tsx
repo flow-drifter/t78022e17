@@ -68,7 +68,7 @@ function LookupImpact({ id, clear, reconnects, inherits }: { id: string; clear: 
           (consumers.items.length === 0
             ? "No profile asks this provider, so no query is checked differently."
             : `Asked by ${consumers.items.map((c) => `${c.label} (${c.effect})`).join(", ")}: their lookups use the saved settings.`),
-        inherits && `It inherits from ${inherits} from the save on: every setting not set here follows that, now and when a release changes it.`,
+        inherits && `Once saved, it inherits from ${inherits}: every setting not set here follows that, now and when a release changes it.`,
         "Edges use the settings once they apply the change; core uses them at once and runs the self-test.",
         clear
           ? "Cached verdicts are cleared: every edge and core ask the provider again about each name."

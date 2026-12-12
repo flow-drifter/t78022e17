@@ -309,7 +309,7 @@ function DiskPanel({ inv }: { inv: Investigation }) {
       ]}
       note={
         <span data-slot="boundary-unknown">
-          Core alerts when the disk is nearly full. The level it alerts at is not served by core yet, so no line is drawn for it.{" "}
+          Core alerts when the disk is nearly full; this chart doesn't draw the level it alerts at.{" "}
           <AlertState kind="core_disk_low" what="low disk space" alerts={alerts} delays={settings.data?.settings.alerts?.delays} />
         </span>
       }
@@ -586,7 +586,7 @@ export function StatusPage() {
       <div className="grid gap-4 xl:grid-cols-2">
         <MetricPanel headingLevel={3} title="Re-checks by lookup providers" description="Names checked again after they were first answered: run, skipped and dropped, per provider." series={["rechecks"]} investigation={core} specs={[{ match: () => true, label: (l) => `${l.labels.provider ?? "provider"}: ${l.labels.result ?? "unknown"}` }]} />
         <MetricPanel headingLevel={3} title="Blocks found by re-checks" series={["recheck_blocks"]} investigation={core} specs={[{ match: () => true, label: byLabel("provider", "provider") }]} />
-        <MetricPanel headingLevel={3} title="Found later in a feed" description="Names a device was answered for that a feed listed afterwards. Per feed, counted when the feed's update arrived." series={["retro_hits"]} investigation={core} specs={[{ match: () => true, label: byLabel("feed", "feed") }]} />
+        <MetricPanel headingLevel={3} title="Found later in a feed" description="Answers a feed's later update would have blocked, by the name asked for, a name the answer pointed to or an address in it. Per feed, counted when the update arrived." series={["retro_hits"]} investigation={core} specs={[{ match: () => true, label: byLabel("feed", "feed") }]} />
       </div>
     </div>
   );

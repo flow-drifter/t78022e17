@@ -296,7 +296,7 @@ describe("a held update (journey 4)", () => {
     renderApp("/feeds/pro?tab=updates&update=7");
     const detail = await sheet();
     expect(await within(detail).findByText("Update 7 was judged again and is now update 9, shown here.", undefined, T)).toBeInTheDocument();
-    expect(detail).toHaveTextContent("Came of");
+    expect(detail).toHaveTextContent("Source update");
     expect(detail).toHaveTextContent("Last seen unchanged at the source");
     expect(resolveUpdate([run({ id: 9, source_run: 7 }), run({ id: 6 })], 7)).toMatchObject({ run: { id: 9 }, from: 7 });
     expect(resolveUpdate([run({ id: 6 })], 6)).toMatchObject({ run: { id: 6 }, from: null });

@@ -97,7 +97,7 @@ function ProviderImpact({ api, feeds, inherits }: Readonly<{ api: ProviderForm; 
       lines={[
         feeds !== null && `This provider has ${feeds === 1 ? "1 feed" : `${formatNumber(feeds)} feeds`}. Bundles built from them keep their entries until a check brings new content.`,
         sourceChanged && "The source changed: the next check is a first check, and every file is downloaded again.",
-        saved !== undefined && api.v.proxy !== saved.proxy && "Changing the outbound route refreshes the provider’s connections and downloads its files again.",
+        saved !== undefined && api.v.proxy !== saved.proxy && "Changing the outbound route refreshes the provider's connections and downloads its files again.",
         selectionChanged && "Which files are taken changed: a file newly taken gets a feed that waits for a review, and a file no longer taken loses its feed. If feeds would be deleted, the form names them and asks first.",
         api.v.enabled === false && saved?.enabled !== false && "The provider is turned off: none of its feeds are checked or downloaded.",
         inherits,

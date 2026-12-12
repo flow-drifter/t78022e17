@@ -403,7 +403,7 @@ const LEAVE_QUESTION: Record<Check, string> = {
 
 /** Whether this browser has the root yet, said under the certificate held. */
 function keptNote(kept: boolean, check: Check): string {
-  if (kept) return "You have the root: install it in this browser (or the system's) trusted authorities, then reload this page.";
+  if (kept) return "You have the root: install it in this browser's (or the system's) trusted authorities, then reload this page.";
   if (check === "root") return "Leaving this page asks first until the root is copied, or saved and the save confirmed.";
   return "Leaving this page keeps asking: the certificate held isn't known to be the root core reported.";
 }

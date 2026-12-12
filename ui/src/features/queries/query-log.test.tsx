@@ -1268,10 +1268,10 @@ describe("a record (GET logs/{id})", () => {
     const winnerRow = await screen.findByRole("button", { name: /west Answered first/ }, T);
     expect(winnerRow).toHaveAccessibleName(new RegExp(winningRole));
     await userEvent.click(winnerRow);
-    expect(screen.getByRole("region", { name: "Selected operation details" })).toHaveTextContent("This resolver supplied the group’s answer. The Edge stopped waiting on east.");
+    expect(screen.getByRole("region", { name: "Selected operation details" })).toHaveTextContent("This resolver supplied the group's answer. The edge stopped waiting on east.");
     expect(screen.getByRole("button", { name: /category Clean/ })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /east Stopped/ }));
-    expect(screen.getByText(/The Edge stopped waiting when/)).toHaveTextContent("The Edge stopped waiting when west answered.");
+    expect(screen.getByText(/The edge stopped waiting when/)).toHaveTextContent("The edge stopped waiting when west answered.");
     expect(screen.getByText(`Outcome cancelled · ${stoppedRole}`)).toBeInTheDocument();
   });
 
@@ -1363,7 +1363,7 @@ describe("a record (GET logs/{id})", () => {
       const reads = gets(calls, path).length;
       d.trace = { truncated: false, spans: [], delivery: { start_us: 42, end_us: 84, outcome: "sent" } };
       await act(() => vi.advanceTimersByTimeAsync(5100));
-      expect(await screen.findByRole("button", { name: "Answer sent by Edge · UDP socket accepted · Elapsed 42 µs · Finished +84 µs" }, T)).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: "Answer sent by the edge · UDP socket accepted · Elapsed 42 µs · Finished +84 µs" }, T)).toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "Async lookup waterfall" })).not.toBeInTheDocument();
       const provider = { provider: "reputation", queued_us: 0, shared: false, prior_failures: 0 };
       d.async_waterfall = { truncated: false, spans: [{ ...provider, outcome: "unavailable", start_us: null, end_us: null }] };
@@ -1409,8 +1409,8 @@ describe("a record (GET logs/{id})", () => {
     ] };
     mockApi([{ method: "GET", path: `/logs/${recordId(3)}`, body: d }]);
     renderApp(`/queries/${recordId(3)}`);
-    expect(await screen.findByRole("button", {name: "Answer sent by Edge · UDP socket accepted · Elapsed 42 µs · Finished +84 µs"}, T)).toBeInTheDocument();
-    expect(screen.getByText("Since Edge request start")).toBeInTheDocument();
+    expect(await screen.findByRole("button", {name: "Answer sent by the edge · UDP socket accepted · Elapsed 42 µs · Finished +84 µs"}, T)).toBeInTheDocument();
+    expect(screen.getByText("Since the edge got the request")).toBeInTheDocument();
     const delivery = screen.getByRole("button", {name: /UDP socket accepted/});
     await userEvent.click(delivery);
     expect(delivery).toHaveAttribute("aria-pressed", "true");

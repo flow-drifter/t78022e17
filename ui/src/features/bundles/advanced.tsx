@@ -157,7 +157,7 @@ function OnDisk({ id, inv }: { id: string; inv: Investigation }) {
       />
       <MetricPanel
         title="Blocks an edge missed"
-        description="Queries an edge could not check against the on-disk part in time that core then found should have been blocked, from the query log."
+        description="Queries an edge could not check against the on-disk part in time, which core later found should have been blocked (from the query log)."
         series={["cold_missed_blocks"]}
         investigation={inv}
         transform={(ls) => ls.filter((l) => l.labels.bundle === id)}

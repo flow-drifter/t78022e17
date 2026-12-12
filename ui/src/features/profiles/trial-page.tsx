@@ -165,7 +165,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         title={`Enforce ${bundleId} for the whole profile ${profile.name || id}?`}
         effect={`${changedNote}The bundle leaves the trial list and joins the end of the block list. Names it matches are blocked for every device that gets this profile, once the edges apply the change. ${endpointLine(reach?.endpoint)}`}
         consumers={reachConsumers(reach, failed, "names the bundle matches are blocked")}
-        none="No client entry assigns this profile and no seen device gets it by the default."
+        none="No client entry assigns this profile and no seen device gets it as the default."
         confirmLabel="Enforce for the whole profile"
         onConfirm={() => {
           setAsking(null);

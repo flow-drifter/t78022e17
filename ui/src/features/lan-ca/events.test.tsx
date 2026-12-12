@@ -110,7 +110,7 @@ describe("what each listener serves", () => {
     expect(within(rowOf("guest-dot")).getByText("No certificate yet")).toBeInTheDocument();
     const offline = rowOf("cabin-dot");
     expect(within(offline).getByText("Edge offline")).toBeInTheDocument();
-    expect(offline).toHaveTextContent(/When the edge reconnects it gets a certificate from the root current then/);
+    expect(offline).toHaveTextContent(/When the edge reconnects it gets a certificate from the root that is current at that time/);
     expect(within(offline).getByRole("link", { name: "Cabin" })).toHaveAttribute("href", "/edges/e-cabin");
     expect(within(offline).getByRole("link", { name: "cabin-dot" })).toHaveAttribute("href", "/listeners/cabin-dot");
     // The same counts as units.

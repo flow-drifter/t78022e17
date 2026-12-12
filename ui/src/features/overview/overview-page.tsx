@@ -167,7 +167,7 @@ function PicketNow() {
         </div>
         <div>Open alerts about edges, core, providers and storage: <Value value={health} /></div>
         {settings.data && !settings.data.lanca.clock_synced && <StatusText tone="attention">Core's clock is not synchronised.</StatusText>}
-        <p className="text-small text-muted-foreground">Memory, disk, queues and the log pipeline are on Status. A status per part of Picket is not served by core yet.</p>
+        <p className="text-small text-muted-foreground">Memory, disk, queues and the log pipeline are on Status.</p>
       </div>
     </Panel>
   );

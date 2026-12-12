@@ -228,7 +228,7 @@ export const LOOKUP_FAIL_MODE: Terms = {
 /** A lookup provider's self-test (`SelfTestView.result`). */
 export const SELF_TEST_RESULT: Terms = {
   pass: { label: "Passed", help: "The provider gave the verdict expected for the test name." },
-  wrong: { label: "Wrong verdict", help: "The provider answered, with another verdict than the test name should get." },
+  wrong: { label: "Wrong verdict", help: "The provider answered with a different verdict from the one the test name should get." },
   error: { label: "Error", help: "The provider call failed or timed out." },
   inconclusive: { label: "No verdict", help: "The test had no answer to judge, for example because of a rate limit, a pause or an open circuit breaker." },
 };
@@ -411,8 +411,8 @@ export const EDGE_CONDITION: Terms = {
   fw_drift: { label: "Firewall entries differ from the edge's own", help: "The edge repairs them. Until then some destinations may be wrongly let through or held back." },
   firmware_check_failed: { label: "The self-check after a firmware change failed", help: "The edge keeps running; what the new firmware changed may have broken part of its setup." },
   secrets_unavailable: { label: "The edge cannot use its secrets", help: "Its lookup providers keep the secret values they had. One that has none makes no calls until the edge can open what core sends it." },
-  diag_off_ssd: { label: "Diagnostics cannot be written to the SSD", help: "Filtering continues. The edge's diagnostics go to the gateway's own storage instead, which wears it." },
-  spool_off_ssd: { label: "Waiting log records cannot be written to the SSD", help: "Filtering continues. The records go to the gateway's own storage instead, which wears it." },
+  diag_off_ssd: { label: "Diagnostics cannot be written to the SSD", help: "Filtering continues. The edge's diagnostics go to the gateway's own storage instead, which wears it out." },
+  spool_off_ssd: { label: "Waiting log records cannot be written to the SSD", help: "Filtering continues. The records go to the gateway's own storage instead, which wears it out." },
   oom_killed: { label: "The edge was killed for lack of memory", help: "It answered nothing until it restarted. After three such kills during the same configuration and bundle versions it stops trying them and keeps filtering with what it ran before." },
 };
 
@@ -420,7 +420,7 @@ export const EDGE_CONDITION: Terms = {
 export const SECRETS_UNAVAILABLE_REASON: Terms = {
   key_lost: { label: "Its secrets key was lost", help: "The edge made a new key. Core encrypts the secrets to it once the edge reports it." },
   key_unreadable: { label: "Its secrets key cannot be read", help: "Fix the key file's permissions on the edge, or make a new key there with picket-edge secrets-key rotate." },
-  unopened: { label: "What core sent does not open", help: "The secrets core sent do not open with the edge's key." },
+  unopened: { label: "The edge cannot open the secrets core sent", help: "The secrets core sent do not open with the edge's key." },
   fetch: { label: "What core sent cannot be fetched", help: "The edge tries again on its next check." },
 };
 
@@ -512,7 +512,7 @@ export const PROFILE_REASON = {
   client_range: { label: "A client assigns it by address", help: "A client entry whose source range holds the device's address assigns this profile." },
   not_recorded: { label: "Not recorded", help: "The record does not say how the profile was chosen: the edge's release or the log partition is older." },
   default: { label: "It is the default profile", help: "No endpoint or client entry assigns a profile, so the default applies." },
-  unknown_address: { label: "Depends on the source address", help: "Supply the device’s source address to determine which profile admits it." },
+  unknown_address: { label: "Depends on the source address", help: "Supply the device's source address to determine which profile admits it." },
   none: { label: "No profile applies", help: "No client assigns one and no default profile is set." },
 } satisfies Terms;
 
@@ -558,7 +558,7 @@ export const LISTENER_CERT_STATE: Terms = {
     help: "Its certificate comes from another root: the one before a zones change until its edge re-issues, which an online edge does within moments, or one core never made. Core cannot reach the listener meanwhile.",
   },
   none: { label: "No certificate yet", help: "Its edge reports no certificate for it yet. An online edge asks core for one by itself." },
-  offline: { label: "Edge offline", help: "Not known: its edge has no connection to core. When the edge reconnects it gets a certificate from the root current then." },
+  offline: { label: "Edge offline", help: "Not known: its edge has no connection to core. When the edge reconnects it gets a certificate from the root that is current at that time." },
 };
 
 /** The areas alerts are filed under (core's `Area`): each has a tab on Alerts. */

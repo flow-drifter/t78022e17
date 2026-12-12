@@ -13,7 +13,7 @@ import { ProxyEditor } from "./proxy-editor";
 export function ProxyPicker({
   value,
   onChange,
-  purpose = "Use a saved proxy for this provider’s downloads, or connect directly.",
+  purpose = "Use a saved proxy for this provider's downloads, or connect directly.",
   directLabel = "Direct connection (no proxy)",
   ...control
 }: Readonly<ControlProps & { value?: string | null; onChange: (id: string | null) => void; purpose?: string; directLabel?: string }>) {
