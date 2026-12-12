@@ -160,9 +160,9 @@ notify = "9.0"
 sd-notify = "0.5"
 rustix = { version = "1.1", features = ["fs", "process", "system", "net"] }
 
-# scheduling: cron schedules in UTC on croner's jiff backend (picket_lookup::cron keeps croner 4's
-# reading, jiff plan choice D1)
-croner = { version = "5.0", default-features = false, features = ["std", "jiff"] }
+# UTC schedules use Jiff. We enable Jiff's std feature directly. Croner's std feature
+# also puts the unused optional Chrono dependency in Cargo.lock.
+croner = { version = "5.0", default-features = false, features = ["jiff"] }
 # SQS uses Picket's HTTP transport and secret provider.
 # Used directly only by the fake queue to verify signatures on received HTTP requests.
 aws-sigv4 = { version = "1.6", default-features = false, features = ["sign-http"] }
