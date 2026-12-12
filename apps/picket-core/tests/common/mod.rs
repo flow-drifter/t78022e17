@@ -423,11 +423,10 @@ pub fn new_session(state: &SharedState) -> String {
 // The test process also uses reqwest's default clients, including reqwest::get.
 // Some tests use client() against a subprocess without starting an in-process core.
 fn init_http_provider() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // Another rustls user may already have installed the process default.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // Installation only fails if another thread has already set the default.
+        drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
+    }
 }
 
 /// An HTTP client that accepts the LAN-CA certificate without trusting it.
