@@ -7,7 +7,9 @@ deb=$2
 releases=$3
 key=$4
 case "$version" in
-	''|*[!0-9.]*) echo "invalid release version" >&2; exit 1 ;;
+	*[!0-9.]*|*..*|*.*.*.*) echo "invalid release version" >&2; exit 1 ;;
+	[0-9]*.[0-9]*.[0-9]*) ;;
+	*) echo "expected a three-part release version" >&2; exit 1 ;;
 esac
 test "$(dpkg-deb -f "$deb" Package)" = picket-core
 case "$(dpkg-deb -f "$deb" Version)" in

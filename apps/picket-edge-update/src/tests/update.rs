@@ -80,7 +80,11 @@ fn success() {
     assert_eq!(w.version_dirs(), ["1.4.0", "1.5.0"]);
     let edge = w.real("/data/picket/bin/1.5.0/picket-edge");
     assert_eq!(std::fs::read_to_string(&edge).unwrap(), "#!picket-edge 1.5.0\n");
-    assert_eq!(mode(&edge), 0o755);
+    let published = edge.parent().unwrap();
+    assert_eq!(mode(published), 0o755);
+    for name in crate::release::BINARIES {
+        assert_eq!(mode(&published.join(name)), 0o755);
+    }
     assert!(!w.snapshot_exists());
     assert!(!w.pending_path().exists());
     assert!(

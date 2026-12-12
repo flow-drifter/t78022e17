@@ -21,7 +21,7 @@ use crate::platform::{
     Layout, Platform, Purpose, SSD_ID, Settings, SsdMount, UNIT_DIR, check_root_only, check_ssd_dir,
     check_ssd_mount_point, load_settings, ssd_recorded_in, unmounted_ssd_mount_state,
 };
-use crate::release::BINARIES;
+use crate::release::{BINARIES, INSTALLED_MODE};
 use crate::snapshot;
 use crate::system::System;
 use crate::systemd::Systemd;
@@ -400,7 +400,7 @@ fn copy_binaries(
     version: &str,
     rep: &mut InstallReport,
 ) -> Result<()> {
-    let (vdir, _) = ensure_dir(bin, sys, version, (0, 0), 0o755, true)?;
+    let (vdir, _) = ensure_dir(bin, sys, version, (0, 0), INSTALLED_MODE, true)?;
     for (b, src) in &mut source.files {
         let b: &'static str = b;
         src.rewind()?;
@@ -410,15 +410,16 @@ fn copy_binaries(
         };
         src.rewind()?;
         if same_dest {
-            fix_file(&vdir, sys, b, (0, 0), 0o755, rep).with_context(|| format!("bin/{version}/{b}"))?;
+            fix_file(&vdir, sys, b, (0, 0), INSTALLED_MODE, rep)
+                .with_context(|| format!("bin/{version}/{b}"))?;
             continue;
         }
         let tmp = format!(".{b}.tmp-{:016x}", sys.random_u64()?);
-        let mut out = vdir.create_new(&tmp, 0o755)?;
+        let mut out = vdir.create_new(&tmp, INSTALLED_MODE)?;
         let r = (|| -> std::io::Result<()> {
             fsx::copy_capped(src, &mut out, BINARY_MAX)?;
             out.flush()?;
-            out.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            out.set_permissions(std::fs::Permissions::from_mode(INSTALLED_MODE))?;
             sys.chown(&out, &vdir.logical_at(b), 0, 0)?;
             out.sync_all()?;
             vdir.rename(&tmp, b)

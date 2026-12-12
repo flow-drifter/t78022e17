@@ -206,13 +206,23 @@ impl Job {
             request_id: self.request_id.clone(),
             downgrade_from: self.downgrade_from.clone(),
         };
-        let dir = std::fs::File::open(&self.bin)?;
-        fsutil::create_dir_all_mode(&self.releases, 0o750)?;
-        let path = self.releases.join("pending.json");
-        if path.try_exists()? {
+        // Opening the directory and syncing the handoff can block on flash storage.
+        let bin = self.bin.clone();
+        let releases = self.releases.clone();
+        let Some(dir) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let dir = std::fs::File::open(bin)?;
+            fsutil::create_dir_all_mode(&releases, 0o750)?;
+            let path = releases.join("pending.json");
+            if path.try_exists()? {
+                return Ok(None);
+            }
+            fsutil::atomic_write(&path, &serde_json::to_vec(&pending)?, WriteOpts::mode(0o640))?;
+            Ok(Some(dir))
+        })
+        .await??
+        else {
             return Ok(false);
-        }
-        fsutil::atomic_write(&path, &serde_json::to_vec(&pending)?, WriteOpts::mode(0o640))?;
+        };
         let socket = format!(
             "/proc/self/fd/{}/{}",
             dir.as_raw_fd(),
@@ -235,7 +245,7 @@ impl Job {
                         std::io::ErrorKind::NotFound
                             | std::io::ErrorKind::ConnectionRefused
                             | std::io::ErrorKind::PermissionDenied
-                    ) && self.releases.join("pending.json").try_exists()? =>
+                    ) && tokio::fs::try_exists(self.releases.join("pending.json")).await? =>
                 {
                     tokio::time::sleep(Duration::from_millis(100)).await
                 }

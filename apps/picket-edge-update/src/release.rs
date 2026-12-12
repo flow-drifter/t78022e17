@@ -14,6 +14,10 @@ use crate::api::Pending;
 use crate::fsx::Dir;
 use crate::system::System;
 
+/// The standalone installer and updater publish identical root-owned release trees.
+/// Both service accounts need to traverse the directory and execute its binaries.
+pub(crate) const INSTALLED_MODE: u32 = 0o755;
+
 const INCOMING: &str = ".incoming";
 pub const SOCKET: &str = ".update.sock";
 const STALL: Duration = Duration::from_secs(30);
@@ -146,10 +150,11 @@ fn transfer(bin: &Dir, sys: &dyn System, manifest: &Manifest, stream: &mut UnixS
     manifest.verify_files(|name| open(&dir, name))?;
     for name in BINARIES {
         let file = open(&dir, name)?;
-        file.set_permissions(Permissions::from_mode(0o755))?;
+        file.set_permissions(Permissions::from_mode(INSTALLED_MODE))?;
         file.sync_all()?;
     }
-    dir.file().set_permissions(Permissions::from_mode(0o755))?;
+    dir.file()
+        .set_permissions(Permissions::from_mode(INSTALLED_MODE))?;
     dir.sync()
 }
 
