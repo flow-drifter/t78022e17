@@ -117,6 +117,23 @@ source = "{}"
         self.assertTrue(self.result.warnings)
         self.assertFalse(self.result.blocks)
 
+    @patch("changes.project")
+    def test_non_github_fork_with_github_path_needs_manual_review(self, project):
+        source = "git+https://mirror.example.org/github.com/owner/project"
+        changes.inspect_dependency(self.result, "Cargo", "lib", "1", "", source)
+        project.assert_not_called()
+        self.assertTrue(self.result.warnings)
+        self.assertFalse(self.result.errors)
+        self.assertFalse(self.result.blocks)
+
+    def test_repository_mapping_checks_the_host(self):
+        for url in ("github.com/org/repo/v2", "git@github.com:org/repo.git",
+                    "git+ssh://git@github.com/org/repo.git", "https://GitHub.com/org/repo?branch=main"):
+            self.assertEqual(upstream.github_repo(url), "org/repo")
+        for url in ("https://example.org/?mirror=/github.com/org/repo",
+                    "https://github.com.example.org/org/repo", "https://[broken"):
+            self.assertIsNone(upstream.github_repo(url))
+
     def test_go_skips_indirect_only_for_direct_review(self):
         data = "require (\n a.dev/one v1.2.3\n a.dev/two v1.2.4 // indirect\n)"
         self.assertEqual(len(report.inventory("go.mod", data)), 2)

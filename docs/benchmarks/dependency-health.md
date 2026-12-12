@@ -6,6 +6,13 @@ Each PR and main push runs metadata and reporting jobs. Changes to Rust, the
 JavaScript applications or the analysis tools can also run a usage job comparing
 both revisions. Runner queues and contention can affect elapsed time.
 
+The three-job check took [61 s on 6e7b113a](https://github.com/flow-drifter/t78022e17/actions/runs/48950487163)
+and [51 s on 5341e870](https://github.com/flow-drifter/t78022e17/actions/runs/48953467006)
+from the first metadata runner log through decision cleanup, including waits between
+jobs. On the second run it finished 6 min 10 s before the
+[CI gate](https://github.com/flow-drifter/t78022e17/actions/runs/48953467001/job/150567936296).
+That run would have seen no extra merge delay from requiring the check.
+
 Locally, checking the new Knip dependency and lockfile took about 1 s. Comparing
 both revisions across Rust and both npm applications took about 10 s including
 warm-cache application installs. These figures exclude runner provisioning,

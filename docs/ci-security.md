@@ -190,7 +190,10 @@ tools and dependencies with npm lifecycle scripts disabled only for relevant cha
   separately. Compare both revisions with cargo-machete, Knip and ESLint. Only new
   unused candidates with no tracked reference, or plugins newly left with no enabled
   rules across the tracked files, block. Verify static results against build scripts,
-  feature flags, tests and configuration.
+  feature flags, tests and configuration. ESLint runs project configuration and plugins
+  from both revisions. The usage check assumes those tools report honestly. It cannot
+  establish the integrity of the packages it runs. Metadata and the existing security
+  checks run independently.
 - **Warn** on ten or more net new versions per lockfile, new duplicate names, yanked
   crates, pin mismatches, uncertain usage and weak maintenance or adoption signals.
   Fewer than 100 repository stars is a prompt for review. The report shows npm licence
@@ -223,7 +226,9 @@ The separate `dependency-health.yml` workflow checks the whole inventory on a sc
 On scheduled findings or a failed scan a separate job with no checkout opens or refreshes
 one bot-owned issue per cadence. If a scan fails without confirming a new Node security
 alert, it posts a comment on the existing issue so the previous report and any warning
-stay visible. Keep triage notes in comments and close after confirming resolution.
+stay visible. If a report update returns a closed issue, the publisher creates a
+replacement with the same findings. Keep triage notes in comments and close after
+confirming resolution.
 Keep the generated title so the next run can find the issue. If you close it during
 publication, check the latest run and wait for publication to finish. Look for a
 replacement tracker before reopening. If two are open, keep the newer one, link the

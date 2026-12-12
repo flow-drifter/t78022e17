@@ -119,11 +119,14 @@ jobs:
           number=$(gh issue list --state open --author "app/github-actions" \
             --search "\"$title\" in:title" --json number,title \
             --jq "map(select(.title == \"$title\")) | first | .number // empty")
-          if [ -z "$number" ]; then
-            gh issue create --title "$title" --body "$body"
-          elif [ "$complete" = false ] && [ "$SECURITY" != true ]; then
+          if [ -n "$number" ] && [ "$complete" = false ] && [ "$SECURITY" != true ]; then
             # A failed lookup cannot clear a previous security alert.
             gh issue comment "$number" --body "$body"
-          else
-            gh issue edit "$number" --body "$body"
+            exit 0
           fi
+          if [ -n "$number" ]; then
+            # The update itself tells us if the tracker was closed after selection.
+            state=$(gh api -X PATCH "repos/$GH_REPO/issues/$number" -f body="$body" --jq .state)
+            if [ "$state" = open ]; then exit 0; fi
+          fi
+          gh issue create --title "$title" --body "$body"

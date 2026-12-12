@@ -194,7 +194,20 @@ NOTICE = re.compile(r"maintenance[ -]mode|(?:project|repo(?:sitory)?|package|lib
 
 
 def github_repo(url):
-    match = re.search(r"(?:^|[/@])github\.com[/:]([\w.-]+/[\w.-]+)", url or "")
+    if not url:
+        return None
+    # Go module names and Git's scp-like syntax have no URL scheme.
+    if url.startswith("github.com/"):
+        url = "https://" + url
+    elif url.startswith("git@github.com:"):
+        url = "ssh://git@github.com/" + url.removeprefix("git@github.com:")
+    try:
+        parsed = urllib.parse.urlsplit(url.removeprefix("git+"))
+    except ValueError:
+        return None
+    if parsed.hostname != "github.com" or parsed.scheme not in {"https", "http", "ssh", "git"}:
+        return None
+    match = re.match(r"/([\w.-]+/[\w.-]+)(?:/|$)", parsed.path)
     return match[1].removesuffix(".git") if match else None
 
 
