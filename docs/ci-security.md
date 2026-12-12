@@ -198,10 +198,12 @@ advisory, licence and updater checks retain their own gates.
   manually. A quiet project or a version difference alone is no reason to replace a package.
 
 On scheduled findings or a failed scan a separate job with no checkout opens or refreshes
-one bot-owned issue per cadence. The body links to the latest run. Keep triage notes in
-comments and close after confirming resolution. Keep the generated title so the next
-run can find the issue. If you close it during publication, check the latest run and
-reopen it if a new report landed on the closed issue. A later finding can open a new issue.
+one bot-owned issue per cadence. If a scan fails without confirming a new Node security
+alert, it posts a comment on the existing issue so the previous report and any warning
+stay visible. Keep triage notes in comments and close after confirming resolution.
+Keep the generated title so the next run can find the issue. If you close it during
+publication, check the latest run and reopen the issue if a report arrived after closure.
+A later finding can open a new issue.
 PRs and manual dispatches never write issues. Use a manual dispatch for a fresh scheduled
 report. Run `python3 -m unittest discover -s tools/dependency-health` for offline tests.
 
