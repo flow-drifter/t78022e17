@@ -33,7 +33,7 @@ flate2.workspace = true
 
 # Only package CI reads the ELF version field and enables the short E1 deadline.
 [target.'cfg(target_os = "linux")'.dependencies]
-object = { version = "=0.41.0", default-features = false, features = ["read", "std"], optional = true }
+object = { version = "=0.41.1", default-features = false, features = ["read", "std"], optional = true }
 
 [features]
 package-ci = ["dep:object"]
