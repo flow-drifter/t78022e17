@@ -98,6 +98,15 @@ impl Releases {
         self.offer.load().as_ref().clone()
     }
 
+    /// A withdrawn offer only retires a queued install once registration has
+    /// settled. A retry in progress or a just-restored offer needs another render.
+    pub(super) fn confirmed_absent(&self) -> bool {
+        let Ok(_registration) = self.registered.try_lock() else {
+            return false;
+        };
+        !self.storage_failed() && self.offer.load().is_none()
+    }
+
     /// The registered file for `version` and `arch`, if core offers it.
     pub fn file(&self, version: &str, arch: &str) -> Option<ReleaseFile> {
         let f = self.files.load().get(arch).cloned()?;

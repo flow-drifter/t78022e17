@@ -146,14 +146,45 @@ fn pending(d: &Dirs) -> Option<Value> {
         .map(|b| serde_json::from_slice(&b).unwrap())
 }
 
-fn update_only(core: &MockCore, offer: Value, request: Value) -> String {
-    let body = picket_api::ids::canonical_json(&json!({
-        "config": null, "release": offer, "requests": {"install_now":request}
-    }));
-    let id = picket_api::ids::object_id(&body);
-    core.with(|s| s.config = Some(body));
-    core.changed(&id);
-    id
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_only_retries_saving_the_running_policy_on_304() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (rel, _) = release("9.9.9");
+    let first = core.set_config(&config(Value::Null));
+    let r = start(&d, &core, &rel.pk).await;
+    let edge = &r.edge;
+    assert!(
+        wait_until(T, || edge.active().object_id.as_ref() == Some(&first)
+            && !edge.state.get().configs.is_empty())
+        .await
+    );
+
+    // Force the state write after the policy swap to fail, even when run as root.
+    let path = d.data.join("state.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut policy = config(Value::Null);
+    policy["edge"]["name"] = json!("new-name");
+    let next = core.set_config(&policy);
+    let hash = core.config_id();
+    core.changed(&next);
+    assert!(wait_until(T, || edge.active().object_id.as_ref() == Some(&next)).await);
+    let offer = json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3});
+    let notice = core.update_only(offer, Value::Null);
+    assert!(wait_until(T, || edge.convergence.load().fetched.as_ref() == Some(&notice)).await);
+    assert_ne!(edge.state.get().configs[0].hash, hash);
+
+    std::fs::remove_dir(&path).unwrap();
+    core.changed(&notice);
+    assert!(wait_until(T, || edge.state.get().configs[0].hash == hash).await);
+    assert!(
+        wait_until(T, || core
+            .with(|s| s.fetches.iter().any(|v| v.as_ref() == Some(&notice))))
+        .await
+    );
+    assert_eq!(edge.active().object_id.as_ref(), Some(&next));
+    r.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -168,8 +199,7 @@ async fn auto_and_requested_updates_work_before_the_first_policy() {
         } else {
             json!({"id": REQ, "version": "9.9.9", "blake3": rel.blake3})
         };
-        let id = update_only(
-            &core,
+        let id = core.update_only(
             json!({"auto_update": auto, "version": "9.9.9", "blake3": rel.blake3}),
             request,
         );

@@ -344,6 +344,16 @@ impl MockCore {
         id
     }
 
+    pub fn update_only(&self, offer: serde_json::Value, request: serde_json::Value) -> String {
+        let body = picket_api::ids::canonical_json(&serde_json::json!({
+            "config": null, "release": offer, "requests": {"install_now":request}
+        }));
+        let id = picket_api::ids::object_id(&body);
+        self.with(|s| s.config = Some(body));
+        self.changed(&id);
+        id
+    }
+
     /// The id of the config the last [`Self::set_config`] named (`versions.config`,
     /// `have.config`).
     pub fn config_id(&self) -> String {

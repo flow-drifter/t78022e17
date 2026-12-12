@@ -1016,6 +1016,19 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     let releases = &c.state.edges.releases;
     assert!(releases.register(&c.state).await.unwrap().is_some());
     assert!(!releases.storage_failed());
+    super::delivery::require_http_lookup(&c).await;
+    let edge = FakeEdge::registered(&c, "retry").await;
+    let mut h = hello("old");
+    h["lookup_modules"] = json!([]);
+    h["edge_version"] = json!("0.0.1");
+    let (_ws, _) = edge.session(h).await;
+    let request = picket_core::edges::requests::install_now(&c.state, &edge.id, false)
+        .await
+        .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, before) = edge.manifest(None).await;
+    assert_eq!(before["requests"]["install_now"]["id"], request);
+    assert_eq!(before.get("config"), Some(&serde_json::Value::Null));
     let b3 = picket_api::ids::object_id(&manifest);
     let prefix = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
     let prefix = prefix.parent().unwrap().to_path_buf();
@@ -1029,6 +1042,11 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
         "withdrawn, fail closed"
     );
     assert!(releases.storage_failed(), "marked for another registration");
+
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, withdrawn) = edge.manifest(None).await;
+    assert!(withdrawn["release"].is_null());
+    assert!(withdrawn["requests"]["install_now"].is_null());
 
     // Storage recovers while another connection holds the write lock: the background retry's
     // attempts fail to commit and keep it marked.
@@ -1061,6 +1079,10 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     assert!(releases.offer().is_some(), "offered again");
     assert!(!releases.storage_failed());
     assert!(releases.retries() >= 2);
+
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, restored) = edge.manifest(None).await;
+    assert_eq!(restored["requests"]["install_now"]["id"], request);
 
     // A check's failure (another key's signature) is not a storage failure.
     let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();

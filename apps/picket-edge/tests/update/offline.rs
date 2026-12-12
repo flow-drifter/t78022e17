@@ -202,7 +202,7 @@ async fn release_changes_while_policy_is_held_keep_dns_filtering() {
 
     let replacement = json!({"auto_update":false,"version":"9.9.10","blake3":"a".repeat(64)});
     for offer in [replacement, Value::Null] {
-        let id = update_only(&core, offer.clone(), Value::Null);
+        let id = core.update_only(offer.clone(), Value::Null);
         assert!(wait_until(T, || r.edge.convergence.load().fetched.as_ref() == Some(&id)).await);
         let cli = update_command(&r.edge, false).await.unwrap();
         assert_eq!(cli["offered"], offer["version"]);

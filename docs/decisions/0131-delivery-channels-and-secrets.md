@@ -60,9 +60,9 @@ left pending.
   providers run on core, so the edge has no cache of them to flush.
 - Core renders `flush_lookups` only for providers the config runs. A flush whose provider was
   detached or deleted is **retired** (`provider_not_on_edge`).
-- An `install_now` is retired (`release_not_offered`) when core offers no release, or offers
-  another one. It is not retired while only the edge's architecture is unknown, because the offer
-  comes back with its hello.
+- Core retires an `install_now` (`release_not_offered`) when registration settles without
+  a release for this edge or offers a different one. The request stays pending while core
+  retries a storage failure or waits for the edge to report its architecture.
 - Retirement is matched by request id. A request made after the render read its state stays as
   it is.
 - `RequestView.state` is `pending`, `applied` or `retired`, and `retired_reason` says why. A new
@@ -83,6 +83,7 @@ the registered release, edge report and persisted requests.
 
 The edge handles the offer before policy activation. Automatic updates, explicit requests
 and the local CLI use that same offer. A release-only response leaves DNS and secrets alone.
+The edge still retries saving its running policy and undoing any partial activation.
 An edge awaiting its first policy stays unconfigured. The next full manifest resumes normal
 convergence, even if its policy was published before the hold.
 

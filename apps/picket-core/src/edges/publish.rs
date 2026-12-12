@@ -770,8 +770,7 @@ impl Publisher {
                 }
                 (None, _) => render(&model, edge, &es),
             };
-            // A request is retired only with a candidate that is served: one held back keeps the
-            // manifest that still carries it.
+            // A hold retires only obsolete installs. Other requests stay with their policy.
             let built = match rendered {
                 Ok(r) => {
                     let retiring: Vec<_> = r.retire.iter().map(|x| (edge.clone(), x.clone())).collect();
@@ -882,6 +881,11 @@ impl Publisher {
         {
             cur.objects.retain(|e, _| model.edges.contains_key(e));
             cur.decisions.retain(|e, _| model.edges.contains_key(e));
+        }
+        // A verified release can be temporarily unavailable while the store
+        // recovers. Withdraw its offer but preserve the operator's request.
+        if shared.release.is_none() && !state.edges.releases.confirmed_absent() {
+            retire.retain(|(_, r)| r.kind != super::requests::kind::INSTALL_NOW);
         }
         // Requests retire in the transaction that stores the manifests leaving them out, so a
         // request reads as retired exactly when no manifest core serves carries it, and a

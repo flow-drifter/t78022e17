@@ -534,14 +534,14 @@ pub fn load_stored(layout: &DataLayout, state: &State) -> Vec<(StoredConfig, Arc
     out
 }
 
-/// Records `hash` (stored from `object`) as the newest config, keeping the last 3.
-fn push_config(s: &mut State, hash: &str, object: &str) {
+/// Records the config id as the newest stored version, keeping the last 3.
+fn push_config(s: &mut State, hash: &str) {
     s.configs.retain(|c| c.hash != hash);
     s.configs.insert(
         0,
         StoredConfig {
             hash: hash.to_owned(),
-            object: object.to_owned(),
+            object: hash.to_owned(),
         },
     );
     s.configs.truncate(KEEP_CONFIGS);
@@ -737,6 +737,8 @@ pub struct Convergence {
     client: Arc<CoreClient>,
     timings: Timings,
     latest: Option<Fetched>,
+    /// The active config's exact bytes until both its file and state entry are durable.
+    pending_write: Option<(String, Arc<Vec<u8>>)>,
     /// The object whose contents fully run.
     converged: Option<String>,
     /// An object that can't be built: not retried until core sends another.
@@ -780,6 +782,7 @@ impl Convergence {
             client,
             timings,
             latest: None,
+            pending_write: None,
             converged: None,
             failed: None,
             last_failure: None,
@@ -891,6 +894,10 @@ impl Convergence {
                 }
             }
         }
+        self.ensure_persisted().await;
+        if self.latest.is_none() && self.retry_at.is_none_or(|t| Instant::now() >= t) {
+            self.resume_revert().await;
+        }
         let current = self.edge.convergence.load_full();
         if let Some(offer) = current.release.as_ref()
             && let Err(e) = self.apply_release(offer).await
@@ -925,6 +932,25 @@ impl Convergence {
                 crate::oom::end(&self.edge, key, done).await;
             }
         }
+    }
+
+    /// A release-only response withdraws the failed target. Finish undoing
+    /// any partial publication without activating that target again.
+    async fn resume_revert(&mut self) {
+        self.retry_at = None;
+        if !self.edge.bundles.has_pending_revert() {
+            return;
+        }
+        if !self.edge.bundles.resume_revert(&self.edge).await {
+            self.retry_at = Some(Instant::now() + self.next_backoff());
+            return;
+        }
+        self.backoff = self.timings.retry_min;
+        self.status.failure = None;
+        self.status.steps = None;
+        let active = self.edge.active().object_id.clone();
+        self.set_state(active.as_deref(), ActivationState::Applied);
+        self.publish_status();
     }
 
     /// The config at hand (fetched when it isn't), then [`Self::converge`]. True when the
@@ -1372,7 +1398,6 @@ impl Convergence {
                 self.status.steps = None;
                 self.publish_status();
             }
-            self.ensure_persisted().await;
             return converged;
         }
         let edge = Arc::clone(&self.edge);
@@ -1421,14 +1446,12 @@ impl Convergence {
         let done = matches!(outcome, Activation::Active);
         match outcome {
             Activation::Active => {
+                // A cold start may have fallen back to a previous entry.
+                if config_changed || edge.state.get().configs.first().is_none_or(|c| c.hash != f.hash) {
+                    self.pending_write = Some((f.hash.clone(), Arc::clone(&f.canonical)));
+                    self.ensure_persisted().await;
+                }
                 if config_changed {
-                    if let Err(e) = self.persist(f, &config_version).await {
-                        tracing::warn!(
-                            "persisting config {}: {}",
-                            picket_api::ids::short_id(&f.id),
-                            crate::diag::cap_chain(&e)
-                        );
-                    }
                     edge.logs.event(
                         event_kind::ACTIVATED,
                         fields(&[("config", picket_api::ids::short_id(&config_version).into())]),
@@ -1599,6 +1622,12 @@ impl Convergence {
         true
     }
 
+    fn next_backoff(&mut self) -> Duration {
+        let wait = self.backoff;
+        self.backoff = (wait * 2).min(self.timings.retry_max);
+        wait
+    }
+
     /// Logs `activation_failed` once per (attempt, object, stage, reason) and schedules the retry
     /// on the backoff (or none, for an object that can't be built).
     fn fail(
@@ -1613,11 +1642,7 @@ impl Convergence {
         // While a revert is pending the edge serves a leftover, and only an attempt tries the
         // revert again (#153 §3.7): a failure for good is retried on the backoff all the same, so
         // the revert goes on (and raises `recovery_unavailable` when it can't).
-        let retry = (!permanent || self.edge.bundles.has_pending_revert()).then(|| {
-            let b = self.backoff;
-            self.backoff = (b * 2).min(self.timings.retry_max);
-            b
-        });
+        let retry = (!permanent || self.edge.bundles.has_pending_revert()).then(|| self.next_backoff());
         self.fail_with(f, attempt_id, at, stage, reason, retry);
     }
 
@@ -1712,16 +1737,13 @@ impl Convergence {
         }
     }
 
-    async fn persist(&self, f: &Fetched, config_version: &str) -> Result<()> {
+    async fn persist(&self, hash: String, canonical: Arc<Vec<u8>>) -> Result<()> {
         let layout = self.edge.layout.clone();
-        let hash = f.hash.clone();
-        let canonical = Arc::clone(&f.canonical);
-        tokio::task::spawn_blocking(move || store_config_file(&layout, &hash, &canonical)).await??;
-        let hash = f.hash.clone();
-        let object = config_version.to_owned();
+        let id = hash.clone();
+        tokio::task::spawn_blocking(move || store_config_file(&layout, &id, &canonical)).await??;
         self.edge
             .state
-            .update_async(move |s| push_config(s, &hash, &object))
+            .update_async(move |s| push_config(s, &hash))
             .await?;
         let layout = self.edge.layout.clone();
         let state = self.edge.state.get();
@@ -1729,19 +1751,13 @@ impl Convergence {
         Ok(())
     }
 
-    /// Retries persisting the active config if an earlier write failed.
-    async fn ensure_persisted(&self) {
-        let active = self.edge.active();
-        let (Some(hash), Some(version)) = (active.config_hash.clone(), active.config_version.clone()) else {
+    async fn ensure_persisted(&mut self) {
+        let Some((hash, bytes)) = self.pending_write.clone() else {
             return;
         };
-        if self.edge.state.get().configs.first().map(|c| c.hash.as_str()) == Some(hash.as_str()) {
-            return;
-        }
-        if let Some(f) = self.latest.as_ref().filter(|f| f.hash == hash)
-            && let Err(e) = self.persist(f, &version).await
-        {
-            tracing::warn!("persisting config: {}", crate::diag::cap_chain(&e));
+        match self.persist(hash, bytes).await {
+            Ok(()) => self.pending_write = None,
+            Err(e) => tracing::warn!("persisting config: {}", crate::diag::cap_chain(&e)),
         }
     }
 }
@@ -2147,7 +2163,7 @@ mod tests {
             let bytes = serde_json::to_vec(&serde_json::json!({"cache": {"size_mib": i + 1}})).unwrap();
             let h = picket_api::ids::object_id(&bytes);
             store_config_file(&layout, &h, &bytes).unwrap();
-            push_config(&mut state, &h, &h);
+            push_config(&mut state, &h);
             hashes.push(h);
         }
         assert_eq!(state.configs.len(), 3);

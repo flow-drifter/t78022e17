@@ -2869,7 +2869,7 @@ impl BundleManager {
         let cold_ok = store::cold_root(edge).is_some();
         if !t.from_disk {
             let pending = self.has_pending_revert();
-            if let Some(a) = self.pending_revert(edge, t, cold_ok).await {
+            if let Some(a) = self.pending_revert(edge, Some(&t.object_id), cold_ok).await {
                 return a;
             }
             // A target equal to the object the revert went back to is that revert (#153 §3.7):
@@ -3637,12 +3637,27 @@ impl BundleManager {
         }
     }
 
+    /// Finish only the interrupted undo when core has withdrawn the target.
+    /// The follower can reload detached verdict sets once the journal clears.
+    pub(crate) async fn resume_revert(&self, edge: &Edge) -> bool {
+        let _guard = self.lock.lock().await;
+        let cold_ok = store::cold_root(edge).is_some();
+        if self.pending_revert(edge, None, cold_ok).await.is_some() {
+            return false;
+        }
+        self.revert_cautious.store(false, Relaxed);
+        self.settle_reverting();
+        self.follow_deferred.store(false, Relaxed);
+        self.follow_now.notify_one();
+        true
+    }
+
     /// A revert left pending comes first (#153 §3.7): tried before the attempt plans anything.
     /// Done, the attempt runs from the state it went back to. Still failing before
     /// `recovery_unavailable`, the attempt waits (`Some`, a retry). After it, the attempt runs
     /// from the leftover: the failed target resumes (`after_degraded` if its failed attempt was
     /// degraded), a newer one runs `after_degraded`.
-    async fn pending_revert(&self, edge: &Edge, t: &ActivationTarget, cold_ok: bool) -> Option<Activation> {
+    async fn pending_revert(&self, edge: &Edge, next: Option<&str>, cold_ok: bool) -> Option<Activation> {
         // A start from disk's leftover holds until a config swap ends it (§3.7 Restart).
         let disk = self.disk_leftover.load(Relaxed);
         self.leftover.store(disk, Relaxed);
@@ -3678,23 +3693,18 @@ impl BundleManager {
             }
             Err(e) => {
                 self.revert_failed(edge, &target, &before, &e, None);
-                let (alerted, other_leftover, degraded) = {
-                    let g = self.revert_pending.lock().unwrap_or_else(|p| p.into_inner());
-                    match g.as_ref() {
-                        Some(p) => (
-                            p.alerted,
-                            p.leftovers.iter().any(|x| *x != t.object_id),
-                            p.degraded,
-                        ),
-                        None => (false, false, false),
-                    }
-                };
-                if alerted {
-                    // A resume of a degraded attempt is degraded too (§3.7).
-                    self.leftover.store(
-                        disk || t.object_id != target || other_leftover || degraded,
-                        Relaxed,
-                    );
+                // Only a new activation can continue from a leftover after an alert.
+                if let Some(next) = next
+                    && let Some(p) = self
+                        .revert_pending
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    && p.alerted
+                {
+                    let other_leftover = p.leftovers.iter().any(|x| x != next);
+                    self.leftover
+                        .store(disk || next != target || other_leftover || p.degraded, Relaxed);
                     return None;
                 }
                 Some(Activation::Retry {

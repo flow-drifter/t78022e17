@@ -570,7 +570,7 @@ async fn a_secret_without_a_value_is_said_per_edge() {
     assert_eq!(v.missing_secrets, ["tok"]);
 }
 
-async fn require_http_lookup(c: &common::Core) {
+pub(super) async fn require_http_lookup(c: &common::Core) {
     assert_eq!(set_secret(c, "tok", "v").await, StatusCode::OK);
     apply(c, EntityKind::LookupProvider, Op::Create(provider("q9", "tok"))).await;
     apply(
