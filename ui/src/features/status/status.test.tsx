@@ -165,7 +165,7 @@ describe("Status: limits and alert levels on charts", () => {
     expect(await within(evidence).findByRole("link", { name: "The alert for full evidence storage is open" }, T)).toHaveAttribute("href", "/alerts/9");
   });
 
-  it("draws no line for the disk alert, whose level core does not serve, and shows the alert's state and delay instead", async () => {
+  it("draws no line for the disk alert's level, and shows the alert's state and delay instead", async () => {
     mockApi([
       metrics({ core_disk_used: [10 * MIB, 12 * MIB], core_disk_free: [900 * MIB, 898 * MIB] }),
       { method: "GET", path: "/alerts", body: page([alert(4, "core_disk_low", { severity: "critical" })]) },
@@ -174,7 +174,7 @@ describe("Status: limits and alert levels on charts", () => {
     renderApp("/system");
     const disk = await panel("Disk");
     const note = disk.querySelector("[data-slot=boundary-unknown]") as HTMLElement;
-    expect(note).toHaveTextContent("Core alerts when the disk is nearly full. The level it alerts at is not served by core yet, so no line is drawn for it.");
+    expect(note).toHaveTextContent("Core alerts when the disk is nearly full; this chart doesn't draw the level it alerts at.");
     expect(await within(note).findByRole("link", { name: "The alert for low disk space is open" }, T)).toHaveAttribute("href", "/alerts/4");
     await waitFor(() => expect(note).toHaveTextContent("It opens once the condition has held for 10 min (set in Settings, Alerts)."), T);
     await within(disk).findByRole("list", { name: "Series" }, T);

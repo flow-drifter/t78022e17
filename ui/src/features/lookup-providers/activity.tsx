@@ -86,7 +86,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
         <MetricPanel
           headingLevel={3}
           title="Calls in flight"
-          description="Calls an edge had sent and not yet had answered when it reported. Each edge holds at most the limit at once; past it, a lookup is not made."
+          description="Calls an edge had sent that were still unanswered when it reported. Each edge holds at most the limit at once; past it, a lookup is not made."
           series={[s("inflight")]}
           investigation={inv}
           boundaries={provider.limits?.max_inflight ? [{ kind: "limit", label: "Calls in flight at once", value: provider.limits.max_inflight }] : undefined}
@@ -137,7 +137,7 @@ export function LookupActivity({ provider, inv }: { provider: LookupProviderDef;
         <MetricPanel
           headingLevel={3}
           title="Waiting and dropped"
-          description="Names waiting on core to be asked about, and those dropped, by reason."
+          description="Names queued on core for a lookup, and those dropped, by reason."
           series={["lookup_queue", "lookup_dropped"]}
           investigation={core}
           transform={mine}

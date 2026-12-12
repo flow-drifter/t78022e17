@@ -168,7 +168,7 @@ function AlertDelays({ api }: { api: SettingsFormApi }) {
         })}
       </div>
       <Explain>
-        Every other kind of alert opens as soon as its condition is seen. Which kinds can wait is not served by core yet, so this list is the kinds core's API document states a delay for.
+        Every other kind of alert opens as soon as its condition is seen.
       </Explain>
       {others.length > 0 && (
         <div className="space-y-2 rounded-md border border-dashed p-3" data-slot="other-delays">

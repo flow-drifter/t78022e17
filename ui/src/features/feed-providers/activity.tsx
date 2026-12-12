@@ -69,8 +69,7 @@ export function ProviderActivity({ id }: { id: string }) {
           <TimeSeriesChart lines={lines} specs={SPECS} kind="area" ariaLabel="Checks per hour, worked and failed" format={wholeChecks} height={180} />
         )}
         <Explain className="mt-3">
-          An hour without a check shows as zero here. Whether the provider was off, paused by a rate limit or simply had nothing due then is not recorded per hour, and neither are its feeds' updates over time: that needs core to keep the
-          provider's activity (API need A-14). A feed's own updates are on the feed's page.
+          An hour without a check shows as zero here. Whether the provider was off, paused by a rate limit or simply had nothing due then is not recorded per hour, and neither are its feeds' updates over time. A feed's own updates are on the feed's page.
         </Explain>
       </Panel>
       <Panel title="Check history" description="Every check of the provider, newest first. Core keeps them for 60 days.">

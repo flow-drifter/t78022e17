@@ -329,7 +329,7 @@ export function UpdateBody({ run, feed, newest, pending }: { run: RunRow; feed?:
       <Facts
         items={[
           ["What made it", run.kind ? `${label(UPDATE_KIND, run.kind)}: ${term(UPDATE_KIND, run.kind).help ?? ""}` : "Not stated"],
-          ...(run.source_run != null ? ([["Came of", `Update ${run.source_run}, which was held or rejected and judged again. That number is no longer in use.`]] as [string, React.ReactNode][]) : []),
+          ...(run.source_run != null ? ([["Source update", `Update ${run.source_run}, which was held or rejected and judged again. That number is no longer in use.`]] as [string, React.ReactNode][]) : []),
           ["Downloaded", run.downloaded_at ? formatTime(run.downloaded_at) : "Not stated"],
           ...(run.confirmed_at ? ([["Last seen unchanged at the source", formatTime(run.confirmed_at)]] as [string, React.ReactNode][]) : []),
           ["Stored", run.updated_at ? formatTime(run.updated_at) : "Not stated"],

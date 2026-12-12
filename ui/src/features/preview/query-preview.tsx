@@ -133,7 +133,7 @@ export function QueryPreview({ device = "", edge = "", address = "", profile, pr
     </DetailSheet>
   </>;
   return compact ? controls : <Panel title="Preview a query">
-    <Explain>See how this device's query would be handled before changing protection. Names stay on core; no DNS, provider calls or firewall grants are made.</Explain>
+    <Explain>See how this device's query would be handled before changing protection. Names stay on core; no DNS queries, provider calls or firewall grants are made.</Explain>
     {controls}
   </Panel>;
 }

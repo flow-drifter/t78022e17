@@ -27,7 +27,7 @@ export function reachLines(r: Reach): string[] {
     r.isDefault && r.entries.length > 0
       ? `It is the default profile, and ${count(r.entries.length, "client entry assigns", "client entries assign")} it.`
       : r.isDefault
-        ? "It is the default profile: every device no client entry gives another profile gets it."
+        ? "It is the default profile: every device gets it unless a client entry gives it another profile."
         : r.entries.length > 0
           ? `${count(r.entries.length, "client entry assigns", "client entries assign")} it.`
           : "No client entry assigns it, and it is not the default profile.";

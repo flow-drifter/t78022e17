@@ -785,7 +785,7 @@ describe("live defaults: the preset, null and what a save checks (#12, PR review
     await waitFor(() => expect(calls.filter((c) => c.path === "/lookup-modules/dns/resolve").map((c) => c.body)).toContainEqual({ preset: null }), T);
     await waitFor(() => expect(origin(form, "config.rules")).toHaveTextContent("Default"), T);
     expect(document.querySelector("[data-slot=preset-note]")).toHaveTextContent("Without a preset, the settings it gave are no longer inherited");
-    expect(form).toHaveTextContent("It inherits from no preset (Picket's defaults only) from the save on");
+    expect(form).toHaveTextContent("Once saved, it inherits from no preset (Picket's defaults only)");
     await user.click(save());
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]!.body).toEqual({ ...MANAGED, preset: null });

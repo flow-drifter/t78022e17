@@ -606,7 +606,7 @@ describe("a provider's activity", () => {
     expect(rows[1]).toHaveTextContent("connection refused");
     expect(rows[2]).toHaveTextContent("Not recorded");
     expect(screen.getByText(/^From the 3 newest checks, back to .*: 1 failed\. That is every check kept\.$/)).toBeInTheDocument();
-    expect(screen.getByText(/that needs core to keep the\s+provider's activity \(API need A-14\)/)).toBeInTheDocument();
+    expect(screen.getByText(/neither are its feeds' updates over time\. A feed's own updates are on the feed's page\./)).toBeInTheDocument();
   });
 
   it("labels an archive refusal and keeps core's words, which name the member", async () => {

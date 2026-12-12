@@ -388,7 +388,7 @@ function Traffic({ edge }: { edge: EdgeView }) {
         />
         <MetricPanel
           title="Firewall activity"
-          description="Connections the destination firewall did not let through on enforcing networks, next to those it would not have on monitoring networks; answers that left before the firewall was confirmed open (late confirmations), queries failed because it was not, by cause; repairs and differences found."
+          description="Connections the destination firewall did not let through on enforcing networks, and those it would not have let through on monitoring networks. Also: answers sent before the firewall was confirmed open (late confirmations), queries that failed because it was not, by cause, and the repairs and differences it found."
           series={["fw.rejects", "fw.mon_rejects", "fw_ack_late", "fw_servfail", "fw_repairs", "fw_drift"]}
           investigation={inv}
           specs={[
@@ -412,7 +412,7 @@ function Traffic({ edge }: { edge: EdgeView }) {
         />
         <MetricPanel
           title="Memory"
-          description="The memory of Picket's unit on the edge, of the edge process and of its firewall helper, and what the edge's bundle budget accounts for of the edge process's."
+          description="The memory of Picket's unit on the edge, of the edge process and of its firewall helper, and how much of the edge process's memory its bundle budget accounts for."
           series={["cgroup_mem.unit", "rss", "bundle_mem", "cgroup_mem.helper_rss"]}
           investigation={inv}
           format={formatBytes}
@@ -527,7 +527,7 @@ function Traffic({ edge }: { edge: EdgeView }) {
         />
       </div>
       <Explain>
-        The Memory chart shows what the edge&apos;s bundle budget accounts for (bundles, accounted). The budgets set under Settings have no series of their own: their values aren&apos;t recorded over time. Reference lines are today&apos;s values, also where a chart shows the past.
+        The Memory chart shows what the edge&apos;s bundle budget accounts for (bundles, accounted). The budgets set under Settings have no series of their own: their values aren&apos;t recorded over time. Reference lines are today&apos;s values, even where a chart shows the past.
       </Explain>
     </div>
   );
@@ -627,7 +627,7 @@ function Advanced({ edge, status }: { edge: EdgeView; status: EdgeStatusView | u
             ["Key fingerprint", <CopyValue value={edge.key ?? ""} label="Copy the key fingerprint" />],
             ["Added", edge.created_at ? formatTime(edge.created_at) : "Not recorded"],
             ["Configuration core serves it", status?.config ? <CopyValue value={status.config} label="Copy the configuration's id" /> : "None yet"],
-            ["Addresses its own configuration permits listeners on", status?.hello ? ((status.hello.allowed_binds ?? []).length > 0 ? <SafeText mono>{(status.hello.allowed_binds ?? []).join(", ")}</SafeText> : "None") : "Not reported yet"],
+            ["Listener addresses its own configuration permits", status?.hello ? ((status.hello.allowed_binds ?? []).length > 0 ? <SafeText mono>{(status.hello.allowed_binds ?? []).join(", ")}</SafeText> : "None") : "Not reported yet"],
           ]}
         />
       </Panel>

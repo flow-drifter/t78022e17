@@ -48,11 +48,11 @@ function SpanDetails({ span, race }: { readonly span: Span; readonly race?: Reso
       <p>Start {time(span.start_us)} · Finish {time(span.start_us + span.duration_us)} · Elapsed {time(span.duration_us)}</p>
       <p>Outcome {words(span.outcome)}{span.role && ` · ${words(span.role)}`}{span.cached && " · cached"}{span.operation === "provider" && span.cached === false && " · uncached"}{span.fail_mode && ` · fail ${span.fail_mode}`}</p>
       {race && <p>{span.id === race.winner.id ?
-        <>This resolver supplied the group’s answer. The Edge stopped waiting on <SafeText>{race.stopped.source || "the other resolver"}</SafeText>.</> :
-        <>The Edge stopped waiting when <SafeText>{race.winner.source || "another resolver"}</SafeText> answered.</>}</p>}
+        <>This resolver supplied the group's answer. The edge stopped waiting on <SafeText>{race.stopped.source || "the other resolver"}</SafeText>.</> :
+        <>The edge stopped waiting when <SafeText>{race.winner.source || "another resolver"}</SafeText> answered.</>}</p>}
       {span.role === "shared_wait" && <p>This query joined an existing resolution. The bar covers its own wait.</p>}
       {span.fail_mode && ["timeout", "error", "unknown", "rejected"].includes(span.outcome) &&
-        <p>{span.fail_mode === "closed" ? "The provider’s failure policy blocks the query on this result." : "The provider’s failure policy lets the query continue on this result."}</p>}
+        <p>{span.fail_mode === "closed" ? "The provider's failure policy blocks the query on this result." : "The provider's failure policy lets the query continue on this result."}</p>}
     </div>
     <TimingJson title={label(span)} value={span} />
   </section>;
@@ -140,7 +140,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
   });
   const delivery = trace.delivery;
   const scale = axisLimit(delivery?.end_us ?? total);
-  const deliveryLabels = { sent: "Answer sent by Edge", failed: "Send failed", cancelled: "Delivery cancelled", http_handoff: "Response handed to HTTP" };
+  const deliveryLabels = { sent: "Answer sent by the edge", failed: "Send failed", cancelled: "Delivery cancelled", http_handoff: "Response handed to HTTP" };
   const deliveryTitle = delivery ? deliveryLabels[delivery.outcome] : "Edge processing complete";
   const tones = {
     sent: "bg-ok-surface text-ok-foreground", failed: "bg-critical-surface text-critical-foreground",
@@ -152,7 +152,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
   const deliveryText = delivery && deliveryDescription(record.proto, delivery.outcome);
   const answer = record.decision === "allow" && record.rcode === "NOERROR" && record.answers[0];
   return <>
-    <Panel title="Request waterfall" description="Upstream DNS and inline checks share the Edge request clock.">
+    <Panel title="Request waterfall" description="Upstream DNS and inline checks share the edge's request clock.">
       <div className="waterfall" data-delivery={delivery?.outcome}>
         <div className={`mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md px-3 py-2 ${deliveryTone}`}>
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -164,7 +164,7 @@ export function Waterfall({ record }: { readonly record: LogDetail }) {
         </div>
         {trace.truncated && <p className="text-small text-attention-foreground">Partial trace. Some operations or source names were omitted.</p>}
         {!trace.spans.length && <p className="text-small">No operations retained.</p>}
-        {(trace.spans.length > 0 || delivery) && <Axis origin="Since Edge request start" scale={scale} column="Duration" />}
+        {(trace.spans.length > 0 || delivery) && <Axis origin="Since the edge got the request" scale={scale} column="Duration" />}
         {GROUPS.map(heading => {
           const spans = sections.get(heading) ?? [];
           const showDelivery = heading === "Reply to client" && delivery;

@@ -375,7 +375,7 @@ function Impact({ saved, namers, namersKnown }: { saved: UpstreamGroupDef | unde
         p.length > 0 && `Devices on ${p.length === 1 ? "the profile" : `${p.length} profiles:`} ${p.map((c) => c.label).join(", ")} get their answers through it.`,
         z.length > 0 && `${countLead(z.length, "The forward zone", "forward zones:")} ${z.map((c) => c.label).join(", ")} ${z.length === 1 ? "sends its" : "send their"} names to it.`,
         (p.length > 0 || z.length > 0) && "Edges use the change once they apply it; an offline edge follows when it reconnects. Answers cached from this group are fetched again when its upstreams change.",
-        settings.length > 0 && `${andList(settings.map((c) => c.label))} ${settings.length === 1 ? "uses" : "use"} the changed upstreams from the save on, on core.`,
+        settings.length > 0 && `${andList(settings.map((c) => c.label))} ${settings.length === 1 ? "uses" : "use"} the changed upstreams on core as soon as the group is saved.`,
         lookups.length > 0 && `${countLead(lookups.length, "The lookup provider", "lookup providers:")} ${lookups.map((c) => c.label).join(", ")} ${lookups.length === 1 ? "asks" : "ask"} the changed upstreams once core and the edges have the change, as after a save of the provider (its self-test runs on core; cached verdicts are kept).`,
       ]}
     />

@@ -138,7 +138,7 @@ function Coverage({ list }: { list: ReferenceSafetyFindings[] }) {
             </PairBadges>
           )}
         </div>
-        <p className="text-small text-muted-foreground">Each reference bundle above says whether its check of each block bundle ran: one that was skipped as too large, or still waits, has recorded nothing, so no findings there is not a clean result.</p>
+        <p className="text-small text-muted-foreground">Each reference bundle above says whether its check of each block bundle ran. A check that was skipped as too large, or still waits, has recorded nothing: no findings there doesn't mean the entries are clean.</p>
       </div>
     </Panel>
   );

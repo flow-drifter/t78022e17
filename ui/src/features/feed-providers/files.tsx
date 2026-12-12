@@ -38,7 +38,7 @@ const NO_FEED: Record<NoFeedReason | "reading", string> = {
   cap: "No feed: the provider has as many feeds as one provider may have",
   limit: "No feed: the installation has as many feeds as it may have",
   room: "No feed: it may be one of the files skipped for lack of room",
-  unread: "No feed; why could not be read",
+  unread: "No feed; the reason could not be read",
   pending: "No feed yet: it follows with the provider's next check",
 };
 

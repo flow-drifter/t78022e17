@@ -637,7 +637,7 @@ describe("a selected file without a feed", () => {
     renderApp("/feed-providers/hagezi?tab=files&show=all&q=later");
     const matches = await screen.findByRole("table", { name: "Matching files" }, T);
     const row = within(matches).getByText("adblock/later.txt").closest("tr") as HTMLElement;
-    await waitFor(() => expect(row).toHaveTextContent("No feed; why could not be read"), T);
+    await waitFor(() => expect(row).toHaveTextContent("No feed; the reason could not be read"), T);
     expect(within(row).queryByRole("button", { name: /Add as feed/ })).toBeNull();
   });
 });

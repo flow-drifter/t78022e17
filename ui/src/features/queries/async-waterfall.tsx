@@ -41,7 +41,7 @@ export function AsyncWaterfall({ trace }: { readonly trace: Trace }) {
           Async lookup waterfall
         </button>
       </h2>
-      <span id={`${titleId}-count`} className="text-caption text-muted-foreground">Picket Core · {rows.length} {rows.length === 1 ? "provider" : "providers"}</span>
+      <span id={`${titleId}-count`} className="text-caption text-muted-foreground">Picket core · {rows.length} {rows.length === 1 ? "provider" : "providers"}</span>
     </div>
     <div hidden={!expanded} id={`${titleId}-chart`} className="waterfall mx-4 mb-3">
       <p className="border-t px-2 pt-2 text-small text-muted-foreground">Core runs these background checks independently of the DNS reply.</p>
@@ -50,7 +50,7 @@ export function AsyncWaterfall({ trace }: { readonly trace: Trace }) {
         <span><i aria-hidden className="mr-1.5 inline-block h-2 w-4 rounded-sm bg-info" />Provider call</span>
         <span><i aria-hidden className="mr-1.5 inline-block size-1.5 rotate-45 bg-info" />Completion</span>
       </div>
-      <Axis scale={scale} origin="Since first Core enqueue" column="Finished" />
+      <Axis scale={scale} origin="Since core first queued it" column="Finished" />
       {rows.map(s => {
         const end = s.end_us, start = s.start_us, q = s.queued_us;
         const waitEnd = start ?? end;
