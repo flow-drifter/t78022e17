@@ -1,6 +1,5 @@
 name: codeql
-# CodeQL scans main: every push, weekly, and on demand. It runs apart from `ci` so the slot main
-# pushes share in `ci` frees when its checks finish, not when the slower Rust scan does.
+# CodeQL scans main on pushes, weekly, and on demand, independently of `ci`.
 on:
   push:
     branches:
@@ -21,7 +20,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: codeql-${{ github.event_name }}-${{ github.sha }}-${{ inputs.jobs || github.event.schedule }}
+  # On main, finish the running scan and keep only the newest pending push.
+  group: codeql-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
   cancel-in-progress: false
 jobs:
   # `codeql` scans the application code outside `fuzz/`; `codeql-fuzz` scans the fuzz harnesses.

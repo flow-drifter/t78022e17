@@ -50,7 +50,8 @@ defaults:
   run:
     shell: bash
 concurrency:
-  group: packages-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # On main, finish the running build and keep only the newest pending push.
+  group: packages-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: never
