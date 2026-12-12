@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn a_hosts_line_gives_each_name_its_own_line() {
-        let text = "0.0.0.0\tAds.example  bad..name a!b.example 2001:db8::1 last.example#x\n192.0.2.10 a.example b.example # note\n0.0.0.0  one.example # kept\n";
+        let text = "0.0.0.0\tAds.example  bad..name a!b.example 2001:db8::1 last.com#x\n192.0.2.10 a.example b.example # note\n0.0.0.0  one.example # kept\n";
         for format in [Format::Hosts, Format::Adblock] {
             let (e, s) = run(format, DomainsAs::Exact, text);
             let raws: Vec<(&str, u64)> = e.iter().map(|e| (e.raw.as_str(), e.line_no)).collect();
@@ -654,7 +654,7 @@ mod tests {
                     ("0.0.0.0 Ads.example", 1),
                     ("0.0.0.0 a!b.example", 1),
                     ("0.0.0.0 2001:db8::1", 1),
-                    ("0.0.0.0 last.exampl", 1),
+                    ("0.0.0.0 last.co", 1),
                     ("192.0.2.10 a.example", 2),
                     ("192.0.2.10 b.example", 2),
                     ("0.0.0.0  one.example # kept", 3),
