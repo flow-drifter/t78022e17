@@ -1,5 +1,1 @@
 # OSV-Scanner's exceptions (scripts/check-osv.sh). Each needs an id and a reason.
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0543"
-reason = "chrono is unmaintained. Lockfiles list it only as an optional dependency of croner that no build uses; cargo deny checks the built graph and still reports it if one does."
