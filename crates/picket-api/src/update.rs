@@ -12,10 +12,13 @@ use crate::time::Timestamp;
 #[serde(default)]
 pub struct Pending {
     pub version: String,
+    pub blake3: String,
+    pub manifest: String,
+    pub minisig: String,
     /// The `install_now` id the edge acts on, or `None`.
     pub request_id: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub rollback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downgrade_from: Option<String>,
 }
 
 /// `bin/update-result.json`, written by the updater (`root:picket`, 0640).
@@ -44,8 +47,12 @@ pub mod stage {
     pub const ROLLBACK: &str = "rollback";
     pub const LOCKED: &str = "locked";
     pub const SUPERSEDED: &str = "superseded";
-    pub const UNPACK: &str = "unpack";
     pub const PENDING: &str = "pending";
+}
+
+/// No durable handoff took place. The same request may try again.
+pub fn retryable(stage: Option<&str>) -> bool {
+    matches!(stage, Some(stage::STAGE | stage::LOCKED))
 }
 
 /// Output of `picket-edge-update units`: `{"format": 1, "units": {"<file name>": "<text>"}}`.
@@ -57,25 +64,6 @@ pub struct UnitsOutput {
 }
 
 pub const UNITS_FORMAT: u32 = 1;
-
-/// The trusted comment a release signature carries: `picket-edge <version> <arch>`.
-pub fn trusted_comment(version: &str, arch: &str) -> String {
-    format!("picket-edge {version} {arch}")
-}
-
-/// Parses a trusted comment into `(version, arch)`.
-pub fn parse_trusted_comment(comment: &str) -> Option<(&str, &str)> {
-    let mut it = comment.split(' ');
-    if it.next()? != "picket-edge" {
-        return None;
-    }
-    let version = it.next()?;
-    let arch = it.next()?;
-    if it.next().is_some() {
-        return None;
-    }
-    Some((version, arch))
-}
 
 /// True when `v` matches `^[0-9]+\.[0-9]+\.[0-9]+$` (edge.md §14).
 pub fn is_release_version(v: &str) -> bool {
@@ -113,10 +101,5 @@ mod tests {
             compare_versions("1.10.0", "1.9.9"),
             Some(std::cmp::Ordering::Greater)
         );
-        assert_eq!(
-            parse_trusted_comment("picket-edge 1.4.0 aarch64"),
-            Some(("1.4.0", "aarch64"))
-        );
-        assert_eq!(parse_trusted_comment("picket-edge 1.4.0"), None);
     }
 }

@@ -295,7 +295,7 @@ impl CoreClient {
     }
 
     /// Streams `GET /objects/<key>` into `dir/<expected_blake3>` (tmp → fsync → rename), at most
-    /// `max` bytes, verifying the BLAKE3 before the rename. For page files and release tarballs,
+    /// `max` bytes, verifying the BLAKE3 before the rename. For page files,
     /// which are never read into memory.
     pub async fn download_object(
         &self,
@@ -328,33 +328,11 @@ impl CoreClient {
                 .open(&tmp_path)
                 .await
                 .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
-            let mut hasher = blake3::Hasher::new();
-            let mut total = 0u64;
-            let mut body = resp.into_body();
-            loop {
-                let frame = tokio::time::timeout(self.timeouts.body_idle, body.frame())
-                    .await
-                    .map_err(|_| ClientError::Unreachable("download stalled".into()))?;
-                let Some(frame) = frame else { break };
-                let frame = frame.map_err(|e| ClientError::Unreachable(crate::diag::cap(e)))?;
-                if let Some(chunk) = frame.data_ref() {
-                    total += chunk.len() as u64;
-                    if total > max {
-                        return Err(ClientError::Invalid(format!("object {key} is over {max} bytes")));
-                    }
-                    hasher.update(chunk);
-                    f.write_all(chunk)
-                        .await
-                        .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
-                }
-            }
+            self.stream_body(resp.into_body(), &mut f, key, expected_blake3, max)
+                .await?;
             f.sync_all()
                 .await
                 .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
-            let got = hasher.finalize().to_hex().to_string();
-            if got != expected_blake3 {
-                return Err(ClientError::Invalid(format!("blake3 mismatch for {key}")));
-            }
             tokio::fs::rename(&tmp_path, &final_path)
                 .await
                 .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
@@ -374,6 +352,64 @@ impl CoreClient {
                 Err(e)
             }
         }
+    }
+
+    /// Stream one fixed-size executable. The updater verifies the file again on disk.
+    pub(crate) async fn stream_executable(
+        &self,
+        key: &str,
+        id: &str,
+        size: u64,
+        socket: &mut tokio::net::UnixStream,
+    ) -> Result<(), ClientError> {
+        check_key(key)?;
+        let path = format!("{}{key}", paths::OBJECTS);
+        let (resp, sender) = self
+            .send(|| self.request(Method::GET, &path, Bytes::new(), &[]))
+            .await?;
+        if resp.status() != StatusCode::OK {
+            return Err(status_error(resp.status()));
+        }
+        if content_length(&resp).is_some_and(|length| length != size) {
+            return Err(ClientError::Invalid(format!("wrong length for {key}")));
+        }
+        self.stream_body(resp.into_body(), socket, key, id, size).await?;
+        self.give_back(sender);
+        Ok(())
+    }
+
+    async fn stream_body(
+        &self,
+        mut body: Incoming,
+        sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+        key: &str,
+        expected_blake3: &str,
+        max: u64,
+    ) -> Result<(), ClientError> {
+        let mut hasher = blake3::Hasher::new();
+        let mut total = 0u64;
+
+        loop {
+            let frame = tokio::time::timeout(self.timeouts.body_idle, body.frame())
+                .await
+                .map_err(|_| ClientError::Unreachable("download stalled".into()))?;
+            let Some(frame) = frame else { break };
+            let frame = frame.map_err(|e| ClientError::Unreachable(crate::diag::cap(e)))?;
+            if let Some(chunk) = frame.data_ref() {
+                total += chunk.len() as u64;
+                if total > max {
+                    return Err(ClientError::Invalid(format!("object {key} is over {max} bytes")));
+                }
+                hasher.update(chunk);
+                sink.write_all(chunk)
+                    .await
+                    .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
+            }
+        }
+        if hasher.finalize().to_hex().as_str() != expected_blake3 {
+            return Err(ClientError::Invalid(format!("blake3 mismatch for {key}")));
+        }
+        Ok(())
     }
 
     /// `POST /v1/logs`.

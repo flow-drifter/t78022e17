@@ -2202,6 +2202,7 @@ dependencies = [
  "picket-lookup-http-json",
  "picket-provider-sdk",
  "picket-proxy",
+ "picket-release",
  "picket-rules",
  "picket-schedule",
  "picket-wire",
@@ -2340,7 +2341,6 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "jiff",
- "minisign-verify",
  "netlink-packet-route",
  "picket-api",
  "picket-bundle",
@@ -2349,6 +2349,7 @@ dependencies = [
  "picket-lookup-dns",
  "picket-lookup-http-json",
  "picket-proxy",
+ "picket-release",
  "picket-rules",
  "picket-wire",
  "prefix-trie",
@@ -2380,12 +2381,10 @@ dependencies = [
 name = "picket-edge-update"
 version = "0.1.0"
 dependencies = [
- "flate2",
- "minisign-verify",
  "picket-release",
+ "rustix",
  "serde",
  "serde_json",
- "tar",
 ]
 
 [[package]]

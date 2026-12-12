@@ -4,8 +4,8 @@
 # firmware version file; and the DNS data path's inputs: DNS messages from clients (the whole
 # pipeline), stream framing, DoH requests, listener certificates, rewrite values from bundles and
 # the config as the data path compiles it; the activation layer's inputs: helper frames, bypass
-# API bodies and probe names, active.json, and release signatures. (A refused ClientHello is
-# rustls's to read: the edge parses none of its own, #157.)
+# API bodies and probe names, and active.json. Release signatures use the shared updater fuzz targets.
+# A refused ClientHello is parsed solely by rustls (#157).
 # Its own workspace; the main workspace doesn't build it.
 #
 #   cargo +nightly fuzz run config_object    (from fuzz/edge)
@@ -139,13 +139,6 @@ bench = false
 [[bin]]
 name = "active_record"
 path = "fuzz_targets/active_record.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "release_signature"
-path = "fuzz_targets/release_signature.rs"
 test = false
 doc = false
 bench = false

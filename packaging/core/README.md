@@ -16,5 +16,6 @@
 - The `.deb` is built with `cargo deb -p picket-core` (metadata in `apps/picket-core/Cargo.toml`).
   It ships the binary stripped; the debug symbols go to `picket-core-dbgsym_<version>_amd64.ddeb`
   (`/usr/lib/debug/.build-id/`), for symbolising a backtrace.
-  The release pipeline adds the edge release of the same version under
-  `/usr/share/picket-core/edge/<version>/` (core.md §5, pipelines.md §4).
+  Finish the package with `scripts/bundle-edge-releases.sh` as described in
+  `docs/edge-release.md`. This installs the matching x86_64 and aarch64 releases
+  under `/usr/share/picket-core/edge/<version>/`.

@@ -5,8 +5,8 @@
 # the platform and works in the data_dir this path unit watches, whatever edge.json says now.
 # No start timeout (TimeoutStartSec=infinity, a oneshot's default): systemd killing a run cuts a
 # rollback short with no result (edge.md §14 step 4, Result). Every step inside is bounded: the
-# lock 5 min, each systemctl call 5 min, `units` 10 s, readiness 120 s, at most 3 retries per
-# rollback step and result write.
+# lock 5 min, edge connection 30 s, transfer 4 min with 30 s stalls, each systemctl call
+# 5 min, unit generation 10 s, readiness 120 s, at most 3 retries per rollback step and result write.
 [Unit]
 Description=Picket edge updater
 RequiresMountsFor={{INSTALL_DIR}} {{DATA_DIR}}

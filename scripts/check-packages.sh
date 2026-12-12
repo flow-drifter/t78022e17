@@ -258,6 +258,9 @@ assemble() {
 		check "test copies stamped and packaged as $vn" stamp_next "$vn"
 		check "edge release $v signed with the run's key" sign_release "$v" "$out/edge"
 		check "edge release $vn signed with the run's key" sign_release "$vn" "$out/next/edge"
+		check "build and sign the other architecture for both versions" cross_releases "$v" "$vn"
+		check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
+		check "bundle both signed releases in core $vn" bundle_releases "$vn" "$(next_deb)" "$out/next/edge"
 		rm -rf "$keydir"
 	else
 		check "edge manifest ready for signing" create_release_manifest "$v" "$out/edge/picket-edge-$v-$arch"
@@ -381,7 +384,7 @@ edge_release() { # version, dir
 	stagedir=$2
 	mkdir -m 0755 "$stagedir/$name" || return 1
 	for b in picket-edge picket-edge-helper picket-edge-update; do
-		strip --strip-all -o "$stagedir/$name/$b" "$tdir/$b" || return 1
+		"${strip_tool:-strip}" --strip-all -o "$stagedir/$name/$b" "$tdir/$b" || return 1
 		chmod 0755 "$stagedir/$name/$b" || return 1
 	done
 	tar_gz "$stagedir" "$name" "$stagedir"
@@ -451,6 +454,45 @@ sign_release() (
 	minisign -S -s "$keydir/release.key" -m "$manifest" -x "$manifest.minisig" \
 		-t "picket-edge-manifest $release_version $arch" > /dev/null || return 1
 	cargo run --locked --quiet -p picket-release -- verify "$release_version" "$arch" "$release_dir" "$PICKET_RELEASE_PUB"
+)
+
+# Both architectures in a test package must trust its single ephemeral signing key.
+# Compile the peer targets with that key while it is still local to this runner.
+cross_releases() (
+	release_version=$1
+	next=${2:-}
+	case "$host_arch" in
+	x86_64) peer_arch=aarch64; triple=aarch64-linux-gnu; export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc ;;
+	aarch64) peer_arch=x86_64; triple=x86_64-linux-gnu; export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc ;;
+	*) return 1 ;;
+	esac
+	target=$peer_arch-unknown-linux-gnu
+	peer_dir=$CARGO_TARGET_DIR/$target/release
+	strip_tool=$triple-strip
+	for bin in picket-edge picket-edge-helper picket-edge-update; do
+		if [ "$bin" = picket-edge-update ]; then feature="package-ci"; else feature="picket-api/package-ci"; fi
+		cargo build --release --locked --target "$target" -p "$bin" --features "$feature" || return 1
+	done
+	check_edge_elf "$peer_dir" "$peer_arch" || return 1
+	arch="$peer_arch" tdir="$peer_dir" edge_release "$release_version" "$out/edge" || return 1
+	arch="$peer_arch" sign_release "$release_version" "$out/edge" || return 1
+	[ -n "$next" ] || return 0
+	cross_stage=$(mktemp -d) || return 1
+	trap 'rm -rf "$cross_stage"' EXIT
+	printf '%s' "$next" > "$cross_stage/version" || return 1
+	for bin in picket-edge picket-edge-helper picket-edge-update; do
+		"$triple-objcopy" --add-section ".picket_version=$cross_stage/version" \
+			--set-section-flags .picket_version=readonly,contents "$peer_dir/$bin" "$cross_stage/$bin" || return 1
+	done
+	arch="$peer_arch" tdir="$cross_stage" edge_release "$next" "$out/next/edge" || return 1
+	arch="$peer_arch" sign_release "$next" "$out/next/edge"
+)
+
+bundle_releases() (
+	release_version=$1
+	package=$2
+	artifacts=$3
+	"$root/scripts/bundle-edge-releases.sh" "$release_version" "$package" "$artifacts" "$PICKET_RELEASE_PUB"
 )
 
 # Reuse the four executables. The synthetic core package uses independent Cargo-deb staging.
@@ -955,30 +997,36 @@ next_version() { # X.Y.Z -> X.Y.(Z+1)
 	echo "$1" | awk -F. '{ printf "%d.%d.%d", $1, $2, $3 + 1 }'
 }
 
-# Puts a release for <version> where the edge would, signed with the test key unless told
-# otherwise, and requests it as the edge does (pending.json, tmp -> rename, as picket).
-offer() { # version, request id, good|bad
+# Sign the original binaries under a different version to exercise readiness rollback.
+offer() (
 	ver=$1
-	dir=/var/lib/picket/releases/$ver
-	tar_name="picket-edge-$ver-$arch.tar.gz"
-	# The assembled binaries under another version: the updater's flow is the same, and the edge
-	# reports its own version, so readiness for <version> can never come.
-	stagedir=$(mktemp -d)
-	mkdir "$stagedir/picket-edge-$ver-$arch"
-	cp "$rel"/picket-edge* "$stagedir/picket-edge-$ver-$arch/"
-	tar -C "$stagedir" -czf "$work/$tar_name" "picket-edge-$ver-$arch"
-	rm -rf "$stagedir"
-	minisign -S -s "$work/test.key" -m "$work/$tar_name" -x "$work/$tar_name.minisig" \
-		-t "picket-edge $ver $arch" > /dev/null
-	if [ "$3" = bad ]; then
-		printf 'tampered' >> "$work/$tar_name"
-	fi
-	as_root install -d -o picket -g picket -m 0750 /var/lib/picket/releases "$dir"
-	as_root install -o picket -g picket -m 0640 "$work/$tar_name" "$work/$tar_name.minisig" "$dir/"
-	printf '{"version": "%s", "request_id": "%s"}\n' "$ver" "$2" > "$work/pending.json"
+	request=$2
+	kind=$3
+	files="$out/edge/picket-edge-$v-$arch"
+	manifest="$work/manifest.json"
+	python3 -I - "$files/manifest.json" "$ver" > "$manifest" <<-'EOF'
+		import json, sys
+		data = json.load(open(sys.argv[1]))
+		data["version"] = sys.argv[2]
+		print(json.dumps(data, separators=(",", ":")))
+	EOF
+	minisign -S -s "$work/test.key" -m "$manifest" -x "$manifest.minisig" \
+		-t "picket-edge-manifest $ver $arch" > /dev/null
+	if [ "$kind" = bad ]; then printf ' ' >> "$manifest"; fi
+	digest=$(b3sum --no-names "$manifest")
+	python3 -I - "$manifest" "$digest" "$ver" "$request" > "$work/pending.json" <<-'EOF'
+		import json, sys
+		path, digest, version, request = sys.argv[1:]
+		print(json.dumps(dict(version=version, request_id=request, blake3=digest,
+		    manifest=open(path).read(), minisig=open(path + ".minisig").read())))
+	EOF
+	as_root install -d -o picket -g picket -m 0750 /var/lib/picket/releases
 	as_root install -o picket -g picket -m 0640 "$work/pending.json" /var/lib/picket/releases/.pending.json.tmp
 	as_root mv /var/lib/picket/releases/.pending.json.tmp /var/lib/picket/releases/pending.json
-}
+	if [ "$kind" = good ]; then
+		as_root python3 -I "$root/scripts/package-edge-stream.py" "$files" "$work/pending.json"
+	fi
+)
 
 wait_result() { # request id, seconds -> the result JSON on stdout
 	i=0
@@ -1142,12 +1190,17 @@ next_deb() {
 	printf '%s' "$1"
 }
 
-# Puts the signed edge release of <version> where core's package will put it (core.md §5; the
-# release pipeline will ship it in the .deb): core registers it at start.
-place_release() { # version, dir
-	as_root install -d -m 0755 /usr/share/picket-core/edge "/usr/share/picket-core/edge/$1"
-	as_root install -m 0644 "$2/picket-edge-$1-$arch.tar.gz" "$2/picket-edge-$1-$arch.tar.gz.minisig" \
-		"/usr/share/picket-core/edge/$1/"
+# Read the actual installation after startup. A bad signature on either architecture
+# withdraws both, so this also exercises the keys compiled into core.
+registered_releases() {
+	expected_version=$1
+	as_root python3 -I - "$expected_version" <<-'EOF'
+		import sqlite3, sys
+		db = sqlite3.connect("file:/var/lib/picket-core/core.db?mode=ro", uri=True)
+		rows = db.execute("SELECT arch FROM edge_releases WHERE version=? ORDER BY arch", (sys.argv[1],))
+		if rows.fetchall() != [("aarch64",), ("x86_64",)]:
+		    sys.exit("core did not register both packaged releases")
+	EOF
 }
 
 # The local resolver, as a transient unit, so both stages and the edge reach the same one.
@@ -1195,9 +1248,9 @@ core_offline() {
 	check "UIDs/GIDs 880 and 881 free, no edge installed" edge_preflight
 	check "a local resolver for e2.picket.example.org on 127.0.0.1:$E2_UPSTREAM_PORT" e2_upstream
 
-	place_release "$v" "$out/edge"
 	check "install core $v" apt_deb install "$(deb_file)"
 	check "core $v answers" wait_core 90
+	check "core $v registered both packaged architectures" registered_releases "$v"
 	check "sign in" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
 	edge_port=$(e2 edge-port) || die "core's edge port"
 	core_key=$(as_root /usr/bin/picket-core identity --data-dir /var/lib/picket-core) || die "core's identity"
@@ -1225,9 +1278,9 @@ core_offline() {
 	e2_answers "edge offline"
 	as_root systemctl stop picket-core.service
 	e2_answers "edge offline, core stopped"
-	place_release "$vn" "$out/next/edge"
 	check "core updated to $vn while the edge is offline" apt_deb install "$(next_deb)"
 	check "core $vn answers" wait_core 90
+	check "core $vn registered both packaged architectures" registered_releases "$vn"
 	check "sign in to core $vn" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
 	check "edge offline: core $vn shows the edge's last reported release $v, update to $vn" \
 		e2 versions "$edge" "$vn" "$v" edge_older update
@@ -1266,6 +1319,7 @@ core_rollback() {
 		[ \"\$(dpkg-query -W -f '\${source:Upstream-Version}' picket-core 2>/dev/null)\" = '$vn' ] && [ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ]"
 	check "the local resolver is running" e2_upstream
 	check "core $vn answers" wait_core 90
+	check "core $vn registered both packaged architectures" registered_releases "$vn"
 	check "sign in" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
 	edge=$(e2 edge-id "$E2_EDGE") || die "no edge $E2_EDGE: run core-offline first"
 	check "before: the edge online on $vn" e2 wait-running "$edge" "$vn" 120
@@ -1274,9 +1328,9 @@ core_rollback() {
 	edge_pid=$(systemctl show -P MainPID picket-edge.service)
 	result_before=$(as_root sha256sum /opt/picket/bin/update-result.json | cut -d' ' -f1)
 
-	# The release of $v is still where core's package puts it (core-offline placed it).
 	check "core rolled back to $v (the edge runs $vn)" apt_deb install --allow-downgrades "$(deb_file)"
 	check "core $v answers" wait_core 90
+	check "core $v restored both packaged architectures" registered_releases "$v"
 	check "sign in to core $v" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
 	check "rolled back: the edge reconnects on $vn" e2 wait-running "$edge" "$vn" 180
 	check "rolled back: the edge runs core $v's config" e2 wait-applied "$edge" 300
@@ -1328,7 +1382,7 @@ check_edge_elf() { # dir, expected_arch
 	*) die "check_edge_elf: unsupported arch $elf_arch" ;;
 	esac
 	objdump_bin=""
-	for cand in objdump llvm-objdump; do
+	for cand in "$elf_arch-linux-gnu-objdump" objdump llvm-objdump; do
 		if command -v "$cand" >/dev/null 2>&1; then
 			objdump_bin=$cand
 			break
@@ -1491,6 +1545,8 @@ assemble_edge() {
 	edge_symbols "$v"
 	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
 	check "edge release $v ($arch) signed with the run's key" sign_release "$v" "$out/edge"
+	check "build and sign the other architecture" cross_releases "$v"
+	check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
 	check "edge release $v ($arch) signature verifies" verify_edge_signature "$out/edge/picket-edge-$v-$arch.tar.gz" "$v" "$arch" "$PICKET_RELEASE_PUB"
 	rm -rf "$keydir"
 	cp -R ui/dist "$out/ui/dist"

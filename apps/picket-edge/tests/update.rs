@@ -1,8 +1,4 @@
-//! The self-update handoff (edge.md §14 step 1; build-and-test.md §5 "Self-update", "Edge
-//! requests"): a signed test release served by the mock core is downloaded into
-//! `releases/<version>/`, checked (BLAKE3 against the offer, minisign against `release_keys` with
-//! the trusted comment naming that version and this architecture) and handed over in
-//! `pending.json`; a release whose signature names another version is never handed over.
+//! Exercise the mTLS client and local updater protocol independently of systemd.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,21 +29,26 @@ fn tuning(d: &Dirs) -> Tuning {
 }
 
 struct Release {
-    tarball: Vec<u8>,
+    manifest: Vec<u8>,
     blake3: String,
     pk: String,
 }
 
-/// A tarball signed with a fresh key; the trusted comment names `signed_as`.
+fn payload(name: &str) -> Vec<u8> {
+    name.repeat(4096).into_bytes()
+}
+
 fn release(signed_as: &str) -> (Release, Vec<u8>) {
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-    let tarball = b"not really a tarball, but bytes to sign".repeat(100);
-    let comment = format!("picket-edge {signed_as} {}", std::env::consts::ARCH);
-    let sig = minisign::sign(Some(&kp.pk), &kp.sk, &tarball[..], Some(&comment), Some("test")).unwrap();
+    let arch = std::env::consts::ARCH;
+    let manifest =
+        picket_release::generate(signed_as, arch, |name| Ok(std::io::Cursor::new(payload(name)))).unwrap();
+    let comment = format!("picket-edge-manifest {signed_as} {arch}");
+    let sig = minisign::sign(Some(&kp.pk), &kp.sk, &manifest[..], Some(&comment), Some("test")).unwrap();
     (
         Release {
-            blake3: picket_api::ids::object_id(&tarball),
-            tarball,
+            blake3: picket_api::ids::object_id(&manifest),
+            manifest,
             pk: kp.pk.to_base64(),
         },
         sig.to_string().into_bytes(),
@@ -55,16 +56,48 @@ fn release(signed_as: &str) -> (Release, Vec<u8>) {
 }
 
 fn serve(core: &MockCore, version: &str, r: &Release, sig: &[u8]) {
-    let arch = std::env::consts::ARCH;
+    let dir = format!("releases/{version}/{}", std::env::consts::ARCH);
     core.with(|s| {
-        s.objects.insert(
-            format!("releases/{version}/picket-edge-{version}-{arch}.tar.gz"),
-            r.tarball.clone(),
-        );
-        s.objects.insert(
-            format!("releases/{version}/picket-edge-{version}-{arch}.tar.gz.minisig"),
-            sig.to_vec(),
-        );
+        s.objects
+            .insert(format!("{dir}/manifest.json"), r.manifest.clone());
+        s.objects
+            .insert(format!("{dir}/manifest.json.minisig"), sig.to_vec());
+        for name in picket_release::BINARIES {
+            s.objects.insert(format!("{dir}/{name}"), payload(name));
+        }
+    });
+}
+
+fn updater(d: &Dirs) {
+    use std::os::fd::AsRawFd;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    std::fs::create_dir_all(&d.data).unwrap();
+    let bin = std::fs::File::open(&d.data).unwrap();
+    let listener =
+        tokio::net::UnixListener::bind(format!("/proc/self/fd/{}/.update.sock", bin.as_raw_fd())).unwrap();
+    let pending = d.data.join("releases/pending.json");
+    let completed = d.data.join("complete");
+    let hold = d.data.join("hold-ack");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let p: picket_api::update::Pending =
+                serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+            let digest = blake3::hash(p.manifest.as_bytes());
+            assert_eq!(digest.to_string(), p.blake3);
+            stream.write_all(digest.as_bytes()).await.unwrap();
+            for (i, name) in picket_release::BINARIES.into_iter().enumerate() {
+                let index = u8::try_from(i).unwrap();
+                stream.write_u8(index).await.unwrap();
+                let expected = payload(name);
+                let mut bytes = vec![0; expected.len()];
+                stream.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes, expected);
+                assert_eq!(stream.read_u8().await.unwrap(), index);
+            }
+            assert!(wait_until(T, || !hold.exists()).await);
+            stream.write_u8(u8::MAX).await.unwrap();
+            std::fs::write(&completed, b"").unwrap();
+        }
     });
 }
 
@@ -81,6 +114,7 @@ async fn start(d: &Dirs, core: &MockCore, pk: &str) -> Running {
 }
 
 async fn start_t(d: &Dirs, core: &MockCore, pk: &str, t: Tuning) -> Running {
+    updater(d);
     write_edge_json(
         &d.config,
         Some(core),
@@ -111,6 +145,10 @@ async fn install_now_downloads_verifies_and_hands_over_once() {
     let d = dirs();
     let (rel, sig) = release("9.9.9");
     serve(&core, "9.9.9", &rel, &sig);
+    let last = format!("releases/9.9.9/{}/picket-edge-update", std::env::consts::ARCH);
+    std::fs::create_dir_all(&d.data).unwrap();
+    let hold = d.data.join("hold-ack");
+    std::fs::write(&hold, b"").unwrap();
     let id = core.set_config(&config(
         json!({"auto_update": false, "version": "9.9.9", "blake3": rel.blake3,
         "install_now": {"id": REQ, "version": "9.9.9", "blake3": rel.blake3}}),
@@ -122,22 +160,31 @@ async fn install_now_downloads_verifies_and_hands_over_once() {
         wait_until(T, || pending(&d).is_some()).await,
         "pending.json written"
     );
+    assert!(wait_until(T, || gets(&core, &last) == 1).await);
+    assert_eq!(
+        edge.state.get().applied.install_now,
+        None,
+        "a download is not a handoff"
+    );
     let p = pending(&d).unwrap();
     assert_eq!(p["version"], "9.9.9");
     assert_eq!(p["request_id"], REQ);
-    assert!(p.get("rollback").is_none());
-    let arch = std::env::consts::ARCH;
-    let dir = d.data.join("releases/9.9.9");
-    assert_eq!(
-        std::fs::read(dir.join(format!("picket-edge-9.9.9-{arch}.tar.gz"))).unwrap(),
-        rel.tarball
-    );
-    assert_eq!(
-        std::fs::read(dir.join(format!("picket-edge-9.9.9-{arch}.tar.gz.minisig"))).unwrap(),
-        sig
-    );
-    // The id counts as applied at the handoff (edge.md §14), and goes into hello/heartbeats.
+    assert!(p.get("downgrade_from").is_none());
+    assert_eq!(p["blake3"], rel.blake3);
+    assert_eq!(p["manifest"].as_str().unwrap().as_bytes(), rel.manifest);
+    assert_eq!(p["minisig"].as_str().unwrap().as_bytes(), sig);
+    std::fs::remove_file(hold).unwrap();
     assert!(wait_until(T, || edge.state.get().applied.install_now.as_deref() == Some(REQ)).await);
+    assert!(!d.data.join("releases/9.9.9").exists());
+    for name in picket_release::BINARIES {
+        assert_eq!(
+            gets(
+                &core,
+                &format!("releases/9.9.9/{}/{name}", std::env::consts::ARCH)
+            ),
+            1
+        );
+    }
     // `picket-edge update --check` reports a pending handoff.
     let v = picket_edge::release::update_command(&edge, false).await.unwrap();
     assert_eq!(v["pending"], true);
@@ -258,7 +305,7 @@ async fn a_downgrade_is_installed_only_on_an_operators_request_from_the_running_
             Some(p) => {
                 assert!(handed, "{what}: handed over: {p}");
                 assert_eq!(p["version"], "0.0.1");
-                assert_eq!(p["rollback"], true);
+                assert_eq!(p["downgrade_from"], running);
                 assert_eq!(p["request_id"], REQ);
             }
             None => {
@@ -273,11 +320,8 @@ async fn a_downgrade_is_installed_only_on_an_operators_request_from_the_running_
     }
 }
 
-fn tarball_key(version: &str) -> String {
-    format!(
-        "releases/{version}/picket-edge-{version}-{}.tar.gz",
-        std::env::consts::ARCH
-    )
+fn manifest_key(version: &str) -> String {
+    format!("releases/{version}/{}/manifest.json", std::env::consts::ARCH)
 }
 
 fn gets(core: &MockCore, key: &str) -> u32 {
@@ -300,7 +344,7 @@ async fn a_failed_auto_update_download_backs_off() {
     let r = start_t(&d, &core, &rel.pk, t).await;
     let edge = Arc::clone(&r.edge);
     assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
-    let key = tarball_key("9.9.9");
+    let key = manifest_key("9.9.9");
     assert!(wait_until(T, || gets(&core, &key) >= 1).await);
     // Many convergence rounds later: no second download (README §2 Bounded: retries back off).
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -319,7 +363,7 @@ async fn a_slow_release_download_never_holds_up_convergence() {
     let d = dirs();
     let (rel, sig) = release("9.9.9");
     serve(&core, "9.9.9", &rel, &sig);
-    let key = tarball_key("9.9.9");
+    let key = manifest_key("9.9.9");
     core.with(|s| s.object_delays.insert(key.clone(), Duration::from_secs(6)));
     let offer = json!({"auto_update": true, "version": "9.9.9", "blake3": rel.blake3});
     let id = core.set_config(&config(offer.clone()));
@@ -333,7 +377,7 @@ async fn a_slow_release_download_never_holds_up_convergence() {
         started.elapsed()
     );
     assert!(wait_until(T, || gets(&core, &key) >= 1).await, "download started");
-    // A new config goes live while the tarball is still downloading.
+    // A new config goes live while the manifest is still downloading.
     let mut c2 = config(offer);
     c2["logging"] = json!({"spool_after_s": 2});
     let id2 = core.set_config(&c2);
@@ -353,16 +397,14 @@ async fn a_slow_release_download_never_holds_up_convergence() {
     r.shutdown().await;
 }
 
-/// `picket-edge update --install` uses the service's own handoff (edge.md §14; §2 `releases/`):
-/// while the service's download runs it starts no second job, so neither job's cleanup deletes
-/// the other's `releases/<version>/` mid-download, and the service's job hands the release over.
+/// The service and CLI share a download slot even while waiting for metadata.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_cli_install_shares_the_services_handoff() {
     let core = MockCore::start().await;
     let d = dirs();
     let (rel, sig) = release("9.9.9");
     serve(&core, "9.9.9", &rel, &sig);
-    let key = tarball_key("9.9.9");
+    let key = manifest_key("9.9.9");
     core.with(|s| s.object_delays.insert(key.clone(), Duration::from_secs(2)));
     let id = core.set_config(&config(
         json!({"auto_update": false, "version": "9.9.9", "blake3": rel.blake3,
@@ -371,12 +413,8 @@ async fn the_cli_install_shares_the_services_handoff() {
     let r = start(&d, &core, &rel.pk).await;
     let edge = Arc::clone(&r.edge);
     assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
-    // The service's download (for the install_now) is under way, into releases/9.9.9/.
     assert!(wait_until(T, || gets(&core, &key) == 1).await);
-    let marker = d.data.join("releases/9.9.9/in-progress");
-    std::fs::write(&marker, b"").unwrap();
     let v = picket_edge::release::update_command(&edge, true).await.unwrap();
-    assert!(marker.exists(), "the running download's directory is kept");
     assert_eq!(gets(&core, &key), 1, "no second download");
     assert_eq!(v["handed_off"], false, "{v}");
     assert_eq!(v["reason"], "a download is in progress", "{v}");
@@ -402,7 +440,7 @@ async fn a_cli_install_cut_off_by_the_admin_timeout_still_hands_over() {
     let d = dirs();
     let (rel, sig) = release("9.9.9");
     serve(&core, "9.9.9", &rel, &sig);
-    let key = tarball_key("9.9.9");
+    let key = manifest_key("9.9.9");
     core.with(|s| s.object_delays.insert(key.clone(), Duration::from_secs(2)));
     let id = core.set_config(&config(
         json!({"auto_update": false, "version": "9.9.9", "blake3": rel.blake3}),
@@ -424,6 +462,7 @@ async fn a_cli_install_cut_off_by_the_admin_timeout_still_hands_over() {
     );
     assert_eq!(gets(&core, &key), 1, "one download");
     // The handoff is free again: once the updater has taken pending.json, another install runs.
+    assert!(wait_until(T, || d.data.join("complete").exists()).await);
     std::fs::remove_file(d.data.join("releases/pending.json")).unwrap();
     edge.admin.set_timeout(picket_edge::admin::HANDLER_TIMEOUT);
     let v = install_once_free(&edge).await;
@@ -431,8 +470,7 @@ async fn a_cli_install_cut_off_by_the_admin_timeout_still_hands_over() {
     r.shutdown().await;
 }
 
-/// `update --install` once the running job has freed the slot (it does so right after writing
-/// `pending.json`); a slot never freed stays "in progress" and fails the caller's check.
+/// Wait for the previous handoff to free the download slot before starting another install.
 async fn install_once_free(edge: &Arc<picket_edge::edge::Edge>) -> Value {
     let end = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -451,7 +489,7 @@ async fn a_cancelled_cli_install_still_hands_over() {
     let d = dirs();
     let (rel, sig) = release("9.9.9");
     serve(&core, "9.9.9", &rel, &sig);
-    let key = tarball_key("9.9.9");
+    let key = manifest_key("9.9.9");
     core.with(|s| s.object_delays.insert(key.clone(), Duration::from_secs(2)));
     let id = core.set_config(&config(
         json!({"auto_update": false, "version": "9.9.9", "blake3": rel.blake3}),
@@ -467,6 +505,7 @@ async fn a_cancelled_cli_install_still_hands_over() {
         wait_until(T, || pending(&d).is_some()).await,
         "the download went on and handed the release over"
     );
+    assert!(wait_until(T, || d.data.join("complete").exists()).await);
     std::fs::remove_file(d.data.join("releases/pending.json")).unwrap();
     let v = install_once_free(&edge).await;
     assert_eq!(v["handed_off"], true, "nothing stays reserved: {v}");
@@ -483,7 +522,7 @@ async fn concurrent_installs_start_one_download() {
     let d = dirs();
     let (rel, sig) = release("9.9.9");
     serve(&core, "9.9.9", &rel, &sig);
-    let key = tarball_key("9.9.9");
+    let key = manifest_key("9.9.9");
     let id = core.set_config(&config(
         json!({"auto_update": false, "version": "9.9.9", "blake3": rel.blake3}),
     ));
@@ -518,7 +557,6 @@ async fn concurrent_installs_start_one_download() {
         assert_eq!(handed, 1, "round {round}: one call hands the release over");
         // The updater takes the handoff; the next round starts from nothing.
         std::fs::remove_file(releases.join("pending.json")).unwrap();
-        std::fs::remove_dir_all(releases.join("9.9.9")).unwrap();
     }
     r.shutdown().await;
 }
@@ -551,7 +589,6 @@ async fn an_old_install_request_offered_again_installs_nothing() {
     // The updater takes a handoff: the next request starts from nothing.
     let taken = |d: &Dirs| {
         std::fs::remove_file(d.data.join("releases/pending.json")).unwrap();
-        std::fs::remove_dir_all(d.data.join("releases/9.9.9")).unwrap();
     };
     assert!(wait_until(T, applied(OLD)).await);
     assert_eq!(pending(&d).unwrap()["request_id"], OLD);

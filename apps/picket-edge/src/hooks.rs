@@ -119,10 +119,8 @@ pub trait RequestHandler: Send + Sync {
     }
 }
 
-/// The self-update handoff (edge.md §14 step 1: download, verify, write `pending.json`). The
-/// rules that decide whether to install at all are the foundation's (`update` module); this is
-/// called only when they allow it. `Ok(true)` once handed to the updater (the id then counts as
-/// applied), `Ok(false)` to retry later.
+/// Called after the installation rules allow an update. Only durable handoff
+/// to the updater returns `Ok(true)` and counts the request as applied.
 #[async_trait]
 pub trait UpdateHandoff: Send + Sync {
     async fn hand_off(&self, edge: &Edge, req: &InstallNow, offer: &ReleaseOffer) -> anyhow::Result<bool>;
@@ -142,7 +140,7 @@ pub trait UpdateHandoff: Send + Sync {
 /// What [`UpdateHandoff::hand_off_now`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandOff {
-    /// `pending.json` names the release.
+    /// The updater has verified and published the release directory.
     Done,
     /// The download started and goes on in its own task past the admin command's budget; it
     /// hands the release over when it ends, or logs why not (edge.md §14).

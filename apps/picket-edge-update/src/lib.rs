@@ -9,13 +9,9 @@
 //! never written to. Paths are UniFi's; Debian's are in [`platform::Layout`].
 //!
 //! **The edge writes** (under `data_dir`, from `edge.json`, default `/data/picket/var`):
-//! - `releases/<version>/picket-edge-<version>-<arch>.tar.gz` and `…tar.gz.minisig`: the tarball
-//!   and signature as core serves them, already checked by the edge. `<arch>` is the host's
-//!   (`aarch64`, `x86_64`) and must match the signature's trusted comment
-//!   `picket-edge <version> <arch>`. The updater copies both (≤ 256 MiB and ≤ 64 KiB) into a
-//!   root-owned directory before verifying, so the edge may delete them once the result arrives.
-//! - `releases/pending.json` = `{"version": "X.Y.Z", "request_id": <string ≤ 256 bytes or
-//!   null>, "rollback": true?}` (≤ 64 KiB), written tmp → rename, and only while no
+//! - `releases/pending.json` carries the signed manifest, signature, offer digest,
+//!   target version, request ID and optional downgrade source. The edge writes it
+//!   atomically (up to 512 KiB including JSON escaping) only while no
 //!   `pending.json` exists (`picket-edge-update.path` starts the updater on `PathExists=`). The
 //!   updater deletes it when its run ends, whatever the outcome; one the edge replaced during the
 //!   run (another inode), or one whose result the updater couldn't write, is left for the next
@@ -29,15 +25,11 @@
 //! - `/data/picket/bin/update-result.json` (`root:picket`, 0640, tmp → rename):
 //!   `{"result_id": "<16 hex>", "request_id": <copied from pending.json>, "outcome": "ok" |
 //!   "failed", "stage"?: "stage" | "verify" | "units" | "readiness" | "rollback" | "locked" |
-//!   "superseded" | "unpack" | "pending", "version": "X.Y.Z" (empty for an invalid pending.json),
+//!   "superseded" | "pending", "version": "X.Y.Z" (empty for an invalid pending.json),
 //!   "at": "<RFC 3339, µs, Z>"}`. Each run writes at most one result, with a fresh random
-//!   `result_id`; the edge imports a result whose `result_id` differs from its latest
-//!   outcome's (edge.md §14, Import). A duplicate `request_id` leaves the existing result
-//!   untouched. `stage` is a fault of this host while copying the release into the root-owned
-//!   staging directory (no space, an I/O error, the edge's files missing); `verify` is a release
-//!   that fails its size, signature or trusted-comment check. The edge installs a release that
-//!   failed at `verify` again only once core offers another; one that failed at `stage` it may
-//!   hand over again.
+//!   `result_id`. A terminal result retires the request. Transport and local staging
+//!   failures are retryable. See docs/edge-release.md for the socket protocol and
+//!   the difference between starting a download and completing a handoff.
 //! - `/data/picket/bin/<version>/{picket-edge, picket-edge-helper, picket-edge-update}` and the
 //!   `bin/current` symlink (relative, `<version>`), root-owned 0755; only the current and
 //!   previous versions are kept.

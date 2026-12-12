@@ -2,7 +2,7 @@
 //! `picket-edge-update.service` (edge.md §14 "How" steps 2–4, Lock, Interrupted update, Result).
 //!
 //! In order, it takes the lock; recovers from a leftover snapshot; drops a duplicate request;
-//! checks the version; compares with `bin/current`; copies, verifies and unpacks the release;
+//! checks the version; compares with `bin/current`; streams and verifies the executables;
 //! runs the new `units`; snapshots; retires, writes, enables and switches; restarts; waits for
 //! readiness; and then writes its result, rolling back on failure. `pending.json` is deleted only
 //! when the run ends, and kept if its result can't be written.
@@ -22,7 +22,7 @@ use crate::lock::{self, LOCK_WAIT};
 use crate::platform::{
     Layout, Platform, Purpose, Settings, check_data_dir, check_dir_setting, load_settings,
 };
-use crate::release::{self, LIMITS, StagingError};
+use crate::release;
 use crate::snapshot::{self, Manifest, Snapshot};
 use crate::system::System;
 use crate::systemd::{Systemd, is_running};
@@ -40,12 +40,10 @@ fn readiness_deadline() -> Duration {
     READY_WAIT
 }
 const READY_POLL: Duration = Duration::from_millis(500);
-const PENDING_MAX: u64 = 64 * 1024;
+// The signed document and signature are JSON strings, including escape expansion.
+const PENDING_MAX: u64 = 512 * 1024;
 const STATE_MAX: u64 = 16 * 1024 * 1024;
 const REQUEST_ID_MAX: usize = 256;
-/// The root-owned directory the release is copied into and verified in.
-pub const STAGING: &str = ".staging";
-const UNPACK_PREFIX: &str = ".unpack-";
 pub const CURRENT: &str = "current";
 
 /// What a run ended with.
@@ -247,7 +245,9 @@ impl Run<'_> {
 
         // Only then: a request the existing result already carries is done.
         if let Some(id) = &pending.request_id
-            && existing.as_ref().and_then(|r| r.request_id.as_ref()) == Some(id)
+            && existing
+                .as_ref()
+                .is_some_and(|r| r.request_id.as_ref() == Some(id) && !api::retryable(r.stage.as_deref()))
         {
             log(&format!("request {id} already has a result; nothing to do"));
             self.delete_pending(Some(&pending_file));
@@ -278,7 +278,7 @@ impl Run<'_> {
         }
         if let Some(cur) = &current
             && compare_versions(cur, &version) == Some(std::cmp::Ordering::Greater)
-            && !pending.rollback
+            && (pending.request_id.is_none() || pending.downgrade_from.as_ref() != Some(cur))
         {
             log(&format!(
                 "{cur} is newer than {version}, which isn't marked as a rollback"
@@ -292,41 +292,33 @@ impl Run<'_> {
             ));
         }
 
-        // Copy into a root-owned directory and verify there.
-        let arch = self.sys.host_arch();
-        if let Err(e) = self.stage_and_verify(&data, &version, &arch) {
-            // A fault of this host while staging isn't a release that fails verification: the
-            // edge may hand the same release over again (edge.md §14, #167).
-            let at = match &e {
-                StagingError::Local(_) => stage::STAGE,
-                StagingError::Release(_) => stage::VERIFY,
+        let manifest =
+            match release::authenticate(&pending, &self.settings.release_keys, &self.sys.host_arch()) {
+                Ok(manifest) => manifest,
+                Err(e) => {
+                    log(&format!("verify: {e}"));
+                    return Ok(self.finish(
+                        &pending_file,
+                        Outcome::Failed,
+                        Some(stage::VERIFY),
+                        request_id,
+                        version,
+                    ));
+                }
             };
-            log(&format!("{at}: {e}"));
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-            let _ = self.bin.remove(STAGING);
-            return Ok(self.finish(&pending_file, Outcome::Failed, Some(at), request_id, version));
-        }
-
-        // Unpack that copy into bin/<version>/.
-        let created_version_dir = match self.unpack(&version, &arch) {
+        let created_version_dir = match release::stage(&self.bin, self.sys, self.gid, &version, &manifest) {
             Ok(created) => created,
             Err(e) => {
-                log(&format!("unpack: {e}"));
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                let _ = self.bin.remove(STAGING);
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                let _ = self.bin.remove(&format!("{UNPACK_PREFIX}{version}"));
+                log(&format!("stage: {e}"));
                 return Ok(self.finish(
                     &pending_file,
                     Outcome::Failed,
-                    Some(stage::UNPACK),
+                    Some(stage::STAGE),
                     request_id,
                     version,
                 ));
             }
         };
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = self.bin.remove(STAGING);
         let fail_before_snapshot = |e: String| {
             log(&format!("units: {e}"));
             if created_version_dir {
@@ -430,7 +422,7 @@ impl Run<'_> {
         match self.bin.names(10_000) {
             Ok(names) => {
                 for name in names {
-                    if (name == STAGING || name.starts_with(UNPACK_PREFIX) || fsx::is_temp_name(&name, "."))
+                    if (name == release::SOCKET || fsx::is_temp_name(&name, "."))
                         && let Err(e) = self.bin.remove(&name)
                     {
                         log(&format!("can't delete bin/{name}: {e}"));
@@ -456,52 +448,6 @@ impl Run<'_> {
 
     fn read_current(&self) -> Option<String> {
         read_current(&self.bin)
-    }
-
-    fn stage_and_verify(
-        &self,
-        data: &Dir,
-        version: &str,
-        arch: &str,
-    ) -> std::result::Result<(), StagingError> {
-        let local = |e: std::io::Error| StagingError::Local(e.to_string());
-        self.bin.remove(STAGING).map_err(local)?;
-        self.bin
-            .mkdir(STAGING, 0o700)
-            .map_err(|e| StagingError::Local(format!("can't create {STAGING}: {e}")))?;
-        let staging = self.bin.subdir(STAGING).map_err(local)?;
-        self.sys
-            .chown(staging.file(), staging.logical(), 0, 0)
-            .map_err(local)?;
-        release::copy_release(data, version, arch, &staging, &LIMITS)?;
-        release::verify_staged(&staging, version, arch, &self.settings.release_keys, &LIMITS)
-    }
-
-    /// Unpacks the verified copy into `bin/<version>/`; returns whether that directory is new.
-    fn unpack(&self, version: &str, arch: &str) -> std::result::Result<bool, String> {
-        let staging = self.bin.subdir(STAGING).map_err(|e| e.to_string())?;
-        let tmp = format!("{UNPACK_PREFIX}{version}");
-        self.bin.remove(&tmp).map_err(|e| e.to_string())?;
-        self.bin.mkdir(&tmp, 0o755).map_err(|e| e.to_string())?;
-        let dest = self.bin.subdir(&tmp).map_err(|e| e.to_string())?;
-        self.sys
-            .chown(dest.file(), dest.logical(), 0, 0)
-            .map_err(|e| e.to_string())?;
-        release::unpack(
-            &staging,
-            &release::tarball_name(version, arch),
-            &dest,
-            self.sys,
-            &LIMITS,
-        )?;
-        let existed = self.bin.lstat(version).map_err(|e| e.to_string())?.is_some();
-        if existed {
-            // Never the current version: that case ended earlier.
-            self.bin.remove(version).map_err(|e| e.to_string())?;
-        }
-        self.bin.rename(&tmp, version).map_err(|e| e.to_string())?;
-        self.bin.sync().map_err(|e| e.to_string())?;
-        Ok(!existed)
     }
 
     /// Records every current `picket-*` unit, `bin/current`, the enabled and active states and

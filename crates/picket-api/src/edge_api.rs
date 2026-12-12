@@ -38,11 +38,8 @@ pub mod keys {
     pub fn blob(blake3: &str) -> String {
         format!("blobs/{blake3}")
     }
-    pub fn release_tarball(version: &str, arch: &str) -> String {
-        format!("releases/{version}/picket-edge-{version}-{arch}.tar.gz")
-    }
-    pub fn release_minisig(version: &str, arch: &str) -> String {
-        format!("releases/{version}/picket-edge-{version}-{arch}.tar.gz.minisig")
+    pub fn release(version: &str, arch: &str, file: &str) -> String {
+        format!("releases/{version}/{arch}/{file}")
     }
 }
 

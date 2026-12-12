@@ -35,7 +35,7 @@ struct Document {
     binaries: [Entry; BINARIES.len()],
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     name: String,
@@ -93,6 +93,7 @@ pub fn generate<R: Read>(
 }
 
 /// Only a verified manifest exposes names, lengths or hashes to the installer.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     id: blake3::Hash,
     binaries: [Entry; BINARIES.len()],
@@ -166,11 +167,26 @@ impl Manifest {
             .zip(self.binaries.iter().map(|entry| entry.size))
     }
 
+    /// Signed names, lengths and content ids in wire order.
+    pub fn entries(&self) -> [(&'static str, u64, &str); BINARIES.len()] {
+        std::array::from_fn(|i| (BINARIES[i], self.binaries[i].size, &*self.binaries[i].blake3))
+    }
+
+    /// Check a previously written file before skipping its transfer.
+    pub fn matches(&self, name: &str, input: impl Read) -> io::Result<bool> {
+        let entry = self
+            .binaries
+            .iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| invalid("unknown binary"))?;
+        let (size, hash) = digest(input, entry.size)?;
+        Ok(size == entry.size && hash.to_hex().as_str() == entry.blake3)
+    }
+
     /// Check the complete set on disk before executing even the new updater.
     pub fn verify_files<R: Read>(&self, mut open: impl FnMut(&str) -> io::Result<R>) -> io::Result<()> {
-        for (name, entry) in BINARIES.into_iter().zip(&self.binaries) {
-            let (size, hash) = digest(open(name)?, entry.size)?;
-            if size != entry.size || hash.to_hex().as_str() != entry.blake3 {
+        for name in BINARIES {
+            if !self.matches(name, open(name)?)? {
                 return Err(invalid(&format!("edge release content mismatch for {name}")));
             }
         }

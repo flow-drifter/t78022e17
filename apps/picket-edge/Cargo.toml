@@ -116,7 +116,7 @@ rustix = { workspace = true, features = ["param"] }
 # the helper socket's length-delimited frames (edge-firewall.md §4)
 tokio-util.workspace = true
 # release signatures (edge.md §14)
-minisign-verify.workspace = true
+picket-release.workspace = true
 # `setup --ssd-dir` refuses what `picket-edge-update install` would refuse
 picket-edge-update.workspace = true
 

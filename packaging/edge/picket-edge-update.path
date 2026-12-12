@@ -1,6 +1,4 @@
-# Written by picket-edge-update (edge-unifi.md §2); `picket-edge-update units` prints this text.
-# picket-edge writes pending.json after verifying a release; this starts the root updater
-# (edge.md §14).
+# Signed release metadata in pending.json starts the updater before payload transfer.
 [Unit]
 Description=Picket edge update trigger
 RequiresMountsFor={{INSTALL_DIR}} {{DATA_DIR}}

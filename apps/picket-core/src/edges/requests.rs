@@ -185,7 +185,7 @@ pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreR
     }
     let downgrade_from = running.filter(|_| newer);
     let blake3 = offer
-        .tarballs
+        .manifests
         .get(&arch)
         .cloned()
         .ok_or_else(|| CoreError::Conflict(format!("core has no {arch} release to offer")))?;

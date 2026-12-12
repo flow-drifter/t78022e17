@@ -9,7 +9,7 @@
 //! | `bundles/<bundle>/heads/<id>.json` | a `bundle_versions` head, from the blob store | any pinned edge | immutable |
 //! | `verdict-sets/<provider>/heads/<id>.json` | a `verdict_sets` head, from the blob store | any pinned edge | immutable |
 //! | `blobs/<blake3>` | the blob store: bundle and verdict-set blobs only (their kind, or a version naming them) | any pinned edge | immutable |
-//! | `releases/<version>/picket-edge-<version>-<arch>.tar.gz` (+ `.minisig`) | `edge_releases` | any pinned edge | immutable |
+//! | `releases/<version>/<arch>/<file>` | `edge_releases` | any pinned edge | immutable |
 //!
 //! Headers: `ETag: "<id>"` (the BLAKE3 of the bytes), `Content-Length`, `Last-Modified`,
 //! `Accept-Ranges: bytes`. Errors are the status alone, with no body and no `Content-Type`:
@@ -281,30 +281,25 @@ async fn resolve(state: &SharedState, peer: &EdgePeer, key: &str) -> Result<Obje
             blob_object(state, id, Serve::Named, "application/json").await
         }
         ["blobs", b3] => blob_object(state, b3, Serve::EdgeBlob, "application/octet-stream").await,
-        ["releases", version, file] => {
+        ["releases", version, arch, file] => {
             if !picket_api::update::is_release_version(version) {
                 return Err(Miss::NotFound);
             }
-            let prefix = format!("picket-edge-{version}-");
-            let rest = file.strip_prefix(&prefix).ok_or(Miss::NotFound)?;
-            let (arch, sig) = match rest.strip_suffix(".tar.gz.minisig") {
-                Some(a) => (a, true),
-                None => (rest.strip_suffix(".tar.gz").ok_or(Miss::NotFound)?, false),
-            };
+            let arch = *arch;
             if !crate::edges::releases::ARCHES.contains(&arch) {
                 return Err(Miss::NotFound);
             }
-            let (v, a) = (version.to_string(), arch.to_string());
+            let (v, a, name) = (version.to_string(), arch.to_string(), file.to_string());
             let row = state
                 .db
-                .read(move |c| crate::edges::releases::lookup(c, &v, &a).map_err(anyhow::Error::from))
+                .read(move |c| crate::edges::releases::lookup(c, &v, &a, &name).map_err(anyhow::Error::from))
                 .await
                 .map_err(|_| Miss::Internal)?;
-            let Some((blob, minisig, added)) = row else {
+            let Some((value, added)) = row else {
                 return Err(Miss::NotFound);
             };
-            if sig {
-                let bytes = Bytes::from(minisig.into_bytes());
+            if *file == "manifest.json.minisig" {
+                let bytes = Bytes::from(value.into_bytes());
                 Ok(Object {
                     etag: picket_api::ids::object_id(&bytes),
                     source: Source::Memory(bytes),
@@ -313,7 +308,12 @@ async fn resolve(state: &SharedState, peer: &EdgePeer, key: &str) -> Result<Obje
                     content_type: "text/plain",
                 })
             } else {
-                let mut o = blob_object(state, &blob, Serve::Named, "application/gzip").await?;
+                let mime = if *file == "manifest.json" {
+                    "application/json"
+                } else {
+                    "application/octet-stream"
+                };
+                let mut o = blob_object(state, &value, Serve::Named, mime).await?;
                 o.last_modified = Some(added);
                 Ok(o)
             }

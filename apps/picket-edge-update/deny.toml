@@ -1,4 +1,4 @@
-# The privileged updater only handles release verification, JSON and archive extraction.
+# The privileged updater only handles release verification, JSON and filesystem operations.
 # No DNS, network, TLS or async code.
 #
 # Checked by scripts/check-updater-deps.sh, which runs cargo-deny's bans check scoped to this
@@ -42,13 +42,12 @@ allow = [
     { crate = "cc", reason = "blake3 native code, build only" },
     { crate = "find-msvc-tools", reason = "cc toolchain discovery, build only" },
     { crate = "shlex", reason = "cc flag parsing, build only" },
-    { crate = "tar", reason = "tar unpacking (default features off: no xattr)" },
-    { crate = "filetime", reason = "tar" },
-    { crate = "libc", reason = "tar, filetime and cpufeatures bindings" },
-    { crate = "cfg-if", reason = "filetime, crc32fast and blake3" },
-    { crate = "flate2", reason = "gzip (pure-Rust miniz_oxide backend)" },
-    { crate = "miniz_oxide", reason = "flate2's pure-Rust inflate" },
-    { crate = "adler2", reason = "miniz_oxide (zlib checksums)" },
-    { crate = "simd-adler32", reason = "miniz_oxide (zlib checksums)" },
-    { crate = "crc32fast", reason = "flate2 (gzip checksums)" },
+    { crate = "cfg-if", reason = "blake3 and rustix" },
+    { crate = "libc", reason = "cpufeatures and rustix bindings" },
+    { crate = "rustix", reason = "safe fstatvfs for free-space checks on the open installation directory" },
+    { crate = "linux-raw-sys", reason = "rustix Linux filesystem bindings" },
+    { crate = "bitflags", reason = "rustix filesystem flags" },
+    { crate = "errno", reason = "rustix system errors" },
+    { crate = "windows-sys", reason = "rustix and errno target-specific bindings" },
+    { crate = "windows-link", reason = "windows-sys target-specific bindings" },
 ]

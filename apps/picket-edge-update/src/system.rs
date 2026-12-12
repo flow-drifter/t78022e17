@@ -8,7 +8,8 @@
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -85,6 +86,8 @@ pub trait System {
     /// The architecture name release signatures carry (`aarch64`, `x86_64`).
     fn host_arch(&self) -> String;
     fn random_u64(&self) -> io::Result<u64>;
+    /// Accept one edge connection under the root-owned bin directory.
+    fn release_stream(&self, bin: &crate::fsx::Dir, gid: u32) -> io::Result<UnixStream>;
     /// `fchown` of an open file or directory; `logical` names it for logs and the fake.
     fn chown(&self, file: &File, logical: &Path, uid: u32, gid: u32) -> io::Result<()>;
     /// The owner of a file, from its metadata (the fake keeps its own record).
@@ -256,6 +259,32 @@ impl System for RealSystem {
         let mut b = [0u8; 8];
         File::open("/dev/urandom")?.read_exact(&mut b)?;
         Ok(u64::from_le_bytes(b))
+    }
+
+    fn release_stream(&self, bin: &crate::fsx::Dir, gid: u32) -> io::Result<UnixStream> {
+        use crate::release::SOCKET;
+        let path = bin.at(SOCKET)?;
+        bin.remove(SOCKET)?;
+        let listener = UnixListener::bind(&path)?;
+        let result = (|| {
+            std::os::unix::fs::chown(&path, None, Some(gid))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))?;
+            listener.set_nonblocking(true)?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => return Ok(stream),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "edge did not connect"));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        })();
+        bin.remove(SOCKET)?;
+        result
     }
 
     fn chown(&self, file: &File, _logical: &Path, uid: u32, gid: u32) -> io::Result<()> {

@@ -1,7 +1,5 @@
-//! Self-update bookkeeping on the edge side (edge.md §14). The download, signature check and
-//! `pending.json` handoff are [`crate::release`]'s ([`crate::hooks::UpdateHandoff`]); this module
-//! decides whether an `install_now` request installs anything, keeps `applied.install_now`
-//! across restarts, and imports the updater's result as an `update_ok` / `update_failed` event.
+//! Decide which install requests to honor, remember completed handoffs across restarts,
+//! and import the updater result. [`crate::release`] handles the transfer.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +11,7 @@ use picket_api::edge_config::{InstallNow, ReleaseOffer};
 use picket_api::logs::event_kind;
 use picket_api::session::{Outcome, UpdateOutcome};
 use picket_api::time::Timestamp;
-use picket_api::update::{Pending, UpdateResult, compare_versions, is_release_version, stage};
+use picket_api::update::{UpdateResult, compare_versions, is_release_version, retryable, stage};
 
 use crate::edge::Edge;
 use crate::fsutil;
@@ -143,13 +141,8 @@ pub fn parse_result(v: &serde_json::Value, mtime: Option<Timestamp>) -> Option<U
     })
 }
 
-/// Whether a failed result means the edge must not install that version again until core offers
-/// a different one (edge.md §14): after a rollback (stage `readiness`, `units` or `rollback`),
-/// and for a release that fails its size, signature or trusted-comment check (`verify`: the same
-/// release fails it every time). Not for `stage` (the updater couldn't copy the release into its
-/// staging directory: no space, an I/O error; a fault of this host that may pass, #167), `unpack`
-/// (no space on the drive, say), `locked`, `superseded` or `pending`, which may succeed on a later
-/// try; convergence retries those with backoff (§13).
+/// Block repeated attempts after rollback or failed manifest authentication.
+/// Transport and storage failures can succeed on a later attempt.
 fn blocks_reinstall(r: &UpdateResult) -> bool {
     r.outcome == Outcome::Failed
         && matches!(
@@ -159,30 +152,16 @@ fn blocks_reinstall(r: &UpdateResult) -> bool {
         && is_release_version(&r.version)
 }
 
-/// At start, before any handoff (edge.md §14): record as applied the request id in
-/// `pending.json`, else that of an updater result not imported yet, so a stop between the
-/// handoff and saving the id doesn't install twice.
-pub fn record_startup_install_id(
-    state: &StateStore,
-    releases_dir: &Path,
-    result_path: Option<&Path>,
-) -> Result<()> {
-    let pending_id = fsutil::read_bounded(&releases_dir.join("pending.json"), MAX_RESULT)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Pending>(&b).ok())
-        .and_then(|p| p.request_id)
-        .filter(|id| picket_api::ids::is_id64(id));
-    let id = match pending_id {
-        Some(id) => Some(id),
-        None => {
-            let cur = state.get();
-            result_path
-                .and_then(|p| read_result(p).ok().flatten())
-                .filter(|r| cur.update.as_ref().is_none_or(|u| u.result_id != r.result_id))
-                .and_then(|r| r.request_id)
-        }
-    };
-    if let Some(id) = id {
+/// A pending file starts a transfer. Only a terminal result can acknowledge a
+/// request whose durable handoff the previous process did not record.
+pub fn record_startup_install_id(state: &StateStore, result_path: Option<&Path>) -> Result<()> {
+    let cur = state.get();
+    if let Some(id) = result_path
+        .and_then(|p| read_result(p).ok().flatten())
+        .filter(|r| cur.update.as_ref().is_none_or(|u| u.result_id != r.result_id))
+        .filter(|r| !retryable(r.stage.as_deref()))
+        .and_then(|r| r.request_id)
+    {
         state.update(|s| s.set_install(id))?;
     }
     Ok(())
@@ -257,9 +236,13 @@ pub async fn import_once(edge: &Arc<Edge>, result_path: &Path) -> Result<Option<
             at: r.at,
         };
         let block = blocks_reinstall(&r).then(|| r.version.clone());
+        let applied = r.request_id.filter(|_| !retryable(r.stage.as_deref()));
         edge.state
             .update_async(move |s| {
                 s.update = Some(outcome);
+                if let Some(id) = applied {
+                    s.set_install(id);
+                }
                 if let Some(v) = block {
                     s.rollback_from = Some(v);
                 }
@@ -387,15 +370,15 @@ mod tests {
         for st in ["readiness", "units", "rollback", "verify"] {
             assert!(blocks_reinstall(&failed_at(st)), "{st}");
         }
-        // Anything else (no space to stage or unpack, the lock busy, superseded) may succeed
+        // Anything else (no space to stage, the lock busy, superseded) may succeed
         // next time.
-        for st in ["stage", "unpack", "locked", "superseded", "pending"] {
+        for st in ["stage", "locked", "superseded", "pending"] {
             assert!(!blocks_reinstall(&failed_at(st)), "{st}");
         }
     }
 
     #[test]
-    fn startup_records_pending_or_unimported_request_id() {
+    fn startup_requires_a_terminal_result_to_acknowledge_a_request() {
         let d = tempfile::tempdir().unwrap();
         let state = StateStore::load(&d.path().join("state.json")).unwrap();
         let releases = d.path().join("releases");
@@ -408,7 +391,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        record_startup_install_id(&state, &releases, Some(&result)).unwrap();
+        record_startup_install_id(&state, Some(&result)).unwrap();
         assert_eq!(
             state.get().applied.install_now.as_deref(),
             Some("1111111111111111")
@@ -418,7 +401,25 @@ mod tests {
             r#"{"version":"1.2.0","request_id":"2222222222222222"}"#,
         )
         .unwrap();
-        record_startup_install_id(&state, &releases, Some(&result)).unwrap();
+        for stage in ["stage", "locked", "readiness"] {
+            std::fs::write(
+                &result,
+                serde_json::json!({
+                    "result_id": "r2", "request_id": "2222222222222222", "outcome": "failed",
+                    "stage": stage, "version": "1.2.0",
+                })
+                .to_string(),
+            )
+            .unwrap();
+            record_startup_install_id(&state, Some(&result)).unwrap();
+            if stage != "readiness" {
+                assert_eq!(
+                    state.get().applied.install_now.as_deref(),
+                    Some("1111111111111111")
+                );
+            }
+        }
+        record_startup_install_id(&state, Some(&result)).unwrap();
         assert_eq!(
             state.get().applied.install_now.as_deref(),
             Some("2222222222222222")

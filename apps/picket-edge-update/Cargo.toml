@@ -16,7 +16,7 @@ path = "src/lib.rs"
 name = "picket-edge-update"
 path = "src/main.rs"
 
-# Normal dependencies are allowlisted for release verification, JSON and unpacking.
+# Normal dependencies are allowlisted for release verification, JSON and filesystem capacity.
 # Keep DNS, networking, TLS and async code out. The standard library handles file locking,
 # ownership, symlinks and processes. CI checks deny.toml with scripts/check-updater-deps.sh.
 #
@@ -26,9 +26,7 @@ path = "src/main.rs"
 picket-release.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-minisign-verify.workspace = true
-tar.workspace = true
-flate2.workspace = true
+rustix = { version = "1.1", features = ["fs"] }
 
 # Only package CI reads the ELF version field and enables the short E1 deadline.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -38,6 +36,7 @@ object = { version = "=0.41.1", default-features = false, features = ["read", "s
 package-ci = ["dep:object"]
 
 [dev-dependencies]
+minisign-verify.workspace = true
 picket-api = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
 minisign.workspace = true

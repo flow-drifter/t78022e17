@@ -2092,7 +2092,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
                 .filter(|o| {
                     live.hello
                         .as_ref()
-                        .is_some_and(|h| o.tarballs.contains_key(&h.arch))
+                        .is_some_and(|h| o.manifests.contains_key(&h.arch))
                 })
                 .map(|o| o.version)
                 .as_deref(),

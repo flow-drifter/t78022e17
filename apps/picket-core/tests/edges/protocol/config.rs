@@ -166,7 +166,7 @@ async fn config_objects_etags_ranges_and_access_rules() {
     );
     assert_eq!(a.get("/objects/nothing/here").await.status(), 404);
     assert_eq!(
-        a.get("/objects/releases/0.1.0/picket-edge-0.1.0-x86_64.tar.gz")
+        a.get("/objects/releases/0.1.0/x86_64/manifest.json")
             .await
             .status(),
         404
