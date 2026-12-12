@@ -6,7 +6,6 @@
 
 use crate::support;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -15,30 +14,10 @@ use rustls_pki_types::pem::PemObject as _;
 use serde_json::{Value, json};
 
 use crate::dnsh::*;
-use crate::support::{MockCore, wait_until, write_edge_json};
+use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
 use picket_api::time::Timestamp;
 use picket_edge::service::{self, Options, Running, Tuning};
 use picket_rules::matcher::BundlePurpose;
-
-struct Dirs {
-    _tmp: tempfile::TempDir,
-    config: PathBuf,
-    data: PathBuf,
-    run: PathBuf,
-    result: PathBuf,
-}
-
-fn dirs() -> Dirs {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    Dirs {
-        config: root.join("dev/edge.json"),
-        data: root.join("dev/edge"),
-        run: root.join("dev/run"),
-        result: root.join("bin/update-result.json"),
-        _tmp: tmp,
-    }
-}
 
 fn tuning(d: &Dirs) -> Tuning {
     let mut t = Tuning {

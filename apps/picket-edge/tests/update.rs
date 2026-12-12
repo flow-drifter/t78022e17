@@ -4,35 +4,16 @@
 //! the trusted comment naming that version and this architecture) and handed over in
 //! `pending.json`; a release whose signature names another version is never handed over.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::support::{MockCore, wait_until, write_edge_json};
+use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
 use picket_edge::service::{self, Options, Running, Tuning};
 
 const T: Duration = Duration::from_secs(30);
 const REQ: &str = "0123456789abcdef";
-
-struct Dirs {
-    _tmp: tempfile::TempDir,
-    config: PathBuf,
-    data: PathBuf,
-    run: PathBuf,
-}
-
-fn dirs() -> Dirs {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    Dirs {
-        config: root.join("dev/edge.json"),
-        data: root.join("dev/edge"),
-        run: root.join("dev/run"),
-        _tmp: tmp,
-    }
-}
 
 fn tuning(d: &Dirs) -> Tuning {
     let mut t = Tuning {

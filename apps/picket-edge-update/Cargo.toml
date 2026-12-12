@@ -39,6 +39,6 @@ object = { version = "=0.41.0", default-features = false, features = ["read", "s
 package-ci = ["dep:object"]
 
 [dev-dependencies]
-picket-api.workspace = true
+picket-api = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
 minisign.workspace = true

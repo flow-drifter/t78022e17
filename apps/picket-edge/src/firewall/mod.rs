@@ -4951,7 +4951,7 @@ mod tests {
     }
 
     fn fake(delay: Duration) -> Fake {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
         let path = dir.path().join("h.sock");
         let f = Fake {
             path,
@@ -8164,7 +8164,7 @@ mod tests {
     /// goes ahead, and seeding happens once the helper answers.
     #[tokio::test]
     async fn an_unreachable_helper_is_pending_and_seeds_once_it_answers() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
         let path = dir.path().join("late.sock");
         let mut w = client_w(&path, |t| t.seed_wait = Duration::from_millis(200));
         let r = FwHelperHooks(Arc::clone(&w.c)).seed_config(&cfg(50)).await;
@@ -8350,7 +8350,7 @@ mod tests {
     /// Connections that end before the control `hello` is answered keep doubling the delay.
     #[tokio::test]
     async fn failed_control_handshakes_back_off() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
         let path = dir.path().join("h.sock");
         let l = UnixListener::bind(&path).unwrap();
         let (c, _ctl) = client_t(&path, |t| {

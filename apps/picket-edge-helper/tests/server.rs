@@ -47,7 +47,7 @@ struct H {
 }
 
 fn harness(cfg: ServerConfig) -> H {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
     let path = dir.path().join("helper.sock");
     let b = Arc::new(FakeBackend::new());
     b.set_table(

@@ -162,7 +162,7 @@ fn relay(socket: &std::path::Path, line: &[u8]) -> bool {
 mod relay_tests {
     #[test]
     fn relays_one_datagram_or_reports_it_wasnt_taken() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
         let path = d.path().join("diag.sock");
         assert!(!super::relay(&path, b"x\n"), "no edge: stderr");
         let rx = std::os::unix::net::UnixDatagram::bind(&path).unwrap();

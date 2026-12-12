@@ -20,30 +20,12 @@ use tokio::net::TcpStream;
 
 use crate::bundlekit::*;
 use crate::dnsh::*;
-use crate::support::{CsrSigner, MockCore, wait_until, write_edge_json};
+use crate::support::{CsrSigner, Dirs, MockCore, dirs, wait_until, write_edge_json};
 use picket_api::time::Timestamp;
 use picket_edge::service::{self, Options, Running, Tuning};
 
 const T: Duration = Duration::from_secs(30);
 const SNI: &str = "dns.home.arpa";
-
-struct Dirs {
-    _tmp: tempfile::TempDir,
-    config: PathBuf,
-    data: PathBuf,
-    run: PathBuf,
-}
-
-fn dirs() -> Dirs {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    Dirs {
-        config: root.join("dev/edge.json"),
-        data: root.join("dev/edge"),
-        run: root.join("dev/run"),
-        _tmp: tmp,
-    }
-}
 
 fn tuning(d: &Dirs, socket: PathBuf) -> Tuning {
     let mut t = Tuning {

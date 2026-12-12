@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -768,4 +768,29 @@ pub fn write_edge_json(path: &Path, core: Option<&MockCore>, extra: serde_json::
     }
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+/// A development edge's paths in fresh temporary directories.
+pub struct Dirs {
+    _tmp: tempfile::TempDir,
+    /// Sockets need a short path: see `picket_api::socket_test_base`.
+    _run: tempfile::TempDir,
+    pub config: PathBuf,
+    pub data: PathBuf,
+    pub run: PathBuf,
+    pub result: PathBuf,
+}
+
+pub fn dirs() -> Dirs {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let run = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
+    Dirs {
+        config: root.join("dev/edge.json"),
+        data: root.join("dev/edge"),
+        run: run.path().join("run"),
+        result: root.join("bin/update-result.json"),
+        _tmp: tmp,
+        _run: run,
+    }
 }

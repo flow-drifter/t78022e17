@@ -45,7 +45,7 @@ impl Drop for Helper {
 
 /// A helper serving `helper.sock` in a fresh directory, accepting this process's UID as the edge.
 pub fn start() -> Helper {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
     let path = dir.path().join("helper.sock");
     let b = Arc::new(FakeBackend::new());
     b.set_table(

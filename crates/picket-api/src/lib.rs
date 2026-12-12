@@ -56,6 +56,21 @@ pub fn release_version() -> &'static str {
     VERSION
 }
 
+/// Where tests put directories that hold Unix sockets: the temporary directory, unless it is
+/// too deep for a socket path (107 bytes on Linux) under a fresh temporary directory, with a
+/// runtime subdirectory and a temporary bind name; then `/tmp`. Only sockets go there; other
+/// test files stay in the temporary directory.
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+pub fn socket_test_base() -> std::path::PathBuf {
+    let base = std::env::temp_dir();
+    if base.as_os_str().len() <= 50 {
+        base
+    } else {
+        std::path::PathBuf::from("/tmp")
+    }
+}
+
 /// The edge port's API major version, used in paths (`/v1/...`).
 pub const API_VERSION: &str = "v1";
 
