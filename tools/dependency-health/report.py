@@ -11,6 +11,7 @@ from collections import Counter
 TOOLS = Path(__file__).resolve().parent
 APPS = ("ui", "browser-extension")
 NODE_ROOTS = (*APPS, "tools/dependency-health")
+CARGO_LOCK = "Cargo.lock"
 NPM_LOCK = "package-lock.json"
 GO = Path("tools/urlfilter-oracle/go.mod")
 
@@ -128,7 +129,7 @@ def go_requirements(data, *, direct_only=False):
 
 
 def inventory(file, data):
-    if file.endswith("Cargo.lock"):
+    if file.endswith(CARGO_LOCK):
         return {(p["name"], p["version"]): "" for p in tomllib.loads(data)["package"] if "source" in p}
     if file.endswith("go.mod"):
         return dict.fromkeys(go_requirements(data), "")
@@ -139,7 +140,7 @@ def inventory(file, data):
 def files(ref=None):
     args = ["git", "ls-tree", "-r", "--name-only", ref] if ref else ["git", "ls-files"]
     return {f for f in subprocess.check_output(args, text=True, env=public_env()).splitlines()
-            if Path(f).name in {"Cargo.lock", NPM_LOCK, "go.mod"}}
+            if Path(f).name in {CARGO_LOCK, NPM_LOCK, "go.mod"}}
 
 
 def npm_footprint(file, licences):

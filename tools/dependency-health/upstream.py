@@ -9,7 +9,7 @@ import subprocess
 import time
 import urllib.parse
 
-from report import GO, NODE_ROOTS, NPM_LOCK, files, go_requirements, npm_roots, public_env, read_json, toml
+from report import CARGO_LOCK, GO, NODE_ROOTS, NPM_LOCK, files, go_requirements, npm_roots, public_env, read_json, toml
 
 
 def download(url):
@@ -130,7 +130,7 @@ def rust_declarations(packages):
 def rust_packages(repos):
     direct = set()
     for path in files():
-        if path.endswith("Cargo.lock"):
+        if path.endswith(CARGO_LOCK):
             direct.update((name, version) for _, name, version in rust_declarations(toml(path)["package"]))
     crates = {}
     for name, locked in sorted(direct):

@@ -77,7 +77,7 @@ def base_revision():
 def usage_scope(paths):
     scopes = set()
     for path in paths:
-        if path.endswith((".rs", "Cargo.toml", "Cargo.lock")):
+        if path.endswith((".rs", "Cargo.toml", report.CARGO_LOCK)):
             scopes.add("rust")
         for root in report.APPS:
             if path.startswith(root + "/") and path.endswith((".json", ".js", ".mjs", ".ts", ".tsx", ".css")):
@@ -89,7 +89,7 @@ def usage_scope(paths):
 
 def direct(file, data):
     """Keep the declaring crate or module so moving an existing transitive is visible."""
-    if file.endswith("Cargo.lock"):
+    if file.endswith(report.CARGO_LOCK):
         packages = tomllib.loads(data)["package"]
         return dict.fromkeys(upstream.rust_declarations(packages), "")
     if file.endswith("go.mod"):
@@ -121,7 +121,7 @@ def compare_lock(result, file, data, previous):
         result.warnings.add(f"{file}: dependency tree grew by {growth} versions")
     for name in duplicates(new) - duplicates(old):
         result.warnings.add(f"{file}: multiple versions of {name}")
-    kind = {"Cargo.lock": "Cargo", "go.mod": "Go", report.NPM_LOCK: "npm"}[Path(file).name]
+    kind = {report.CARGO_LOCK: "Cargo", "go.mod": "Go", report.NPM_LOCK: "npm"}[Path(file).name]
     for key in sorted(current.keys() - prior.keys()):
         owner, name, version = key
         if (owner, name) in prior_names:
