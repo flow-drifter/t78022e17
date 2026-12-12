@@ -688,7 +688,7 @@ fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> 
     .map_err(|e| {
         if is_link_or_not_dir(&e) {
             Error::msg(format!(
-                "{} is not a directory, or has too many links",
+                "{} is not a directory, or is too many links or levels deep",
                 logical.display()
             ))
         } else {
@@ -698,7 +698,13 @@ fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> 
     // The rest is missing: created by root in the directory just checked or created, 0755
     // whatever the umask (a group-writable one would be refused on the next run).
     for name in missing {
-        held = ensure_dir(&held, sys, &name.to_string_lossy(), (0, 0), 0o755, false)?.0;
+        let Some(name) = name.to_str() else {
+            crate::bail!(
+                "{} leads to a missing directory whose name isn't UTF-8 ({name:?}); create it first",
+                logical.display()
+            );
+        };
+        held = ensure_dir(&held, sys, name, (0, 0), 0o755, false)?.0;
     }
     Ok(held)
 }

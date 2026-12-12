@@ -604,8 +604,38 @@ fn a_data_dir_behind_a_link_loop_is_refused() {
     set_data_dir(&w, "/loop-a/picket");
     let e = w.install("1.4.0", false).unwrap_err().to_string();
     assert!(
-        e.contains("/loop-a is not a directory, or has too many links"),
+        e.contains("/loop-a is not a directory, or is too many links or levels deep"),
         "{e}"
+    );
+    assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+}
+
+/// Missing parents too deep for the next run's walk are refused before any is created.
+#[test]
+fn a_data_dir_too_many_levels_deep_is_refused_before_creating_anything() {
+    let w = World::new(Platform::Unifi);
+    std::fs::create_dir_all(w.real("/srv")).unwrap();
+    set_data_dir(&w, &format!("/srv/{}var", "a/".repeat(64)));
+    let e = w.install("1.4.0", false).unwrap_err().to_string();
+    assert!(e.contains("too many links or levels deep"), "{e}");
+    assert!(!w.exists("/srv/a"));
+    assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+}
+
+/// A missing directory whose name, from a link's target, isn't UTF-8 is refused rather than
+/// created under another name.
+#[test]
+fn a_data_dir_through_a_link_to_a_non_utf8_name_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let w = World::new(Platform::Unifi);
+    std::fs::create_dir_all(w.real("/vol")).unwrap();
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(b"vol/\xff"), w.real("/state-link")).unwrap();
+    set_data_dir(&w, "/state-link/new/var");
+    let e = w.install("1.4.0", false).unwrap_err().to_string();
+    assert!(e.contains("isn't UTF-8"), "{e}");
+    assert!(
+        std::fs::read_dir(w.real("/vol")).unwrap().next().is_none(),
+        "nothing created"
     );
     assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
 }

@@ -609,7 +609,9 @@ pub fn resolve_logical_allowing_missing(root: &Root, logical: &Path) -> io::Resu
 
 /// Like [`resolve_logical_allowing_missing`], but returns the last directory opened, held open,
 /// with the names still missing below it (empty when `logical` exists), and calls `check` on
-/// every directory it opens, including those a link's target passes through.
+/// every directory it opens, including those a link's target passes through. Fails with `ELOOP`
+/// when creating the missing names would make a path deeper than [`MAX_RESOLVE_DEPTH`], which
+/// the next walk would refuse.
 pub fn resolve_dir_checked(
     root: &Root,
     logical: &Path,
@@ -617,6 +619,11 @@ pub fn resolve_dir_checked(
 ) -> io::Result<(Dir, Vec<OsString>)> {
     match resolve_dir_inner(root, logical, true, check)? {
         ResolvedDir::Open(d) => Ok((d, Vec::new())),
+        ResolvedDir::Missing(d, names)
+            if d.logical.components().count() - 1 + names.len() > MAX_RESOLVE_DEPTH =>
+        {
+            Err(io::Error::from_raw_os_error(ELOOP))
+        }
         ResolvedDir::Missing(d, names) => Ok((d, names)),
     }
 }
