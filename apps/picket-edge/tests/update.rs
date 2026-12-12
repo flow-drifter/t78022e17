@@ -598,6 +598,20 @@ async fn an_old_install_request_offered_again_installs_nothing() {
     assert!(wait_until(T, applied(NEWER)).await);
     assert_eq!(pending(&d).unwrap()["request_id"], NEWER);
     taken(&d);
+    // Import the older outcome without moving the acknowledgement backwards.
+    let delayed = d.data.join("delayed-result.json");
+    std::fs::write(
+        &delayed,
+        json!({"result_id": "a1b2c3d4e5f60718", "request_id": OLD, "version": "9.9.9", "outcome": "ok"})
+            .to_string(),
+    )
+    .unwrap();
+    picket_edge::update::import_once(&edge, &delayed).await.unwrap();
+    assert_eq!(
+        edge.state.get().update.as_ref().unwrap().result_id,
+        "a1b2c3d4e5f60718"
+    );
+    assert!(applied(NEWER)());
     // The old request again: answered, nothing downloaded or handed over.
     let id = core.set_config(&offer(OLD));
     core.changed(&id);

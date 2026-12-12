@@ -643,6 +643,9 @@ impl System for FakeSystem {
     }
 
     fn release_stream(&self, _: &crate::fsx::Dir, _: u32) -> io::Result<UnixStream> {
+        if self.st.borrow().payloads.is_empty() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let (updater, mut edge) = UnixStream::pair()?;
         let payloads = self.st.borrow().payloads.clone();
         std::thread::spawn(move || -> io::Result<()> {

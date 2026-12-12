@@ -1062,12 +1062,6 @@ expect_result() { # request id, seconds, outcome, stage
 	[ "$(field "$res" outcome)" = "$3" ] && [ "$(field "$res" stage)" = "$4" ]
 }
 
-interrupted_result() {
-	res=$(wait_result e1-interrupted 400) || return 1
-	say "result after the interruption: $res"
-	[ "$(field "$res" outcome)" = failed ]
-}
-
 back_on_previous() {
 	[ "$(readlink /opt/picket/bin/current)" = "$v" ] &&
 		wait_active 60 picket-edge-helper.service picket-edge.service &&
@@ -1152,8 +1146,8 @@ edge_update() {
 	check "interrupted: the run reaches the switch" sh -c "
 		i=0; while [ \$i -lt 120 ]; do [ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ] && exit 0; i=\$((i + 1)); sleep 1; done; exit 1"
 	check "interrupted: killed active updater holding the snapshot" kill_interrupted_updater
-	# pending.json is still there, so the path unit starts the next run, which recovers first.
-	check "interrupted: a later run recorded a failed outcome" interrupted_result
+	# The sender has exited. The next run must reuse the verified files and reach readiness again.
+	check "interrupted update retries activation without a sender" expect_result e1-interrupted 400 failed readiness
 	check "interrupted: a later run recovered from the snapshot" check_interrupted_recovery "$interrupted_cursor" "$vn"
 	check "interrupted: recovered to $v, services active" back_on_previous
 

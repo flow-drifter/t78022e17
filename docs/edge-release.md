@@ -90,6 +90,10 @@ grants access to the admin socket.
    can now run the new unit generator, save the old units and link, atomically
    switch `bin/current` and restart. Success retains the prior version in place.
    A later requested downgrade can reuse those files after verification.
+5. When restarting an interrupted update, the updater restores the previous
+   units and link if needed, then rechecks the pending manifest and every local
+   file. If all files match, a 30-second wait for the sender can expire without
+   preventing activation. An incomplete release still requires a sender.
 
 See [decision 0030](decisions/0030-release-mismatch-and-staging-failures.md)
 for failure handling and request retirement.

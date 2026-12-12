@@ -99,11 +99,23 @@ fn receive(stream: &mut UnixStream, out: &mut File, mut remaining: u64, deadline
 pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Manifest) -> io::Result<bool> {
     let existed = bin.lstat(version)?.is_some();
     // A retry after publication, or a requested rollback to the retained release.
-    let installed = existed
-        && bin
-            .subdir(version)
-            .is_ok_and(|dir| manifest.verify_files(|name| open(&dir, name)).is_ok());
-    let mut stream = sys.release_stream(bin, gid)?;
+    let installed = if let Ok(dir) = bin.subdir(version)
+        && manifest.verify_files(|name| open(&dir, name)).is_ok()
+    {
+        dir.sync()?;
+        bin.remove(INCOMING)?;
+        bin.sync()?;
+        true
+    } else {
+        false
+    };
+    // After an acknowledged handoff the edge has no reason to reconnect.
+    // Only a fully verified local release can finish without a sender.
+    let mut stream = match sys.release_stream(bin, gid) {
+        Ok(stream) => stream,
+        Err(e) if installed && e.kind() == io::ErrorKind::TimedOut => return Ok(false),
+        Err(e) => return Err(e),
+    };
     stream.set_write_timeout(Some(STALL))?;
     stream.write_all(manifest.id().as_bytes())?;
     if !installed {
@@ -112,10 +124,8 @@ pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Ma
             bin.remove(version)?;
         }
         bin.rename(INCOMING, version)?;
-    } else {
-        bin.remove(INCOMING)?;
+        bin.sync()?;
     }
-    bin.sync()?;
     stream.write_all(&[u8::MAX])?;
     Ok(!existed)
 }

@@ -1154,6 +1154,7 @@ mod interrupted {
         w.update_crashing("switched", 1);
         assert_eq!(w.current().as_deref(), Some("1.5.0"));
         w.sys.clear_calls();
+        w.sys.st.borrow_mut().payloads.clear();
         w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
         failed(&w, stage::READINESS);
         assert_eq!(w.current().as_deref(), Some("1.4.0"));
@@ -1164,13 +1165,17 @@ mod interrupted {
     fn cut_off_while_writing_the_snapshot() {
         let w = installed();
         w.release("1.5.0", None);
-        w.pending("1.5.0", None, false);
+        w.pending("1.5.0", Some("req"), false);
         w.update_crashing("snapshot-before-rename", 1);
         assert!(w.exists("/data/picket/bin/.units-prev.tmp"));
         assert!(!w.snapshot_exists());
         w.sys.clear_calls();
+        // The edge has retired the request and will not start another transfer.
+        w.sys.st.borrow_mut().payloads.clear();
         let r = result(w.update());
         assert_eq!(r.outcome, Outcome::Ok);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
         assert!(!w.exists("/data/picket/bin/.units-prev.tmp"));
         let calls = w.sys.calls();
         let units = calls.iter().position(|c| c.starts_with("units 1.5.0")).unwrap();
@@ -1178,6 +1183,20 @@ mod interrupted {
             mutating(&calls[..units]).is_empty(),
             "nothing to roll back: {calls:?}"
         );
+    }
+
+    #[test]
+    fn interrupted_handoff_rechecks_local_files_before_running_units() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        w.update_crashing("snapshot-before-rename", 1);
+        w.sys.clear_calls();
+        w.sys.st.borrow_mut().payloads.clear();
+        std::fs::remove_file(w.real("/data/picket/bin/1.5.0/picket-edge-helper")).unwrap();
+        failed(&w, stage::STAGE);
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
     }
 
     #[test]

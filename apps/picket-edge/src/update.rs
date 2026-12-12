@@ -16,7 +16,7 @@ use picket_api::update::{UpdateResult, compare_versions, is_release_version, ret
 use crate::edge::Edge;
 use crate::fsutil;
 use crate::logs::{Delivery, DropReason, event_record, fields};
-use crate::state::StateStore;
+use crate::state::{State, StateStore};
 
 const MAX_RESULT: u64 = 64 << 10;
 
@@ -152,6 +152,14 @@ fn blocks_reinstall(r: &UpdateResult) -> bool {
         && is_release_version(&r.version)
 }
 
+// A result can arrive after convergence has acknowledged a later request.
+// Only a new offer from core can promote a historical id again.
+fn acknowledge_result(state: &mut State, id: String) {
+    if !state.installs_seen.contains(&id) {
+        state.set_install(id);
+    }
+}
+
 /// A pending file starts a transfer. Only a terminal result can acknowledge a
 /// request whose durable handoff the previous process did not record.
 pub fn record_startup_install_id(state: &StateStore, result_path: Option<&Path>) -> Result<()> {
@@ -162,7 +170,7 @@ pub fn record_startup_install_id(state: &StateStore, result_path: Option<&Path>)
         .filter(|r| !retryable(r.stage.as_deref()))
         .and_then(|r| r.request_id)
     {
-        state.update(|s| s.set_install(id))?;
+        state.update(|s| acknowledge_result(s, id))?;
     }
     Ok(())
 }
@@ -241,7 +249,7 @@ pub async fn import_once(edge: &Arc<Edge>, result_path: &Path) -> Result<Option<
             .update_async(move |s| {
                 s.update = Some(outcome);
                 if let Some(id) = applied {
-                    s.set_install(id);
+                    acknowledge_result(s, id);
                 }
                 if let Some(v) = block {
                     s.rollback_from = Some(v);
@@ -419,6 +427,17 @@ mod tests {
                 );
             }
         }
+        record_startup_install_id(&state, Some(&result)).unwrap();
+        assert_eq!(
+            state.get().applied.install_now.as_deref(),
+            Some("2222222222222222")
+        );
+        // A delayed result for the first request cannot displace the second.
+        std::fs::write(
+            &result,
+            r#"{"result_id":"r1","request_id":"1111111111111111","outcome":"ok","version":"1.1.0"}"#,
+        )
+        .unwrap();
         record_startup_install_id(&state, Some(&result)).unwrap();
         assert_eq!(
             state.get().applied.install_now.as_deref(),
