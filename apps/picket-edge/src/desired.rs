@@ -1,5 +1,5 @@
 //! What core asks the edge to run (decision record 0131): the config (its policy) and the
-//! targets the manifest names beside it, the bundle and verdict-set heads and the release offer.
+//! targets the manifest names beside it, the bundle and verdict-set heads.
 //! They come from separate objects (`configs/<fp>/<id>.json`, the manifest) and change apart; the
 //! activators take them together. Derefs to the config.
 
@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use picket_api::edge_config::{EdgeConfig, ReleaseOffer};
+use picket_api::edge_config::EdgeConfig;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Desired {
@@ -17,7 +17,6 @@ pub struct Desired {
     pub bundles: BTreeMap<String, String>,
     /// Lookup provider id → verdict-set head id.
     pub verdict_sets: BTreeMap<String, String>,
-    pub release: Option<ReleaseOffer>,
 }
 
 impl Desired {

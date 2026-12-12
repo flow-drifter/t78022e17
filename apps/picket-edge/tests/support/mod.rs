@@ -344,6 +344,16 @@ impl MockCore {
         id
     }
 
+    pub fn update_only(&self, offer: serde_json::Value, request: serde_json::Value) -> String {
+        let body = picket_api::ids::canonical_json(&serde_json::json!({
+            "config": null, "release": offer, "requests": {"install_now":request}
+        }));
+        let id = picket_api::ids::object_id(&body);
+        self.with(|s| s.config = Some(body));
+        self.changed(&id);
+        id
+    }
+
     /// The id of the config the last [`Self::set_config`] named (`versions.config`,
     /// `have.config`).
     pub fn config_id(&self) -> String {
@@ -438,6 +448,21 @@ fn resp(status: u16, body: impl Into<Bytes>) -> Response<Body> {
     Response::builder()
         .status(status)
         .body(Full::new(body.into()))
+        .unwrap()
+}
+
+fn manifest_response(cfg: Vec<u8>, inm: Option<&str>) -> Response<Body> {
+    let id = picket_api::ids::object_id(&cfg);
+    let unchanged = inm == Some(&id);
+    Response::builder()
+        .status(if unchanged { 304 } else { 200 })
+        .header(header::ETAG, format!("\"{id}\""))
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(
+            picket_api::session::RELEASE_RECEIPT,
+            if unchanged { 42 } else { 41 },
+        )
+        .body(Full::new(if unchanged { Bytes::new() } else { Bytes::from(cfg) }))
         .unwrap()
 }
 
@@ -554,16 +579,7 @@ async fn handle(
                 let Some(cfg) = config else {
                     return Ok(resp(404, ""));
                 };
-                let id = picket_api::ids::object_id(&cfg);
-                if inm.as_deref() == Some(id.as_str()) {
-                    return Ok(resp(304, ""));
-                }
-                return Ok(Response::builder()
-                    .status(200)
-                    .header(header::ETAG, format!("\"{id}\""))
-                    .header(header::CACHE_CONTROL, "no-store")
-                    .body(Full::new(Bytes::from(cfg)))
-                    .unwrap());
+                return Ok(manifest_response(cfg, inm.as_deref()));
             }
             if let Some(steps) = steps {
                 let (reply, permit) = oneshot::channel();
@@ -583,16 +599,7 @@ async fn handle(
             let Some(cfg) = s.config.clone() else {
                 return Ok(resp(404, ""));
             };
-            let id = picket_api::ids::object_id(&cfg);
-            if inm.as_deref() == Some(id.as_str()) {
-                return Ok(resp(304, ""));
-            }
-            return Ok(Response::builder()
-                .status(200)
-                .header(header::ETAG, format!("\"{id}\""))
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(Full::new(Bytes::from(cfg)))
-                .unwrap());
+            return Ok(manifest_response(cfg, inm.as_deref()));
         }
         let (body, delay) = {
             let mut s = st.lock().unwrap();

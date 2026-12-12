@@ -1,8 +1,8 @@
-//! `bundles/active.json` (edge.md §2, edge-unifi.md §1 "Bundles"): the active and previous head of
+//! `bundles/active.json` stores the active and previous head of
 //! each bundle and verdict set, whether the active one is complete, the head each active part
-//! came from (the `versions` entry), and the config object the edge runs with its `bundles`,
-//! `verdict_sets` and `release` maps. It sits next to the bundle files and is rewritten (tmp →
-//! fsync → rename) at every activation step; while files are in memory only, nothing is written.
+//! came from (the `versions` entry), and the config object the edge runs with its `bundles` and
+//! `verdict_sets` maps. It sits next to the bundle files and is rewritten (tmp →
+//! fsync → rename) at every activation step. While files are in memory only, nothing is written.
 //!
 //! The record also keeps the runtime maps of the last few stored configs (`configs`): the stored
 //! config files leave those fields out (edge.md §2), so a start from disk takes them from here.
@@ -45,7 +45,6 @@ pub struct Record {
     pub object: Option<String>,
     pub bundles: BTreeMap<String, String>,
     pub verdict_sets: BTreeMap<String, String>,
-    pub release: Option<serde_json::Value>,
     /// The runtime maps of the configs the edge stores, newest first.
     pub configs: Vec<ConfigMaps>,
     pub heads: BTreeMap<String, BundleRecord>,

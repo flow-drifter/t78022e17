@@ -2078,10 +2078,11 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .as_ref()
             .map(|p| p.missing_secrets.clone())
             .unwrap_or_default(),
-        release: published
-            .as_ref()
-            .and_then(|p| p.manifest.release.as_ref())
-            .and_then(|r| serde_json::to_value(r).ok()),
+        release: match &decision.update {
+            Some(u) => u.release.as_ref(),
+            None => published.as_ref().and_then(|p| p.manifest.release.as_ref()),
+        }
+        .and_then(|r| serde_json::to_value(r).ok()),
         release_state: release_state(
             live.hello.as_ref(),
             // The release for this edge's architecture, as the offer would name it.

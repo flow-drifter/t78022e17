@@ -60,9 +60,9 @@ left pending.
   providers run on core, so the edge has no cache of them to flush.
 - Core renders `flush_lookups` only for providers the config runs. A flush whose provider was
   detached or deleted is **retired** (`provider_not_on_edge`).
-- An `install_now` is retired (`release_not_offered`) when core offers no release, or offers
-  another one. It is not retired while only the edge's architecture is unknown, because the offer
-  comes back with its hello.
+- Core retires an `install_now` (`release_not_offered`) when registration settles without
+  a release for this edge or offers a different one. The request stays pending while core
+  retries a storage failure or waits for the edge to report its architecture.
 - Retirement is matched by request id. A request made after the render read its state stays as
   it is.
 - `RequestView.state` is `pending`, `applied` or `retired`, and `retired_reason` says why. A new
@@ -70,19 +70,36 @@ left pending.
 
 ## Holds
 
-A config held by the edge's budgets keeps its policy and its bundle and verdict-set targets.
-That is a bundle new to the edge that doesn't fit (bundles.md §2), or verdict directories larger
-than the bundle budget (#153). It does **not** hold the release offer, the secrets or the
-requests. A held edge still receives rotations and flushes, and across a core
-upgrade it is offered core's release. A release that a manifest core may still serve offers is
-kept as before: the edge may be acting on it. Its 72 hours start once none offers it.
+An edge over its memory budget keeps its published policy and its bundle and verdict-set
+targets. Core can still publish rotations, flushes, releases and install requests alongside
+that policy.
 
-The other two holds of decision record 0130 keep the whole manifest. These are a lookup module
-the edge doesn't report (`missing_module`) and an object past the edge's bounds (`too_large`).
-Here core can't make a manifest to send, so the edge keeps the one it has, with its requests
-and envelope. A budget hold's message says that secrets and requests still go out. An edge that
-core serves nothing yet has no manifest to keep. While a budget hold applies to it, such as a
-bundle held since a restore that doesn't fit, its first manifest waits, as in #153.
+A missing lookup module, an oversized object or a sealing failure can block a new policy.
+If the edge supports the previous policy's modules and the manifest still fits, core pairs
+that policy and its sealed envelope with the current release and install request. An edge
+that lost its local copy can fetch the policy again by id.
+
+When the previous policy cannot be served, or a first policy is held back, core can send
+a release-only response at the same authenticated URL. It contains
+`config: null`, `release` (null withdraws an offer) and `requests.install_now`. It has its
+own content ETag and uses the same change notifications. Core rebuilds it at startup from
+the registered release, edge report and persisted requests.
+
+The edge handles the offer before policy activation. Automatic updates, explicit requests
+and the local CLI use that same offer. A release-only response leaves DNS and secrets alone.
+The edge still retries saving its running policy and undoing any partial activation.
+An edge awaiting its first policy stays unconfigured. The next full manifest resumes normal
+convergence, even if its policy was published before the hold.
+
+Core keeps one pin per edge and offered release version, independent of the 64-serve
+policy window. Reissuing an install request only refreshes that version's pin.
+Each manifest response, including a 304, carries a `Picket-Release-Receipt` header.
+After verifying the response, the edge echoes the receipt in `have.release_receipt`.
+Core uses the receipt to retire earlier release pins for that edge. A withdrawal has
+its own receipt. Identical bytes offered again after a different response have the
+same ETag but a new receipt, so a delayed acknowledgement cannot retire the intervening
+version. A release-only fetch leaves policy pins intact. The 72-hour retention period
+begins once neither registration nor any edge pin keeps the version.
 
 ## With decision record 0130
 
@@ -96,7 +113,7 @@ its rules apply as follows:
   (`picket_api::envelope::MAX_ENVELOPE`, 1 MiB) and checks the manifest again, now that it names
   the envelope. Large secret values were 0130's other example of what validation can't see.
   Each value is at most 16 KiB, but 256 of them would not fit. Either check failing holds the
-  edge as `too_large`, on the manifest it has.
+  edge as `too_large`, on its previous policy.
 - **Validation's room.** Full validation renders each edge from the model alone. A change
   checks only the new model's affected edges first; valid saves never render the old model.
   If an object fails its bounds check, only that object's old counterpart is checked: a save
@@ -177,7 +194,7 @@ config itself carries references, never values.
   secret that is deleted is gone, also for a held edge.
 - A seal that fails is that edge's alone. More than 256 secrets, or an envelope over 1 MiB,
   holds it as `too_large`. A key that core can't encrypt to holds it as `cannot_seal`. Either
-  way the edge keeps the manifest it has, and every other edge is rendered as usual. Validation
+  way the edge keeps its policy and envelope, and every other edge is rendered as usual. Validation
   refuses a configuration whose providers make an edge reference more than 256 secrets
   (`too_many_secrets`).
 - It seals **nothing** while the edge hasn't reported a key (`waiting_for_key`). It never falls
@@ -213,7 +230,7 @@ now. It is sent only after they took it. Core reads that envelope's revisions fr
 - `applied`: core serves, and the edge reports, an envelope with the revision the secret's
   source holds now (its listing, not the revision the last render read).
 - `pending`: the edge doesn't use the revision the source holds now. Core sends it, will soon,
-  or holds it back while the edge keeps its manifest (`missing_module`, `too_large`,
+  or holds it back while the edge keeps its envelope (`missing_module`, `too_large`,
   `cannot_seal`). This is the state whatever core has already sent. An operator revokes the old credential only once every
   edge shows `applied`.
 - `waiting_for_key`, `source_unavailable` or `no_value`.

@@ -84,7 +84,6 @@ fn segment_ok(s: &str) -> bool {
 
 /// Why a key resolves to nothing servable.
 enum Miss {
-    Incompatible,
     Forbidden,
     NotFound,
     Internal,
@@ -160,50 +159,42 @@ async fn blob_object(
     })
 }
 
-async fn resolve(state: &SharedState, peer: &EdgePeer, key: &str) -> Result<Object, Miss> {
+/// Check ownership before looking up an object, even when it doesn't exist.
+fn require_owner(peer: &EdgePeer, path: &str) -> Result<(), Miss> {
+    let hash = picket_api::ids::parse_fingerprint(&peer.fingerprint).ok_or(Miss::Forbidden)?;
+    if picket_api::ids::fingerprint_path(&hash) != path {
+        return Err(Miss::Forbidden);
+    }
+    Ok(())
+}
+
+async fn resolve(
+    state: &SharedState,
+    peer: &EdgePeer,
+    key: &str,
+    headers: &mut HeaderMap,
+) -> Result<Object, Miss> {
     let parts: Vec<&str> = key.split('/').collect();
     match parts.as_slice() {
         ["configs", file] => {
-            // Only the edge's own config, existing or not (api.md §2).
-            let own = picket_api::ids::parse_fingerprint(&peer.fingerprint)
-                .map(|h| format!("{}.json", picket_api::ids::fingerprint_path(&h)));
-            if own.as_deref() != Some(*file) {
-                return Err(Miss::Forbidden);
-            }
-            let p = state
+            require_owner(peer, file.strip_suffix(".json").ok_or(Miss::Forbidden)?)?;
+            let (bytes, etag, last_modified, receipt) = state
                 .edges
                 .publisher
-                .current_or_render(state, &peer.edge_id)
-                .await
-                .map_err(|err| match err {
-                    crate::error::CoreError::Conflict(reason) => {
-                        tracing::warn!(edge = peer.edge_id, %reason, "edge cannot receive its published configuration");
-                        Miss::Incompatible
-                    }
-                    _ => Miss::Internal
-                })?;
-            // Pin what it names before the bytes go out (storage.md §4).
-            state
-                .edges
-                .publisher
-                .pin_served(state, &p)
+                .delivery(state, &peer.edge_id)
                 .await
                 .map_err(|_| Miss::Internal)?;
+            headers.insert(picket_api::session::RELEASE_RECEIPT, HeaderValue::from(receipt));
             Ok(Object {
-                source: Source::Memory(p.bytes.clone()),
-                etag: p.id.clone(),
-                last_modified: Some(p.published_at.clone()),
+                source: Source::Memory(bytes),
+                etag,
+                last_modified,
                 cache_control: "no-store",
                 content_type: "application/json",
             })
         }
         ["configs", fp, file] | ["secrets", fp, file] => {
-            // Only the edge's own, existing or not (api.md §2; decision record 0131).
-            let own = picket_api::ids::parse_fingerprint(&peer.fingerprint)
-                .map(|h| picket_api::ids::fingerprint_path(&h));
-            if own.as_deref() != Some(*fp) {
-                return Err(Miss::Forbidden);
-            }
+            require_owner(peer, fp)?;
             let Some(id) = file
                 .strip_suffix(".json")
                 .filter(|i| picket_api::ids::is_object_id(i))
@@ -386,16 +377,15 @@ pub async fn handle(
     if key.len() > 512 {
         return bare(StatusCode::NOT_FOUND);
     }
-    let obj = match resolve(&state, &peer, &key).await {
+    let mut base = HeaderMap::new();
+    let obj = match resolve(&state, &peer, &key, &mut base).await {
         Ok(o) => o,
-        Err(Miss::Incompatible) => return bare(StatusCode::CONFLICT),
         Err(Miss::Forbidden) => return bare(StatusCode::FORBIDDEN),
         Err(Miss::NotFound) => return bare(StatusCode::NOT_FOUND),
         Err(Miss::Internal) => return bare(StatusCode::INTERNAL_SERVER_ERROR),
     };
     let len = obj.len();
     let etag = format!("\"{}\"", obj.etag);
-    let mut base = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&etag) {
         base.insert(header::ETAG, v);
     }

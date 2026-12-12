@@ -206,6 +206,14 @@ impl FakeEdge {
 
     /// Fetches the edge's manifest (`configs/<fp>.json`): (status, ETag, parsed body).
     pub async fn manifest(&self, if_none_match: Option<&str>) -> (u16, Option<String>, Value) {
+        let (status, etag, body, _) = self.manifest_with_receipt(if_none_match).await;
+        (status, etag, body)
+    }
+
+    pub async fn manifest_with_receipt(
+        &self,
+        if_none_match: Option<&str>,
+    ) -> (u16, Option<String>, Value, Option<i64>) {
         let mut req = self.http.get(self.url(&self.config_path()));
         if let Some(e) = if_none_match {
             req = req.header("If-None-Match", format!("\"{e}\""));
@@ -217,9 +225,13 @@ impl FakeEdge {
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim_matches('"').to_string());
+        let receipt = r
+            .headers()
+            .get(picket_api::session::RELEASE_RECEIPT)
+            .map(|v| v.to_str().unwrap().parse().unwrap());
         let body = r.bytes().await.unwrap();
         let v = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        (status, etag, v)
+        (status, etag, v, receipt)
     }
 
     /// `POST /v1/logs` with the lines gzip-compressed, resent while core answers `503`, as the

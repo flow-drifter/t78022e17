@@ -149,6 +149,9 @@ pub struct Interface {
     pub addresses: Vec<String>,
 }
 
+/// The receipt sent with a manifest, also on a conditional GET that returns 304.
+pub const RELEASE_RECEIPT: &str = "picket-release-receipt";
+
 /// What the edge keeps on disk, active first then previous, plus what it is fetching.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -161,6 +164,9 @@ pub struct Have {
     pub in_progress: InProgress,
     /// ETag of the newest config object the edge has fetched.
     pub fetched: Option<String>,
+    /// Receipt for the latest verified offer or withdrawal. The same bytes
+    /// can be offered again after the edge was given a different release.
+    pub release_receipt: Option<i64>,
     /// How far the edge is with the newest config object (#119); `None` from a release that
     /// doesn't report it.
     #[serde(skip_serializing_if = "Option::is_none")]

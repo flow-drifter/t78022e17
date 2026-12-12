@@ -11705,6 +11705,41 @@ async fn a_revert_that_cant_undo_batches_together_undoes_them_one_at_a_time() {
     h.case.r.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_only_finishes_the_revert_without_retrying_the_failed_policy() {
+    let knob = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let h = Headroom::start(2, &knob, None, Duration::from_secs(1)).await;
+    let core = &h.case.core;
+    let edge = &h.case.r.edge;
+    let original = edge.active().object_id.clone().unwrap();
+    let first = h.changed()[0].shard;
+    let base = &h.o.head.shard(first).unwrap().base;
+    let m = picket_bundle::head::Manifest::from_bytes(&h.o.blobs[base]).unwrap();
+    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    assert!(remove_named(&h.case._d.data, std::slice::from_ref(&file)) > 0);
+    core.with(|s| s.unavailable.insert(format!("blobs/{file}")));
+    let (target, _) = h.offer();
+    assert!(wait_until(T, || edge.bundles.counts().reverts.failed > 0).await);
+    let attempts = edge.bundles.counts().reverts.failed;
+    let notice = core.update_only(
+        json!({"auto_update":false,"version":"9.9.9","blake3":"a".repeat(64)}),
+        Value::Null,
+    );
+    assert!(
+        wait_until(T, || edge.convergence.load().fetched.as_ref() == Some(&notice)
+            && edge.bundles.counts().reverts.failed > attempts)
+        .await
+    );
+    // Both revisions are available now. Only the original can run.
+    core.with(|s| s.unavailable.clear());
+    assert!(wait_until(T, || !events(core, "activation_reverted").is_empty()).await);
+    assert_eq!(edge.active().object_id.as_ref(), Some(&original));
+    assert_eq!(edge.convergence.load().fetched.as_ref(), Some(&notice));
+    assert!(edge.active().attempt_id.is_none());
+    h.assert_o(&target, "back to the running policy");
+    h.case.r.shutdown().await;
+}
+
 /// Core going back to O itself while a revert is pending is that revert (#153 §3.7): the
 /// revert stops at the first batch (O's file for the shard it replaces gone from the store and
 /// core), a leftover. Core serves the file again and goes back to O, its own manifest, so the

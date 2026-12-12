@@ -498,7 +498,7 @@ impl UpdateHandoff for ReleaseHandoff {
 
 /// `picket-edge update`: what is offered, and with `install`, hand it over now.
 pub async fn update_command(edge: &Arc<Edge>, install: bool) -> Result<serde_json::Value> {
-    let offer = edge.active().config.as_ref().and_then(|c| c.release.clone());
+    let offer = edge.convergence.load().release.clone();
     let state = edge.state.get();
     let mut v = serde_json::json!({
         "running": picket_api::release_version(),

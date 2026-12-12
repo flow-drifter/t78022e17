@@ -662,6 +662,30 @@ pub fn keep(
     finish(edge, config, targets, state)
 }
 
+/// The offer and request follow the same rules even when the policy cannot be published.
+pub(super) fn release_channel(
+    edge: &EdgeDef,
+    state: &EdgeState,
+) -> (Option<ReleaseOffer>, Option<InstallNow>, Option<Retire>) {
+    let (release, install_now) = release_offer(edge, state);
+    // The architecture can be unknown just after a restart. Keep a matching
+    // request until the edge reports which binary it needs.
+    let obsolete = if let Some(req) = &state.requests.install_now
+        && install_now.is_none()
+        && (state.running.arch.is_some() || state.release.as_ref().is_none_or(|r| r.version != req.version))
+    {
+        Some(Retire {
+            kind: super::requests::kind::INSTALL_NOW,
+            provider: String::new(),
+            request_id: req.id.clone(),
+            reason: retired::RELEASE_NOT_OFFERED,
+        })
+    } else {
+        None
+    };
+    (release, install_now, obsolete)
+}
+
 /// The manifest for `cfg` and `targets`: the secrets `cfg` references, the release offer and
 /// the requests that apply to `cfg`, with those that stopped applying retired.
 fn finish(
@@ -710,27 +734,8 @@ fn finish(
             });
         }
     }
-    let (release, install_now) = release_offer(edge, state);
-    // An install request for a release core no longer offers (core was updated since, or offers
-    // none) can't be applied: retired. Not while only the edge's architecture is unknown (it
-    // hasn't said hello since core started): the offer comes back with it.
-    let not_offered = |req: &InstallRequest| match (state.release.as_ref(), &release) {
-        (None, _) => true,
-        (Some(rel), _) if rel.version != req.version => true,
-        (Some(_), Some(offer)) => req.blake3 != offer.blake3,
-        (Some(_), None) => false,
-    };
-    if let Some(req) = &state.requests.install_now
-        && install_now.is_none()
-        && not_offered(req)
-    {
-        retire.push(Retire {
-            kind: super::requests::kind::INSTALL_NOW,
-            provider: String::new(),
-            request_id: req.id.clone(),
-            reason: retired::RELEASE_NOT_OFFERED,
-        });
-    }
+    let (release, install_now, obsolete) = release_channel(edge, state);
+    retire.extend(obsolete);
 
     let value = serde_json::to_value(&cfg).map_err(|e| RenderError::Serialize(e.to_string()))?;
     let config_bytes = picket_api::ids::canonical_json(&value);
@@ -1741,6 +1746,8 @@ mod tests {
             "{:?}",
             r.retire
         );
+        s.running.arch = Some("unoffered".into());
+        assert_eq!(render(&m, "e-01", &s).unwrap().retire.len(), 1);
         s.running.arch = arch;
         s.requests.install_now = None;
         // Flushes and the revoke list.

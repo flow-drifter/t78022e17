@@ -107,13 +107,11 @@ pub fn json_error(e: &serde_json::Error) -> String {
     out
 }
 
-/// The targets a manifest names beside its config: bundle and verdict-set heads, the release
-/// offer (with the `install_now` request joined to it when the request names that release).
+/// The bundle and verdict-set heads the edge activates with its configuration.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Targets {
     pub bundles: BTreeMap<String, String>,
     pub verdict_sets: BTreeMap<String, String>,
-    pub release: Option<ReleaseOffer>,
 }
 
 /// A verified manifest, and the config it names once at hand.
@@ -160,17 +158,43 @@ fn verify(bytes: &[u8], id: Option<&str>, etag: Option<&str>, what: &str) -> Res
     Ok(got)
 }
 
-impl Fetched {
-    /// Verifies and reads a manifest's bytes. `etag` is core's `ETag`, if any. The config it
-    /// names is fetched apart ([`Fetched::with_config`]).
-    pub fn from_bytes(bytes: &[u8], etag: Option<&str>) -> Result<Self> {
-        use serde::Deserialize;
+enum Delivery {
+    Policy(Box<Fetched>),
+    UpdateOnly {
+        id: String,
+        release: Option<ReleaseOffer>,
+    },
+}
+
+impl Delivery {
+    fn parse(bytes: &[u8], etag: Option<&str>) -> Result<Self> {
         let id = verify(bytes, None, etag, "manifest")?;
         let value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|e| anyhow!("manifest isn't JSON: {}", json_error(&e)))?;
         if !value.is_object() {
             return Err(anyhow!("manifest isn't a JSON object"));
         }
+        if value.get("config").is_some_and(serde_json::Value::is_null) && value.get("release").is_some() {
+            return Ok(Self::UpdateOnly {
+                id,
+                release: requests_of(&value).release,
+            });
+        }
+        Ok(Self::Policy(Box::new(Fetched::policy(id, &value)?)))
+    }
+}
+
+impl Fetched {
+    /// Reads a policy manifest. Release-only responses never enter activation.
+    pub fn from_bytes(bytes: &[u8], etag: Option<&str>) -> Result<Self> {
+        match Delivery::parse(bytes, etag)? {
+            Delivery::Policy(policy) => Ok(*policy),
+            Delivery::UpdateOnly { .. } => Err(anyhow!("manifest names no config")),
+        }
+    }
+
+    fn policy(id: String, value: &serde_json::Value) -> Result<Self> {
+        use serde::Deserialize;
         let hash = value
             .get("config")
             .and_then(serde_json::Value::as_str)
@@ -189,8 +213,8 @@ impl Fetched {
                     }
                 }),
         };
-        let requests = requests_of(&value);
-        let targets = targets_of(&value, &requests);
+        let requests = requests_of(value);
+        let targets = targets_of(value);
         Ok(Self {
             id,
             requests: Arc::new(requests),
@@ -235,7 +259,6 @@ impl Fetched {
             policy: policy?,
             bundles: t.bundles,
             verdict_sets: t.verdict_sets,
-            release: t.release,
         };
         validate(&d)?;
         Ok(effective(d))
@@ -251,8 +274,8 @@ fn json_error_of(e: &serde_json::Error) -> String {
     }
 }
 
-/// The targets a manifest names; `install_now` is joined to the offer it names.
-fn targets_of(v: &serde_json::Value, req: &Requests) -> std::result::Result<Targets, String> {
+/// The targets a policy manifest names.
+fn targets_of(v: &serde_json::Value) -> std::result::Result<Targets, String> {
     use serde::Deserialize;
     let map = |k: &str| -> std::result::Result<BTreeMap<String, String>, String> {
         match v.get(k) {
@@ -262,17 +285,9 @@ fn targets_of(v: &serde_json::Value, req: &Requests) -> std::result::Result<Targ
             }
         }
     };
-    let mut release = match v.get("release") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(r) => Some(ReleaseOffer::deserialize(r).map_err(|e| format!("release: {}", json_error_of(&e)))?),
-    };
-    if let Some(offer) = release.as_mut() {
-        offer.install_now = req.release.as_ref().and_then(|r| r.install_now.clone());
-    }
     Ok(Targets {
         bundles: map("bundles")?,
         verdict_sets: map("verdict_sets")?,
-        release,
     })
 }
 
@@ -433,6 +448,9 @@ pub fn store_config_file(layout: &DataLayout, hash: &str, canonical: &[u8]) -> R
     if let Ok(b) = fsutil::read_nofollow_bounded(&path, MAX_CONFIG)
         && picket_api::ids::object_id(&b) == hash
     {
+        // A previous write may have renamed this file but failed to sync
+        // its directory. Finish that step before recording it in state.json.
+        fsutil::fsync_dir(&dir)?;
         return Ok(());
     }
     fsutil::atomic_write(&path, canonical, WriteOpts::mode(0o600))?;
@@ -519,14 +537,14 @@ pub fn load_stored(layout: &DataLayout, state: &State) -> Vec<(StoredConfig, Arc
     out
 }
 
-/// Records `hash` (stored from `object`) as the newest config, keeping the last 3.
-fn push_config(s: &mut State, hash: &str, object: &str) {
+/// Records the config id as the newest stored version, keeping the last 3.
+fn push_config(s: &mut State, hash: &str) {
     s.configs.retain(|c| c.hash != hash);
     s.configs.insert(
         0,
         StoredConfig {
             hash: hash.to_owned(),
-            object: object.to_owned(),
+            object: hash.to_owned(),
         },
     );
     s.configs.truncate(KEEP_CONFIGS);
@@ -722,6 +740,8 @@ pub struct Convergence {
     client: Arc<CoreClient>,
     timings: Timings,
     latest: Option<Fetched>,
+    /// The active config's exact bytes until both its file and state entry are durable.
+    pending_write: Option<(String, Arc<Vec<u8>>)>,
     /// The object whose contents fully run.
     converged: Option<String>,
     /// An object that can't be built: not retried until core sends another.
@@ -756,6 +776,9 @@ impl Convergence {
             ..Default::default()
         };
         let mut st = ConvergenceStatus::clone(&edge.convergence.load());
+        st.fetched = None;
+        st.release_receipt = None;
+        st.release = None;
         st.activation = Some(status.clone());
         edge.convergence.store(Arc::new(st));
         Self {
@@ -763,6 +786,7 @@ impl Convergence {
             client,
             timings,
             latest: None,
+            pending_write: None,
             converged: None,
             failed: None,
             last_failure: None,
@@ -874,6 +898,16 @@ impl Convergence {
                 }
             }
         }
+        self.ensure_persisted().await;
+        if self.latest.is_none() && self.retry_at.is_none_or(|t| Instant::now() >= t) {
+            self.resume_revert().await;
+        }
+        let current = self.edge.convergence.load_full();
+        if let Some(offer) = current.release.as_ref()
+            && let Err(e) = self.apply_release(offer).await
+        {
+            tracing::warn!("applying release offer: {}", crate::diag::cap_chain(&e));
+        }
         let Some(f) = self.latest.clone() else { return };
         // Requests and secrets first, each on its own: neither waits on the config (#154).
         if let Err(e) = self.apply_requests(&f).await {
@@ -902,6 +936,25 @@ impl Convergence {
                 crate::oom::end(&self.edge, key, done).await;
             }
         }
+    }
+
+    /// A release-only response withdraws the failed target. Finish undoing
+    /// any partial publication without activating that target again.
+    async fn resume_revert(&mut self) {
+        self.retry_at = None;
+        if !self.edge.bundles.has_pending_revert() {
+            return;
+        }
+        if !self.edge.bundles.resume_revert(&self.edge).await {
+            self.retry_at = Some(Instant::now() + self.next_backoff());
+            return;
+        }
+        self.backoff = self.timings.retry_min;
+        self.status.failure = None;
+        self.status.steps = None;
+        let active = self.edge.active().object_id.clone();
+        self.set_state(active.as_deref(), ActivationState::Applied);
+        self.publish_status();
     }
 
     /// The config at hand (fetched when it isn't), then [`Self::converge`]. True when the
@@ -1111,8 +1164,12 @@ impl Convergence {
 
     async fn fetch(&mut self) -> std::result::Result<(), ClientError> {
         let key = keys::config(&self.edge.identity.fp_path());
-        let inm = self.latest.as_ref().map(|f| f.id.clone());
-        let reply = match self.client.get_object(&key, inm.as_deref(), MAX_CONFIG).await {
+        let inm = self.edge.convergence.load().fetched.clone();
+        let (reply, receipt) = match self
+            .client
+            .get_with_receipt(&key, inm.as_deref(), MAX_CONFIG)
+            .await
+        {
             Ok(r) => r,
             Err(ClientError::Forbidden) => {
                 if !self.forbidden_logged {
@@ -1149,8 +1206,20 @@ impl Convergence {
                 }
             }
             ObjectReply::NotModified => {}
-            ObjectReply::Body { bytes, etag } => match Fetched::from_bytes(&bytes, etag.as_deref()) {
-                Ok(mut f) => {
+            ObjectReply::Body { bytes, etag } => match Delivery::parse(&bytes, etag.as_deref()) {
+                Ok(Delivery::UpdateOnly { id, release }) => {
+                    // No policy was offered. Leave the active state, secrets and
+                    // acknowledgements alone. Do not retry the superseded manifest.
+                    self.latest = None;
+                    self.retry_at = None;
+                    self.rejected = false;
+                    st.fetched = Some(id);
+                    st.release = release;
+                    st.in_progress = None;
+                }
+                Ok(Delivery::Policy(policy)) => {
+                    let mut f = *policy;
+                    st.release = f.requests.release.clone();
                     // The same config as the last manifest: only targets, requests or secrets
                     // changed, and nothing more is fetched for it.
                     if let Some(l) = self.latest.as_ref() {
@@ -1180,6 +1249,7 @@ impl Convergence {
                 }
             },
         }
+        st.release_receipt = receipt;
         self.edge.convergence.store(Arc::new(st));
         Ok(())
     }
@@ -1243,33 +1313,43 @@ impl Convergence {
         applied
             .grants
             .retain(|id, _| req.granted_allows.iter().any(|g| g.id == *id));
-        let decision = match crate::update::replayed(req.release.as_ref(), &state.installs_seen) {
+        if applied != state.applied {
+            edge.state
+                .update_async(move |s| {
+                    // A transfer or result import can finish during a flush or grant.
+                    applied.install_now.clone_from(&s.applied.install_now);
+                    s.set_applied(applied);
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_release(&self, offer: &ReleaseOffer) -> Result<()> {
+        let edge = &self.edge;
+        let state = edge.state.get();
+        let decision = match crate::update::replayed(Some(offer), &state.installs_seen) {
             // An old request offered again (a restored core): answered, never installed twice.
             Some(id) => InstallDecision::AppliedNothing(id),
             None => decide_install(
-                req.release.as_ref(),
-                applied.install_now.as_deref(),
+                Some(offer),
+                state.applied.install_now.as_deref(),
                 edge.local.updates_enabled,
                 state.rollback_from.as_deref(),
                 picket_api::release_version(),
             ),
         };
-        match decision {
-            InstallDecision::Ignore => {}
-            InstallDecision::AppliedNothing(id) => applied.install_now = Some(id),
+        let ack = match decision {
+            InstallDecision::Ignore => None,
+            InstallDecision::AppliedNothing(id) => Some(id),
             InstallDecision::HandOff(r) => {
-                if let Some(offer) = req.release.as_ref()
-                    && let Err(e) = edge.hooks.handoff().hand_off(edge, &r, offer).await
-                {
+                if let Err(e) = edge.hooks.handoff().hand_off(edge, &r, offer).await {
                     tracing::warn!("install_now {}: {}", r.id, crate::diag::cap_chain(&e));
                 }
+                None
             }
-        }
-        // `auto_update` (edge.md §14 When): the offered release, with no request id, when the
-        // rules allow it and no handoff is pending.
-        if let Some(offer) = req.release.as_ref()
-            && crate::release::auto_due(edge, offer, state.rollback_from.as_deref())
-        {
+        };
+        if crate::release::auto_due(edge, offer, state.rollback_from.as_deref()) {
             match tokio::fs::try_exists(edge.layout.releases_dir().join("pending.json")).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1285,21 +1365,14 @@ impl Convergence {
                 }
             }
         }
-        // "Until core offers a different one" (edge.md §14): a new offer lifts the block.
-        let clear_rollback = state
-            .rollback_from
-            .as_ref()
-            .is_some_and(|v| req.release.as_ref().is_some_and(|o| &o.version != v));
-        if applied != state.applied || clear_rollback {
-            let install_changed = applied.install_now != state.applied.install_now;
+        let clear_rollback = state.rollback_from.as_ref().is_some_and(|v| v != &offer.version);
+        if clear_rollback || (ack.is_some() && ack != state.applied.install_now) {
             edge.state
                 .update_async(move |s| {
-                    // A transfer or result import can finish during a flush or grant.
-                    if !install_changed {
-                        applied.install_now.clone_from(&s.applied.install_now);
+                    if let Some(id) = ack {
+                        s.set_install(id);
                     }
-                    s.set_applied(applied);
-                    if clear_rollback {
+                    if clear_rollback && s.rollback_from == state.rollback_from {
                         s.rollback_from = None;
                     }
                 })
@@ -1334,7 +1407,6 @@ impl Convergence {
                 self.status.steps = None;
                 self.publish_status();
             }
-            self.ensure_persisted().await;
             return converged;
         }
         let edge = Arc::clone(&self.edge);
@@ -1383,14 +1455,12 @@ impl Convergence {
         let done = matches!(outcome, Activation::Active);
         match outcome {
             Activation::Active => {
+                // A cold start may have fallen back to a previous entry.
+                if config_changed || edge.state.get().configs.first().is_none_or(|c| c.hash != f.hash) {
+                    self.pending_write = Some((f.hash.clone(), Arc::clone(&f.canonical)));
+                    self.ensure_persisted().await;
+                }
                 if config_changed {
-                    if let Err(e) = self.persist(f, &config_version).await {
-                        tracing::warn!(
-                            "persisting config {}: {}",
-                            picket_api::ids::short_id(&f.id),
-                            crate::diag::cap_chain(&e)
-                        );
-                    }
                     edge.logs.event(
                         event_kind::ACTIVATED,
                         fields(&[("config", picket_api::ids::short_id(&config_version).into())]),
@@ -1477,7 +1547,6 @@ impl Convergence {
             policy: Arc::clone(&running.policy),
             bundles: t.bundles.clone(),
             verdict_sets: t.verdict_sets.clone(),
-            release: None,
         });
         Some((want, running))
     }
@@ -1562,6 +1631,12 @@ impl Convergence {
         true
     }
 
+    fn next_backoff(&mut self) -> Duration {
+        let wait = self.backoff;
+        self.backoff = (wait * 2).min(self.timings.retry_max);
+        wait
+    }
+
     /// Logs `activation_failed` once per (attempt, object, stage, reason) and schedules the retry
     /// on the backoff (or none, for an object that can't be built).
     fn fail(
@@ -1576,11 +1651,7 @@ impl Convergence {
         // While a revert is pending the edge serves a leftover, and only an attempt tries the
         // revert again (#153 §3.7): a failure for good is retried on the backoff all the same, so
         // the revert goes on (and raises `recovery_unavailable` when it can't).
-        let retry = (!permanent || self.edge.bundles.has_pending_revert()).then(|| {
-            let b = self.backoff;
-            self.backoff = (b * 2).min(self.timings.retry_max);
-            b
-        });
+        let retry = (!permanent || self.edge.bundles.has_pending_revert()).then(|| self.next_backoff());
         self.fail_with(f, attempt_id, at, stage, reason, retry);
     }
 
@@ -1675,16 +1746,13 @@ impl Convergence {
         }
     }
 
-    async fn persist(&self, f: &Fetched, config_version: &str) -> Result<()> {
+    async fn persist(&self, hash: String, canonical: Arc<Vec<u8>>) -> Result<()> {
         let layout = self.edge.layout.clone();
-        let hash = f.hash.clone();
-        let canonical = Arc::clone(&f.canonical);
-        tokio::task::spawn_blocking(move || store_config_file(&layout, &hash, &canonical)).await??;
-        let hash = f.hash.clone();
-        let object = config_version.to_owned();
+        let id = hash.clone();
+        tokio::task::spawn_blocking(move || store_config_file(&layout, &id, &canonical)).await??;
         self.edge
             .state
-            .update_async(move |s| push_config(s, &hash, &object))
+            .update_async(move |s| push_config(s, &hash))
             .await?;
         let layout = self.edge.layout.clone();
         let state = self.edge.state.get();
@@ -1692,19 +1760,13 @@ impl Convergence {
         Ok(())
     }
 
-    /// Retries persisting the active config if an earlier write failed.
-    async fn ensure_persisted(&self) {
-        let active = self.edge.active();
-        let (Some(hash), Some(version)) = (active.config_hash.clone(), active.config_version.clone()) else {
+    async fn ensure_persisted(&mut self) {
+        let Some((hash, bytes)) = self.pending_write.clone() else {
             return;
         };
-        if self.edge.state.get().configs.first().map(|c| c.hash.as_str()) == Some(hash.as_str()) {
-            return;
-        }
-        if let Some(f) = self.latest.as_ref().filter(|f| f.hash == hash)
-            && let Err(e) = self.persist(f, &version).await
-        {
-            tracing::warn!("persisting config: {}", crate::diag::cap_chain(&e));
+        match self.persist(hash, bytes).await {
+            Ok(()) => self.pending_write = None,
+            Err(e) => tracing::warn!("persisting config: {}", crate::diag::cap_chain(&e)),
         }
     }
 }
@@ -2110,7 +2172,7 @@ mod tests {
             let bytes = serde_json::to_vec(&serde_json::json!({"cache": {"size_mib": i + 1}})).unwrap();
             let h = picket_api::ids::object_id(&bytes);
             store_config_file(&layout, &h, &bytes).unwrap();
-            push_config(&mut state, &h, &h);
+            push_config(&mut state, &h);
             hashes.push(h);
         }
         assert_eq!(state.configs.len(), 3);

@@ -30,6 +30,7 @@ pub fn have(edge: &Edge) -> Have {
             secrets: edge.secrets.in_progress(),
         },
         fetched: conv.fetched.clone(),
+        release_receipt: conv.release_receipt,
         activation: conv.activation.clone().map(|mut a| {
             use picket_api::session::{ActivationState, ActivationSteps};
             if matches!(a.state, ActivationState::Activating | ActivationState::Retrying) {

@@ -147,6 +147,113 @@ fn pending(d: &Dirs) -> Option<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_receipt_follows_verified_fetches_including_304() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (rel, _) = release("9.9.9");
+    let id = core.update_only(
+        json!({"version":"9.9.9","auto_update":false,"blake3":rel.blake3}),
+        Value::Null,
+    );
+    let mut fetches = core.step_config_fetches();
+    let mut t = tuning(&d);
+    t.convergence.every = Duration::ZERO;
+    let r = start_t(&d, &core, &rel.pk, t).await;
+    for expected in [None, Some(41), Some(42)] {
+        let (etag, reply) = tokio::time::timeout(T, fetches.recv()).await.unwrap().unwrap();
+        let have = picket_edge::report::have(&r.edge);
+        assert_eq!(have.release_receipt, expected);
+        assert_eq!(have.fetched, etag);
+        assert_eq!(etag.as_ref(), expected.map(|_| &id));
+        if expected == Some(42) {
+            core.update_only(Value::Null, Value::Null);
+        }
+        reply.send(()).unwrap();
+    }
+    assert!(wait_until(T, || r.edge.convergence.load().release.is_none()).await);
+    drop(fetches);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_only_retries_saving_the_running_policy_on_304() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (rel, _) = release("9.9.9");
+    let first = core.set_config(&config(Value::Null));
+    let r = start(&d, &core, &rel.pk).await;
+    let edge = &r.edge;
+    assert!(
+        wait_until(T, || {
+            let state = edge.state.get();
+            edge.active().object_id.as_ref() == Some(&first)
+                && !state.configs.is_empty()
+                && state.attempt.is_none()
+        })
+        .await
+    );
+
+    // Force the state write after the policy swap to fail, even when run as root.
+    let path = d.data.join("state.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut policy = config(Value::Null);
+    policy["edge"]["name"] = json!("new-name");
+    let next = core.set_config(&policy);
+    let hash = core.config_id();
+    core.changed(&next);
+    assert!(wait_until(T, || edge.active().object_id.as_ref() == Some(&next)).await);
+    let offer = json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3});
+    let notice = core.update_only(offer, Value::Null);
+    assert!(wait_until(T, || edge.convergence.load().fetched.as_ref() == Some(&notice)).await);
+    assert_ne!(edge.state.get().configs[0].hash, hash);
+
+    std::fs::remove_dir(&path).unwrap();
+    core.changed(&notice);
+    assert!(wait_until(T, || edge.state.get().configs[0].hash == hash).await);
+    assert!(
+        wait_until(T, || core
+            .with(|s| s.fetches.iter().any(|v| v.as_ref() == Some(&notice))))
+        .await
+    );
+    assert_eq!(edge.active().object_id.as_ref(), Some(&next));
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_and_requested_updates_work_before_the_first_policy() {
+    for auto in [true, false] {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let (rel, sig) = release("9.9.9");
+        serve(&core, "9.9.9", &rel, &sig);
+        let request = if auto {
+            Value::Null
+        } else {
+            json!({"id": REQ, "version": "9.9.9", "blake3": rel.blake3})
+        };
+        let id = core.update_only(
+            json!({"auto_update": auto, "version": "9.9.9", "blake3": rel.blake3}),
+            request,
+        );
+        let r = start(&d, &core, &rel.pk).await;
+        let complete = d.data.join("complete");
+        assert!(wait_until(T, || std::fs::read(&complete).is_ok_and(|p| p == [0; 32])).await);
+        assert!(r.edge.active().object_id.is_none());
+        assert_eq!(r.edge.convergence.load().fetched.as_ref(), Some(&id));
+        assert_eq!(
+            pending(&d).unwrap()["request_id"],
+            if auto { Value::Null } else { json!(REQ) }
+        );
+        let cli = picket_edge::release::update_command(&r.edge, false)
+            .await
+            .unwrap();
+        assert_eq!(cli["offered"], "9.9.9");
+        r.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_now_downloads_verifies_and_hands_over_once() {
     let core = MockCore::start().await;
     let d = dirs();

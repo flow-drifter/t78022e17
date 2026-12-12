@@ -16,7 +16,7 @@ use serde_json::json;
 const VERSION: &str = picket_api::VERSION;
 
 /// Write three different payloads. Return the exact bytes of the signed manifest.
-fn write_release(
+pub(super) fn write_release(
     dir: &Path,
     arch: &str,
     sk: &minisign::SecretKey,
@@ -467,7 +467,7 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
 
 /// Core with the signed releases of `versions` (x86_64) in its release directory; it registers
 /// its own (`VERSION`) at start.
-async fn core_with_releases(versions: &[&str]) -> (common::Core, tempfile::TempDir, Vec<Vec<u8>>) {
+pub(super) async fn core_with_releases(versions: &[&str]) -> (common::Core, tempfile::TempDir, Vec<Vec<u8>>) {
     core_with_releases_on(versions, None).await
 }
 
@@ -655,10 +655,10 @@ async fn a_held_config_gets_the_new_release_and_the_one_it_was_offered_stays() {
 
     // The edge fetches the new manifest and reports running what it names: nothing it may act
     // on offers OLD from here, so OLD stays 72 h more, then goes.
-    let (_, _, cfg) = e.config(None).await;
+    let (_, _, cfg, receipt) = e.manifest_with_receipt(None).await;
     assert_eq!(cfg["release"]["version"], VERSION);
     let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
-    hb["have"] = json!({"config": [now.config_id], "fetched": now.id});
+    hb["have"] = json!({"config": [now.config_id], "fetched": now.id, "release_receipt":receipt.unwrap()});
     send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
     let unoffered = || async {
         let db = c.state.db.clone();
@@ -746,7 +746,8 @@ async fn release_bytes_a_feed_run_also_names_are_served_and_kept() {
     assert!(eventually(|| async { e.config(None).await.2["release"]["version"] == VERSION }).await);
     let p = c.state.edges.publisher.current(&e.id).unwrap();
     let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
-    hb["have"] = json!({"config": [p.config_id], "fetched": p.id});
+    let (_, _, _, receipt) = e.manifest_with_receipt(Some(&p.id)).await;
+    hb["have"] = json!({"config": [p.config_id], "fetched": p.id, "release_receipt":receipt.unwrap()});
     send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
     let rows = || async {
         c.state
@@ -1016,6 +1017,19 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     let releases = &c.state.edges.releases;
     assert!(releases.register(&c.state).await.unwrap().is_some());
     assert!(!releases.storage_failed());
+    super::delivery::require_http_lookup(&c).await;
+    let edge = FakeEdge::registered(&c, "retry").await;
+    let mut h = hello("old");
+    h["lookup_modules"] = json!([]);
+    h["edge_version"] = json!("0.0.1");
+    let (_ws, _) = edge.session(h).await;
+    let request = picket_core::edges::requests::install_now(&c.state, &edge.id, false)
+        .await
+        .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, before) = edge.manifest(None).await;
+    assert_eq!(before["requests"]["install_now"]["id"], request);
+    assert_eq!(before.get("config"), Some(&serde_json::Value::Null));
     let b3 = picket_api::ids::object_id(&manifest);
     let prefix = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
     let prefix = prefix.parent().unwrap().to_path_buf();
@@ -1029,6 +1043,11 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
         "withdrawn, fail closed"
     );
     assert!(releases.storage_failed(), "marked for another registration");
+
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, withdrawn) = edge.manifest(None).await;
+    assert!(withdrawn["release"].is_null());
+    assert!(withdrawn["requests"]["install_now"].is_null());
 
     // Storage recovers while another connection holds the write lock: the background retry's
     // attempts fail to commit and keep it marked.
@@ -1061,6 +1080,10 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     assert!(releases.offer().is_some(), "offered again");
     assert!(!releases.storage_failed());
     assert!(releases.retries() >= 2);
+
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, restored) = edge.manifest(None).await;
+    assert_eq!(restored["requests"]["install_now"]["id"], request);
 
     // A check's failure (another key's signature) is not a storage failure.
     let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
