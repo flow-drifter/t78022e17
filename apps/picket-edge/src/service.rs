@@ -28,6 +28,7 @@ use picket_api::time::Timestamp;
 
 use crate::admin::{self, AdminRegistry};
 use crate::allows::AllowsStore;
+use crate::bundles::handoff::Trial;
 use crate::clock::Clock;
 use crate::conditions::Conditions;
 use crate::convergence::{self, ConfigActivator, Convergence, DefaultRequests};
@@ -172,6 +173,7 @@ pub fn resolve(opts: &Options, platform: HostPlatform) -> Result<(PathBuf, Local
 
 /// State prepared synchronously before the caller's `install` hook runs and tasks spawn.
 struct PreparedStart {
+    trial: Option<Trial>,
     opts: Options,
     tuning: Tuning,
     edge: Arc<Edge>,
@@ -212,12 +214,16 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let (config_path, local, data_dir) = resolve(&opts, platform)?;
     ensure_data_dir(&data_dir)?;
     let layout = DataLayout::new(&data_dir);
-    // Temporary files an earlier run left anywhere in data_dir (README §2 Restarts): state,
-    // identity, configs, the spool, and the bundle and verdict-set trees.
-    fsutil::sweep_temp_files_tree(&layout.root, 8);
-
-    // Step 1.
-    let state = Arc::new(StateStore::load_or_reset(&layout.state_json())?);
+    tuning.update_result = tuning
+        .update_result
+        .or_else(|| paths::install_bin_dir().map(|b| b.join("update-result.json")));
+    let trial = Trial::load(tuning.update_result.as_deref())?;
+    let state = Arc::new(if let Some(t) = &trial {
+        t.load_state(&layout.state_json())?
+    } else {
+        fsutil::sweep_temp_files_tree(&layout.root, 8);
+        StateStore::load_or_reset(&layout.state_json())?
+    });
     // How the previous run ended: a kill for memory, an activation attempt it cut short (#56).
     // Before the start is recorded, which clears `ready_version`: a start that dies in between
     // finds the same note and the same release that ran next time.
@@ -231,7 +237,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     });
     state.record_start().context("writing state.json at start")?;
     let unusable = convergence::unusable_stored(&layout, &state.get());
-    if !unusable.is_empty() {
+    if trial.is_none() && !unusable.is_empty() {
         tracing::warn!(
             "dropping {} stored config(s) that fail verification",
             unusable.len()
@@ -314,6 +320,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         Arc::clone(&allows),
     );
     let bundles = crate::bundles::BundleManager::new(Arc::clone(&metrics), tuning.bundles.clone());
+    bundles.set_trial(trial.is_some());
     let bypass = crate::bypass::Bypass::new();
     let hooks = Hooks::new(Box::new(ConfigActivator), Box::new(DefaultRequests));
     hooks.add_self_check(Arc::new(firmware::ListenersCheck));
@@ -324,9 +331,6 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     hooks.set_requests(Box::new(crate::dns::activation::DnsRequests));
     // Convergence's wake-up, shared with the release handoff (a background download ending).
     let fetch_now = Arc::new(Notify::new());
-    tuning.update_result = tuning
-        .update_result
-        .or_else(|| paths::install_bin_dir().map(|b| b.join("update-result.json")));
     hooks.set_handoff(Box::new(crate::release::ReleaseHandoff::with_wake(
         Arc::clone(&fetch_now),
         tuning
@@ -394,6 +398,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     });
 
     Ok(PreparedStart {
+        trial,
         opts,
         tuning,
         edge,
@@ -411,6 +416,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
 
 async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     let PreparedStart {
+        trial,
         opts,
         tuning,
         edge,
@@ -486,7 +492,9 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             c.timeouts = t;
         }
         let c = Arc::new(c);
-        edge.core.store(Some(Arc::clone(&c)));
+        if trial.is_none() {
+            edge.core.store(Some(Arc::clone(&c)));
+        }
         Some(c)
     } else {
         tracing::warn!(
@@ -558,18 +566,10 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("allows-expiry", Kind::Background, move || {
             allows_expiry(Arc::clone(&e))
         });
-        // These three own the only receivers of their queues: a panic there (a bug) exits the
-        // process, as a critical task does, rather than leave the queue unread (edge.md §16).
-        let b = Arc::clone(&edge.bundles);
-        let e = Arc::clone(&edge);
-        sup.spawn("bundle-refetch", Kind::Critical, move || {
-            Arc::clone(&b).run_refetch(Arc::clone(&e))
-        });
-        let b = Arc::clone(&edge.bundles);
-        let e = Arc::clone(&edge);
-        sup.spawn("bundle-follow", Kind::Background, move || {
-            Arc::clone(&b).run_follow(Arc::clone(&e))
-        });
+        if trial.is_none() {
+            spawn_followers(&edge, tuning.update_result.clone(), tuning.import_every);
+        }
+        // Each firewall queue has a single receiver. A panic must stop the service.
         let f = Arc::clone(&edge.fw);
         sup.spawn("fw-control", Kind::Critical, move || Arc::clone(&f).run_control());
         let f = Arc::clone(&edge.fw);
@@ -584,13 +584,6 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("bypass-rechecks", Kind::Background, move || {
             Arc::clone(&b).run_rechecks(Arc::clone(&e))
         });
-        if let Some(p) = tuning.update_result.clone() {
-            let e = Arc::clone(&edge);
-            let every = tuning.import_every;
-            sup.spawn("update-import", Kind::Background, move || {
-                update::import_loop(Arc::clone(&e), p.clone(), every)
-            });
-        }
     }
 
     // Step 2: seed the firewall from the helper if the newest stored config needs it. After the
@@ -641,6 +634,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             None
         }
     };
+    let admin_bound = listener.is_some();
     let listener = Arc::new(tokio::sync::Mutex::new(listener));
     let runtime_dir = opts.runtime_dir.clone();
     {
@@ -665,25 +659,35 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         });
     }
 
-    // The DNS data path's tasks: listeners bind once a config is active (step 6).
-    crate::dns::spawn(&edge, client.clone());
-
-    // Step 5 (config part): run the newest stored config while core is being reached.
+    // A trial must prove the offline policy before even the first bind.
+    // No follower, garbage collection or core fetch can repair it for the test.
+    if trial.is_none() {
+        crate::dns::spawn(&edge, client.clone());
+    }
     convergence::start_from_disk(&edge).await;
-
-    // Step 4: the core session and convergence.
-    if let Some(client) = client {
-        let e = Arc::clone(&edge);
-        let c = Arc::clone(&client);
-        let t = tuning.convergence;
-        sup.spawn("convergence", Kind::Background, move || {
-            Convergence::new(Arc::clone(&e), Arc::clone(&c), t).run()
-        });
-        let e = Arc::clone(&edge);
-        let t = tuning.session;
-        sup.spawn("core-session", Kind::Background, move || {
-            session::run(Arc::clone(&e), Arc::clone(&client), t)
-        });
+    if let Some(t) = trial {
+        match t.check(&edge, admin_bound) {
+            Ok(()) => {
+                crate::dns::spawn(&edge, client.clone());
+                let e = Arc::clone(&edge);
+                sup.spawn("offline-handoff", Kind::Critical, move || {
+                    let edge = Arc::clone(&e);
+                    let trial = t.clone();
+                    let client = client.clone();
+                    let result = tuning.update_result.clone();
+                    async move {
+                        trial.wait(&edge).await?;
+                        edge.core.store(client.clone());
+                        spawn_followers(&edge, result, tuning.import_every);
+                        spawn_core(&edge, client, tuning.convergence, tuning.session);
+                        Ok(())
+                    }
+                });
+            }
+            Err(e) => tracing::error!("withholding DNS and readiness until rollback: {e}"),
+        }
+    } else {
+        spawn_core(&edge, client, tuning.convergence, tuning.session);
     }
 
     Ok(Running {
@@ -693,6 +697,47 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         shipper: shipper_handle,
         socket,
     })
+}
+
+/// Start the tasks that may replace or reclaim the previous policy.
+fn spawn_followers(edge: &Arc<Edge>, result: Option<PathBuf>, every: Duration) {
+    let sup = &edge.supervisor;
+    let b = Arc::clone(&edge.bundles);
+    let e = Arc::clone(edge);
+    sup.spawn("bundle-refetch", Kind::Critical, move || {
+        Arc::clone(&b).run_refetch(Arc::clone(&e))
+    });
+    let b = Arc::clone(&edge.bundles);
+    let e = Arc::clone(edge);
+    sup.spawn("bundle-follow", Kind::Background, move || {
+        Arc::clone(&b).run_follow(Arc::clone(&e))
+    });
+    if let Some(p) = result {
+        let e = Arc::clone(edge);
+        sup.spawn("update-import", Kind::Background, move || {
+            update::import_loop(Arc::clone(&e), p.clone(), every)
+        });
+    }
+}
+
+fn spawn_core(
+    edge: &Arc<Edge>,
+    client: Option<Arc<CoreClient>>,
+    convergence: convergence::Timings,
+    session: session::Timings,
+) {
+    let sup = &edge.supervisor;
+    if let Some(client) = client {
+        let e = Arc::clone(edge);
+        let c = Arc::clone(&client);
+        sup.spawn("convergence", Kind::Background, move || {
+            Convergence::new(Arc::clone(&e), Arc::clone(&c), convergence).run()
+        });
+        let e = Arc::clone(edge);
+        sup.spawn("core-session", Kind::Background, move || {
+            session::run(Arc::clone(&e), Arc::clone(&client), session)
+        });
+    }
 }
 
 impl Running {

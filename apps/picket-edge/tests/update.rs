@@ -1,5 +1,7 @@
 //! Exercise the mTLS client and local updater protocol independently of systemd.
 
+mod offline;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,7 +98,12 @@ fn updater(d: &Dirs) {
             }
             assert!(wait_until(T, || !hold.exists()).await);
             stream.write_u8(u8::MAX).await.unwrap();
-            std::fs::write(&completed, b"").unwrap();
+            let mut policy = [0; 32];
+            if stream.read_exact(&mut policy).await.is_err() {
+                continue;
+            }
+            std::fs::write(&completed, policy).unwrap();
+            stream.write_u8(u8::MAX).await.unwrap();
         }
     });
 }
@@ -617,7 +624,7 @@ async fn concurrent_installs_start_one_download() {
             .collect();
         let mut handed = 0;
         for c in calls {
-            if c.await.unwrap().is_ok_and(|v| v["handed_off"] == true) {
+            if c.await.unwrap().unwrap()["handed_off"] == true {
                 handed += 1;
             }
         }

@@ -17,9 +17,8 @@
 //!   run (another inode), or one whose result the updater couldn't write, is left for the next
 //!   run. Anything that isn't a regular file, isn't JSON or names an invalid version ends with
 //!   `stage: "pending"`.
-//! - `state.json` with a top-level `"ready_version"`: null from the edge's start (written before
-//!   `READY=1`) until its listeners are bound, then its own version. The updater polls it for
-//!   up to 120 s after restarting the edge.
+//! - `.update-ready.json` holds the candidate's `ready_version` and the updater's
+//!   random `result_id`. Other runs cannot satisfy the readiness check.
 //!
 //! **The updater writes**:
 //! - `/data/picket/bin/update-result.json` (`root:picket`, 0640, tmp → rename):
@@ -40,8 +39,8 @@
 //! - On `install` only: `<data_dir>/ssd-id` and `<ssd_dir>/.picket-ssd`, both `picket:picket`
 //!   0640 holding the same 32 lowercase hex digits and a newline (edge-unifi.md §1).
 //!
-//! **Readiness** means: after the updater's `systemctl restart picket-edge.service` returns (at
-//! `READY=1`), `state.json`'s `ready_version` becomes the new version within 120 s.
+//! **Readiness** requires the matching report within 120 seconds of a service restart.
+//! The candidate first proves it can serve the previous policy offline. See docs/edge-release.md.
 
 #![cfg_attr(
     test,

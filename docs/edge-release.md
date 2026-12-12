@@ -57,7 +57,9 @@ artifact. Unsigned development builds can run without offering an update.
 Package CI cross-compiles the second architecture on each native runner using
 the corresponding Rust target, GNU cross compiler, libc headers and binutils.
 Each runner uses one temporary key for all its artifacts. E2 checks the release
-rows from a real installation on x86_64, including the aarch64 offer.
+rows from a real installation on x86_64, including the aarch64 offer. It
+disconnects core when the helper restarts, after the transfer and before the
+edge restarts, then checks DNS answers that require both block and allow rules.
 
 ## Installed permissions
 
@@ -84,18 +86,43 @@ grants access to the admin socket.
    the signed number of bytes and echoes the index after checking EOF and BLAKE3.
    The updater limits each stall to 30 seconds and the payload transfer to four
    minutes. It holds the installation lock throughout the bounded transfer.
-4. Only the updater writes `bin/.incoming/`. It checks every file on disk before
-   enabling execution, syncs files and directories, and publishes the complete
-   directory by rename. Byte `0xff` acknowledges durable handoff. The updater
-   can now run the new unit generator, save the old units and link, atomically
-   switch `bin/current` and restart. Success retains the prior version in place.
-   A later requested downgrade can reuse those files after verification.
-5. When restarting an interrupted update, the updater restores the previous
-   units and link if needed. For a pending retry it renames a directory created
-   by the interrupted switch back to private staging, leaving retained versions
-   in place. It rechecks the pending manifest and every local file.
-   If all files match, a 30-second wait for the sender can expire without
-   preventing activation. An incomplete release still requires a sender.
+4. Only the updater writes `bin/.incoming/`. It verifies the files on disk before
+   enabling execution and syncs them and their directory. It sends `0xff` to
+   request the serving edge's offline policy fingerprint. The edge holds its
+   activation lock while checking that the current policy is stored. If a filter
+   exists only in memory, it closes the socket and keeps serving. The updater
+   leaves completed files in staging for a retry.
+5. The edge sends 32 bytes of BLAKE3 over the JSON tuple of config hash,
+   sorted bundle names with full head IDs and cold-part presence, and sorted
+   verdict set names with full head IDs. All zeros indicate an edge with no
+   active or stored policy. The updater publishes the version directory by
+   rename and saves the fingerprint, version, manifest digest and run ID in
+   `bin/.update-handoff.json`. A second `0xff` acknowledges durable handoff.
+   The source holds activation steady until restart or socket closure.
+6. The updater runs the unit generator, saves the old units and link, switches
+   `bin/current` atomically and restarts the helper and edge. A pending retry
+   after interruption restores the old units and link if needed and rechecks
+   all local files. It can proceed without the sender only with a matching
+   handoff receipt and complete files. A new attempt gets a fresh run ID.
+
+## Offline startup during a switch
+
+While the rollback snapshot exists, the target loads its stored config and
+filters before binding DNS. It must reproduce the fingerprint using the
+objects it actually loaded. A mismatch leaves DNS closed and the updater
+rolls back locally. Ordinary starts retain the existing degraded startup rules.
+
+Once a listener binds, the candidate writes its version and the run ID to
+`data_dir/.update-ready.json`. An edge awaiting its first policy can instead
+report ready with a bound admin socket and no known helper incompatibility.
+The updater requires this run's report within 120 seconds. A stale report
+from the same version cannot confirm the switch.
+
+Until the updater records success, the candidate holds state changes in memory
+and defers config updates, bundle record replacement and garbage collection.
+A failed start leaves the prior policy and files available for rollback, without
+copying the bundle store. Success retains the previous version in place for a
+later verified downgrade.
 
 See [decision 0030](decisions/0030-release-mismatch-and-staging-failures.md)
 for failure handling and request retirement.

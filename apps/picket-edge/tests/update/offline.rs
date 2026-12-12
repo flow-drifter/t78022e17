@@ -1,0 +1,208 @@
+//! Real service restarts against the same data tree. Only the updater peer
+//! and an incompatible loader are stand-ins.
+
+use super::*;
+use crate::bundlekit::{build_bundle, parse_rules, publish};
+use crate::dnsh::{Act, Ans, FakeUpstream, Q, a, plain_upstream, udp_q};
+use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules};
+use picket_edge::hooks::{Activation, ActivationTarget, Activator};
+use picket_edge_update::{
+    release::{HANDOFF, Handoff},
+    snapshot::NAME,
+    update::READY_FILE,
+};
+use picket_rules::matcher::BundlePurpose;
+use std::fs;
+
+const RUN: &str = "aaaaaaaaaaaaaaaa";
+
+fn trial(d: &Dirs, policy: [u8; 32]) {
+    fs::create_dir_all(d.data.join(NAME)).unwrap();
+    let link = d.data.join("current");
+    if fs::symlink_metadata(&link).is_err() {
+        std::os::unix::fs::symlink(picket_api::release_version(), link).unwrap();
+    }
+    let handoff = Handoff {
+        version: picket_api::release_version().to_owned(),
+        manifest: "1".repeat(64),
+        result_id: RUN.into(),
+        policy,
+    };
+    fs::write(d.data.join(HANDOFF), serde_json::to_vec(&handoff).unwrap()).unwrap();
+}
+
+fn confirm(d: &Dirs) {
+    let result = json!({"outcome":"ok", "result_id":RUN, "version":picket_api::release_version()});
+    fs::write(tuning(d).update_result.unwrap(), result.to_string()).unwrap();
+}
+
+// The candidate decodes the config but cannot load one bundle. Everything
+// the original reader needs, including the head itself, is still intact.
+struct MissingBundle(&'static str);
+
+#[async_trait::async_trait]
+impl Activator for MissingBundle {
+    async fn activate(&self, edge: &picket_edge::edge::Edge, target: &ActivationTarget) -> Activation {
+        let result = edge.bundles.activate(edge, target).await;
+        let mut active = edge.active();
+        assert!(
+            Arc::make_mut(&mut Arc::make_mut(&mut active).bundles)
+                .bundles
+                .remove(self.0)
+                .is_some()
+        );
+        edge.active.store(active);
+        result
+    }
+}
+
+async fn restart(d: &Dirs, missing: Option<&'static str>) -> Running {
+    service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(d),
+        |hooks| {
+            if let Some(name) = missing {
+                hooks.set_activator(Box::new(MissingBundle(name)));
+            }
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn answers(r: &Running) {
+    let listeners = &r.edge.dns.listeners;
+    assert!(wait_until(T, || !listeners.local_addrs("lan").is_empty()).await);
+    let addr = listeners.local_addrs("lan")[0];
+    let blocked = udp_q(addr, &Q::new("blocked.example", 1)).await;
+    assert_eq!(blocked.rcode, 3);
+    assert!(blocked.ede_codes().contains(&15));
+    let allowed = udp_q(addr, &Q::new("allowed.example", 1)).await;
+    assert_eq!(
+        allowed.ips(),
+        ["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]
+    );
+}
+
+async fn serving(d: &Dirs, core: &MockCore, up: &FakeUpstream, memory_only: bool) -> Running {
+    let (rel, sig) = release("9.9.9");
+    serve(core, "9.9.9", &rel, &sig);
+    let block = build_bundle("b", &["||allowed.example^", "||blocked.example^"], None);
+    let rules = parse_rules(&["||allowed.example^"]);
+    let allow = build(
+        &compile_rules(&rules, &CompileOptions::new(BundlePurpose::Allow, None)),
+        &BuildOptions::new("a", BundlePurpose::Allow),
+    )
+    .unwrap();
+    let a = publish(core, &allow.head, &allow.blobs);
+    let b = publish(core, &block.head, &block.blobs);
+    let id = core.set_config(&json!({
+        "edge":{"id":"e-01","name":"test-edge","platform":"debian"},
+        "listeners":[{"id":"lan","proto":"dns","bind":"127.0.0.1:0"}],
+        "default_profile":"default",
+        "profiles":{"default":{"upstream_group":"g","allow":["a"],"block":["b"],
+            "block_response":{"type":"nxdomain","ttl":10}}},
+        "upstreams":{"up":plain_upstream(up,"udp")},
+        "upstream_groups":{"g":{"upstreams":["up"],"strategy":"failover"}},
+        "bundles":{"a":a,"b":b},
+        "release":{"auto_update":false,"version":"9.9.9","blake3":rel.blake3}
+    }));
+    let r = if memory_only {
+        updater(d);
+        write_edge_json(
+            &d.config,
+            Some(core),
+            json!({"updates_enabled":true,"release_keys":[rel.pk],"ssd_dir":d.data.with_file_name("absent-ssd")}),
+        );
+        restart(d, None).await
+    } else {
+        start(d, core, &rel.pk).await
+    };
+    assert!(wait_until(T, || r.edge.active().object_id.as_deref() == Some(&id)).await);
+    r
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_only_filters_defer_the_switch_and_keep_serving() {
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let source = serving(&d, &core, &up, true).await;
+    answers(&source).await;
+    let error = picket_edge::release::update_command(&source.edge, true)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("in memory only"), "{error:#}");
+    assert!(!d.data.join("complete").exists());
+    answers(&source).await;
+    source.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_switch_preserves_allow_and_block_filters_through_rollback() {
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let source = serving(&d, &core, &up, false).await;
+    answers(&source).await;
+    let handoff = picket_edge::release::update_command(&source.edge, true)
+        .await
+        .unwrap();
+    assert_eq!(handoff["handed_off"], true);
+    let policy = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
+    drop(core);
+    answers(&source).await;
+    source.shutdown().await;
+    let state = d.data.join("state.json");
+    let record = d.data.join("bundles/active.json");
+    for missing in ["a", "b"] {
+        let original = (fs::read(&state).unwrap(), fs::read(&record).unwrap());
+        trial(&d, policy);
+        let candidate = restart(&d, Some(missing)).await;
+        assert!(candidate.edge.dns.listeners.local_addrs("lan").is_empty());
+        assert!(candidate.edge.state.get().ready_version.is_none());
+        assert!(!d.data.join(READY_FILE).exists());
+        candidate.shutdown().await;
+        assert_eq!(original, (fs::read(&state).unwrap(), fs::read(&record).unwrap()));
+        fs::remove_dir(d.data.join(NAME)).unwrap();
+        let previous = restart(&d, None).await;
+        answers(&previous).await;
+        previous.shutdown().await;
+    }
+    trial(&d, policy);
+    let success = restart(&d, None).await;
+    answers(&success).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    assert!(success.edge.core.load().is_none());
+    confirm(&d);
+    assert!(wait_until(T, || success.edge.core.load().is_some()).await);
+    answers(&success).await;
+    assert!(up.seen().iter().all(|q| !q.msg.qname.starts_with("blocked.")));
+    success.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_genuinely_empty_edge_can_confirm_without_a_listener() {
+    let d = dirs();
+    write_edge_json(&d.config, None, json!({}));
+    trial(&d, [1; 32]);
+    let lost = restart(&d, None).await;
+    assert!(!d.data.join(READY_FILE).exists());
+    lost.shutdown().await;
+    trial(&d, [0; 32]);
+    let empty = restart(&d, None).await;
+    assert!(empty.edge.dns.listeners.status().is_empty());
+    assert!(empty.socket.exists());
+    let report: Value = serde_json::from_slice(&fs::read(d.data.join(READY_FILE)).unwrap()).unwrap();
+    assert_eq!(report["result_id"], RUN);
+    assert_eq!(report["ready_version"], picket_api::release_version());
+    confirm(&d);
+    assert!(wait_until(T, || d.data.join("state.json").exists()).await);
+    empty.shutdown().await;
+}

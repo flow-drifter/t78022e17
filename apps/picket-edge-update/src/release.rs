@@ -20,6 +20,17 @@ pub(crate) const INSTALLED_MODE: u32 = 0o750;
 
 const INCOMING: &str = ".incoming";
 pub const SOCKET: &str = ".update.sock";
+pub const HANDOFF: &str = ".update-handoff.json";
+
+/// The running edge's offline policy, tied to the release and this updater run.
+/// The digest is opaque to the installer. Only the edge compares policies.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Handoff {
+    pub version: String,
+    pub manifest: String,
+    pub result_id: String,
+    pub policy: [u8; 32],
+}
 const STALL: Duration = Duration::from_secs(30);
 // Leave time for a competing installer to acquire bin/.lock.
 const TRANSFER: Duration = Duration::from_secs(240);
@@ -106,9 +117,15 @@ pub(crate) fn restage(bin: &Dir, version: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The only variable part of the handoff is which files to fetch. Request
-/// their indices in manifest order. An acknowledgement follows durable publication.
-pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Manifest) -> io::Result<bool> {
+/// Keep the socket open until restart so the source holds activation steady.
+pub fn stage(
+    bin: &Dir,
+    sys: &dyn System,
+    gid: u32,
+    version: &str,
+    manifest: &Manifest,
+    result_id: &str,
+) -> io::Result<(bool, Option<UnixStream>)> {
     let existed = bin.lstat(version)?.is_some();
     // A retry after publication, or a requested rollback to the retained release.
     let installed = if let Ok(dir) = bin.subdir(version)
@@ -122,9 +139,10 @@ pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Ma
         false
     };
     // After an acknowledged handoff the edge has no reason to reconnect.
-    // A sender is required only if a file still needs to be transferred.
+    // Recovery can reuse a complete transfer and its recorded policy.
     let mut stream = match sys.release_stream(bin, gid) {
         Ok(mut stream) => {
+            bin.remove(HANDOFF)?;
             stream.set_write_timeout(Some(STALL))?;
             stream.write_all(manifest.id().as_bytes())?;
             Some(stream)
@@ -134,16 +152,55 @@ pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Ma
     };
     if !installed {
         transfer(bin, sys, gid, manifest, stream.as_mut())?;
+    }
+    // A source that cannot restart offline leaves the files in private staging.
+    let handoff = offline_handoff(bin, stream.as_mut(), version, manifest, result_id)?;
+    if !installed {
         if existed {
             bin.remove(version)?;
         }
         bin.rename(INCOMING, version)?;
         bin.sync()?;
     }
-    if let Some(mut stream) = stream {
-        stream.write_all(&[u8::MAX])?;
+    bin.write_atomic(sys, HANDOFF, &serde_json::to_vec(&handoff)?, 0o640, (0, gid))?;
+    if let Some(sender) = &mut stream {
+        sender.write_all(&[u8::MAX])?;
     }
-    Ok(!existed)
+    Ok((!existed, stream))
+}
+
+fn offline_handoff(
+    bin: &Dir,
+    stream: Option<&mut UnixStream>,
+    version: &str,
+    manifest: &Manifest,
+    result_id: &str,
+) -> io::Result<Handoff> {
+    let digest = manifest.id().to_hex().to_string();
+    let policy = if let Some(sender) = stream {
+        sender.set_read_timeout(Some(STALL))?;
+        sender.write_all(&[u8::MAX])?;
+        let mut policy = [0; 32];
+        sender.read_exact(&mut policy)?;
+        policy
+    } else {
+        // Recovery without a sender needs both the verified files and the
+        // running edge's approval from the interrupted handoff.
+        let bytes = bin
+            .read_bounded(HANDOFF, 1024, true)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let previous: Handoff = serde_json::from_slice(&bytes)?;
+        if previous.manifest != digest || previous.version != version {
+            return Err(io::Error::other("offline handoff belongs to another release"));
+        }
+        previous.policy
+    };
+    Ok(Handoff {
+        version: version.to_owned(),
+        manifest: digest,
+        result_id: result_id.to_owned(),
+        policy,
+    })
 }
 
 fn transfer(

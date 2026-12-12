@@ -29,7 +29,7 @@ use crate::systemd::{Systemd, is_running};
 use crate::units::{self, EDGE, HELPER, Installed, UPDATE_SERVICE};
 use crate::{accounts, log, result};
 
-/// Readiness: up to 120 s for `state.json.ready_version == <version>` (edge.md §14 step 4).
+/// Maximum wait for this candidate to restore filtering and acknowledge this run.
 pub const READY_WAIT: Duration = Duration::from_secs(120);
 
 fn readiness_deadline() -> Duration {
@@ -42,7 +42,7 @@ fn readiness_deadline() -> Duration {
 const READY_POLL: Duration = Duration::from_millis(500);
 // The signed document and signature are JSON strings, including escape expansion.
 const PENDING_MAX: u64 = 512 * 1024;
-const STATE_MAX: u64 = 16 * 1024 * 1024;
+pub const READY_FILE: &str = ".update-ready.json";
 const REQUEST_ID_MAX: usize = 256;
 pub const CURRENT: &str = "current";
 
@@ -156,7 +156,18 @@ pub fn run(env: &Env) -> Result<RunEnd> {
         unrecorded: Cell::new(false),
     };
     let end = match lock {
-        Ok(_lock) => run.locked()?,
+        Ok(_lock) => {
+            let end = run.locked()?;
+            // The receipt is for interrupted runs only. A later request for
+            // this version needs a new policy from the serving edge.
+            if !run.unrecorded.get()
+                && matches!(run.bin.lstat(snapshot::NAME), Ok(None))
+                && let Err(e) = run.bin.remove(release::HANDOFF)
+            {
+                log(&format!("can't remove handoff receipt: {e}"));
+            }
+            end
+        }
         Err(e) => run.lock_timed_out(&e),
     };
     Ok(match end {
@@ -296,8 +307,15 @@ impl Run<'_> {
                     ));
                 }
             };
-        let created_version_dir = match release::stage(&self.bin, self.sys, self.gid, &version, &manifest) {
-            Ok(created) => created,
+        let (created_version_dir, _sender) = match release::stage(
+            &self.bin,
+            self.sys,
+            self.gid,
+            &version,
+            &manifest,
+            &self.result_id,
+        ) {
+            Ok(staged) => staged,
             Err(e) => {
                 log(&format!("stage: {e}"));
                 return Ok(self.finish(
@@ -381,6 +399,11 @@ impl Run<'_> {
         // Success: the result first, so a failed or interrupted snapshot delete can't later
         // trigger a rollback (see `recover`).
         let r = self.write_result(Outcome::Ok, None, request_id, version.clone());
+        if self.unrecorded.get() {
+            // Until the edge can see this run's success it has only a trial.
+            // Preserve the snapshot and request for interrupted-run recovery.
+            return Ok(RunEnd::Result(r));
+        }
         if let Err(e) = self.sys.checkpoint("result-written") {
             log(&format!("{e}"));
         }
@@ -583,12 +606,16 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Waits for `state.json.ready_version == version`, reading it relative to the open
-    /// `data_dir` without following links.
+    /// A previous update to the same version cannot confirm this attempt.
     fn wait_ready(&self, data: &Dir, version: &str, deadline: Duration) -> bool {
         let start = self.sys.monotonic();
         loop {
-            if read_ready_version(data).as_deref() == Some(version) {
+            if data
+                .read_bounded(READY_FILE, 1024, true)
+                .ok()
+                .and_then(|bytes| parse_ready_version(&bytes))
+                .is_some_and(|r| r.result_id == self.result_id && r.ready_version == version)
+            {
                 return true;
             }
             if self.sys.monotonic().saturating_sub(start) >= deadline {
@@ -1086,19 +1113,13 @@ fn parse_pending(bytes: &[u8]) -> PendingState {
     }
 }
 
-#[derive(Deserialize)]
-struct StateReady {
-    #[serde(default)]
-    ready_version: Option<String>,
+#[derive(serde::Serialize, Deserialize)]
+pub struct StateReady {
+    pub result_id: String,
+    pub ready_version: String,
 }
 
-/// `state.json`'s `ready_version`, read relative to the open `data_dir` with `O_NOFOLLOW`.
-pub fn read_ready_version(data: &Dir) -> Option<String> {
-    let bytes = data.read_bounded("state.json", STATE_MAX, false).ok()?;
-    parse_ready_version(&bytes)
-}
-
-/// Parses `state.json` (untrusted) for `ready_version`. Public for the fuzz target.
-pub fn parse_ready_version(bytes: &[u8]) -> Option<String> {
-    serde_json::from_slice::<StateReady>(bytes).ok()?.ready_version
+/// Parse the candidate's bounded readiness report. Public for the fuzz target.
+pub fn parse_ready_version(bytes: &[u8]) -> Option<StateReady> {
+    serde_json::from_slice(bytes).ok()
 }

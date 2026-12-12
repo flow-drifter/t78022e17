@@ -1,4 +1,4 @@
-//! The edge's `state.json`, read for `ready_version` (edge.md §14 step 4).
+//! Parse the edge candidate’s bounded readiness report.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

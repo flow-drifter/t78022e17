@@ -564,15 +564,41 @@ fn an_edge_refusing_an_incompatible_helper_never_reads_ready_and_rolls_back() {
 }
 
 #[test]
-fn state_json_link_is_not_followed() {
+fn stale_readiness_for_the_same_version_cannot_confirm_a_new_run() {
     let w = installed();
     w.sys.st.borrow_mut().ready = Ready::Silent;
-    std::fs::remove_file(w.real("/data/picket/var/state.json")).unwrap();
-    std::fs::write(w.real("/elsewhere.json"), r#"{"ready_version": "1.5.0"}"#).unwrap();
-    std::os::unix::fs::symlink(w.real("/elsewhere.json"), w.real("/data/picket/var/state.json")).unwrap();
+    std::fs::write(
+        w.real("/data/picket/var/.update-ready.json"),
+        r#"{"ready_version":"1.5.0","result_id":"aaaaaaaaaaaaaaaa"}"#,
+    )
+    .unwrap();
     w.release("1.5.0", None);
     w.pending("1.5.0", None, false);
     failed(&w, stage::READINESS);
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+}
+
+#[test]
+fn readiness_link_is_not_followed() {
+    let w = installed();
+    w.sys.st.borrow_mut().ready = Ready::Silent;
+    w.release("1.5.0", None);
+    w.pending("1.5.0", None, false);
+    // Predict this run's ID so that only the symlink makes the report invalid.
+    let saved = w.sys.st.borrow().rand;
+    let id = format!("{:016x}", w.sys.random_u64().unwrap());
+    w.sys.st.borrow_mut().rand = saved;
+    std::fs::write(
+        w.real("/elsewhere.json"),
+        serde_json::json!({"ready_version": "1.5.0","result_id":id}).to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        w.real("/elsewhere.json"),
+        w.real("/data/picket/var/.update-ready.json"),
+    )
+    .unwrap();
+    assert_eq!(failed(&w, stage::READINESS).result_id, id);
     assert_eq!(w.current().as_deref(), Some("1.4.0"));
 }
 
@@ -1399,7 +1425,7 @@ fn a_result_that_cannot_be_written_keeps_the_request() {
     let r = failed(&w, stage::READINESS);
     assert_eq!(r.request_id.as_deref(), Some("req-1"));
 
-    // After a successful update: the next run finds it installed and records ok, touching nothing.
+    // Without a durable result the candidate is still waiting for confirmation.
     let w = installed();
     w.release("1.5.0", None);
     w.pending("1.5.0", Some("req-2"), false);
@@ -1410,7 +1436,7 @@ fn a_result_that_cannot_be_written_keeps_the_request() {
     }
     assert!(w.pending_path().exists(), "the request is kept");
     assert_eq!(w.current().as_deref(), Some("1.5.0"));
-    assert!(!w.snapshot_exists(), "never rolled back later");
+    assert!(w.snapshot_exists(), "the interrupted trial can be recovered");
     std::fs::remove_dir(result_path(&w)).unwrap();
     w.sys.clear_calls();
     let r = result(w.update());
@@ -1418,7 +1444,8 @@ fn a_result_that_cannot_be_written_keeps_the_request() {
         (r.outcome, r.version.as_str(), r.request_id.as_deref()),
         (Outcome::Ok, "1.5.0", Some("req-2"))
     );
-    assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
+    assert!(!w.snapshot_exists());
+    assert_eq!(w.current().as_deref(), Some("1.5.0"));
     assert!(!w.pending_path().exists());
 }
 

@@ -322,6 +322,23 @@ impl FakeSystem {
             (Ready::All, Some(_)) => true,
             (Ready::Except(v) | Ready::Incompatible(v), Some(ver)) => !v.contains(ver),
         };
+        if ok
+            && let Some(version) = &version
+            && let Ok(bytes) = std::fs::read(self.real(&bin).join(crate::release::HANDOFF))
+            && let Ok(trial) = serde_json::from_slice::<crate::release::Handoff>(&bytes)
+            && *version == trial.version
+        {
+            let report = crate::update::StateReady {
+                result_id: trial.result_id,
+                ready_version: version.clone(),
+            };
+            std::fs::write(
+                self.real(&data).join(crate::update::READY_FILE),
+                serde_json::to_vec(&report).unwrap(),
+            )
+            .unwrap();
+            return true;
+        }
         let state = match (ok, version) {
             (true, Some(v)) => format!("{{\"ready_version\": \"{v}\", \"other\": [1, 2]}}"),
             _ => "{\"ready_version\": null}".into(),
@@ -655,7 +672,12 @@ impl System for FakeSystem {
                 .get(&id)
                 .ok_or_else(|| io::Error::other("unexpected manifest"))?;
             let mut index = [0];
-            while edge.read_exact(&mut index).is_ok() && index[0] != u8::MAX {
+            while edge.read_exact(&mut index).is_ok() {
+                if index[0] == u8::MAX {
+                    edge.write_all(&[0; 32])?;
+                    edge.read_exact(&mut index)?;
+                    break;
+                }
                 let file = &files[usize::from(index[0])];
                 edge.write_all(file)?;
                 if file.is_empty() {

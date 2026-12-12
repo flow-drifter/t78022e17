@@ -78,6 +78,7 @@
 
 pub mod counts;
 pub mod executed;
+pub(crate) mod handoff;
 pub mod journal;
 pub mod load;
 pub mod pages;
@@ -286,7 +287,9 @@ enum SwapAttempt {
 /// Bundle and verdict-set state that survives activations.
 pub struct BundleManager {
     pub pages: Arc<FilePages>,
-    lock: tokio::sync::Mutex<()>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    /// An update candidate may read the old store, but must leave it usable for rollback.
+    trial: AtomicBool,
     record: Mutex<Record>,
     heads: Mutex<HeadCache>,
     rich: Mutex<HashMap<String, Weak<RichSegment>>>,
@@ -1065,7 +1068,8 @@ impl BundleManager {
         let (refetch, rx) = pages::RefetchQueue::new();
         Arc::new(Self {
             pages: FilePages::new(metrics),
-            lock: tokio::sync::Mutex::new(()),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            trial: AtomicBool::new(false),
             record: Mutex::new(Record::default()),
             heads: Mutex::new(HeadCache::default()),
             rich: Mutex::new(HashMap::new()),
@@ -1863,6 +1867,9 @@ impl BundleManager {
     }
 
     fn persist(&self, edge: &Edge) {
+        if self.trial.load(Relaxed) {
+            return;
+        }
         let Some(dir) = store::hot_write_root(edge) else {
             return; // memory only (edge-unifi.md §1): nothing is written
         };
@@ -6876,6 +6883,9 @@ impl BundleManager {
     /// active cold part (a union's retained version's included) or verdict set still reads
     /// (edge.md §2), a replaced or dropped set's while a snapshot holds it (#153 §3.6).
     async fn gc(&self, edge: &Edge) {
+        if self.trial.load(Relaxed) {
+            return;
+        }
         // It may delete a file a later head names again: placed files are checked again.
         self.placed_lock().files.clear();
         let r = self.lock_record().clone();
