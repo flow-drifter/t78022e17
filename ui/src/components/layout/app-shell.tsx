@@ -322,7 +322,7 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
             </SheetContent>
           </Sheet>
           <span className="font-semibold lg:hidden">Picket</span>
-          <div className="ml-auto flex items-center gap-2 sm:gap-3">
+          <div className="ml-auto flex items-center min-[22rem]:gap-2 sm:gap-3">
             <AttentionButton {...attention} />
             {identity.data && <span className="hidden text-caption text-muted-foreground md:inline">core {identity.data.version}</span>}
             <ConnectionIndicator state={live} />

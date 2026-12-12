@@ -188,6 +188,16 @@
   html {
     color-scheme: light;
   }
+  @supports (scrollbar-gutter: stable) {
+    html {
+      scrollbar-gutter: stable;
+    }
+    /* Radix also compensates for the missing scrollbar. A layered important
+       rule takes precedence over its injected, unlayered important margin. */
+    body[data-scroll-locked] {
+      margin-right: 0 !important;
+    }
+  }
   html.dark {
     color-scheme: dark;
   }

@@ -711,6 +711,16 @@ issues does not fit one (#123). After a save that goes to the edges, §6.4 shows
 
 ## 7. Design system
 
+### Layout stability
+
+Keep the background and its scroll position steady while overlays open and close.
+Reserve space for the page scrollbar and for controls that load asynchronously.
+Handle scroll locking in the shared UI so individual screens never need to offset
+the page. Check movement during transitions as well as the final layout, with both
+space-consuming and overlay scrollbars.
+
+### Visual tokens
+
 Tokens are CSS custom properties in `src/index.css`, exposed to Tailwind 4 through `@theme`.
 Components use tokens only — no literal colours.
 
