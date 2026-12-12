@@ -1024,9 +1024,9 @@ offer() (
 	if [ "$kind" = bad ]; then printf ' ' >> "$manifest"; fi
 	digest=$(b3sum --no-names "$manifest")
 	python3 -I - "$manifest" "$digest" "$ver" "$request" > "$work/pending.json" <<-'EOF'
-		import json, sys
+		import json, secrets, sys
 		path, digest, version, request = sys.argv[1:]
-		print(json.dumps(dict(version=version, request_id=request, blake3=digest,
+		print(json.dumps(dict(transfer_id=secrets.randbits(64), version=version, request_id=request, blake3=digest,
 		    manifest=open(path).read(), minisig=open(path + ".minisig").read())))
 	EOF
 	as_root install -d -o picket -g picket -m 0750 /var/lib/picket/releases
@@ -1146,8 +1146,9 @@ edge_update() {
 	check "interrupted: the run reaches the switch" sh -c "
 		i=0; while [ \$i -lt 120 ]; do [ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ] && exit 0; i=\$((i + 1)); sleep 1; done; exit 1"
 	check "interrupted: killed active updater holding the snapshot" kill_interrupted_updater
-	# The sender has exited. The next run must reuse the verified files and reach readiness again.
-	check "interrupted update retries activation without a sender" expect_result e1-interrupted 400 failed readiness
+	# The sender has exited. Keep the verified files but require a fresh policy handoff.
+	check "interrupted update defers without fresh policy approval" expect_result e1-interrupted 400 failed stage
+	check "interrupted update keeps the staged binaries" as_root test -f /opt/picket/bin/.incoming/picket-edge
 	check "interrupted: a later run recovered from the snapshot" check_interrupted_recovery "$interrupted_cursor" "$vn"
 	check "interrupted: recovered to $v, services active" back_on_previous
 
@@ -1236,6 +1237,25 @@ cut_rule() { # -I|-D, port
 cut_core() { cut_rule -I "$1"; }
 restore_core() { while cut_rule -D "$1" 2>/dev/null; do :; done; }
 
+# The updater restarts the helper after the binaries and policy handoff are
+# durable, immediately before restarting the edge. Cut access at that boundary.
+offline_restart_rule() {
+	offline_port=$1
+	offline_dropin=/run/systemd/system/picket-edge-helper.service.d/60-package-ci-offline.conf
+	as_root install -d -m 0755 "$(dirname "$offline_dropin")" || return 1
+	printf '[Service]\nExecStartPre=+%s -I OUTPUT -p tcp -d 127.0.0.1 --dport %s -j REJECT --reject-with tcp-reset\n' \
+		"$(command -v iptables)" "$offline_port" | as_root tee "$offline_dropin" >/dev/null || return 1
+	as_root systemctl daemon-reload
+}
+
+clear_offline_restart() {
+	if [ -n "${offline_dropin:-}" ]; then
+		as_root rm -f "$offline_dropin" || return 1
+		as_root systemctl daemon-reload || return 1
+		offline_dropin=""
+	fi
+}
+
 core_offline() {
 	require_disposable
 	check "artifacts match the manifest" verify_manifest
@@ -1246,7 +1266,7 @@ core_offline() {
 	edge_port=""
 	# collect_evidence first: it reads the stage's exit status from $?, which any command before
 	# it would replace.
-	trap 'collect_evidence; [ -z "$edge_port" ] || restore_core "$edge_port"; rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root"' EXIT
+	trap 'collect_evidence; clear_offline_restart; [ -z "$edge_port" ] || restore_core "$edge_port"; rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root"' EXIT
 	check "no core installed yet" sh -c "! dpkg -s picket-core >/dev/null 2>&1"
 	check "UIDs/GIDs 880 and 881 free, no edge installed" edge_preflight
 	check "a local resolver for e2.picket.example.org on 127.0.0.1:$E2_UPSTREAM_PORT" e2_upstream
@@ -1298,10 +1318,14 @@ core_offline() {
 	check "reconnected: release state edge_older, next update" e2 versions "$edge" "$vn" "$v" edge_older update
 	e2_answers "reconnected, before the update"
 
+	check "cut access to core on the helper restart" offline_restart_rule "$edge_port"
 	req=$(e2 update "$edge") || die "the operator's update request"
 	check "the operator's update to $vn: success" expect_result "$req" 400 ok ""
 	# At the moment the updater reports success, not after the edge settles.
-	e2_answers "at the update's success"
+	check "edge is still cut off from core at success" cut_rule -C "$edge_port"
+	e2_answers "at the update's success with core unreachable"
+	check "remove the restart rule" clear_offline_restart
+	restore_core "$edge_port"
 	check "updated: bin/current -> $vn, services active" \
 		current_and_active "$vn" picket-edge-helper.service picket-edge.service
 	check "streamed release installed as root:picket 0750" installed_release "$vn"

@@ -37,6 +37,10 @@ def stream_release(directory: Path, digest: str) -> None:
                 stream.sendfile(payload)
             stream.sendall(bytes([index]))
         if receive(stream, 1) != b"\xff":
+            raise RuntimeError("expected durable binaries")
+        # This package fixture has no enrolled policy.
+        stream.sendall(bytes(32))
+        if receive(stream, 1) != b"\xff":
             raise RuntimeError("expected durable handoff")
 
 

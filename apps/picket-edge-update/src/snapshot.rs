@@ -21,7 +21,7 @@ pub const TEMP_NAME: &str = ".units-prev.tmp";
 pub const TRASH_PREFIX: &str = ".units-prev.trash-";
 const MANIFEST: &str = "snapshot.json";
 const UNITS: &str = "units";
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 const MANIFEST_MAX: u64 = 1024 * 1024;
 const UNIT_MAX: u64 = 1024 * 1024;
 
@@ -45,6 +45,8 @@ pub struct Manifest {
     /// The result id the run that wrote this snapshot uses: a result carrying it shows that run
     /// finished (see `update::recover`).
     pub result_id: String,
+    /// Identifies the pending file this run accepted, even after a reboot.
+    pub transfer_id: u64,
     pub request_id: Option<String>,
     /// The version being installed.
     pub version: String,

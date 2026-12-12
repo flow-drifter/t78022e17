@@ -78,13 +78,15 @@ that answers DNS, and it was working. The edge passes the approved
 
 The [live transfer](../edge-release.md) starts when the edge writes `pending.json`.
 A pending file alone cannot retire an install request. The updater acknowledges
-handoff after verifying and syncing every executable and publishing the version
-directory, before generating units or restarting. The edge records the request
+handoff after verifying and syncing every executable, publishing the version
+directory and storing the source's offline policy fingerprint. This happens
+before generating units or restarting. The edge records the request
 on acknowledgement or on a terminal updater result. A restart during download
 leaves the request eligible for another attempt. If activation is interrupted
-after handoff, the updater can finish the pending request from verified local
-files even when the edge has already acknowledged it. If recovery cannot clean
-up the old snapshot, the updater keeps the request pending and stops before
+after handoff, socket closure lets the serving edge change policy. The updater
+rechecks the local files and needs fresh approval from the serving edge before
+switching. Without a sender it reports a retryable staging failure. If recovery
+cannot clean up the old snapshot, the updater keeps the request pending and stops before
 another switch. Systemd waits 15 seconds before restarting a failed updater,
 longer than the service's 10-second start limit interval.
 
@@ -108,8 +110,30 @@ the same release again.
   between the downloaded document and the offered digest is retried by the edge
   before asking the updater to authenticate anything.
 - A timeout, short transfer, corrupt payload, full disk or local I/O error during
-  staging fails at `stage`. The edge retries with backoff, keeping the request ID.
-  Lock contention (`locked`) also permits another attempt. The updater rechecks
-  all retained executables and restarts an incomplete file from byte zero.
+  staging fails at `stage`. The same applies if the serving policy cannot yet
+  restart from disk. The edge retries with backoff, keeping the request ID.
+  The updater rechecks all retained executables and restarts an incomplete
+  file from byte zero.
+- Only the installation lock owner writes results or retires requests. On a
+  lock timeout the updater exits unsuccessfully and systemd retries. This keeps
+  the previous run's confirmation visible to the candidate.
 - A unit or readiness failure rolls back locally. A duplicate request with a
   terminal result leaves that result in place and does no work.
+
+## 3. Offline readiness (#684)
+
+A candidate must load the policy that was working at handoff before binding DNS.
+Only a source without an active or stored policy can authorize readiness without
+a DNS listener. The updater accepts a report only for the target version and its
+current run ID. Each candidate start clears the previous readiness report before
+loading the policy. The updater checks that systemd reports the edge active
+and the report still matches. The candidate waits for success before replacing
+stored state or reclaiming policy files. If the updater cannot record success,
+it keeps the snapshot and request for interrupted-run recovery. After recording
+the result, it keeps the snapshot until the request is durably removed or
+replaced. This lets a cleanup retry preserve the trial's result ID even for
+automatic updates without a core request ID. If rollback
+cannot restore the link or restart the edge, the updater keeps the request
+and snapshot. Systemd retries recovery even across a reboot. A persistent
+local failure requires operator repair. The [release protocol](../edge-release.md)
+describes the checks and the two socket acknowledgements.

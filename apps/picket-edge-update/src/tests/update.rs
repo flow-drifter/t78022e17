@@ -564,15 +564,41 @@ fn an_edge_refusing_an_incompatible_helper_never_reads_ready_and_rolls_back() {
 }
 
 #[test]
-fn state_json_link_is_not_followed() {
+fn stale_readiness_for_the_same_version_cannot_confirm_a_new_run() {
     let w = installed();
     w.sys.st.borrow_mut().ready = Ready::Silent;
-    std::fs::remove_file(w.real("/data/picket/var/state.json")).unwrap();
-    std::fs::write(w.real("/elsewhere.json"), r#"{"ready_version": "1.5.0"}"#).unwrap();
-    std::os::unix::fs::symlink(w.real("/elsewhere.json"), w.real("/data/picket/var/state.json")).unwrap();
+    std::fs::write(
+        w.real("/data/picket/var/.update-ready.json"),
+        r#"{"ready_version":"1.5.0","result_id":"aaaaaaaaaaaaaaaa"}"#,
+    )
+    .unwrap();
     w.release("1.5.0", None);
     w.pending("1.5.0", None, false);
     failed(&w, stage::READINESS);
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+}
+
+#[test]
+fn readiness_link_is_not_followed() {
+    let w = installed();
+    w.sys.st.borrow_mut().ready = Ready::Silent;
+    w.release("1.5.0", None);
+    w.pending("1.5.0", None, false);
+    // Predict this run's ID so that only the symlink makes the report invalid.
+    let saved = w.sys.st.borrow().rand;
+    let id = format!("{:016x}", w.sys.random_u64().unwrap());
+    w.sys.st.borrow_mut().rand = saved;
+    std::fs::write(
+        w.real("/elsewhere.json"),
+        serde_json::json!({"ready_version": "1.5.0","result_id":id}).to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        w.real("/elsewhere.json"),
+        w.real("/data/picket/var/.update-ready.json"),
+    )
+    .unwrap();
+    assert_eq!(failed(&w, stage::READINESS).result_id, id);
     assert_eq!(w.current().as_deref(), Some("1.4.0"));
 }
 
@@ -1028,13 +1054,53 @@ fn lock_contention_times_out() {
     w.release("1.5.0", None);
     w.pending("1.5.0", Some("req"), false);
     let start = w.sys.st.borrow().clock;
-    let r = failed(&w, stage::LOCKED);
-    assert_eq!(
-        (r.version.as_str(), r.request_id.as_deref()),
-        ("1.5.0", Some("req"))
-    );
+    let run = crate::update::run(&crate::update::Env {
+        root: &w.root,
+        sys: &w.sys,
+        platform: w.layout.platform,
+        data_dir: None,
+    });
+    assert!(run.is_err());
+    assert!(w.pending_path().exists());
+    assert!(w.result().is_none());
     assert!(w.sys.st.borrow().clock - start >= crate::lock::LOCK_WAIT);
     assert_unchanged(&w, &before);
+}
+
+#[test]
+fn a_lock_timeout_cannot_overwrite_the_result_of_a_live_trial() {
+    let w = installed();
+    w.release("1.5.0", None);
+    w.pending("1.5.0", Some("req"), false);
+    w.update_crashing("result-written", 1);
+    let original = w.result().unwrap();
+    assert_eq!(original.outcome, Outcome::Ok);
+    let holder = std::fs::File::open(w.real("/data/picket/bin/.lock")).unwrap();
+    holder.lock().unwrap();
+
+    let run = crate::update::run(&crate::update::Env {
+        root: &w.root,
+        sys: &w.sys,
+        platform: w.layout.platform,
+        data_dir: None,
+    });
+    assert_eq!(w.result().as_ref(), Some(&original));
+    assert!(w.pending_path().exists());
+    assert!(run.is_err());
+    drop(holder);
+    assert_eq!(w.update(), RunEnd::Duplicate);
+    assert_eq!(w.result(), Some(original));
+}
+
+#[test]
+fn an_exited_candidate_cannot_confirm_during_the_restart_delay() {
+    let w = installed();
+    w.sys.st.borrow_mut().ready = Ready::ExitAfterReport;
+    w.release("1.5.0", None);
+    w.pending("1.5.0", None, false);
+    failed(&w, stage::READINESS);
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    assert_eq!(w.sys.state(EDGE), "active");
 }
 
 mod interrupted {
@@ -1147,18 +1213,30 @@ mod interrupted {
     }
 
     #[test]
-    fn cut_off_after_the_switch() {
+    fn cut_off_after_the_switch_needs_fresh_policy_but_no_more_payloads() {
+        use std::os::unix::fs::MetadataExt;
         let w = installed();
         w.release("1.5.0", None);
-        w.pending("1.5.0", None, false);
+        w.pending("1.5.0", Some("req"), false);
         w.update_crashing("switched", 1);
-        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        let path = w.real("/data/picket/bin/1.5.0/picket-edge");
+        let original = std::fs::File::open(&path).unwrap();
         w.sys.clear_calls();
-        w.sys.st.borrow_mut().payloads.clear();
-        w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
-        failed(&w, stage::READINESS);
+        let mut files = std::mem::take(&mut w.sys.st.borrow_mut().payloads);
+        // The source was free to activate another policy while the updater was down.
+        failed(&w, stage::STAGE);
         assert_eq!(w.current().as_deref(), Some("1.4.0"));
-        assert_eq!(w.version_dirs(), ["1.4.0"]);
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
+        assert!(w.exists("/data/picket/bin/.incoming"));
+
+        // The next sender can approve the policy but cannot provide any binaries.
+        for file in files.values_mut().next().unwrap() {
+            file.clear();
+        }
+        w.sys.st.borrow_mut().payloads = files;
+        w.pending("1.5.0", Some("req"), false);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+        assert_eq!(original.metadata().unwrap().ino(), path.metadata().unwrap().ino());
     }
 
     #[test]
@@ -1170,19 +1248,13 @@ mod interrupted {
         assert!(w.exists("/data/picket/bin/.units-prev.tmp"));
         assert!(!w.snapshot_exists());
         w.sys.clear_calls();
-        // The edge has retired the request and will not start another transfer.
         w.sys.st.borrow_mut().payloads.clear();
-        let r = result(w.update());
-        assert_eq!(r.outcome, Outcome::Ok);
+        let r = failed(&w, stage::STAGE);
         assert_eq!(r.request_id.as_deref(), Some("req"));
-        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
         assert!(!w.exists("/data/picket/bin/.units-prev.tmp"));
-        let calls = w.sys.calls();
-        let units = calls.iter().position(|c| c.starts_with("units 1.5.0")).unwrap();
-        assert!(
-            mutating(&calls[..units]).is_empty(),
-            "nothing to roll back: {calls:?}"
-        );
+        assert!(mutating(&w.sys.calls()).is_empty());
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
     }
 
     #[test]
@@ -1219,7 +1291,9 @@ mod interrupted {
         w.release("1.5.0", None);
         w.pending("1.5.0", Some("req"), false);
         w.update_crashing("switched", 1);
-        w.sys.st.borrow_mut().payloads.clear();
+        for file in w.sys.st.borrow_mut().payloads.values_mut().next().unwrap() {
+            file.clear();
+        }
         w.sys
             .st
             .borrow_mut()
@@ -1256,7 +1330,9 @@ mod interrupted {
         w.pending("1.5.0", Some("req"), false);
         w.update_crashing("snapshot-before-rename", 1);
         w.sys.clear_calls();
-        w.sys.st.borrow_mut().payloads.clear();
+        for file in w.sys.st.borrow_mut().payloads.values_mut().next().unwrap() {
+            file.clear();
+        }
         std::fs::remove_file(w.real("/data/picket/bin/1.5.0/picket-edge-helper")).unwrap();
         failed(&w, stage::STAGE);
         assert_eq!(w.current().as_deref(), Some("1.4.0"));
@@ -1286,16 +1362,46 @@ mod interrupted {
     }
 
     #[test]
+    fn a_finished_snapshot_cannot_consume_a_new_automatic_attempt_at_the_same_version() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
+        w.sys
+            .st
+            .borrow_mut()
+            .fail_checkpoint
+            .insert("snapshot-delete".into());
+        let first = failed(&w, stage::READINESS);
+        assert!(w.snapshot_exists());
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+
+        // Core has since offered a different release and then offered 1.5.0 again.
+        w.sys.st.borrow_mut().fail_checkpoint.clear();
+        w.sys.st.borrow_mut().ready = Ready::All;
+        w.pending("1.5.0", None, false);
+        let retry = result(w.update());
+        assert_eq!(retry.outcome, Outcome::Ok);
+        assert_ne!(retry.result_id, first.result_id);
+        assert!(retry.request_id.is_none());
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        assert!(!w.pending_path().exists());
+        assert!(!w.snapshot_exists());
+    }
+
+    #[test]
     fn cut_off_between_the_result_and_the_snapshot_delete() {
         let w = installed();
         w.release("1.5.0", None);
-        w.pending("1.5.0", Some("req"), false);
+        // An automatic update has no request ID to deduplicate after a crash.
+        w.pending("1.5.0", None, false);
         w.update_crashing("result-written", 1);
         let r = w.result().unwrap();
         assert_eq!(r.outcome, Outcome::Ok);
         assert!(w.snapshot_exists());
         w.sys.clear_calls();
         assert_eq!(w.update(), RunEnd::Duplicate);
+        assert!(!w.pending_path().exists());
         assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
         assert_eq!(w.current().as_deref(), Some("1.5.0"));
         assert_eq!(w.result(), Some(r));
@@ -1399,7 +1505,7 @@ fn a_result_that_cannot_be_written_keeps_the_request() {
     let r = failed(&w, stage::READINESS);
     assert_eq!(r.request_id.as_deref(), Some("req-1"));
 
-    // After a successful update: the next run finds it installed and records ok, touching nothing.
+    // Without a durable result the candidate is still waiting for confirmation.
     let w = installed();
     w.release("1.5.0", None);
     w.pending("1.5.0", Some("req-2"), false);
@@ -1410,7 +1516,7 @@ fn a_result_that_cannot_be_written_keeps_the_request() {
     }
     assert!(w.pending_path().exists(), "the request is kept");
     assert_eq!(w.current().as_deref(), Some("1.5.0"));
-    assert!(!w.snapshot_exists(), "never rolled back later");
+    assert!(w.snapshot_exists(), "the interrupted trial can be recovered");
     std::fs::remove_dir(result_path(&w)).unwrap();
     w.sys.clear_calls();
     let r = result(w.update());
@@ -1418,7 +1524,8 @@ fn a_result_that_cannot_be_written_keeps_the_request() {
         (r.outcome, r.version.as_str(), r.request_id.as_deref()),
         (Outcome::Ok, "1.5.0", Some("req-2"))
     );
-    assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
+    assert!(!w.snapshot_exists());
+    assert_eq!(w.current().as_deref(), Some("1.5.0"));
     assert!(!w.pending_path().exists());
 }
 
@@ -1436,7 +1543,12 @@ fn a_slow_failing_run_is_not_cut_short_by_systemd() {
     w.release("1.5.0", None);
     w.pending("1.5.0", None, false);
     let start = w.sys.st.borrow().clock;
-    failed(&w, stage::ROLLBACK);
+    let RunEnd::RestorePending(r) = w.update() else {
+        panic!("systemd must retry the failed edge restart");
+    };
+    assert_eq!(r.stage.as_deref(), Some(stage::ROLLBACK));
+    assert_eq!(w.result(), Some(r));
+    assert!(w.pending_path().exists());
     let took = w.sys.st.borrow().clock - start;
     assert!(took > std::time::Duration::from_secs(30 * 60), "{took:?}");
     let unit = w.unit_text(UPDATE_SERVICE).unwrap();

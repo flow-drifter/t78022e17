@@ -223,9 +223,8 @@ pub fn run<S: AsRef<str>>(
                 // Every outcome the edge should see is in update-result.json; exiting 0 keeps
                 // the path unit and the service out of systemd's failure handling.
                 Ok(RunEnd::Nothing | RunEnd::Duplicate | RunEnd::Result(_)) => 0,
-                // The result couldn't be written: pending.json is kept for a later run, and the
-                // failed service shows in the journal and `systemctl status`.
-                Ok(RunEnd::Unrecorded(_)) => 1,
+                // Let systemd retry from pending.json or the rollback snapshot.
+                Ok(RunEnd::Unrecorded(_) | RunEnd::RestorePending(_)) => 1,
                 Err(e) => {
                     log(&e.to_string());
                     1

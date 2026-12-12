@@ -158,7 +158,7 @@ impl<E: Into<anyhow::Error>> From<E> for JobError {
 struct Job {
     key: Key,
     request_id: Option<String>,
-    state: Arc<crate::state::StateStore>,
+    edge: Arc<Edge>,
     /// For the journal: what asked for it.
     what: String,
     downgrade_from: Option<String>,
@@ -180,7 +180,7 @@ impl Job {
     }
 
     async fn run(&self) -> std::result::Result<bool, JobError> {
-        let before = self.state.get();
+        let before = self.edge.state.get();
         let (version, id) = &self.key;
         let bytes = self.metadata("manifest.json", MAX_MANIFEST).await?;
         if picket_api::ids::object_id(&bytes) != *id {
@@ -190,6 +190,7 @@ impl Job {
         let manifest = Manifest::verify(&bytes[..], &sig[..], &self.release_keys, version, self.arch)
             .map_err(|e| JobError::Refused(e.into()))?;
         let pending = Pending {
+            transfer_id: rand::random(),
             version: version.clone(),
             blake3: id.clone(),
             manifest: String::from_utf8(bytes.to_vec())?,
@@ -227,7 +228,8 @@ impl Job {
             // Commit the receipt while we own the transfer slot. If an updater
             // result or a different request got there first, let result import
             // settle this request. A fresh attempt takes its own snapshot.
-            self.state
+            self.edge
+                .state
                 .update_async(move |s| {
                     if s.update == before.update && s.applied.install_now == before.applied.install_now {
                         s.set_install(id);
@@ -263,7 +265,7 @@ impl Job {
         loop {
             let index = stream.read_u8().await?;
             if index == u8::MAX {
-                return Ok(());
+                return self.edge.bundles.handoff(&self.edge, stream).await;
             }
             let i = usize::from(index);
             anyhow::ensure!((next..entries.len()).contains(&i), "invalid updater request");
@@ -317,7 +319,7 @@ impl ReleaseHandoff {
     /// automatic retries.
     fn next(
         &self,
-        edge: &Edge,
+        edge: &Arc<Edge>,
         request_id: Option<&str>,
         offer: &ReleaseOffer,
         explicit: bool,
@@ -370,7 +372,7 @@ impl ReleaseHandoff {
             Box::new(Job {
                 key,
                 request_id: request_id.map(str::to_owned),
-                state: Arc::clone(&edge.state),
+                edge: Arc::clone(edge),
                 what,
                 downgrade_from: offer
                     .install_now
@@ -418,7 +420,7 @@ impl ReleaseHandoff {
     /// goes on past that (it still hands the release over when it ends); [`HandOff::Later`] when
     /// another handoff is pending, there is no core session, the offer was refused or a download
     /// is in progress.
-    pub async fn hand_off_release(&self, edge: &Edge, offer: &ReleaseOffer) -> Result<HandOff> {
+    pub async fn hand_off_release(&self, edge: &Arc<Edge>, offer: &ReleaseOffer) -> Result<HandOff> {
         let (job, slot) = match self.next(edge, None, offer, true)? {
             Next::Later(why) => return Ok(HandOff::Later(why)),
             Next::Go(j, s) => (j, s),
@@ -435,7 +437,7 @@ impl ReleaseHandoff {
     }
 
     /// Start the download in the background so convergence can continue.
-    fn start(&self, edge: &Edge, request_id: Option<&str>, offer: &ReleaseOffer) -> Result<()> {
+    fn start(&self, edge: &Arc<Edge>, request_id: Option<&str>, offer: &ReleaseOffer) -> Result<()> {
         if let Next::Go(job, slot) = self.next(edge, request_id, offer, false)? {
             drop(self.spawn(job, slot, request_id.is_none()));
         }
@@ -472,11 +474,11 @@ pub fn auto_due_for(
 
 #[async_trait]
 impl UpdateHandoff for ReleaseHandoff {
-    async fn hand_off(&self, edge: &Edge, req: &InstallNow, offer: &ReleaseOffer) -> Result<()> {
+    async fn hand_off(&self, edge: &Arc<Edge>, req: &InstallNow, offer: &ReleaseOffer) -> Result<()> {
         self.start(edge, Some(&req.id), offer)
     }
 
-    async fn auto_update(&self, edge: &Edge, offer: &ReleaseOffer) -> Result<()> {
+    async fn auto_update(&self, edge: &Arc<Edge>, offer: &ReleaseOffer) -> Result<()> {
         let key = (offer.version.clone(), offer.blake3.clone());
         if self
             .lock()
@@ -489,13 +491,13 @@ impl UpdateHandoff for ReleaseHandoff {
         self.start(edge, None, offer)
     }
 
-    async fn hand_off_now(&self, edge: &Edge, offer: &ReleaseOffer) -> Result<HandOff> {
+    async fn hand_off_now(&self, edge: &Arc<Edge>, offer: &ReleaseOffer) -> Result<HandOff> {
         self.hand_off_release(edge, offer).await
     }
 }
 
 /// `picket-edge update`: what is offered, and with `install`, hand it over now.
-pub async fn update_command(edge: &Edge, install: bool) -> Result<serde_json::Value> {
+pub async fn update_command(edge: &Arc<Edge>, install: bool) -> Result<serde_json::Value> {
     let offer = edge.active().config.as_ref().and_then(|c| c.release.clone());
     let state = edge.state.get();
     let mut v = serde_json::json!({

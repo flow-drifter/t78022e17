@@ -1,0 +1,280 @@
+//! Freeze the serving policy at the verified transfer, then reproduce it offline
+//! before starting any DNS listener in the candidate.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+
+use anyhow::{Context, Result, ensure};
+use picket_api::logs::BundleVersion;
+use picket_bundle::head::Head;
+use picket_bundle::matcher::Cold;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+use super::{
+    BundleManager, cold_files_of, hot_files,
+    store::{self, Tree},
+};
+use crate::edge::Edge;
+use crate::fsutil::read_nofollow_bounded;
+
+/// Reserved for a first enrolment with no stored policy.
+pub(crate) const EMPTY: [u8; 32] = [0; 32];
+
+impl BundleManager {
+    /// The updater has synced the binaries. Keep the activation lock until it
+    /// closes the socket on failure or restarts this service.
+    pub(crate) async fn handoff(&self, edge: &Arc<Edge>, mut stream: UnixStream) -> Result<()> {
+        let guard = Arc::clone(&self.lock).lock_owned().await;
+        // Convergence publishes the new config under the activation lock,
+        // then saves its file and state entry immediately after releasing it.
+        if let Some(hash) = edge.active().config_hash.clone() {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !edge.state.get().configs.iter().any(|c| c.hash == hash) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .context("active configuration has not reached disk")?;
+        }
+        let source = Arc::clone(edge);
+        let digest = tokio::task::spawn_blocking(move || policy(&source, true)).await??;
+        stream.write_all(&digest).await?;
+        ensure!(
+            stream.read_u8().await? == u8::MAX,
+            "updater refused offline handoff"
+        );
+        tokio::spawn(async move {
+            let _closed = stream.read_u8().await;
+            drop(guard);
+        });
+        Ok(())
+    }
+
+    pub(crate) fn set_trial(&self, active: bool) {
+        self.trial.store(active, Relaxed);
+    }
+
+    pub(crate) fn in_trial(&self) -> bool {
+        self.trial.load(Relaxed)
+    }
+}
+
+/// Use full object IDs. The query log's short IDs are for display only.
+/// Include what actually loaded, so a previously missing bundle does not
+/// prevent an update and a newly missing one cannot pass.
+pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
+    let active = edge.active();
+    let state = edge.state.get();
+    let Some(config) = &active.config_hash else {
+        ensure!(
+            state.configs.is_empty() && edge.bundles.record().configs.is_empty(),
+            "stored policy has not loaded"
+        );
+        return Ok(EMPTY);
+    };
+    ensure!(
+        !edge.bundles.journal_pending() && !edge.bundles.has_pending_revert(),
+        "policy activation is incomplete"
+    );
+    if check_disk {
+        ensure!(
+            crate::convergence::load_stored(&edge.layout, &state)
+                .iter()
+                .any(|(s, _, _)| s.hash == *config),
+            "active configuration is not stored"
+        );
+        ensure!(
+            active.bundles.bundles.is_empty() || store::hot_write_root(edge).is_some(),
+            "active bundles are in memory only"
+        );
+    }
+    let mut heads = BTreeMap::new();
+    for (name, bundle) in &active.bundles.bundles {
+        ensure!(
+            matches!(bundle.versions(), BundleVersion::Plain(_)),
+            "bundle {name} is mid-transition"
+        );
+        let cold = matches!(bundle.cold(), Cold::Loaded(_));
+        if check_disk {
+            stored_bundle(edge, name, bundle.head(), cold)
+                .with_context(|| format!("bundle {name} cannot restart offline"))?;
+        }
+        heads.insert(name.as_ref(), (bundle.head(), cold));
+    }
+    let sets = edge.bundles.sets.load();
+    if check_disk && (!heads.is_empty() || !sets.is_empty()) {
+        ensure!(
+            BundleManager::disk_record(edge).maps_for(config).is_some(),
+            "active filter references are not stored"
+        );
+        for (name, set) in sets.iter() {
+            stored_set(edge, name, &set.head)?;
+        }
+    }
+    let verdicts: BTreeMap<_, _> = sets.iter().map(|(name, set)| (name, set.head.as_ref())).collect();
+    let bytes = serde_json::to_vec(&(config, heads, verdicts))?;
+    Ok(*blake3::hash(&bytes).as_bytes())
+}
+
+fn stored(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_file())
+}
+
+fn stored_set(edge: &Edge, name: &str, id: &str) -> Result<()> {
+    let root = store::verdicts_root(edge).context("verdict store unavailable")?;
+    let bytes = read_nofollow_bounded(&store::head_path(&root, name, id), store::MAX_HEAD)?;
+    ensure!(picket_api::ids::object_id(&bytes) == id, "wrong verdict head");
+    let head = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    for blob in [&head.base, &head.manifest.base_idx.blake3]
+        .into_iter()
+        .chain(head.deltas.iter().map(|d| &d.blake3))
+    {
+        ensure!(
+            stored(&store::blob_path(&root, Tree::Verdicts, name, blob)),
+            "missing verdict file {blob}"
+        );
+    }
+    Ok(())
+}
+
+fn stored_bundle(edge: &Edge, name: &str, id: &str, cold: bool) -> Result<()> {
+    let roots = store::hot_read_roots(edge);
+    let bytes = roots
+        .iter()
+        .find_map(|root| {
+            read_nofollow_bounded(&store::head_path(root, name, id), store::MAX_HEAD)
+                .ok()
+                .filter(|b| picket_api::ids::object_id(b) == id)
+        })
+        .context("missing head")?;
+    let head = Head::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    stored_files(edge, &head, name, &roots, Tree::Hot)?;
+    if cold {
+        let root = store::cold_root(edge).context("cold store unavailable")?;
+        stored_files(edge, &head, name, &[root], Tree::Cold)?;
+    }
+    Ok(())
+}
+
+/// Preflight presence without copying or rehashing the payloads. Candidate
+/// startup verifies their contents using the normal offline loader.
+fn stored_files(edge: &Edge, head: &Head, name: &str, roots: &[PathBuf], tree: Tree) -> Result<()> {
+    let path = |id: &str| {
+        roots
+            .iter()
+            .map(|r| store::blob_path(r, tree, name, id))
+            .find(|p| stored(p))
+    };
+    let manifest = |base: &str| read_nofollow_bounded(&path(base)?, store::MAX_MANIFEST).ok();
+    let mut ids = Vec::new();
+    if tree == Tree::Hot {
+        hot_files(head, &mut ids, manifest);
+    } else {
+        cold_files_of(head, &mut ids, manifest);
+    }
+    for id in ids {
+        // Overrides accelerate a future layered transition. A complete
+        // head never needs them to serve its own policy.
+        if head.overrides.as_ref().is_some_and(|o| o.blob == id) {
+            continue;
+        }
+        ensure!(
+            path(&id).is_some()
+                || (tree == Tree::Hot
+                    && head.segment(picket_bundle::head::RICH) == Some(&id)
+                    && edge.bundles.rich_paths(roots, &id).any(|p| stored(&p))),
+            "missing filter file {id}"
+        );
+    }
+    Ok(())
+}
+
+/// Only the target of an unfinished switch enters a trial. The old process
+/// started by rollback and ordinary boots keep normal degraded startup.
+#[derive(Clone)]
+pub(crate) struct Trial {
+    result: PathBuf,
+    id: String,
+    policy: [u8; 32],
+    version: String,
+}
+
+impl Trial {
+    pub(crate) fn load(result: Option<&Path>) -> Result<Option<Self>> {
+        let Some(result) = result else { return Ok(None) };
+        let bin = result.parent().context("updater result directory")?;
+        if !bin.join(picket_edge_update::snapshot::NAME).try_exists()? {
+            return Ok(None);
+        }
+        let path = bin.join(picket_edge_update::release::HANDOFF);
+        let handoff: picket_edge_update::release::Handoff =
+            serde_json::from_slice(&read_nofollow_bounded(&path, 1024)?)?;
+        let current = std::fs::read_link(bin.join(picket_edge_update::update::CURRENT))?;
+        if current.file_name() != Some(handoff.version.as_ref()) {
+            return Ok(None); // Already switched back to the previous release.
+        }
+        let trial = Self {
+            result: result.to_owned(),
+            id: handoff.result_id,
+            policy: handoff.policy,
+            version: handoff.version,
+        };
+        Ok((!trial.confirmed()?).then_some(trial))
+    }
+
+    pub(crate) fn load_state(&self, path: &Path) -> Result<crate::state::StateStore> {
+        // Systemd may restart the same candidate within one updater run. A
+        // previous process's report must not survive a failed offline load.
+        if let Err(e) = std::fs::remove_file(path.with_file_name(picket_edge_update::update::READY_FILE))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).context("clearing previous trial readiness");
+        }
+        let mut state = crate::state::StateStore::load(path)?;
+        state.begin_trial(self.id.clone());
+        Ok(state)
+    }
+
+    fn confirmed(&self) -> Result<bool> {
+        Ok(crate::update::read_result(&self.result)?.is_some_and(|r| {
+            r.result_id == self.id
+                && r.version == picket_api::release_version()
+                && r.outcome == picket_api::session::Outcome::Ok
+        }))
+    }
+
+    pub(crate) fn check(&self, edge: &Edge, admin_bound: bool) -> Result<()> {
+        ensure!(
+            self.version == picket_api::release_version(),
+            "wrong candidate version"
+        );
+        ensure!(
+            policy(edge, false)? == self.policy,
+            "offline filtering changed during update"
+        );
+        if self.policy == EMPTY {
+            ensure!(
+                admin_bound && edge.fw.incompatible().is_none(),
+                "admin service unavailable"
+            );
+            edge.state.mark_ready(picket_api::release_version())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn wait(&self, edge: &Edge) -> Result<()> {
+        loop {
+            let trial = self.clone();
+            if tokio::task::spawn_blocking(move || trial.confirmed()).await?? {
+                let state = Arc::clone(&edge.state);
+                tokio::task::spawn_blocking(move || state.confirm_trial()).await??;
+                edge.bundles.set_trial(false);
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+}

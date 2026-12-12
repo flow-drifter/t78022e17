@@ -10,21 +10,22 @@
 //!
 //! **The edge writes** (under `data_dir`, from `edge.json`, default `/data/picket/var`):
 //! - `releases/pending.json` carries the signed manifest, signature, offer digest,
-//!   target version, request ID and optional downgrade source. The edge writes it
+//!   target version, local transfer ID, optional request ID and downgrade source.
+//!   The edge writes it
 //!   atomically (up to 512 KiB including JSON escaping) only while no
 //!   `pending.json` exists (`picket-edge-update.path` starts the updater on `PathExists=`). The
-//!   updater deletes it when its run ends, whatever the outcome; one the edge replaced during the
-//!   run (another inode), or one whose result the updater couldn't write, is left for the next
-//!   run. Anything that isn't a regular file, isn't JSON or names an invalid version ends with
+//!   lock owner retires the request once the result is durable and the edge no longer
+//!   needs rollback. A lock timeout leaves the request and result alone. A replacement
+//!   request written during the run (another inode) stays for the next run.
+//!   Anything that isn't a regular file, isn't JSON or names an invalid version ends with
 //!   `stage: "pending"`.
-//! - `state.json` with a top-level `"ready_version"`: null from the edge's start (written before
-//!   `READY=1`) until its listeners are bound, then its own version. The updater polls it for
-//!   up to 120 s after restarting the edge.
+//! - `.update-ready.json` holds the candidate's `ready_version` and the updater's
+//!   random `result_id`. The updater also checks the edge service is active.
 //!
 //! **The updater writes**:
 //! - `/data/picket/bin/update-result.json` (`root:picket`, 0640, tmp → rename):
 //!   `{"result_id": "<16 hex>", "request_id": <copied from pending.json>, "outcome": "ok" |
-//!   "failed", "stage"?: "stage" | "verify" | "units" | "readiness" | "rollback" | "locked" |
+//!   "failed", "stage"?: "stage" | "verify" | "units" | "readiness" | "rollback" |
 //!   "superseded" | "pending", "version": "X.Y.Z" (empty for an invalid pending.json),
 //!   "at": "<RFC 3339, µs, Z>"}`. Each run writes at most one result, with a fresh random
 //!   `result_id`. A terminal result retires the request. Transport and local staging
@@ -40,8 +41,8 @@
 //! - On `install` only: `<data_dir>/ssd-id` and `<ssd_dir>/.picket-ssd`, both `picket:picket`
 //!   0640 holding the same 32 lowercase hex digits and a newline (edge-unifi.md §1).
 //!
-//! **Readiness** means: after the updater's `systemctl restart picket-edge.service` returns (at
-//! `READY=1`), `state.json`'s `ready_version` becomes the new version within 120 s.
+//! **Readiness** requires the matching report within 120 seconds of a service restart.
+//! The candidate first proves it can serve the previous policy offline. See docs/edge-release.md.
 
 #![cfg_attr(
     test,

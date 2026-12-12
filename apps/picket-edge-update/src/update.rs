@@ -29,7 +29,7 @@ use crate::systemd::{Systemd, is_running};
 use crate::units::{self, EDGE, HELPER, Installed, UPDATE_SERVICE};
 use crate::{accounts, log, result};
 
-/// Readiness: up to 120 s for `state.json.ready_version == <version>` (edge.md §14 step 4).
+/// Maximum wait for this candidate to restore filtering and acknowledge this run.
 pub const READY_WAIT: Duration = Duration::from_secs(120);
 
 fn readiness_deadline() -> Duration {
@@ -42,7 +42,7 @@ fn readiness_deadline() -> Duration {
 const READY_POLL: Duration = Duration::from_millis(500);
 // The signed document and signature are JSON strings, including escape expansion.
 const PENDING_MAX: u64 = 512 * 1024;
-const STATE_MAX: u64 = 16 * 1024 * 1024;
+pub const READY_FILE: &str = ".update-ready.json";
 const REQUEST_ID_MAX: usize = 256;
 pub const CURRENT: &str = "current";
 
@@ -58,6 +58,8 @@ pub enum RunEnd {
     /// A result was due but couldn't be written, even after retries: the run kept
     /// `pending.json`, so a later run records the outcome once the write works.
     Unrecorded(UpdateResult),
+    /// The rollback result was recorded, but the previous edge still needs restoring.
+    RestorePending(UpdateResult),
 }
 
 /// The host and platform a run works on.
@@ -78,6 +80,8 @@ enum PendingState {
     /// A link, directory, FIFO, socket or device.
     NotRegular,
     Invalid(String),
+    /// A storage fault cannot decide whether this is the finished request.
+    Unreadable(String),
     Valid(Pending),
 }
 
@@ -117,6 +121,8 @@ struct Run<'a> {
     gid: u32,
     /// The result couldn't be written: `pending.json` stays (see [`Run::write_result`]).
     unrecorded: Cell<bool>,
+    /// Keep the path trigger until the previous edge is back, even across a reboot.
+    restore_pending: Cell<bool>,
 }
 
 /// Runs one update.
@@ -129,9 +135,9 @@ pub fn run(env: &Env) -> Result<RunEnd> {
             layout.platform.as_str()
         )
     })?;
-    // The lock comes before the first check (edge.md §14, Lock); a run that times out still
-    // needs the settings to find and end its request.
-    let lock = lock::acquire(&bin, env.sys, LOCK_WAIT);
+    // Only the lock owner can end a request. A contender must never
+    // overwrite the success that lets the serving trial resume normal work.
+    let _lock = lock::acquire(&bin, env.sys, LOCK_WAIT).context("can't take the lock")?;
     let mut settings = load_settings(env.root, &layout, env.sys, Purpose::Update)?;
     if let Some(d) = &env.data_dir {
         match check_dir_setting("data_dir", d).and_then(|()| check_data_dir(&layout, d)) {
@@ -154,35 +160,24 @@ pub fn run(env: &Env) -> Result<RunEnd> {
         bin,
         sd: Systemd { sys: env.sys },
         unrecorded: Cell::new(false),
+        restore_pending: Cell::new(false),
     };
-    let end = match lock {
-        Ok(_lock) => run.locked()?,
-        Err(e) => run.lock_timed_out(&e),
-    };
+    let end = run.locked()?;
+    // A candidate restarting during the trial still needs the handoff.
+    if !run.unrecorded.get()
+        && matches!(run.bin.lstat(snapshot::NAME), Ok(None))
+        && let Err(e) = run.bin.remove(release::HANDOFF)
+    {
+        log(&format!("can't remove handoff receipt: {e}"));
+    }
     Ok(match end {
         RunEnd::Result(r) if run.unrecorded.get() => RunEnd::Unrecorded(r),
+        RunEnd::Result(r) if run.restore_pending.get() => RunEnd::RestorePending(r),
         end => end,
     })
 }
 
 impl Run<'_> {
-    /// Another update or `install` held the lock for the whole wait: change nothing but recording
-    /// the result (stage `locked`) and ending the request.
-    fn lock_timed_out(&self, e: &lock::LockError) -> RunEnd {
-        log(&format!("can't take the lock: {e}"));
-        let pending = self.open_data().map(|d| read_pending(&d));
-        let (request_id, version) = pending.as_ref().map(PendingFile::ids).unwrap_or_default();
-        if pending
-            .as_ref()
-            .is_none_or(|p| matches!(p.state, PendingState::Missing))
-        {
-            return RunEnd::Nothing;
-        }
-        let r = self.write_result(Outcome::Failed, Some(stage::LOCKED), request_id, version);
-        self.delete_pending(pending.as_ref());
-        RunEnd::Result(r)
-    }
-
     fn locked(&self) -> Result<RunEnd> {
         self.delete_leftovers();
         let existing = result::read(&self.bin);
@@ -203,7 +198,7 @@ impl Run<'_> {
                 let pending = self.open_data().map(|d| read_pending(&d));
                 let (request_id, version) = pending.as_ref().map(PendingFile::ids).unwrap_or_default();
                 let r = self.write_result(Outcome::Failed, Some(stage::ROLLBACK), request_id, version);
-                self.delete_pending(pending.as_ref());
+                self.delete_pending(pending.as_ref())?;
                 return Ok(RunEnd::Result(r));
             }
         }
@@ -214,6 +209,7 @@ impl Run<'_> {
         let pending_file = read_pending(&data);
         let pending = match &pending_file.state {
             PendingState::Missing => return Ok(RunEnd::Nothing),
+            PendingState::Unreadable(e) => crate::bail!("can't check pending.json: {e}"),
             PendingState::BadReleases | PendingState::NotRegular | PendingState::Invalid(_) => {
                 let why = match &pending_file.state {
                     PendingState::BadReleases => "releases isn't a directory".to_string(),
@@ -222,13 +218,13 @@ impl Run<'_> {
                     _ => String::new(),
                 };
                 log(&why);
-                return Ok(self.finish(
+                return self.finish(
                     &pending_file,
                     Outcome::Failed,
                     Some(stage::PENDING),
                     None,
                     String::new(),
-                ));
+                );
             }
             PendingState::Valid(p) => p.clone(),
         };
@@ -240,7 +236,7 @@ impl Run<'_> {
                 .is_some_and(|r| r.request_id.as_ref() == Some(id) && !api::retryable(r.stage.as_deref()))
         {
             log(&format!("request {id} already has a result; nothing to do"));
-            self.delete_pending(Some(&pending_file));
+            self.delete_pending(Some(&pending_file))?;
             return Ok(RunEnd::Duplicate);
         }
 
@@ -250,13 +246,13 @@ impl Run<'_> {
                 "pending.json names an invalid version {:?}",
                 pending.version
             ));
-            return Ok(self.finish(
+            return self.finish(
                 &pending_file,
                 Outcome::Failed,
                 Some(stage::PENDING),
                 pending.request_id,
                 String::new(),
-            ));
+            );
         }
         let version = pending.version.clone();
         let request_id = pending.request_id.clone();
@@ -264,7 +260,7 @@ impl Run<'_> {
         let current = self.read_current();
         if current.as_deref() == Some(version.as_str()) {
             log(&format!("{version} is already installed"));
-            return Ok(self.finish(&pending_file, Outcome::Ok, None, request_id, version));
+            return self.finish(&pending_file, Outcome::Ok, None, request_id, version);
         }
         if let Some(cur) = &current
             && compare_versions(cur, &version) == Some(std::cmp::Ordering::Greater)
@@ -273,13 +269,13 @@ impl Run<'_> {
             log(&format!(
                 "{cur} is newer than {version}, which isn't marked as a rollback"
             ));
-            return Ok(self.finish(
+            return self.finish(
                 &pending_file,
                 Outcome::Failed,
                 Some(stage::SUPERSEDED),
                 request_id,
                 version,
-            ));
+            );
         }
 
         let manifest =
@@ -287,26 +283,33 @@ impl Run<'_> {
                 Ok(manifest) => manifest,
                 Err(e) => {
                     log(&format!("verify: {e}"));
-                    return Ok(self.finish(
+                    return self.finish(
                         &pending_file,
                         Outcome::Failed,
                         Some(stage::VERIFY),
                         request_id,
                         version,
-                    ));
+                    );
                 }
             };
-        let created_version_dir = match release::stage(&self.bin, self.sys, self.gid, &version, &manifest) {
-            Ok(created) => created,
+        let (created_version_dir, _sender) = match release::stage(
+            &self.bin,
+            self.sys,
+            self.gid,
+            &version,
+            &manifest,
+            &self.result_id,
+        ) {
+            Ok(staged) => staged,
             Err(e) => {
                 log(&format!("stage: {e}"));
-                return Ok(self.finish(
+                return self.finish(
                     &pending_file,
                     Outcome::Failed,
                     Some(stage::STAGE),
                     request_id,
                     version,
-                ));
+                );
             }
         };
         let fail_before_snapshot = |e: String| {
@@ -315,13 +318,13 @@ impl Run<'_> {
                 #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
                 let _ = self.bin.remove(&version);
             }
-            Ok(self.finish(
+            self.finish(
                 &pending_file,
                 Outcome::Failed,
                 Some(stage::UNITS),
                 request_id.clone(),
                 version.clone(),
-            ))
+            )
         };
 
         // Units: the only new-release code run as root before readiness.
@@ -341,33 +344,28 @@ impl Run<'_> {
         };
 
         // Snapshot.
-        let (snap, masked) = match self.take_snapshot(
-            &new_units,
-            &version,
-            request_id.clone(),
-            created_version_dir,
-            current.clone(),
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                let _ = self.bin.remove(snapshot::TEMP_NAME);
-                return fail_before_snapshot(format!("snapshot: {e}"));
-            }
-        };
+        let (snap, masked) =
+            match self.take_snapshot(&new_units, &pending, created_version_dir, current.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                    let _ = self.bin.remove(snapshot::TEMP_NAME);
+                    return fail_before_snapshot(format!("snapshot: {e}"));
+                }
+            };
         if let Err(e) = self.sys.checkpoint("snapshot-written") {
-            return Ok(self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file));
+            return self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file);
         }
 
         // Retire, write, enable, switch, restart.
         if let Err(e) = self.apply(&snap, &new_units, &masked, &version) {
-            return Ok(self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file));
+            return self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file);
         }
 
         // Readiness.
         let ready_deadline = readiness_deadline();
         if !self.wait_ready(&data, &version, ready_deadline) {
-            return Ok(self.roll_back_and_finish(
+            return self.roll_back_and_finish(
                 &snap,
                 stage::READINESS,
                 &format!(
@@ -375,15 +373,23 @@ impl Run<'_> {
                     ready_deadline.as_secs()
                 ),
                 &pending_file,
-            ));
+            );
         }
 
         // Success: the result first, so a failed or interrupted snapshot delete can't later
         // trigger a rollback (see `recover`).
         let r = self.write_result(Outcome::Ok, None, request_id, version.clone());
+        if self.unrecorded.get() {
+            // Until the edge can see this run's success it has only a trial.
+            // Preserve the snapshot and request for interrupted-run recovery.
+            return Ok(RunEnd::Result(r));
+        }
         if let Err(e) = self.sys.checkpoint("result-written") {
             log(&format!("{e}"));
         }
+        // Keep the snapshot until the request is retired so recovery can
+        // recognise this result even for an automatic update with no ID.
+        self.delete_pending(Some(&pending_file))?;
         if let Err(e) = snapshot::delete(&self.bin, self.sys) {
             log(&format!(
                 "can't delete {} after a successful update: {e}",
@@ -395,7 +401,6 @@ impl Run<'_> {
             keep.push(c);
         }
         self.prune(&keep);
-        self.delete_pending(Some(&pending_file));
         Ok(RunEnd::Result(r))
     }
 
@@ -445,8 +450,7 @@ impl Run<'_> {
     fn take_snapshot(
         &self,
         new_units: &BTreeMap<String, String>,
-        version: &str,
-        request_id: Option<String>,
+        pending: &Pending,
         created_version_dir: bool,
         current: Option<String>,
     ) -> Result<(Snapshot, BTreeSet<String>)> {
@@ -471,8 +475,9 @@ impl Run<'_> {
         let manifest = Manifest {
             format: snapshot::FORMAT,
             result_id: self.result_id.clone(),
-            request_id,
-            version: version.to_string(),
+            transfer_id: pending.transfer_id,
+            request_id: pending.request_id.clone(),
+            version: pending.version.clone(),
             created_version_dir,
             current,
             boot_id: self.sys.boot_id().context("can't read the boot id")?,
@@ -583,12 +588,19 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Waits for `state.json.ready_version == version`, reading it relative to the open
-    /// `data_dir` without following links.
+    /// A previous update to the same version cannot confirm this attempt.
     fn wait_ready(&self, data: &Dir, version: &str, deadline: Duration) -> bool {
         let start = self.sys.monotonic();
+        let reported = || {
+            data.read_bounded(READY_FILE, 1024, true)
+                .ok()
+                .and_then(|bytes| parse_ready_version(&bytes))
+                .is_some_and(|r| r.result_id == self.result_id && r.ready_version == version)
+        };
         loop {
-            if read_ready_version(data).as_deref() == Some(version) {
+            // A dead process leaves its report during RestartSec. A replacement
+            // clears it before notifying systemd, so re-read after the active check.
+            if reported() && self.sd.is_active(EDGE).is_ok_and(|s| s == "active") && reported() {
                 return true;
             }
             if self.sys.monotonic().saturating_sub(start) >= deadline {
@@ -605,7 +617,7 @@ impl Run<'_> {
         failed_stage: &'static str,
         why: &str,
         pending: &PendingFile,
-    ) -> RunEnd {
+    ) -> Result<RunEnd> {
         log(&format!(
             "update to {} failed at stage {failed_stage}: {why}; rolling back",
             snap.manifest.version
@@ -613,11 +625,11 @@ impl Run<'_> {
         let (request_id, version) = (snap.manifest.request_id.clone(), snap.manifest.version.clone());
         match self.roll_back(snap, true) {
             Ok(()) => {
-                let end = self.finish(pending, Outcome::Failed, Some(failed_stage), request_id, version);
+                let end = self.finish(pending, Outcome::Failed, Some(failed_stage), request_id, version)?;
                 if let Err(e) = self.forget_snapshot(snap) {
                     log(&e.to_string());
                 }
-                end
+                Ok(end)
             }
             Err(e) => {
                 log(&format!(
@@ -649,8 +661,29 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Only a failed rollback ends the request. A cleanup error stops this run
-    /// before a new snapshot can be written and leaves the pending request intact.
+    /// A finished run may still have its boot trigger. Retire only its own
+    /// request before dropping the snapshot that identifies this result.
+    fn finish_recorded(&self, snap: &Snapshot) -> Result<Option<RunEnd>> {
+        let m = &snap.manifest;
+        let Some(data) = self.open_data() else {
+            crate::bail!("can't check whether the finished request is still pending");
+        };
+        let pending = read_pending(&data);
+        if let PendingState::Unreadable(e) = &pending.state {
+            crate::bail!("can't check pending.json: {e}");
+        }
+        let duplicate = matches!(&pending.state, PendingState::Valid(p)
+            if p.transfer_id == m.transfer_id && p.request_id == m.request_id && p.version == m.version);
+        if duplicate {
+            self.delete_pending(Some(&pending))?;
+        } else if let Some(dir) = &pending.dir {
+            // The previous unlink may have succeeded but failed to sync.
+            dir.sync().context("can't sync the request directory")?;
+        }
+        self.forget_snapshot(snap)?;
+        Ok(duplicate.then_some(RunEnd::Duplicate))
+    }
+
     fn recover(&self, snap: &Snapshot, existing: Option<&UpdateResult>) -> Result<Option<RunEnd>> {
         let m = &snap.manifest;
         let recorded = existing.filter(|r| r.result_id == m.result_id);
@@ -664,8 +697,7 @@ impl Run<'_> {
                 snapshot::NAME,
                 r.result_id
             ));
-            self.forget_snapshot(snap)?;
-            return Ok(None);
+            return self.finish_recorded(snap);
         }
         let same_boot = self.sys.boot_id().map(|b| b == m.boot_id).unwrap_or(false);
         log(&format!(
@@ -678,6 +710,10 @@ impl Run<'_> {
             }
         ));
         if let Err(e) = self.roll_back(snap, same_boot) {
+            if self.restore_pending.get() {
+                // Preserve the original result and trigger through repeated attempts.
+                crate::bail!("still restoring from {}: {e}", snapshot::NAME);
+            }
             log(&format!("recovery from {} failed: {e}", snapshot::NAME));
             let pending = self.open_data().map(|d| read_pending(&d));
             // The result is this run's: for its pending.json, or with none, for the
@@ -687,13 +723,15 @@ impl Run<'_> {
                 _ => (m.request_id.clone(), m.version.clone()),
             };
             let r = self.write_result(Outcome::Failed, Some(stage::ROLLBACK), request_id, version);
-            self.delete_pending(pending.as_ref());
+            self.delete_pending(pending.as_ref())?;
             return Ok(Some(RunEnd::Result(r)));
+        }
+        if recorded.is_some() {
+            return self.finish_recorded(snap);
         }
         // Return the interrupted run's own directory to staging. A retry
         // can reuse its files without leaving a damaged release published.
-        if recorded.is_none()
-            && m.created_version_dir
+        if m.created_version_dir
             && is_release_version(&m.version)
             && self.read_current().as_deref() != Some(m.version.as_str())
             && self.open_data().is_some_and(|data| {
@@ -707,10 +745,10 @@ impl Run<'_> {
         Ok(None)
     }
 
-    /// The rollback of edge.md §14 step 4. Each step is retried with backoff; a step that still
-    /// fails doesn't stop the others, so the system gets as close to the snapshot as it can, and
-    /// the run then reports stage `rollback` and keeps the snapshot.
+    /// Retry each step with backoff. Restore as much as possible, but never
+    /// restart a failed candidate if the link could not be switched back.
     fn roll_back(&self, snap: &Snapshot, same_boot: bool) -> std::result::Result<(), String> {
+        self.restore_pending.set(true);
         let m = &snap.manifest;
         let mut failures: Vec<String> = Vec::new();
         let mut step = |what: String, r: Result<()>| {
@@ -825,26 +863,24 @@ impl Run<'_> {
             && cur != "."
             && cur != ".."
         {
-            {
-                step(
-                    "point bin/current back".into(),
-                    sd.retry("point bin/current back", || {
-                        if self.read_current().as_deref() == Some(cur.as_str()) {
-                            return Ok(());
-                        }
-                        self.bin
-                            .symlink_atomic(self.sys, CURRENT, Path::new(cur))
-                            .map_err(Into::into)
-                    }),
-                );
-            }
+            sd.retry("point bin/current back", || {
+                if self.read_current().as_deref() == Some(cur.as_str()) {
+                    return Ok(());
+                }
+                self.bin
+                    .symlink_atomic(self.sys, CURRENT, Path::new(cur))
+                    .map_err(Into::into)
+            })
+            .map_err(|e| format!("can't restore bin/current: {e}"))?;
         }
+        self.restore_pending.set(false);
         for u in [HELPER, EDGE] {
             if m.units.contains_key(u) && !is_mask(u) {
-                step(
-                    format!("restart {u}"),
-                    sd.retry(&format!("restart {u}"), || sd.restart(u)),
-                );
+                let restart = sd.retry(&format!("restart {u}"), || sd.restart(u));
+                if u == EDGE && restart.is_err() {
+                    self.restore_pending.set(true);
+                }
+                step(format!("restart {u}"), restart);
             }
         }
         for name in m.units.keys() {
@@ -942,19 +978,17 @@ impl Run<'_> {
         failed_stage: Option<&str>,
         request_id: Option<String>,
         version: String,
-    ) -> RunEnd {
+    ) -> Result<RunEnd> {
         let r = self.write_result(outcome, failed_stage, request_id, version);
-        self.delete_pending(Some(pending));
-        RunEnd::Result(r)
+        self.delete_pending(Some(pending))?;
+        Ok(RunEnd::Result(r))
     }
 
-    /// Deletes `pending.json` (whatever it is) if it is still the entry this run read, unless the
-    /// run's result couldn't be written. The directory is fsynced after, so a power cut can't
-    /// bring the request back: one with a null `request_id` has no duplicate check and would run
-    /// again.
-    fn delete_pending(&self, pending: Option<&PendingFile>) {
-        if self.unrecorded.get() {
-            return;
+    /// Keep the boot trigger until the result is durable and rollback has
+    /// restored the edge. Delete only the entry this run read, then sync it.
+    fn delete_pending(&self, pending: Option<&PendingFile>) -> Result<()> {
+        if self.unrecorded.get() || self.restore_pending.get() {
+            return Ok(());
         }
         let Some(PendingFile {
             dir: Some(dir),
@@ -962,21 +996,24 @@ impl Run<'_> {
             ..
         }) = pending
         else {
-            return;
+            return Ok(());
         };
-        match dir.lstat(name) {
-            Ok(Some(meta)) if (meta.dev(), meta.ino()) == *ident => {
-                if let Err(e) = dir.remove(name).and_then(|_| dir.sync()) {
-                    log(&format!("can't delete {}: {e}", dir.logical_at(name).display()));
-                }
+        let path = dir.logical_at(name);
+        match dir
+            .lstat(name)
+            .with_context(|| format!("can't inspect {}", path.display()))?
+        {
+            Some(meta) if (meta.dev(), meta.ino()) == *ident => {
+                dir.remove(name)
+                    .with_context(|| format!("can't delete {}", path.display()))?;
             }
-            Ok(Some(_)) => log(&format!(
+            Some(_) => log(&format!(
                 "{} was replaced during the run; leaving it for the next run",
-                dir.logical_at(name).display()
+                path.display()
             )),
-            Ok(None) => {}
-            Err(e) => log(&format!("{}: {e}", dir.logical_at(name).display())),
+            None => {}
         }
+        dir.sync().context("can't sync the request directory")
     }
 }
 
@@ -1021,7 +1058,7 @@ fn read_pending(data: &Dir) -> PendingFile {
             return PendingFile {
                 dir: None,
                 entry: None,
-                state: PendingState::Invalid(format!("can't open releases: {e}")),
+                state: PendingState::Unreadable(format!("can't open releases: {e}")),
             };
         }
     };
@@ -1039,7 +1076,7 @@ fn read_pending(data: &Dir) -> PendingFile {
             return PendingFile {
                 dir: Some(releases),
                 entry: None,
-                state: PendingState::Invalid(e.to_string()),
+                state: PendingState::Unreadable(e.to_string()),
             };
         }
     };
@@ -1054,6 +1091,7 @@ fn read_pending(data: &Dir) -> PendingFile {
     let state = match releases.read_bounded(name, PENDING_MAX, true) {
         Ok(bytes) => parse_pending(&bytes),
         Err(ReadError::NotRegular) => PendingState::NotRegular,
+        Err(ReadError::Io(e)) => PendingState::Unreadable(e.to_string()),
         Err(e) => PendingState::Invalid(e.to_string()),
     };
     PendingFile {
@@ -1086,19 +1124,13 @@ fn parse_pending(bytes: &[u8]) -> PendingState {
     }
 }
 
-#[derive(Deserialize)]
-struct StateReady {
-    #[serde(default)]
-    ready_version: Option<String>,
+#[derive(serde::Serialize, Deserialize)]
+pub struct StateReady {
+    pub result_id: String,
+    pub ready_version: String,
 }
 
-/// `state.json`'s `ready_version`, read relative to the open `data_dir` with `O_NOFOLLOW`.
-pub fn read_ready_version(data: &Dir) -> Option<String> {
-    let bytes = data.read_bounded("state.json", STATE_MAX, false).ok()?;
-    parse_ready_version(&bytes)
-}
-
-/// Parses `state.json` (untrusted) for `ready_version`. Public for the fuzz target.
-pub fn parse_ready_version(bytes: &[u8]) -> Option<String> {
-    serde_json::from_slice::<StateReady>(bytes).ok()?.ready_version
+/// Parse the candidate's bounded readiness report. Public for the fuzz target.
+pub fn parse_ready_version(bytes: &[u8]) -> Option<StateReady> {
+    serde_json::from_slice(bytes).ok()
 }

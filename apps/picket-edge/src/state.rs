@@ -6,7 +6,7 @@
 //! attempts and kills for memory the edge didn't live through (#56, [`crate::oom`]).
 //!
 //! Readers take a lock-free snapshot ([`StateStore::get`]); writers serialise through
-//! [`StateStore::update`], which persists with tmp → fsync → rename before publishing.
+//! [`StateStore::update`]. A trial keeps changes in memory until the updater confirms it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,8 +33,7 @@ pub struct State {
     /// `secrets/<id>.json` envelopes, the one whose values are in use first, at most
     /// [`crate::secrets::KEEP_ENVELOPES`] (decision record 0131).
     pub secrets: Vec<String>,
-    /// The version whose listeners are bound; null from each start until then (edge.md §3).
-    /// Always written, so the updater reads an explicit null.
+    /// The running version once a listener binds or a first-enrolment trial is ready.
     pub ready_version: Option<String>,
     /// Starts since the last core session (api.md §3 `starts`).
     pub starts: u32,
@@ -148,7 +147,9 @@ fn corrupt(path: &Path) -> bool {
 pub struct StateStore {
     path: PathBuf,
     current: ArcSwap<State>,
-    write: Mutex<()>,
+    /// During a trial, keep changes in memory and publish only readiness.
+    /// The original state stays byte-for-byte readable by the rollback release.
+    trial: Mutex<Option<String>>,
 }
 
 impl StateStore {
@@ -191,7 +192,7 @@ impl StateStore {
         Self {
             path: path.to_path_buf(),
             current: ArcSwap::from_pointee(state),
-            write: Mutex::new(()),
+            trial: Mutex::new(None),
         }
     }
 
@@ -200,17 +201,48 @@ impl StateStore {
         self.current.load_full()
     }
 
-    /// Applies `f` to a copy of the state, persists it, then publishes it. On a write failure
-    /// nothing changes in memory either, so memory never claims what the disk doesn't hold.
+    pub(crate) fn begin_trial(&mut self, result_id: String) {
+        *self.trial.get_mut().unwrap_or_else(|p| p.into_inner()) = Some(result_id);
+    }
+
+    pub(crate) fn confirm_trial(&self) -> Result<()> {
+        let mut trial = self.trial.lock().unwrap_or_else(|p| p.into_inner());
+        self.save(&self.current.load())?;
+        *trial = None;
+        Ok(())
+    }
+
+    fn save(&self, state: &State) -> Result<()> {
+        let mut bytes = serde_json::to_vec_pretty(state)?;
+        bytes.push(b'\n');
+        fsutil::atomic_write(&self.path, &bytes, WriteOpts::mode(0o640))
+            .map_err(|e| anyhow!("writing {}: {}", self.path.display(), crate::diag::cap(e)))
+    }
+
+    /// Serialize all state changes with trial confirmation. Failed writes
+    /// leave the previous value visible to readers.
     pub fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> Result<R> {
-        let _guard = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let trial = self.trial.lock().unwrap_or_else(|p| p.into_inner());
         let mut next = State::clone(&self.current.load());
         let r = f(&mut next);
         if *self.current.load_full() != next {
-            let mut bytes = serde_json::to_vec_pretty(&next)?;
-            bytes.push(b'\n');
-            fsutil::atomic_write(&self.path, &bytes, WriteOpts::mode(0o640))
-                .map_err(|e| anyhow!("writing {}: {}", self.path.display(), crate::diag::cap(e)))?;
+            if let Some(id) = trial.as_ref() {
+                if let Some(version) = &next.ready_version
+                    && next.ready_version != self.current.load().ready_version
+                {
+                    let ready = picket_edge_update::update::StateReady {
+                        result_id: id.clone(),
+                        ready_version: version.clone(),
+                    };
+                    fsutil::atomic_write(
+                        &self.path.with_file_name(picket_edge_update::update::READY_FILE),
+                        &serde_json::to_vec(&ready)?,
+                        WriteOpts::mode(0o640),
+                    )?;
+                }
+            } else {
+                self.save(&next)?;
+            }
             self.current.store(Arc::new(next));
         }
         Ok(r)
@@ -237,8 +269,7 @@ impl StateStore {
         })
     }
 
-    /// Sets `ready_version`, the updater's readiness signal (edge.md §14). The listener manager
-    /// sets it the same way, asynchronously, once listeners are bound ([`crate::dns::listeners`]).
+    /// An unconfigured trial can signal readiness without a DNS listener.
     pub fn mark_ready(&self, version: &str) -> Result<()> {
         let v = version.to_owned();
         self.update(move |s| s.ready_version = Some(v))

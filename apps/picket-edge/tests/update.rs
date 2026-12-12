@@ -1,5 +1,7 @@
 //! Exercise the mTLS client and local updater protocol independently of systemd.
 
+mod offline;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,7 +98,12 @@ fn updater(d: &Dirs) {
             }
             assert!(wait_until(T, || !hold.exists()).await);
             stream.write_u8(u8::MAX).await.unwrap();
-            std::fs::write(&completed, b"").unwrap();
+            let mut policy = [0; 32];
+            if stream.read_exact(&mut policy).await.is_err() {
+                continue;
+            }
+            std::fs::write(&completed, policy).unwrap();
+            stream.write_u8(u8::MAX).await.unwrap();
         }
     });
 }
@@ -227,7 +234,7 @@ async fn retry_interrupted_downgrade(delay_first_ack: bool) {
         assert!(wait_until(T, acknowledged).await);
         std::fs::write(&hold, b"").unwrap();
     }
-    let first = pending(&d).unwrap();
+    let mut first = pending(&d).unwrap();
     let result = d.data.join("interrupted.json");
     std::fs::write(
         &result,
@@ -245,7 +252,10 @@ async fn retry_interrupted_downgrade(delay_first_ack: bool) {
         std::fs::remove_file(&hold).unwrap();
     }
     assert!(wait_until(T, || pending(&d).is_some() || acknowledged()).await);
-    assert_eq!(pending(&d), Some(first), "the same request must be retried");
+    let mut retry = pending(&d).expect("the same request must be retried");
+    let take_transfer_id = |file: &mut Value| file["transfer_id"].take().as_u64().unwrap();
+    assert_ne!(take_transfer_id(&mut first), take_transfer_id(&mut retry));
+    assert_eq!(retry, first, "only the local transfer ID changes");
     if !delay_first_ack {
         assert!(!acknowledged());
         std::fs::remove_file(hold).unwrap();
@@ -303,6 +313,7 @@ async fn auto_update_hands_over_without_a_request_id() {
     let p = pending(&d).unwrap();
     assert_eq!(p["version"], "9.9.9");
     assert!(p["request_id"].is_null());
+    assert!(p["transfer_id"].is_u64());
     r.shutdown().await;
 
     // A downgrade is never auto-installed, whether or not the offer says `rollback` as an
@@ -599,6 +610,7 @@ async fn concurrent_installs_start_one_download() {
     let edge = Arc::clone(&r.edge);
     assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
     let releases = d.data.join("releases");
+    let mut transfers = std::collections::HashSet::new();
     for round in 0..60 {
         let before = gets(&core, &key);
         let gate = Arc::new(AtomicUsize::new(0));
@@ -617,14 +629,19 @@ async fn concurrent_installs_start_one_download() {
             .collect();
         let mut handed = 0;
         for c in calls {
-            if c.await.unwrap().is_ok_and(|v| v["handed_off"] == true) {
+            if c.await.unwrap().unwrap()["handed_off"] == true {
                 handed += 1;
             }
         }
         let n = gets(&core, &key) - before;
         assert!(n <= 1, "round {round}: {n} downloads at once");
         assert_eq!(handed, 1, "round {round}: one call hands the release over");
-        // The updater takes the handoff; the next round starts from nothing.
+        let transfer = pending(&d).unwrap()["transfer_id"].as_u64().unwrap();
+        assert!(
+            transfers.insert(transfer),
+            "round {round} reused an earlier transfer"
+        );
+        // The updater takes the handoff. The next round starts from nothing.
         std::fs::remove_file(releases.join("pending.json")).unwrap();
     }
     r.shutdown().await;

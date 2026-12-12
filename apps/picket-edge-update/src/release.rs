@@ -20,6 +20,16 @@ pub(crate) const INSTALLED_MODE: u32 = 0o750;
 
 const INCOMING: &str = ".incoming";
 pub const SOCKET: &str = ".update.sock";
+pub const HANDOFF: &str = ".update-handoff.json";
+
+/// The running edge's offline policy, tied to the release and this updater run.
+/// The digest is opaque to the installer. Only the edge compares policies.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Handoff {
+    pub version: String,
+    pub result_id: String,
+    pub policy: [u8; 32],
+}
 const STALL: Duration = Duration::from_secs(30);
 // Leave time for a competing installer to acquire bin/.lock.
 const TRANSFER: Duration = Duration::from_secs(240);
@@ -106,9 +116,15 @@ pub(crate) fn restage(bin: &Dir, version: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The only variable part of the handoff is which files to fetch. Request
-/// their indices in manifest order. An acknowledgement follows durable publication.
-pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Manifest) -> io::Result<bool> {
+/// Keep the socket open until restart so the source holds activation steady.
+pub fn stage(
+    bin: &Dir,
+    sys: &dyn System,
+    gid: u32,
+    version: &str,
+    manifest: &Manifest,
+    result_id: &str,
+) -> io::Result<(bool, UnixStream)> {
     let existed = bin.lstat(version)?.is_some();
     // A retry after publication, or a requested rollback to the retained release.
     let installed = if let Ok(dir) = bin.subdir(version)
@@ -121,29 +137,33 @@ pub fn stage(bin: &Dir, sys: &dyn System, gid: u32, version: &str, manifest: &Ma
     } else {
         false
     };
-    // After an acknowledged handoff the edge has no reason to reconnect.
-    // A sender is required only if a file still needs to be transferred.
-    let mut stream = match sys.release_stream(bin, gid) {
-        Ok(mut stream) => {
-            stream.set_write_timeout(Some(STALL))?;
-            stream.write_all(manifest.id().as_bytes())?;
-            Some(stream)
-        }
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => None,
-        Err(e) => return Err(e),
+    // A socket loss releases the running edge's activation lock. Reuse
+    // verified files, but ask the live edge for its current policy on every run.
+    let mut stream = sys.release_stream(bin, gid)?;
+    stream.set_write_timeout(Some(STALL))?;
+    stream.write_all(manifest.id().as_bytes())?;
+    if !installed {
+        transfer(bin, sys, gid, manifest, &mut stream)?;
+    }
+    stream.set_read_timeout(Some(STALL))?;
+    stream.write_all(&[u8::MAX])?;
+    let mut policy = [0; 32];
+    stream.read_exact(&mut policy)?;
+    let handoff = Handoff {
+        version: version.to_owned(),
+        result_id: result_id.to_owned(),
+        policy,
     };
     if !installed {
-        transfer(bin, sys, gid, manifest, stream.as_mut())?;
         if existed {
             bin.remove(version)?;
         }
         bin.rename(INCOMING, version)?;
         bin.sync()?;
     }
-    if let Some(mut stream) = stream {
-        stream.write_all(&[u8::MAX])?;
-    }
-    Ok(!existed)
+    bin.write_atomic(sys, HANDOFF, &serde_json::to_vec(&handoff)?, 0o640, (0, gid))?;
+    stream.write_all(&[u8::MAX])?;
+    Ok((!existed, stream))
 }
 
 fn transfer(
@@ -151,7 +171,7 @@ fn transfer(
     sys: &dyn System,
     gid: u32,
     manifest: &Manifest,
-    mut stream: Option<&mut UnixStream>,
+    stream: &mut UnixStream,
 ) -> io::Result<()> {
     if bin.lstat(INCOMING)?.is_none() {
         bin.mkdir(INCOMING, 0o700)?;
@@ -168,7 +188,6 @@ fn transfer(
     )?;
     let deadline = Instant::now() + TRANSFER;
     for (index, name, size) in needed {
-        let stream = stream.as_deref_mut().ok_or(io::ErrorKind::TimedOut)?;
         let mut out = dir.create_new(name, 0o600)?;
         stream.write_all(&[index])?;
         receive(stream, &mut out, size, deadline)?;

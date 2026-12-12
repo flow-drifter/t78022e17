@@ -359,7 +359,9 @@ def policy(edge: str, upstream_port: int, bind: str) -> None:
     profile["upstream_group"] = "e2-local"
     api("PUT", "/profiles/default", profile)
     api("POST", "/listeners", {"id": "e2-dns", "name": "E2 DNS", "proto": "dns", "bind": bind, "edges": [edge]})
-    api("POST", "/feeds/manual-block/file/lines", {"lines": [f"||{BLOCKED_NAME}^"]})
+    # Both names match the block bundle. Only the allow bundle can rescue ALLOWED_NAME.
+    api("POST", "/feeds/manual-allow/file/lines", {"lines": [f"||{ALLOWED_NAME}^"]})
+    api("POST", "/feeds/manual-block/file/lines", {"lines": [f"||{BLOCKED_NAME}^", f"||{ALLOWED_NAME}^"]})
     e = get(f"/edges/{edge}")
     e.pop("status", None)
     e.pop("listeners", None)
@@ -398,24 +400,28 @@ def wait_online(edge: str, want: str, seconds: int) -> None:
     until(seconds, f"edge online={want}", lambda: status(edge).get("online") is target)
 
 
-def blocks(head: str) -> bool:
-    """True when `head` of block-common blocks BLOCKED_NAME (bundle explain, the reference
-    matcher): a head built before the manual block line reached it doesn't."""
-    _, out = api("GET", f"/bundles/block-common/explain?name={BLOCKED_NAME}&head={head}", ok=(200, 410))
-    return isinstance(out, dict) and out.get("outcome") == "block"
+def matches(bundle: str, head: str, name: str, outcome: str) -> bool:
+    """Check the actual published head, since the previous one can still be applied."""
+    if not head:
+        return False
+    _, out = api("GET", f"/bundles/{bundle}/explain?name={name}&head={head}", ok=(200, 410))
+    return isinstance(out, dict) and out.get("outcome") == outcome
 
 
 def wait_applied(edge: str, seconds: int) -> None:
-    """Until the edge runs everything core names for it, and the block-common head core names
-    holds BLOCKED_NAME (else "applied" could be an older head, before the line was compiled)."""
+    """Wait for both the allow rule and the block rules it overrides."""
 
     def probe():
         s = status(edge)
         r = s.get("rollout", {})
         bundles = {b.get("target"): b for b in r.get("bundles", [])}
         block = bundles.get("block-common") or {}
+        allow = bundles.get("allow-common") or {}
         ok = (s.get("online") and r.get("state") == "applied" and block.get("state") == "applied"
-              and blocks(block.get("published", "")))
+              and allow.get("state") == "applied"
+              and matches("block-common", block.get("published", ""), BLOCKED_NAME, "block")
+              and matches("block-common", block.get("published", ""), ALLOWED_NAME, "block")
+              and matches("allow-common", allow.get("published", ""), ALLOWED_NAME, "allow"))
         if not ok:
             summary = {"online": s.get("online"), "state": r.get("state"),
                        "config": (r.get("config") or {}).get("state"),
@@ -423,7 +429,7 @@ def wait_applied(edge: str, seconds: int) -> None:
             print(f"waiting: {json.dumps(summary)}", file=sys.stderr)
         return ok
 
-    until(seconds, "the edge runs what core names (rollout applied, block-common blocking the name)", probe)
+    until(seconds, "the edge has applied both the allow and block rules", probe)
 
 
 def versions(edge: str, core: str, running: str, relation: str, nxt: str) -> None:
