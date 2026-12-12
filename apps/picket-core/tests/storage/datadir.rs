@@ -857,7 +857,7 @@ async fn upgrade_confirms_the_release_only_after_startup() {
 }
 
 #[test]
-fn upgrade_failure_restores_the_stopped_instance_and_refuses_a_retry() {
+fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry() {
     let (d, _, _, _) = init_dir();
     let dir = d.path();
     let busy = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
@@ -868,6 +868,8 @@ fn upgrade_failure_restores_the_stopped_instance_and_refuses_a_retry() {
     let original = ["core.db", "metrics.db", MARKER, "identity/core.key", "logs/probe"]
         .map(|name| (name, fs::read(dir.join(name)).unwrap()));
     let run = || run_bin(&["run", "--data-dir", dir.to_str().unwrap()]);
+    let retry = || run_bin(&["retry-upgrade", "--data-dir", dir.to_str().unwrap()]);
+    assert_eq!(retry().status.code(), Some(78));
     let first = run();
     assert_eq!(first.status.code(), Some(1), "{}", stderr(&first));
     assert!(stderr(&first).contains("web port"), "{}", stderr(&first));
@@ -878,6 +880,7 @@ fn upgrade_failure_restores_the_stopped_instance_and_refuses_a_retry() {
     );
     let passwd = run_bin(&["passwd", "--generate", "--data-dir", dir.to_str().unwrap()]);
     assert_eq!(passwd.status.code(), Some(78), "{}", stderr(&passwd));
+    assert_eq!(retry().status.code(), Some(78), "rollback is still pending");
     fs::write(dir.join("logs/probe"), b"changed").unwrap();
     for _ in 0..2 {
         let again = run();
@@ -887,4 +890,31 @@ fn upgrade_failure_restores_the_stopped_instance_and_refuses_a_retry() {
             assert_eq!(&fs::read(dir.join(name)).unwrap(), bytes, "{name}");
         }
     }
+    // An unrelated rejected backup cannot clear the failed release's block.
+    let bad = dir.join("bad.tar.zst");
+    fs::write(&bad, b"not an archive").unwrap();
+    let rejected = run_bin(&[
+        "recover",
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "--archive",
+        bad.to_str().unwrap(),
+    ]);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert_eq!(run().status.code(), Some(78));
+    assert!(retry().status.success());
+    assert_eq!(run().status.code(), Some(1), "the port is still busy");
+    assert_eq!(run().status.code(), Some(78), "the retry also rolled back");
+    drop(busy);
+    assert!(retry().status.success());
+    let (child, _) = spawn_run(dir);
+    kill(child);
+    let state = picket_core::recovery::read_state(dir).unwrap();
+    assert_eq!(state.recent[0].phase, picket_core::recovery::Phase::Completed);
+    assert_eq!(state.recent[1].phase, picket_core::recovery::Phase::Failed);
+    assert_eq!(
+        instance::require_marker(dir).unwrap().confirmed_release,
+        picket_api::VERSION
+    );
+    assert_eq!(retry().status.code(), Some(78), "no failed upgrade remains");
 }

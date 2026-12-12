@@ -46,6 +46,11 @@ release on that device. A supported hello resumes normal publication.
    or a corrected release. A below-floor refusal also exits 78. Inspect the diagnostic
    to distinguish these cases. The systemd unit stops on 78. The container entry point
    reports the refusal and exits cleanly to stop on-failure restarts.
+6. To retry the same release after fixing a transient problem, such as a busy port,
+   stop core and run `picket-core retry-upgrade --data-dir DIR` with the failed release's
+   binary as the service user. Start core normally. The command requires a completed
+   rollback and preserves its history. Another failed attempt blocks automatic retries
+   again. Keep this command out of the service's automatic restart sequence.
 
 The deployment system owns all binary and image changes. The previous upgrade snapshot
 is eligible for cleanup on a start after 72 hours or when the next replacement confirms.

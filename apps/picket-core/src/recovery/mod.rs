@@ -229,6 +229,9 @@ impl Operation {
 /// `recovery/state.json`: the operation under way, if any, and the last few that ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    /// An upgrade that rolled back. A rejected backup must not unblock it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_upgrade: Option<String>,
     #[serde(default)]
     pub current: Option<Operation>,
     #[serde(default)]
@@ -241,6 +244,11 @@ impl State {
     /// directories by, so later refusals never shorten a parked instance's window.
     pub fn settle(&mut self) {
         if let Some(op) = self.current.take_if(|o| o.phase.is_final()) {
+            if op.phase == Phase::Failed && op.upgrade_to.is_some() {
+                self.blocked_upgrade.clone_from(&op.upgrade_to);
+            } else if op.phase == Phase::Completed {
+                self.blocked_upgrade = None;
+            }
             self.recent.insert(0, op);
         }
         let now = host_now();
@@ -858,7 +866,7 @@ mod tests {
             dir,
             &State {
                 current: Some(op),
-                recent: vec![],
+                ..State::default()
             },
         )
         .unwrap();

@@ -34,12 +34,9 @@ pub(crate) fn prepare(dir: &Path) -> Result<AtStart, ExitError> {
 
 fn begin(dir: &Path, target: &str) -> Result<String> {
     let mut state = super::read_state(dir)?;
-    if let Some(last) = state.latest()
-        && last.phase == Phase::Failed
-        && last.upgrade_to.as_deref() == Some(target)
-    {
+    if state.blocked_upgrade.as_deref() == Some(target) {
         anyhow::bail!(
-            "the previous start of {target} failed and its changes were rolled back. Start the previous release or deploy a corrected release"
+            "the previous start of {target} failed and its changes were rolled back. Start the previous release or fix the cause and run `picket-core retry-upgrade` with this release and data directory"
         );
     }
     let mut op = Operation::new(super::new_id(), "upgrade", 0);

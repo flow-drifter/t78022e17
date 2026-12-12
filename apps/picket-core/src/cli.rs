@@ -9,6 +9,7 @@
 //! picket-core edges add [--data-dir DIR] --name N --key SHA256:… [--platform unifi|debian]
 //! picket-core backup [--data-dir DIR] --output FILE
 //! picket-core recover [--data-dir DIR] --archive FILE
+//! picket-core retry-upgrade [--data-dir DIR]
 //! picket-core check-feed [--format FORMAT] [--strict-hostnames] FILE
 //! picket-core openapi
 //! ```
@@ -109,6 +110,12 @@ pub enum Cmd {
         /// The backup file (`picket-core backup`, or Settings → Backup in the UI).
         #[arg(long)]
         archive: PathBuf,
+    },
+    /// Allow the next start to retry this release after a rollback. Run offline after fixing
+    /// the startup failure.
+    RetryUpgrade {
+        #[command(flatten)]
+        dir: DataDir,
     },
     /// Manage edges offline.
     Edges {
@@ -246,6 +253,7 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
         Cmd::Passwd { dir, generate } => passwd(&dir.data_dir, generate),
         Cmd::Backup { dir, output } => backup(&dir.data_dir, &output),
         Cmd::Recover { dir, archive } => recover(&dir.data_dir, &archive, &modules),
+        Cmd::RetryUpgrade { dir } => retry_upgrade(&dir.data_dir),
         Cmd::Edges {
             cmd:
                 EdgesCmd::Add {
@@ -375,7 +383,7 @@ fn read_password_tty() -> Result<String, ExitError> {
 
 /// A stopped upgrade still owns the live data until startup rolls it back.
 /// An offline edit now would disappear when the parked copy returns.
-fn lock_offline(dir: &Path) -> Result<crate::instance::DataDirLock, ExitError> {
+fn lock_offline(dir: &Path) -> Result<(crate::instance::DataDirLock, crate::recovery::State), ExitError> {
     crate::instance::require_marker(dir)?;
     let lock = crate::instance::lock_data_dir(dir)?;
     crate::instance::require_marker(dir)?;
@@ -383,17 +391,38 @@ fn lock_offline(dir: &Path) -> Result<crate::instance::DataDirLock, ExitError> {
         .map_err(|e| ExitError::config(format!("cannot check instance recovery: {e:#}")))?;
     if journal
         .current
+        .as_ref()
         .is_some_and(|op| op.upgrade_to.is_some() && !op.phase.is_final())
     {
         return Err(ExitError::config(
             "an upgrade was interrupted. Start core to finish rollback first",
         ));
     }
-    Ok(lock)
+    Ok((lock, journal))
+}
+
+fn retry_upgrade(dir: &Path) -> Result<(), ExitError> {
+    let (_lock, mut state) = lock_offline(dir)?;
+    let target = picket_api::release_version();
+    if state.current.is_some() {
+        return Err(ExitError::config(
+            "finish the pending recovery before retrying an upgrade",
+        ));
+    }
+    if state.blocked_upgrade.as_deref() != Some(target) {
+        return Err(ExitError::config(format!(
+            "no rolled-back upgrade to {target} awaits a retry"
+        )));
+    }
+    state.blocked_upgrade = None;
+    crate::recovery::write_state(dir, &state)
+        .map_err(|e| ExitError::failed(format!("cannot allow retry of {target}: {e:#}")))?;
+    println!("The next start of {target} can retry the upgrade.");
+    Ok(())
 }
 
 fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
-    let _lock = lock_offline(data_dir)?;
+    let (_lock, _) = lock_offline(data_dir)?;
     // core.db only: metrics.db's publication and sync are start's, and must not block this. The
     // data directory, which this command writes to, is the last workspace for its check.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
@@ -437,7 +466,7 @@ fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
 
 fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
     use std::os::unix::fs::OpenOptionsExt;
-    let _lock = lock_offline(data_dir)?;
+    let (_lock, _) = lock_offline(data_dir)?;
     // core.db alone: a backup leaves metrics.db out. Its check may use the output's directory
     // for recovery stand-ins when neither usual workspace can take them.
     let output_dir = output
@@ -497,9 +526,8 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
 }
 
 fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues) -> Result<(), ExitError> {
-    let _lock = lock_offline(data_dir)?;
+    let (_lock, mut st) = lock_offline(data_dir)?;
     let fail = |e: anyhow::Error| ExitError::failed(format!("{e:#}"));
-    let mut st = crate::recovery::read_state(data_dir).map_err(fail)?;
     if let Some(op) = st.current.as_ref().filter(|o| !o.phase.is_final()) {
         return Err(ExitError::failed(format!(
             "recovery {} is under way ({:?}); start core to let it finish",
@@ -579,7 +607,7 @@ fn edges_add(
     platform: &str,
     modules: &crate::modules::Catalogues,
 ) -> Result<(), ExitError> {
-    let _lock = lock_offline(data_dir)?;
+    let (_lock, _) = lock_offline(data_dir)?;
     // core.db only, with the data directory as the last workspace, as for `passwd`.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let platform: picket_api::edge_config::Platform =

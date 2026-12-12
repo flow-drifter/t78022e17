@@ -964,7 +964,7 @@ async fn a_validation_a_stop_interrupted_runs_at_the_next_start() {
         dir.path(),
         &recovery::State {
             current: Some(recovery::Operation::new(id.clone(), "upload", bytes.len() as u64)),
-            recent: vec![],
+            ..recovery::State::default()
         },
     )
     .unwrap();
