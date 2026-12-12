@@ -570,21 +570,237 @@ async fn a_secret_without_a_value_is_said_per_edge() {
     assert_eq!(v.missing_secrets, ["tok"]);
 }
 
+async fn require_http_lookup(c: &common::Core) {
+    assert_eq!(set_secret(c, "tok", "v").await, StatusCode::OK);
+    apply(c, EntityKind::LookupProvider, Op::Create(provider("q9", "tok"))).await;
+    apply(
+        c,
+        EntityKind::Profile,
+        Op::Create(profile(&[("q9", "before_answer")])),
+    )
+    .await;
+}
+
+async fn held_install(
+    c: &common::Core,
+    edge: &FakeEdge,
+    reason: picket_core::edges::publish::HeldReason,
+) -> String {
+    let request = picket_core::edges::requests::install_now(&c.state, &edge.id, false)
+        .await
+        .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, decision) = c.state.edges.publisher.served(&edge.id);
+    assert_eq!(decision.held.unwrap().reason, reason);
+    let (status, etag, body) = edge.manifest(None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body.get("config"), Some(&Value::Null));
+    assert!(body.get("secrets").is_none());
+    assert_eq!(body["release"]["version"], picket_api::VERSION);
+    assert_eq!(body["requests"]["install_now"]["id"], request);
+    assert_eq!(
+        body["requests"]["install_now"]["blake3"],
+        body["release"]["blake3"]
+    );
+    assert_eq!(edge.manifest(Some(&etag.unwrap())).await.0, 304);
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_only_pin_ends_on_receipt_of_the_next_offer_without_releasing_policy() {
+    const OLD: &str = "0.0.1";
+    let (c, _dir, _) = super::release::core_with_releases(&[OLD, picket_api::VERSION]).await;
+    c.state
+        .edges
+        .releases
+        .register_version(&c.state, OLD)
+        .await
+        .unwrap();
+    require_http_lookup(&c).await;
+    let edge = FakeEdge::registered(&c, "retention").await;
+    let (ws, _) = edge.session(hello("compatible")).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, policy) = edge.manifest(None).await;
+    assert!(policy["config"].is_string());
+    drop(ws);
+
+    let mut h = hello("b1");
+    h["lookup_modules"] = json!([]);
+    let (mut ws, _) = edge.session(h).await;
+    picket_core::edges::requests::install_now(&c.state, &edge.id, true)
+        .await
+        .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, old) = edge.manifest(None).await;
+    assert_eq!(old.get("config"), Some(&Value::Null));
+    assert_eq!(
+        old["requests"]["install_now"]["downgrade_from"],
+        picket_api::VERSION
+    );
+
+    c.state.edges.releases.register(&c.state).await.unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, etag, new) = edge.manifest(None).await;
+    assert_eq!(new["release"]["version"], picket_api::VERSION);
+    assert!(new["requests"]["install_now"].is_null());
+    let view = picket_core::edges::status::view(&c.state, &edge.id)
+        .await
+        .unwrap();
+    assert!(
+        view.requests
+            .iter()
+            .any(|r| r.kind == "install_now" && r.state == RequestState::Retired)
+    );
+    let pins = || async {
+        c.state.db.read(|db| {
+            Ok::<_,anyhow::Error>(db.query_row(
+                "SELECT count(*) FILTER (WHERE kind='release' AND id=?1), count(*) FILTER (WHERE kind='config') FROM edge_pins",
+                [OLD], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)))?)
+        }).await.unwrap()
+    };
+    assert_eq!(pins().await, (2, 1));
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["have"] = json!({"fetched": etag.unwrap()});
+    send(&mut ws, json!({"type":"heartbeat","data":hb})).await;
+    assert!(eventually(|| async { pins().await == (0, 1) }).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_before_first_policy_survives_core_restart() {
+    use picket_core::edges::publish::HeldReason;
+
+    let key = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    super::release::write_release(
+        dir.path(),
+        "x86_64",
+        &key.sk,
+        &key.pk,
+        &format!("picket-edge-manifest {} x86_64", picket_api::VERSION),
+    );
+    let opts = picket_core::run::StartOptions {
+        release_dir: dir.path().into(),
+        release_keys: vec![key.pk.to_base64()],
+        ..Default::default()
+    };
+    let c = common::start_core_with(plain(), opts.clone()).await;
+    require_http_lookup(&c).await;
+    let mut edge = FakeEdge::registered(&c, "first").await;
+    let mut h = hello("old");
+    h["lookup_modules"] = json!([]);
+    h["edge_version"] = json!("0.0.1");
+    let (ws, _) = edge.session(h.clone()).await;
+    let request = held_install(&c, &edge, HeldReason::MissingModule).await;
+    assert!(c.state.edges.publisher.current(&edge.id).is_none());
+    let view = picket_core::edges::status::view(&c.state, &edge.id)
+        .await
+        .unwrap();
+    assert_eq!(view.release.unwrap()["version"], picket_api::VERSION);
+    drop(ws);
+    c.stop.cancel();
+    let copy = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), copy.path());
+    let next = common::start_core_in(copy, c.init.clone(), opts).await;
+    edge.port = next.info.edge.port();
+    let (ws, _) = edge.session(h).await;
+    next.state
+        .edges
+        .publisher
+        .render(&next.state, None)
+        .await
+        .unwrap();
+    let (_, _, body) = edge.manifest(None).await;
+    assert_eq!(body["requests"]["install_now"]["id"], request);
+    assert!(body["config"].is_null());
+    drop(ws);
+    let (_ws, _) = edge.session(hello("updated")).await;
+    next.state
+        .edges
+        .publisher
+        .render(&next.state, None)
+        .await
+        .unwrap();
+    let (_, _, policy) = edge.config(None).await;
+    assert!(policy["config_id"].is_string(), "{policy}");
+    assert_eq!(policy["lookup_providers"]["q9"]["module"], "http_json");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_survives_an_incompatible_cached_policy_and_a_sealing_failure() {
+    use picket_core::edges::publish::HeldReason;
+
+    let (c, _dir, _) = super::release::core_with_releases(&[picket_api::VERSION]).await;
+    require_http_lookup(&c).await;
+    let edge = FakeEdge::registered(&c, "prior").await;
+    let kp = KeyPair::generate().unwrap();
+    let (ws, _) = edge.session(hello_with_key("ok", &kp)).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, before) = edge.manifest(None).await;
+    assert!(before["config"].is_string());
+    drop(ws);
+
+    let mut h = hello("missing");
+    h["lookup_modules"] = json!([]);
+    let (ws, _) = edge.session(h).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    // Even with an unchanged offer, the incompatible policy must not be sent.
+    let (_, _, update) = edge.manifest(None).await;
+    assert_eq!(update["release"], before["release"]);
+    assert!(update["config"].is_null());
+    held_install(&c, &edge, HeldReason::MissingModule).await;
+    drop(ws);
+
+    let mut h = hello("unsealable");
+    h["have"]["secrets_key"] = json!({"id":envelope::key_id(&[0;32]),"public":"A".repeat(43)});
+    let (ws, _) = edge.session(h).await;
+    let request = held_install(&c, &edge, HeldReason::CannotSeal).await;
+    assert_eq!(
+        c.state.edges.publisher.current(&edge.id).unwrap().config_id,
+        before["config"]
+    );
+    drop(ws);
+
+    let (_ws, _) = edge.session(hello_with_key("fixed", &kp)).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (_, _, after) = edge.manifest(None).await;
+    assert_eq!(after["requests"]["install_now"]["id"], request);
+    assert_eq!(after["config"], before["config"]);
+    assert_eq!(after["secrets"], before["secrets"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_before_first_policy_while_verdict_directories_exceed_budget() {
+    use picket_core::edges::publish::HeldReason;
+
+    let (c, _dir, _) = super::release::core_with_releases(&[picket_api::VERSION]).await;
+    require_http_lookup(&c).await;
+    common::settled(&c).await;
+    c.state
+        .db
+        .write(|db| {
+            let count = db.execute(
+                "UPDATE verdict_set_state SET index_bytes = 4294967296 WHERE provider_id = 'q9'",
+                [],
+            )?;
+            assert_eq!(count, 1);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let edge = FakeEdge::registered(&c, "budget").await;
+    let (_ws, _) = edge.session(hello("over")).await;
+    held_install(&c, &edge, HeldReason::OverBudget).await;
+    assert!(c.state.edges.publisher.current(&edge.id).is_none());
+}
+
 /// Decision record 0130 with 0131: core never sends an envelope larger than an edge accepts
 /// (`MAX_ENVELOPE`). The edge keeps the manifest it has, and the configuration view says why;
 /// once the values fit again, they go out.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_envelope_larger_than_an_edge_accepts_is_held_back() {
     use picket_core::edges::publish::HeldReason;
-    let c = common::start_core(plain()).await;
-    assert_eq!(set_secret(&c, "tok", "v").await, StatusCode::OK);
-    apply(&c, EntityKind::LookupProvider, Op::Create(provider("q9", "tok"))).await;
-    apply(
-        &c,
-        EntityKind::Profile,
-        Op::Create(profile(&[("q9", "before_answer")])),
-    )
-    .await;
+    let (c, _dir, _) = super::release::core_with_releases(&[picket_api::VERSION]).await;
+    require_http_lookup(&c).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
     let kp = KeyPair::generate().unwrap();
     let (_ws, _) = a.session(hello_with_key("b1", &kp)).await;
@@ -643,6 +859,8 @@ async fn an_envelope_larger_than_an_edge_accepts_is_held_back() {
         .unwrap();
     assert_eq!(view["held"]["reason"], "too_large", "{view}");
     assert_eq!(view["manifest_id"], served.id.as_str());
+
+    held_install(&c, &a, HeldReason::TooLarge).await;
 
     // Four of them fit.
     apply(

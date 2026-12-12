@@ -365,8 +365,8 @@ impl crate::retention::RetentionHook for EdgesRetention {
                         params![cutoff, current],
                     )?;
                     // Manifests: each edge's newest (served after a restart) and last served
-                    // (what its `fetched` names), and those served while a pin of the edge is
-                    // outstanding (`releases::offered_versions` reads their offers).
+                    // (what its `fetched` names), and those a policy acknowledgement can
+                    // still use to end outstanding pins. Release pins carry their own ETags.
                     n += tx.execute(
                         "DELETE FROM edge_manifests WHERE manifest_id IN (
                            SELECT m.manifest_id FROM edge_manifests m
@@ -376,7 +376,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
                              AND coalesce(m.served_seq, -1) < coalesce(
                                (SELECT max(x.served_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id), -1)
                              AND coalesce(m.served_seq, -1) < coalesce(
-                               (SELECT min(p.served_seq) FROM edge_pins p WHERE p.edge_id = m.edge_id), 9223372036854775807)
+                               (SELECT min(p.served_seq) FROM edge_pins p WHERE p.edge_id = m.edge_id AND p.kind <> 'release'), 9223372036854775807)
                            LIMIT 5000)",
                         params![cutoff, current],
                     )?;

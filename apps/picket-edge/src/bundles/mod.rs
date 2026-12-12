@@ -3252,7 +3252,6 @@ impl BundleManager {
             r.object = Some(t.object_id.clone());
             r.bundles = stored.clone();
             r.verdict_sets = cfg.verdict_sets.clone();
-            r.release = cfg.release.as_ref().and_then(|x| serde_json::to_value(x).ok());
             r.heads.retain(|b, _| stored.contains_key(b));
             r.sets.retain(|p, _| cfg.verdict_sets.contains_key(p));
             // The config swap ends every leftover: nothing is held any more (#153 §3.7).

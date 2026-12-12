@@ -146,6 +146,50 @@ fn pending(d: &Dirs) -> Option<Value> {
         .map(|b| serde_json::from_slice(&b).unwrap())
 }
 
+fn update_only(core: &MockCore, offer: Value, request: Value) -> String {
+    let body = picket_api::ids::canonical_json(&json!({
+        "config": null, "release": offer, "requests": {"install_now":request}
+    }));
+    let id = picket_api::ids::object_id(&body);
+    core.with(|s| s.config = Some(body));
+    core.changed(&id);
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_and_requested_updates_work_before_the_first_policy() {
+    for auto in [true, false] {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let (rel, sig) = release("9.9.9");
+        serve(&core, "9.9.9", &rel, &sig);
+        let request = if auto {
+            Value::Null
+        } else {
+            json!({"id": REQ, "version": "9.9.9", "blake3": rel.blake3})
+        };
+        let id = update_only(
+            &core,
+            json!({"auto_update": auto, "version": "9.9.9", "blake3": rel.blake3}),
+            request,
+        );
+        let r = start(&d, &core, &rel.pk).await;
+        let complete = d.data.join("complete");
+        assert!(wait_until(T, || std::fs::read(&complete).is_ok_and(|p| p == [0; 32])).await);
+        assert!(r.edge.active().object_id.is_none());
+        assert_eq!(r.edge.convergence.load().fetched.as_ref(), Some(&id));
+        assert_eq!(
+            pending(&d).unwrap()["request_id"],
+            if auto { Value::Null } else { json!(REQ) }
+        );
+        let cli = picket_edge::release::update_command(&r.edge, false)
+            .await
+            .unwrap();
+        assert_eq!(cli["offered"], "9.9.9");
+        r.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_now_downloads_verifies_and_hands_over_once() {
     let core = MockCore::start().await;

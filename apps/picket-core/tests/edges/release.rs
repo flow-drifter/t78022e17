@@ -16,7 +16,7 @@ use serde_json::json;
 const VERSION: &str = picket_api::VERSION;
 
 /// Write three different payloads. Return the exact bytes of the signed manifest.
-fn write_release(
+pub(super) fn write_release(
     dir: &Path,
     arch: &str,
     sk: &minisign::SecretKey,
@@ -467,7 +467,7 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
 
 /// Core with the signed releases of `versions` (x86_64) in its release directory; it registers
 /// its own (`VERSION`) at start.
-async fn core_with_releases(versions: &[&str]) -> (common::Core, tempfile::TempDir, Vec<Vec<u8>>) {
+pub(super) async fn core_with_releases(versions: &[&str]) -> (common::Core, tempfile::TempDir, Vec<Vec<u8>>) {
     core_with_releases_on(versions, None).await
 }
 

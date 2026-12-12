@@ -170,10 +170,10 @@ async fn resolve(state: &SharedState, peer: &EdgePeer, key: &str) -> Result<Obje
             if own.as_deref() != Some(*file) {
                 return Err(Miss::Forbidden);
             }
-            let p = state
+            let (bytes, etag, last_modified) = state
                 .edges
                 .publisher
-                .current_or_render(state, &peer.edge_id)
+                .delivery(state, &peer.edge_id)
                 .await
                 .map_err(|err| match err {
                     crate::error::CoreError::Conflict(reason) => {
@@ -182,17 +182,10 @@ async fn resolve(state: &SharedState, peer: &EdgePeer, key: &str) -> Result<Obje
                     }
                     _ => Miss::Internal
                 })?;
-            // Pin what it names before the bytes go out (storage.md §4).
-            state
-                .edges
-                .publisher
-                .pin_served(state, &p)
-                .await
-                .map_err(|_| Miss::Internal)?;
             Ok(Object {
-                source: Source::Memory(p.bytes.clone()),
-                etag: p.id.clone(),
-                last_modified: Some(p.published_at.clone()),
+                source: Source::Memory(bytes),
+                etag,
+                last_modified,
                 cache_control: "no-store",
                 content_type: "application/json",
             })

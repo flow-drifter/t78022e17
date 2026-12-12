@@ -472,22 +472,11 @@ impl RetentionHook for ReleaseRetention {
     }
 }
 
-/// The release versions an edge may still be served (module docs): `current` (the version core
-/// registered at start) and each one offered by a manifest core may still serve an edge: its
-/// newest (written in the transaction that swaps in what the edge port serves,
-/// `edges::publish`), or one served while a pin of the edge is outstanding (`edge_pins`: the
-/// edge may still act on it). Read in the writer's turn, so no publish lands in between.
+/// The registered release plus every version an edge could still be
+/// acting on, whether it was offered alongside policy or on its own.
 fn offered_versions(c: &rusqlite::Connection, current: &str) -> rusqlite::Result<Vec<String>> {
-    let mut st = c.prepare_cached(
-        "SELECT DISTINCT json_extract(m.body_json, '$.release.version') FROM edge_manifests m
-         WHERE json_valid(m.body_json)
-           AND (m.pub_seq = (SELECT max(x.pub_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id)
-                OR m.served_seq >= (SELECT min(p.served_seq) FROM edge_pins p WHERE p.edge_id = m.edge_id))",
-    )?;
-    let mut out: Vec<String> = st
-        .query_map([], |r| r.get::<_, Option<String>>(0))?
-        .filter_map(Result::transpose)
-        .collect::<rusqlite::Result<_>>()?;
+    let mut st = c.prepare_cached("SELECT DISTINCT id FROM edge_pins WHERE kind = 'release' AND id <> ''")?;
+    let mut out: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     out.push(current.to_string());
     out.sort();
     out.dedup();
