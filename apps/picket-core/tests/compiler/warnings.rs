@@ -393,6 +393,7 @@ async fn the_configuration_view_says_why_a_new_object_waits() {
     let key = c.state.config.model().await.unwrap().edges[&e.id].key.clone();
     c.state.edges.hub.update_live(&e.id, |live| {
         live.hello = Some(picket_core::edges::hub::HelloInfo {
+            edge_version: picket_api::VERSION.into(),
             lookup_modules: vec![],
             ..Default::default()
         });

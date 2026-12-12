@@ -289,6 +289,7 @@ impl FakeEdge {
     /// (core authorizes no module before an edge has reported it).
     pub async fn report_modules(&self, core: &Core) {
         let info = picket_core::edges::hub::HelloInfo {
+            edge_version: picket_api::VERSION.into(),
             lookup_modules: picket_core::modules::lookup::builtin()
                 .ids()
                 .map(str::to_string)

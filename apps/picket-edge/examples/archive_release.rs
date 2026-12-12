@@ -120,8 +120,7 @@ struct Policy {
     releases: Vec<String>,
 }
 
-fn policy(store: &Path, out: &Path) -> Result<()> {
-    let config = include_bytes!("../../../packaging/upgrade.json");
+fn policy(store: &Path, out: &Path, config: &[u8]) -> Result<()> {
     let mut next: Policy = serde_json::from_slice(config)?;
     ensure!(
         next.releases.pop().as_deref() == Some(VERSION),
@@ -130,6 +129,22 @@ fn policy(store: &Path, out: &Path) -> Result<()> {
     ensure!(
         next.upgrade_floor == VERSION || next.releases.contains(&next.upgrade_floor),
         "unknown floor"
+    );
+    // The config alone cannot tell us if its author dropped the most recent
+    // release and pointed at an older, otherwise valid history.
+    let mut archived = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(store)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && picket_api::update::is_release_version(name)
+            && entry.file_type()?.is_dir()
+        {
+            archived.insert(name.to_owned());
+        }
+    }
+    ensure!(
+        archived.len() == next.releases.len() && next.releases.iter().all(|v| archived.contains(v)),
+        "release history differs from the archive"
     );
     if let Some(previous) = next.releases.last() {
         let path = store.join(previous).join("upgrade.json");
@@ -150,15 +165,18 @@ fn policy(store: &Path, out: &Path) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    archive(&Archive::parse())
+    archive(
+        &Archive::parse(),
+        include_bytes!("../../../packaging/upgrade.json"),
+    )
 }
 
-fn archive(args: &Archive) -> Result<()> {
+fn archive(args: &Archive, config: &[u8]) -> Result<()> {
     let dest = args.store.join(VERSION);
     ensure!(!dest.try_exists()?, "release {VERSION} already archived");
     let stage = tempfile::tempdir_in(&args.store)?;
     let out = stage.path();
-    policy(&args.store, out)?;
+    policy(&args.store, out, config)?;
     fs::copy(&args.public_key, out.join("release.pub"))?;
     let key = PublicKey::from_file(out.join("release.pub"))?;
     let deb = out.join(format!("picket-core-{VERSION}.deb"));
@@ -227,6 +245,31 @@ fn archive(args: &Archive) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn config(floor: &str, releases: &[&str]) -> Vec<u8> {
+        serde_json::json!({"upgrade_floor": floor, "releases": releases})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn archive_checks_the_release_list_against_the_store() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let out = tempfile::tempdir()?;
+        let previous = store.path().join("0.0.1");
+        let check = |config: &[u8]| policy(store.path(), out.path(), config);
+        let next = config(VERSION, &["0.0.1", VERSION]);
+        assert!(check(&next).is_err());
+        fs::create_dir(&previous)?;
+        fs::write(previous.join("upgrade.json"), config("0.0.1", &["0.0.1"]))?;
+        check(&next)?;
+        assert!(check(&config(VERSION, &[VERSION])).is_err());
+        fs::create_dir(store.path().join("0.0.0"))?;
+        let both = ["0.0.0", "0.0.1"];
+        fs::write(previous.join("upgrade.json"), config("0.0.1", &both))?;
+        assert!(check(&config("0.0.0", &["0.0.0", "0.0.1", VERSION])).is_err());
+        Ok(())
+    }
+
     #[test]
     fn archive_requires_both_signed_architectures_and_never_replaces_a_release() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -291,12 +334,13 @@ mod tests {
         let installer = dir.join(format!("picket-edge-{VERSION}-aarch64.tar.gz"));
         let good = fs::read(&installer)?;
         fs::write(&installer, "damaged")?;
-        assert!(archive(&args).is_err());
+        let initial = config(VERSION, &[VERSION]);
+        assert!(archive(&args, &initial).is_err());
         assert!(fs::read_dir(&args.store)?.next().is_none());
         fs::write(&installer, good)?;
-        archive(&args)?;
+        archive(&args, &initial)?;
         let out = args.store.join(VERSION);
-        assert!(archive(&args).is_err());
+        assert!(archive(&args, &initial).is_err());
         ensure!(
             Command::new("sha256sum")
                 .current_dir(&out)

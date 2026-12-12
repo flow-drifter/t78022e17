@@ -1482,6 +1482,7 @@ async fn proposed_previews_honor_key_bound_edge_lookup_capabilities() {
     ] {
         c.state.edges.hub.update_live(&edge.id, |live| {
             live.hello = Some(picket_core::edges::hub::HelloInfo {
+                edge_version: picket_api::VERSION.into(),
                 lookup_modules: reported,
                 ..Default::default()
             });

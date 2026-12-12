@@ -44,7 +44,7 @@ fn begin(dir: &Path, target: &str) -> Result<String> {
     }
     let mut op = Operation::new(super::new_id(), "upgrade", 0);
     let prev = super::previous_dir(dir, &op.id);
-    super::ensure_private_dir(&prev)?;
+    super::install::durable_dir(dir, &prev)?;
     // An interruption before write_state leaves only an orphan for at_start to
     // reclaim. Once recorded, the ordinary recovery rollback owns this snapshot.
     for name in super::install::ITEMS.iter().copied().chain([instance::MARKER]) {
