@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import { mockApi } from "@/test/mock-api";
 import { client, request, unwrap } from "./http";
+import type { HistoryEntry, IdentityInfo } from "./schema";
 import { ApiError, errorMessage, isNotAvailable } from "./errors";
 import { registerNotBuilt } from "@/test/registry";
 
@@ -47,10 +48,29 @@ describe("UI API client protections (core.md §12)", () => {
     expect(calls[0]!.headers.get("x-picket-ui")).toBeNull();
   });
 
-  it("encodes path parameters as parameters of the API's own routes", async () => {
+  it("preserves response types and passes cancellation through to fetch", async () => {
+    const { fetchMock } = mockApi();
+    const controller = new AbortController();
+    const identity = await unwrap(client.GET("/api/ui/v1/identity", { signal: controller.signal }));
+    expectTypeOf(identity).toEqualTypeOf<IdentityInfo>();
+    expectTypeOf<HistoryEntry["detail"]>().toBeUnknown();
+    const req = fetchMock.mock.calls[0]![0] as Request;
+    expect(req.credentials).toBe("same-origin");
+    expect(req.signal.aborted).toBe(false);
+    controller.abort();
+    expect(req.signal.aborted).toBe(true);
+  });
+
+  it("rejects a malformed JSON success instead of returning it as typed data", async () => {
+    const { fetchMock } = mockApi();
+    fetchMock.mockResolvedValueOnce(new Response("{not json", { status: 200 }));
+    await expect(unwrap(client.GET("/api/ui/v1/identity"))).rejects.toMatchObject({ status: 0 });
+  });
+
+  it("encodes each path parameter once and keeps numeric segments separate", async () => {
     const { calls } = mockApi([{ method: "GET", path: /^\/feeds\//, body: {} }]);
-    await request("GET", `/feeds/${encodeURIComponent("a/../b?x")}/status`);
-    expect(calls[0]!.path).toBe("/feeds/a%2F..%2Fb%3Fx/status");
+    await unwrap(client.GET("/api/ui/v1/feeds/{id}/runs/{run}", { params: { path: { id: "a/../b?x{run}", run: 42 } } }));
+    expect(calls[0]!.path).toBe("/feeds/a%2F..%2Fb%3Fx%7Brun%7D/runs/42");
   });
 });
 

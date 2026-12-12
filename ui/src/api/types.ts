@@ -3,7 +3,7 @@ import type { components, operations } from "./schema";
 type S = components["schemas"];
 
 /** An operation's query parameters as core's OpenAPI document types them (enums included). */
-export type QueryParams<O extends keyof operations> = NonNullable<operations[O]["parameters"]["query"]>;
+export type QueryParams<O extends keyof operations> = NonNullable<operations[O]["data"]["query"]>;
 
 export type Alert = S["Alert"];
 export type AlertDetail = S["AlertDetail"];

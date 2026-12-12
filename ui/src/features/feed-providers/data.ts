@@ -304,7 +304,7 @@ export function useResolvedFeedProvider(id: string) {
 /** `POST download-modules/{module}/resolve`: the same view for a draft of that module (its own fields and overrides); changes nothing. */
 export function resolveProviderDraft(draft: Record<string, unknown>): Promise<ResolvedView> {
   const { module, ...rest } = draft;
-  return unwrap(client.POST("/api/ui/v1/download-modules/{module}/resolve", { params: { path: { module: typeof module === "string" ? module : "" } }, body: rest as Record<string, never> }));
+  return unwrap(client.POST("/api/ui/v1/download-modules/{module}/resolve", { params: { path: { module: typeof module === "string" ? module : "" } }, body: rest }));
 }
 
 /** What a provider of `module` naming `preset` inherits, as core resolves it (a new provider, a preset being chosen). */

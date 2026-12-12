@@ -1,5 +1,4 @@
-import createClient, { type Middleware } from "openapi-fetch";
-import type { paths } from "./schema";
+import type { operations } from "./schema";
 import { currentPageDataset } from "./dataset";
 import { session } from "./session";
 import { ApiError, networkError, toApiError } from "./errors";
@@ -44,56 +43,44 @@ export function protectRequest(request: Request): Request {
   return request;
 }
 
-const protectionMiddleware: Middleware = {
-  onRequest({ request }) {
-    return protectRequest(request);
-  },
-};
+// The generated data type ties each verb and URL to its path, query and body.
+// Only protectRequest supplies the UI and dataset headers.
+type Operation = operations[keyof operations];
+type Options<D extends Operation["data"]> = Pick<D, "body"> & { signal?: AbortSignal } &
+  (D extends { path: unknown } | { query: unknown }
+    ? { params: Pick<D, "path" | "query"> }
+    : { params?: Pick<D, "path" | "query"> });
 
-/** Only this client installs the middleware that supplies the mutation header. */
-type CallerHeaders<H extends { "X-Picket-UI": "1" }> =
-  Omit<H, "X-Picket-UI"> & Partial<Pick<H, "X-Picket-UI">>;
+type Args<D extends Operation["data"]> = D extends { body: unknown } | { path: unknown } | { query: unknown }
+  ? [options: Options<D>] : [options?: Options<D>];
 
-type ClientParameters<P> = P extends { header: infer H extends { "X-Picket-UI": "1" } }
-  ? Omit<P, "header"> & (object extends CallerHeaders<H>
-      ? { header?: CallerHeaders<H> }
-      : { header: CallerHeaders<H> })
-  : P;
+type At<O, P> = Extract<O, { data: { url: P } }>;
 
-type ClientOperation<O> = O extends { parameters: infer P }
-  ? Omit<O, "parameters"> & { parameters: ClientParameters<P> }
-  : O;
+function method<M extends Operation["method"]>(verb: M) {
+  type Routes = Extract<Operation, { method: M }>;
+  return async <P extends Routes["data"]["url"]>(template: P, ...[options]: Args<At<Routes, P>["data"]>) => {
+    const { params, body, signal } = options ?? {};
+    const values: Record<string, string | number> | undefined = params?.path;
+    const path = template.slice(API_BASE.length).replace(/\{([^{}]+)\}/g, (_, key: string) => {
+      const value = values?.[key];
+      if (value === undefined) throw new Error(`Missing path parameter: ${key}`);
+      return encodeURIComponent(value);
+    });
+    const response = await request<Response>(verb, path, { body, signal, query: params?.query, raw: true });
+    try {
+      const data: unknown = response.status === 204 ? undefined : await response.json();
+      return { response, data: data as At<Routes, P>["response"] };
+    } catch (error) {
+      throw networkError(error);
+    }
+  };
+}
 
-type ClientPaths = {
-  [P in keyof paths]: { [M in keyof paths[P]]: ClientOperation<paths[P][M]> };
-};
+export const client = { GET: method("GET"), POST: method("POST"), PUT: method("PUT"), DELETE: method("DELETE") };
 
-/** The typed client generated from core's OpenAPI document (api.md §7). */
-export const client = createClient<ClientPaths>({
-  baseUrl: "",
-  credentials: "same-origin",
-  // Resolve fetch at call time (tests stub it).
-  fetch: (req: Request) => globalThis.fetch(req),
-});
-client.use(protectionMiddleware);
-
-/**
- * Awaits an openapi-fetch call and returns its data, or throws an ApiError built from core's
- * error shape (or a network error).
- */
-export async function unwrap<T>(
-  call: Promise<{ data?: T; error?: unknown; response: Response }>,
-): Promise<T> {
-  // The call has been made (its request is on its way): the cookie it carries is this one's.
-  const mark = session.mark();
-  let res: { data?: T; error?: unknown; response: Response };
-  try {
-    res = await call;
-  } catch (e) {
-    throw networkError(e);
-  }
-  if (!res.response.ok) throw toApiError(res.response, res.error ?? null, undefined, mark);
-  return res.data as T;
+/** Most callers need only the data. Password changes also verify the response status. */
+export async function unwrap<T>(call: Promise<{ data: T }>): Promise<T> {
+  return (await call).data;
 }
 
 export type QueryValue = string | number | boolean | null | undefined;

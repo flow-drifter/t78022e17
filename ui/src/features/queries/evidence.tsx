@@ -98,13 +98,13 @@ export function MatchList({ matches }: { matches: AttributionMatch[] }) {
   );
 }
 
-/** `GET logs/{id}` as the client returns it (openapi-fetch reads `decisive`'s pair as an array). */
+/** `GET logs/{id}` as the client returns it. */
 export const fetchDetail = (id: string, signal?: AbortSignal) => unwrap(client.GET("/api/ui/v1/logs/{id}", { params: { path: { id } }, signal }));
 export type LogDetail = Awaited<ReturnType<typeof fetchDetail>>;
 
 export function Attribution({ a }: { a: LogDetail["attribution"] }) {
   if (!a) return <p className="text-body text-muted-foreground">No attribution yet: core attributes blocks and rewrites after ingest, and an allow by no rule has none.</p>;
-  const decisive = a.decisive ? `step ${a.decisive[0]}, bundle ${escapeControl(String(a.decisive[1] ?? ""))}` : null;
+  const decisive = a.decisive ? `step ${a.decisive[0]}, bundle ${escapeControl(a.decisive[1])}` : null;
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-body">
