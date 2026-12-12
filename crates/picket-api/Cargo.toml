@@ -28,7 +28,7 @@ webpki-roots = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-object = { version = "=0.41.0", default-features = false, features = ["read", "std"], optional = true }
+object = { version = "=0.41.1", default-features = false, features = ["read", "std"], optional = true }
 
 [dev-dependencies]
 # the DoH path rule's test: `url` (core's client) and `http` (the edge's) read an accepted path alike
