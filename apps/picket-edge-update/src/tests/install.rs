@@ -664,14 +664,17 @@ fn a_data_dir_left_unfinished_is_finished_by_the_rerun() {
     assert_eq!(mode(&w.real(data)), 0o750);
 }
 
-/// A finished directory the run didn't create keeps its mode, and a 1700 one someone else owns
-/// is not taken for an unfinished one.
+/// A finished directory the run didn't create keeps its mode, and neither a 1700 one someone
+/// else owns nor a 1700 one with something in it is taken for an unfinished one.
 #[test]
 fn an_existing_data_dir_keeps_its_mode_and_owner() {
-    for (uid, m) in [(0, 0o700), (1000, 0o1700)] {
+    for (uid, m, file) in [(0, 0o700, false), (1000, 0o1700, false), (0, 0o1700, true)] {
         let w = World::new(Platform::Unifi);
         let data = "/data/picket/var";
         std::fs::create_dir(w.real(data)).unwrap();
+        if file {
+            std::fs::write(w.real(format!("{data}/kept")), "").unwrap();
+        }
         std::fs::set_permissions(w.real(data), std::fs::Permissions::from_mode(m)).unwrap();
         w.sys.set_owner(data, uid, uid);
         w.install("1.4.0", false).unwrap();
@@ -694,6 +697,18 @@ fn a_data_dir_parent_left_unfinished_is_finished_by_the_rerun() {
         assert_eq!(mode(&w.real(dir)), 0o755, "{dir}");
     }
     assert_eq!(mode(&w.real("/srv/new/deep/picket")), 0o750);
+
+    // Under a setgid parent the new directory inherits the bit (3700); it is still finished.
+    let w = World::new(Platform::Unifi);
+    std::fs::create_dir_all(w.real("/srv")).unwrap();
+    std::fs::set_permissions(w.real("/srv"), std::fs::Permissions::from_mode(0o2755)).unwrap();
+    set_data_dir(&w, "/srv/new/picket");
+    w.sys.st.borrow_mut().fail_chown.insert("/srv/new".into());
+    w.install("1.4.0", false).unwrap_err();
+    assert_eq!(mode(&w.real("/srv/new")), 0o3700);
+    w.sys.st.borrow_mut().fail_chown.clear();
+    w.install("1.4.0", false).unwrap();
+    assert_eq!(mode(&w.real("/srv/new")), 0o755);
 }
 
 /// A re-run repairs `bin/current` when it points anywhere but `bin/<version>`, even at a

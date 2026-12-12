@@ -683,7 +683,7 @@ fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> 
                 mode & 0o7777
             )));
         }
-        if mode & 0o7777 == UNFINISHED_DIR {
+        if is_unfinished(d, &md) {
             fix_meta(
                 sys,
                 d.file(),
@@ -723,8 +723,16 @@ fn open_root_only(root: &Root, sys: &dyn System, logical: &Path) -> Result<Dir> 
 /// The mode [`ensure_dir`] creates a directory with, before it gives it its owner and then its
 /// mode. Only the owner (root) can use it, and the sticky bit, which no directory the updater
 /// makes keeps, marks it as unfinished: a run cut short leaves it so, and the next run finishes
-/// it. A umask clears only group and other bits, so the mode is exact.
+/// it ([`is_unfinished`]).
 const UNFINISHED_DIR: u32 = 0o1700;
+
+/// Whether `d` is as [`ensure_dir`] leaves a directory it hasn't finished: mode
+/// [`UNFINISHED_DIR`] (with any setgid bit inherited from its parent) and empty. Nothing is put in
+/// a directory before it is finished, so finishing one that only looks unfinished exposes or
+/// hands over nothing.
+fn is_unfinished(d: &Dir, md: &std::fs::Metadata) -> bool {
+    md.mode() & 0o5777 == UNFINISHED_DIR && d.names(1).is_ok_and(|n| n.is_empty())
+}
 
 /// Opens `parent/name`, creating it (with `owner` and `mode`) if missing. A link or
 /// non-directory there is refused, never followed. Returns whether it was created, or found
@@ -743,7 +751,7 @@ fn ensure_dir(
             // directory is left as it is.
             let md = d.metadata()?;
             let uid = sys.owner(&md, d.logical()).0;
-            let unfinished = md.mode() & 0o7777 == UNFINISHED_DIR && (uid == 0 || uid == owner.0);
+            let unfinished = (uid == 0 || uid == owner.0) && is_unfinished(&d, &md);
             if fix_existing || unfinished {
                 let mut scratch = InstallReport::default();
                 fix_meta(sys, d.file(), d.logical(), owner, mode, &mut scratch)?;
