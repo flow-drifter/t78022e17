@@ -112,8 +112,11 @@ the same release again.
 - A timeout, short transfer, corrupt payload, full disk or local I/O error during
   staging fails at `stage`. The same applies if the serving policy cannot yet
   restart from disk. The edge retries with backoff, keeping the request ID.
-  Lock contention (`locked`) also permits another attempt. The updater rechecks
-  all retained executables and restarts an incomplete file from byte zero.
+  The updater rechecks all retained executables and restarts an incomplete
+  file from byte zero.
+- Only the installation lock owner writes results or retires requests. On a
+  lock timeout the updater exits unsuccessfully and systemd retries. This keeps
+  the previous run's confirmation visible to the candidate.
 - A unit or readiness failure rolls back locally. A duplicate request with a
   terminal result leaves that result in place and does no work.
 
@@ -123,9 +126,11 @@ A candidate must load the policy that was working at handoff before binding DNS.
 Only a source without an active or stored policy can authorize readiness without
 a DNS listener. The updater accepts a report only for the target version and its
 current run ID. Each candidate start clears the previous readiness report before
-loading the policy. The candidate waits for recorded success before replacing
+loading the policy. The updater checks that systemd reports the edge active
+and the report still matches. The candidate waits for success before replacing
 stored state or reclaiming policy files. If the updater cannot record success,
 it keeps the snapshot and request for interrupted-run recovery. If rollback
-cannot restore the link or restart the edge, systemd retries the updater from
-the saved snapshot even after the request ends. The [release protocol](../edge-release.md)
+cannot restore the link or restart the edge, the updater keeps the request
+and snapshot. Systemd retries recovery even across a reboot. A persistent
+local failure requires operator repair. The [release protocol](../edge-release.md)
 describes the checks and the two socket acknowledgements.

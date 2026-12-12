@@ -1054,13 +1054,53 @@ fn lock_contention_times_out() {
     w.release("1.5.0", None);
     w.pending("1.5.0", Some("req"), false);
     let start = w.sys.st.borrow().clock;
-    let r = failed(&w, stage::LOCKED);
-    assert_eq!(
-        (r.version.as_str(), r.request_id.as_deref()),
-        ("1.5.0", Some("req"))
-    );
+    let run = crate::update::run(&crate::update::Env {
+        root: &w.root,
+        sys: &w.sys,
+        platform: w.layout.platform,
+        data_dir: None,
+    });
+    assert!(run.is_err());
+    assert!(w.pending_path().exists());
+    assert!(w.result().is_none());
     assert!(w.sys.st.borrow().clock - start >= crate::lock::LOCK_WAIT);
     assert_unchanged(&w, &before);
+}
+
+#[test]
+fn a_lock_timeout_cannot_overwrite_the_result_of_a_live_trial() {
+    let w = installed();
+    w.release("1.5.0", None);
+    w.pending("1.5.0", Some("req"), false);
+    w.update_crashing("result-written", 1);
+    let original = w.result().unwrap();
+    assert_eq!(original.outcome, Outcome::Ok);
+    let holder = std::fs::File::open(w.real("/data/picket/bin/.lock")).unwrap();
+    holder.lock().unwrap();
+
+    let run = crate::update::run(&crate::update::Env {
+        root: &w.root,
+        sys: &w.sys,
+        platform: w.layout.platform,
+        data_dir: None,
+    });
+    assert_eq!(w.result().as_ref(), Some(&original));
+    assert!(w.pending_path().exists());
+    assert!(run.is_err());
+    drop(holder);
+    assert_eq!(w.update(), RunEnd::Duplicate);
+    assert_eq!(w.result(), Some(original));
+}
+
+#[test]
+fn an_exited_candidate_cannot_confirm_during_the_restart_delay() {
+    let w = installed();
+    w.sys.st.borrow_mut().ready = Ready::ExitAfterReport;
+    w.release("1.5.0", None);
+    w.pending("1.5.0", None, false);
+    failed(&w, stage::READINESS);
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    assert_eq!(w.sys.state(EDGE), "active");
 }
 
 mod interrupted {
@@ -1325,13 +1365,15 @@ mod interrupted {
     fn cut_off_between_the_result_and_the_snapshot_delete() {
         let w = installed();
         w.release("1.5.0", None);
-        w.pending("1.5.0", Some("req"), false);
+        // An automatic update has no request ID to deduplicate after a crash.
+        w.pending("1.5.0", None, false);
         w.update_crashing("result-written", 1);
         let r = w.result().unwrap();
         assert_eq!(r.outcome, Outcome::Ok);
         assert!(w.snapshot_exists());
         w.sys.clear_calls();
         assert_eq!(w.update(), RunEnd::Duplicate);
+        assert!(!w.pending_path().exists());
         assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
         assert_eq!(w.current().as_deref(), Some("1.5.0"));
         assert_eq!(w.result(), Some(r));
@@ -1478,7 +1520,7 @@ fn a_slow_failing_run_is_not_cut_short_by_systemd() {
     };
     assert_eq!(r.stage.as_deref(), Some(stage::ROLLBACK));
     assert_eq!(w.result(), Some(r));
-    assert!(!w.pending_path().exists());
+    assert!(w.pending_path().exists());
     let took = w.sys.st.borrow().clock - start;
     assert!(took > std::time::Duration::from_secs(30 * 60), "{took:?}");
     let unit = w.unit_text(UPDATE_SERVICE).unwrap();

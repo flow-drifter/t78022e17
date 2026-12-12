@@ -13,17 +13,18 @@
 //!   target version, request ID and optional downgrade source. The edge writes it
 //!   atomically (up to 512 KiB including JSON escaping) only while no
 //!   `pending.json` exists (`picket-edge-update.path` starts the updater on `PathExists=`). The
-//!   updater deletes it when its run ends, whatever the outcome; one the edge replaced during the
-//!   run (another inode), or one whose result the updater couldn't write, is left for the next
-//!   run. Anything that isn't a regular file, isn't JSON or names an invalid version ends with
+//!   lock owner retires the request once the result is durable and the edge no longer
+//!   needs rollback. A lock timeout leaves the request and result alone. A replacement
+//!   request written during the run (another inode) stays for the next run.
+//!   Anything that isn't a regular file, isn't JSON or names an invalid version ends with
 //!   `stage: "pending"`.
 //! - `.update-ready.json` holds the candidate's `ready_version` and the updater's
-//!   random `result_id`. Other runs cannot satisfy the readiness check.
+//!   random `result_id`. The updater also checks the edge service is active.
 //!
 //! **The updater writes**:
 //! - `/data/picket/bin/update-result.json` (`root:picket`, 0640, tmp → rename):
 //!   `{"result_id": "<16 hex>", "request_id": <copied from pending.json>, "outcome": "ok" |
-//!   "failed", "stage"?: "stage" | "verify" | "units" | "readiness" | "rollback" | "locked" |
+//!   "failed", "stage"?: "stage" | "verify" | "units" | "readiness" | "rollback" |
 //!   "superseded" | "pending", "version": "X.Y.Z" (empty for an invalid pending.json),
 //!   "at": "<RFC 3339, µs, Z>"}`. Each run writes at most one result, with a fresh random
 //!   `result_id`. A terminal result retires the request. Transport and local staging

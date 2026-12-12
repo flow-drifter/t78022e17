@@ -216,24 +216,34 @@ fn an_unwritten_result_fails_the_service_and_keeps_the_request() {
 }
 
 #[test]
-fn a_failed_edge_restart_retries_rollback_even_without_a_pending_request() {
+fn a_failed_edge_restart_keeps_the_boot_trigger_until_recovery() {
     let w = World::new(Platform::Unifi);
     w.install("1.4.0", false).unwrap();
     w.release("1.5.0", None);
-    w.pending("1.5.0", Some("req"), false);
-    w.sys.fail("systemctl restart picket-edge.service", 5); // switch, then four rollback attempts
+    w.pending("1.5.0", None, false);
+    w.sys.fail("systemctl restart picket-edge.service", 9); // switch, then two sets of four rollback attempts
     let args = ["--platform", "unifi", "--data-dir", "/data/picket/var"];
     w.sys.set_active(UPDATE_SERVICE, "activating");
     assert_eq!(run(&w, None, &args).0, 1);
     assert!(w.snapshot_exists());
-    assert!(!w.pending_path().exists());
+    assert!(w.pending_path().exists());
     let failed = w.result().unwrap();
     assert_eq!(failed.stage.as_deref(), Some(crate::api::stage::ROLLBACK));
 
-    // Restart=on-failure runs the updater again, without another offer.
+    // Repeated failures must leave the original result and trigger intact.
+    assert_eq!(run(&w, None, &args).0, 1);
+    assert_eq!(w.result().as_ref(), Some(&failed));
+    assert!(w.pending_path().exists());
+
+    // A reboot cancels the scheduled service retry. The path unit must
+    // still find pending.json without waiting for another offer.
+    w.sys.reboot();
+    assert_eq!(w.sys.state(units::UPDATE_PATH), "active");
+    assert!(w.pending_path().exists());
     w.sys.clear_calls();
     assert_eq!(run(&w, None, &args).0, 0);
     assert!(!w.snapshot_exists());
+    assert!(!w.pending_path().exists());
     assert_eq!(w.current().as_deref(), Some("1.4.0"));
     assert_eq!(w.result(), Some(failed));
     let calls = w.sys.calls();

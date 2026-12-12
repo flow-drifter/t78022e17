@@ -121,16 +121,20 @@ existing degraded startup rules.
 Once a listener binds, the candidate writes its version and the run ID to
 `data_dir/.update-ready.json`. An edge awaiting its first policy can instead
 report ready with a bound admin socket and no known helper incompatibility.
-The updater requires this run's report within 120 seconds. A stale report
-from the same version cannot confirm the switch.
+The updater requires this run's report within 120 seconds. It checks that
+systemd reports the service active, then reads the report again. This excludes
+a dead process's report during the restart delay.
 
 Until the updater records success, the candidate holds state changes in memory
 and defers config updates, bundle record replacement and garbage collection.
 A failed start leaves the prior policy and files available for rollback, without
 copying the bundle store. If the updater cannot switch back to the previous
-release or restart its edge, it exits unsuccessfully so systemd retries recovery
-from the snapshot without another request. Success retains the previous version
-in place for a later verified downgrade.
+release or restart its edge, it keeps `pending.json` and exits unsuccessfully.
+Systemd retries recovery from the snapshot, and the path unit sees the request
+again after a reboot. If recovery keeps failing, an operator must repair the
+local installation. A running trial can still serve its verified offline policy
+but cannot change that policy until confirmed. Success retains the previous
+version in place for a later verified downgrade.
 
 See [decision 0030](decisions/0030-release-mismatch-and-staging-failures.md)
 for failure handling and request retirement.

@@ -119,8 +119,7 @@ struct Run<'a> {
     gid: u32,
     /// The result couldn't be written: `pending.json` stays (see [`Run::write_result`]).
     unrecorded: Cell<bool>,
-    /// Restart the updater even if the request is gone. A trial cannot
-    /// resume normal operation until the previous edge is back.
+    /// Keep the path trigger until the previous edge is back, even across a reboot.
     restore_pending: Cell<bool>,
 }
 
@@ -134,9 +133,9 @@ pub fn run(env: &Env) -> Result<RunEnd> {
             layout.platform.as_str()
         )
     })?;
-    // The lock comes before the first check (edge.md §14, Lock); a run that times out still
-    // needs the settings to find and end its request.
-    let lock = lock::acquire(&bin, env.sys, LOCK_WAIT);
+    // Only the lock owner can end a request. A contender must never
+    // overwrite the success that lets the serving trial resume normal work.
+    let _lock = lock::acquire(&bin, env.sys, LOCK_WAIT).context("can't take the lock")?;
     let mut settings = load_settings(env.root, &layout, env.sys, Purpose::Update)?;
     if let Some(d) = &env.data_dir {
         match check_dir_setting("data_dir", d).and_then(|()| check_data_dir(&layout, d)) {
@@ -161,20 +160,14 @@ pub fn run(env: &Env) -> Result<RunEnd> {
         unrecorded: Cell::new(false),
         restore_pending: Cell::new(false),
     };
-    let end = match lock {
-        Ok(_lock) => {
-            let end = run.locked()?;
-            // A candidate restarting during the trial still needs the handoff.
-            if !run.unrecorded.get()
-                && matches!(run.bin.lstat(snapshot::NAME), Ok(None))
-                && let Err(e) = run.bin.remove(release::HANDOFF)
-            {
-                log(&format!("can't remove handoff receipt: {e}"));
-            }
-            end
-        }
-        Err(e) => run.lock_timed_out(&e),
-    };
+    let end = run.locked()?;
+    // A candidate restarting during the trial still needs the handoff.
+    if !run.unrecorded.get()
+        && matches!(run.bin.lstat(snapshot::NAME), Ok(None))
+        && let Err(e) = run.bin.remove(release::HANDOFF)
+    {
+        log(&format!("can't remove handoff receipt: {e}"));
+    }
     Ok(match end {
         RunEnd::Result(r) if run.unrecorded.get() => RunEnd::Unrecorded(r),
         RunEnd::Result(r) if run.restore_pending.get() => RunEnd::RestorePending(r),
@@ -183,23 +176,6 @@ pub fn run(env: &Env) -> Result<RunEnd> {
 }
 
 impl Run<'_> {
-    /// Another update or `install` held the lock for the whole wait: change nothing but recording
-    /// the result (stage `locked`) and ending the request.
-    fn lock_timed_out(&self, e: &lock::LockError) -> RunEnd {
-        log(&format!("can't take the lock: {e}"));
-        let pending = self.open_data().map(|d| read_pending(&d));
-        let (request_id, version) = pending.as_ref().map(PendingFile::ids).unwrap_or_default();
-        if pending
-            .as_ref()
-            .is_none_or(|p| matches!(p.state, PendingState::Missing))
-        {
-            return RunEnd::Nothing;
-        }
-        let r = self.write_result(Outcome::Failed, Some(stage::LOCKED), request_id, version);
-        self.delete_pending(pending.as_ref());
-        RunEnd::Result(r)
-    }
-
     fn locked(&self) -> Result<RunEnd> {
         self.delete_leftovers();
         let existing = result::read(&self.bin);
@@ -413,6 +389,9 @@ impl Run<'_> {
         if let Err(e) = self.sys.checkpoint("result-written") {
             log(&format!("{e}"));
         }
+        // Keep the snapshot until the request is retired so recovery can
+        // recognise this result even for an automatic update with no ID.
+        self.delete_pending(Some(&pending_file));
         if let Err(e) = snapshot::delete(&self.bin, self.sys) {
             log(&format!(
                 "can't delete {} after a successful update: {e}",
@@ -424,7 +403,6 @@ impl Run<'_> {
             keep.push(c);
         }
         self.prune(&keep);
-        self.delete_pending(Some(&pending_file));
         Ok(RunEnd::Result(r))
     }
 
@@ -615,13 +593,16 @@ impl Run<'_> {
     /// A previous update to the same version cannot confirm this attempt.
     fn wait_ready(&self, data: &Dir, version: &str, deadline: Duration) -> bool {
         let start = self.sys.monotonic();
-        loop {
-            if data
-                .read_bounded(READY_FILE, 1024, true)
+        let reported = || {
+            data.read_bounded(READY_FILE, 1024, true)
                 .ok()
                 .and_then(|bytes| parse_ready_version(&bytes))
                 .is_some_and(|r| r.result_id == self.result_id && r.ready_version == version)
-            {
+        };
+        loop {
+            // A dead process leaves its report during RestartSec. A replacement
+            // clears it before notifying systemd, so re-read after the active check.
+            if reported() && self.sd.is_active(EDGE).is_ok_and(|s| s == "active") && reported() {
                 return true;
             }
             if self.sys.monotonic().saturating_sub(start) >= deadline {
@@ -682,8 +663,22 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Only a failed rollback ends the request. A cleanup error stops this run
-    /// before a new snapshot can be written and leaves the pending request intact.
+    /// A finished run may still have its boot trigger. Retire only its own
+    /// request before dropping the snapshot that identifies this result.
+    fn finish_recorded(&self, snap: &Snapshot) -> Result<Option<RunEnd>> {
+        let m = &snap.manifest;
+        let pending = self.open_data().map(|d| read_pending(&d));
+        let duplicate = pending.as_ref().is_some_and(|file| {
+            matches!(&file.state, PendingState::Valid(p)
+                if p.request_id == m.request_id && p.version == m.version)
+        });
+        if duplicate {
+            self.delete_pending(pending.as_ref());
+        }
+        self.forget_snapshot(snap)?;
+        Ok(duplicate.then_some(RunEnd::Duplicate))
+    }
+
     fn recover(&self, snap: &Snapshot, existing: Option<&UpdateResult>) -> Result<Option<RunEnd>> {
         let m = &snap.manifest;
         let recorded = existing.filter(|r| r.result_id == m.result_id);
@@ -697,8 +692,7 @@ impl Run<'_> {
                 snapshot::NAME,
                 r.result_id
             ));
-            self.forget_snapshot(snap)?;
-            return Ok(None);
+            return self.finish_recorded(snap);
         }
         let same_boot = self.sys.boot_id().map(|b| b == m.boot_id).unwrap_or(false);
         log(&format!(
@@ -711,6 +705,10 @@ impl Run<'_> {
             }
         ));
         if let Err(e) = self.roll_back(snap, same_boot) {
+            if self.restore_pending.get() {
+                // Preserve the original result and trigger through repeated attempts.
+                crate::bail!("still restoring from {}: {e}", snapshot::NAME);
+            }
             log(&format!("recovery from {} failed: {e}", snapshot::NAME));
             let pending = self.open_data().map(|d| read_pending(&d));
             // The result is this run's: for its pending.json, or with none, for the
@@ -723,10 +721,12 @@ impl Run<'_> {
             self.delete_pending(pending.as_ref());
             return Ok(Some(RunEnd::Result(r)));
         }
+        if recorded.is_some() {
+            return self.finish_recorded(snap);
+        }
         // Return the interrupted run's own directory to staging. A retry
         // can reuse its files without leaving a damaged release published.
-        if recorded.is_none()
-            && m.created_version_dir
+        if m.created_version_dir
             && is_release_version(&m.version)
             && self.read_current().as_deref() != Some(m.version.as_str())
             && self.open_data().is_some_and(|data| {
@@ -979,12 +979,10 @@ impl Run<'_> {
         RunEnd::Result(r)
     }
 
-    /// Deletes `pending.json` (whatever it is) if it is still the entry this run read, unless the
-    /// run's result couldn't be written. The directory is fsynced after, so a power cut can't
-    /// bring the request back: one with a null `request_id` has no duplicate check and would run
-    /// again.
+    /// Keep the boot trigger until the result is durable and rollback has
+    /// restored the edge. Delete only the entry this run read, then sync it.
     fn delete_pending(&self, pending: Option<&PendingFile>) {
-        if self.unrecorded.get() {
+        if self.unrecorded.get() || self.restore_pending.get() {
             return;
         }
         let Some(PendingFile {

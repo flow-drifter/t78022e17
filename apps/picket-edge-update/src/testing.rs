@@ -28,6 +28,8 @@ pub struct Crash(pub String);
 #[derive(Clone, Debug)]
 pub enum Ready {
     All,
+    /// The trial reports ready, then exits before the updater checks it.
+    ExitAfterReport,
     Except(Vec<String>),
     /// The edge never touches `state.json`.
     Silent,
@@ -319,7 +321,7 @@ impl FakeSystem {
         }
         let ok = match (&ready, &version) {
             (_, None) | (Ready::Silent, _) => false,
-            (Ready::All, Some(_)) => true,
+            (Ready::All | Ready::ExitAfterReport, Some(_)) => true,
             (Ready::Except(v) | Ready::Incompatible(v), Some(ver)) => !v.contains(ver),
         };
         if ok
@@ -337,6 +339,9 @@ impl FakeSystem {
                 serde_json::to_vec(&report).unwrap(),
             )
             .unwrap();
+            if matches!(ready, Ready::ExitAfterReport) {
+                self.set_active(units::EDGE, "activating");
+            }
             return true;
         }
         let state = match (ok, version) {
