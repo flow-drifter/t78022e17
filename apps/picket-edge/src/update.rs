@@ -16,7 +16,7 @@ use picket_api::update::{UpdateResult, compare_versions, is_release_version, ret
 use crate::edge::Edge;
 use crate::fsutil;
 use crate::logs::{Delivery, DropReason, event_record, fields};
-use crate::state::{State, StateStore};
+use crate::state::StateStore;
 
 const MAX_RESULT: u64 = 64 << 10;
 
@@ -152,14 +152,6 @@ fn blocks_reinstall(r: &UpdateResult) -> bool {
         && is_release_version(&r.version)
 }
 
-// A result can arrive after convergence has acknowledged a later request.
-// Only a new offer from core can promote a historical id again.
-fn acknowledge_result(state: &mut State, id: String) {
-    if !state.installs_seen.contains(&id) {
-        state.set_install(id);
-    }
-}
-
 /// A pending file starts a transfer. Only a terminal result can acknowledge a
 /// request whose durable handoff the previous process did not record.
 pub fn record_startup_install_id(state: &StateStore, result_path: Option<&Path>) -> Result<()> {
@@ -170,15 +162,13 @@ pub fn record_startup_install_id(state: &StateStore, result_path: Option<&Path>)
         .filter(|r| !retryable(r.stage.as_deref()))
         .and_then(|r| r.request_id)
     {
-        state.update(|s| acknowledge_result(s, id))?;
+        state.update(|s| s.record_install_result(id))?;
     }
     Ok(())
 }
 
-/// The id of an offer's `install_now` request when the edge applied it before and another
-/// since (`seen`: `state.json`'s `installs_seen`). Such a request is an old one offered again,
-/// by a core restored from a backup: it is answered as applied and installs nothing, so an
-/// "Update now" from the past doesn't install a release a second time.
+/// Re-acknowledge a completed request without another install. Core can
+/// offer one again after a restore or while its result is being imported.
 pub fn replayed(offer: Option<&ReleaseOffer>, seen: &[String]) -> Option<String> {
     let id = &offer?.install_now.as_ref()?.id;
     (picket_api::ids::is_id64(id) && seen.contains(id)).then(|| id.clone())
@@ -249,7 +239,7 @@ pub async fn import_once(edge: &Arc<Edge>, result_path: &Path) -> Result<Option<
             .update_async(move |s| {
                 s.update = Some(outcome);
                 if let Some(id) = applied {
-                    acknowledge_result(s, id);
+                    s.record_install_result(id);
                 }
                 if let Some(v) = block {
                     s.rollback_from = Some(v);
@@ -420,18 +410,21 @@ mod tests {
             )
             .unwrap();
             record_startup_install_id(&state, Some(&result)).unwrap();
-            if stage != "readiness" {
-                assert_eq!(
-                    state.get().applied.install_now.as_deref(),
-                    Some("1111111111111111")
-                );
-            }
+            assert_eq!(
+                state.get().applied.install_now.as_deref(),
+                Some("1111111111111111")
+            );
+            assert_eq!(state.get().installs_seen.is_empty(), stage != "readiness");
         }
         record_startup_install_id(&state, Some(&result)).unwrap();
-        assert_eq!(
-            state.get().applied.install_now.as_deref(),
-            Some("2222222222222222")
-        );
+        assert_eq!(state.get().installs_seen, ["2222222222222222"]);
+        // Core still offers the completed request. Acknowledge it without another handoff.
+        let id = replayed(
+            Some(&offer("1.2.0", Some("2222222222222222"))),
+            &state.get().installs_seen,
+        )
+        .unwrap();
+        state.update(|s| s.set_install(id)).unwrap();
         // A delayed result for the first request cannot displace the second.
         std::fs::write(
             &result,

@@ -191,18 +191,8 @@ impl Run<'_> {
         match snapshot::read(&self.bin) {
             Ok(None) => {}
             Ok(Some(snap)) => {
-                if let Err(e) = self.recover(&snap, existing.as_ref()) {
-                    log(&format!("recovery from {} failed: {e}", snapshot::NAME));
-                    let pending = self.open_data().map(|d| read_pending(&d));
-                    // The result is this run's: for its pending.json, or with none, for the
-                    // interrupted update.
-                    let (request_id, version) = match &pending {
-                        Some(p) if !matches!(p.state, PendingState::Missing) => p.ids(),
-                        _ => (snap.manifest.request_id.clone(), snap.manifest.version.clone()),
-                    };
-                    let r = self.write_result(Outcome::Failed, Some(stage::ROLLBACK), request_id, version);
-                    self.delete_pending(pending.as_ref());
-                    return Ok(RunEnd::Result(r));
+                if let Some(end) = self.recover(&snap, existing.as_ref())? {
+                    return Ok(end);
                 }
             }
             Err(e) => {
@@ -624,7 +614,9 @@ impl Run<'_> {
         match self.roll_back(snap, true) {
             Ok(()) => {
                 let end = self.finish(pending, Outcome::Failed, Some(failed_stage), request_id, version);
-                self.forget_snapshot(snap);
+                if let Err(e) = self.forget_snapshot(snap) {
+                    log(&e.to_string());
+                }
                 end
             }
             Err(e) => {
@@ -644,10 +636,8 @@ impl Run<'_> {
     }
 
     /// After a completed rollback: delete the snapshot and a version directory the run created.
-    fn forget_snapshot(&self, snap: &Snapshot) {
-        if let Err(e) = snapshot::delete(&self.bin, self.sys) {
-            log(&format!("can't delete {}: {e}", snapshot::NAME));
-        }
+    fn forget_snapshot(&self, snap: &Snapshot) -> Result<()> {
+        snapshot::delete(&self.bin, self.sys).with_context(|| format!("can't delete {}", snapshot::NAME))?;
         let m = &snap.manifest;
         if m.created_version_dir
             && self.read_current().as_deref() != Some(m.version.as_str())
@@ -656,11 +646,12 @@ impl Run<'_> {
         {
             log(&format!("can't delete bin/{}: {e}", m.version));
         }
+        Ok(())
     }
 
-    /// Interrupted update: roll back from the snapshot (unit files, enablement, `bin/current`,
-    /// active states), unless a result shows the run that wrote it finished.
-    fn recover(&self, snap: &Snapshot, existing: Option<&UpdateResult>) -> std::result::Result<(), String> {
+    /// Only a failed rollback ends the request. A cleanup error stops this run
+    /// before a new snapshot can be written and leaves the pending request intact.
+    fn recover(&self, snap: &Snapshot, existing: Option<&UpdateResult>) -> Result<Option<RunEnd>> {
         let m = &snap.manifest;
         let recorded = existing.filter(|r| r.result_id == m.result_id);
         if let Some(r) = recorded
@@ -673,8 +664,8 @@ impl Run<'_> {
                 snapshot::NAME,
                 r.result_id
             ));
-            self.forget_snapshot(snap);
-            return Ok(());
+            self.forget_snapshot(snap)?;
+            return Ok(None);
         }
         let same_boot = self.sys.boot_id().map(|b| b == m.boot_id).unwrap_or(false);
         log(&format!(
@@ -686,7 +677,19 @@ impl Run<'_> {
                 " (recorded in another boot)"
             }
         ));
-        self.roll_back(snap, same_boot)?;
+        if let Err(e) = self.roll_back(snap, same_boot) {
+            log(&format!("recovery from {} failed: {e}", snapshot::NAME));
+            let pending = self.open_data().map(|d| read_pending(&d));
+            // The result is this run's: for its pending.json, or with none, for the
+            // interrupted update.
+            let (request_id, version) = match &pending {
+                Some(p) if !matches!(p.state, PendingState::Missing) => p.ids(),
+                _ => (m.request_id.clone(), m.version.clone()),
+            };
+            let r = self.write_result(Outcome::Failed, Some(stage::ROLLBACK), request_id, version);
+            self.delete_pending(pending.as_ref());
+            return Ok(Some(RunEnd::Result(r)));
+        }
         // Return the interrupted run's own directory to staging. A retry
         // can reuse its files without leaving a damaged release published.
         if recorded.is_none()
@@ -698,11 +701,10 @@ impl Run<'_> {
                     if p.request_id == m.request_id && p.version == m.version)
             })
         {
-            release::restage(&self.bin, &m.version).map_err(|e| e.to_string())?;
-            return snapshot::delete(&self.bin, self.sys).map_err(|e| e.to_string());
+            release::restage(&self.bin, &m.version).context("can't return interrupted release to staging")?;
         }
-        self.forget_snapshot(snap);
-        Ok(())
+        self.forget_snapshot(snap)?;
+        Ok(None)
     }
 
     /// The rollback of edge.md §14 step 4. Each step is retried with backoff; a step that still

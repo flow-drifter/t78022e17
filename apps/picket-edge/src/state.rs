@@ -45,9 +45,8 @@ pub struct State {
     pub update: Option<UpdateOutcome>,
     /// The request ids last applied (api.md §3 `applied`).
     pub applied: Applied,
-    /// The `install_now` ids applied before `applied.install_now`, newest first, at most
-    /// [`KEEP_INSTALL_IDS`]: a request with one of them was answered already and installs
-    /// nothing again (a core restored from a backup offers its old requests anew, #184).
+    /// Other completed `install_now` ids, most recently recorded first, at most
+    /// [`KEEP_INSTALL_IDS`]. Core may offer them again after a restore (#184).
     pub installs_seen: Vec<String>,
     pub firmware: FirmwareState,
     /// The activation attempt under way (#56, [`crate::oom`]): one found at start ended with the
@@ -78,8 +77,7 @@ impl State {
         {
             self.installs_seen
                 .retain(|i| *i != old && Some(i) != applied.install_now.as_ref());
-            self.installs_seen.insert(0, old);
-            self.installs_seen.truncate(KEEP_INSTALL_IDS);
+            self.remember_install(old);
         }
         self.applied = applied;
     }
@@ -89,6 +87,21 @@ impl State {
         let mut applied = self.applied.clone();
         applied.install_now = Some(id);
         self.set_applied(applied);
+    }
+
+    fn remember_install(&mut self, id: String) {
+        self.installs_seen.insert(0, id);
+        self.installs_seen.truncate(KEEP_INSTALL_IDS);
+    }
+
+    /// Results can arrive out of order, even for a handoff lost on restart.
+    /// Only a matching offer can replace an existing acknowledgement.
+    pub(crate) fn record_install_result(&mut self, id: String) {
+        if self.applied.install_now.is_none() {
+            self.set_install(id);
+        } else if self.applied.install_now.as_ref() != Some(&id) && !self.installs_seen.contains(&id) {
+            self.remember_install(id);
+        }
     }
 }
 

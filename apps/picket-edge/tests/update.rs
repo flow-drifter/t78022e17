@@ -566,6 +566,7 @@ async fn concurrent_installs_start_one_download() {
 /// installs (#184).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_old_install_request_offered_again_installs_nothing() {
+    const MISSED: &str = "0000000000000001";
     const OLD: &str = "1111111111111111";
     const NEWER: &str = "2222222222222222";
     const NEW: &str = "3333333333333333";
@@ -598,20 +599,26 @@ async fn an_old_install_request_offered_again_installs_nothing() {
     assert!(wait_until(T, applied(NEWER)).await);
     assert_eq!(pending(&d).unwrap()["request_id"], NEWER);
     taken(&d);
-    // Import the older outcome without moving the acknowledgement backwards.
+    // The older result may be known or its handoff may have been lost on restart.
     let delayed = d.data.join("delayed-result.json");
-    std::fs::write(
-        &delayed,
-        json!({"result_id": "a1b2c3d4e5f60718", "request_id": OLD, "version": "9.9.9", "outcome": "ok"})
-            .to_string(),
-    )
-    .unwrap();
-    picket_edge::update::import_once(&edge, &delayed).await.unwrap();
-    assert_eq!(
-        edge.state.get().update.as_ref().unwrap().result_id,
-        "a1b2c3d4e5f60718"
-    );
-    assert!(applied(NEWER)());
+    assert!(!edge.state.get().installs_seen.iter().any(|id| id == MISSED));
+    for (request_id, result_id) in [(OLD, "a1b2c3d4e5f60718"), (MISSED, "a1b2c3d4e5f60719")] {
+        std::fs::write(
+            &delayed,
+            json!({"result_id": result_id, "request_id": request_id, "version": "9.9.9", "outcome": "ok"})
+                .to_string(),
+        )
+        .unwrap();
+        picket_edge::update::import_once(&edge, &delayed).await.unwrap();
+        let state = edge.state.get();
+        assert_eq!(state.update.as_ref().unwrap().result_id, result_id);
+        assert_eq!(state.applied.install_now.as_deref(), Some(NEWER));
+        assert!(state.installs_seen.iter().any(|id| id == request_id));
+    }
+    let id = core.set_config(&offer(MISSED));
+    core.changed(&id);
+    assert!(wait_until(T, applied(MISSED)).await);
+    assert!(pending(&d).is_none());
     // The old request again: answered, nothing downloaded or handed over.
     let id = core.set_config(&offer(OLD));
     core.changed(&id);

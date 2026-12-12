@@ -83,8 +83,15 @@ directory, before generating units or restarting. The edge records the request
 on acknowledgement or on a terminal updater result. A restart during download
 leaves the request eligible for another attempt. If activation is interrupted
 after handoff, the updater can finish the pending request from verified local
-files even when the edge has already acknowledged it. A late result is still
-reported, but cannot replace a newer acknowledgement with an earlier request ID.
+files even when the edge has already acknowledged it. If recovery cannot clean
+up the old snapshot, the updater keeps the request pending and stops before
+another switch.
+
+A terminal result can supply a missing acknowledgement. Request IDs carry no
+ordering information. When a different ID is already acknowledged, the edge
+reports the outcome and remembers the completed ID in its bounded history.
+Only a matching offer from core can make that ID current, without installing
+the same release again.
 
 - A wrong manifest signature, architecture, version or signed format fails at
   `verify`. The edge blocks that release until the offer changes. A mismatch

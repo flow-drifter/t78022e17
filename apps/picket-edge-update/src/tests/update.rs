@@ -1214,6 +1214,42 @@ mod interrupted {
     }
 
     #[test]
+    fn failed_snapshot_cleanup_after_restage_keeps_the_request_for_retry() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        w.update_crashing("switched", 1);
+        w.sys.st.borrow_mut().payloads.clear();
+        w.sys
+            .st
+            .borrow_mut()
+            .fail_checkpoint
+            .insert("snapshot-delete".into());
+        w.sys.clear_calls();
+        let run = crate::update::run(&crate::update::Env {
+            root: &w.root,
+            sys: &w.sys,
+            platform: w.layout.platform,
+            data_dir: None,
+        });
+        assert!(run.is_err(), "{run:?}");
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+        assert!(w.result().is_none());
+        assert!(w.pending_path().exists());
+        assert!(w.snapshot_exists());
+        assert!(w.exists("/data/picket/bin/.incoming"));
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
+
+        w.sys.st.borrow_mut().fail_checkpoint.clear();
+        let r = result(w.update());
+        assert_eq!(r.outcome, Outcome::Ok);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        assert!(!w.snapshot_exists());
+        assert!(!w.pending_path().exists());
+    }
+
+    #[test]
     fn interrupted_handoff_rechecks_local_files_before_running_units() {
         let w = installed();
         w.release("1.5.0", None);
