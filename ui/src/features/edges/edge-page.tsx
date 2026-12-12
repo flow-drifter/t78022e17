@@ -149,9 +149,11 @@ function Attention({ status: s }: { status: EdgeStatusView }) {
     s.missing_verdict_sets.length > 0 && `Lookup providers without published verdicts: ${s.missing_verdict_sets.map(escapeControl).join(", ")}.`,
     s.missing_secrets.length > 0 && `Secrets without a value: ${s.missing_secrets.map(escapeControl).join(", ")}.`,
   ].filter((x): x is string => !!x);
-  if (open.length === 0 && missing.length === 0) return null;
+  const releaseHold = s.config_held?.reason === "unsupported_release" ? s.config_held : null;
+  if (open.length === 0 && missing.length === 0 && !releaseHold) return null;
   return (
     <div className="space-y-2" aria-label="What needs attention on this edge" role="group">
+      {releaseHold && <AttentionCallout item={{ tone: "attention", title: "This edge needs a manual update", effect: releaseHold.message }} />}
       {open.map((c) => {
         const w = conditionWords(c);
         return (
@@ -596,6 +598,10 @@ const HELD_TITLE = {
   over_budget: {
     newer: "A newer configuration does not fit this edge's memory budgets",
     first: "This edge's first configuration does not fit its memory budgets",
+  },
+  unsupported_release: {
+    newer: "This edge needs a supported release to receive new policy",
+    first: "This edge needs a supported release to receive its first policy",
   },
   missing_module: {
     newer: "A newer configuration needs a lookup module this edge does not have",

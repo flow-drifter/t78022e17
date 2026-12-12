@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "picket-edge"
 path = "src/main.rs"
 
+[[example]]
+name = "archive_release"
+test = true
+
 [[test]]
 name = "integration"
 path = "tests/main.rs"

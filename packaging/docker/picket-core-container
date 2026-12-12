@@ -25,8 +25,7 @@ while :; do
 done
 
 if [ "$status" -eq 78 ]; then
-    echo "picket-core-container: picket-core exited with 78 (EX_CONFIG: no instance marker in the data" \
-         "directory, or a missing database or one of another schema version; see its message above)." \
+    echo "picket-core-container: picket-core exited with 78 (EX_CONFIG). See the startup diagnostic above." \
          "Exiting 0 so the on-failure restart policy leaves the container stopped." >&2
     exit 0
 fi

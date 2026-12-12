@@ -231,6 +231,8 @@ describe("a recovery", () => {
       /went back to the state it had before\. What it installed stays on the server \(recovery\/failed\/\) for at least 7 days/,
     );
     expect(phaseText(op({ phase: "failed" }), false)).toBe("Core couldn't install the backup, so this instance is as it was.");
+    expect(phaseText(op({ phase: "completed", upgrade_to: "1.2.3" }), false)).toBe("Core 1.2.3 started successfully.");
+    expect(phaseText(op({ phase: "failed", upgrade_to: "1.2.3" }), false)).toContain("previous instance data was restored");
     expect(phaseText(op({ phase: "completed" }), false)).toBe("This instance was recovered from the backup.");
   });
 });

@@ -809,7 +809,6 @@ async fn update_before_first_policy_survives_core_restart() {
     let mut edge = FakeEdge::registered(&c, "first").await;
     let mut h = hello("old");
     h["lookup_modules"] = json!([]);
-    h["edge_version"] = json!("0.0.1");
     let (ws, _) = edge.session(h.clone()).await;
     let request = held_install(&c, &edge, HeldReason::MissingModule, None).await;
     assert!(c.state.edges.publisher.current(&edge.id).is_none());

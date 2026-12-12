@@ -71,7 +71,7 @@ struct HealthQuery {
     edges: Option<String>,
 }
 
-/// `/healthz`: 200 when the database writer answers within 2 s, else 503; with `?edges=1`,
+/// `/healthz`: 200 after confirmation when the database writer answers within 2 s, else 503; with `?edges=1`,
 /// also 503 while any edge is offline or has an open condition. The body holds no details.
 async fn healthz(State(s): State<SharedState>, Query(q): Query<HealthQuery>) -> Response {
     let unavailable = || {
@@ -82,7 +82,7 @@ async fn healthz(State(s): State<SharedState>, Query(q): Query<HealthQuery>) -> 
         )
             .into_response()
     };
-    if !s.db.ping(Duration::from_secs(2)).await {
+    if !s.recovery.confirmed() || !s.db.ping(Duration::from_secs(2)).await {
         return unavailable();
     }
     if q.edges.as_deref() == Some("1") {

@@ -154,9 +154,12 @@ pub async fn open_headless(
     // Before anything changes: another process (an older core still running, a CLI) may use
     // the directory.
     let dir_lock = instance::lock_data_dir(data_dir)?;
-    // An instance recovery installs, finishes or rolls back before anything opens a database
-    // (decision record 0240).
-    let at = crate::recovery::at_start(data_dir)?;
+    // Keep the lock with the blocking job even if the caller cancels the start.
+    let dir = data_dir.to_path_buf();
+    let (dir_lock, at) =
+        tokio::task::spawn_blocking(move || crate::recovery::upgrade::prepare(&dir).map(|at| (dir_lock, at)))
+            .await
+            .map_err(|e| failed(format!("cannot prepare the instance: {e}")))??;
     // The lock stays held until a failure is recorded: the state goes with it only once built.
     let mut lock = Some(dir_lock);
     let opened = open_after_recovery(data_dir, shutdown, opts, &mut lock, at.clone()).await;
@@ -374,7 +377,7 @@ pub async fn start_with(
     // Until the heavy lane's worker starts, a failed start closes the lane as it drops.
     let headless = open_headless(data_dir, shutdown.clone(), opts.clone()).await?;
     let state = headless.state().clone();
-    let started = start_opened(headless, data_dir, shutdown, opts)
+    let started = start_opened(headless, shutdown, opts)
         .await
         .map_err(|e| crate::recovery::start_failed(data_dir, &state.recovery.at_start, e))?;
     // The recovered instance started: the install is confirmed (decision record 0240).
@@ -385,6 +388,14 @@ pub async fn start_with(
         .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
         .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
     state.recovery.set_confirmed();
+    tracing::info!(
+        version = picket_api::release_version(),
+        fingerprint = %started.fingerprint,
+        web = ?started.web,
+        edge = %started.edge,
+        data_dir = %data_dir.display(),
+        "picket-core started"
+    );
     if let Some(id) = state.recovery.at_start.validate.clone() {
         tracing::info!(operation = %id, "validating the backup a stop interrupted");
         crate::recovery::api::spawn_validation(state.clone(), id);
@@ -394,7 +405,6 @@ pub async fn start_with(
 
 async fn start_opened(
     headless: Headless,
-    data_dir: &Path,
     shutdown: CancellationToken,
     opts: StartOptions,
 ) -> Result<RunInfo, ExitError> {
@@ -509,14 +519,6 @@ async fn start_opened(
         edge,
         fingerprint: state.identity.fingerprint.clone(),
     };
-    tracing::info!(
-        version = picket_api::release_version(),
-        fingerprint = %info.fingerprint,
-        web = ?info.web,
-        edge = %info.edge,
-        data_dir = %data_dir.display(),
-        "picket-core started"
-    );
     Ok(info)
 }
 

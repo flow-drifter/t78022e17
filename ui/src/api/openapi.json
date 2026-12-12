@@ -4222,6 +4222,11 @@
             "type": "string"
           },
           {
+            "const": "unsupported_release",
+            "description": "The edge needs a supported release before core can send it new policy.",
+            "type": "string"
+          },
+          {
             "const": "missing_module",
             "description": "A synchronous lookup provider needs a module the edge doesn't report.",
             "type": "string"
@@ -11989,12 +11994,19 @@
             "type": "string"
           },
           "source": {
-            "description": "`upload` (the UI API) or `cli` (`picket-core recover`).",
+            "description": "`upload` (the UI API), `cli` (offline recovery), or `upgrade` (a new core release).",
             "type": "string"
           },
           "updated_at": {
             "description": "When the phase last changed.",
             "type": "string"
+          },
+          "upgrade_to": {
+            "description": "Set only for an automatic release change. The old marker stays in the snapshot.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

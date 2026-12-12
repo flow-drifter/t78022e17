@@ -1812,6 +1812,12 @@ pub struct ReleaseState {
 pub fn release_state(hello: Option<&HelloInfo>, offered: Option<&str>, auto_update: bool) -> ReleaseState {
     use crate::edges::render::{ReleaseRelation, release_relation};
     let running = hello.map(|h| h.edge_version.clone());
+    let offered = offered.filter(|_| {
+        running
+            .as_deref()
+            .and_then(crate::instance::unsupported_release)
+            .is_none()
+    });
     let relation = offered.map_or(ReleaseRelation::Unknown, |o| {
         release_relation(running.as_deref(), o)
     });

@@ -373,9 +373,27 @@ fn read_password_tty() -> Result<String, ExitError> {
     Ok(a)
 }
 
+/// A stopped upgrade still owns the live data until startup rolls it back.
+/// An offline edit now would disappear when the parked copy returns.
+fn lock_offline(dir: &Path) -> Result<crate::instance::DataDirLock, ExitError> {
+    crate::instance::require_marker(dir)?;
+    let lock = crate::instance::lock_data_dir(dir)?;
+    crate::instance::require_marker(dir)?;
+    let journal = crate::recovery::read_state(dir)
+        .map_err(|e| ExitError::config(format!("cannot check instance recovery: {e:#}")))?;
+    if journal
+        .current
+        .is_some_and(|op| op.upgrade_to.is_some() && !op.phase.is_final())
+    {
+        return Err(ExitError::config(
+            "an upgrade was interrupted. Start core to finish rollback first",
+        ));
+    }
+    Ok(lock)
+}
+
 fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
-    crate::instance::require_marker(data_dir)?;
-    let _lock = crate::instance::lock_data_dir(data_dir)?;
+    let _lock = lock_offline(data_dir)?;
     // core.db only: metrics.db's publication and sync are start's, and must not block this. The
     // data directory, which this command writes to, is the last workspace for its check.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
@@ -419,8 +437,7 @@ fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
 
 fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
     use std::os::unix::fs::OpenOptionsExt;
-    crate::instance::require_marker(data_dir)?;
-    let _lock = crate::instance::lock_data_dir(data_dir)?;
+    let _lock = lock_offline(data_dir)?;
     // core.db alone: a backup leaves metrics.db out. Its check may use the output's directory
     // for recovery stand-ins when neither usual workspace can take them.
     let output_dir = output
@@ -480,8 +497,7 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
 }
 
 fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues) -> Result<(), ExitError> {
-    crate::instance::require_marker(data_dir)?;
-    let _lock = crate::instance::lock_data_dir(data_dir)?;
+    let _lock = lock_offline(data_dir)?;
     let fail = |e: anyhow::Error| ExitError::failed(format!("{e:#}"));
     let mut st = crate::recovery::read_state(data_dir).map_err(fail)?;
     if let Some(op) = st.current.as_ref().filter(|o| !o.phase.is_final()) {
@@ -563,8 +579,7 @@ fn edges_add(
     platform: &str,
     modules: &crate::modules::Catalogues,
 ) -> Result<(), ExitError> {
-    crate::instance::require_marker(data_dir)?;
-    let _lock = crate::instance::lock_data_dir(data_dir)?;
+    let _lock = lock_offline(data_dir)?;
     // core.db only, with the data directory as the last workspace, as for `passwd`.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let platform: picket_api::edge_config::Platform =

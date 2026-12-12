@@ -282,6 +282,8 @@ pub enum HeldReason {
     /// what it runs, or the verdict sets its lookup providers need are larger than its whole
     /// bundle budget on their own.
     OverBudget,
+    /// The edge needs a supported release before core can send it new policy.
+    UnsupportedRelease,
     /// A synchronous lookup provider needs a module the edge doesn't report.
     MissingModule,
     /// The config, its manifest or its secrets envelope would be larger than an edge accepts
@@ -767,6 +769,24 @@ impl Publisher {
                     continue;
                 }
             };
+            if let Some(why) = es
+                .running
+                .version
+                .as_deref()
+                .and_then(crate::instance::unsupported_release)
+            {
+                let decision = Decision {
+                    held: Some(Held {
+                        reason: HeldReason::UnsupportedRelease,
+                        message: format!(
+                            "Edge {why}. Reinstall a supported release on the device. Core is holding new policy and updates."
+                        ),
+                    }),
+                    ..Decision::default()
+                };
+                self.hold(state, def, &es, None, decision, &mut retire);
+                continue;
+            }
             // Bundle heads within the edge's budget (bundles.md §2 Budget).
             let current = self.current(edge);
             let named = current.as_ref().map(|p| &p.manifest.bundles);
@@ -1081,7 +1101,15 @@ impl Publisher {
                 .await?;
             (policy, decision) = self.served(edge);
         }
-        let update = if let Some(update) = decision.update {
+        // A new hello can arrive before the publisher has replaced its previous offer.
+        let live = state.edges.hub.live(edge);
+        let update = if live
+            .hello
+            .as_ref()
+            .is_some_and(|h| crate::instance::unsupported_release(&h.edge_version).is_some())
+        {
+            UpdateOnly::new(None, None)
+        } else if let Some(update) = decision.update {
             update
         } else {
             let p = policy.ok_or_else(|| CoreError::NotFound(format!("no config for edge {edge:?}")))?;

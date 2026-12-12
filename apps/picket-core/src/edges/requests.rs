@@ -170,6 +170,11 @@ pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreR
         CoreError::Conflict("the edge hasn't connected yet, so its architecture is unknown".into())
     })?;
     let running = live.hello.as_ref().map(|h| h.edge_version.clone());
+    if let Some(why) = running.as_deref().and_then(crate::instance::unsupported_release) {
+        return Err(CoreError::Conflict(format!(
+            "edge {why}. Reinstall a supported release on the device."
+        )));
+    }
     let newer = crate::edges::render::release_relation(running.as_deref(), &offer.version)
         == crate::edges::render::ReleaseRelation::EdgeNewer;
     if newer && !downgrade {

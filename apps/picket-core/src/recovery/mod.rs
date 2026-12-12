@@ -42,6 +42,7 @@ pub mod archive;
 pub mod backup;
 pub mod candidate;
 pub mod install;
+pub(crate) mod upgrade;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -159,8 +160,11 @@ pub enum Step {
 pub struct Operation {
     pub id: String,
     pub phase: Phase,
-    /// `upload` (the UI API) or `cli` (`picket-core recover`).
+    /// `upload` (the UI API), `cli` (offline recovery), or `upgrade` (a new core release).
     pub source: String,
+    /// Set only for an automatic release change. The old marker stays in the snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade_to: Option<String>,
     /// The archive's size.
     pub archive_bytes: u64,
     /// When the archive was received.
@@ -198,6 +202,7 @@ impl Operation {
             id,
             phase: Phase::Validating,
             source: source.into(),
+            upgrade_to: None,
             archive_bytes,
             received_at: now.clone(),
             updated_at: now,
@@ -521,10 +526,18 @@ pub fn confirm_start(data_dir: &Path, at: &AtStart) -> Result<()> {
         .as_mut()
         .filter(|o| o.id == id && o.phase == Phase::Starting)
     else {
-        return Ok(());
+        anyhow::bail!("cannot confirm missing start operation {id}");
     };
+    upgrade::confirm(data_dir)?;
     op.set(Phase::Completed);
-    op.previous_kept_until = Some(crate::util::ts(&plus_window(host_now())));
+    let until = if op.upgrade_to.is_some() {
+        host_now()
+            .checked_add(jiff::SignedDuration::from_hours(72))
+            .unwrap_or_else(|_| plus_window(host_now()))
+    } else {
+        plus_window(host_now())
+    };
+    op.previous_kept_until = Some(crate::util::ts(&until));
     tracing::info!(operation = %id, "the recovered instance started");
     // One parked state at a time (decision record 0240, Disk): an earlier recovery's goes once
     // this one is confirmed, first from the history, then from the disk (or by `expire`).
@@ -814,6 +827,7 @@ mod tests {
                 instance_id: format!("i-{tag}"),
                 created_at: "now".into(),
                 created_by: String::new(),
+                confirmed_release: picket_api::release_version().into(),
             })
             .unwrap(),
         )

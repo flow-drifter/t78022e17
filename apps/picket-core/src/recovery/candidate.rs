@@ -168,6 +168,9 @@ fn validate_in(
             "the backup's marker doesn't name the instance its manifest names",
         ));
     }
+    if let Some(why) = crate::instance::unsupported_release(&marker.confirmed_release) {
+        return Err(invalid(format!("the backup's {why}")));
+    }
     let identity = crate::identity::Identity::load(&data.join(crate::identity::IDENTITY_DIR))
         .map_err(|e| invalid(format!("the backup's identity is unusable: {e:#}")))?;
     if identity.fingerprint != manifest.fingerprint {

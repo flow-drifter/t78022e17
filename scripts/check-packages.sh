@@ -1199,7 +1199,10 @@ next_deb() {
 registered_releases() {
 	expected_version=$1
 	as_root python3 -I - "$expected_version" <<-'EOF'
-		import sqlite3, sys
+		import json, sqlite3, sys
+		with open("/var/lib/picket-core/.picket-core-instance", encoding="utf-8") as marker:
+		    if json.load(marker)["confirmed_release"] != sys.argv[1]:
+		        sys.exit("core answered before confirming the installed release")
 		db = sqlite3.connect("file:/var/lib/picket-core/core.db?mode=ro", uri=True)
 		rows = db.execute("SELECT arch FROM edge_releases WHERE version=? ORDER BY arch", (sys.argv[1],))
 		if rows.fetchall() != [("aarch64",), ("x86_64",)]:
