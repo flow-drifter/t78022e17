@@ -51,11 +51,12 @@ elevated access only where needed (unselected jobs skip before allocating a runn
 - `security-events: write`: only the SARIF-uploading jobs — the three CodeQL jobs in `codeql.yml`
   (`contents: read`, `actions: read`, `security-events: write`) and `sonar-sarif.yml` `sync`
   (`contents: read`, `security-events: write`).
-- `issues: write`: only the failure-reporting jobs — `rustsec-advisories.yml` `advisories`
+- `issues: write`: only the scheduled reporting jobs — `dependency-health.yml` `report`
+  (`issues: write` only), `rustsec-advisories.yml` `advisories`
   (`contents: read`, `issues: write`), `fuzz.yml` `report` (`contents: read`, `actions: read`,
   `issues: write`), `packages.yml` `report` (`issues: write` only), `activation-gates.yml`
   `report` (`issues: write` only), and `live-parity.yml` `report` (`issues: write` only).
-- `actions: read`: the CodeQL jobs and `fuzz.yml` `report` above, the artifact-downloading jobs in
+- `actions: read`: `dependency-health.yml` `check` (with `contents: read`), the CodeQL jobs and `fuzz.yml` `report` above, the artifact-downloading jobs in
   `packages.yml` (`core`, `edge` and `transitions`: `contents: read`, `actions: read`), and the
   `CI` gate job (`actions: read` only, to list jobs with a failed step).
 - `actions: write`: the jobs in `ci.yml` that use the fail-fast cancellation step, including the Rust, edge,
@@ -122,7 +123,7 @@ Bugs, and Code Smells) into **Security → Code scanning** under the `SonarQube 
   `tools/workload`. `fixtures/provider-workspace` is updated by hand: a Dependabot bug
   (dependabot/dependabot-core#15936) fails the whole Cargo job there. The daily advisories workflow
   still checks its lockfile.
-- The npm manifests and lockfiles in `ui` and `browser-extension`.
+- The npm manifests and lockfiles in `ui`, `browser-extension` and `tools/dependency-health`.
 - The base images in `packaging/docker/Dockerfile` and `packaging/docker/provider-run/Dockerfile`.
   The second one's Rust image follows `rust-toolchain.toml`: change both in the same PR.
 
@@ -170,6 +171,41 @@ Debian hasn't fixed. Both Dockerfiles install Debian's security updates when the
 means a fix the build couldn't install, such as one that hasn't reached the Debian mirror yet. An
 image built earlier doesn't get later fixes: rebuild it with `docker build --pull --no-cache`, because
 a plain rebuild can reuse the cached upgrade.
+
+## Dependency health
+
+The independent `dependency-health.yml` workflow reports candidates in its Actions summary.
+It runs alongside CI. Findings are advisory. An incomplete scan fails the job. Existing
+advisory, licence and updater checks retain their own gates.
+
+- **Pull requests within this repository** compare the merge checkout with its first parent.
+  Each lockfile shows the change in distinct package versions, additions, duplicate names,
+  and for npm, licence changes, production and development entries and the five largest
+  exclusive trees. Exclusive counts include the direct package itself and follow peer,
+  nested and optional entries. These are install graph counts, not bundle sizes.
+  Cargo-machete and Knip flag possible unused declarations. The ESLint check looks for
+  rule plugins with no enabled rules across tracked source files. Verify findings against
+  feature flags, tests, build scripts and config before removing anything.
+- **Daily** checks compare Node security and version releases on the pinned major, Rust,
+  Go, Zig and pinned CI tools against published versions. The latest completed Dependabot
+  group run per ecosystem must have succeeded within eight days. This allows a day for
+  scheduling delays. A targeted update cannot clear a group failure. All modes check
+  Node, Rust, Playwright and CI installer pins for consistency.
+- **Weekly** repeats the full inventory and unused checks, looks up direct versions,
+  checks all locked npm versions for deprecations and lists holds and exceptions for review.
+  For mapped GitHub projects it checks archival, recent pushes and phrases in the default
+  README indicating maintenance has ended. Review unmapped projects and upstream issues
+  manually. A quiet project or a version difference alone is no reason to replace a package.
+
+On scheduled findings or a failed scan a separate job with no checkout opens or refreshes
+one bot-owned issue per cadence. The body links to the latest run. Keep triage notes in
+comments and close after confirming resolution. A later finding can open a new issue.
+PRs and manual dispatches never write issues. Use a manual dispatch for a fresh scheduled
+report. Run `python3 -m unittest discover -s tools/dependency-health` for offline tests.
+
+When introducing a dependency, explain the required behaviour, simpler alternatives,
+maintenance and adoption evidence, licence, features and cost in the PR. Identify any
+intentional exception, the reason and when it should be reassessed.
 
 ## Repository settings
 

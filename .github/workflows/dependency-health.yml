@@ -1,0 +1,109 @@
+name: Dependency health
+on:
+  pull_request:
+  schedule:
+    - cron: '17 4 * * *'
+    - cron: '37 5 * * 2'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Report to the run summary only
+        type: choice
+        options: [daily, weekly]
+        default: weekly
+
+permissions:
+  contents: read
+concurrency:
+  group: dependency-health-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.schedule || inputs.mode }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    env:
+      MODE: ${{ inputs.mode || (github.event_name == 'pull_request' && 'pr') || (github.event.schedule == '37 5 * * 2' && 'weekly') || 'daily' }}
+      RAYON_NUM_THREADS: '8'
+    outputs:
+      count: ${{ steps.scan.outputs.count }}
+      security: ${{ steps.scan.outputs.security }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Test dependency checks
+        run: python3 -m unittest discover -s tools/dependency-health
+
+      - name: Pinned Node and npm cache
+        if: env.MODE != 'daily'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: |
+            tools/dependency-health/package-lock.json
+            ui/package-lock.json
+            browser-extension/package-lock.json
+
+      - name: Install pinned analysis tools and project dependencies
+        if: env.MODE != 'daily'
+        run: |
+          scripts/install-ci-tool.sh cargo-machete
+          for root in tools/dependency-health ui browser-extension; do
+            npm ci --prefix "$root" --ignore-scripts --prefer-offline --no-audit --no-fund
+          done
+
+      - name: Report dependency health
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.event_name != 'pull_request' && github.token || '' }}
+        run: |
+          args=()
+          if [ "$MODE" = pr ]; then args=(--base HEAD^1); fi
+          python3 tools/dependency-health/check.py "$MODE" "${args[@]}" >> "$GITHUB_STEP_SUMMARY"
+
+  # A scheduled run alone may publish. Keep write access away from project code and packages.
+  report:
+    needs: check
+    if: >-
+      github.event_name == 'schedule' && !cancelled() &&
+      (failure() || needs.check.outputs.count != '0')
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or refresh the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ needs.check.result }}
+          COUNT: ${{ needs.check.outputs.count }}
+          MODE: ${{ github.event.schedule == '37 5 * * 2' && 'weekly' || 'daily' }}
+          SECURITY: ${{ needs.check.outputs.security }}
+        run: |
+          title="Dependency health review ($MODE)"
+          if [ "$RESULT" = success ] && [[ "$COUNT" =~ ^[0-9]+$ ]]; then
+            body="Review the $COUNT candidates in the [latest report]($RUN_URL). Confirm applicability and track agreed changes separately."
+            if [ "$SECURITY" = true ]; then
+              body="A Node security release is available. $body"
+            fi
+          else
+            body="The [scheduled check]($RUN_URL) failed. Restore coverage before treating the report as complete."
+          fi
+          number=$(gh issue list --state open --author "app/github-actions" \
+            --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

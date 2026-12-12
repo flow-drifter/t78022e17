@@ -1,0 +1,91 @@
+"""No network, npm install or Rust toolchain needed for these tests."""
+import json
+import subprocess
+import unittest
+from datetime import date
+from unittest.mock import patch
+
+import report
+import upstream
+
+
+class HealthTests(unittest.TestCase):
+    def test_hoisting_peers_optional_aliases_and_cycles(self):
+        packages = {
+            "": {"dependencies": {"a": "1"}, "devDependencies": {"b": "1"}},
+            "node_modules/a": {"dependencies": {"shared": "1", "leaf": "1"}},
+            "node_modules/b": {"peerDependencies": {"shared": "1"}, "dependencies": {"leaf": "2"}},
+            "node_modules/shared": {"optionalDependencies": {"missing": "1"}},
+            "node_modules/leaf": {"dependencies": {"a": "1"}},
+            "node_modules/b/node_modules/leaf": {"name": "aliased"},
+        }
+        self.assertEqual(report.npm_exclusive(packages), {"a": 2, "b": 2})
+
+    def test_inventory_distinguishes_versions_and_ignores_local_packages(self):
+        lock = """
+[[package]]
+name = "local"
+version = "1"
+[[package]]
+name = "lib"
+version = "1"
+source = "registry"
+[[package]]
+name = "lib"
+version = "2"
+source = "registry"
+"""
+        self.assertEqual(set(report.inventory("Cargo.lock", lock)), {("lib", "1"), ("lib", "2")})
+        packages = {"": {}, "node_modules/alias": {"name": "actual", "license": "MIT", "version": "2"}}
+        self.assertEqual(report.inventory("package-lock.json", json.dumps({"packages": packages})),
+                         {("actual", "2"): "MIT"})
+
+    def test_base_commit_is_not_an_empty_inventory(self):
+        self.assertIn("Cargo.lock", report.files("HEAD"))
+        self.assertIn("browser-extension/package-lock.json", report.files("HEAD"))
+
+    def test_pins_reflect_toolchain_inputs(self):
+        versions = report.pins()
+        self.assertIn("cargo-machete", versions)
+        findings = list(report.inconsistent({**versions, "Node": "0.0.1", "Rust": "0.0.1"}))
+        self.assertTrue(any("ui/package.json" in s for s in findings))
+        self.assertTrue(any("Provider image" in s for s in findings))
+
+    def test_security_release_between_current_and_latest(self):
+        releases = [
+            {"version": "v27.1.0", "security": True},
+            {"version": "v26.16.0", "security": False},
+            {"version": "v26.15.0", "security": True},
+            {"version": "v0.1.0-alpha"},
+        ]
+        self.assertIn("security", next(upstream.node_status("26.13.1", releases)))
+        self.assertEqual(list(upstream.node_status("26.16.0", releases)), [])
+
+    def test_group_failure_and_staleness(self):
+        def run(name, result, when="2026-12-10"):
+            return dict(display_title=name + " - Update #1", status="completed", conclusion=result,
+                        created_at=when, html_url="link")
+
+        runs = [run("cargo in /. for serde", "success"), run("cargo in /.", "failure"),
+                run("cargo in /.", "success"), run("docker in /packaging", "success", "2026-11-10"),
+                run("npm_and_yarn in /ui", "success")]
+        findings = list(upstream.dependabot(runs, date(2026, 12, 12)))
+        self.assertIn("Dependabot cargo failure: link", findings)
+        self.assertTrue(any("docker has no recent" in s for s in findings))
+        self.assertFalse(any("npm_and_yarn" in s for s in findings))
+
+    def test_notice_is_about_the_project(self):
+        self.assertTrue(upstream.NOTICE.search("This library is no longer maintained"))
+        self.assertFalse(upstream.NOTICE.search("The host part of an address is no longer maintained"))
+
+    @patch("upstream.github")
+    def test_archive_and_support_notice(self, github):
+        github.return_value = {"archived": True}
+        self.assertIn("Archived", upstream.project_status("org/archived"))
+        github.return_value = {"archived": False, "pushed_at": date.today().isoformat()}
+        with patch("upstream.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "Project in maintenance\nmode")
+            self.assertIn("maintenance", upstream.project_status("org/repo"))
+            run.return_value = subprocess.CompletedProcess([], 1, "", "HTTP 503")
+            with self.assertRaises(subprocess.CalledProcessError):
+                upstream.project_status("org/repo")

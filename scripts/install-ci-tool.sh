@@ -2,9 +2,15 @@
 # Install checksum-pinned upstream binaries without compiling CI tooling from source.
 set -eu
 
-tool=${1:?usage: install-ci-tool.sh cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|typos|zizmor|shellcheck|actionlint|osv-scanner}
+tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|typos|zizmor|shellcheck|actionlint|osv-scanner}
 platform="$(uname -s)-$(uname -m)"
 case "$tool:$platform" in
+    cargo-machete:Linux-x86_64)
+        version=0.10.1
+        requested=$version
+        checksum=785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5
+        url="https://github.com/bnjbvr/cargo-machete/releases/download/v$version/cargo-machete-v$version-x86_64-unknown-linux-musl.tar.gz"
+        ;;
     cargo-deny:Linux-x86_64)
         version=0.22.1
         requested=${CARGO_DENY_VERSION:-$version}
@@ -71,7 +77,7 @@ case "$tool:$platform" in
         checksum=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
         url="https://github.com/google/osv-scanner/releases/download/v$version/osv-scanner_linux_amd64"
         ;;
-    cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | osv-scanner:*)
+    cargo-machete:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | osv-scanner:*)
         echo "no pinned $tool binary for $platform" >&2
         exit 1
         ;;

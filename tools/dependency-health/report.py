@@ -1,0 +1,152 @@
+"""Read-only dependency inventory and checks. Run from the repository root."""
+
+import json
+from pathlib import Path
+import re
+import subprocess
+import tomllib
+from collections import Counter
+
+TOOLS = Path(__file__).resolve().parent
+APPS = ("ui", "browser-extension")
+NODE_ROOTS = (*APPS, "tools/dependency-health")
+GO = Path("tools/urlfilter-oracle/go.mod")
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text())
+
+
+def toml(path):
+    return tomllib.loads(Path(path).read_text())
+
+
+def pins():
+    ci = Path(".github/workflows/ci.yml").read_text()
+    versions = {
+        "Node": Path(".node-version").read_text().strip(),
+        "Rust": toml("rust-toolchain.toml")["toolchain"]["channel"],
+        "Go": re.search(r"^go (\S+)", GO.read_text(), re.M)[1],
+        "Zig": re.search(r"ZIG_VERSION: (\S+)", ci)[1],
+        "cargo-deb": re.search(r"CARGO_DEB_VERSION: (\S+)", Path(".github/workflows/packages.yml").read_text())[1],
+    }
+    pins_file = Path("scripts/install-ci-tool.sh").read_text()
+    versions.update(re.findall(r"^    ([\w-]+):Linux-x86_64\)\s+version=(\S+)", pins_file, re.M))
+    return versions
+
+
+def inconsistent(versions):
+    for directory in APPS:
+        expected = ">=" + versions["Node"]
+        manifest = read_json(f"{directory}/package.json")
+        root = read_json(f"{directory}/package-lock.json")["packages"][""]
+        for file, data in [("package.json", manifest), ("package-lock.json", root)]:
+            if data.get("engines", {}).get("node") != expected:
+                yield f"{directory}/{file} should require Node {expected}"
+    docker = Path("packaging/docker/provider-run/Dockerfile").read_text()
+    images = re.findall(r"^FROM (?:\S+/)?rust:([^\s-]+)", docker, re.M)
+    if images != [versions["Rust"]]:
+        yield "Provider image and rust-toolchain.toml disagree"
+    ci = Path(".github/workflows/ci.yml").read_text()
+    playwright = read_json("browser-extension/package.json")["devDependencies"]["@playwright/test"]
+    if f"mcr.microsoft.com/playwright:v{playwright}-" not in ci:
+        yield "Playwright test and browser image versions disagree"
+    for path in Path(".github/workflows").glob("*.yml"):
+        workflow = path.read_text()
+        for setup in workflow.split("uses: actions/setup-node@")[1:]:
+            if "node-version-file: .node-version" not in setup.split("\n      - ", 1)[0]:
+                yield f"{path} should use .node-version"
+        for tool, value in re.findall(r"^ +([A-Z_]+)_VERSION: (\S+)", workflow, re.M):
+            name = tool.lower().replace("_", "-")
+            if name in versions and value != versions[name]:
+                yield f"{path} and installer disagree on {name}"
+
+
+def npm_exclusive(packages):
+    """Count entries reachable from exactly one direct dependency, including peers."""
+    edges = {}
+    for path, pkg in packages.items():
+        children = set()
+        for field in ("dependencies", "optionalDependencies", "peerDependencies"):
+            for name in pkg.get(field, {}):
+                parent = path
+                while True:
+                    target = f"{parent}/node_modules/{name}" if parent else f"node_modules/{name}"
+                    if target in packages:
+                        children.add(target)
+                        break
+                    if not parent:
+                        break  # Missing optional peer.
+                    parent = parent.rpartition("/node_modules/")[0]
+        edges[path] = children
+    owners = {}
+    for name in packages[""].get("dependencies", {}) | packages[""].get("devDependencies", {}):
+        pending = [f"node_modules/{name}"]
+        while pending:
+            path = pending.pop()
+            roots = owners.setdefault(path, set())
+            if name not in roots:
+                roots.add(name)
+                pending.extend(edges[path])
+    return Counter(next(iter(roots)) for roots in owners.values() if len(roots) == 1)
+
+
+def inventory(file, data):
+    if file.endswith("Cargo.lock"):
+        return {(p["name"], p["version"]): "" for p in tomllib.loads(data)["package"] if "source" in p}
+    if file.endswith("go.mod"):
+        return {pair: "" for pair in re.findall(r"^\s*(\S+) (v\S+)", data, re.M)}
+    return {(p.get("name", k.split("node_modules/")[-1]), p["version"]): p.get("license", "unknown")
+            for k, p in json.loads(data)["packages"].items() if k}
+
+
+def files(ref=None):
+    args = ["git", "ls-tree", "-r", "--name-only", ref] if ref else ["git", "ls-files"]
+    return {f for f in subprocess.check_output(args, text=True).splitlines()
+            if Path(f).name in {"Cargo.lock", "package-lock.json", "go.mod"}}
+
+
+def footprint(base):
+    current, previous = files(), files(base) if base else set()
+    for file in sorted(current | previous):
+        new = inventory(file, Path(file).read_text()) if file in current else {}
+        old = inventory(file, subprocess.check_output(["git", "show", f"{base}:{file}"], text=True)) if file in previous else {}
+        changes = f" ({len(new) - len(old):+d})" if base else ""
+        counts = Counter(n for n, _ in new)
+        duplicates = sorted(n for n, count in counts.items() if count > 1)
+        print(f"    {file}   {len(new)} versions{changes}, {len(duplicates)} multi-version names")
+        if duplicates:
+            print("      " + ", ".join(duplicates))
+        if base:
+            for name, version in sorted(new.keys() - old.keys()):
+                licence = new[name, version]
+                print(f"      + {name} {version} {licence}")
+        if file.endswith("package-lock.json") and new:
+            packages = read_json(file)["packages"]
+            dev = sum(bool(p.get("dev")) for p in packages.values())
+            print(f"      Entries: {len(packages)-1-dev} production, {dev} development")
+            licences = set(new.values())
+            if base:
+                licences -= set(old.values())
+            if licences:
+                print("      Licences to review: " + ", ".join(sorted(licences)))
+            top = npm_exclusive(packages).most_common(5)
+            print("      Exclusive entries: " + ", ".join(f"{n} {v}" for n, v in top))
+
+
+def unused():
+    result = subprocess.run(["cargo-machete", "--json"], stdout=subprocess.PIPE, text=True)
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    for crate in json.loads(result.stdout)["crates"]:
+        for name in crate["unused"]:
+            yield f'{crate["package_name"]} may not use {name}'
+    for directory in APPS:
+        cmd = [TOOLS / "node_modules/.bin/knip", "--include", "dependencies,devDependencies",
+               "--no-exit-code", "--reporter", "json"]
+        findings = json.loads(subprocess.check_output(cmd, cwd=directory))
+        for item in findings["issues"]:
+            for dep in item["dependencies"] + item["devDependencies"]:
+                yield f'{directory} may not use {dep["name"]}'
+        for plugin in json.loads(subprocess.check_output(["node", TOOLS / "unused.mjs"], cwd=directory)):
+            yield f"{directory} enables no rules for ESLint plugin {plugin}"
