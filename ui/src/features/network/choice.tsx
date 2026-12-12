@@ -65,7 +65,7 @@ export function Choice<T extends string>({
             >
               <input type="radio" id={id} name={field.id} value={o.value} checked={o.value === value} onChange={() => onChange(o.value)} aria-describedby={o.help ? `${id}-help` : undefined} className="mt-1 size-4 shrink-0 accent-primary" />
               <div className="min-w-0">
-                <label htmlFor={id} className="text-body font-medium">
+                <label htmlFor={id} className={cn("text-body font-medium", !disabled && "cursor-pointer")}>
                   {o.label}
                 </label>
                 {o.help && (

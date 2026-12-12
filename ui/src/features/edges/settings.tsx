@@ -799,7 +799,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
               <div className="flex items-start gap-2.5">
                 <Checkbox id={`${form.field("unifi.redirect").id}-ipv6`} checked={v.redirect_ipv6} onCheckedChange={(c) => form.set("redirect_ipv6", c === true)} aria-describedby={`${form.field("unifi.redirect").id}-ipv6-help`} className="mt-0.5" />
                 <div>
-                  <label htmlFor={`${form.field("unifi.redirect").id}-ipv6`} className="text-body">
+                  <label htmlFor={`${form.field("unifi.redirect").id}-ipv6`} className="cursor-pointer text-body">
                     The redirect covers IPv6 too
                   </label>
                   <p id={`${form.field("unifi.redirect").id}-ipv6-help`} className="text-small text-muted-foreground">

@@ -279,7 +279,7 @@ export function InterfacePicker({
                 <li key={name} className="flex items-start gap-2.5 px-3 py-1.5 text-body">
                   <Checkbox id={id} checked={value.includes(name)} onCheckedChange={(c) => onChange(c === true ? [...value, name] : value.filter((v) => v !== name))} aria-describedby={id + "-seen"} className="mt-0.5" />
                   <div className="min-w-0 space-y-0.5">
-                    <label htmlFor={id} className="block">
+                    <label htmlFor={id} className="block cursor-pointer">
                       <SafeText mono>{name}</SafeText>
                     </label>
                     {/* How each edge reports it: the checkbox's description, not part of its name. */}

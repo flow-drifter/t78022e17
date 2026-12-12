@@ -109,7 +109,23 @@ test("side-by-side fields align their labels and controls and stack on phones", 
   }
 });
 
-test("registered pages and their linked tabs share the desktop shell gutters and title typography", async t => {
+/** The visible, enabled controls on the page (or in `scope`) that a click acts on but that don't
+ * show the pointer cursor, a file input's button included. */
+function controlsWithoutPointer(page, scope = "body") {
+  return page.evaluate(scope => {
+    const clickable =
+      'a[href], button, summary, select, input:is([type="checkbox"], [type="radio"], [type="file"], [type="button"], [type="submit"], [type="reset"]), ' +
+      '[role="button"], [role="tab"], [role="radio"], [role="checkbox"], [role="switch"], [role="option"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], label';
+    const disabled = el => el.matches(':disabled, [aria-disabled="true"], [data-disabled]') || el.closest("[inert]");
+    return [...document.querySelector(scope).querySelectorAll(clickable)]
+      .filter(el => !(el instanceof HTMLLabelElement) || (el.control?.matches('[type="checkbox"], [type="radio"], [role="checkbox"], [role="radio"], [role="switch"]') && !disabled(el.control)))
+      .filter(el => !disabled(el) && el.checkVisibility() && getComputedStyle(el).pointerEvents !== "none")
+      .filter(el => getComputedStyle(el).cursor !== "pointer" || (el.type === "file" && getComputedStyle(el, "::file-selector-button").cursor !== "pointer"))
+      .map(el => `<${el.localName}> ${(el.getAttribute("aria-label") ?? el.textContent).trim().slice(0, 40)}`);
+  }, scope);
+}
+
+test("registered pages and their linked tabs share the desktop shell gutters and title typography, and their controls show the pointer", async t => {
   const page = await browser.newPage({ baseURL, viewport: { width: 1920, height: 1080 } });
   await open(page, "/queries");
   const record = new URL(await page.locator('main a[href*="record="]').first().getAttribute("href"), baseURL).searchParams.get("record");
@@ -174,6 +190,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
       };
     });
     assert.deepEqual(positions.title, ["20px", "28px", "600"], route);
+    assert.deepEqual(await controlsWithoutPointer(page), [], route);
     assert.ok(positions.actual.length, route);
     for (const edges of positions.actual) assert.deepEqual(edges, positions.expected, route);
   }
@@ -280,6 +297,12 @@ test("the profile selector, its popup and row actions stay within a phone viewpo
   await page.keyboard.press("Space");
   const popup = await page.getByRole("listbox").boundingBox();
   assert.ok(popup.x >= 0 && popup.x + popup.width <= 320);
+  assert.deepEqual(await controlsWithoutPointer(page, '[role="listbox"]'), [], "the select's options show the pointer");
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button", { name: "Theme", exact: true }).click();
+  await page.getByRole("menu").waitFor();
+  assert.deepEqual(await controlsWithoutPointer(page, '[role="menu"]'), [], "the theme menu's items show the pointer");
   await page.keyboard.press("Escape");
 
   await open(page, "/secrets");
