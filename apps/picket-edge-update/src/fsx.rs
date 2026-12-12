@@ -9,6 +9,7 @@
 //! Every path is handled as a *logical* absolute path (as the units and the spec name it) under a
 //! [`Root`] prefix, which is `/` in production and a temporary directory in tests.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -465,14 +466,7 @@ fn resolve_dir_inner(
     allow_missing: bool,
     check: &mut dyn FnMut(&Dir) -> io::Result<()>,
 ) -> io::Result<ResolvedDir> {
-    use std::collections::VecDeque;
     use std::path::Component;
-
-    enum Step {
-        Root,
-        Parent,
-        Name(OsString),
-    }
 
     if !logical.is_absolute() || logical.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(io::Error::new(
@@ -518,18 +512,7 @@ fn resolve_dir_inner(
                 if stack.len() >= MAX_RESOLVE_DEPTH {
                     return Err(io::Error::from_raw_os_error(ELOOP));
                 }
-                let bytes = name.as_encoded_bytes();
-                if bytes.is_empty()
-                    || bytes == b"."
-                    || bytes == b".."
-                    || bytes.contains(&b'/')
-                    || bytes.contains(&0)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid path component {name:?}"),
-                    ));
-                }
+                check_component(&name)?;
                 let cur = stack.last().unwrap_or(&root_dir);
                 let mut entry_path = PathBuf::from(format!("/proc/self/fd/{}", cur.file.as_raw_fd()));
                 entry_path.push(&name);
@@ -542,29 +525,17 @@ fn resolve_dir_inner(
                         check(&next)?;
                         stack.push(next);
                     }
-                    Err(e) if is_link_or_not_dir(&e) => match fs::read_link(&entry_path) {
-                        Ok(target) => {
-                            hops += 1;
-                            if hops > MAX_SYMLINKS {
-                                return Err(io::Error::from_raw_os_error(ELOOP));
-                            }
-                            push_front(&mut pending, &target)?;
+                    Err(e) if is_link_or_not_dir(&e) => {
+                        let target = link_target(&entry_path, e)?;
+                        hops += 1;
+                        if hops > MAX_SYMLINKS {
+                            return Err(io::Error::from_raw_os_error(ELOOP));
                         }
-                        Err(re) if re.raw_os_error() == Some(EINVAL) => return Err(e),
-                        Err(re) => return Err(re),
-                    },
+                        push_front(&mut pending, &target)?;
+                    }
                     Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => {
-                        // Tail doesn't exist yet (e.g. dangling `/srv -> /volume/<uuid>/.srv`):
-                        // append only remaining plain components onto `cur`; traversing `..`
-                        // through a nonexistent directory is invalid on POSIX and could otherwise
-                        // bypass symlink resolution on an existing ancestor.
-                        let mut names = vec![name];
-                        while let Some(rem) = pending.pop_front() {
-                            match rem {
-                                Step::Name(n) => names.push(n),
-                                Step::Root | Step::Parent => return Err(e),
-                            }
-                        }
+                        // Tail doesn't exist yet (e.g. dangling `/srv -> /volume/<uuid>/.srv`).
+                        let names = missing_tail(name, pending).ok_or(e)?;
                         return Ok(ResolvedDir::Missing(stack.pop().unwrap_or(root_dir), names));
                     }
                     Err(e) => return Err(e),
@@ -573,6 +544,49 @@ fn resolve_dir_inner(
         }
     }
     Ok(ResolvedDir::Open(stack.pop().unwrap_or(root_dir)))
+}
+
+/// One step of [`resolve_dir_inner`]'s walk.
+enum Step {
+    Root,
+    Parent,
+    Name(OsString),
+}
+
+/// Rejects a path component that would leave the directory it is opened in.
+fn check_component(name: &OsString) -> io::Result<()> {
+    let bytes = name.as_encoded_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid path component {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// The target of the link at `path`, which `open` refused with `open_err`; `open_err` itself if
+/// `path` is not a link (a file, say).
+fn link_target(path: &Path, open_err: io::Error) -> io::Result<PathBuf> {
+    match fs::read_link(path) {
+        Ok(target) => Ok(target),
+        Err(re) if re.raw_os_error() == Some(EINVAL) => Err(open_err),
+        Err(re) => Err(re),
+    }
+}
+
+/// `first`, which is missing, and the names still pending after it; `None` if a `/` or `..`
+/// remains (traversing `..` through a nonexistent directory is invalid on POSIX and could
+/// otherwise bypass symlink resolution on an existing ancestor).
+fn missing_tail(first: OsString, pending: VecDeque<Step>) -> Option<Vec<OsString>> {
+    let mut names = vec![first];
+    for step in pending {
+        match step {
+            Step::Name(n) => names.push(n),
+            Step::Root | Step::Parent => return None,
+        }
+    }
+    Some(names)
 }
 
 pub fn resolve_dir(root: &Root, logical: &Path) -> io::Result<Dir> {
