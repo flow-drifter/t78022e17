@@ -11,7 +11,7 @@ never checked for advisories or malware reports, on a PR or daily. Reported in t
 
 Skipped: Markdown, and comments other than `# /// script`.
 
-Usage: check-python-deps.py [ROOT] (default: the repository root). Exits 1 on a finding.
+Usage: check-python-deps.py. Exits 1 on a finding.
 """
 
 from __future__ import annotations
@@ -37,12 +37,10 @@ HINT = "declare the package in a pyproject.toml, commit its uv.lock and install 
 PLAIN = str.maketrans("\"'`,[]()", " " * 8)
 PIP = re.compile(r"(?<![\w-])pip[\d.]*[ \t]+(?:-\S+[ \t]+)*install\b(?P<args>[^\n;&|#]*)")
 RUNNER = re.compile(
-    r"(?<![\w-])(?:pipx[ \t]+(?:install|inject|run)\b|uvx[ \t]+\S|uv[ \t]+tool[ \t]+(?:install|run)\b"
-    # `--with-requirements` passes for a file the scan reads, as `pip install -r` does.
-    r"|uv[ \t]+run\b[^\n;&|#]*[ \t]--with\b(?!-requirements[ \t=]+\S*requirements[\w.-]*\.txt(?!\S)))"
+    r"(?<![\w-])(?:pipx[ \t]+(?:install|inject|run)\b|uvx[ \t]+\S|uv[ \t]+tool[ \t]+(?:install|run)\b)"
 )
+UV_RUN = re.compile(r"(?<![\w-])uv[ \t]+run\b(?P<args>[^\n;&|#]*)")
 INLINE = re.compile(r"^#[ \t]*///[ \t]*script\b", re.M)
-REQUIREMENTS = re.compile(r"(?:-r|--requirement)[ \t=]*(?:\S*/)?[\w.-]*requirements[\w.-]*\.txt(?!\S)")
 
 
 def check_path(path: str, tracked: set[str]) -> str | None:
@@ -58,21 +56,38 @@ def check_path(path: str, tracked: set[str]) -> str | None:
     return None
 
 
-def reads_only_files(args: str) -> bool:
-    """Whether `pip install`'s arguments are requirements files and options, with no package."""
-    rest, files = REQUIREMENTS.subn(" ", args)
-    return files > 0 and all(a.startswith("-") for a in rest.split())
+def scanned(file: str) -> bool:
+    return fnmatchcase(PurePosixPath(file).name, "*requirements*.txt")
+
+
+def pip_reads_only_files(args: str) -> bool:
+    """Whether `pip install` names requirements files the scan reads, and no package."""
+    words, files = iter(args.replace("--requirement=", "-r ").split()), 0
+    for word in words:
+        if word in ("-r", "--requirement"):
+            if not scanned(next(words, "")):
+                return False
+            files += 1
+        elif not word.startswith("-"):
+            return False
+    return files > 0
+
+
+def uv_run_adds_a_package(args: str) -> bool:
+    """Whether `uv run` has a `--with...` option other than a requirements file the scan reads."""
+    words = iter(args.replace("--with-requirements=", "--with-requirements ").split())
+    return any(
+        word.startswith("--with") and not (word == "--with-requirements" and scanned(next(words, "")))
+        for word in words
+    )
 
 
 def check_text(text: str) -> list[tuple[int, str]]:
     plain = text.translate(PLAIN)
-    found = [(m, "installs a package no lockfile lists") for m in RUNNER.finditer(plain)]
-    found += [
-        (m, "installs a package no lockfile lists")
-        for m in PIP.finditer(plain)
-        if not reads_only_files(m["args"])
-    ]
-    found = [(m, what) for m, what in found if not in_comment(plain, m.start())]
+    installs = list(RUNNER.finditer(plain))
+    installs += [m for m in PIP.finditer(plain) if not pip_reads_only_files(m["args"])]
+    installs += [m for m in UV_RUN.finditer(plain) if uv_run_adds_a_package(m["args"])]
+    found = [(m, "installs a package no lockfile lists") for m in installs if not in_comment(plain, m.start())]
     found += [(m, "declares dependencies inside a script") for m in INLINE.finditer(text)]
     return sorted((text.count("\n", 0, m.start()) + 1, what) for m, what in found)
 
@@ -97,13 +112,12 @@ def check(root: Path) -> list[str]:
     return problems
 
 
-def main(argv: list[str]) -> int:
-    root = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parent.parent
-    problems = check(root)
+def main() -> int:
+    problems = check(Path(__file__).resolve().parent.parent)
     for p in problems:
         print(f"{p}; {HINT}")
     return 1 if problems else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())
