@@ -199,7 +199,9 @@ advisory, licence and updater checks retain their own gates.
 
 On scheduled findings or a failed scan a separate job with no checkout opens or refreshes
 one bot-owned issue per cadence. The body links to the latest run. Keep triage notes in
-comments and close after confirming resolution. A later finding can open a new issue.
+comments and close after confirming resolution. Keep the generated title so the next
+run can find the issue. If you close it during publication, check the latest run and
+reopen it if a new report landed on the closed issue. A later finding can open a new issue.
 PRs and manual dispatches never write issues. Use a manual dispatch for a fresh scheduled
 report. Run `python3 -m unittest discover -s tools/dependency-health` for offline tests.
 

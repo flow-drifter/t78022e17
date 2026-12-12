@@ -1,15 +1,59 @@
 """No network, npm install or Rust toolchain needed for these tests."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
+import os
 import subprocess
+from tempfile import NamedTemporaryFile
 import unittest
 from datetime import date
 from unittest.mock import patch
 
+import check
 import report
 import upstream
 
 
 class HealthTests(unittest.TestCase):
+    @patch("report.npm_footprint")
+    def test_changed_licence_already_used_by_another_package(self, _footprint):
+        old = {("first", "1"): "MIT", ("second", "2"): "Apache-2.0"}
+        new = {**old, ("first", "1"): "Apache-2.0"}
+        with redirect_stdout(StringIO()) as output:
+            report.report_inventory(report.NPM_LOCK, new, old, True)
+        self.assertIn("Licence change: first 1 MIT -> Apache-2.0", output.getvalue())
+
+    @patch.dict(os.environ, GH_TOKEN="placeholder", GITHUB_TOKEN="placeholder")
+    @patch("report.subprocess.check_output", side_effect=[b'{"issues":[]}', b'[]'] * 2)
+    @patch("report.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "{}", ""))
+    def test_clean_machete_continues_to_js_without_credentials(self, run, output):
+        self.assertEqual(list(report.unused()), [])
+        self.assertEqual(output.call_count, 4)
+        for call in [run.call_args, *output.call_args_list]:
+            self.assertTrue({"GH_TOKEN", "GITHUB_TOKEN"}.isdisjoint(call.kwargs["env"]))
+
+    @patch("report.subprocess.run")
+    def test_machete_skipped_manifest_or_processing_failure(self, run):
+        for code in (0, 1):
+            run.return_value = subprocess.CompletedProcess([], code, "{}", "error when handling x/Cargo.toml")
+            with self.assertRaisesRegex(RuntimeError, "x/Cargo.toml"):
+                list(report.unused_rust())
+        run.return_value = subprocess.CompletedProcess([], 2, "{}", "")
+        with self.assertRaises(subprocess.CalledProcessError):
+            list(report.unused_rust())
+
+    @patch("sys.argv", ["check.py", "daily"])
+    @patch("upstream.fetch")
+    def test_partial_daily_scan_preserves_security_alert_and_fails(self, fetch):
+        major = report.pins()["Node"].split(".")[0]
+        fetch.side_effect = [[{"version": f"v{major}.999.0", "security": True}], OSError("offline")]
+        with NamedTemporaryFile() as out, redirect_stdout(StringIO()) as summary:
+            with patch.dict(os.environ, GITHUB_OUTPUT=out.name), self.assertRaises(OSError):
+                check.main()
+            self.assertEqual(out.read(), b"security=true\n")
+        self.assertIn("Incomplete scan", summary.getvalue())
+        self.assertIn("Node security release", summary.getvalue())
+
     def test_hoisting_peers_optional_aliases_and_cycles(self):
         packages = {
             "": {"dependencies": {"a": "1"}, "devDependencies": {"b": "1"}},

@@ -90,11 +90,11 @@ jobs:
           title="Dependency health review ($MODE)"
           if [ "$RESULT" = success ] && [[ "$COUNT" =~ ^[0-9]+$ ]]; then
             body="Review the $COUNT candidates in the [latest report]($RUN_URL). Confirm applicability and track agreed changes separately."
-            if [ "$SECURITY" = true ]; then
-              body="A Node security release is available. $body"
-            fi
           else
             body="The [scheduled check]($RUN_URL) failed. Restore coverage before treating the report as complete."
+          fi
+          if [ "$SECURITY" = true ]; then
+            body="A Node security release is available. $body"
           fi
           number=$(gh issue list --state open --author "app/github-actions" \
             --search "\"$title\" in:title" --json number,title \

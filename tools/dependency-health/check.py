@@ -6,32 +6,47 @@ from report import footprint, inconsistent, pins, unused
 from upstream import daily, weekly
 
 
+def collect(mode):
+    versions = pins()
+    yield from inconsistent(versions)
+    if mode != "daily":
+        print("### Dependency footprint\n")
+        # Actions checks out a synthetic merge commit. Local checkouts use the remote base.
+        base = "HEAD^1" if os.getenv("GITHUB_EVENT_NAME") == "pull_request" else "origin/main"
+        footprint(base if mode == "pr" else None)
+        yield from unused()
+    if mode == "daily":
+        yield from daily(versions)
+    if mode == "weekly":
+        yield from weekly()
+
+
+def summary(findings, complete):
+    print("\n### Review candidates\n" if complete else "\n### Incomplete scan — partial findings\n")
+    for finding in sorted(findings):
+        print("    " + " ".join(finding.split()))
+    if complete:
+        print(f"\n{len(findings)} candidates. Confirm each before changing dependencies.")
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            if complete:
+                print(f"count={len(findings)}", file=out)
+            if any(finding.startswith("Node security release available") for finding in findings):
+                print("security=true", file=out)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["pr", "daily", "weekly"])
     args = parser.parse_args()
-    versions = pins()
-    findings = list(inconsistent(versions))
-    if args.mode != "daily":
-        print("### Dependency footprint\n")
-        # Actions checks out a synthetic merge commit. Local checkouts use the remote base.
-        base = "HEAD^1" if os.getenv("GITHUB_EVENT_NAME") == "pull_request" else "origin/main"
-        footprint(base if args.mode == "pr" else None)
-        findings.extend(unused())
-    if args.mode == "daily":
-        findings.extend(daily(versions))
-    if args.mode == "weekly":
-        findings.extend(weekly())
-    print("\n### Review candidates\n")
-    for finding in sorted(set(findings)):
-        print("    " + " ".join(finding.split()))
-    count = len(set(findings))
-    print(f"\n{count} candidates. Confirm each before changing dependencies.")
-    if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            print(f"count={count}", file=out)
-            if any("security release available" in finding for finding in findings):
-                print("security=true", file=out)
+    findings = set()
+    complete = False
+    try:
+        findings.update(collect(args.mode))
+        complete = True
+    finally:
+        # Keep earlier security alerts even when a later lookup fails the job.
+        summary(findings, complete)
 
 
 if __name__ == "__main__":

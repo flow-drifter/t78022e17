@@ -3,21 +3,20 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 import time
 import urllib.parse
 
-from report import GO, NODE_ROOTS, NPM_LOCK, files, go_requirements, npm_roots, read_json, toml
+from report import GO, NODE_ROOTS, NPM_LOCK, files, go_requirements, npm_roots, public_env, read_json, toml
 
 
 def fetch(url):
     data = subprocess.check_output(
         ["curl", "-fsSL", "--compressed", "--retry", "2", "--max-time", "30",
          "-A", "Picket-dependency-health/1.0", url],
-        env={k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")},
+        env=public_env(),
     )
     return json.loads(data)
 

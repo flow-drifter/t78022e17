@@ -1,6 +1,7 @@
 """Read-only dependency inventory and checks. Run from the repository root."""
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -12,6 +13,10 @@ APPS = ("ui", "browser-extension")
 NODE_ROOTS = (*APPS, "tools/dependency-health")
 NPM_LOCK = "package-lock.json"
 GO = Path("tools/urlfilter-oracle/go.mod")
+
+
+def public_env():
+    return {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
 
 
 def read_json(path):
@@ -128,7 +133,7 @@ def inventory(file, data):
 
 def files(ref=None):
     args = ["git", "ls-tree", "-r", "--name-only", ref] if ref else ["git", "ls-files"]
-    return {f for f in subprocess.check_output(args, text=True).splitlines()
+    return {f for f in subprocess.check_output(args, text=True, env=public_env()).splitlines()
             if Path(f).name in {"Cargo.lock", NPM_LOCK, "go.mod"}}
 
 
@@ -152,6 +157,9 @@ def report_inventory(file, new, old, compare):
     if compare:
         for name, version in sorted(new.keys() - old.keys()):
             print(f"      + {name} {version} {new[name, version]}")
+        for key in sorted(new.keys() & old.keys()):
+            if new[key] != old[key]:
+                print(f"      Licence change: {key[0]} {key[1]} {old[key]} -> {new[key]}")
     if file.endswith(NPM_LOCK) and new:
         npm_footprint(file, set(new.values()) - set(old.values()))
 
@@ -162,23 +170,36 @@ def footprint(base):
         new = inventory(file, Path(file).read_text()) if file in current else {}
         old = {}
         if file in previous:
-            old = inventory(file, subprocess.check_output(["git", "show", f"{base}:{file}"], text=True))
+            data = subprocess.check_output(["git", "show", f"{base}:{file}"], text=True, env=public_env())
+            old = inventory(file, data)
         report_inventory(file, new, old, base is not None)
 
 
-def unused():
-    result = subprocess.run(["cargo-machete", "--json"], stdout=subprocess.PIPE, text=True)
+def unused_rust():
+    result = subprocess.run(["cargo-machete", "--json"], capture_output=True, text=True, env=public_env())
+    # A skipped manifest is reported only on stderr, even when the exit code is zero.
+    if "error when handling" in result.stderr:
+        raise RuntimeError(result.stderr.strip())
     if result.returncode not in (0, 1):
         result.check_returncode()
-    for crate in json.loads(result.stdout)["crates"]:
+    data = json.loads(result.stdout)
+    if result.returncode == 0 and data == {}:
+        return
+    for crate in data["crates"]:
         for name in crate["unused"]:
             yield f'{crate["package_name"]} may not use {name}'
+
+
+def unused():
+    yield from unused_rust()
+    env = public_env()
     for directory in APPS:
         cmd = [TOOLS / "node_modules/.bin/knip", "--include", "dependencies,devDependencies",
                "--no-exit-code", "--reporter", "json"]
-        findings = json.loads(subprocess.check_output(cmd, cwd=directory))
+        findings = json.loads(subprocess.check_output(cmd, cwd=directory, env=env))
         for item in findings["issues"]:
             for dep in item["dependencies"] + item["devDependencies"]:
                 yield f'{directory} may not use {dep["name"]}'
-        for plugin in json.loads(subprocess.check_output(["node", TOOLS / "unused.mjs"], cwd=directory)):
+        plugins = subprocess.check_output(["node", TOOLS / "unused.mjs"], cwd=directory, env=env)
+        for plugin in json.loads(plugins):
             yield f"{directory} enables no rules for ESLint plugin {plugin}"
