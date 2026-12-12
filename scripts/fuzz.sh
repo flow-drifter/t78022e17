@@ -179,7 +179,7 @@ run_target() {
     elif ls "$art"/crash-* > /dev/null 2>&1; then
         outcome=crash
     elif ls "$art"/timeout-* > /dev/null 2>&1; then
-        outcome=timeout
+        outcome="timeout"
     elif ls "$art"/oom-* > /dev/null 2>&1; then
         outcome=oom
     else
