@@ -10,7 +10,7 @@ import subprocess
 import time
 import urllib.parse
 
-from report import GO, NODE_ROOTS, files, go_requirements, read_json, toml
+from report import GO, NODE_ROOTS, NPM_LOCK, files, go_requirements, npm_roots, read_json, toml
 
 
 def fetch(url):
@@ -62,7 +62,7 @@ def daily(pins):
              "Zig": next(k for k in fetch("https://ziglang.org/download/index.json") if k != "master")}
     tools["Rust"] = github("repos/rust-lang/rust/releases/latest")["tag_name"]
     installer = Path("scripts/install-ci-tool.sh").read_text()
-    for tool, repo in re.findall(r'^    ([\w-]+):Linux-x86_64\).*?url="https://github.com/([^/]+/[^/]+)/',
+    for tool, repo in re.findall(r'^ {4}([\w-]+):Linux-x86_64\).*?url="https://github.com/([^/]+/[^/]+)/',
                                  installer, re.M | re.S):
         tag = github(f"repos/{repo}/releases/latest")["tag_name"]
         tools[tool] = tag.removeprefix(tool + "-").removeprefix("v")
@@ -83,17 +83,22 @@ def npm_info(pair):
     return pair, fetch(url + "/" + urllib.parse.quote(locked, safe=""))
 
 
-def npm_packages(repos):
+def npm_versions():
     direct, all_versions = set(), set()
     for root in NODE_ROOTS:
-        packages = read_json(f"{root}/package-lock.json")["packages"]
-        names = packages[""].get("dependencies", {}) | packages[""].get("devDependencies", {})
+        packages = read_json(Path(root) / NPM_LOCK)["packages"]
+        names = npm_roots(packages)
         for path, p in packages.items():
             if path:
                 pair = (p.get("name", path.split("node_modules/")[-1]), p["version"])
                 all_versions.add(pair)
                 if path.removeprefix("node_modules/") in names:
                     direct.add(pair)
+    return direct, all_versions
+
+
+def npm_packages(repos):
+    direct, all_versions = npm_versions()
     with ThreadPoolExecutor(max_workers=5) as pool:
         for (name, locked), pkg in pool.map(npm_info, sorted(all_versions)):
             if pkg.get("deprecated"):
@@ -108,21 +113,23 @@ def npm_packages(repos):
             yield f"npm {name} {locked}, latest {latest[name]}"
 
 
-def rust_packages(repos):
+def rust_versions(packages):
     # A local package's lock entry identifies the actual selected version even with duplicates.
-    direct = set()
-    for path in sorted(files()):
-        if not path.endswith("Cargo.lock"):
+    versions = {p["name"]: p["version"] for p in packages if "source" in p}
+    for pkg in packages:
+        if "source" in pkg:
             continue
-        packages = toml(path)["package"]
-        versions = {p["name"]: p["version"] for p in packages if "source" in p}
-        for pkg in packages:
-            if "source" in pkg:
-                continue
-            for dep in pkg.get("dependencies", []):
-                name, _, pinned = dep.partition(" ")
-                if name in versions:
-                    direct.add((name, pinned or versions[name]))
+        for dep in pkg.get("dependencies", []):
+            name, _, pinned = dep.partition(" ")
+            if name in versions:
+                yield name, pinned or versions[name]
+
+
+def rust_packages(repos):
+    direct = set()
+    for path in files():
+        if path.endswith("Cargo.lock"):
+            direct.update(rust_versions(toml(path)["package"]))
     crates = {}
     for name, locked in sorted(direct):
         if name not in crates:

@@ -9,13 +9,14 @@ from upstream import daily, weekly
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["pr", "daily", "weekly"])
-    parser.add_argument("--base")
     args = parser.parse_args()
     versions = pins()
     findings = list(inconsistent(versions))
     if args.mode != "daily":
         print("### Dependency footprint\n")
-        footprint(args.base)
+        # Actions checks out a synthetic merge commit. Local checkouts use the remote base.
+        base = "HEAD^1" if os.getenv("GITHUB_EVENT_NAME") == "pull_request" else "origin/main"
+        footprint(base if args.mode == "pr" else None)
         findings.extend(unused())
     if args.mode == "daily":
         findings.extend(daily(versions))

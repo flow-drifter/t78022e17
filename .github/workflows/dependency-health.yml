@@ -64,10 +64,7 @@ jobs:
         id: scan
         env:
           GH_TOKEN: ${{ github.event_name != 'pull_request' && github.token || '' }}
-        run: |
-          args=()
-          if [ "$MODE" = pr ]; then args=(--base HEAD^1); fi
-          python3 tools/dependency-health/check.py "$MODE" "${args[@]}" >> "$GITHUB_STEP_SUMMARY"
+        run: python3 tools/dependency-health/check.py "$MODE" >> "$GITHUB_STEP_SUMMARY"
 
   # A scheduled run alone may publish. Keep write access away from project code and packages.
   report:
