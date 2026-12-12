@@ -21,9 +21,9 @@ export async function fetchChart(series: string[], window: Window, edge: string,
   const unavailable: string[] = [];
   for (;;) {
     try {
-      const chart = (await unwrap(
+      const chart = await unwrap(
         client.GET("/api/ui/v1/metrics", { params: { query: { series: ask.join(","), window, edge } }, signal }),
-      )) as Chart;
+      );
       return { ...chart, unavailable };
     } catch (e) {
       const name = e instanceof ApiError && e.status === 422 ? unknownSeriesOf(e.message) : null;

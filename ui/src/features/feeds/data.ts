@@ -330,7 +330,7 @@ export function useResolvedFeed(id: string) {
 export function useFeedDraftResolved(format: string | undefined, provider: string | null | undefined, enabled = true) {
   return useQuery({
     queryKey: ["feed-resolve", format ?? "", provider ?? null],
-    queryFn: () => unwrap(client.POST("/api/ui/v1/feed-drafts/resolve", { body: { format, provider: provider ?? null } as unknown as Record<string, never> })),
+    queryFn: () => unwrap(client.POST("/api/ui/v1/feed-drafts/resolve", { body: { format, provider: provider ?? null } })),
     enabled: enabled && !!format,
     placeholderData: keepPreviousData,
     retry: false,

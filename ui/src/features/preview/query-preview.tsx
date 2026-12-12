@@ -1,8 +1,7 @@
 import * as React from "react";
-import type { MethodResponse } from "openapi-fetch";
 import { client, unwrap } from "@/api/http";
 import { useEdges } from "@/api/queries";
-import type { components } from "@/api/schema";
+import type { components, PreviewQueryResponse as Preview } from "@/api/schema";
 import { DetailSheet } from "@/components/patterns/detail-sheet";
 import { Field, FieldGrid } from "@/components/patterns/field";
 import { FormShell, useFormState } from "@/components/patterns/form-shell";
@@ -14,7 +13,6 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { MATCH_ROLE, PROFILE_REASON, QUERY_PREVIEW_ADDRESS_FROM, QUERY_PREVIEW_MAC_FROM, QUERY_PREVIEW_CONFIRMATION, QUERY_PREVIEW_MATCH, QUERY_PREVIEW_OUTCOME, QUERY_PREVIEW_POLICY, QUERY_PREVIEW_STAGE, label } from "@/lib/terms";
 
-type Preview = MethodResponse<typeof client, "post", "/api/ui/v1/preview">;
 type Result = Preview["before"];
 type Change = components["schemas"]["ImpactBody"];
 

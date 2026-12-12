@@ -1262,7 +1262,7 @@ jobs:
         if: matrix.check == 'lint-build'
         working-directory: ui
         run: |
-          # The API types are openapi-typescript's output for the committed document, which core's
+          # The API types are the generated declarations for the committed document, which core's
           # unit test keeps equal to the code's (#145).
           npm run gen:api
           git diff --exit-code -- src/api/schema.d.ts || {

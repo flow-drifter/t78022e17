@@ -12,7 +12,7 @@ import { TimeRangeBar } from "@/components/patterns/time-range";
 import { Badge } from "@/components/ui/badge";
 import { qk } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
-import type { ChartLine, Window } from "@/api/types";
+import type { Window } from "@/api/types";
 import { formatCompact, formatPercent } from "@/lib/format";
 import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -29,7 +29,7 @@ export function useQuerySummary(subject: { device: string } | { profile: string 
   });
 }
 
-/** The summary as the client returns it (openapi-fetch reads chart points as arrays). */
+/** The summary as the client returns it. */
 export type QuerySummary = NonNullable<ReturnType<typeof useQuerySummary>["data"]>;
 
 function TopNames({ title, items, search }: { title: string; items: QuerySummary["top"]; search: Record<string, string | undefined> }) {
@@ -87,7 +87,7 @@ function Summary({
       </div>
       <Panel title="Decisions over time">
         <TimeSeriesChart
-          lines={summary.decisions as ChartLine[]}
+          lines={summary.decisions}
           kind="stacked"
           ariaLabel="Decisions over time"
           specs={[{ match: () => true, label: (l) => label(DECISION, l.labels.decision ?? l.name), color: (l) => DECISION_COLOR[l.labels.decision ?? l.name] }]}
