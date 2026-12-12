@@ -83,9 +83,8 @@ fn fixtures(out: &Path) -> Result<()> {
 }
 
 fn edge(out: &Path, tree: &Path, arch: &str, key: &PublicKey) -> Result<()> {
-    let dir = tree.join(format!(
-        "usr/share/picket-core/edge/{VERSION}/picket-edge-{VERSION}-{arch}"
-    ));
+    let name = format!("picket-edge-{VERSION}-{arch}");
+    let dir = tree.join(format!("usr/share/picket-core/edge/{VERSION}/{name}"));
     let manifest = picket_release::Manifest::verify(
         File::open(dir.join("manifest.json"))?,
         File::open(dir.join("manifest.json.minisig"))?,
@@ -94,6 +93,23 @@ fn edge(out: &Path, tree: &Path, arch: &str, key: &PublicKey) -> Result<()> {
         arch,
     )?;
     manifest.verify_files(|name| File::open(dir.join(name)))?;
+    // Both artifacts can carry valid signatures for this version but come from
+    // different builds. Check the exact installer we just copied and verified.
+    let unpack = tempfile::tempdir()?;
+    ensure!(
+        Command::new("tar")
+            .args(["--no-same-owner", "-xzf"])
+            .arg(out.join(format!("{name}.tar.gz")))
+            .arg("-C")
+            .arg(unpack.path())
+            .status()?
+            .success(),
+        "cannot extract the {arch} installer"
+    );
+    let standalone = unpack.path().join(name);
+    manifest
+        .verify_files(|binary| File::open(standalone.join(binary)))
+        .with_context(|| format!("the {arch} installer does not match the bundled manifest"))?;
     for suffix in ["json", "json.minisig"] {
         fs::copy(
             dir.join(format!("manifest.{suffix}")),
@@ -337,7 +353,32 @@ mod tests {
         let initial = config(VERSION, &[VERSION]);
         assert!(archive(&args, &initial).is_err());
         assert!(fs::read_dir(&args.store)?.next().is_none());
+        let name = format!("picket-edge-{VERSION}-aarch64");
+        let other = dir.join(&name);
+        fs::create_dir(&other)?;
+        for binary in picket_release::BINARIES {
+            fs::write(other.join(binary), format!("another build of {binary}"))?;
+        }
+        ensure!(
+            Command::new("tar")
+                .arg("-czf")
+                .arg(&installer)
+                .arg("-C")
+                .arg(dir)
+                .arg(name)
+                .status()?
+                .success()
+        );
+        let comment = format!("picket-edge {VERSION} aarch64");
+        sign(&installer, &comment)?;
+        let err = archive(&args, &initial).unwrap_err();
+        assert!(
+            err.to_string().contains("does not match the bundled manifest"),
+            "{err:#}"
+        );
+        assert!(fs::read_dir(&args.store)?.next().is_none());
         fs::write(&installer, good)?;
+        sign(&installer, &comment)?;
         archive(&args, &initial)?;
         let out = args.store.join(VERSION);
         assert!(archive(&args, &initial).is_err());

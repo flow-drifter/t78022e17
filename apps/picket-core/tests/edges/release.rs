@@ -1303,12 +1303,27 @@ async fn upgrade_floor_withdraws_the_offer_and_keeps_the_last_policy() {
     drop(ws);
     let mut old = hello("below-floor");
     old["edge_version"] = json!("0.0.0");
-    let (ws, _) = edge.session(old).await;
-    let (code, _, withdrawal) = edge.manifest(before.as_deref()).await;
+    let (mut ws, _) = edge.session(old).await;
+    let (code, withdrawn, withdrawal) = edge.manifest(before.as_deref()).await;
     assert_eq!(code, 200);
     assert_eq!(withdrawal["config"], serde_json::Value::Null);
     assert!(withdrawal["release"].is_null());
     assert!(withdrawal["requests"]["install_now"].is_null());
+    let revoke = requests::revoke_allow(&c.state, &edge.id, "a-19").await.unwrap();
+    publisher.render(&c.state, None).await.unwrap();
+    let (code, _, held) = edge.manifest(withdrawn.as_deref()).await;
+    assert_eq!(code, 200);
+    assert!(held["config"].is_null() && held["release"].is_null());
+    assert_eq!(
+        held["requests"]["revoked_allows"],
+        json!({"id": revoke, "allows": ["a-19"]})
+    );
+    let mut hb = heartbeat("below-floor", Timestamp::now(), 3000, 0);
+    hb["applied"] = json!({"revoked_allows": revoke});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(
+        eventually(|| async { edge.manifest(None).await.2["requests"]["revoked_allows"].is_null() }).await
+    );
     publisher.render(&c.state, None).await.unwrap();
     let view = status::view(&c.state, &edge.id).await.unwrap();
     assert_eq!(view.config_held.unwrap().reason, HeldReason::UnsupportedRelease);

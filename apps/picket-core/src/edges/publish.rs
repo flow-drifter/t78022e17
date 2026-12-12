@@ -52,7 +52,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use picket_api::EdgeConfig;
-use picket_api::edge_config::{InstallNow, Manifest, ReleaseOffer, SecretsRef};
+use picket_api::edge_config::{InstallNow, Manifest, ReleaseOffer, RevokedAllows, SecretsRef};
 use picket_api::session::Have;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use schemars::JsonSchema;
@@ -313,11 +313,19 @@ pub(crate) struct UpdateOnly {
 }
 
 impl UpdateOnly {
-    fn new(release: Option<ReleaseOffer>, install: Option<&InstallNow>) -> Self {
+    fn new(
+        release: Option<ReleaseOffer>,
+        install: Option<&InstallNow>,
+        revokes: Option<&RevokedAllows>,
+    ) -> Self {
+        let mut requests = serde_json::json!({"install_now": install});
+        if let Some(list) = revokes.filter(|r| !r.allows.is_empty()) {
+            requests["revoked_allows"] = serde_json::json!(list);
+        }
         let bytes = picket_api::ids::canonical_json(&serde_json::json!({
             "config": null,
             "release": release,
-            "requests": {"install_now": install},
+            "requests": requests,
         }));
         Self {
             id: picket_api::ids::object_id(&bytes),
@@ -600,7 +608,11 @@ impl Publisher {
             {
                 return Some(c);
             }
-            decision.update = Some(UpdateOnly::new(release, install.as_ref()));
+            decision.update = Some(UpdateOnly::new(
+                release,
+                install.as_ref(),
+                es.requests.revoked_allows.as_ref(),
+            ));
         }
         if let Ok(mut cur) = self.current.lock() {
             let old = cur.decisions.get(edge).and_then(|d| d.update.as_ref());
@@ -1108,7 +1120,9 @@ impl Publisher {
             .as_ref()
             .is_some_and(|h| crate::instance::unsupported_release(&h.edge_version).is_some())
         {
-            UpdateOnly::new(None, None)
+            // A policy hold must still let the administrator end temporary allows.
+            let requests = super::requests(&state.db, &state.clock, edge).await?;
+            UpdateOnly::new(None, None, requests.revoked_allows.as_ref())
         } else if let Some(update) = decision.update {
             update
         } else {
@@ -1123,6 +1137,7 @@ impl Publisher {
             UpdateOnly::new(
                 p.manifest.release.clone(),
                 p.manifest.requests.install_now.as_ref(),
+                p.manifest.requests.revoked_allows.as_ref(),
             )
         };
         let seq = self

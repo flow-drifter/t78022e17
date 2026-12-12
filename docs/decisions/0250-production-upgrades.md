@@ -20,8 +20,10 @@ current schemas are supported. The same checks protect an intentional package sw
 back to a build that reads the same schemas.
 
 Core shows a hold for an edge reporting a version below the floor. It withdraws offers,
-refuses install requests and leaves the working policy in place. Install a supported
-release on that device. A supported hello resumes normal publication.
+refuses install requests and leaves the working policy in place. The withdrawal still
+carries pending temporary allow revocations. The edge applies and acknowledges them
+without accepting grants or replacing its policy. Install a supported release on that
+device. A supported hello resumes normal publication.
 
 ## Operating a deployment
 
@@ -49,8 +51,9 @@ release on that device. A supported hello resumes normal publication.
 6. To retry the same release after fixing a transient problem, such as a busy port,
    stop core and run `picket-core retry-upgrade --data-dir DIR` with the failed release's
    binary as the service user. Start core normally. The command requires a completed
-   rollback and preserves its history. Another failed attempt blocks automatic retries
-   again. Keep this command out of the service's automatic restart sequence.
+   rollback and preserves its history. Restoring a backup does not authorize a retry.
+   Another failed attempt blocks automatic retries again. Keep this command out of the
+   service's automatic restart sequence.
 
 The deployment system owns all binary and image changes. The previous upgrade snapshot
 is eligible for cleanup on a start after 72 hours or when the next replacement confirms.
@@ -88,10 +91,11 @@ cargo run --locked -p picket-edge --example archive_release -- \
   --deb "$deb" --edge "$installers" --public-key "$release_pub" --store "$release_store"
 ```
 
-A failed archive step blocks publication. It verifies the signatures, version, both
-sets of bundled executable digests and the preceding release history. It publishes the
-version directory by rename and refuses to replace one. It needs `dpkg-deb` and
-`sha256sum`. The store contains the exact packages and signatures, public key,
+A failed archive step blocks publication. It verifies the signatures, version and
+preceding release history. For each architecture it checks both the bundled executables
+and the standalone installer contents against the same signed manifest. It publishes
+the version directory by rename and refuses to replace one. It needs `dpkg-deb`, `tar`
+and `sha256sum`. The store contains the exact packages and signatures, public key,
 `SHA256SUMS`, release config, per-architecture offers and signed manifests, both
 platforms' default unit output, readiness and handoff examples, and the updater's
 format-2 snapshot. The stored `package-transitions.py` provides the enrolment and

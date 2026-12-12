@@ -773,12 +773,12 @@ core_active() { as_root systemctl is-active --quiet picket-core.service; }
 wait_core() { # seconds
 	i=0
 	while [ "$i" -lt "$1" ]; do
-		if core_active && core_curl -s -o /dev/null --max-time 5 "https://127.0.0.1:8443/" 2>/dev/null; then return 0; fi
+		if core_active && core_curl -fs -o /dev/null --max-time 5 "https://127.0.0.1:8443/healthz" 2>/dev/null; then return 0; fi
 		i=$((i + 1))
 		sleep 1
 	done
 	# The last try says why.
-	core_active && core_curl -sS -o /dev/null --max-time 5 "https://127.0.0.1:8443/"
+	core_active && core_curl -fsS -o /dev/null --max-time 5 "https://127.0.0.1:8443/healthz"
 }
 
 mode_owner() { # path -> "<octal mode> <user>:<group>"

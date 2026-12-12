@@ -906,6 +906,11 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
     assert_eq!(run().status.code(), Some(1), "the port is still busy");
     assert_eq!(run().status.code(), Some(78), "the retry also rolled back");
     drop(busy);
+    // Recreate the durable journal just after Unpark, before at_start settles it.
+    let mut interrupted = picket_core::recovery::read_state(dir).unwrap();
+    interrupted.current = Some(interrupted.recent.remove(0));
+    interrupted.blocked_upgrade = None;
+    picket_core::recovery::write_state(dir, &interrupted).unwrap();
     assert!(retry().status.success());
     let (child, _) = spawn_run(dir);
     kill(child);

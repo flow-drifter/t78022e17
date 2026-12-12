@@ -177,6 +177,23 @@ class CheckPackagesTests(unittest.TestCase):
             )
             self.assertEqual(bad_stage.returncode, 2)
 
+    def test_wait_core_requires_a_successful_health_check(self) -> None:
+        result = self._run_helper("""
+            core_active() { return 0; }
+            core_curl() {
+                case "$*" in
+                    *-f*https://127.0.0.1:8443/healthz) return "$health" ;;
+                    *) return 0 ;;
+                esac
+            }
+            sleep() { :; }
+            health=22
+            if wait_core 1; then exit 1; fi
+            health=0
+            wait_core 1
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_all_active_and_wait_active_require_every_unit_in_same_poll(self) -> None:
         units = "picket-edge-helper.service picket-edge.service picket-edge-update.path"
         self._set_states(

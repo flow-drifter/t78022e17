@@ -229,7 +229,7 @@ impl Operation {
 /// `recovery/state.json`: the operation under way, if any, and the last few that ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
-    /// An upgrade that rolled back. A rejected backup must not unblock it.
+    /// An upgrade that rolled back. Restoring a backup must not authorize a retry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_upgrade: Option<String>,
     #[serde(default)]
@@ -246,8 +246,6 @@ impl State {
         if let Some(op) = self.current.take_if(|o| o.phase.is_final()) {
             if op.phase == Phase::Failed && op.upgrade_to.is_some() {
                 self.blocked_upgrade.clone_from(&op.upgrade_to);
-            } else if op.phase == Phase::Completed {
-                self.blocked_upgrade = None;
             }
             self.recent.insert(0, op);
         }
@@ -877,6 +875,9 @@ mod tests {
     fn an_accepted_candidate_is_installed_and_confirmed() {
         let d = tempfile::tempdir().unwrap();
         let id = accepted(d.path());
+        let mut state = read_state(d.path()).unwrap();
+        state.blocked_upgrade = Some("2.0.0".into());
+        write_state(d.path(), &state).unwrap();
         let at = at_start(d.path()).unwrap();
         assert_eq!(at.unconfirmed.as_deref(), Some(id.as_str()));
         // What stays local: the admin password of the instance it replaced.
@@ -898,6 +899,7 @@ mod tests {
         assert_eq!(st.current.as_ref().unwrap().phase, Phase::Starting);
         confirm_start(d.path(), &at).unwrap();
         let st = read_state(d.path()).unwrap();
+        assert_eq!(st.blocked_upgrade.as_deref(), Some("2.0.0"));
         assert!(st.current.is_none());
         assert_eq!(st.recent[0].phase, Phase::Completed);
         assert!(st.recent[0].previous_kept_until.is_some());

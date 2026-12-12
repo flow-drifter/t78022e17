@@ -575,15 +575,31 @@ async fn bypass_off_is_refused_and_core_revokes_allows() {
         .await;
     assert_eq!(st, 200, "{v}");
     let allow_id = v[0]["allow_id"].as_str().unwrap().to_owned();
-    cfg["revoked_allows"] = json!({"id": "00112233445566ff", "allows": [allow_id, "a-unknown"]});
-    let id = e.core.set_config(&cfg);
-    e.core.changed(&id);
+    // A below-floor edge receives a withdrawal, with no policy to activate.
+    let withdrawal = picket_api::ids::canonical_json(&json!({
+        "config": null, "release": null,
+        "requests": {"install_now": null, "revoked_allows": {
+            "id": "00112233445566ff", "allows": [allow_id, "a-unknown"]
+        }}
+    }));
+    let etag = picket_api::ids::object_id(&withdrawal);
+    e.core.with(|s| s.config = Some(withdrawal));
+    e.core.changed(&etag);
     assert!(
         wait_until(T, || edge.state.get().applied.revoked_allows.as_deref()
             == Some("00112233445566ff"))
         .await
     );
     assert!(edge.allows.list().is_empty());
+    assert_eq!(edge.active().object_id.as_deref(), Some(id.as_str()));
+    assert!(
+        wait_until(T, || e.core.with(|s| s.heartbeats.iter().any(|h| h
+            .applied
+            .revoked_allows
+            .as_deref()
+            == Some("00112233445566ff"))))
+        .await
+    );
     assert!(
         wait_until(T, || e
             .allow_records()
@@ -601,7 +617,6 @@ async fn bypass_off_is_refused_and_core_revokes_allows() {
     assert_eq!(st, 200);
     let mut off = cfg.clone();
     off["profiles"]["default"]["temporary_allows"] = json!({"self_service": false});
-    off["revoked_allows"] = Value::Null;
     let id = e.core.set_config(&off);
     e.core.changed(&id);
     assert!(

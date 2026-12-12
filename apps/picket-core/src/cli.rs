@@ -404,6 +404,8 @@ fn lock_offline(dir: &Path) -> Result<(crate::instance::DataDirLock, crate::reco
 fn retry_upgrade(dir: &Path) -> Result<(), ExitError> {
     let (_lock, mut state) = lock_offline(dir)?;
     let target = picket_api::release_version();
+    // Rollback may have persisted the final step just before core stopped.
+    state.settle();
     if state.current.is_some() {
         return Err(ExitError::config(
             "finish the pending recovery before retrying an upgrade",
