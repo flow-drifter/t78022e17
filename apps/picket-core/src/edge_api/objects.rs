@@ -159,6 +159,15 @@ async fn blob_object(
     })
 }
 
+/// Check ownership before looking up an object, even when it doesn't exist.
+fn require_owner(peer: &EdgePeer, path: &str) -> Result<(), Miss> {
+    let hash = picket_api::ids::parse_fingerprint(&peer.fingerprint).ok_or(Miss::Forbidden)?;
+    if picket_api::ids::fingerprint_path(&hash) != path {
+        return Err(Miss::Forbidden);
+    }
+    Ok(())
+}
+
 async fn resolve(
     state: &SharedState,
     peer: &EdgePeer,
@@ -168,12 +177,7 @@ async fn resolve(
     let parts: Vec<&str> = key.split('/').collect();
     match parts.as_slice() {
         ["configs", file] => {
-            // Only the edge's own config, existing or not (api.md §2).
-            let own = picket_api::ids::parse_fingerprint(&peer.fingerprint)
-                .map(|h| format!("{}.json", picket_api::ids::fingerprint_path(&h)));
-            if own.as_deref() != Some(*file) {
-                return Err(Miss::Forbidden);
-            }
+            require_owner(peer, file.strip_suffix(".json").ok_or(Miss::Forbidden)?)?;
             let (bytes, etag, last_modified, receipt) = state
                 .edges
                 .publisher
@@ -190,12 +194,7 @@ async fn resolve(
             })
         }
         ["configs", fp, file] | ["secrets", fp, file] => {
-            // Only the edge's own, existing or not (api.md §2; decision record 0131).
-            let own = picket_api::ids::parse_fingerprint(&peer.fingerprint)
-                .map(|h| picket_api::ids::fingerprint_path(&h));
-            if own.as_deref() != Some(*fp) {
-                return Err(Miss::Forbidden);
-            }
+            require_owner(peer, fp)?;
             let Some(id) = file
                 .strip_suffix(".json")
                 .filter(|i| picket_api::ids::is_object_id(i))
