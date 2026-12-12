@@ -38,7 +38,8 @@ PLAIN = str.maketrans("\"'`,[]()", " " * 8)
 PIP = re.compile(r"(?<![\w-])pip[\d.]*[ \t]+(?:-\S+[ \t]+)*install\b(?P<args>[^\n;&|#]*)")
 RUNNER = re.compile(
     r"(?<![\w-])(?:pipx[ \t]+(?:install|inject|run)\b|uvx[ \t]+\S|uv[ \t]+tool[ \t]+(?:install|run)\b"
-    r"|uv[ \t]+run\b[^\n;&|#]*[ \t]--with\b)"
+    # `--with-requirements` passes for a file the scan reads, as `pip install -r` does.
+    r"|uv[ \t]+run\b[^\n;&|#]*[ \t]--with\b(?!-requirements[ \t=]+\S*requirements[\w.-]*\.txt(?!\S)))"
 )
 INLINE = re.compile(r"^#[ \t]*///[ \t]*script\b", re.M)
 REQUIREMENTS = re.compile(r"(?:-r|--requirement)[ \t=]*(?:\S*/)?[\w.-]*requirements[\w.-]*\.txt(?!\S)")

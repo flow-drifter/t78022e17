@@ -29,6 +29,9 @@ class Commands(unittest.TestCase):
             "uv pip install foo",
             "uv tool install foo",
             "uv run --with foo script.py",
+            "uv run --with=foo script.py",
+            "uv run --with-requirements requirements/dev.txt script.py",
+            "uv run --with-requirements requirements.txt --with foo script.py",
             "uvx foo",
             "pipx run foo",
         ]:
@@ -45,6 +48,7 @@ class Commands(unittest.TestCase):
             "pip install --requirement=dev-requirements.txt",
             "uv sync --locked",
             "uv run --locked script.py",
+            "uv run --with-requirements tools/py/requirements.txt script.py",
             "# pip install foo",
             "pip --version",
             "cargo install foo",
