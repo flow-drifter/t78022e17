@@ -137,7 +137,9 @@ Systemd retries recovery from the snapshot, and the path unit sees the request
 again after a reboot. If recovery keeps failing, an operator must repair the
 local installation. A running trial can still serve its verified offline policy
 but cannot change that policy until confirmed. Success retains the previous
-version in place for a later verified downgrade.
+version in place for a later verified downgrade. Both releases must support
+offline trials. Downgrading to a development build from before this protocol
+is unsupported.
 
 See [decision 0030](decisions/0030-release-mismatch-and-staging-failures.md)
 for failure handling and request retirement.

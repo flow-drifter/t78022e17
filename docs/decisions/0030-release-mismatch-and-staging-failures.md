@@ -129,7 +129,10 @@ current run ID. Each candidate start clears the previous readiness report before
 loading the policy. The updater checks that systemd reports the edge active
 and the report still matches. The candidate waits for success before replacing
 stored state or reclaiming policy files. If the updater cannot record success,
-it keeps the snapshot and request for interrupted-run recovery. If rollback
+it keeps the snapshot and request for interrupted-run recovery. After recording
+the result, it keeps the snapshot until the request is durably removed or
+replaced. This lets a cleanup retry preserve the trial's result ID even for
+automatic updates without a core request ID. If rollback
 cannot restore the link or restart the edge, the updater keeps the request
 and snapshot. Systemd retries recovery even across a reboot. A persistent
 local failure requires operator repair. The [release protocol](../edge-release.md)

@@ -80,6 +80,8 @@ enum PendingState {
     /// A link, directory, FIFO, socket or device.
     NotRegular,
     Invalid(String),
+    /// A storage fault cannot decide whether this is the finished request.
+    Unreadable(String),
     Valid(Pending),
 }
 
@@ -196,7 +198,7 @@ impl Run<'_> {
                 let pending = self.open_data().map(|d| read_pending(&d));
                 let (request_id, version) = pending.as_ref().map(PendingFile::ids).unwrap_or_default();
                 let r = self.write_result(Outcome::Failed, Some(stage::ROLLBACK), request_id, version);
-                self.delete_pending(pending.as_ref());
+                self.delete_pending(pending.as_ref())?;
                 return Ok(RunEnd::Result(r));
             }
         }
@@ -207,6 +209,7 @@ impl Run<'_> {
         let pending_file = read_pending(&data);
         let pending = match &pending_file.state {
             PendingState::Missing => return Ok(RunEnd::Nothing),
+            PendingState::Unreadable(e) => crate::bail!("can't check pending.json: {e}"),
             PendingState::BadReleases | PendingState::NotRegular | PendingState::Invalid(_) => {
                 let why = match &pending_file.state {
                     PendingState::BadReleases => "releases isn't a directory".to_string(),
@@ -215,13 +218,13 @@ impl Run<'_> {
                     _ => String::new(),
                 };
                 log(&why);
-                return Ok(self.finish(
+                return self.finish(
                     &pending_file,
                     Outcome::Failed,
                     Some(stage::PENDING),
                     None,
                     String::new(),
-                ));
+                );
             }
             PendingState::Valid(p) => p.clone(),
         };
@@ -233,7 +236,7 @@ impl Run<'_> {
                 .is_some_and(|r| r.request_id.as_ref() == Some(id) && !api::retryable(r.stage.as_deref()))
         {
             log(&format!("request {id} already has a result; nothing to do"));
-            self.delete_pending(Some(&pending_file));
+            self.delete_pending(Some(&pending_file))?;
             return Ok(RunEnd::Duplicate);
         }
 
@@ -243,13 +246,13 @@ impl Run<'_> {
                 "pending.json names an invalid version {:?}",
                 pending.version
             ));
-            return Ok(self.finish(
+            return self.finish(
                 &pending_file,
                 Outcome::Failed,
                 Some(stage::PENDING),
                 pending.request_id,
                 String::new(),
-            ));
+            );
         }
         let version = pending.version.clone();
         let request_id = pending.request_id.clone();
@@ -257,7 +260,7 @@ impl Run<'_> {
         let current = self.read_current();
         if current.as_deref() == Some(version.as_str()) {
             log(&format!("{version} is already installed"));
-            return Ok(self.finish(&pending_file, Outcome::Ok, None, request_id, version));
+            return self.finish(&pending_file, Outcome::Ok, None, request_id, version);
         }
         if let Some(cur) = &current
             && compare_versions(cur, &version) == Some(std::cmp::Ordering::Greater)
@@ -266,13 +269,13 @@ impl Run<'_> {
             log(&format!(
                 "{cur} is newer than {version}, which isn't marked as a rollback"
             ));
-            return Ok(self.finish(
+            return self.finish(
                 &pending_file,
                 Outcome::Failed,
                 Some(stage::SUPERSEDED),
                 request_id,
                 version,
-            ));
+            );
         }
 
         let manifest =
@@ -280,13 +283,13 @@ impl Run<'_> {
                 Ok(manifest) => manifest,
                 Err(e) => {
                     log(&format!("verify: {e}"));
-                    return Ok(self.finish(
+                    return self.finish(
                         &pending_file,
                         Outcome::Failed,
                         Some(stage::VERIFY),
                         request_id,
                         version,
-                    ));
+                    );
                 }
             };
         let (created_version_dir, _sender) = match release::stage(
@@ -300,13 +303,13 @@ impl Run<'_> {
             Ok(staged) => staged,
             Err(e) => {
                 log(&format!("stage: {e}"));
-                return Ok(self.finish(
+                return self.finish(
                     &pending_file,
                     Outcome::Failed,
                     Some(stage::STAGE),
                     request_id,
                     version,
-                ));
+                );
             }
         };
         let fail_before_snapshot = |e: String| {
@@ -315,13 +318,13 @@ impl Run<'_> {
                 #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
                 let _ = self.bin.remove(&version);
             }
-            Ok(self.finish(
+            self.finish(
                 &pending_file,
                 Outcome::Failed,
                 Some(stage::UNITS),
                 request_id.clone(),
                 version.clone(),
-            ))
+            )
         };
 
         // Units: the only new-release code run as root before readiness.
@@ -351,18 +354,18 @@ impl Run<'_> {
                 }
             };
         if let Err(e) = self.sys.checkpoint("snapshot-written") {
-            return Ok(self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file));
+            return self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file);
         }
 
         // Retire, write, enable, switch, restart.
         if let Err(e) = self.apply(&snap, &new_units, &masked, &version) {
-            return Ok(self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file));
+            return self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file);
         }
 
         // Readiness.
         let ready_deadline = readiness_deadline();
         if !self.wait_ready(&data, &version, ready_deadline) {
-            return Ok(self.roll_back_and_finish(
+            return self.roll_back_and_finish(
                 &snap,
                 stage::READINESS,
                 &format!(
@@ -370,7 +373,7 @@ impl Run<'_> {
                     ready_deadline.as_secs()
                 ),
                 &pending_file,
-            ));
+            );
         }
 
         // Success: the result first, so a failed or interrupted snapshot delete can't later
@@ -386,7 +389,7 @@ impl Run<'_> {
         }
         // Keep the snapshot until the request is retired so recovery can
         // recognise this result even for an automatic update with no ID.
-        self.delete_pending(Some(&pending_file));
+        self.delete_pending(Some(&pending_file))?;
         if let Err(e) = snapshot::delete(&self.bin, self.sys) {
             log(&format!(
                 "can't delete {} after a successful update: {e}",
@@ -614,7 +617,7 @@ impl Run<'_> {
         failed_stage: &'static str,
         why: &str,
         pending: &PendingFile,
-    ) -> RunEnd {
+    ) -> Result<RunEnd> {
         log(&format!(
             "update to {} failed at stage {failed_stage}: {why}; rolling back",
             snap.manifest.version
@@ -622,11 +625,11 @@ impl Run<'_> {
         let (request_id, version) = (snap.manifest.request_id.clone(), snap.manifest.version.clone());
         match self.roll_back(snap, true) {
             Ok(()) => {
-                let end = self.finish(pending, Outcome::Failed, Some(failed_stage), request_id, version);
+                let end = self.finish(pending, Outcome::Failed, Some(failed_stage), request_id, version)?;
                 if let Err(e) = self.forget_snapshot(snap) {
                     log(&e.to_string());
                 }
-                end
+                Ok(end)
             }
             Err(e) => {
                 log(&format!(
@@ -662,13 +665,20 @@ impl Run<'_> {
     /// request before dropping the snapshot that identifies this result.
     fn finish_recorded(&self, snap: &Snapshot) -> Result<Option<RunEnd>> {
         let m = &snap.manifest;
-        let pending = self.open_data().map(|d| read_pending(&d));
-        let duplicate = pending.as_ref().is_some_and(|file| {
-            matches!(&file.state, PendingState::Valid(p)
-                if p.transfer_id == m.transfer_id && p.request_id == m.request_id && p.version == m.version)
-        });
+        let Some(data) = self.open_data() else {
+            crate::bail!("can't check whether the finished request is still pending");
+        };
+        let pending = read_pending(&data);
+        if let PendingState::Unreadable(e) = &pending.state {
+            crate::bail!("can't check pending.json: {e}");
+        }
+        let duplicate = matches!(&pending.state, PendingState::Valid(p)
+            if p.transfer_id == m.transfer_id && p.request_id == m.request_id && p.version == m.version);
         if duplicate {
-            self.delete_pending(pending.as_ref());
+            self.delete_pending(Some(&pending))?;
+        } else if let Some(dir) = &pending.dir {
+            // The previous unlink may have succeeded but failed to sync.
+            dir.sync().context("can't sync the request directory")?;
         }
         self.forget_snapshot(snap)?;
         Ok(duplicate.then_some(RunEnd::Duplicate))
@@ -713,7 +723,7 @@ impl Run<'_> {
                 _ => (m.request_id.clone(), m.version.clone()),
             };
             let r = self.write_result(Outcome::Failed, Some(stage::ROLLBACK), request_id, version);
-            self.delete_pending(pending.as_ref());
+            self.delete_pending(pending.as_ref())?;
             return Ok(Some(RunEnd::Result(r)));
         }
         if recorded.is_some() {
@@ -968,17 +978,17 @@ impl Run<'_> {
         failed_stage: Option<&str>,
         request_id: Option<String>,
         version: String,
-    ) -> RunEnd {
+    ) -> Result<RunEnd> {
         let r = self.write_result(outcome, failed_stage, request_id, version);
-        self.delete_pending(Some(pending));
-        RunEnd::Result(r)
+        self.delete_pending(Some(pending))?;
+        Ok(RunEnd::Result(r))
     }
 
     /// Keep the boot trigger until the result is durable and rollback has
     /// restored the edge. Delete only the entry this run read, then sync it.
-    fn delete_pending(&self, pending: Option<&PendingFile>) {
+    fn delete_pending(&self, pending: Option<&PendingFile>) -> Result<()> {
         if self.unrecorded.get() || self.restore_pending.get() {
-            return;
+            return Ok(());
         }
         let Some(PendingFile {
             dir: Some(dir),
@@ -986,21 +996,24 @@ impl Run<'_> {
             ..
         }) = pending
         else {
-            return;
+            return Ok(());
         };
-        match dir.lstat(name) {
-            Ok(Some(meta)) if (meta.dev(), meta.ino()) == *ident => {
-                if let Err(e) = dir.remove(name).and_then(|_| dir.sync()) {
-                    log(&format!("can't delete {}: {e}", dir.logical_at(name).display()));
-                }
+        let path = dir.logical_at(name);
+        match dir
+            .lstat(name)
+            .with_context(|| format!("can't inspect {}", path.display()))?
+        {
+            Some(meta) if (meta.dev(), meta.ino()) == *ident => {
+                dir.remove(name)
+                    .with_context(|| format!("can't delete {}", path.display()))?;
             }
-            Ok(Some(_)) => log(&format!(
+            Some(_) => log(&format!(
                 "{} was replaced during the run; leaving it for the next run",
-                dir.logical_at(name).display()
+                path.display()
             )),
-            Ok(None) => {}
-            Err(e) => log(&format!("{}: {e}", dir.logical_at(name).display())),
+            None => {}
         }
+        dir.sync().context("can't sync the request directory")
     }
 }
 
@@ -1045,7 +1058,7 @@ fn read_pending(data: &Dir) -> PendingFile {
             return PendingFile {
                 dir: None,
                 entry: None,
-                state: PendingState::Invalid(format!("can't open releases: {e}")),
+                state: PendingState::Unreadable(format!("can't open releases: {e}")),
             };
         }
     };
@@ -1063,7 +1076,7 @@ fn read_pending(data: &Dir) -> PendingFile {
             return PendingFile {
                 dir: Some(releases),
                 entry: None,
-                state: PendingState::Invalid(e.to_string()),
+                state: PendingState::Unreadable(e.to_string()),
             };
         }
     };
@@ -1078,6 +1091,7 @@ fn read_pending(data: &Dir) -> PendingFile {
     let state = match releases.read_bounded(name, PENDING_MAX, true) {
         Ok(bytes) => parse_pending(&bytes),
         Err(ReadError::NotRegular) => PendingState::NotRegular,
+        Err(ReadError::Io(e)) => PendingState::Unreadable(e.to_string()),
         Err(e) => PendingState::Invalid(e.to_string()),
     };
     PendingFile {

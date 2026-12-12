@@ -216,6 +216,51 @@ fn an_unwritten_result_fails_the_service_and_keeps_the_request() {
 }
 
 #[test]
+fn a_failed_request_removal_preserves_the_automatic_trial_result() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let w = World::new(Platform::Unifi);
+    w.install("1.4.0", false).unwrap();
+    w.release("1.5.0", None);
+    w.pending("1.5.0", None, false);
+    let args = ["--platform", "unifi", "--data-dir", "/data/picket/var"];
+    w.sys.set_active(UPDATE_SERVICE, "activating");
+
+    let pending = w.pending_path();
+    let releases = pending.parent().unwrap();
+    let original = releases.metadata().unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(releases, readonly).unwrap();
+    if std::fs::File::create(releases.join("probe")).is_ok() {
+        // A privileged test runner can bypass directory permissions.
+        std::fs::set_permissions(releases, original).unwrap();
+        return;
+    }
+    let first = run(&w, None, &args).0;
+    let result = w.result().unwrap();
+    w.sys.clear_calls();
+    let retry = run(&w, None, &args).0;
+    std::fs::set_permissions(releases, original).unwrap();
+
+    assert_eq!(result.outcome, Outcome::Ok);
+    assert_eq!((first, retry), (1, 1));
+    assert!(pending.exists() && w.snapshot_exists());
+    assert_eq!(w.result().as_ref(), Some(&result));
+    // A read failure cannot establish that the old request is gone either.
+    let permissions = pending.metadata().unwrap().permissions();
+    std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(run(&w, None, &args).0, 1);
+    assert!(w.snapshot_exists());
+    std::fs::set_permissions(&pending, permissions).unwrap();
+    assert_eq!(run(&w, None, &args).0, 0);
+    assert!(!pending.exists() && !w.snapshot_exists());
+    assert_eq!(w.result(), Some(result));
+    assert_eq!(w.current().as_deref(), Some("1.5.0"));
+    assert!(mutating(&w.sys.calls()).is_empty());
+}
+
+#[test]
 fn a_failed_edge_restart_keeps_the_boot_trigger_until_recovery() {
     let w = World::new(Platform::Unifi);
     w.install("1.4.0", false).unwrap();
