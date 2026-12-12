@@ -16,15 +16,14 @@ path = "src/lib.rs"
 name = "picket-edge-update"
 path = "src/main.rs"
 
-# Normal dependencies are allowlisted: JSON, minisign verification and tar.gz unpacking only
-# (build-and-test.md §4, security.md §3). No DNS, network, TLS or async code; no libc, rustix or
-# nix of our own: std covers flock, fchown, symlinks and processes. The allowlist is deny.toml
-# next to this file; CI checks it with scripts/check-updater-deps.sh (cargo-deny, scoped here).
+# Normal dependencies are allowlisted for release verification, JSON and unpacking.
+# Keep DNS, networking, TLS and async code out. The standard library handles file locking,
+# ownership, symlinks and processes. CI checks deny.toml with scripts/check-updater-deps.sh.
 #
-# picket-api is deliberately not a dependency: it pulls in jiff, blake3, rand, sha2 and
-# schemars. The few types the updater shares with picket-edge are mirrored in `src/api.rs`, and a
-# test (dev-dependency on picket-api) checks that both serialise identically.
+# Depending on picket-api at runtime would pull in jiff, rand, sha2 and schemars.
+# The types in src/api.rs mirror its updater messages. Tests check serialization parity.
 [dependencies]
+picket-release.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 minisign-verify.workspace = true

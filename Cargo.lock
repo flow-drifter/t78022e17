@@ -2656,6 +2656,7 @@ dependencies = [
  "minisign-verify",
  "object",
  "picket-api",
+ "picket-release",
  "serde",
  "serde_json",
  "tar",
@@ -2798,6 +2799,17 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+]
+
+[[package]]
+name = "picket-release"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "minisign",
+ "minisign-verify",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

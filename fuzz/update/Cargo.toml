@@ -16,6 +16,8 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
+minisign = "0.10"
+picket-release = { path = "../../crates/picket-release" }
 picket-edge-update = { path = "../../apps/picket-edge-update" }
 serde_json = "1"
 
@@ -50,6 +52,13 @@ bench = false
 [[bin]]
 name = "state_json"
 path = "fuzz_targets/state_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
 test = false
 doc = false
 bench = false

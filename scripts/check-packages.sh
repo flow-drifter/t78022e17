@@ -259,6 +259,8 @@ assemble() {
 		check "edge release $v signed with the run's key" sign_release "$v" "$out/edge"
 		check "edge release $vn signed with the run's key" sign_release "$vn" "$out/next/edge"
 		rm -rf "$keydir"
+	else
+		check "edge manifest ready for signing" create_release_manifest "$v" "$out/edge"
 	fi
 	cp browser-extension/dist/*.zip browser-extension/dist/*.xpi browser-extension/dist/*.sha256 "$out/extension/"
 	cp -R ui/dist "$out/ui/dist"
@@ -371,40 +373,37 @@ profile_matches() { # llvm-profdata show --all-functions, nm
 	done
 }
 
-# The edge release tarball of <version> from target/release, into <dir>. It ships the binaries
-# stripped, as core's .deb does; edge_symbols keeps what that removes. Symbol names go too (9.5 MB
-# on x86_64): only a backtrace reads them, and the units don't set RUST_BACKTRACE. A panic's file and
-# line stay, in .rodata, and so does a next version's .picket_version (GNU strip keeps it).
+# Keep the stripped files for signed updates and archive the same bytes for standalone installs.
+# edge_symbols keeps the debug symbols. Stripping retains the file and line of a panic and the
+# synthetic next version's .picket_version section.
 edge_release() { # version, dir
 	name="picket-edge-$1-$arch"
-	release_dir=$2
-	stagedir=$(mktemp -d)
-	mkdir -m 0755 "$stagedir/$name"
+	stagedir=$2
+	mkdir -m 0755 "$stagedir/$name" || return 1
 	for b in picket-edge picket-edge-helper picket-edge-update; do
 		strip --strip-all -o "$stagedir/$name/$b" "$tdir/$b" || return 1
-		chmod 0755 "$stagedir/$name/$b"
+		chmod 0755 "$stagedir/$name/$b" || return 1
 	done
-	tar_gz "$release_dir"
+	tar_gz "$stagedir" "$name" "$stagedir"
 }
 
 # The debug symbols of the edge release of <version>, one <binary>.debug each, for gdb and addr2line.
-edge_symbols() { # version
+edge_symbols() ( # version
 	name="picket-edge-$1-$arch-dbgsym"
-	stagedir=$(mktemp -d)
+	stagedir=$(mktemp -d) || return 1
+	trap 'rm -rf "$stagedir"' EXIT
 	mkdir -m 0755 "$stagedir/$name"
 	for b in picket-edge picket-edge-helper picket-edge-update; do
 		objcopy --only-keep-debug "$tdir/$b" "$stagedir/$name/$b.debug" || return 1
 		chmod 0644 "$stagedir/$name/$b.debug"
 	done
-	tar_gz "$out/edge-dbgsym"
-}
+	tar_gz "$stagedir" "$name" "$out/edge-dbgsym"
+)
 
-# $stagedir/$name as a reproducible <dir>/$name.tar.gz; removes $stagedir.
-tar_gz() { # dir
-	archive_dir=$1
-	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$stagedir" -cf - "$name" |
-		gzip -n -9 > "$archive_dir/$name.tar.gz"
-	rm -rf "$stagedir"
+# Reproducible archive of the named directory.
+tar_gz() { # staging directory, name, output directory
+	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$1" -cf - "$2" |
+		gzip -n -9 > "$3/$2.tar.gz"
 }
 
 edge_symbols_match() ( # version
@@ -430,12 +429,21 @@ edge_symbols_match() ( # version
 	done
 )
 
-# A release's signature as the release pipeline makes it: the trusted comment names its version
-# and architecture (core and the updater check both).
-sign_release() { # version, dir
-	t="$2/picket-edge-$1-$arch.tar.gz"
-	minisign -S -s "$keydir/release.key" -m "$t" -x "$t.minisig" -t "picket-edge $1 $arch" > /dev/null
+create_release_manifest() { # version, dir
+	cargo run --locked --quiet -p picket-release -- create "$1" "$arch" "$2/picket-edge-$1-$arch"
 }
+
+# Sign the standalone installer and the exact stripped files for online updates.
+# Verify the latter with the same code the privileged updater can use.
+sign_release() ( # version, dir
+	dir="$2/picket-edge-$1-$arch"
+	minisign -S -s "$keydir/release.key" -m "$dir.tar.gz" -x "$dir.tar.gz.minisig" \
+		-t "picket-edge $1 $arch" > /dev/null || return 1
+	create_release_manifest "$1" "$2" || return 1
+	minisign -S -s "$keydir/release.key" -m "$dir/manifest.json" -x "$dir/manifest.json.minisig" \
+		-t "picket-edge-manifest $1 $arch" > /dev/null || return 1
+	cargo run --locked --quiet -p picket-release -- verify "$1" "$arch" "$dir" "$PICKET_RELEASE_PUB"
+)
 
 # Reuse the four executables. The synthetic core package uses independent Cargo-deb staging.
 stamp_next() (

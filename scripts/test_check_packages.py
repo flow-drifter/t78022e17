@@ -323,9 +323,12 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             build + 'edge_release 1.2.4 "$out/edge"; edge_symbols 1.2.4; edge_symbols_match 1.2.4'
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        (release,) = (out / "edge").iterdir()
+        (release,) = (out / "edge").glob("*.tar.gz")
         subprocess.run(["tar", "-xzf", str(release), "-C", str(self.root)], check=True)
         shipped = self.root / release.name.removesuffix(".tar.gz") / "picket-edge"
+        binaries = out / "edge" / shipped.parent.name
+        for name in ("picket-edge", "picket-edge-helper", "picket-edge-update"):
+            self.assertEqual((binaries / name).read_bytes(), (shipped.parent / name).read_bytes())
         self.assertEqual(shipped.stat().st_mode & 0o777, 0o755)
         sections = subprocess.run(
             ["readelf", "-S", "--wide", str(shipped)], capture_output=True, text=True, check=True

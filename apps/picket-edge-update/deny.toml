@@ -1,6 +1,5 @@
-# picket-edge-update's dependency allowlist (build-and-test.md §4, "Updater dependencies";
-# security.md §3). The updater runs as root, so its dependencies are JSON, minisign verification
-# and tar.gz unpacking only: no DNS, network, TLS or async code.
+# The privileged updater only handles release verification, JSON and archive extraction.
+# No DNS, network, TLS or async code.
 #
 # Checked by scripts/check-updater-deps.sh, which runs cargo-deny's bans check scoped to this
 # crate (`--manifest-path apps/picket-edge-update/Cargo.toml`) with this file as its config.
@@ -34,10 +33,19 @@ allow = [
     { crate = "memchr", reason = "serde_json (string scanning)" },
     { crate = "zmij", reason = "serde_json (float formatting)" },
     { crate = "minisign-verify", reason = "minisign verification (no dependencies of its own)" },
+    { crate = "picket-release", reason = "shared signed release manifest and bounded file verification" },
+    { crate = "blake3", reason = "release manifest and executable digests, matching core blob ids" },
+    { crate = "arrayvec", reason = "blake3 fixed-capacity buffers" },
+    { crate = "constant_time_eq", reason = "blake3 hash comparison" },
+    { crate = "rustversion", reason = "constant_time_eq compiler detection, build only" },
+    { crate = "cpufeatures", reason = "blake3 CPU feature detection" },
+    { crate = "cc", reason = "blake3 native code, build only" },
+    { crate = "find-msvc-tools", reason = "cc toolchain discovery, build only" },
+    { crate = "shlex", reason = "cc flag parsing, build only" },
     { crate = "tar", reason = "tar unpacking (default features off: no xattr)" },
     { crate = "filetime", reason = "tar" },
-    { crate = "libc", reason = "tar and filetime (bindings only; the updater itself uses std)" },
-    { crate = "cfg-if", reason = "filetime, crc32fast" },
+    { crate = "libc", reason = "tar, filetime and cpufeatures bindings" },
+    { crate = "cfg-if", reason = "filetime, crc32fast and blake3" },
     { crate = "flate2", reason = "gzip (pure-Rust miniz_oxide backend)" },
     { crate = "miniz_oxide", reason = "flate2's pure-Rust inflate" },
     { crate = "adler2", reason = "miniz_oxide (zlib checksums)" },
