@@ -1661,6 +1661,7 @@ mod tests {
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = |proxy: SocketAddr| {
             reqwest::Client::builder()
+                .tls_backend_preconfigured(client_tls(&HttpOptions::default()).unwrap())
                 .proxy(reqwest::Proxy::all(format!("http://{proxy}")).unwrap())
                 .build()
                 .unwrap()

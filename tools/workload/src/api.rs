@@ -42,8 +42,7 @@ pub struct Core {
 
 impl Core {
     pub fn new(web_port: u16, password: &str) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
+        let http = crate::tls::http_client_builder()
             // Core's managed certificate is from its own LAN CA; the harness talks to it on
             // loopback only.
             .tls_danger_accept_invalid_certs(true)
@@ -60,8 +59,7 @@ impl Core {
 
     #[cfg(test)]
     pub fn new_http_for_test(web_port: u16) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
+        let http = crate::tls::http_client_builder()
             .timeout(Duration::from_secs(10))
             .build()?;
         Ok(Self {

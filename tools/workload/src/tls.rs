@@ -266,9 +266,17 @@ pub async fn dot(
     ))
 }
 
+// The CLI and tests both build clients. Install reqwest's provider before the first one.
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+    reqwest::Client::builder().no_proxy()
+}
+
 fn doh_client(i: usize) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .no_proxy()
+    Ok(http_client_builder()
         .local_address(client_ip(i))
         .tls_danger_accept_invalid_certs(true)
         .pool_max_idle_per_host(1)
