@@ -25,7 +25,7 @@ class HealthTests(unittest.TestCase):
         footprint.assert_not_called()
         with redirect_stdout(StringIO()):
             self.assertEqual(list(check.collect("inventory")), ["local"])
-        footprint.assert_called_once_with(None)
+        footprint.assert_called_once_with()
         weekly.assert_called_once()
         pins.assert_called_once()
 

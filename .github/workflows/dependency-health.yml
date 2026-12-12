@@ -1,6 +1,5 @@
 name: Dependency health
 on:
-  pull_request:
   schedule:
     - cron: '17 4 * * *'
     - cron: '37 5 * * 2'
@@ -15,18 +14,14 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: dependency-health-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.schedule || inputs.mode }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: dependency-health-${{ github.event_name }}-${{ github.event.schedule || inputs.mode }}
 
 jobs:
   check:
-    if: >-
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      github.event.schedule == '37 5 * * 2' || inputs.mode == 'weekly'
+    if: github.event.schedule == '37 5 * * 2' || inputs.mode == 'weekly'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:
-      MODE: ${{ github.event_name == 'pull_request' && 'pr' || 'inventory' }}
       RAYON_NUM_THREADS: '8'
     outputs:
       count: ${{ steps.scan.outputs.count }}
@@ -58,11 +53,10 @@ jobs:
 
       - name: Report local inventory
         id: scan
-        run: python3 tools/dependency-health/check.py "$MODE" >> "$GITHUB_STEP_SUMMARY"
+        run: python3 tools/dependency-health/check.py inventory >> "$GITHUB_STEP_SUMMARY"
 
   # Keep authenticated lookups on a fresh runner that never installs or runs packages.
   upstream:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:

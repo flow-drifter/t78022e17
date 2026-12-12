@@ -45,7 +45,8 @@ def workflow_pins(versions):
     for path in Path(".github/workflows").glob("*.yml"):
         workflow = path.read_text()
         for setup in workflow.split("uses: actions/setup-node@")[1:]:
-            if "node-version-file: .node-version" not in setup.split("\n      - ", 1)[0]:
+            step = setup.split("\n      - ", 1)[0]
+            if not re.search(r"node-version-file: (?:head/)?\.node-version\s*$", step, re.M):
                 yield f"{path} should use .node-version"
         for tool, value in re.findall(r"^ +([A-Z_]+)_VERSION: (\S+)", workflow, re.M):
             name = tool.lower().replace("_", "-")
@@ -73,7 +74,8 @@ def inconsistent(versions):
 
 
 def npm_roots(packages):
-    return packages[""].get("dependencies", {}) | packages[""].get("devDependencies", {})
+    root = packages[""]
+    return root.get("dependencies", {}) | root.get("devDependencies", {}) | root.get("optionalDependencies", {})
 
 
 def npm_children(packages, path):
@@ -106,12 +108,15 @@ def npm_exclusive(packages):
     return Counter(next(iter(roots)) for roots in owners.values() if len(roots) == 1)
 
 
-def go_requirements(data):
+def go_requirements(data, *, direct_only=False):
     """Read single and grouped requirements, ignoring replace and exclude blocks."""
     grouped = False
     for line in data.splitlines():
-        fields = line.partition("//")[0].split()
+        text, _, comment = line.partition("//")
+        fields = text.split()
         if not fields:
+            continue
+        if direct_only and comment.strip().startswith("indirect"):
             continue
         if fields == ["require", "("]:
             grouped = True
@@ -164,15 +169,9 @@ def report_inventory(file, new, old, compare):
         npm_footprint(file, set(new.values()) - set(old.values()))
 
 
-def footprint(base):
-    current, previous = files(), files(base) if base else set()
-    for file in sorted(current | previous):
-        new = inventory(file, Path(file).read_text()) if file in current else {}
-        old = {}
-        if file in previous:
-            data = subprocess.check_output(["git", "show", f"{base}:{file}"], text=True, env=public_env())
-            old = inventory(file, data)
-        report_inventory(file, new, old, base is not None)
+def footprint():
+    for file in sorted(files()):
+        report_inventory(file, inventory(file, Path(file).read_text()), {}, False)
 
 
 def unused_rust():
@@ -190,16 +189,23 @@ def unused_rust():
             yield f'{crate["package_name"]} may not use {name}'
 
 
+def unused_js(directory):
+    cmd = [TOOLS / "node_modules/.bin/knip", "--include", "dependencies,devDependencies",
+           "--no-exit-code", "--reporter", "json"]
+    findings = json.loads(subprocess.check_output(cmd, cwd=directory, env=public_env()))
+    for item in findings["issues"]:
+        for dep in item["dependencies"] + item["devDependencies"]:
+            yield f'{directory} may not use {dep["name"]}'
+
+
+def inactive_plugins(directory):
+    plugins = subprocess.check_output(["node", TOOLS / "unused.mjs"], cwd=directory, env=public_env())
+    for plugin in json.loads(plugins):
+        yield f"{directory} enables no rules for ESLint plugin {plugin}"
+
+
 def unused():
     yield from unused_rust()
-    env = public_env()
     for directory in APPS:
-        cmd = [TOOLS / "node_modules/.bin/knip", "--include", "dependencies,devDependencies",
-               "--no-exit-code", "--reporter", "json"]
-        findings = json.loads(subprocess.check_output(cmd, cwd=directory, env=env))
-        for item in findings["issues"]:
-            for dep in item["dependencies"] + item["devDependencies"]:
-                yield f'{directory} may not use {dep["name"]}'
-        plugins = subprocess.check_output(["node", TOOLS / "unused.mjs"], cwd=directory, env=env)
-        for plugin in json.loads(plugins):
-            yield f"{directory} enables no rules for ESLint plugin {plugin}"
+        yield from unused_js(directory)
+        yield from inactive_plugins(directory)

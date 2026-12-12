@@ -51,7 +51,9 @@ elevated access only where needed (unselected jobs skip before allocating a runn
 - `security-events: write`: only the SARIF-uploading jobs — the three CodeQL jobs in `codeql.yml`
   (`contents: read`, `actions: read`, `security-events: write`) and `sonar-sarif.yml` `sync`
   (`contents: read`, `security-events: write`).
-- `issues: write`: only the scheduled reporting jobs — `dependency-health.yml` `report`
+- The `decision` job in `dependency-changes.yml` uses `issues: write` and `pull-requests: write`
+  to report findings with the built-in GitHub token. It has no checkout and runs no project code.
+- Other jobs with `issues: write` include `dependency-health.yml` `report`
   (`issues: write` only), `rustsec-advisories.yml` `advisories`
   (`contents: read`, `issues: write`), `fuzz.yml` `report` (`contents: read`, `actions: read`,
   `issues: write`), `packages.yml` `report` (`issues: write` only), `activation-gates.yml`
@@ -174,18 +176,37 @@ a plain rebuild can reuse the cached upgrade.
 
 ## Dependency health
 
-The independent `dependency-health.yml` workflow reports candidates in its Actions summary.
-It runs alongside CI. Findings are advisory. An incomplete scan fails the job. Existing
-advisory, licence and updater checks retain their own gates.
+The standalone `dependency-changes.yml` workflow runs alongside normal CI. Existing
+security, licence and updater checks keep their own gates. The metadata job reads
+lockfiles and contacts registries and GitHub. A separate runner installs analysis
+tools and dependencies with npm lifecycle scripts disabled only for relevant changes.
 
-- **Pull requests within this repository** compare the merge checkout with its first parent.
-  Each lockfile shows the change in distinct package versions, additions, duplicate names,
-  and for npm, licence changes, production and development entries and the five largest
-  exclusive trees. Exclusive counts include the direct package itself and follow peer,
-  nested and optional entries. These are install graph counts, not bundle sizes.
-  Cargo-machete and Knip flag possible unused declarations. The ESLint check looks for
-  rule plugins with no enabled rules across tracked source files. Verify findings against
-  feature flags, tests, build scripts and config before removing anything.
+- **Same-repository pull requests** compare the merge checkout with its first parent.
+  The `Dependency Health` check waits for analysis. It updates one bot comment on
+  dependency changes or incomplete scans and links to the full Actions summary.
+  Unrelated changes skip the usage scan and still get a result.
+- **Block** new direct dependencies from archived GitHub repositories, deprecated
+  npm versions and deprecated Go modules. Report upgrades of existing direct names
+  separately. Compare both revisions with cargo-machete, Knip and ESLint. Only new
+  unused candidates with no tracked reference, or plugins newly left with no enabled
+  rules across the tracked files, block. Verify static results against build scripts,
+  feature flags, tests and configuration.
+- **Warn** on ten or more net new versions per lockfile, new duplicate names, yanked
+  crates, pin mismatches, uncertain usage and weak maintenance or adoption signals.
+  Fewer than 100 repository stars is a prompt for review. The report shows npm licence
+  changes, production and development counts and the five largest exclusive trees.
+  Exclusive counts include the direct package, peers and optional entries. They measure
+  the install graph rather than bundled size.
+- **On main**, compare the whole push with its previous tip. New warnings or blockers
+  open or add a comment to the bot-owned *Dependency health findings on main* issue,
+  following the package reporting workflow. This has no effect on the normal CI job.
+- **Incomplete analysis** on either event warns and opens or comments on *Dependency
+  analysis incomplete* with the available findings. A failed probe alone allows the
+  PR to proceed. Confirmed blockers still apply. Only first attempts publish issues.
+  If GitHub cannot publish, consult the run summary and logs.
+
+The separate `dependency-health.yml` workflow checks the whole inventory on a schedule.
+
 - **Daily** checks compare Node security and version releases on the pinned major, Rust,
   Go, Zig and pinned CI tools against published versions. The latest completed Dependabot
   group run per ecosystem must have succeeded within eight days. This allows a day for
@@ -238,6 +259,10 @@ administrator should verify these under **Settings → Security → Advanced Sec
    doesn't analyze PRs: it detects problems after merging, on `main` and weekly, and its alerts are
    reported separately. Don't add a code-scanning merge-protection rule for CodeQL: PRs have no
    CodeQL results for it to check. Restore PR analysis first if merges must wait on CodeQL alerts.
+4. Once `dependency-changes.yml` is on `main` and the check has run, add the GitHub Actions
+   check `Dependency Health` to the `main` ruleset alongside `CI`, `CodeRabbit` and
+   `SonarCloud Code Analysis`. Require only the final dependency check. The component
+   jobs can skip. Requiring the check before rollout can stall PRs without the workflow.
 
 These features are available for this public GitHub repository. A move to a private repository
 may require GitHub Code Security for code scanning and dependency review.

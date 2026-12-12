@@ -1,9 +1,21 @@
 # Dependency health checks (#657)
 
-The workflow adds one parallel read-only job per same-repository PR run. It adds no
-steps to the application builds or required CI job. Queueing and contention for shared
-runners can still affect elapsed time. This PR also changes the shared tool installer,
-so existing path filters select extra checks for this particular change.
+The standalone check runs alongside normal CI and adds no steps to application
+builds or the CI job. Once required it can extend merge time if it finishes last.
+Each PR and main push runs metadata and reporting jobs. Changes to Rust, the
+JavaScript applications or the analysis tools can also run a usage job comparing
+both revisions. Runner queues and contention can affect elapsed time.
+
+Locally, checking the new Knip dependency and lockfile took about 1 s. Comparing
+both revisions across Rust and both npm applications took about 10 s including
+warm-cache application installs. These figures exclude runner provisioning,
+checkout and analysis tool setup.
+
+## Earlier reporting-only workflow
+
+The initial single-job PR report took 17–28 s across seven hosted runs (median
+24 s). These measurements predate the separate decision job and base installs.
+The shared tool installer change also selected extra existing CI jobs on this PR.
 
 On [the first hosted run](https://github.com/flow-drifter/t78022e17/actions/runs/48938627203/job/150517931173)
 at `53de8192`, the job took 28.1 s from the first runner log to cleanup, excluding
@@ -20,12 +32,14 @@ cargo-machete 0.10.1, one run per cache state, rounded to tenths of a second.
 | Inventory, unused and version checks | 2.3 s | 2.3 s |
 | Total before runner setup | 6.1 s | 5.2 s |
 
+## Scheduled work
+
 The daily remote scan took about 5 s. The weekly scan took about 141 s plus npm
 installs, mostly registry and repository requests. Crate lookups are paced at one
 per second. At seven daily runs and one weekly run this is about three minutes of
 local work per week outside PRs. The weekly workflow now runs the local inventory
 and authenticated lookups on two parallel runners, adding one runner setup per
-week. The PR and daily runs each use one scan job. Actual Actions time also includes provisioning,
+week. Daily runs use one scan job. Actual Actions time also includes provisioning,
 checkout, tool downloads, caching, network variability and a separate issue job
 when scheduled findings or failures need reporting. These measurements exclude
 those costs and are not billable-minute estimates.

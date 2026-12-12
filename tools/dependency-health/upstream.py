@@ -12,13 +12,16 @@ import urllib.parse
 from report import GO, NODE_ROOTS, NPM_LOCK, files, go_requirements, npm_roots, public_env, read_json, toml
 
 
-def fetch(url):
-    data = subprocess.check_output(
+def download(url):
+    return subprocess.check_output(
         ["curl", "-fsSL", "--compressed", "--retry", "2", "--max-time", "30",
          "-A", "Picket-dependency-health/1.0", url],
         env=public_env(),
     )
-    return json.loads(data)
+
+
+def fetch(url):
+    return json.loads(download(url))
 
 
 def github(path):
@@ -112,7 +115,7 @@ def npm_packages(repos):
             yield f"npm {name} {locked}, latest {latest[name]}"
 
 
-def rust_versions(packages):
+def rust_declarations(packages):
     # A local package's lock entry identifies the actual selected version even with duplicates.
     versions = {p["name"]: p["version"] for p in packages if "source" in p}
     for pkg in packages:
@@ -121,14 +124,14 @@ def rust_versions(packages):
         for dep in pkg.get("dependencies", []):
             name, _, pinned = dep.partition(" ")
             if name in versions:
-                yield name, pinned or versions[name]
+                yield pkg["name"], name, pinned or versions[name]
 
 
 def rust_packages(repos):
     direct = set()
     for path in files():
         if path.endswith("Cargo.lock"):
-            direct.update(rust_versions(toml(path)["package"]))
+            direct.update((name, version) for _, name, version in rust_declarations(toml(path)["package"]))
     crates = {}
     for name, locked in sorted(direct):
         if name not in crates:
@@ -140,16 +143,23 @@ def rust_packages(repos):
             yield f'Cargo {name} {locked}, latest {crate["max_stable_version"]}'
 
 
+def go_repository(name):
+    if name.startswith("github.com/"):
+        return name
+    if name.startswith("golang.org/x/"):
+        return "github.com/golang/" + name.split("/")[-1]
+    return None
+
+
+def go_proxy(name):
+    path = re.sub("[A-Z]", lambda m: "!" + m[0].lower(), name)
+    return f"https://proxy.golang.org/{path}"
+
+
 def go_packages(repos):
     for name, pin in go_requirements(GO.read_text()):
-        if name.startswith("github.com/"):
-            repos[name] = name
-        elif name.startswith("golang.org/x/"):
-            repos[name] = "github.com/golang/" + name.split("/")[-1]
-        else:
-            repos[name] = None
-        path = re.sub("[A-Z]", lambda m: "!" + m[0].lower(), name)
-        latest = fetch(f"https://proxy.golang.org/{path}/@latest")["Version"]
+        repos[name] = go_repository(name)
+        latest = fetch(f"{go_proxy(name)}/@latest")["Version"]
         if pin != latest:
             yield f"Go {name} {pin}, latest {latest}"
 
@@ -159,8 +169,14 @@ NOTICE = re.compile(r"maintenance[ -]mode|(?:project|repo(?:sitory)?|package|lib
                     r"|will not receive (?:any )?(?:further )?updates|this (?:project|repository) is deprecated", re.I)
 
 
-def project_status(repo):
-    info = github("repos/" + repo)
+def github_repo(url):
+    match = re.search(r"(?:^|[/@])github\.com[/:]([\w.-]+/[\w.-]+)", url or "")
+    return match[1].removesuffix(".git") if match else None
+
+
+def project_status(repo, info=None):
+    if info is None:
+        info = github("repos/" + repo)
     if info["archived"]:
         return f"Archived: {repo}"
     readme = subprocess.run(["gh", "api", f"repos/{repo}/readme", "-H", "Accept: application/vnd.github.raw+json"],
@@ -182,9 +198,9 @@ def weekly():
     yield from go_packages(repos)
     projects = set()
     for name, url in repos.items():
-        match = re.search(r"github\.com[/:]([\w.-]+/[\w.-]+)", url or "")
-        if match:
-            projects.add(match[1].removesuffix(".git"))
+        repo = github_repo(url)
+        if repo:
+            projects.add(repo)
         else:
             yield f"Check upstream manually (no GitHub mapping): {name}"
     with ThreadPoolExecutor(max_workers=3) as pool:
