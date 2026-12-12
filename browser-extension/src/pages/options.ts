@@ -250,10 +250,13 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
       return;
     }
     savedEdge ??= s.value.edgeUrl;
+    // Both Updates rows start hidden, and a save shows one: only a save leaves them set.
+    if (updateRow.hidden && updateNone.hidden) {
+      showUpdateLink(s.value.coreUrl);
+    }
     if (ui.acted) {
       return;
     }
-    showUpdateLink(s.value.coreUrl);
     edgeInput.value = s.value.edgeUrl ?? '';
     coreInput.value = s.value.coreUrl ?? '';
     detection.checked = s.value.detection;

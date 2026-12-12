@@ -49,6 +49,18 @@ describe('setup', () => {
     expect($<HTMLAnchorElement>('update-link').hasAttribute('href')).toBe(false);
   });
 
+  it('links the updates though detection was changed before the stored settings loaded', async () => {
+    background({ getState: () => state() });
+    startOptions(env());
+    $<HTMLInputElement>('detection').checked = true;
+    $('detection').dispatchEvent(new Event('change'));
+    await vi.waitFor(() => {
+      expect($('update-link-row').hidden).toBe(false);
+    });
+    expect($<HTMLAnchorElement>('update-link').href).toBe('https://core.home.arpa:8443/browser-extension');
+    expect($<HTMLInputElement>('edge-url').value).toBe('');
+  });
+
   it('links the updates for the core UI URL just saved, and unlinks them once it is cleared', async () => {
     let saved: string | null = 'https://core2.home.arpa/';
     const got = background({
