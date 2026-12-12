@@ -17,7 +17,8 @@ GO = Path("tools/urlfilter-oracle/go.mod")
 
 
 def public_env():
-    return {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    # Analysis tools need neither credentials nor the runner's command files.
+    return {k: v for k, v in os.environ.items() if k != "GH_TOKEN" and not k.startswith("GITHUB_")}
 
 
 def read_json(path):

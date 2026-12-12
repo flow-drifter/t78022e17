@@ -93,12 +93,12 @@ def direct(file, data):
         packages = tomllib.loads(data)["package"]
         return dict.fromkeys(upstream.rust_declarations(packages), "")
     if file.endswith("go.mod"):
-        return {(file, name, version): "" for name, version in report.go_requirements(data, direct_only=True)}
+        return {(file, name, version, ""): "" for name, version in report.go_requirements(data, direct_only=True)}
     packages = json.loads(data)["packages"]
     result = {}
     for alias in report.npm_roots(packages):
         entry = packages["node_modules/" + alias]
-        result[file, entry.get("name", alias), entry["version"]] = entry.get("license", "unknown")
+        result[file, entry.get("name", alias), entry["version"], ""] = entry.get("license", "unknown")
     return result
 
 
@@ -112,10 +112,10 @@ def compare_lock(result, file, data, previous):
     report.report_inventory(file, new, old, True)
     current = direct(file, data) if data else {}
     prior = direct(file, previous) if previous else {}
-    prior_names = {(owner, name) for owner, name, _ in prior}
+    prior_names = {(owner, name, source) for owner, name, _, source in prior}
     growth = len(new) - len(old)
     added = new.keys() - old.keys()
-    indirect = added - {(name, version) for _, name, version in current}
+    indirect = added - {(name, version) for _, name, version, _ in current}
     result.notes.add(f"{file}: {growth:+d} locked versions, {len(added)} additions ({len(indirect)} transitive)")
     if growth >= 10:
         result.warnings.add(f"{file}: dependency tree grew by {growth} versions")
@@ -123,14 +123,14 @@ def compare_lock(result, file, data, previous):
         result.warnings.add(f"{file}: multiple versions of {name}")
     kind = {report.CARGO_LOCK: "Cargo", "go.mod": "Go", report.NPM_LOCK: "npm"}[Path(file).name]
     for key in sorted(current.keys() - prior.keys()):
-        owner, name, version = key
-        if (owner, name) in prior_names:
+        owner, name, version, source = key
+        if (owner, name, source) in prior_names:
             result.notes.add(f"{owner}: updated {name} to {version}")
         else:
-            yield kind, name, version, current[key]
+            yield kind, name, version, current[key], source
 
 
-def registry(result, kind, name, version):
+def registry(result, kind, name, version, source):
     label = f"{kind} {name} {version}"
     if kind == "npm":
         _, package = upstream.npm_info((name, version))
@@ -142,6 +142,8 @@ def registry(result, kind, name, version):
         repo = package.get("repository")
         return repo.get("url") if isinstance(repo, dict) else repo
     if kind == "Cargo":
+        if source != upstream.CRATES_IO:
+            return upstream.cargo_repository(source)
         time.sleep(1)
         data = upstream.fetch(f"https://crates.io/api/v1/crates/{name}")
         crate = data["crate"]
@@ -166,12 +168,12 @@ def project(repo):
     return upstream.github("repos/" + repo)
 
 
-def inspect_dependency(result, kind, name, version, licence):
+def inspect_dependency(result, kind, name, version, licence, source=""):
     label = f"{kind} {name} {version}"
     if licence:
         result.notes.add(f"{label}: licence {licence}")
     with result.probe(label):
-        repo = upstream.github_repo(registry(result, kind, name, version))
+        repo = upstream.github_repo(registry(result, kind, name, version, source))
         if not repo:
             result.warnings.add(f"{label}: verify maintenance manually")
             return

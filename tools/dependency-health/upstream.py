@@ -115,25 +115,49 @@ def npm_packages(repos):
             yield f"npm {name} {locked}, latest {latest[name]}"
 
 
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def cargo_index(packages):
+    # Cargo adds version and then source only when needed to distinguish packages.
+    index = {}
+    for package in packages:
+        name, version = package["name"], package["version"]
+        source = package.get("source", "").partition("#")[0]
+        for ref in (name, f"{name} {version}", f"{name} {version} ({source})"):
+            # A local package never gets a source suffix, even alongside a fork.
+            if not source or ref not in index:
+                index[ref] = (name, version, source)
+    return index
+
+
 def rust_declarations(packages):
-    # A local package's lock entry identifies the actual selected version even with duplicates.
-    versions = {p["name"]: p["version"] for p in packages if "source" in p}
+    index = cargo_index(packages)
     for pkg in packages:
         if "source" in pkg:
             continue
         for dep in pkg.get("dependencies", []):
-            name, _, pinned = dep.partition(" ")
-            if name in versions:
-                yield pkg["name"], name, pinned or versions[name]
+            name, version, source = index[dep]
+            if source:
+                yield pkg["name"], name, version, source
+
+
+def cargo_repository(source):
+    # A custom registry URL describes the registry, not the package repository.
+    return source.removeprefix("git+") if source.startswith("git+") else None
 
 
 def rust_packages(repos):
     direct = set()
     for path in files():
         if path.endswith(CARGO_LOCK):
-            direct.update((name, version) for _, name, version in rust_declarations(toml(path)["package"]))
+            direct.update((name, version, source) for _, name, version, source in rust_declarations(toml(path)["package"]))
     crates = {}
-    for name, locked in sorted(direct):
+    for name, locked, source in sorted(direct):
+        if source != CRATES_IO:
+            url = cargo_repository(source)
+            repos[f"Cargo {name} {locked} ({github_repo(url) or 'non-default source'})"] = url
+            continue
         if name not in crates:
             time.sleep(1)  # crates.io API policy, one request per second
             crates[name] = fetch(f"https://crates.io/api/v1/crates/{name}")["crate"]

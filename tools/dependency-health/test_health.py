@@ -37,14 +37,14 @@ class HealthTests(unittest.TestCase):
             report.report_inventory(report.NPM_LOCK, new, old, True)
         self.assertIn("Licence change: first 1 MIT -> Apache-2.0", output.getvalue())
 
-    @patch.dict(os.environ, GH_TOKEN="placeholder", GITHUB_TOKEN="placeholder")
+    @patch.dict(os.environ, GH_TOKEN="placeholder", GITHUB_TOKEN="placeholder", GITHUB_OUTPUT="steps")
     @patch("report.subprocess.check_output", side_effect=[b'{"issues":[]}', b'[]'] * 2)
     @patch("report.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "{}", ""))
     def test_clean_machete_continues_to_js_without_credentials(self, run, output):
         self.assertEqual(list(report.unused()), [])
         self.assertEqual(output.call_count, 4)
         for call in [run.call_args, *output.call_args_list]:
-            self.assertTrue({"GH_TOKEN", "GITHUB_TOKEN"}.isdisjoint(call.kwargs["env"]))
+            self.assertTrue({"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_OUTPUT"}.isdisjoint(call.kwargs["env"]))
 
     @patch("report.subprocess.run")
     def test_machete_skipped_manifest_or_processing_failure(self, run):

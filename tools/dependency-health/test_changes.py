@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import changes
 import report
+import upstream
 
 
 def npm_lock(direct, transitive=()):
@@ -52,7 +53,7 @@ class ChangeTests(unittest.TestCase):
         previous = npm_lock(["existing"], ["promoted"])
         data = npm_lock(["existing", "promoted"], [f"child{i}" for i in range(11)])
         additions = list(changes.compare_lock(self.result, report.NPM_LOCK, data, previous))
-        self.assertEqual(additions, [("npm", "promoted", "1", "MIT")])
+        self.assertEqual(additions, [("npm", "promoted", "1", "MIT", "")])
         self.assertTrue(any("grew" in w for w in self.result.warnings))
         self.assertFalse(self.result.blocks)
 
@@ -65,21 +66,61 @@ dependencies = ["shared 1"]
 [[package]]
 name = "shared"
 version = "1"
-source = "registry"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 [[package]]
 name = "shared"
 version = "2"
-source = "registry"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 """
-        self.assertEqual(changes.direct("Cargo.lock", data), {("local", "shared", "1"): ""})
+        self.assertEqual(changes.direct("Cargo.lock", data), {("local", "shared", "1", upstream.CRATES_IO): ""})
         list(changes.compare_lock(self.result, "Cargo.lock", data, None))
         self.assertTrue(any("multiple versions" in w for w in self.result.warnings))
+        self.assertFalse(self.result.blocks)
+
+    @patch("changes.project", return_value={"archived": True})
+    @patch("upstream.fetch")
+    def test_switch_to_git_fork_checks_selected_upstream_even_with_bare_name(self, fetch, project):
+        lock = """
+[[package]]
+name = "local"
+version = "1"
+dependencies = ["shared"]
+[[package]]
+name = "shared"
+version = "1"
+source = "{}"
+"""
+        old = lock.format(upstream.CRATES_IO)
+        fork = lock.format("git+https://github.com/org/fork.git#abc")
+        added, = changes.compare_lock(self.result, report.CARGO_LOCK, fork, old)
+        changes.inspect_dependency(self.result, *added)
+        fetch.assert_not_called()
+        project.assert_called_once_with("org/fork")
+        self.assertIn("Cargo shared 1: archived org/fork", self.result.blocks)
+
+    def test_cargo_source_qualifier_disambiguates_same_version(self):
+        fork = "git+https://github.com/org/fork?branch=main"
+        packages = [
+            {"name": "local", "version": "1", "dependencies": [f"shared 1 ({fork})"]},
+            {"name": "shared", "version": "1", "source": fork + "#abc"},
+            {"name": "shared", "version": "1", "source": upstream.CRATES_IO},
+        ]
+        self.assertEqual(list(upstream.rust_declarations(packages)), [("local", "shared", "1", fork)])
+        packages[0]["dependencies"] = ["shared 1"]
+        packages.insert(1, {"name": "shared", "version": "1"})
+        self.assertEqual(list(upstream.rust_declarations(packages)), [])
+
+    @patch("upstream.fetch")
+    def test_custom_registry_needs_manual_review(self, fetch):
+        changes.inspect_dependency(self.result, "Cargo", "lib", "1", "", "registry+https://github.com/org/index")
+        fetch.assert_not_called()
+        self.assertTrue(self.result.warnings)
         self.assertFalse(self.result.blocks)
 
     def test_go_skips_indirect_only_for_direct_review(self):
         data = "require (\n a.dev/one v1.2.3\n a.dev/two v1.2.4 // indirect\n)"
         self.assertEqual(len(report.inventory("go.mod", data)), 2)
-        self.assertEqual(changes.direct("go.mod", data), {("go.mod", "a.dev/one", "v1.2.3"): ""})
+        self.assertEqual(changes.direct("go.mod", data), {("go.mod", "a.dev/one", "v1.2.3", ""): ""})
 
     @patch("changes.project", return_value={"archived": True})
     @patch("upstream.npm_info", return_value=(None, {"repository": "git+https://github.com/org/app.git", "version": "1"}))
