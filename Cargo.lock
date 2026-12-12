@@ -2398,6 +2398,7 @@ dependencies = [
 name = "picket-core"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "anyhow",
  "arc-swap",
  "argon2",

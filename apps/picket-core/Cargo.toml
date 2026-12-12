@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-# The integration tests build as one binary: tests/main.rs declares a module per feature folder.
+# tests/main.rs collects the integration suite. Only the allocation tests need their own allocator.
 autotests = false
 
 [lints]
@@ -30,6 +30,10 @@ path = "src/main.rs"
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+[[test]]
+name = "alloc"
+path = "tests/alloc/main.rs"
 
 [dependencies]
 # the module contract (picket-download and picket-lookup re-export it), and the test server for
@@ -125,6 +129,7 @@ domain.workspace = true
 picket-wire.workspace = true
 
 [dev-dependencies]
+allocation-counter.workspace = true
 # Let integration tests force hash collisions across worker threads.
 picket-bundle = { workspace = true, features = ["testkit"] }
 aws-sigv4.workspace = true

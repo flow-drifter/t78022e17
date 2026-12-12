@@ -993,6 +993,40 @@ mod tests {
     }
 
     #[test]
+    fn the_scan_charges_for_rewrite_comparisons_even_when_nothing_cancels() {
+        // Two feeds, one key. Each exception compares against the surviving rewrites.
+        let r: Vec<_> = (1..=32)
+            .flat_map(|i| {
+                let prefix = if i > 16 { "@@" } else { "" };
+                rules(&[&format!("{prefix}||a.example^$dnsrewrite=10.1.0.{i}")])
+            })
+            .collect();
+        let feeds: Vec<_> = r.iter().map(Rule::is_exception).collect();
+        let scan = |work| {
+            cross_feed_cancellations_within(
+                &r,
+                &feeds,
+                ScanLimits {
+                    work,
+                    ..ScanLimits::default()
+                },
+            )
+        };
+        let limited = scan(128);
+        assert!(limited.capped && limited.work <= 128);
+        assert_eq!(limited.cancellers.len(), 16);
+        assert!(
+            limited
+                .cancellers
+                .iter()
+                .all(|c| !c.proven && c.kind == CancelKind::RewriteException)
+        );
+
+        let full = scan(4096);
+        assert!(!full.capped && full.cancellers.is_empty());
+    }
+
+    #[test]
     fn cross_feed() {
         let r = rules(&[
             "||a.example^",

@@ -1,7 +1,5 @@
-//! picket-core's integration tests, as one test binary: one link instead of one per file. Each
-//! file under `tests/` is a module (`autotests = false` in Cargo.toml), grouped in a folder per
-//! feature, so a test's name starts with its feature (`feeds::runs::holds::...`); nextest still
-//! runs every test in its own process. Shared helpers are in `common/`.
+//! Core's integration tests share a binary and the helpers in `common/`. Only
+//! `alloc/main.rs` links separately to isolate its global allocator.
 
 #![allow(
     clippy::unwrap_used,
