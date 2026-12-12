@@ -4,7 +4,7 @@
 // the page shows its builds without anything built first. Once `npm run package` has run in
 // browser-extension/, the archives it left in browser-extension/dist replace them.
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, type Dirent } from "node:fs";
 import path from "node:path";
 import type { BrowserExtensionBuild } from "../src/api/types";
 
@@ -35,24 +35,33 @@ export function placeholderBuilds(): DemoBuild[] {
   return BROWSERS.map(({ browser, ext }) => build(browser, PLACEHOLDER_VERSION, `${PREFIX}${PLACEHOLDER_VERSION}-${browser}${ext}`, EMPTY_ZIP));
 }
 
+/** A packaged build's name as core accepts it (browser_extension.rs `parse_name`): its version and browser. */
+const NAME = /^picket-browser-extension-([A-Za-z0-9._+-]{1,64})-(brave\.zip|firefox\.xpi)$/;
+
 /**
- * The archives `npm run package` left in `dist`, newest version first per browser, each in place
- * of its browser's placeholder. Read on every call, so a new package shows without a restart.
+ * The archives `npm run package` left in `dist`, each browser's in place of its placeholder. Read
+ * on every call, so a new package shows without a restart. The package rebuilds `dist` from
+ * scratch, so it holds one version per browser; a file it removes while a request reads `dist` is
+ * skipped.
  */
 export function packagedBuilds(dist: string): DemoBuild[] {
-  let names: string[];
+  let entries: Dirent[] = [];
   try {
-    names = readdirSync(dist);
+    entries = readdirSync(dist, { withFileTypes: true });
   } catch {
-    names = [];
+    // No package yet.
   }
-  return BROWSERS.flatMap(({ browser, ext }) => {
-    const suffix = `-${browser}${ext}`;
-    const found = names
-      .filter((n) => n.startsWith(PREFIX) && n.endsWith(suffix) && n.length > PREFIX.length + suffix.length)
-      .map((n) => ({ file: n, version: n.slice(PREFIX.length, -suffix.length) }))
-      .sort((a, b) => b.version.localeCompare(a.version, "en", { numeric: true }));
-    if (found.length === 0) return placeholderBuilds().filter((b) => b.view.browser === browser);
-    return found.map(({ file, version }) => build(browser, version, file, readFileSync(path.join(dist, file))));
+  const packaged = entries.flatMap((e) => {
+    const m = NAME.exec(e.name);
+    if (!e.isFile() || !m || m[1].includes("..")) return [];
+    try {
+      return [build(m[2].split(".")[0], m[1], e.name, readFileSync(path.join(dist, e.name)))];
+    } catch {
+      return [];
+    }
+  });
+  return BROWSERS.flatMap(({ browser }) => {
+    const own = packaged.filter((b) => b.view.browser === browser);
+    return own.length > 0 ? own : placeholderBuilds().filter((b) => b.view.browser === browser);
   });
 }

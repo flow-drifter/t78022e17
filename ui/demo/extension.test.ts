@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -38,25 +38,27 @@ describe("the demo's browser extension builds", () => {
     });
   });
 
-  it("serves the packaged archives in place of the placeholders, newest version first", () => {
+  it("serves the packaged archives in place of the placeholders, and only files named as core accepts them", () => {
     const d = dist({
-      "picket-browser-extension-0.9.0-brave.zip": "old brave",
-      "picket-browser-extension-0.10.0-brave.zip": "new brave",
-      "picket-browser-extension-0.10.0-brave.zip.sha256": "not an archive",
-      "picket-browser-extension--brave.zip": "no version",
+      "picket-browser-extension-0.2.0-brave.zip": "brave build",
+      "picket-browser-extension-0.2.0-brave.zip.sha256": "not an archive",
+      "picket-browser-extension-0.2.0 copy-firefox.xpi": "not a version core accepts",
+      "picket-browser-extension-0..2-firefox.xpi": "not a path the page links",
     });
+    // A directory named like a build isn't one.
+    mkdirSync(path.join(d, "picket-browser-extension-0.2.0-firefox.xpi"));
     const builds = packagedBuilds(d);
-    expect(builds.map((b) => b.view.file)).toEqual([
-      "picket-browser-extension-0.10.0-brave.zip",
-      "picket-browser-extension-0.9.0-brave.zip",
-      // Firefox wasn't packaged: its placeholder stays.
-      "picket-browser-extension-0.1.0-demo-firefox.xpi",
-    ]);
-    expect(builds[0].view).toMatchObject({ browser: "brave", version: "0.10.0", size: 9, sha256: sha(Buffer.from("new brave")) });
-    expect(builds[0].body.toString()).toBe("new brave");
+    expect(builds.map((b) => b.view.file)).toEqual(["picket-browser-extension-0.2.0-brave.zip", "picket-browser-extension-0.1.0-demo-firefox.xpi"]);
+    expect(builds[0].view).toMatchObject({ browser: "brave", version: "0.2.0", size: 11, sha256: sha(Buffer.from("brave build")) });
+    expect(builds[0].body.toString()).toBe("brave build");
   });
 
-  it("falls back to the placeholders without a dist directory", () => {
-    expect(packagedBuilds(path.join(tmpdir(), "no-such-demo-dist")).map((b) => b.view.version)).toEqual(["0.1.0-demo", "0.1.0-demo"]);
+  it("shows a new package without a restart, and the placeholders without one", () => {
+    const d = dist({});
+    const dir = path.join(d, "dist");
+    expect(packagedBuilds(dir).map((b) => b.view.version)).toEqual(["0.1.0-demo", "0.1.0-demo"]);
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, "picket-browser-extension-0.2.0-firefox.xpi"), "firefox build");
+    expect(packagedBuilds(dir).map((b) => b.view.file)).toEqual(["picket-browser-extension-0.1.0-demo-brave.zip", "picket-browser-extension-0.2.0-firefox.xpi"]);
   });
 });
