@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
-import { loadSettings, originPattern, parseCoreUrl, parseEdgeUrl, saveSettings } from '../src/shared/settings';
+import { coreExtensionPage, loadSettings, originPattern, parseCoreUrl, parseEdgeUrl, saveSettings } from '../src/shared/settings';
 import fake, { resetFakeBrowser } from './fake-browser';
 
 beforeEach(resetFakeBrowser);
@@ -38,6 +38,13 @@ describe('parseCoreUrl', () => {
     expect(parseCoreUrl('http://core.home.arpa:8080/ui#x')).toEqual({ ok: true, url: 'http://core.home.arpa:8080/ui' });
     expect(parseCoreUrl('javascript:alert(1)').ok).toBe(false);
     expect(parseCoreUrl('https://a:b@core').ok).toBe(false);
+  });
+});
+
+describe('coreExtensionPage', () => {
+  it("is the Browser extension page on core UI's origin", () => {
+    expect(coreExtensionPage('https://core.home.arpa:8443/')).toBe('https://core.home.arpa:8443/browser-extension');
+    expect(coreExtensionPage('http://core.home.arpa:8080/ui?x=1')).toBe('http://core.home.arpa:8080/browser-extension');
   });
 });
 

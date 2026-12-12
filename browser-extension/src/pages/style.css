@@ -178,6 +178,11 @@ button:disabled {
   cursor: default;
 }
 
+a {
+  color: var(--accent);
+}
+
+a:focus-visible,
 button:focus-visible,
 input:focus-visible,
 select:focus-visible {

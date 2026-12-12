@@ -11,6 +11,7 @@ import browser from 'webextension-polyfill';
 import { describeError, DURATIONS, OUTCOME_UNKNOWN, type ApiError } from '../shared/api';
 import { send, type AllowList, type NewAllow, type State, type TabBlock } from '../shared/messages';
 import { DETECTION_ON_AFTER_RESTART } from '../shared/permissions';
+import { coreExtensionPage } from '../shared/settings';
 import { byId, clockTime, h, setText, span } from './dom';
 
 export interface PopupEnv {
@@ -67,6 +68,7 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
   const allowsList = byId('allows', HTMLElement);
   const allowsStatus = byId('allows-status', HTMLElement);
   const coreButton = byId('core', HTMLButtonElement);
+  const updateButton = byId('update', HTMLButtonElement);
 
   const openOptions = (): void => {
     void env.openOptions().then(() => {
@@ -87,6 +89,10 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
     coreButton.hidden = false;
     coreButton.addEventListener('click', () => {
       void env.openTab(coreUrl);
+    });
+    updateButton.hidden = false;
+    updateButton.addEventListener('click', () => {
+      void env.openTab(coreExtensionPage(coreUrl));
     });
   }
   if (state?.edgeUrl === null || state === null) {
