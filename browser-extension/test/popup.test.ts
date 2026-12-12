@@ -67,6 +67,7 @@ describe('the popup', () => {
     background({ getState: () => state(), listAllows: () => list([]), tabBlocks: () => ({ ok: true, value: [] }) });
     const e = env();
     await startPopup(e);
+    expect($('update').hidden).toBe(false);
     button('Update extension').click();
     expect(e.openTab).toHaveBeenCalledWith('https://core.home.arpa:8443/browser-extension');
   });

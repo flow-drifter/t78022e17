@@ -49,6 +49,37 @@ describe('setup', () => {
     expect($<HTMLAnchorElement>('update-link').hasAttribute('href')).toBe(false);
   });
 
+  it('links the updates for the core UI URL just saved, and unlinks them once it is cleared', async () => {
+    let saved: string | null = 'https://core2.home.arpa/';
+    const got = background({
+      getState: () => state({ coreUrl: null }),
+      saveSettings: () => state({ coreUrl: saved }),
+      testEdge: () => ({ ok: true, value: { allows: [], skewMs: 0 } }),
+    });
+    startOptions(env());
+    await vi.waitFor(() => {
+      expect($('update-none').hidden).toBe(false);
+    });
+    $<HTMLInputElement>('core-url').value = 'core2.home.arpa';
+    submit();
+    await vi.waitFor(() => {
+      expect($('update-link-row').hidden).toBe(false);
+    });
+    expect($('update-none').hidden).toBe(true);
+    expect($<HTMLAnchorElement>('update-link').href).toBe('https://core2.home.arpa/browser-extension');
+    await vi.waitFor(() => {
+      expect(got.map((r) => r.type)).toContain('testEdge');
+    });
+    saved = null;
+    $<HTMLInputElement>('core-url').value = '';
+    submit();
+    await vi.waitFor(() => {
+      expect($('update-link-row').hidden).toBe(true);
+    });
+    expect($('update-none').hidden).toBe(false);
+    expect($<HTMLAnchorElement>('update-link').hasAttribute('href')).toBe(false);
+  });
+
   it("requests the edge origin's permission within the user's action, saves, then tests GET /v1/temporary-allows", async () => {
     const got = background({
       getState: () => state({ edgeUrl: null, coreUrl: null, edgeAccess: false }),
