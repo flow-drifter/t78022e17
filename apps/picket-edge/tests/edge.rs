@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::support::{MockCore, wait_until, write_edge_json};
+use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
 use picket_api::edge_config::RevokedAllows;
 use picket_api::logs::Decision;
 use picket_api::time::Timestamp;
@@ -21,30 +21,6 @@ use picket_edge::hooks::{Activation, ActivationTarget, Activator, Component, Req
 use picket_edge::service::{self, Options, Running, Tuning};
 
 const T: Duration = Duration::from_secs(10);
-
-struct Dirs {
-    _tmp: tempfile::TempDir,
-    // Sockets need a short path: see `picket_api::socket_test_base`.
-    _run: tempfile::TempDir,
-    config: PathBuf,
-    data: PathBuf,
-    run: PathBuf,
-    result: PathBuf,
-}
-
-fn dirs() -> Dirs {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    let run = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
-    Dirs {
-        config: root.join("dev/edge.json"),
-        data: root.join("dev/edge"),
-        run: run.path().join("run"),
-        result: root.join("bin/update-result.json"),
-        _tmp: tmp,
-        _run: run,
-    }
-}
 
 fn tuning(d: &Dirs) -> Tuning {
     let mut t = Tuning {

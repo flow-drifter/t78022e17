@@ -14,35 +14,13 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::dnsh::*;
-use crate::support::{MockCore, wait_until, write_edge_json};
+use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
 use picket_api::helper::{EnsureRequest, EnsureResponse, SetEntry, kind};
 use picket_edge::firewall::shadow::{FwKey, SetId};
 use picket_edge::service::{self, Options, Running, Tuning};
 
 const T: Duration = Duration::from_secs(30);
 const WAN: &str = "UBIOS_LAN_WAN_USER";
-
-struct Dirs {
-    _tmp: tempfile::TempDir,
-    // Sockets need a short path: see `picket_api::socket_test_base`.
-    _run: tempfile::TempDir,
-    config: PathBuf,
-    data: PathBuf,
-    run: PathBuf,
-}
-
-fn dirs() -> Dirs {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    let run = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
-    Dirs {
-        config: root.join("dev/edge.json"),
-        data: root.join("dev/edge"),
-        run: run.path().join("run"),
-        _tmp: tmp,
-        _run: run,
-    }
-}
 
 fn tuning(d: &Dirs, socket: PathBuf) -> Tuning {
     let mut t = Tuning {
