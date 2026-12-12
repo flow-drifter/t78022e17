@@ -210,6 +210,33 @@
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
+  /* Everything clickable shows the pointer, whichever component draws it: Tailwind v4's preflight
+     no longer gives buttons one, so only links had it. scripts/layout.test.mjs checks every page. */
+  :where(
+      button,
+      summary,
+      select,
+      input:is([type="checkbox"], [type="radio"], [type="file"], [type="button"], [type="submit"], [type="reset"]),
+      [role="button"],
+      [role="tab"],
+      [role="radio"],
+      [role="checkbox"],
+      [role="switch"],
+      [role="option"],
+      [role="menuitem"],
+      [role="menuitemcheckbox"],
+      [role="menuitemradio"]
+    ):not(:disabled, [aria-disabled="true"], [data-disabled]),
+  input[type="file"]:enabled::file-selector-button,
+  /* Labels that toggle a checkbox, radio or switch: around it, right after it, or in the header of
+     a field (components/patterns/field.tsx, components/schema-form/schema-form.tsx). Other layouts
+     set cursor-pointer on the label. */
+  :where(label):has(:is(input:is([type="checkbox"], [type="radio"]), [role="checkbox"], [role="radio"], [role="switch"]):not(:disabled)),
+  :where(:is(input:is([type="checkbox"], [type="radio"]), [role="checkbox"], [role="radio"], [role="switch"]):not(:disabled)) ~ label,
+  :where([data-slot="field"]):has(> div > :is(input:is([type="checkbox"], [type="radio"]), [role="checkbox"], [role="radio"], [role="switch"]):not(:disabled), > div > * > :is(input:is([type="checkbox"], [type="radio"]), [role="checkbox"], [role="radio"], [role="switch"]):not(:disabled)) > div:first-child label,
+  :where([data-field]):has(> :is(input:is([type="checkbox"], [type="radio"]), [role="checkbox"], [role="radio"], [role="switch"]):not(:disabled), > * > :is(input:is([type="checkbox"], [type="radio"]), [role="checkbox"], [role="radio"], [role="switch"]):not(:disabled)) > div label {
+    cursor: pointer;
+  }
   @media (prefers-reduced-motion: reduce) {
     *,
     *::before,
