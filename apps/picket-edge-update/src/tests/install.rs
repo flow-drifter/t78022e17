@@ -1,10 +1,10 @@
 //! `picket-edge-update install` (edge-unifi.md §2, §1; edge.md §14 Lock).
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use super::{mode, mutating};
-use crate::accounts::SYSUSERS_CONF;
+use crate::accounts::{PICKET_GID, PICKET_UID, SYSUSERS_CONF};
 use crate::platform::Platform;
 use crate::system::System;
 use crate::testing::World;
@@ -638,6 +638,99 @@ fn a_data_dir_through_a_link_to_a_non_utf8_name_is_refused() {
         "nothing created"
     );
     assert!(std::fs::symlink_metadata(w.real("/data/picket/bin/current")).is_err());
+}
+
+/// An install cut short after creating `data_dir` and before giving it its owner and mode
+/// leaves it unfinished (root, 1700), and the re-run finishes it rather than keeping it (#625).
+#[test]
+fn a_data_dir_left_unfinished_is_finished_by_the_rerun() {
+    let w = World::new(Platform::Unifi);
+    let data = "/data/picket/var";
+    w.sys.st.borrow_mut().fail_chown.insert(data.into());
+    w.install("1.4.0", false).unwrap_err();
+    assert_eq!(mode(&w.real(data)), 0o1700);
+    assert_eq!(w.sys.owner_of(data), (0, 0));
+    w.sys.st.borrow_mut().fail_chown.clear();
+    w.install("1.4.0", false).unwrap();
+    assert_eq!(mode(&w.real(data)), 0o750);
+    assert_eq!(w.sys.owner_of(data), (PICKET_UID, PICKET_GID));
+
+    // Cut short after the chown, before the mode: picket's, still 1700.
+    let w = World::new(Platform::Unifi);
+    std::fs::create_dir(w.real(data)).unwrap();
+    std::fs::set_permissions(w.real(data), std::fs::Permissions::from_mode(0o1700)).unwrap();
+    w.sys.set_owner(data, PICKET_UID, PICKET_GID);
+    w.install("1.4.0", false).unwrap();
+    assert_eq!(mode(&w.real(data)), 0o750);
+}
+
+/// A finished directory the run didn't create keeps its mode, and neither a 1700 one someone
+/// else owns nor a 1700 one with something in it is taken for an unfinished one.
+#[test]
+fn an_existing_data_dir_keeps_its_mode_and_owner() {
+    use std::os::unix::ffi::OsStrExt;
+    let utf8: &[u8] = b"kept";
+    let not_utf8: &[u8] = b"kept\xff";
+    for (uid, m, file) in [
+        (0, 0o700, None),
+        (1000, 0o1700, None),
+        (0, 0o1700, Some(utf8)),
+        (0, 0o1700, Some(not_utf8)),
+    ] {
+        let w = World::new(Platform::Unifi);
+        let data = "/data/picket/var";
+        std::fs::create_dir(w.real(data)).unwrap();
+        if let Some(name) = file {
+            let name = std::ffi::OsStr::from_bytes(name);
+            std::fs::write(w.real(data).join(name), "").unwrap();
+        }
+        std::fs::set_permissions(w.real(data), std::fs::Permissions::from_mode(m)).unwrap();
+        w.sys.set_owner(data, uid, uid);
+        w.install("1.4.0", false).unwrap();
+        assert_eq!(mode(&w.real(data)), m, "{uid}");
+        assert_eq!(w.sys.owner_of(data), (uid, uid));
+    }
+
+    // The same for a parent on the way to a custom `data_dir`.
+    let w = World::new(Platform::Unifi);
+    std::fs::create_dir_all(w.real("/srv/private")).unwrap();
+    std::fs::write(
+        w.real("/srv/private").join(std::ffi::OsStr::from_bytes(not_utf8)),
+        "",
+    )
+    .unwrap();
+    std::fs::set_permissions(w.real("/srv/private"), std::fs::Permissions::from_mode(0o1700)).unwrap();
+    set_data_dir(&w, "/srv/private/new/picket");
+    w.install("1.4.0", false).unwrap();
+    assert_eq!(mode(&w.real("/srv/private")), 0o1700);
+}
+
+/// The same for a missing parent of a custom `data_dir` that the cut-short run created.
+#[test]
+fn a_data_dir_parent_left_unfinished_is_finished_by_the_rerun() {
+    let w = World::new(Platform::Unifi);
+    set_data_dir(&w, "/srv/new/deep/picket");
+    w.sys.st.borrow_mut().fail_chown.insert("/srv/new/deep".into());
+    w.install("1.4.0", false).unwrap_err();
+    assert_eq!(mode(&w.real("/srv/new/deep")), 0o1700);
+    w.sys.st.borrow_mut().fail_chown.clear();
+    w.install("1.4.0", false).unwrap();
+    for dir in ["/srv/new", "/srv/new/deep"] {
+        assert_eq!(mode(&w.real(dir)), 0o755, "{dir}");
+    }
+    assert_eq!(mode(&w.real("/srv/new/deep/picket")), 0o750);
+
+    // Under a setgid parent the new directory inherits the bit (3700); it is still finished.
+    let w = World::new(Platform::Unifi);
+    std::fs::create_dir_all(w.real("/srv")).unwrap();
+    std::fs::set_permissions(w.real("/srv"), std::fs::Permissions::from_mode(0o2755)).unwrap();
+    set_data_dir(&w, "/srv/new/picket");
+    w.sys.st.borrow_mut().fail_chown.insert("/srv/new".into());
+    w.install("1.4.0", false).unwrap_err();
+    assert_eq!(mode(&w.real("/srv/new")), 0o3700);
+    w.sys.st.borrow_mut().fail_chown.clear();
+    w.install("1.4.0", false).unwrap();
+    assert_eq!(mode(&w.real("/srv/new")), 0o755);
 }
 
 /// A re-run repairs `bin/current` when it points anywhere but `bin/<version>`, even at a
