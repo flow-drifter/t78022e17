@@ -602,3 +602,80 @@ test("the Queues demo opens a queue detail using the selected drop window", asyn
   await detail.waitFor({ state: "hidden" });
   await page.close();
 });
+
+// Sample through opening and dismissal. A shift that settles before the next
+// Playwright assertion is still visible, especially in the sticky header.
+async function stableBackground(page, action) {
+  const finish = await page.evaluateHandle(() => {
+    const sidebar = document.querySelector("aside");
+    const elements = [...document.querySelectorAll("aside, header.sticky, main, main form, [data-slot=save-bar]")];
+    const measure = () => [scrollY, sidebar.scrollTop, ...elements.flatMap(el => {
+      const { left, right, top } = el.getBoundingClientRect();
+      return [left, right, top];
+    })];
+    const start = measure();
+    let worst = 0;
+    let frame;
+    function sample() {
+      measure().forEach((value, i) => { worst = Math.max(worst, Math.abs(value - start[i])); });
+      frame = requestAnimationFrame(sample);
+    }
+    sample();
+    return () => {
+      cancelAnimationFrame(frame);
+      return worst;
+    };
+  });
+  await action();
+  await page.waitForTimeout(500);
+  const shift = await finish.evaluate(stop => stop());
+  await finish.dispose();
+  assert.ok(shift <= 0.5, `Background moved by ${shift}px`);
+}
+
+async function toggleOverlay(page, trigger, popup, inside) {
+  await stableBackground(page, async () => {
+    await trigger.click();
+    await popup.waitFor();
+    await page.waitForTimeout(500);
+    if (inside) await inside();
+    await page.keyboard.press("Escape");
+    await popup.waitFor({ state: "hidden" });
+  });
+}
+
+test("scrollbar changes and overlays preserve the background on long and short pages", async t => {
+  const classic = await chromium.launch({ ignoreDefaultArgs: ["--hide-scrollbars"] });
+  t.after(() => classic.close());
+  const page = await classic.newPage({ baseURL, viewport: { width: 1150, height: 626 } });
+  await open(page, "/new/lookup-provider");
+  const category = page.getByRole("combobox", { name: /^Category/ });
+  await category.evaluate(el => el.scrollIntoView({ block: "center" }));
+  await page.locator("aside").evaluate(el => { el.scrollTop = 100; });
+  assert.ok(await page.evaluate(() => scrollY > 0 && document.querySelector("aside").scrollTop > 0 &&
+    innerWidth > document.documentElement.clientWidth),
+    "exercise a scrolled page with a space-consuming scrollbar");
+
+  // Isolate the gutter from the compensation Radix normally applies.
+  await stableBackground(page, () => page.evaluate(() => { document.body.style.overflow = "hidden"; }));
+  await page.evaluate(() => { document.body.style.overflow = ""; });
+  await toggleOverlay(page, category, page.getByRole("listbox"));
+  await toggleOverlay(page, page.getByRole("button", { name: "Theme" }), page.getByRole("menu"));
+
+  await page.setViewportSize({ width: 1150, height: 1600 });
+  await open(page, "/new/client");
+  const profile = page.getByRole("combobox", { name: "Profile", exact: true });
+  await profile.waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight));
+  await toggleOverlay(page, profile, page.getByRole("listbox"));
+
+  await open(page, "/proxies");
+  const dialog = page.getByRole("dialog", { name: "New proxy" });
+  await toggleOverlay(page, page.getByRole("button", { name: "New proxy" }), dialog, () =>
+    toggleOverlay(page, dialog.getByRole("combobox", { name: "Protocol" }), page.getByRole("listbox")));
+
+  await page.setViewportSize({ width: 400, height: 800 });
+  await open(page, "/new/lookup-provider");
+  await category.waitFor();
+  await toggleOverlay(page, page.getByRole("button", { name: "Open navigation" }), page.getByRole("dialog"));
+});
