@@ -82,11 +82,11 @@ jobs:
           MODE: ${{ (inputs.mode == 'weekly' || github.event.schedule == '37 5 * * 2') && 'weekly' || 'daily' }}
         run: python3 tools/dependency-health/check.py "$MODE" >> "$GITHUB_STEP_SUMMARY"
 
-  # A scheduled run alone may publish. Keep write access away from project code and packages.
+  # A retry may reuse old scan outputs after a newer run updated the tracker.
   report:
     needs: [check, upstream]
     if: >-
-      github.event_name == 'schedule' && !cancelled() &&
+      github.event_name == 'schedule' && github.run_attempt == '1' && !cancelled() &&
       (failure() || needs.upstream.outputs.count != '0' ||
        (github.event.schedule == '37 5 * * 2' && needs.check.outputs.count != '0'))
     runs-on: ubuntu-slim

@@ -207,8 +207,10 @@ Keep the generated title so the next run can find the issue. If you close it dur
 publication, check the latest run and wait for publication to finish. Look for a
 replacement tracker before reopening. If two are open, keep the newer one, link the
 older issue, carry over unresolved warnings and triage notes, then close the older one.
-PRs and manual dispatches never write issues. Use a manual dispatch for a fresh scheduled
-report. Run `python3 -m unittest discover -s tools/dependency-health` for offline tests.
+Only the first attempt of a scheduled run can write issues. Retries, PRs and manual
+dispatches cannot overwrite a newer report. If publishing fails, use a manual dispatch
+for a fresh summary and flag urgent findings on the tracker. The next scheduled run
+can publish again. Run `python3 -m unittest discover -s tools/dependency-health` for offline tests.
 
 When introducing a dependency, explain the required behaviour, simpler alternatives,
 maintenance and adoption evidence, licence, features and cost in the PR. Identify any
