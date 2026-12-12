@@ -17,7 +17,7 @@ policy=${CHECK_UPDATER_DEPS_POLICY:-apps/picket-edge-update/deny.toml}
 
 if ! cargo deny --version >/dev/null 2>&1; then
     echo "check-updater-deps: cargo-deny is missing; install it with" >&2
-    echo "  cargo install cargo-deny --version 0.22.1 --locked" >&2
+    echo "  cargo install cargo-deny --version 0.22.3 --locked" >&2
     exit 1
 fi
 if [ ! -f "$policy" ]; then

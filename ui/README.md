@@ -7,7 +7,7 @@ embeds with rust-embed (debug builds read it from disk).
 
 ## Commands
 
-Use Node ≥ 26.13.1 (the exact version in the repository’s `.node-version` in CI).
+Use Node ≥ 26.15.0 (the exact version in the repository’s `.node-version` in CI).
 
 The `typescript-native` alias supplies the TypeScript 7 compiler used by the build and typecheck
 scripts. `typescript` stays on 5.9.3 for the compiler API required by ESLint and
