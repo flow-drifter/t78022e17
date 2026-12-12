@@ -26,6 +26,89 @@ after(async () => {
   await demo?.close();
 });
 
+async function checkFieldRows(surface, expected, width, state) {
+  const { groups, overflow } = await surface.evaluate(root => {
+    const siblings = new Map();
+    for (const field of root.querySelectorAll("[data-slot=field]")) {
+      const label = field.querySelector("label[for]");
+      const control = label?.control;
+      if (!control?.matches("input:not([type]), input[type=text], [role=combobox]") || !control.checkVisibility()) continue;
+      const parent = field.parentElement;
+      if (!siblings.has(parent)) siblings.set(parent, []);
+      siblings.get(parent).push({
+        name: label.textContent,
+        box: field.getBoundingClientRect().toJSON(),
+        label: label.getBoundingClientRect().top,
+        control: control.getBoundingClientRect().top,
+      });
+    }
+    const scroller = root.closest('[role="dialog"]') ?? document.documentElement;
+    return { groups: [...siblings.values()], overflow: scroller.scrollWidth - scroller.clientWidth };
+  });
+  const found = new Set();
+  if (width === 390) assert.ok(overflow <= 0, `${state} overflows by ${overflow}px`);
+  for (const fields of groups) {
+    for (let i = 1; i < fields.length; i++) {
+      const a = fields[i - 1], b = fields[i];
+      const pair = `${a.name} / ${b.name}`;
+      if (width === 390) {
+        assert.ok(a.box.bottom <= b.box.top, `${state} ${pair} must stack in order`);
+        assert.ok(a.box.left >= 0 && a.box.right <= width && b.box.left >= 0 && b.box.right <= width, `${state} ${pair} must fit`);
+      } else {
+        // Identify rows by the field boxes, independently of the alignment being tested.
+        if (a.box.right > b.box.left || a.box.bottom <= b.box.top || b.box.bottom <= a.box.top) continue;
+        for (const part of ["label", "control"]) {
+          const delta = b[part] - a[part];
+          assert.ok(Math.abs(delta) <= 1, `${state} ${pair} ${part} tops differ by ${delta}px`);
+        }
+      }
+      found.add(pair);
+    }
+  }
+  for (const [left, right] of expected) {
+    const pair = `${left} / ${right}`;
+    assert.ok(found.has(pair), `${state} missing ${pair}`);
+  }
+}
+
+test("side-by-side fields align their labels and controls and stack on phones", async t => {
+  const forms = [
+    { path: "/sqs-queues", button: "New queue", name: "New SQS queue", pairs: [["Name", "ID"]] },
+    { path: "/proxies", button: "New proxy", name: "New proxy", pairs: [["Name", "ID"], ["Protocol", "Proxy address"]] },
+    { path: "/new/upstream", name: "New upstream", pairs: [["IP address", "Port"]] },
+    { path: "/devices/emma-tablet", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
+  ];
+  for (const width of [1440, 640, 390]) {
+    const page = await browser.newPage({ baseURL, isMobile: width === 390, viewport: { width, height: 900 } });
+    t.after(() => page.close());
+    for (const { path, button, name, pairs } of forms) {
+      const description = `${name} at ${width}px`;
+      await t.test(description, async () => {
+        await open(page, path);
+        if (button) await page.getByRole("button", { name: button, exact: true }).click();
+        const surface = page.getByRole(button ? "dialog" : "form", { name, exact: true });
+        for (const label of pairs.flat()) await surface.getByLabel(label, { exact: true }).waitFor();
+        await surface.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+        const check = state => checkFieldRows(surface, pairs, width, `${description}, ${state}`);
+        await check("initial");
+        if (pairs.some(([a, b]) => a === "Name" && b === "ID")) {
+          const id = surface.getByLabel("ID", { exact: true });
+          await surface.getByLabel("Name", { exact: true }).fill("Lists");
+          assert.equal(await id.inputValue(), "lists");
+          await check("derived ID");
+          await id.fill("abc");
+          await check("custom ID");
+          await id.fill("bad id");
+          await surface.getByRole("alert").waitFor();
+          assert.ok(await id.evaluate(el => el.ariaDescribedByElements.length === 2 &&
+            el.ariaDescribedByElements.every(text => text.checkVisibility())), "ID help and error are visible and linked");
+          await check("invalid ID");
+        }
+      });
+    }
+  }
+});
+
 test("registered pages and their linked tabs share the desktop shell gutters and title typography", async t => {
   const page = await browser.newPage({ baseURL, viewport: { width: 1920, height: 1080 } });
   await open(page, "/queries");

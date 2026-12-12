@@ -29,6 +29,17 @@ npm run dev       # dev server; proxies /api, /lists, /lanca to PICKET_CORE_DEV_
 user with `picket-core init --data-dir <dir> --web-port 18443 --edge-port 17443` and
 `picket-core run --data-dir <dir>` (the first admin password is in `<dir>/initial-password`).
 
+### Checking side-by-side fields
+
+Use `FieldGrid` from `src/components/patterns/field.tsx` around adjacent fields to align their
+controls when help wraps or an error appears. Add a case to the `forms` table in the
+`side-by-side fields` test in `scripts/layout.test.mjs`. Give the demo path, accessible form
+or dialog name, button name for a dialog, and expected pairs of field labels in reading order.
+For conditional fields, open the relevant state before checking the row.
+
+Run `npm run test:layout`. Chromium checks label and control alignment within one CSS pixel
+at 640 and 1440 px, then checks stacking and horizontal overflow at 390 px.
+
 ## The API types
 
 `src/api/openapi.json` is core's OpenAPI document (`/api/ui/v1/openapi.json`) and

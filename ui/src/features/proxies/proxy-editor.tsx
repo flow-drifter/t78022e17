@@ -2,7 +2,7 @@ import * as React from "react";
 import { useEdges, useSaveEntity } from "@/api/queries";
 import { errorMessage } from "@/api/errors";
 import type { ProxyDef } from "@/api/types";
-import { Field } from "@/components/patterns/field";
+import { Field, FieldGrid } from "@/components/patterns/field";
 import { IdSelect } from "@/components/patterns/select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -115,12 +115,12 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
           <DialogDescription>Core verifies the destination certificate through the proxy.</DialogDescription>
         </DialogHeader>
         <form className="space-y-3" onSubmit={(e) => void submit(e).catch(() => {})}>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <FieldGrid>
             <Field label="Name" required>{(c) => <Input {...c} required autoComplete="off" maxLength={128} value={name} onChange={(e) => setName(e.target.value)} />}</Field>
             {saved
               ? <Field label="ID">{(control) => <Input {...control} className="font-mono" disabled value={saved.id} />}</Field>
               : <IdField label="ID" state={id} />}
-          </div>
+          </FieldGrid>
           <div className="grid gap-3 sm:grid-cols-[8rem_1fr]">
             <Field label="Protocol">{(c) => <IdSelect {...c} value={protocol}
               options={PROTOCOLS}
