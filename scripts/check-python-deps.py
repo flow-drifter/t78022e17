@@ -5,8 +5,9 @@ The scan reads Python lockfiles and requirements files. A package named only som
 never checked for advisories or malware reports, on a PR or daily. Reported in tracked files:
 - a `pyproject.toml` or `Pipfile` with no lockfile beside it;
 - a `setup.py`, a `setup.cfg`, or a text file in a `requirements/` directory;
-- an install command that names packages (`pip install foo`, `pipx run foo`, `uvx foo`, ...).
-  `pip install -r requirements.txt` passes: the scan reads that file;
+- an install command other than `uv sync`: `pip install`, `uv pip sync`, `pipx run`, `uvx`,
+  `uv run --with`, ... Even one that only reads a requirements file: its options can also name
+  packages, URLs and files that aren't in the repository;
 - a script with its own dependency block (`# /// script`).
 
 Skipped: Markdown, and comments other than `# /// script`.
@@ -35,9 +36,11 @@ HINT = "declare the package in a pyproject.toml, commit its uv.lock and install 
 
 # Quotes, commas and brackets become spaces, so `["pip", "install", "foo"]` reads as a command.
 PLAIN = str.maketrans("\"'`,[]()", " " * 8)
-PIP = re.compile(r"(?<![\w-])pip[\d.]*[ \t]+(?:-\S+[ \t]+)*install\b(?P<args>[^\n;&|#]*)")
-RUNNER = re.compile(r"(?<![\w-])(?:uvx[ \t]+\S|(?:pipx|uv[ \t]+tool)[ \t]+(?:install|inject|run)\b)")
-UV_RUN = re.compile(r"(?<![\w-])uv[ \t]+run\b(?P<args>[^\n;&|#]*)")
+INSTALLS = [
+    re.compile(r"(?<![\w-])pip[\d.]*[ \t]+(?:-\S+[ \t]+)*(?:install|sync)\b"),
+    re.compile(r"(?<![\w-])(?:uvx[ \t]+\S|(?:pipx|uv[ \t]+tool)[ \t]+(?:install|inject|run)\b)"),
+    re.compile(r"(?<![\w-])uv[ \t]+run\b[^\n;&|#]*[ \t](?:--with|-w)"),
+]
 INLINE = re.compile(r"^#[ \t]*///[ \t]*script\b", re.M)
 
 
@@ -54,38 +57,12 @@ def check_path(path: str, tracked: set[str]) -> str | None:
     return None
 
 
-def scanned(file: str) -> bool:
-    return fnmatchcase(PurePosixPath(file).name, "*requirements*.txt")
-
-
-def pip_reads_only_files(args: str) -> bool:
-    """Whether `pip install` names requirements files the scan reads, and no package."""
-    words, files = iter(args.replace("--requirement", "-r").split()), 0
-    for word in words:
-        if word.startswith("-r"):  # `-r FILE`, `-rFILE` or `-r=FILE`
-            if not scanned(word[2:].lstrip("=") or next(words, "")):
-                return False
-            files += 1
-        elif not word.startswith("-"):
-            return False
-    return files > 0
-
-
-def uv_run_adds_a_package(args: str) -> bool:
-    """Whether `uv run` has a `--with...` option other than a requirements file the scan reads."""
-    words = iter(args.replace("--with-requirements=", "--with-requirements ").split())
-    return any(
-        word.startswith("--with") and not (word == "--with-requirements" and scanned(next(words, "")))
-        for word in words
-    )
-
-
 def check_text(text: str) -> list[tuple[int, str]]:
-    plain = text.translate(PLAIN)
-    installs = list(RUNNER.finditer(plain))
-    installs += [m for m in PIP.finditer(plain) if not pip_reads_only_files(m["args"])]
-    installs += [m for m in UV_RUN.finditer(plain) if uv_run_adds_a_package(m["args"])]
-    found = [(m, "installs a package no lockfile lists") for m in installs if not in_comment(plain, m.start())]
+    # Join a command or argument list that continues on the next line. Every replacement keeps the
+    # length, so a match's position is the same in `text`.
+    plain = text.replace("\\\n", "  ").replace(",\n", "  ").translate(PLAIN)
+    installs = [m for pattern in INSTALLS for m in pattern.finditer(plain)]
+    found = [(m, "installs packages without a lockfile") for m in installs if not in_comment(text, m.start())]
     found += [(m, "declares dependencies inside a script") for m in INLINE.finditer(text)]
     return sorted((text.count("\n", 0, m.start()) + 1, what) for m, what in found)
 

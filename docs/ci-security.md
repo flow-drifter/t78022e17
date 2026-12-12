@@ -157,9 +157,10 @@ so it also reports optional dependencies that no build uses. It knows only repor
 cooldown above, `npm ci --ignore-scripts` and pinned versions cover the time before a report.
 
 Picket has no third-party Python dependencies. If it gains one, the scan must be able to read it:
-`scripts/check-python-deps.py` runs on every PR and fails on a package named only in an install
-command, an unlocked manifest or a script's own dependency block. Use a `pyproject.toml` with a
-committed `uv.lock`, installed with `uv sync --locked`, and add its directory to
+`scripts/check-python-deps.py` runs on every PR and fails on an install command other than `uv sync`
+(`pip install -r requirements.txt` included), a manifest with no lockfile beside it, or a script's
+own dependency block. Use a `pyproject.toml` with a committed `uv.lock`, installed with
+`uv sync --locked`, which also fails if the lockfile is out of date, and add its directory to
 `.github/dependabot.yml`.
 
 `scripts/check-image.sh` runs OSV-Scanner over both container images: core's in `ci.yml`'s container

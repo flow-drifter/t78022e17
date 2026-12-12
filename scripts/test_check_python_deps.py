@@ -13,8 +13,8 @@ spec.loader.exec_module(check)
 
 
 class Commands(unittest.TestCase):
-    def test_rejects_packages_named_in_a_command(self):
-        for line in [
+    def test_rejects_installs_without_a_lockfile(self):
+        for command in [
             "pip install foo",
             "pip3 install --upgrade foo==1.0",
             "RUN python3 -m pip install foo",
@@ -23,43 +23,38 @@ class Commands(unittest.TestCase):
             'RUN ["pip", "install", "foo"]',
             'subprocess.run([sys.executable, "-m", "pip", "install", "foo"])',
             "apt-get update && pip install foo",
-            "pip install foo -r requirements.txt",
-            "pip install -r requirements/dev.txt",
-            "pip install -r requirements.txt -r deps.txt",
-            "pip install -r requirements.txt -rdeps.txt",
-            "pip install -r requirements.txt --requirement=deps.txt",
-            "pip install .",
+            "pip install -r requirements.txt",
+            "pip install -r https://example.com/requirements.txt",
+            "pip install -r requirements.txt --editable=git+https://example.com/foo.git",
             "uv pip install foo",
+            "uv pip sync deps.txt",
             "uv tool install foo",
             "uv tool run foo",
             "uv run --with foo script.py",
             "uv run --with=foo script.py",
-            "uv run --with-editable foo script.py",
-            "uv run --with-requirements requirements/dev.txt script.py",
-            "uv run --with-requirements requirements.txt --with foo script.py",
+            "uv run --with-requirements requirements.txt script.py",
+            "uv run -w foo script.py",
+            "uv run \\\n    --with foo script.py",
+            "pip \\\n    install foo",
+            '[\n    "-m",\n    "pip",\n    "install",\n]',
             "uvx foo",
             "pipx run foo",
             "pipx install foo",
         ]:
-            with self.subTest(line):
-                self.assertEqual([n for n, _ in check.check_text(f"first\n  {line}\n")], [2])
+            with self.subTest(command):
+                self.assertEqual(len(check.check_text(command)), 1)
+
+    def test_names_the_line_the_command_starts_on(self):
+        self.assertEqual([n for n, _ in check.check_text("a,\nb \\\nc\npip install foo\n")], [4])
 
     def test_rejects_a_script_with_its_own_dependencies(self):
         self.assertEqual(len(check.check_text("#!/usr/bin/env python3\n# /// script\n# ///\n")), 1)
 
-    def test_accepts_files_the_scan_reads_and_other_text(self):
+    def test_accepts_locked_installs_and_other_text(self):
         for line in [
-            "pip install -r requirements.txt",
-            "pip install --require-hashes --no-deps -r tools/py/requirements-dev.txt && run",
-            "pip install -rrequirements.txt",
-            "pip install --requirement requirements.txt",
-            "pip install --requirement=dev-requirements.txt",
-            "pip install --require-hashes -r requirements.txt",
-            "pip install --index-url=https://example.com -r requirements.txt",
             "uv sync --locked",
             "uv run --locked script.py",
-            "uv run --with-requirements tools/py/requirements.txt script.py",
-            "uv run --with-requirements=requirements.txt script.py",
+            "uv run script.py && other --with foo",
             "# pip install foo",
             "pip --version",
             "cargo install foo",
