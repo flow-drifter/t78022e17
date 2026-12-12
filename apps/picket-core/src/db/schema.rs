@@ -102,9 +102,10 @@ pub struct Schema {
 /// providers subscribe to (#322); a provider keeps its last nudge (`last_nudge_at`,
 /// `last_nudge_message`), and `trigger_state_json` is gone.
 /// Version 35: `crosscheck_queue` and `crosscheck_seen` are keyed by check too (#273).
+/// Version 36: edge releases name the manifest and its three executable blobs.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 35,
+    version: 36,
     sql: CORE_SQL,
 };
 
@@ -1266,6 +1267,9 @@ CREATE TABLE edge_releases (
     version TEXT NOT NULL,
     arch TEXT NOT NULL,
     blob TEXT NOT NULL,
+    edge_blob TEXT NOT NULL,
+    helper_blob TEXT NOT NULL,
+    updater_blob TEXT NOT NULL,
     minisig TEXT NOT NULL,
     added_at TEXT NOT NULL,
     -- unoffered_at: when retention first found no config core may still serve offering the release

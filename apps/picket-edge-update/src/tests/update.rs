@@ -7,7 +7,7 @@ use super::{after, mode, mutating};
 use crate::api::{Outcome, stage};
 use crate::platform::Platform;
 use crate::system::System;
-use crate::testing::{Keys, Ready, TarEntry, World, release_entries};
+use crate::testing::{Ready, World};
 use crate::units::{ACCOUNTS, EDGE, HELPER, UPDATE_PATH, UPDATE_SERVICE};
 use crate::update::RunEnd;
 
@@ -47,7 +47,6 @@ fn assert_unchanged(w: &World, units_before: &BTreeMap<String, Option<String>>) 
     assert_eq!(w.version_dirs(), ["1.4.0"]);
     assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
     assert!(!w.snapshot_exists());
-    assert!(!w.exists("/data/picket/bin/.staging"));
     for (name, text) in units_before {
         assert_eq!(&w.unit_text(name), text, "{name}");
     }
@@ -81,10 +80,13 @@ fn success() {
     assert_eq!(w.version_dirs(), ["1.4.0", "1.5.0"]);
     let edge = w.real("/data/picket/bin/1.5.0/picket-edge");
     assert_eq!(std::fs::read_to_string(&edge).unwrap(), "#!picket-edge 1.5.0\n");
-    assert_eq!(mode(&edge), 0o755);
+    let published = edge.parent().unwrap();
+    assert_eq!(mode(published), 0o750);
+    for name in crate::release::BINARIES {
+        assert_eq!(mode(&published.join(name)), 0o750);
+    }
     assert!(!w.snapshot_exists());
     assert!(!w.pending_path().exists());
-    assert!(!w.exists("/data/picket/bin/.staging"));
     assert!(
         w.sys
             .calls()
@@ -103,7 +105,8 @@ fn success() {
     let releases: Vec<_> = std::fs::read_dir(w.real("/data/picket/var/releases"))
         .unwrap()
         .collect();
-    assert_eq!(releases.len(), 1, "only the edge's releases/1.5.0/ is left");
+    assert!(releases.is_empty());
+    assert!(!w.exists("/data/picket/bin/.incoming"));
 
     // The next update keeps only the current and previous versions.
     w.release("1.6.0", None);
@@ -179,7 +182,14 @@ fn superseded_unless_rollback() {
     assert_eq!(r.version, "1.5.0");
     assert_eq!(w.current().as_deref(), Some("1.6.0"));
     assert!(mutating(&w.sys.calls()).is_empty());
-    // Marked as a rollback, the older release installs.
+    w.pending("1.5.0", Some("wrong-source"), true);
+    let mut pending: crate::api::Pending =
+        serde_json::from_slice(&std::fs::read(w.pending_path()).unwrap()).unwrap();
+    pending.downgrade_from = Some("1.7.0".into());
+    std::fs::write(w.pending_path(), serde_json::to_vec(&pending).unwrap()).unwrap();
+    failed(&w, stage::SUPERSEDED);
+    assert!(!w.exists("/data/picket/bin/.incoming"));
+    // Explicit consent from this exact version allows the downgrade.
     w.pending("1.5.0", Some("r2"), true);
     let r = result(w.update());
     assert_eq!(r.outcome, Outcome::Ok, "{r:?}");
@@ -187,159 +197,72 @@ fn superseded_unless_rollback() {
     assert_eq!(w.version_dirs(), ["1.5.0", "1.6.0"]);
 }
 
-/// A pending release that can't be staged or doesn't verify changes nothing. The stage tells the
-/// two apart (#167): `verify` for a release that fails its checks, which the edge installs again
-/// only once core offers another; `stage` for what this host couldn't copy, which it may hand
-/// over again.
 #[test]
-fn staging_and_verify_failures_change_nothing() {
-    // The cases that say nothing about the release: the files picket-edge left aren't there, or
-    // aren't regular files.
-    let local = [
-        "signature missing",
-        "tarball missing",
-        "no releases/<version>/ at all",
-        "tarball is a symlink",
-    ];
+fn untrusted_signatures_and_wrong_targets_never_run_units() {
+    for field in ["manifest", "minisig", "blake3", "version", "arch"] {
+        let w = installed();
+        let before = unit_texts(&w);
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        let mut p: crate::api::Pending =
+            serde_json::from_slice(&std::fs::read(w.pending_path()).unwrap()).unwrap();
+        match field {
+            "manifest" => p.manifest.push(' '),
+            "minisig" => p.minisig.clear(),
+            "blake3" => p.blake3 = "00".repeat(32),
+            "version" => p.version = "2.0.0".into(),
+            _ => w.sys.st.borrow_mut().arch = "aarch64".into(),
+        }
+        std::fs::write(w.pending_path(), serde_json::to_vec(&p).unwrap()).unwrap();
+        failed(&w, stage::VERIFY);
+        assert_unchanged(&w, &before);
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
+        assert!(!w.exists("/data/picket/bin/.incoming"));
+    }
+}
+
+#[test]
+fn damaged_or_interrupted_payload_retries_the_same_request_without_rewriting_good_files() {
+    use std::os::unix::fs::MetadataExt;
+    for truncate in [true, false] {
+        let w = installed();
+        let before = unit_texts(&w);
+        w.release("1.5.0", None);
+        let files = w.sys.st.borrow().payloads.clone();
+        let damage = |bytes: &mut Vec<u8>| {
+            if truncate {
+                bytes.clear();
+            } else {
+                bytes[0] ^= 1;
+            }
+        };
+        damage(&mut w.sys.st.borrow_mut().payloads.values_mut().next().unwrap()[1]);
+        w.pending("1.5.0", Some("req"), false);
+        failed(&w, stage::STAGE);
+        assert_unchanged(&w, &before);
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
+        let first = std::fs::File::open(w.real("/data/picket/bin/.incoming/picket-edge")).unwrap();
+        let inode = first.metadata().unwrap().ino();
+        w.sys.reboot();
+        w.sys.st.borrow_mut().payloads = files;
+        // Transmitting the first executable a second time would fail.
+        w.sys.st.borrow_mut().payloads.values_mut().next().unwrap()[0].clear();
+        w.pending("1.5.0", Some("req"), false);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+        assert_eq!(
+            w.real("/data/picket/bin/1.5.0/picket-edge")
+                .metadata()
+                .unwrap()
+                .ino(),
+            inode
+        );
+        assert!(!w.exists("/data/picket/bin/.incoming"));
+    }
+}
+
+#[test]
+fn untrusted_settings_cannot_choose_the_release_key() {
     let cases: Vec<(&str, Setup)> = vec![
-        (
-            "tarball over the size bound",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "picket-edge 1.5.0 x86_64",
-                    &w.keys,
-                );
-                // Sparse: only its length counts.
-                let p = w.real("/data/picket/var/releases/1.5.0/picket-edge-1.5.0-x86_64.tar.gz");
-                let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
-                f.set_len(crate::release::LIMITS.tarball + 1).unwrap();
-            }),
-        ),
-        (
-            "trusted comment names another version",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "picket-edge 1.5.1 x86_64",
-                    &w.keys,
-                );
-            }),
-        ),
-        (
-            "trusted comment names another architecture",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "picket-edge 1.5.0 aarch64",
-                    &w.keys,
-                );
-            }),
-        ),
-        (
-            "minisign's default trusted comment",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "timestamp:1790000000\tfile:x",
-                    &w.keys,
-                );
-            }),
-        ),
-        (
-            "signed by another key",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "picket-edge 1.5.0 x86_64",
-                    &Keys::new(),
-                );
-            }),
-        ),
-        (
-            "tarball swapped after signing",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "picket-edge 1.5.0 x86_64",
-                    &w.keys,
-                );
-                let p = w.real("/data/picket/var/releases/1.5.0/picket-edge-1.5.0-x86_64.tar.gz");
-                std::fs::write(p, crate::testing::tar_gz(&release_entries("6.6.6"))).unwrap();
-            }),
-        ),
-        (
-            "signature missing",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "picket-edge 1.5.0 x86_64",
-                    &w.keys,
-                );
-                std::fs::remove_file(
-                    w.real("/data/picket/var/releases/1.5.0/picket-edge-1.5.0-x86_64.tar.gz.minisig"),
-                )
-                .unwrap();
-            }),
-        ),
-        (
-            "garbage signature",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "picket-edge 1.5.0 x86_64",
-                    &w.keys,
-                );
-                std::fs::write(
-                    w.real("/data/picket/var/releases/1.5.0/picket-edge-1.5.0-x86_64.tar.gz.minisig"),
-                    "untrusted comment: x\nnot base64\n",
-                )
-                .unwrap();
-            }),
-        ),
-        (
-            "tarball missing",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "picket-edge 1.5.0 x86_64",
-                    &w.keys,
-                );
-                std::fs::remove_file(
-                    w.real("/data/picket/var/releases/1.5.0/picket-edge-1.5.0-x86_64.tar.gz"),
-                )
-                .unwrap();
-            }),
-        ),
-        (
-            "no releases/<version>/ at all",
-            Box::new(|w: &World| {
-                std::fs::create_dir_all(w.real("/data/picket/var/releases")).unwrap();
-            }),
-        ),
-        (
-            "tarball is a symlink",
-            Box::new(|w: &World| {
-                w.release_raw(
-                    "1.5.0",
-                    &release_entries("1.5.0"),
-                    "picket-edge 1.5.0 x86_64",
-                    &w.keys,
-                );
-                let p = w.real("/data/picket/var/releases/1.5.0/picket-edge-1.5.0-x86_64.tar.gz");
-                std::fs::rename(&p, w.real("/elsewhere.tar.gz")).unwrap();
-                std::os::unix::fs::symlink(w.real("/elsewhere.tar.gz"), &p).unwrap();
-            }),
-        ),
         (
             "edge.json not root-owned: the compiled-in key",
             Box::new(|w: &World| {
@@ -377,11 +300,7 @@ fn staging_and_verify_failures_change_nothing() {
             .units_out
             .insert("1.5.0".into(), World::units_json(&w.units()));
         w.pending("1.5.0", Some("req"), false);
-        let want = if local.contains(&what) {
-            stage::STAGE
-        } else {
-            stage::VERIFY
-        };
+        let want = stage::VERIFY;
         let r = result(w.update());
         assert_eq!(r.outcome, Outcome::Failed, "{what}: {r:?}");
         assert_eq!(r.stage.as_deref(), Some(want), "{what}: {r:?}");
@@ -408,7 +327,7 @@ fn a_staging_fault_is_not_a_verification_failure_and_the_release_installs_later(
         .st
         .borrow_mut()
         .fail_chown
-        .insert("/data/picket/bin/.staging".into());
+        .insert("/data/picket/bin/.incoming".into());
     w.pending("1.5.0", Some("req-1"), false);
     let r = failed(&w, stage::STAGE);
     assert_eq!(r.version, "1.5.0");
@@ -452,7 +371,7 @@ fn invalid_pending_is_handled_once() {
         ),
         (
             "too large",
-            Box::new(|w: &World| std::fs::write(w.pending_path(), vec![b' '; 70_000]).unwrap()),
+            Box::new(|w: &World| std::fs::write(w.pending_path(), vec![b' '; 525_000]).unwrap()),
         ),
         (
             "a directory",
@@ -501,7 +420,6 @@ fn an_invalid_version_keeps_its_request_id() {
     let r = failed(&w, stage::PENDING);
     assert_eq!((r.version.as_str(), r.request_id.as_deref()), ("", Some("r1")));
     assert!(mutating(&w.sys.calls()).is_empty());
-    assert!(!w.exists("/data/picket/bin/.staging"));
 }
 
 #[test]
@@ -529,21 +447,6 @@ fn releases_symlink_is_removed_not_followed() {
     assert!(std::fs::symlink_metadata(w.real("/data/picket/var/releases")).is_err());
     assert!(w.real("/elsewhere/pending.json").exists());
     assert_eq!(w.update(), RunEnd::Nothing);
-}
-
-#[test]
-fn unpack_failure_changes_nothing() {
-    let w = installed();
-    let before = unit_texts(&w);
-    let mut entries = release_entries("1.5.0");
-    entries.pop();
-    entries.push(TarEntry::file("../escape", b"x"));
-    w.release_raw("1.5.0", &entries, "picket-edge 1.5.0 x86_64", &w.keys);
-    w.pending("1.5.0", None, false);
-    failed(&w, stage::UNPACK);
-    assert_unchanged(&w, &before);
-    assert!(!w.exists("/data/picket/bin/.unpack-1.5.0"));
-    assert!(!w.exists("/data/picket/escape"));
 }
 
 #[test]
@@ -1251,6 +1154,7 @@ mod interrupted {
         w.update_crashing("switched", 1);
         assert_eq!(w.current().as_deref(), Some("1.5.0"));
         w.sys.clear_calls();
+        w.sys.st.borrow_mut().payloads.clear();
         w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
         failed(&w, stage::READINESS);
         assert_eq!(w.current().as_deref(), Some("1.4.0"));
@@ -1261,13 +1165,17 @@ mod interrupted {
     fn cut_off_while_writing_the_snapshot() {
         let w = installed();
         w.release("1.5.0", None);
-        w.pending("1.5.0", None, false);
+        w.pending("1.5.0", Some("req"), false);
         w.update_crashing("snapshot-before-rename", 1);
         assert!(w.exists("/data/picket/bin/.units-prev.tmp"));
         assert!(!w.snapshot_exists());
         w.sys.clear_calls();
+        // The edge has retired the request and will not start another transfer.
+        w.sys.st.borrow_mut().payloads.clear();
         let r = result(w.update());
         assert_eq!(r.outcome, Outcome::Ok);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
         assert!(!w.exists("/data/picket/bin/.units-prev.tmp"));
         let calls = w.sys.calls();
         let units = calls.iter().position(|c| c.starts_with("units 1.5.0")).unwrap();
@@ -1275,6 +1183,84 @@ mod interrupted {
             mutating(&calls[..units]).is_empty(),
             "nothing to roll back: {calls:?}"
         );
+    }
+
+    #[test]
+    fn interrupted_switch_returns_incomplete_release_to_staging() {
+        use std::os::unix::fs::MetadataExt;
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        w.update_crashing("switched", 1);
+        let edge = w.real("/data/picket/bin/1.5.0/picket-edge");
+        let original = std::fs::File::open(&edge).unwrap();
+        std::fs::remove_file(w.real("/data/picket/bin/1.5.0/picket-edge-helper")).unwrap();
+        let mut payloads = std::mem::take(&mut w.sys.st.borrow_mut().payloads);
+        failed(&w, stage::STAGE);
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+        assert_eq!(w.version_dirs(), ["1.4.0"]);
+        assert_eq!(mode(&w.real("/data/picket/bin/.incoming")), 0o700);
+        assert!(!w.snapshot_exists());
+
+        // A sender returns. Only the missing helper needs to be transferred.
+        let files = payloads.values_mut().next().unwrap();
+        files[0].clear();
+        files[2].clear();
+        w.sys.st.borrow_mut().payloads = payloads;
+        w.pending("1.5.0", Some("req"), false);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+        assert_eq!(original.metadata().unwrap().ino(), edge.metadata().unwrap().ino());
+        assert!(!w.exists("/data/picket/bin/.incoming"));
+    }
+
+    #[test]
+    fn failed_snapshot_cleanup_after_restage_keeps_the_request_for_retry() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        w.update_crashing("switched", 1);
+        w.sys.st.borrow_mut().payloads.clear();
+        w.sys
+            .st
+            .borrow_mut()
+            .fail_checkpoint
+            .insert("snapshot-delete".into());
+        w.sys.clear_calls();
+        let run = crate::update::run(&crate::update::Env {
+            root: &w.root,
+            sys: &w.sys,
+            platform: w.layout.platform,
+            data_dir: None,
+        });
+        assert!(run.is_err(), "{run:?}");
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+        assert!(w.result().is_none());
+        assert!(w.pending_path().exists());
+        assert!(w.snapshot_exists());
+        assert!(w.exists("/data/picket/bin/.incoming"));
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
+
+        w.sys.st.borrow_mut().fail_checkpoint.clear();
+        let r = result(w.update());
+        assert_eq!(r.outcome, Outcome::Ok);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        assert!(!w.snapshot_exists());
+        assert!(!w.pending_path().exists());
+    }
+
+    #[test]
+    fn interrupted_handoff_rechecks_local_files_before_running_units() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        w.update_crashing("snapshot-before-rename", 1);
+        w.sys.clear_calls();
+        w.sys.st.borrow_mut().payloads.clear();
+        std::fs::remove_file(w.real("/data/picket/bin/1.5.0/picket-edge-helper")).unwrap();
+        failed(&w, stage::STAGE);
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
     }
 
     #[test]
@@ -1334,11 +1320,10 @@ fn pending_replaced_during_the_run_is_left_for_the_next_run() {
     let w = installed();
     w.release("1.5.0", None);
     w.release("1.6.0", None);
+    w.pending("1.6.0", Some("req-2"), false);
+    let replacement = std::fs::read_to_string(w.pending_path()).unwrap();
     w.pending("1.5.0", Some("req-1"), false);
-    w.sys.st.borrow_mut().replace_pending_at = Some((
-        "snapshot-written".into(),
-        r#"{"version": "1.6.0", "request_id": "req-2"}"#.into(),
-    ));
+    w.sys.st.borrow_mut().replace_pending_at = Some(("snapshot-written".into(), replacement));
     let r = result(w.update());
     assert_eq!((r.outcome, r.version.as_str()), (Outcome::Ok, "1.5.0"));
     assert!(w.pending_path().exists(), "the edge's new request survives");
@@ -1355,8 +1340,7 @@ fn temporary_files_are_deleted_at_start() {
     let w = installed();
     std::fs::write(w.real("/data/picket/bin/.update-result.json.tmp-00ab"), "x").unwrap();
     std::os::unix::fs::symlink("1.4.0", w.real("/data/picket/bin/.current.tmp-00cd")).unwrap();
-    std::fs::create_dir_all(w.real("/data/picket/bin/.staging")).unwrap();
-    std::fs::create_dir_all(w.real("/data/picket/bin/.unpack-1.5.0")).unwrap();
+    std::fs::create_dir_all(w.real("/data/picket/bin/.update.sock")).unwrap();
     std::fs::create_dir_all(w.real("/data/picket/bin/.units-prev.trash-0001/units")).unwrap();
     std::fs::write(w.real("/etc/systemd/system/.picket-edge.service.tmp-00ef"), "x").unwrap();
     std::fs::write(w.real("/etc/systemd/system/.other.tmp-1"), "x").unwrap();
@@ -1364,8 +1348,7 @@ fn temporary_files_are_deleted_at_start() {
     for gone in [
         "/data/picket/bin/.update-result.json.tmp-00ab",
         "/data/picket/bin/.current.tmp-00cd",
-        "/data/picket/bin/.staging",
-        "/data/picket/bin/.unpack-1.5.0",
+        "/data/picket/bin/.update.sock",
         "/data/picket/bin/.units-prev.trash-0001",
         "/etc/systemd/system/.picket-edge.service.tmp-00ef",
     ] {

@@ -28,6 +28,8 @@ on:
       - apps/picket-core/Cargo.toml
       - 'crates/picket-release/**'
       - scripts/check-packages.sh
+      - scripts/bundle-edge-releases.sh
+      - scripts/package-edge-stream.py
       - scripts/stamp-package-version.py
       - scripts/package-transitions.py
       - scripts/test_package_transitions.py
@@ -109,7 +111,10 @@ jobs:
       - name: minisign (the run's release key for the adjacent pair)
         run: |
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Rust target for the bundled arm64 edge
+        run: rustup target add aarch64-unknown-linux-gnu
 
       - name: llvm-profdata (the toolchain's, for the profile-guided edge)
         if: env.PICKET_PACKAGES_PGO == '1'
@@ -230,7 +235,7 @@ jobs:
       - name: minisign (signs the test releases with a key made for this run)
         run: |
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign b3sum
 
       - name: D. Install on the debian platform
         env:
@@ -294,7 +299,10 @@ jobs:
       - name: Tools (minisign, systemd-nspawn, mmdebstrap, Debian keyring)
         run: |
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign systemd-container mmdebstrap debian-archive-keyring
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign b3sum systemd-container mmdebstrap debian-archive-keyring gcc-x86-64-linux-gnu libc6-dev-amd64-cross
+
+      - name: Rust target for the bundled x86_64 edge
+        run: rustup target add x86_64-unknown-linux-gnu
 
       - name: llvm-profdata (the toolchain's, for the profile-guided edge)
         if: env.PICKET_PACKAGES_PGO == '1'

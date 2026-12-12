@@ -65,6 +65,7 @@ async fn start(d: &Dirs, t: Tuning, install: impl FnOnce(&picket_edge::hooks::Ho
 #[derive(Default)]
 struct Counting {
     dns: AtomicU32,
+    install_during_flush: Option<&'static str>,
     lookups: AtomicU32,
     revokes: AtomicU32,
     fail_dns: AtomicU32,
@@ -74,7 +75,10 @@ struct CountingHandler(Arc<Counting>);
 
 #[async_trait]
 impl RequestHandler for CountingHandler {
-    async fn flush_dns(&self, _e: &Edge) -> anyhow::Result<()> {
+    async fn flush_dns(&self, edge: &Edge) -> anyhow::Result<()> {
+        if let Some(id) = self.0.install_during_flush {
+            edge.state.update_async(move |s| s.set_install(id.into())).await?;
+        }
         if self.0.fail_dns.load(Ordering::SeqCst) > 0 {
             self.0.fail_dns.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("cache busy");
@@ -265,6 +269,31 @@ async fn session_hello_welcome_heartbeats_and_changed() {
     let st = edge.state.get();
     assert_eq!(st.configs.len(), 2);
     assert_eq!(st.configs[0].hash, config2);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dns_flush_preserves_an_install_acknowledged_during_the_flush() {
+    const INSTALL: &str = "1111111111111111";
+    const FLUSH: &str = "2222222222222222";
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&config_doc(8, Some(FLUSH), json!({})));
+    let counts = Arc::new(Counting {
+        install_during_flush: Some(INSTALL),
+        ..Counting::default()
+    });
+    let r = start(&d, tuning(&d), move |h| {
+        h.set_requests(Box::new(CountingHandler(counts)))
+    })
+    .await;
+    assert!(
+        wait_until(T, || r.edge.state.get().applied.flush_dns.as_deref()
+            == Some(FLUSH))
+        .await
+    );
+    assert_eq!(r.edge.state.get().applied.install_now.as_deref(), Some(INSTALL));
     r.shutdown().await;
 }
 

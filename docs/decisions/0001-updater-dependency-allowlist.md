@@ -5,7 +5,7 @@ Issue: #150 (with the file move from #163).
 ## Context
 
 `picket-edge-update` runs as root. Its dependencies support JSON, release verification and
-tar.gz unpacking. DNS, network, TLS and async code are excluded. CI enforced this with
+filesystem operations. DNS, Internet transport, TLS and async code are excluded. CI enforced this with
 `scripts/check-updater-deps.sh`, a POSIX shell script that read a JSON allowlist with `sed` and
 compared it with the text output of `cargo tree -p picket-edge-update -e normal --target all`.
 Parsing both formats by hand was fragile, and a violation named only the crate, not the chain
@@ -35,6 +35,9 @@ Its `[bans] allow` list has one `{ crate, reason }` entry per crate.
   to match the blob IDs in core. The updater links the small `picket-release` library. The
   allowlist covers the hash implementation, CPU feature detection and the build tools
   BLAKE3 uses to compile optimized code. The signing program runs only during packaging.
+- **Streaming updates (#683).** The updater accepts a local Unix socket using the
+  standard library. It uses the filesystem feature of `rustix` for safe free-space
+  checks on the open destination. Archive and gzip dependencies have been removed.
 - **Missing or empty policy.** cargo-deny allows every crate when the `allow` list is empty or
   missing. The wrapper therefore fails when the file is missing or its `[bans] allow` list has no
   entry naming a crate. It reads the list as parsed TOML (Python 3.11+'s `tomllib`; the CI

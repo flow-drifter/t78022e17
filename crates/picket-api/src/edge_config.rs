@@ -1036,7 +1036,7 @@ impl Default for MemoryConfig {
 pub struct ReleaseOffer {
     pub auto_update: bool,
     pub version: String,
-    /// BLAKE3 of the tarball for this edge's architecture.
+    /// BLAKE3 of the signed manifest for this edge's architecture.
     pub blake3: String,
     /// An operator's request to install this offer now. On the wire it is a request
     /// (`Manifest.requests.install_now`), never part of the offer core sends; the edge joins the

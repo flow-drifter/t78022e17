@@ -1,10 +1,5 @@
-//! The files the updater shares with picket-edge (edge.md §14, edge-unifi.md §2), mirrored from
-//! `picket_api::update` so the root updater doesn't link picket-api's dependencies (jiff,
-//! blake3, rand, sha2, schemars; build-and-test.md §4). `tests::mirror` checks that both
-//! serialise identically and read each other's output.
-//!
-//! JSON compatibility (README §2): fields are only ever added, every field has a default and
-//! unknown fields are ignored.
+//! Mirror the local update files from `picket_api::update` without linking the full API.
+//! `tests::mirror` checks that both sides write and read the same JSON.
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,10 +11,13 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Pending {
     pub version: String,
+    pub blake3: String,
+    pub manifest: String,
+    pub minisig: String,
     /// The `install_now` id the edge acts on, or `None`.
     pub request_id: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub rollback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downgrade_from: Option<String>,
 }
 
 /// `ok` or `failed`, as in `picket_api::session::Outcome`.
@@ -63,8 +61,12 @@ pub mod stage {
     pub const ROLLBACK: &str = "rollback";
     pub const LOCKED: &str = "locked";
     pub const SUPERSEDED: &str = "superseded";
-    pub const UNPACK: &str = "unpack";
     pub const PENDING: &str = "pending";
+}
+
+/// No durable handoff took place. The same request may try again.
+pub fn retryable(stage: Option<&str>) -> bool {
+    matches!(stage, Some(stage::STAGE | stage::LOCKED))
 }
 
 /// Output of `picket-edge-update units`: `{"format": 1, "units": {"<file name>": "<text>"}}`.
@@ -77,20 +79,6 @@ pub struct UnitsOutput {
 
 /// The only `units` format this updater knows (edge-unifi.md §2).
 pub const UNITS_FORMAT: u32 = 1;
-
-/// Parses a release signature's trusted comment, `picket-edge <version> <arch>`.
-pub fn parse_trusted_comment(comment: &str) -> Option<(&str, &str)> {
-    let mut it = comment.split(' ');
-    if it.next()? != "picket-edge" {
-        return None;
-    }
-    let version = it.next()?;
-    let arch = it.next()?;
-    if it.next().is_some() {
-        return None;
-    }
-    Some((version, arch))
-}
 
 pub use picket_release::is_release_version;
 
@@ -171,18 +159,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_comments() {
-        assert_eq!(
-            parse_trusted_comment("picket-edge 1.4.0 aarch64"),
-            Some(("1.4.0", "aarch64"))
-        );
-        assert_eq!(parse_trusted_comment("picket-edge 1.4.0"), None);
-        assert_eq!(parse_trusted_comment("picket-edge 1.4.0 aarch64 x"), None);
-        assert_eq!(parse_trusted_comment("picket-core 1.4.0 aarch64"), None);
-        assert_eq!(parse_trusted_comment("timestamp:1\tfile:x"), None);
-    }
-
-    #[test]
     fn rfc3339() {
         assert_eq!(format_rfc3339_micros(UNIX_EPOCH), "1970-01-01T00:00:00.000000Z");
         let t = UNIX_EPOCH + Duration::new(1_763_034_121, 123_456_789);
@@ -241,17 +217,6 @@ mod tests {
                     );
                 }
             }
-            for c in [
-                "picket-edge 1.4.0 aarch64",
-                "picket-edge 1.4.0",
-                "picket-edge 1.4.0 aarch64 x",
-                "picket-core 1.4.0 aarch64",
-                "picket-edge  1.4.0 aarch64",
-                "timestamp:1\tfile:x",
-                "",
-            ] {
-                assert_eq!(parse_trusted_comment(c), api::parse_trusted_comment(c), "{c:?}");
-            }
         }
 
         /// The hand-written formatter writes what picket-api's does, leap days and the far
@@ -286,12 +251,18 @@ mod tests {
                 let ours = Pending {
                     version: version.into(),
                     request_id: request_id.map(Into::into),
-                    rollback,
+                    blake3: "aa".repeat(32),
+                    manifest: "{}".into(),
+                    minisig: "sig".into(),
+                    downgrade_from: rollback.then(|| "1.6.0".into()),
                 };
                 let theirs = api::Pending {
                     version: version.into(),
                     request_id: request_id.map(Into::into),
-                    rollback,
+                    blake3: "aa".repeat(32),
+                    manifest: "{}".into(),
+                    minisig: "sig".into(),
+                    downgrade_from: rollback.then(|| "1.6.0".into()),
                 };
                 let a = serde_json::to_string(&ours).unwrap();
                 let b = serde_json::to_string(&theirs).unwrap();
@@ -368,10 +339,10 @@ mod tests {
                 (stage::ROLLBACK, api::stage::ROLLBACK),
                 (stage::LOCKED, api::stage::LOCKED),
                 (stage::SUPERSEDED, api::stage::SUPERSEDED),
-                (stage::UNPACK, api::stage::UNPACK),
                 (stage::PENDING, api::stage::PENDING),
             ] {
                 assert_eq!(a, b);
+                assert_eq!(retryable(Some(a)), api::retryable(Some(b)));
             }
             for v in ["1.4.0", "1.4", "../1.2.3", "1.2.3.4", "01.2.3", ""] {
                 assert_eq!(is_release_version(v), api::is_release_version(v), "{v}");
@@ -384,18 +355,6 @@ mod tests {
             ] {
                 assert_eq!(compare_versions(a, b), api::compare_versions(a, b));
             }
-            for c in [
-                "picket-edge 1.4.0 aarch64",
-                "picket-edge 1.4.0",
-                "x 1 2",
-                "picket-edge a b c",
-            ] {
-                assert_eq!(parse_trusted_comment(c), api::parse_trusted_comment(c));
-            }
-            assert_eq!(
-                parse_trusted_comment(&api::trusted_comment("1.2.3", "x86_64")),
-                Some(("1.2.3", "x86_64"))
-            );
         }
     }
 }

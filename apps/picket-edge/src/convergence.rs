@@ -1255,12 +1255,10 @@ impl Convergence {
             InstallDecision::Ignore => {}
             InstallDecision::AppliedNothing(id) => applied.install_now = Some(id),
             InstallDecision::HandOff(r) => {
-                if let Some(offer) = req.release.as_ref() {
-                    match edge.hooks.handoff().hand_off(edge, &r, offer).await {
-                        Ok(true) => applied.install_now = Some(r.id.clone()),
-                        Ok(false) => {}
-                        Err(e) => tracing::warn!("install_now {}: {}", r.id, crate::diag::cap_chain(&e)),
-                    }
+                if let Some(offer) = req.release.as_ref()
+                    && let Err(e) = edge.hooks.handoff().hand_off(edge, &r, offer).await
+                {
+                    tracing::warn!("install_now {}: {}", r.id, crate::diag::cap_chain(&e));
                 }
             }
         }
@@ -1290,8 +1288,13 @@ impl Convergence {
             .as_ref()
             .is_some_and(|v| req.release.as_ref().is_some_and(|o| &o.version != v));
         if applied != state.applied || clear_rollback {
+            let install_changed = applied.install_now != state.applied.install_now;
             edge.state
                 .update_async(move |s| {
+                    // A transfer or result import can finish during a flush or grant.
+                    if !install_changed {
+                        applied.install_now.clone_from(&s.applied.install_now);
+                    }
                     s.set_applied(applied);
                     if clear_rollback {
                         s.rollback_from = None;

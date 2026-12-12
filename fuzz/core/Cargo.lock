@@ -2162,6 +2162,7 @@ dependencies = [
  "picket-lookup-http-json",
  "picket-provider-sdk",
  "picket-proxy",
+ "picket-release",
  "picket-rules",
  "picket-schedule",
  "picket-wire",
@@ -2396,6 +2397,16 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+]
+
+[[package]]
+name = "picket-release"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "minisign-verify",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

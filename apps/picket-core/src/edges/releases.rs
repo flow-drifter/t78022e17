@@ -1,15 +1,6 @@
-//! The edge release bundled with core (core.md §5, storage.md §3 `edge_releases`).
-//!
-//! - **One release ships core and edge at the same version.** Core offers edges only the edge
-//!   release of its own version, found under the release directory (default
-//!   `/usr/share/picket-core/edge`) as `<version>/picket-edge-<version>-<arch>.tar.gz` and its
-//!   `.minisig`, for `aarch64` and `x86_64`. No upload, no download.
-//! - **At start** core verifies each tarball's minisign signature against its `release_keys`
-//!   (compiled in via `PICKET_RELEASE_PUB` / `PICKET_RELEASE_PUB_FILE`), taking the version and architecture only from the
-//!   signature's verified trusted comment (`picket-edge <version> <arch>`), which must name core's
-//!   own version and the file's architecture. A verified tarball is copied into the blob store
-//!   (kind `release`, immutable) and registered in `edge_releases`; `GET
-//!   /objects/releases/<version>/…` serves it from there.
+//! Core verifies the matching signed manifests and executables bundled under
+//! `<version>/picket-edge-<version>-<arch>/` at startup. An offer identifies the
+//! exact signed document. Each payload is served from the immutable blob store.
 //! - **On failure** core offers no release and raises `release_invalid`; it resolves when a
 //!   release passes its check. A directory with no release at all (a development build) offers
 //!   nothing and raises nothing.
@@ -21,29 +12,16 @@
 //!   is tried again rather than leaving a file no row names. A registration interrupted before
 //!   its commit by a crash leaves a file no row names, which the next start removes before this
 //!   check runs (`crate::blobs::sweep_unregistered`), whatever version core then runs.
-//! - **Retention** ([`ReleaseRetention`]): storage.md §4 names none for `edge_releases`, yet every
-//!   core upgrade adds one (README §2 Bounded), while configuration and data still in use are
-//!   kept (README §2, data in use). An edge downloads the release its manifest offers (edge.md
-//!   §14), and that need not be core's own: a manifest served before a core upgrade offers the
-//!   previous release, and the edge may still act on it. So core keeps the release of the version
-//!   it registered at start and every release a manifest core may still serve an edge offers:
-//!   each edge's newest manifest and each one served while a pin of the edge is outstanding
-//!   (served and not yet released by a `have`, storage.md §4 Pins). A pending `install_now` is
-//!   sent only while it names the offered release; one naming a release core no longer offers is
-//!   retired (decision record 0131). The rows of any
-//!   other release go [`OTHER_VERSION_KEEP`] after retention first found nothing offering it
-//!   (`unoffered_at`, reset when one offers it again), never counted from `added_at`: a core
-//!   rolled back to an older version re-registers rows that were added long ago. Release bytes go
-//!   once nothing names them (`crate::blobs::unreferenced`). A core rollback brings its own
-//!   release, registered at its start (core.md §5; pipelines.md §6–§7); an edge rolls back on its
-//!   own disk (edge.md §14).
+//! - **Retention** keeps the running version and all pinned or current offers.
+//!   Other versions expire 72 hours after the last offer disappears. The blob
+//!   collector accounts for the manifest and all three payloads.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use arc_swap::ArcSwap;
-use minisign_verify::{PublicKey, Signature};
+use picket_release::{MAX_MANIFEST, MAX_SIGNATURE, Manifest};
 use rusqlite::{OptionalExtension, params};
 
 use crate::alerts::{RaiseSpec, Severity};
@@ -56,9 +34,6 @@ use crate::state::AppState;
 pub const ARCHES: [&str; 2] = ["aarch64", "x86_64"];
 /// The default release directory of the `.deb` (core.md §5).
 pub const DEFAULT_DIR: &str = "/usr/share/picket-core/edge";
-/// Largest tarball and signature core reads (README §2, Bounded).
-pub const MAX_TARBALL: u64 = 256 << 20;
-pub const MAX_SIGNATURE: u64 = 64 << 10;
 /// A release nothing offers stays this long after retention first found it so (module docs; the
 /// spec names no window: 72 h, as for bundle versions, storage.md §4).
 pub const OTHER_VERSION_KEEP: std::time::Duration = std::time::Duration::from_secs(72 * 3600);
@@ -72,10 +47,17 @@ const RETENTION_BLOBS: i64 = 16;
 pub struct ReleaseFile {
     pub version: String,
     pub arch: String,
-    /// BLAKE3 of the tarball (its blob id).
+    /// BLAKE3 of the signed manifest (its blob id).
     pub blake3: String,
     pub minisig: String,
     pub size: u64,
+    manifest: Manifest,
+}
+
+impl ReleaseFile {
+    fn blobs(&self) -> impl Iterator<Item = (&'static str, u64, &str)> {
+        std::iter::once(("manifest.json", self.size, self.blake3.as_str())).chain(self.manifest.entries())
+    }
 }
 
 /// The release core offers, and where it came from.
@@ -215,20 +197,30 @@ impl Releases {
         }
         // Copy the candidate into the blob store (off the writer) only when all of it verified;
         // an interrupted copy's staging files go either way.
-        let candidate: Vec<String> = files.values().map(|f| f.blake3.clone()).collect();
+        let rel_dir = self.dir.join(version);
+        let mut objects = Vec::new();
+        for f in files.values() {
+            let dir = rel_dir.join(release_dir(&f.version, &f.arch));
+            for (name, size, id) in f.blobs() {
+                objects.push((dir.join(name), size, id.to_owned()));
+            }
+        }
+        let candidate: Vec<_> = objects.iter().map(|(_, _, id)| id.clone()).collect();
         let copy = failures.is_empty();
         let data_dir = state.data_dir.clone();
-        let rel_dir = self.dir.join(version);
-        let to_store: Vec<ReleaseFile> = files.values().cloned().collect();
         let copied = tokio::task::spawn_blocking(move || {
-            to_store
+            objects
                 .into_iter()
-                .filter_map(|f| {
-                    remove_stale_staging(&data_dir, &f.blake3);
-                    let path = rel_dir.join(tarball_name(&f.version, &f.arch));
-                    copy.then(|| crate::blobs::copy_in(&data_dir, &path, &f.blake3, MAX_TARBALL))
+                .filter_map(|(path, size, id)| {
+                    remove_stale_staging(&data_dir, &id);
+                    copy.then(|| crate::blobs::copy_in(&data_dir, &path, &id, size))
                         .and_then(Result::err)
-                        .map(|e| (is_storage_error(&e), format!("{}: cannot store: {e:#}", f.arch)))
+                        .map(|e| {
+                            (
+                                is_storage_error(&e),
+                                format!("{}: cannot store: {e:#}", path.display()),
+                            )
+                        })
                 })
                 .collect::<Vec<_>>()
         })
@@ -247,7 +239,7 @@ impl Releases {
         };
         let offer = (!registered.is_empty()).then(|| ReleaseInput {
             version: version.to_string(),
-            tarballs: registered
+            manifests: registered
                 .values()
                 .map(|f| (f.arch.clone(), f.blake3.clone()))
                 .collect(),
@@ -330,7 +322,7 @@ impl Releases {
 }
 
 /// How old a staging file of an interrupted copy must be before a registration removes it: far
-/// longer than a copy of [`MAX_TARBALL`] takes, so a copy running elsewhere keeps its file.
+/// longer than a copy of one executable takes, so a copy running elsewhere keeps its file.
 const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Removes the staging files [`crate::blobs::copy_in`] left for `b3` when it was interrupted
@@ -502,12 +494,10 @@ fn offered_versions(c: &rusqlite::Connection, current: &str) -> rusqlite::Result
     Ok(out)
 }
 
-/// `picket-edge-<version>-<arch>.tar.gz` (edge.md §14 Offer).
-pub fn tarball_name(version: &str, arch: &str) -> String {
-    format!("picket-edge-{version}-{arch}.tar.gz")
+fn release_dir(version: &str, arch: &str) -> String {
+    format!("picket-edge-{version}-{arch}")
 }
 
-/// Verifies each architecture's files in `dir`. `Ok(None)`: no tarball for that architecture.
 fn scan(dir: &Path, version: &str, keys: &[String]) -> Vec<(String, Result<Option<ReleaseFile>, String>)> {
     ARCHES
         .iter()
@@ -515,109 +505,45 @@ fn scan(dir: &Path, version: &str, keys: &[String]) -> Vec<(String, Result<Optio
         .collect()
 }
 
-fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    f.take(max + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    if buf.len() as u64 > max {
-        return Err(format!("larger than {max} bytes"));
-    }
-    Ok(buf)
-}
-
-/// Verifies one tarball against its signature and `keys`.
-pub fn verify_file(
+fn verify_file(
     dir: &Path,
     version: &str,
     arch: &str,
     keys: &[String],
 ) -> Result<Option<ReleaseFile>, String> {
-    let tar = dir.join(tarball_name(version, arch));
-    let sig_path = PathBuf::from(format!("{}.minisig", tar.display()));
-    match std::fs::symlink_metadata(&tar) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(&sig_path) {
-            Ok(_) => return Err("a signature without its tarball".into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
-        },
+    let dir = dir.join(release_dir(version, arch));
+    match dir.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
-        Ok(m) if !m.is_file() => return Err("not a regular file".into()),
+        Ok(m) if !m.is_dir() => return Err("invalid release directory".into()),
         Ok(_) => {}
     }
-    let sig_bytes = read_capped(&sig_path, MAX_SIGNATURE).map_err(|e| format!("signature: {e}"))?;
-    let sig_text = String::from_utf8(sig_bytes).map_err(|_| "signature: not text".to_string())?;
-    let mut file = std::fs::File::open(&tar).map_err(|e| e.to_string())?;
-    let (blake3, size) = verify_signature(&sig_text, keys, &mut file, MAX_TARBALL)?;
-    let sig = Signature::decode(&sig_text).map_err(|e| format!("signature: {e}"))?;
-    match picket_api::update::parse_trusted_comment(sig.trusted_comment()) {
-        Some((v, a)) if v == version && a == arch => {}
-        _ => {
-            return Err(format!(
-                "the signed trusted comment names {:?}, not picket-edge {version} {arch}",
-                crate::util::sanitize_for_message(sig.trusted_comment(), 128)
-            ));
+    let open = |name: &str| -> std::io::Result<std::fs::File> {
+        let path = dir.join(name);
+        if !path.symlink_metadata()?.is_file() {
+            return Err(std::io::Error::other("expected a regular release file"));
         }
-    }
+        std::fs::File::open(path)
+    };
+    let read = |name: &str, limit: u64| -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open(name)?.take(limit + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = read("manifest.json", MAX_MANIFEST).map_err(|e| e.to_string())?;
+    let sig = read("manifest.json.minisig", MAX_SIGNATURE).map_err(|e| e.to_string())?;
+    let manifest = Manifest::verify(&bytes[..], &sig[..], keys, version, arch).map_err(|e| e.to_string())?;
+    manifest.verify_files(open).map_err(|e| e.to_string())?;
     Ok(Some(ReleaseFile {
-        version: version.to_string(),
-        arch: arch.to_string(),
-        blake3,
-        minisig: sig_text,
-        size,
+        version: version.into(),
+        arch: arch.into(),
+        blake3: manifest.id().to_string(),
+        minisig: String::from_utf8(sig).map_err(|e| e.to_string())?,
+        size: bytes.len() as u64,
+        manifest,
     }))
 }
 
-/// Verifies `data` (read to its end, at most `max` bytes) against the minisign signature text
-/// with any of `keys`; returns the data's BLAKE3 and size. The trusted comment is authenticated
-/// only once this succeeds.
-pub fn verify_signature<R: Read + std::io::Seek>(
-    sig_text: &str,
-    keys: &[String],
-    data: &mut R,
-    max: u64,
-) -> Result<(String, u64), String> {
-    let sig = Signature::decode(sig_text).map_err(|e| format!("signature: {e}"))?;
-    let keys: Vec<PublicKey> = keys
-        .iter()
-        .filter_map(|k| PublicKey::from_base64(k.trim()).ok())
-        .collect();
-    if keys.is_empty() {
-        return Err("no usable release_keys".into());
-    }
-    let mut last = String::from("no release key matches the signature");
-    for key in &keys {
-        let mut v = match key.verify_stream(&sig) {
-            Ok(v) => v,
-            Err(e) => {
-                last = format!("signature: {e}");
-                continue;
-            }
-        };
-        data.rewind().map_err(|e| e.to_string())?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = data.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            if total > max {
-                return Err(format!("larger than {max} bytes"));
-            }
-            v.update(&buf[..n]);
-            hasher.update(&buf[..n]);
-        }
-        match v.finalize() {
-            Ok(()) => return Ok((hasher.finalize().to_hex().to_string(), total)),
-            Err(e) => last = format!("signature: {e}"),
-        }
-    }
-    Err(last)
-}
-
-/// Registers a verified tarball (already in the blob store) in `blobs` and `edge_releases`.
 /// Whether a failure to store a verified file is the storage's (an I/O error: a directory that
 /// can't be synced, a full disk) rather than a check's (too large, changed while copied): the
 /// first is retried ([`Releases::retry_while_storage_fails`]).
@@ -634,27 +560,40 @@ fn register_release(tx: &rusqlite::Transaction<'_>, f: &ReleaseFile, now: &str) 
         )
         .optional()?;
     if existing.as_deref() != Some(f.blake3.as_str()) {
-        crate::blobs::register(tx, &f.blake3, crate::blobs::kind::RELEASE, f.size, now)?;
-        tx.execute(
-            "INSERT INTO edge_releases(version, arch, blob, minisig, added_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(version, arch) DO UPDATE SET blob = excluded.blob, minisig = excluded.minisig,
-                added_at = excluded.added_at",
-            params![f.version, f.arch, f.blake3, f.minisig, now],
-        )?;
+        for (_, size, id) in f.blobs() {
+            crate::blobs::register(tx, id, crate::blobs::kind::RELEASE, size, now)?;
+        }
     }
+    let [edge, helper, updater] = f.manifest.entries().map(|(_, _, id)| id);
+    tx.execute(
+        "INSERT INTO edge_releases(version, arch, blob, minisig, added_at, edge_blob, helper_blob, updater_blob)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(version, arch) DO UPDATE SET blob = excluded.blob, minisig = excluded.minisig,
+            edge_blob = excluded.edge_blob, helper_blob = excluded.helper_blob, updater_blob = excluded.updater_blob,
+            added_at = CASE WHEN blob = excluded.blob THEN added_at ELSE excluded.added_at END",
+        params![f.version, f.arch, f.blake3, f.minisig, now, edge, helper, updater],
+    )?;
     Ok(())
 }
 
-/// The registered release file for `version`/`arch`: (blob id, minisig, added_at).
+/// Resolve only the fixed files of a registered release, never an arbitrary blob id.
 pub fn lookup(
     c: &rusqlite::Connection,
     version: &str,
     arch: &str,
-) -> rusqlite::Result<Option<(String, String, String)>> {
+    file: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let column = match file {
+        "manifest.json" => 0,
+        "manifest.json.minisig" => 1,
+        "picket-edge" => 2,
+        "picket-edge-helper" => 3,
+        "picket-edge-update" => 4,
+        _ => return Ok(None),
+    };
     c.query_row(
-        "SELECT blob, minisig, added_at FROM edge_releases WHERE version = ?1 AND arch = ?2",
+        "SELECT blob, minisig, edge_blob, helper_blob, updater_blob, added_at FROM edge_releases WHERE version = ?1 AND arch = ?2",
         params![version, arch],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .optional()
+        |r| Ok((r.get(column)?, r.get(5)?)),
+    ).optional()
 }

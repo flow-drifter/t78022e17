@@ -1,9 +1,9 @@
 # Signed edge release manifest
 
-Signed packages bind the three stripped executables together. A release directory
+A signed manifest binds the three stripped executables together. A release directory
 `picket-edge-<version>-<arch>/` contains those files, `manifest.json` and
 `manifest.json.minisig`. The standalone installer archive and its signature sit beside
-the directory. Live edge updates still use the archive until the delivery change in #683.
+the directory. Live updates transfer only the manifest, signature and requested executable files.
 
 ## Format 1
 
@@ -39,9 +39,66 @@ It checks the version and architecture against the requested release and local h
 It rejects unknown fields, duplicate fields and any change to the three names or their
 order. Only fixed names from the verifier are passed to the caller to open.
 
-The installer must retain exclusive write access to the incoming directory. It must
-check all three files through EOF before running any of them, including the updater's
-unit generator. A transfer failure can be retried without accepting the incomplete set.
+## Core packages
+
+Before checksumming the core package, run the following from the repository root.
+The signing key's public line must be trusted by core and both edge builds.
+
+```sh
+scripts/bundle-edge-releases.sh "$version" "$deb" "$releases" "$public_key"
+```
+
+The release directory must contain a signed set for each architecture. Packaging
+verifies the copied files and replaces the package only after both pass. The
+result installs them under `/usr/share/picket-core/edge/<version>/`. The Docker
+image installs this same package. A bare cargo-deb build is an intermediate
+artifact. Unsigned development builds can run without offering an update.
+
+Package CI cross-compiles the second architecture on each native runner using
+the corresponding Rust target, GNU cross compiler, libc headers and binutils.
+Each runner uses one temporary key for all its artifacts. E2 checks the release
+rows from a real installation on x86_64, including the aarch64 offer.
+
+## Installed permissions
+
+Fresh installs and updates publish the version directory and its three binaries
+as `root:picket` with mode `0750`. Only root can change the installation. The edge
+runs with group `picket` and the helper unit includes it as a supplementary group.
+Run the installed CLI as root or an existing member of `picket`. This group also
+grants access to the admin socket.
+
+## Live transfer
+
+1. The edge fetches `manifest.json` and `manifest.json.minisig` under
+   `/objects/releases/<version>/<arch>/` over its existing mTLS connection.
+   It checks the offer digest and signature, then atomically writes
+   `releases/pending.json` with the signed strings, digest, version, optional
+   request ID and optional `downgrade_from`. This wakes the updater.
+2. The updater checks the request against `bin/current` and verifies the
+   manifest independently against its own keys and host architecture. It opens
+   `bin/.update.sock` for one edge connection (root and group picket only).
+   The edge checks the 32 raw digest bytes sent by the updater.
+3. The updater rechecks completed files, removes partial or mismatched ones and
+   checks free space for the missing bytes plus 1 MiB for metadata. It requests
+   missing files in order by zero-based one-byte index. The edge streams exactly
+   the signed number of bytes and echoes the index after checking EOF and BLAKE3.
+   The updater limits each stall to 30 seconds and the payload transfer to four
+   minutes. It holds the installation lock throughout the bounded transfer.
+4. Only the updater writes `bin/.incoming/`. It checks every file on disk before
+   enabling execution, syncs files and directories, and publishes the complete
+   directory by rename. Byte `0xff` acknowledges durable handoff. The updater
+   can now run the new unit generator, save the old units and link, atomically
+   switch `bin/current` and restart. Success retains the prior version in place.
+   A later requested downgrade can reuse those files after verification.
+5. When restarting an interrupted update, the updater restores the previous
+   units and link if needed. For a pending retry it renames a directory created
+   by the interrupted switch back to private staging, leaving retained versions
+   in place. It rechecks the pending manifest and every local file.
+   If all files match, a 30-second wait for the sender can expire without
+   preventing activation. An incomplete release still requires a sender.
+
+See [decision 0030](decisions/0030-release-mismatch-and-staging-failures.md)
+for failure handling and request retirement.
 
 ## After v1
 

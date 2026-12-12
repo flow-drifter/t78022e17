@@ -324,9 +324,17 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     hooks.set_requests(Box::new(crate::dns::activation::DnsRequests));
     // Convergence's wake-up, shared with the release handoff (a background download ending).
     let fetch_now = Arc::new(Notify::new());
-    hooks.set_handoff(Box::new(crate::release::ReleaseHandoff::with_wake(Arc::clone(
-        &fetch_now,
-    ))));
+    tuning.update_result = tuning
+        .update_result
+        .or_else(|| paths::install_bin_dir().map(|b| b.join("update-result.json")));
+    hooks.set_handoff(Box::new(crate::release::ReleaseHandoff::with_wake(
+        Arc::clone(&fetch_now),
+        tuning
+            .update_result
+            .as_deref()
+            .and_then(|path| path.parent())
+            .map(PathBuf::from),
+    )));
     hooks.set_helper_probe(Box::new(crate::firewall::FwHelperHooks(Arc::clone(&fw))));
     hooks.set_helper_seed(Box::new(crate::firewall::FwHelperHooks(Arc::clone(&fw))));
     hooks.set_have(Box::new(crate::bundles::BundleHave(Arc::clone(&bundles))));
@@ -462,15 +470,12 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     edge.bundles.load_record(&edge);
 
     // The install id bookkeeping must precede any handoff (edge.md §14).
-    let result_path = tuning
-        .update_result
-        .clone()
-        .or_else(|| paths::install_bin_dir().map(|b| b.join("update-result.json")));
-    if let Err(e) = update::record_startup_install_id(state, &layout.releases_dir(), result_path.as_deref()) {
-        tracing::warn!("recording the pending install id: {}", crate::diag::cap_chain(&e));
+    if let Err(e) = update::record_startup_install_id(state, tuning.update_result.as_deref()) {
+        tracing::warn!(
+            "recording the completed install id: {}",
+            crate::diag::cap_chain(&e)
+        );
     }
-    // `releases/<version>/` once applied (edge.md §2).
-    crate::release::cleanup(&layout.releases_dir());
 
     // Logging: the shipper drains the buffer; core when set up.
     let client = if core_ready {
@@ -579,7 +584,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("bypass-rechecks", Kind::Background, move || {
             Arc::clone(&b).run_rechecks(Arc::clone(&e))
         });
-        if let Some(p) = result_path.clone() {
+        if let Some(p) = tuning.update_result.clone() {
             let e = Arc::clone(&edge);
             let every = tuning.import_every;
             sup.spawn("update-import", Kind::Background, move || {

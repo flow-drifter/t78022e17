@@ -185,11 +185,11 @@ fn the_update_service_passes_its_data_dir() {
     let (code, _) = run(&w, None, &args);
     w.sys.set_active(UPDATE_SERVICE, "inactive");
     assert_eq!(code, 0);
-    // It found the request and ended it: no release there to copy, so stage `stage`.
+    // It found the request and ended it: the request has no signed manifest.
     let r = w.result().expect("a result");
     assert_eq!(
         (r.outcome, r.stage.as_deref(), r.request_id.as_deref()),
-        (Outcome::Failed, Some("stage"), Some("req"))
+        (Outcome::Failed, Some("verify"), Some("req"))
     );
     assert!(!pending.exists());
 }

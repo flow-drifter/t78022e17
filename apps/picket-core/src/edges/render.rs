@@ -30,12 +30,12 @@ use serde::{Deserialize, Serialize};
 use crate::config::model::{EdgeDef, Model};
 use crate::config::sources::Read;
 
-/// The release core offers (core.md §5): its own version, one tarball per architecture.
+/// Core offers its own version with one signed manifest per architecture.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseInput {
     pub version: String,
-    /// Architecture (`aarch64`, `x86_64`) → BLAKE3 of the tarball.
-    pub tarballs: BTreeMap<String, String>,
+    /// Architecture (`aarch64`, `x86_64`) → BLAKE3 of the signed manifest.
+    pub manifests: BTreeMap<String, String>,
 }
 
 /// What core knows about the release an edge runs (from its `hello`).
@@ -819,7 +819,7 @@ fn release_offer(edge: &EdgeDef, state: &EdgeState) -> (Option<ReleaseOffer>, Op
         .running
         .arch
         .as_deref()
-        .and_then(|arch| rel.tarballs.get(arch))
+        .and_then(|arch| rel.manifests.get(arch))
         .cloned()
     else {
         return (None, None);
@@ -1140,7 +1140,7 @@ mod tests {
             .insert("async_key".into(), value("must-not-leak", "r-async"));
         s.release = Some(ReleaseInput {
             version: "1.4.0".into(),
-            tarballs: [("aarch64".to_string(), "ab".repeat(32))].into(),
+            manifests: [("aarch64".to_string(), "ab".repeat(32))].into(),
         });
         s.running = EdgeRunning {
             version: Some("1.3.0".into()),

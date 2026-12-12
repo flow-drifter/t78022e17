@@ -1034,7 +1034,7 @@ async fn a_blob_goes_only_once_nothing_names_it() {
             )?;
             let set = put(&tx, jiff::Timestamp::now(), &dir, kind::VERDICT_SET, b"verdict-set bytes a release holds")?;
             tx.execute(
-                "INSERT INTO edge_releases(version, arch, blob, minisig, added_at) VALUES ('0.0.7', 'x86_64', ?1, 'sig', ?2)",
+                "INSERT INTO edge_releases(version, arch, blob, minisig, added_at, edge_blob, helper_blob, updater_blob) VALUES ('0.0.7', 'x86_64', ?1, 'sig', ?2, ?1, ?1, ?1)",
                 rusqlite::params![set, now],
             )?;
             let download = put(&tx, jiff::Timestamp::now(), &dir, kind::DOWNLOAD, b"downloaded bytes a bundle version holds")?;

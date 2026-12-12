@@ -70,28 +70,46 @@ had since moved on.
 
 **Consequences.** After a core rollback, edges stay on the newer release until an operator
 downgrades them one by one, or core is updated again. That is deliberate: the edge is the part
-that answers DNS, and it was working. The updater is unchanged: the edge marks the handoff
-(`pending.json` `rollback`) for a downgrade request it accepted, and the updater installs an
-older release only when the handoff is so marked. The UI's Update button needs a confirm step
-that sends `downgrade: true` when `release_state.next` is `downgrade`.
+that answers DNS, and it was working. The edge passes the approved
+`downgrade_from` to the updater, which checks the source version again against
+`bin/current` and requires a request ID before installing an older release.
 
-## 2. A release that couldn't be staged is not a release that failed verification (#167)
+## 2. Transfer failures and release verification (#167, #683)
 
-**Context.** The updater copies the handed-over release into its own staging directory and
-verifies the copy. Every failure there was reported with stage `verify`, and the edge blocks a
-release that failed `verify` until core offers another. A full disk or a read error during the
-copy therefore blocked a good release for good.
+The [live transfer](../edge-release.md) starts when the edge writes `pending.json`.
+A pending file alone cannot retire an install request. The updater acknowledges
+handoff after verifying and syncing every executable and publishing the version
+directory, before generating units or restarting. The edge records the request
+on acknowledgement or on a terminal updater result. A restart during download
+leaves the request eligible for another attempt. If activation is interrupted
+after handoff, the updater can finish the pending request from verified local
+files even when the edge has already acknowledged it. If recovery cannot clean
+up the old snapshot, the updater keeps the request pending and stops before
+another switch. Systemd waits 15 seconds before restarting a failed updater,
+longer than the service's 10-second start limit interval.
 
-**Options.** (a) Keep one stage and stop blocking on it. (b) Split the stage by what failed.
+The transfer task records the acknowledgement before releasing the download
+slot. If an updater result or another install acknowledgement arrived during
+the transfer, the edge leaves that state intact and relies on the updater
+result for this request. A delayed socket receipt therefore cannot undo a
+retryable failure. If the receipt arrived first, importing the failure reopens
+only the matching acknowledgement. Each retry checks the offer again,
+including the approved source version for a downgrade. An unrelated DNS flush
+leaves the current install acknowledgement intact.
 
-**Decision.** (b). `stage` is a local fault while staging (missing source, no space, I/O error,
-permissions): nothing was learned about the release, and it is handed over again on the next
-request or `auto_update` round. `verify` is a finding about the release itself (no usable key,
-signature mismatch, larger than the bound): it stays blocked until core offers another. The
-updater classifies each error where it occurs (`release::StagingError`), so a new failure path
-has to choose.
+A terminal result can supply a missing acknowledgement. Request IDs carry no
+ordering information. When a different ID is already acknowledged, the edge
+reports the outcome and remembers the completed ID in its bounded history.
+Only a matching offer from core can make that ID current, without installing
+the same release again.
 
-**Consequences.** `update_failed` events and `update-result.json` carry `stage: "stage"` for
-local faults. `blocks_reinstall` doesn't list it. A source that is missing or a symlink counts as
-local (the handoff was damaged, not the release); a tarball over the size bound counts as
-`verify`, because no retry makes it smaller.
+- A wrong manifest signature, architecture, version or signed format fails at
+  `verify`. The edge blocks that release until the offer changes. A mismatch
+  between the downloaded document and the offered digest is retried by the edge
+  before asking the updater to authenticate anything.
+- A timeout, short transfer, corrupt payload, full disk or local I/O error during
+  staging fails at `stage`. The edge retries with backoff, keeping the request ID.
+  Lock contention (`locked`) also permits another attempt. The updater rechecks
+  all retained executables and restarts an incomplete file from byte zero.
+- A unit or readiness failure rolls back locally. A duplicate request with a
+  terminal result leaves that result in place and does no work.

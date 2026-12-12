@@ -1,12 +1,13 @@
 //! Test support: a fake [`System`] with a small model of systemd (unit files, enablement links,
 //! active states, daemon-reload, `Requires=`/`Wants=` on start, a reboot), injected failures and
-//! simulated crashes, plus builders for signed release tarballs.
+//! simulated crashes, plus signed release fixtures.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, Metadata};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,6 +54,7 @@ pub struct State {
     /// `systemctl` command lines (prefix match) that fail, with how many more times.
     pub fail: Vec<(String, u32)>,
     pub units_out: HashMap<String, Vec<u8>>,
+    pub payloads: HashMap<[u8; 32], [Vec<u8>; 3]>,
     pub ready: Ready,
     pub data_dir: String,
     pub bin_dir: String,
@@ -114,6 +116,7 @@ impl FakeSystem {
                 stale_starts: vec![],
                 fail: vec![],
                 units_out: HashMap::new(),
+                payloads: HashMap::new(),
                 ready: Ready::All,
                 data_dir: layout.default_data_dir.into(),
                 bin_dir: layout.bin_dir.into(),
@@ -639,6 +642,32 @@ impl System for FakeSystem {
         Ok(st.rand)
     }
 
+    fn release_stream(&self, _: &crate::fsx::Dir, _: u32) -> io::Result<UnixStream> {
+        if self.st.borrow().payloads.is_empty() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let (updater, mut edge) = UnixStream::pair()?;
+        let payloads = self.st.borrow().payloads.clone();
+        std::thread::spawn(move || -> io::Result<()> {
+            let mut id = [0; 32];
+            edge.read_exact(&mut id)?;
+            let files = payloads
+                .get(&id)
+                .ok_or_else(|| io::Error::other("unexpected manifest"))?;
+            let mut index = [0];
+            while edge.read_exact(&mut index).is_ok() && index[0] != u8::MAX {
+                let file = &files[usize::from(index[0])];
+                edge.write_all(file)?;
+                if file.is_empty() {
+                    break;
+                }
+                edge.write_all(&index)?;
+            }
+            Ok(())
+        });
+        Ok(updater)
+    }
+
     fn chown(&self, _file: &File, logical: &Path, uid: u32, gid: u32) -> io::Result<()> {
         let mut st = self.st.borrow_mut();
         if st.fail_chown.contains(&logical.display().to_string()) {
@@ -678,90 +707,6 @@ impl System for FakeSystem {
     }
 }
 
-/// A tar entry for test tarballs.
-#[derive(Clone, Debug)]
-pub struct TarEntry {
-    pub path: String,
-    pub kind: tar::EntryType,
-    pub data: Vec<u8>,
-    pub link: String,
-}
-
-impl TarEntry {
-    pub fn file(path: &str, data: &[u8]) -> TarEntry {
-        TarEntry {
-            path: path.into(),
-            kind: tar::EntryType::Regular,
-            data: data.to_vec(),
-            link: String::new(),
-        }
-    }
-    pub fn dir(path: &str) -> TarEntry {
-        TarEntry {
-            path: path.into(),
-            kind: tar::EntryType::Directory,
-            data: vec![],
-            link: String::new(),
-        }
-    }
-    pub fn symlink(path: &str, target: &str) -> TarEntry {
-        TarEntry {
-            path: path.into(),
-            kind: tar::EntryType::Symlink,
-            data: vec![],
-            link: target.into(),
-        }
-    }
-    pub fn hardlink(path: &str, target: &str) -> TarEntry {
-        TarEntry {
-            path: path.into(),
-            kind: tar::EntryType::Link,
-            data: vec![],
-            link: target.into(),
-        }
-    }
-    pub fn fifo(path: &str) -> TarEntry {
-        TarEntry {
-            path: path.into(),
-            kind: tar::EntryType::Fifo,
-            data: vec![],
-            link: String::new(),
-        }
-    }
-}
-
-/// Builds a `.tar.gz`. Paths are written raw into the header, so tests can build archives a
-/// well-behaved tar would refuse to (`../x`, `/etc/x`).
-pub fn tar_gz(entries: &[TarEntry]) -> Vec<u8> {
-    let mut raw = Vec::new();
-    for e in entries {
-        let mut h = tar::Header::new_gnu();
-        {
-            let name = &mut h.as_old_mut().name;
-            name.fill(0);
-            name[..e.path.len()].copy_from_slice(e.path.as_bytes());
-        }
-        h.set_entry_type(e.kind);
-        h.set_size(e.data.len() as u64);
-        h.set_mode(0o755);
-        h.set_mtime(0);
-        if !e.link.is_empty() {
-            let l = &mut h.as_old_mut().linkname;
-            l.fill(0);
-            l[..e.link.len()].copy_from_slice(e.link.as_bytes());
-        }
-        h.set_cksum();
-        raw.extend_from_slice(h.as_bytes());
-        raw.extend_from_slice(&e.data);
-        let pad = (512 - e.data.len() % 512) % 512;
-        raw.extend(std::iter::repeat_n(0u8, pad));
-    }
-    raw.extend(std::iter::repeat_n(0u8, 1024));
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    gz.write_all(&raw).unwrap();
-    gz.finish().unwrap()
-}
-
 /// A release signing key.
 pub struct Keys {
     pub kp: minisign::KeyPair,
@@ -780,14 +725,6 @@ impl Keys {
             .unwrap()
             .into_string()
     }
-}
-
-/// The three binaries of a test release.
-pub fn release_entries(version: &str) -> Vec<TarEntry> {
-    BINARIES
-        .iter()
-        .map(|b| TarEntry::file(b, format!("#!{b} {version}\n").as_bytes()))
-        .collect()
 }
 
 /// A temporary root with a fake system, an installed layout and a release key.
@@ -887,31 +824,45 @@ impl World {
     /// Places a signed release of `version` as the edge would, with `units` as its `units`
     /// output (this version's units when `None`).
     pub fn release(&self, version: &str, units: Option<BTreeMap<String, String>>) {
-        let comment = format!("picket-edge {version} x86_64");
-        self.release_raw(version, &release_entries(version), &comment, &self.keys);
+        let files = BINARIES.map(|name| format!("#!{name} {version}\n").into_bytes());
+        let bytes = picket_release::generate(version, "x86_64", |name| {
+            Ok(std::io::Cursor::new(format!("#!{name} {version}\n")))
+        })
+        .unwrap();
+        let sig = self
+            .keys
+            .sign(&bytes, &format!("picket-edge-manifest {version} x86_64"));
+        let manifest = picket_release::Manifest::verify(
+            &bytes[..],
+            sig.as_bytes(),
+            std::slice::from_ref(&self.keys.pub_b64),
+            version,
+            "x86_64",
+        )
+        .unwrap();
+        self.sys
+            .st
+            .borrow_mut()
+            .payloads
+            .insert(*manifest.id().as_bytes(), files);
+        let metadata = crate::api::Pending {
+            version: version.to_string(),
+            manifest: String::from_utf8(bytes).unwrap(),
+            minisig: sig,
+            blake3: manifest.id().to_string(),
+            ..Default::default()
+        };
+        std::fs::write(
+            self.src.path().join(version),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
         let units = units.unwrap_or_else(|| self.units());
         self.sys
             .st
             .borrow_mut()
             .units_out
             .insert(version.into(), Self::units_json(&units));
-    }
-
-    pub fn release_raw(&self, version: &str, entries: &[TarEntry], comment: &str, keys: &Keys) {
-        let tar = tar_gz(entries);
-        let sig = keys.sign(&tar, comment);
-        let dir = self.real(
-            Path::new(self.layout.default_data_dir)
-                .join("releases")
-                .join(version),
-        );
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(format!("picket-edge-{version}-x86_64.tar.gz")), &tar).unwrap();
-        std::fs::write(
-            dir.join(format!("picket-edge-{version}-x86_64.tar.gz.minisig")),
-            sig,
-        )
-        .unwrap();
     }
 
     pub fn pending_path(&self) -> PathBuf {
@@ -922,7 +873,15 @@ impl World {
         let p = crate::api::Pending {
             version: version.into(),
             request_id: request_id.map(Into::into),
-            rollback,
+            downgrade_from: if rollback { self.current() } else { None },
+            ..if crate::api::is_release_version(version) {
+                std::fs::read(self.src.path().join(version))
+                    .ok()
+                    .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            }
         };
         std::fs::create_dir_all(self.pending_path().parent().unwrap()).unwrap();
         std::fs::write(self.pending_path(), serde_json::to_vec(&p).unwrap()).unwrap();

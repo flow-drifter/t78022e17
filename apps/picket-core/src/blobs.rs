@@ -69,6 +69,9 @@ pub const REFERENCES: &[(&str, &str)] = &[
     // already had would otherwise go in between.
     ("feed_state", "seen_blake3"),
     ("edge_releases", "blob"),
+    ("edge_releases", "edge_blob"),
+    ("edge_releases", "helper_blob"),
+    ("edge_releases", "updater_blob"),
 ];
 
 /// An SQL condition, true when no row of [`REFERENCES`] names the blob `<alias>.blake3`.

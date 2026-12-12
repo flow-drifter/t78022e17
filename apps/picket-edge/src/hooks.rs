@@ -119,18 +119,14 @@ pub trait RequestHandler: Send + Sync {
     }
 }
 
-/// The self-update handoff (edge.md §14 step 1: download, verify, write `pending.json`). The
-/// rules that decide whether to install at all are the foundation's (`update` module); this is
-/// called only when they allow it. `Ok(true)` once handed to the updater (the id then counts as
-/// applied), `Ok(false)` to retry later.
+/// Called after the installation rules allow an update. The transfer task
+/// records the request when the updater acknowledges durable handoff.
 #[async_trait]
 pub trait UpdateHandoff: Send + Sync {
-    async fn hand_off(&self, edge: &Edge, req: &InstallNow, offer: &ReleaseOffer) -> anyhow::Result<bool>;
-    /// `auto_update` (edge.md §14 When): hand over the offered release with no request id,
-    /// called only when the foundation's rules allow it ([`crate::release::auto_due`]).
-    /// `Ok(true)` once handed over.
-    async fn auto_update(&self, _edge: &Edge, _offer: &ReleaseOffer) -> anyhow::Result<bool> {
-        Ok(false)
+    async fn hand_off(&self, edge: &Edge, req: &InstallNow, offer: &ReleaseOffer) -> anyhow::Result<()>;
+    /// Start an automatic update without a request ID when [`crate::release::auto_due`] allows it.
+    async fn auto_update(&self, _edge: &Edge, _offer: &ReleaseOffer) -> anyhow::Result<()> {
+        Ok(())
     }
     /// `picket-edge update --install` (edge.md §14 When): hand over the offered release here and
     /// now, through the same handoff as the two above, so one download runs at a time.
@@ -142,7 +138,7 @@ pub trait UpdateHandoff: Send + Sync {
 /// What [`UpdateHandoff::hand_off_now`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandOff {
-    /// `pending.json` names the release.
+    /// The updater has verified and published the release directory.
     Done,
     /// The download started and goes on in its own task past the admin command's budget; it
     /// hands the release over when it ends, or logs why not (edge.md §14).
@@ -251,8 +247,8 @@ pub struct NoHandoff;
 
 #[async_trait]
 impl UpdateHandoff for NoHandoff {
-    async fn hand_off(&self, _edge: &Edge, _req: &InstallNow, _offer: &ReleaseOffer) -> anyhow::Result<bool> {
-        Ok(false)
+    async fn hand_off(&self, _edge: &Edge, _req: &InstallNow, _offer: &ReleaseOffer) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 

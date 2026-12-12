@@ -15,8 +15,7 @@ use serde_json::json;
 
 const VERSION: &str = picket_api::VERSION;
 
-/// Writes `<dir>/<VERSION>/picket-edge-<VERSION>-<arch>.tar.gz` and its signature, signed with
-/// `sk` and the trusted comment `comment`. Returns the tarball.
+/// Write three different payloads. Return the exact bytes of the signed manifest.
 fn write_release(
     dir: &Path,
     arch: &str,
@@ -36,27 +35,30 @@ fn write_release_of(
     pk: &minisign::PublicKey,
     comment: &str,
 ) -> Vec<u8> {
-    let d = dir.join(version);
+    let d = dir.join(version).join(format!("picket-edge-{version}-{arch}"));
     std::fs::create_dir_all(&d).unwrap();
-    let mut tar: Vec<u8> = version.as_bytes().to_vec();
-    tar.extend((0..200_000u32).map(|i| (i % 251) as u8));
-    let sig = minisign::sign(Some(pk), sk, Cursor::new(&tar), Some(comment), None).unwrap();
-    let name = format!("picket-edge-{version}-{arch}.tar.gz");
-    std::fs::write(d.join(&name), &tar).unwrap();
-    std::fs::write(d.join(format!("{name}.minisig")), sig.to_string()).unwrap();
-    tar
+    let manifest = picket_release::generate(version, arch, |name| {
+        let path = d.join(name);
+        std::fs::write(&path, format!("{name} {version} {arch}").repeat(5000))?;
+        std::fs::File::open(path)
+    })
+    .unwrap();
+    let sig = minisign::sign(Some(pk), sk, Cursor::new(&manifest), Some(comment), None).unwrap();
+    std::fs::write(d.join("manifest.json"), &manifest).unwrap();
+    std::fs::write(d.join("manifest.json.minisig"), sig.to_string()).unwrap();
+    manifest
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_release_is_offered_per_edge_and_served() {
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
-    let tar = write_release(
+    let manifest = write_release(
         rel.path(),
         "x86_64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {VERSION} x86_64"),
+        &format!("picket-edge-manifest {VERSION} x86_64"),
     );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
@@ -69,9 +71,9 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
     .await;
     let offer = c.state.edges.releases.offer().expect("a release is offered");
     assert_eq!(offer.version, VERSION);
-    let b3 = picket_api::ids::object_id(&tar);
-    assert_eq!(offer.tarballs.get("x86_64"), Some(&b3));
-    assert!(!offer.tarballs.contains_key("aarch64"));
+    let b3 = picket_api::ids::object_id(&manifest);
+    assert_eq!(offer.manifests.get("x86_64"), Some(&b3));
+    assert!(!offer.manifests.contains_key("aarch64"));
 
     // An older edge: offered core's version.
     let old = FakeEdge::registered(&c, "old").await;
@@ -174,18 +176,16 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
     common::wait::settled(&c).await;
     assert!(arm.config(None).await.2["release"].is_null());
 
-    // The tarball and its signature are served (immutable, ETag = BLAKE3).
+    // The manifest and its signature are served (immutable, ETag = BLAKE3).
     let r = old
-        .get(&format!(
-            "/objects/releases/{VERSION}/picket-edge-{VERSION}-x86_64.tar.gz"
-        ))
+        .get(&format!("/objects/releases/{VERSION}/x86_64/manifest.json"))
         .await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["etag"], format!("\"{b3}\"").as_str());
-    assert_eq!(r.bytes().await.unwrap().as_ref(), tar.as_slice());
+    assert_eq!(r.bytes().await.unwrap().as_ref(), manifest.as_slice());
     let r = old
         .get(&format!(
-            "/objects/releases/{VERSION}/picket-edge-{VERSION}-x86_64.tar.gz.minisig"
+            "/objects/releases/{VERSION}/x86_64/manifest.json.minisig"
         ))
         .await;
     assert_eq!(r.status(), 200);
@@ -193,14 +193,12 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
         r.text()
             .await
             .unwrap()
-            .contains(&format!("picket-edge {VERSION} x86_64"))
+            .contains(&format!("picket-edge-manifest {VERSION} x86_64"))
     );
     assert_eq!(
-        old.get(&format!(
-            "/objects/releases/{VERSION}/picket-edge-{VERSION}-aarch64.tar.gz"
-        ))
-        .await
-        .status(),
+        old.get(&format!("/objects/releases/{VERSION}/aarch64/manifest.json"))
+            .await
+            .status(),
         404
     );
 
@@ -261,7 +259,7 @@ async fn a_bundled_release_failing_its_check_offers_nothing_and_alerts() {
         "x86_64",
         &other.sk,
         &other.pk,
-        &format!("picket-edge {VERSION} x86_64"),
+        &format!("picket-edge-manifest {VERSION} x86_64"),
     );
     // Signed by the right key, but its trusted comment names another architecture.
     write_release(
@@ -269,7 +267,7 @@ async fn a_bundled_release_failing_its_check_offers_nothing_and_alerts() {
         "aarch64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {VERSION} x86_64"),
+        &format!("picket-edge-manifest {VERSION} x86_64"),
     );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
@@ -293,11 +291,9 @@ async fn a_bundled_release_failing_its_check_offers_nothing_and_alerts() {
     let (_ws, _) = e.session(hello("b1")).await;
     assert!(e.config(None).await.2["release"].is_null());
     assert_eq!(
-        e.get(&format!(
-            "/objects/releases/{VERSION}/picket-edge-{VERSION}-x86_64.tar.gz"
-        ))
-        .await
-        .status(),
+        e.get(&format!("/objects/releases/{VERSION}/x86_64/manifest.json"))
+            .await
+            .status(),
         404
     );
     assert!(
@@ -317,14 +313,14 @@ async fn a_bundled_release_failing_its_check_offers_nothing_and_alerts() {
         "x86_64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {VERSION} x86_64"),
+        &format!("picket-edge-manifest {VERSION} x86_64"),
     );
     write_release(
         rel.path(),
         "aarch64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {VERSION} aarch64"),
+        &format!("picket-edge-manifest {VERSION} aarch64"),
     );
     c.state.edges.releases.register(&c.state).await.unwrap();
     assert!(c.state.edges.releases.offer().is_some());
@@ -363,12 +359,12 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
     // release is old), then every blob nothing names. A blob another row still names stays.
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
-    let tar = write_release(
+    let manifest = write_release(
         rel.path(),
         "x86_64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {VERSION} x86_64"),
+        &format!("picket-edge-manifest {VERSION} x86_64"),
     );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
@@ -380,7 +376,7 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
     )
     .await;
     c.state.clock.pin(true);
-    let b3 = picket_api::ids::object_id(&tar);
+    let b3 = picket_api::ids::object_id(&manifest);
     let long_ago = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 30)));
     let dir = c.state.data_dir.clone();
     let b3_core = b3.clone();
@@ -396,7 +392,7 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
             let orphan = picket_core::blobs::put(&tx, jiff::Timestamp::now(), &dir, kind, b"a replaced edge release")?;
             for (version, blob) in [("0.0.1", &old), ("0.0.2", &b3_core)] {
                 tx.execute(
-                    "INSERT INTO edge_releases(version, arch, blob, minisig, added_at) VALUES (?1, 'x86_64', ?2, 'sig', ?3)",
+                    "INSERT INTO edge_releases(version, arch, blob, minisig, added_at, edge_blob, helper_blob, updater_blob) VALUES (?1, 'x86_64', ?2, 'sig', ?3, ?2, ?2, ?2)",
                     rusqlite::params![version, blob, long_ago],
                 )?;
             }
@@ -407,7 +403,7 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
         .unwrap();
     let e = FakeEdge::registered(&c, "e").await;
     let (_ws, _) = e.session(hello("b1")).await;
-    let path = |v: &str| format!("/objects/releases/{v}/picket-edge-{v}-x86_64.tar.gz");
+    let path = |v: &str| format!("/objects/releases/{v}/x86_64/manifest.json");
     let versions = || async {
         c.state
             .db
@@ -466,7 +462,7 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
     assert_eq!(e.get(&path("0.0.1")).await.status(), 404);
     let r = e.get(&path(VERSION)).await;
     assert_eq!(r.status(), 200);
-    assert_eq!(r.bytes().await.unwrap().as_ref(), tar.as_slice());
+    assert_eq!(r.bytes().await.unwrap().as_ref(), manifest.as_slice());
 }
 
 /// Core with the signed releases of `versions` (x86_64) in its release directory; it registers
@@ -482,7 +478,7 @@ async fn core_with_releases_on(
 ) -> (common::Core, tempfile::TempDir, Vec<Vec<u8>>) {
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
-    let tars = versions
+    let manifests = versions
         .iter()
         .map(|v| {
             write_release_of(
@@ -491,7 +487,7 @@ async fn core_with_releases_on(
                 "x86_64",
                 &kp.sk,
                 &kp.pk,
-                &format!("picket-edge {v} x86_64"),
+                &format!("picket-edge-manifest {v} x86_64"),
             )
         })
         .collect();
@@ -506,7 +502,7 @@ async fn core_with_releases_on(
     )
     .await;
     c.state.clock.pin(true);
-    (c, rel, tars)
+    (c, rel, manifests)
 }
 
 /// #279: release retention reads core's clock. A release nothing offers is marked unoffered at
@@ -564,7 +560,7 @@ async fn backdate_73h(c: &common::Core, sql: &'static str) {
 }
 
 fn release_path(v: &str) -> String {
-    format!("/objects/releases/{v}/picket-edge-{v}-x86_64.tar.gz")
+    format!("/objects/releases/{v}/x86_64/manifest.json")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -576,7 +572,7 @@ async fn a_held_config_gets_the_new_release_and_the_one_it_was_offered_stays() {
     // core may still serve offers stays (the edge may be acting on it), and its 72 h run from
     // when none does.
     const OLD: &str = "0.0.1";
-    let (c, _rel, tars) = core_with_releases(&[OLD, VERSION]).await;
+    let (c, _rel, manifests) = core_with_releases(&[OLD, VERSION]).await;
     // The core before the upgrade offered OLD, and the edge was asked to install it now.
     c.state
         .edges
@@ -655,7 +651,7 @@ async fn a_held_config_gets_the_new_release_and_the_one_it_was_offered_stays() {
     assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
     let r = e.get(&release_path(OLD)).await;
     assert_eq!(r.status(), 200, "the release the edge's last manifest offers");
-    assert_eq!(r.bytes().await.unwrap().as_ref(), tars[0].as_slice());
+    assert_eq!(r.bytes().await.unwrap().as_ref(), manifests[0].as_slice());
 
     // The edge fetches the new manifest and reports running what it names: nothing it may act
     // on offers OLD from here, so OLD stays 72 h more, then goes.
@@ -706,10 +702,10 @@ async fn release_bytes_a_feed_run_also_names_are_served_and_kept() {
     // `download` blob. The release is served all the same (its `edge_releases` row names the
     // blob), and its blob stays while any row names it.
     const OLD: &str = "0.0.1";
-    let (c, _rel, tars) = core_with_releases(&[OLD, VERSION]).await;
+    let (c, _rel, manifests) = core_with_releases(&[OLD, VERSION]).await;
     // Start-up's feed runs and builds first (they register blobs and runs of their own).
     common::settled(&c).await;
-    let (dir, tar) = (c.state.data_dir.clone(), tars[0].clone());
+    let (dir, manifest) = (c.state.data_dir.clone(), manifests[0].clone());
     let b3 = c
         .state
         .db
@@ -720,7 +716,7 @@ async fn release_bytes_a_feed_run_also_names_are_served_and_kept() {
                 jiff::Timestamp::now(),
                 &dir,
                 picket_core::blobs::kind::DOWNLOAD,
-                &tar,
+                &manifest,
             )?;
             tx.execute(
                 "INSERT INTO feed_runs(feed_id, downloaded_at, status, blob, error)
@@ -743,7 +739,7 @@ async fn release_bytes_a_feed_run_also_names_are_served_and_kept() {
     assert!(eventually(|| async { e.config(None).await.2["release"]["version"] == OLD }).await);
     let r = e.get(&release_path(OLD)).await;
     assert_eq!(r.status(), 200, "the offered release, whatever kind its blob has");
-    assert_eq!(r.bytes().await.unwrap().as_ref(), tars[0].as_slice());
+    assert_eq!(r.bytes().await.unwrap().as_ref(), manifests[0].as_slice());
 
     // Core moves on; 72 h later OLD's rows go, but the feed run still names the bytes.
     c.state.edges.releases.register(&c.state).await.unwrap();
@@ -796,10 +792,10 @@ async fn release_bytes_a_feed_run_also_names_are_served_and_kept() {
     assert!(row.is_some() && p.exists(), "the feed run still names it");
 }
 
-/// The status of `GET /objects/releases/<version>/picket-edge-<version>-<arch>.tar.gz[suffix]`.
+/// The status of `GET /objects/releases/<version>/<arch>/manifest.json[suffix]`.
 async fn release_status(e: &FakeEdge, version: &str, arch: &str, suffix: &str) -> u16 {
     e.get(&format!(
-        "/objects/releases/{version}/picket-edge-{version}-{arch}.tar.gz{suffix}"
+        "/objects/releases/{version}/{arch}/manifest.json{suffix}"
     ))
     .await
     .status()
@@ -839,7 +835,7 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
             arch,
             &kp.sk,
             &kp.pk,
-            &format!("picket-edge {VERSION} {arch}"),
+            &format!("picket-edge-manifest {VERSION} {arch}"),
         );
     }
     const OLD: &str = "0.0.9";
@@ -849,7 +845,7 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
         "x86_64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {OLD} x86_64"),
+        &format!("picket-edge-manifest {OLD} x86_64"),
     );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
@@ -862,11 +858,22 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
     .await;
     let e = FakeEdge::registered(&c, "e").await;
     let (_ws, _) = e.session(hello("b1")).await;
+    // Each architecture gets its own raw executable bytes over the normal edge port.
+    for arch in ["aarch64", "x86_64"] {
+        for name in picket_release::BINARIES {
+            let response = e.get(&format!("/objects/releases/{VERSION}/{arch}/{name}")).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                format!("{name} {VERSION} {arch}").repeat(5000).as_bytes()
+            );
+        }
+    }
     // An earlier start's valid registration, and another version's.
     let releases = &c.state.edges.releases;
     assert!(releases.register_version(&c.state, OLD).await.unwrap().is_some());
     let offer = releases.register(&c.state).await.unwrap().expect("offered");
-    assert_eq!(offer.tarballs.len(), 2);
+    assert_eq!(offer.manifests.len(), 2);
     for arch in ["x86_64", "aarch64"] {
         assert_eq!(release_status(&e, VERSION, arch, "").await, 200, "{arch}");
     }
@@ -877,7 +884,7 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
         "aarch64",
         &other.sk,
         &other.pk,
-        &format!("picket-edge {VERSION} aarch64"),
+        &format!("picket-edge-manifest {VERSION} aarch64"),
     );
     assert!(releases.register(&c.state).await.unwrap().is_none());
     assert!(releases.offer().is_none());
@@ -909,10 +916,10 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
         "aarch64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {VERSION} aarch64"),
+        &format!("picket-edge-manifest {VERSION} aarch64"),
     );
     let offer = releases.register(&c.state).await.unwrap().expect("offered");
-    assert_eq!(offer.tarballs.len(), 2);
+    assert_eq!(offer.manifests.len(), 2);
     for arch in ["x86_64", "aarch64"] {
         assert_eq!(release_status(&e, VERSION, arch, "").await, 200, "{arch}");
     }
@@ -927,28 +934,26 @@ async fn a_release_failing_on_one_architecture_registers_none_of_it() {
 
     // An architecture the directory no longer holds isn't offered or downloadable.
     let d = rel.path().join(VERSION);
-    let name = format!("picket-edge-{VERSION}-aarch64.tar.gz");
-    std::fs::remove_file(d.join(&name)).unwrap();
-    std::fs::remove_file(d.join(format!("{name}.minisig"))).unwrap();
+    std::fs::remove_dir_all(d.join(format!("picket-edge-{VERSION}-aarch64"))).unwrap();
     let offer = releases.register(&c.state).await.unwrap().expect("offered");
-    assert_eq!(offer.tarballs.keys().collect::<Vec<_>>(), ["x86_64"]);
+    assert_eq!(offer.manifests.keys().collect::<Vec<_>>(), ["x86_64"]);
     assert_eq!(release_status(&e, VERSION, "aarch64", "").await, 404);
     assert_eq!(release_rows(&c, VERSION).await, 1);
 }
 
 /// #140 item 60: a release blob already in the store is reused only when its bytes hash to the
-/// release's. One of the expected length with other bytes is repaired from the verified tarball
+/// release's. One of the expected length with other bytes is repaired from the verified manifest
 /// at the next registration.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_tarball() {
+async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_manifest() {
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
-    let tar = write_release(
+    let manifest = write_release(
         rel.path(),
         "x86_64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {VERSION} x86_64"),
+        &format!("picket-edge-manifest {VERSION} x86_64"),
     );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
@@ -961,19 +966,19 @@ async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_tarball() {
     .await;
     let releases = &c.state.edges.releases;
     assert!(releases.register(&c.state).await.unwrap().is_some());
-    let b3 = picket_api::ids::object_id(&tar);
+    let b3 = picket_api::ids::object_id(&manifest);
     let blob = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
-    assert_eq!(std::fs::read(&blob).unwrap(), tar);
+    assert_eq!(std::fs::read(&blob).unwrap(), manifest);
 
-    let mut damaged = tar.clone();
+    let mut damaged = manifest.clone();
     let last = damaged.len() - 1;
     damaged[last] ^= 0xff;
     std::fs::write(&blob, &damaged).unwrap();
     assert!(releases.register(&c.state).await.unwrap().is_some());
     assert_eq!(
         std::fs::read(&blob).unwrap(),
-        tar,
-        "repaired from the verified tarball"
+        manifest,
+        "repaired from the verified manifest"
     );
 }
 
@@ -992,12 +997,12 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     }
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
-    let tar = write_release(
+    let manifest = write_release(
         rel.path(),
         "x86_64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {VERSION} x86_64"),
+        &format!("picket-edge-manifest {VERSION} x86_64"),
     );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
@@ -1011,7 +1016,7 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     let releases = &c.state.edges.releases;
     assert!(releases.register(&c.state).await.unwrap().is_some());
     assert!(!releases.storage_failed());
-    let b3 = picket_api::ids::object_id(&tar);
+    let b3 = picket_api::ids::object_id(&manifest);
     let prefix = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
     let prefix = prefix.parent().unwrap().to_path_buf();
     std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -1064,7 +1069,7 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
         "x86_64",
         &other.sk,
         &other.pk,
-        &format!("picket-edge {VERSION} x86_64"),
+        &format!("picket-edge-manifest {VERSION} x86_64"),
     );
     assert!(releases.register(&c.state).await.unwrap().is_none());
     assert!(!releases.storage_failed());
@@ -1080,19 +1085,19 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
-    let tar = write_release(
+    let manifest = write_release(
         rel.path(),
         "x86_64",
         &kp.sk,
         &kp.pk,
-        &format!("picket-edge {VERSION} x86_64"),
+        &format!("picket-edge-manifest {VERSION} x86_64"),
     );
     write_release(
         rel.path(),
         "aarch64",
         &other.sk,
         &other.pk,
-        &format!("picket-edge {VERSION} aarch64"),
+        &format!("picket-edge-manifest {VERSION} aarch64"),
     );
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
@@ -1104,11 +1109,11 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
     )
     .await;
     let releases = &c.state.edges.releases;
-    let b3 = picket_api::ids::object_id(&tar);
+    let b3 = picket_api::ids::object_id(&manifest);
     let blob = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
     let place = || {
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
-        std::fs::write(&blob, &tar).unwrap();
+        std::fs::write(&blob, &manifest).unwrap();
     };
     // What a registration interrupted before its commit left: the file in the store, no row,
     // and a staging file of a copy interrupted two hours ago.

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Finish a cargo-deb build with both signed releases. Run before checksumming
+# the package, with the same public key as the binaries were built to trust.
+set -eu
+version=$1
+deb=$2
+releases=$3
+key=$4
+case "$version" in
+	*[!0-9.]*|*..*|*.*.*.*) echo "invalid release version" >&2; exit 1 ;;
+	[0-9]*.[0-9]*.[0-9]*) ;;
+	*) echo "expected a three-part release version" >&2; exit 1 ;;
+esac
+test "$(dpkg-deb -f "$deb" Package)" = picket-core
+case "$(dpkg-deb -f "$deb" Version)" in
+	"$version"|"$version"-*) ;;
+	*) echo "core and edge versions differ" >&2; exit 1 ;;
+esac
+
+work=$(mktemp -d "$(dirname "$deb")/.bundle-XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+tree="$work/root"
+dpkg-deb --raw-extract "$deb" "$tree"
+destination="$tree/usr/share/picket-core/edge/$version"
+for arch in x86_64 aarch64; do
+	name="picket-edge-$version-$arch"
+	install -d -m 0755 "$destination/$name"
+	for file in manifest.json manifest.json.minisig picket-edge picket-edge-helper picket-edge-update; do
+		install -m 0644 "$releases/$name/$file" "$destination/$name/"
+	done
+	cargo run --quiet --locked -p picket-release -- verify "$version" "$arch" "$destination/$name" "$key"
+done
+(
+	cd "$tree"
+	find . -path ./DEBIAN -prune -o -type f -printf '%P\0' |
+		LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums
+	size=$(du --exclude=DEBIAN -ks . | cut -f1)
+	sed -i "s/^Installed-Size:.*/Installed-Size: $size/" DEBIAN/control
+)
+dpkg-deb --build --root-owner-group -Zxz -z3 "$tree" "$work/complete.deb"
+mv "$work/complete.deb" "$deb"
