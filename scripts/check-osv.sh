@@ -16,7 +16,8 @@ if [ $# -eq 0 ]; then
 else
     # The files osv-scanner reads for the ecosystems in ci.yml's `deps` filter.
     changed=$(git diff --name-only --diff-filter=d "$1" -- \
-        '*Cargo.lock' '*package-lock.json' '*go.mod' '*requirements*.txt' '*uv.lock')
+        '*Cargo.lock' '*package-lock.json' '*go.mod' '*requirements*.txt' '*uv.lock' \
+        '*poetry.lock' '*pdm.lock' '*Pipfile.lock' '*pylock*.toml')
     if [ -z "$changed" ]; then
         echo "check-osv: no lockfile changed"
         exit 0

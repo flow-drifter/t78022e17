@@ -156,6 +156,12 @@ needs an id and a reason in `osv-scanner.toml`. OSV-Scanner reads lockfiles, not
 so it also reports optional dependencies that no build uses. It knows only reported malware: the
 cooldown above, `npm ci --ignore-scripts` and pinned versions cover the time before a report.
 
+Picket has no third-party Python dependencies. If it gains one, the scan must be able to read it:
+`scripts/check-python-deps.py` runs on every PR and fails on a package named only in an install
+command, an unlocked manifest or a script's own dependency block. Use a `pyproject.toml` with a
+committed `uv.lock`, installed with `uv sync --locked`, and add its directory to
+`.github/dependabot.yml`.
+
 `scripts/check-image.sh` runs OSV-Scanner over both container images: core's in `ci.yml`'s container
 job (with a probe package in place of core's `.deb`) and the provider runner's in `packages.yml`. It
 fails only on a vulnerability with a fix available, because Debian's base image always has some that

@@ -224,9 +224,13 @@ jobs:
               - '**/package-lock.json'
               - '**/go.mod'
               - '**/go.sum'
-              - '**/requirements*.txt'
+              - '**/*requirements*.txt'
               - '**/pyproject.toml'
               - '**/uv.lock'
+              - '**/poetry.lock'
+              - '**/pdm.lock'
+              - '**/Pipfile.lock'
+              - '**/pylock*.toml'
               - osv-scanner.toml
               - scripts/check-osv.sh
               - scripts/install-ci-tool.sh
@@ -300,6 +304,12 @@ jobs:
         run: |
           python3 -m unittest scripts/test_check_core_test_sleeps.py
           python3 scripts/check-core-test-sleeps.py
+
+      # A package named only in a command or an unlocked manifest is invisible to OSV-Scanner.
+      - name: Python dependencies are in lockfiles OSV-Scanner reads
+        run: |
+          python3 -m unittest scripts/test_check_python_deps.py
+          python3 scripts/check-python-deps.py
 
       - name: Install zizmor (pinned prebuilt)
         if: &lint-workflows github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.workflows == 'true'
