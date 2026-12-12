@@ -585,6 +585,7 @@ async fn held_install(
     c: &common::Core,
     edge: &FakeEdge,
     reason: picket_core::edges::publish::HeldReason,
+    prior_config: Option<&str>,
 ) -> String {
     let request = picket_core::edges::requests::install_now(&c.state, &edge.id, false)
         .await
@@ -594,8 +595,17 @@ async fn held_install(
     assert_eq!(decision.held.unwrap().reason, reason);
     let (status, etag, body) = edge.manifest(None).await;
     assert_eq!(status, 200);
-    assert_eq!(body.get("config"), Some(&Value::Null));
-    assert!(body.get("secrets").is_none());
+    if let Some(prior) = prior_config {
+        assert_eq!(body["config"], prior);
+        // A fresh edge must be able to fetch the policy by id during the hold.
+        let (status, fetched, config) = edge.config(None).await;
+        assert_eq!(status, 200);
+        assert_eq!(fetched, etag);
+        assert_eq!(config["config_id"], prior);
+    } else {
+        assert_eq!(body.get("config"), Some(&Value::Null));
+        assert!(body.get("secrets").is_none());
+    }
     assert_eq!(body["release"]["version"], picket_api::VERSION);
     assert_eq!(body["requests"]["install_now"]["id"], request);
     assert_eq!(
@@ -690,7 +700,7 @@ async fn update_before_first_policy_survives_core_restart() {
     h["lookup_modules"] = json!([]);
     h["edge_version"] = json!("0.0.1");
     let (ws, _) = edge.session(h.clone()).await;
-    let request = held_install(&c, &edge, HeldReason::MissingModule).await;
+    let request = held_install(&c, &edge, HeldReason::MissingModule, None).await;
     assert!(c.state.edges.publisher.current(&edge.id).is_none());
     let view = picket_core::edges::status::view(&c.state, &edge.id)
         .await
@@ -747,13 +757,14 @@ async fn update_survives_an_incompatible_cached_policy_and_a_sealing_failure() {
     let (_, _, update) = edge.manifest(None).await;
     assert_eq!(update["release"], before["release"]);
     assert!(update["config"].is_null());
-    held_install(&c, &edge, HeldReason::MissingModule).await;
+    held_install(&c, &edge, HeldReason::MissingModule, None).await;
     drop(ws);
 
     let mut h = hello("unsealable");
     h["have"]["secrets_key"] = json!({"id":envelope::key_id(&[0;32]),"public":"A".repeat(43)});
     let (ws, _) = edge.session(h).await;
-    let request = held_install(&c, &edge, HeldReason::CannotSeal).await;
+    let request = held_install(&c, &edge, HeldReason::CannotSeal, before["config"].as_str()).await;
+    assert_eq!(edge.manifest(None).await.2["secrets"], before["secrets"]);
     assert_eq!(
         c.state.edges.publisher.current(&edge.id).unwrap().config_id,
         before["config"]
@@ -789,12 +800,12 @@ async fn update_before_first_policy_while_verdict_directories_exceed_budget() {
         .unwrap();
     let edge = FakeEdge::registered(&c, "budget").await;
     let (_ws, _) = edge.session(hello("over")).await;
-    held_install(&c, &edge, HeldReason::OverBudget).await;
+    held_install(&c, &edge, HeldReason::OverBudget, None).await;
     assert!(c.state.edges.publisher.current(&edge.id).is_none());
 }
 
 /// Decision record 0130 with 0131: core never sends an envelope larger than an edge accepts
-/// (`MAX_ENVELOPE`). The edge keeps the manifest it has, and the configuration view says why;
+/// (`MAX_ENVELOPE`). The edge keeps its policy and envelope. The configuration view says why, and
 /// once the values fit again, they go out.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_envelope_larger_than_an_edge_accepts_is_held_back() {
@@ -860,7 +871,10 @@ async fn an_envelope_larger_than_an_edge_accepts_is_held_back() {
     assert_eq!(view["held"]["reason"], "too_large", "{view}");
     assert_eq!(view["manifest_id"], served.id.as_str());
 
-    held_install(&c, &a, HeldReason::TooLarge).await;
+    held_install(&c, &a, HeldReason::TooLarge, Some(&served.config_id)).await;
+    let (id, _, values) = opened(&a, &kp).await.unwrap();
+    assert_eq!(id, served.manifest.secrets.as_ref().unwrap().id);
+    assert_eq!(values.len(), 1);
 
     // Four of them fit.
     apply(

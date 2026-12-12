@@ -448,6 +448,9 @@ pub fn store_config_file(layout: &DataLayout, hash: &str, canonical: &[u8]) -> R
     if let Ok(b) = fsutil::read_nofollow_bounded(&path, MAX_CONFIG)
         && picket_api::ids::object_id(&b) == hash
     {
+        // A previous write may have renamed this file but failed to sync
+        // its directory. Finish that step before recording it in state.json.
+        fsutil::fsync_dir(&dir)?;
         return Ok(());
     }
     fsutil::atomic_write(&path, canonical, WriteOpts::mode(0o600))?;

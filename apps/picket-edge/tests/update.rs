@@ -155,8 +155,12 @@ async fn release_only_retries_saving_the_running_policy_on_304() {
     let r = start(&d, &core, &rel.pk).await;
     let edge = &r.edge;
     assert!(
-        wait_until(T, || edge.active().object_id.as_ref() == Some(&first)
-            && !edge.state.get().configs.is_empty())
+        wait_until(T, || {
+            let state = edge.state.get();
+            edge.active().object_id.as_ref() == Some(&first)
+                && !state.configs.is_empty()
+                && state.attempt.is_none()
+        })
         .await
     );
 

@@ -74,9 +74,13 @@ An edge over its memory budget keeps its published policy and its bundle and ver
 targets. Core can still publish rotations, flushes, releases and install requests alongside
 that policy.
 
-A missing lookup module, an oversized object or a sealing failure can prevent publication.
-The first policy can also be over budget. When core has no usable manifest carrying the
-current offer, it sends a release-only response at the same authenticated URL. It contains
+A missing lookup module, an oversized object or a sealing failure can block a new policy.
+If the edge supports the previous policy's modules and the manifest still fits, core pairs
+that policy and its sealed envelope with the current release and install request. An edge
+that lost its local copy can fetch the policy again by id.
+
+When the previous policy cannot be served, or a first policy is held back, core can send
+a release-only response at the same authenticated URL. It contains
 `config: null`, `release` (null withdraws an offer) and `requests.install_now`. It has its
 own content ETag and uses the same change notifications. Core rebuilds it at startup from
 the registered release, edge report and persisted requests.
@@ -103,7 +107,7 @@ its rules apply as follows:
   (`picket_api::envelope::MAX_ENVELOPE`, 1 MiB) and checks the manifest again, now that it names
   the envelope. Large secret values were 0130's other example of what validation can't see.
   Each value is at most 16 KiB, but 256 of them would not fit. Either check failing holds the
-  edge as `too_large`, on the manifest it has.
+  edge as `too_large`, on its previous policy.
 - **Validation's room.** Full validation renders each edge from the model alone. A change
   checks only the new model's affected edges first; valid saves never render the old model.
   If an object fails its bounds check, only that object's old counterpart is checked: a save
@@ -184,7 +188,7 @@ config itself carries references, never values.
   secret that is deleted is gone, also for a held edge.
 - A seal that fails is that edge's alone. More than 256 secrets, or an envelope over 1 MiB,
   holds it as `too_large`. A key that core can't encrypt to holds it as `cannot_seal`. Either
-  way the edge keeps the manifest it has, and every other edge is rendered as usual. Validation
+  way the edge keeps its policy and envelope, and every other edge is rendered as usual. Validation
   refuses a configuration whose providers make an edge reference more than 256 secrets
   (`too_many_secrets`).
 - It seals **nothing** while the edge hasn't reported a key (`waiting_for_key`). It never falls
@@ -220,7 +224,7 @@ now. It is sent only after they took it. Core reads that envelope's revisions fr
 - `applied`: core serves, and the edge reports, an envelope with the revision the secret's
   source holds now (its listing, not the revision the last render read).
 - `pending`: the edge doesn't use the revision the source holds now. Core sends it, will soon,
-  or holds it back while the edge keeps its manifest (`missing_module`, `too_large`,
+  or holds it back while the edge keeps its envelope (`missing_module`, `too_large`,
   `cannot_seal`). This is the state whatever core has already sent. An operator revokes the old credential only once every
   edge shows `applied`.
 - `waiting_for_key`, `source_unavailable` or `no_value`.
