@@ -1,0 +1,7 @@
+{
+  "name": "picket-dependency-health",
+  "private": true,
+  "devDependencies": {
+    "knip": "6.55.0"
+  }
+}

@@ -61,6 +61,7 @@ updates:
     directories:
       - /ui
       - /browser-extension
+      - /tools/dependency-health
     schedule:
       interval: weekly
       day: monday

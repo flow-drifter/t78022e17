@@ -1,0 +1,179 @@
+name: Dependency changes
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-changes-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  metadata:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # Missing results are handled by the final job, including setup failures.
+    continue-on-error: true
+    outputs:
+      base: ${{ steps.scan.outputs.base }}
+      scope: ${{ steps.scan.outputs.scope }}
+      status: ${{ steps.scan.outputs.status }}
+      blocked: ${{ steps.scan.outputs.blocked }}
+      warning: ${{ steps.scan.outputs.warning }}
+      details: ${{ steps.scan.outputs.details }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Check dependency changes and upstream metadata
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 -B tools/dependency-health/changes.py metadata >> "$GITHUB_STEP_SUMMARY"
+
+  usage:
+    needs: metadata
+    if: >-
+      !cancelled() && needs.metadata.outputs.base != '' && needs.metadata.outputs.scope != 'none'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      status: ${{ steps.scan.outputs.status }}
+      blocked: ${{ steps.scan.outputs.blocked }}
+      warning: ${{ steps.scan.outputs.warning }}
+      details: ${{ steps.scan.outputs.details }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: head
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: base
+          ref: ${{ needs.metadata.outputs.base }}
+      - name: Test dependency checks
+        working-directory: head
+        run: python3 -B -m unittest discover -s tools/dependency-health
+      - name: Pinned Node and npm cache
+        if: needs.metadata.outputs.scope != 'rust'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: head/.node-version
+          cache: npm
+          cache-dependency-path: |
+            head/tools/dependency-health/package-lock.json
+            head/ui/package-lock.json
+            head/browser-extension/package-lock.json
+      - name: Install cargo-machete
+        if: needs.metadata.outputs.scope == '' || contains(needs.metadata.outputs.scope, 'rust')
+        continue-on-error: true
+        working-directory: head
+        run: scripts/install-ci-tool.sh cargo-machete
+      - name: Install Knip
+        if: needs.metadata.outputs.scope != 'rust'
+        continue-on-error: true
+        working-directory: head
+        run: npm ci --prefix tools/dependency-health --ignore-scripts --prefer-offline --no-audit --no-fund
+      - name: Compare unused dependencies and ESLint plugins
+        id: scan
+        working-directory: head
+        env:
+          SCOPE: ${{ needs.metadata.outputs.scope || 'rust,ui,browser-extension' }}
+          RAYON_NUM_THREADS: '8'
+        run: python3 -B tools/dependency-health/changes.py usage >> "$GITHUB_STEP_SUMMARY"
+
+  # No checkout or package execution here. Treat scanner outputs as untrusted data.
+  decision:
+    name: ${{ github.event_name == 'pull_request' && 'Dependency Health' || 'Report dependency changes on main' }}
+    needs: [metadata, usage]
+    if: >-
+      !cancelled() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    env:
+      BLOCKED: ${{ needs.metadata.outputs.blocked == 'yes' || needs.usage.outputs.blocked == 'yes' }}
+      INCOMPLETE: >-
+        ${{ needs.metadata.outputs.base == '' || needs.metadata.outputs.status != 'complete' ||
+            (needs.metadata.outputs.scope != 'none' && needs.usage.outputs.status != 'complete') }}
+      WARN: ${{ needs.metadata.outputs.warning == 'yes' || needs.usage.outputs.warning == 'yes' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Explain the decision
+        env:
+          METADATA: ${{ needs.metadata.outputs.details || '[]' }}
+          USAGE: ${{ needs.usage.outputs.details || '[]' }}
+        run: |
+          if [ "$INCOMPLETE" = true ]; then
+            echo "::warning::Dependency analysis incomplete. Review the failed probes in the run summary."
+          fi
+          if [ "$WARN" = true ]; then
+            echo "::warning::Dependency changes need review. See the run summary."
+          fi
+          {
+            echo "### Dependency Health"
+            echo
+            if [ "$BLOCKED" = true ]; then echo '**Blocking findings**'; fi
+            if [ "$BLOCKED" = false ] && [ "$INCOMPLETE" = false ]; then echo '**No new blocking findings**'; fi
+            if [ "$INCOMPLETE" = true ]; then echo '**Warning — analysis incomplete**'; fi
+            if [ "$WARN" = true ]; then echo '**Warnings for review**'; fi
+            echo
+            printf '%s\n' "$USAGE" "$METADATA" | jq -rs '
+              add | map(select(type == "string") | gsub("[^a-zA-Z0-9 ._@/+:(),=<>-]"; " ") | .[:220])
+              | sort_by(startswith("Info:")) | .[:35][] | "    " + .'
+            echo
+            echo "[Full report and logs]($RUN_URL)"
+          } | tee "$RUNNER_TEMP/health.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Track incomplete scans and main findings
+        if: >-
+          github.run_attempt == '1' &&
+          (env.INCOMPLETE == 'true' || (github.event_name == 'push' && (env.BLOCKED == 'true' || env.WARN == 'true')))
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title="Dependency health findings on main"
+          if [ "$INCOMPLETE" = true ]; then title="Dependency analysis incomplete"; fi
+          number=$(gh issue list --state open --author "app/github-actions" \
+            --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file "$RUNNER_TEMP/health.md"
+          else
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/health.md"
+          fi
+      - name: Update the dependency comment on this revision
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CHANGED: ${{ needs.metadata.outputs.details != '[]' || needs.usage.outputs.details != '[]' && needs.usage.result != 'skipped' }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          current=$(gh api "$repo/pulls/$PR" --jq .head.sha)
+          [ "$current" = "$HEAD_SHA" ] || exit 0
+          id=$(gh api --paginate "$repo/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("### Dependency Health\n"))) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "$repo/issues/comments/$id" -F "body=@$RUNNER_TEMP/health.md" --silent
+          elif [ "$CHANGED" = true ] || [ "$INCOMPLETE" = true ]; then
+            gh api -X POST "$repo/issues/$PR/comments" -F "body=@$RUNNER_TEMP/health.md" --silent
+          fi
+      - name: Enforce confirmed regressions
+        if: always() && github.event_name == 'pull_request' && env.BLOCKED == 'true'
+        run: |
+          echo "::error::Resolve the new dependency findings in the report."
+          exit 1

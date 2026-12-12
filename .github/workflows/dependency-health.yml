@@ -1,0 +1,132 @@
+name: Dependency health
+on:
+  schedule:
+    - cron: '17 4 * * *'
+    - cron: '37 5 * * 2'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Report to the run summary only
+        type: choice
+        options: [daily, weekly]
+        default: weekly
+
+permissions:
+  contents: read
+concurrency:
+  group: dependency-health-${{ github.event_name }}-${{ github.event.schedule || inputs.mode }}
+
+jobs:
+  check:
+    if: github.event.schedule == '37 5 * * 2' || inputs.mode == 'weekly'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      RAYON_NUM_THREADS: '8'
+    outputs:
+      count: ${{ steps.scan.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Test dependency checks
+        run: python3 -m unittest discover -s tools/dependency-health
+
+      - name: Pinned Node and npm cache
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: |
+            tools/dependency-health/package-lock.json
+            ui/package-lock.json
+            browser-extension/package-lock.json
+
+      - name: Install pinned analysis tools and project dependencies
+        run: |
+          scripts/install-ci-tool.sh cargo-machete
+          for root in tools/dependency-health ui browser-extension; do
+            npm ci --prefix "$root" --ignore-scripts --prefer-offline --no-audit --no-fund
+          done
+
+      - name: Report local inventory
+        id: scan
+        run: python3 tools/dependency-health/check.py inventory >> "$GITHUB_STEP_SUMMARY"
+
+  # Keep authenticated lookups on a fresh runner that never installs or runs packages.
+  upstream:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      count: ${{ steps.scan.outputs.count }}
+      security: ${{ steps.scan.outputs.security }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Report upstream status
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ (inputs.mode == 'weekly' || github.event.schedule == '37 5 * * 2') && 'weekly' || 'daily' }}
+        run: python3 tools/dependency-health/check.py "$MODE" >> "$GITHUB_STEP_SUMMARY"
+
+  # A retry may reuse old scan outputs after a newer run updated the tracker.
+  report:
+    needs: [check, upstream]
+    if: >-
+      github.event_name == 'schedule' && github.run_attempt == '1' && !cancelled() &&
+      (failure() || needs.upstream.outputs.count != '0' ||
+       (github.event.schedule == '37 5 * * 2' && needs.check.outputs.count != '0'))
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or refresh the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ needs.upstream.result }}
+          COUNT: ${{ needs.upstream.outputs.count }}
+          INVENTORY_RESULT: ${{ needs.check.result }}
+          INVENTORY_COUNT: ${{ needs.check.outputs.count }}
+          MODE: ${{ github.event.schedule == '37 5 * * 2' && 'weekly' || 'daily' }}
+          SECURITY: ${{ needs.upstream.outputs.security }}
+        run: |
+          title="Dependency health review ($MODE)"
+          if [ "$MODE" = daily ]; then
+            INVENTORY_RESULT=success
+            INVENTORY_COUNT=0
+          fi
+          if [[ "$RESULT" = success && "$INVENTORY_RESULT" = success &&
+                "$COUNT" =~ ^[0-9]+$ && "$INVENTORY_COUNT" =~ ^[0-9]+$ ]]; then
+            complete=true
+            body="Review the $((10#$COUNT + 10#$INVENTORY_COUNT)) candidates in the [latest report]($RUN_URL). Confirm applicability and track agreed changes separately."
+          else
+            complete=false
+            body="The [scheduled check]($RUN_URL) failed. Restore coverage before treating the report as complete."
+          fi
+          if [ "$SECURITY" = true ]; then
+            body="A Node security release is available. $body"
+          fi
+          number=$(gh issue list --state open --author "app/github-actions" \
+            --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ] && [ "$complete" = false ] && [ "$SECURITY" != true ]; then
+            # A failed lookup cannot clear a previous security alert.
+            gh issue comment "$number" --body "$body"
+            exit 0
+          fi
+          if [ -n "$number" ]; then
+            # The update itself tells us if the tracker was closed after selection.
+            state=$(gh api -X PATCH "repos/$GH_REPO/issues/$number" -f body="$body" --jq .state)
+            if [ "$state" = open ]; then exit 0; fi
+          fi
+          gh issue create --title "$title" --body "$body"
