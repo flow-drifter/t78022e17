@@ -70,8 +70,6 @@ picket-lookup-dns.workspace = true
 picket-lookup-http-json.workspace = true
 # named proxy routes for upstream groups (decision record 0210)
 picket-proxy.workspace = true
-# decoding queries and answers is picket-wire's; the edge encodes `$dnsrewrite` HTTPS/SVCB values
-hickory-proto.workspace = true
 # listeners: SO_REUSEPORT per worker (socket2), IP_PKTINFO / IPV6_RECVPKTINFO (quinn-udp)
 socket2.workspace = true
 quinn-udp.workspace = true

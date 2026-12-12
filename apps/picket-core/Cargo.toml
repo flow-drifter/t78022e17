@@ -107,14 +107,11 @@ flate2.workspace = true
 # Instance backups (decision record 0240): tar.zst, pure Rust.
 ruzstd.workspace = true
 tar.workspace = true
-# download modules (providers.md §2–§3): HTTPS client with gzip/brotli, the trait, git blob
-# hashes, URLs, core's own resolver (`resolver`, core.md §11)
+# HTTPS feed downloads and provider URLs
 reqwest.workspace = true
 async-trait.workspace = true
-sha1.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
-hickory-resolver.workspace = true
 # DNSSEC validation (core.md §8; build-and-test.md §2: hickory-net's `DnssecDnsHandle` with
 # `dnssec-aws-lc-rs`, core only) and the messages its adapter reads and writes
 hickory-net.workspace = true
@@ -129,6 +126,8 @@ domain.workspace = true
 picket-wire.workspace = true
 
 [dev-dependencies]
+# Git blob hashes in the GitHub test fixture.
+sha1.workspace = true
 allocation-counter.workspace = true
 # Let integration tests force hash collisions across worker threads.
 picket-bundle = { workspace = true, features = ["testkit"] }

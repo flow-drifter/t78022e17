@@ -2159,7 +2159,6 @@ dependencies = [
  "hex",
  "hickory-net",
  "hickory-proto",
- "hickory-resolver",
  "http",
  "http-body-util",
  "hyper",
@@ -2196,7 +2195,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha1 0.11.0",
  "sha2",
  "socket2",
  "tar",
@@ -2369,8 +2367,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "thiserror",
- "tokio",
  "url",
 ]
 
