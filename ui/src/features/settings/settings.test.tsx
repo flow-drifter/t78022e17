@@ -518,11 +518,11 @@ describe("the tabs", () => {
     const tls = await screen.findByLabelText("HTTPS certificate", undefined, T);
     expect(screen.queryByLabelText("Certificate file")).toBeNull();
     await user.click(tls);
-    await user.click(screen.getByRole("option", { name: "Certificate from files" }));
+    await user.click(await screen.findByRole("option", { name: "Certificate from files" }));
     expect(screen.getByLabelText("Certificate file")).toBeInTheDocument();
     expect(screen.getByLabelText("Private key file")).toBeInTheDocument();
     await user.click(tls);
-    await user.click(screen.getByRole("option", { name: "No encryption (HTTP)" }));
+    await user.click(await screen.findByRole("option", { name: "No encryption (HTTP)" }));
     expect(screen.queryByLabelText("Certificate file")).toBeNull();
     expect(screen.getByText("Without encryption, anyone on the network path can read the admin password")).toBeInTheDocument();
   });

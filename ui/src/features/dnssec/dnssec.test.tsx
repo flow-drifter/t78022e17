@@ -629,7 +629,7 @@ describe("the DNSSEC audit page", () => {
     expect(within(table).getByText("EDE 6 DNSSEC Bogus")).toBeInTheDocument();
     expect(within(table).getByText("rrsig has expired")).toBeInTheDocument();
     await user.click(screen.getByRole("combobox", { name: "Outcome" }));
-    await user.click(screen.getByRole("option", { name: "Every outcome" }));
+    await user.click(await screen.findByRole("option", { name: "Every outcome" }));
     await waitFor(() => expect(within(screen.getByRole("table", { name: "DNSSEC results" })).getAllByRole("row")).toHaveLength(5), T);
     expect(router.state.location.search).toMatchObject({ outcome: "all" });
     const words = within(screen.getByRole("table", { name: "DNSSEC results" }));

@@ -80,7 +80,7 @@ function ThemeMenu() {
   const { choice, setChoice } = useTheme();
   const Icon = choice === "dark" ? MoonIcon : choice === "light" ? SunIcon : MonitorIcon;
   return (
-    <DropdownMenu>
+    <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
         <Button variant="ghost" size="icon-sm" aria-label="Theme">
           <Icon />

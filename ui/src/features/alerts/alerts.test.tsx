@@ -187,7 +187,7 @@ describe("the selection follows the filter", () => {
       await user.click(await screen.findByRole("checkbox", { name: "Select alert 1" }, T));
       expect(screen.getByRole("button", { name: "Delete 1" })).toBeInTheDocument();
       await user.click(screen.getByRole("combobox", { name: "State" }));
-      await user.click(screen.getByRole("option", { name: "Resolved" }));
+      await user.click(await screen.findByRole("option", { name: "Resolved" }));
       await screen.findByRole("checkbox", { name: "Select alert 2" }, T);
       expect(screen.queryByRole("button", { name: /Delete \d/ })).toBeNull();
       await user.click(screen.getByRole("checkbox", { name: "Select alert 2" }));
@@ -250,7 +250,7 @@ describe("the kind filter", () => {
       renderApp("/alerts?tab=health&state=resolved");
       await user.click(await screen.findByRole("combobox", { name: "Kind" }, T));
       // The kinds of this tab, in words; a Traffic kind is not offered under System health.
-      expect(screen.getByRole("option", { name: alertKindLabel("alert_evidence_full") })).toBeInTheDocument();
+      expect(await screen.findByRole("option", { name: alertKindLabel("alert_evidence_full") })).toBeInTheDocument();
       expect(screen.queryByRole("option", { name: alertKindLabel("dnssec_bogus") })).toBeNull();
       const offered = screen.getAllByRole("option").length - 1;
       expect(offered).toBe(CATALOGUE.filter((k) => k.area === "health").length);
@@ -266,7 +266,7 @@ describe("the kind filter", () => {
       renderApp("/alerts?tab=health");
       await screen.findByText("alert 1", undefined, T);
       await user.click(screen.getByRole("combobox", { name: "Kind" }));
-      await user.click(screen.getByRole("option", { name: alertKindLabel("wire_mismatch") }));
+      await user.click(await screen.findByRole("option", { name: alertKindLabel("wire_mismatch") }));
       await waitFor(() => expect(screen.queryByText("alert 1")).toBeNull(), T);
       expect(screen.getByText("alert 2")).toBeInTheDocument();
       expect(gets(calls, "/alerts").some((c) => c.query.get("kind"))).toBe(false);
@@ -348,7 +348,7 @@ describe("alerts by origin", () => {
     expect(row).toHaveTextContent("List check · Something new happened");
     expect(screen.getByRole("combobox", { name: "Kind" })).toHaveTextContent("Something new happened");
     await user.click(screen.getByRole("combobox", { name: "Kind" }));
-    expect(screen.getByRole("option", { name: "Something new happened" })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: "Something new happened" })).toBeInTheDocument();
   });
 
   it("when the catalogue cannot be read, the tabs still file each alert by its own area and the kind filter offers the kinds on screen", async () => {
@@ -364,7 +364,7 @@ describe("alerts by origin", () => {
     expect(tab(/^System health/)).toHaveTextContent("System health2");
     expect(tab(/^Traffic/)).toHaveTextContent("Traffic1");
     await user.click(screen.getByRole("combobox", { name: "Kind" }));
-    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Any kind", alertKindLabel("feed_down"), alertKindLabel("edge_offline")].sort((x, y) => (x === "Any kind" ? -1 : y === "Any kind" ? 1 : x.localeCompare(y))));
+    expect((await screen.findAllByRole("option")).map((o) => o.textContent)).toEqual(["Any kind", alertKindLabel("feed_down"), alertKindLabel("edge_offline")].sort((x, y) => (x === "Any kind" ? -1 : y === "Any kind" ? 1 : x.localeCompare(y))));
   });
 
   it("lists a kind named alone by a link (DNSSEC, LAN CA) from every area when the catalogue cannot say its area, never an empty tab", async () => {
@@ -430,7 +430,7 @@ describe("alerts by origin", () => {
       expect(screen.queryByRole("button", { name: /^Show \d+ more$/ })).toBeNull();
       // A kind narrows core's read too.
       await user.click(screen.getByRole("combobox", { name: "Kind" }));
-      await user.click(screen.getByRole("option", { name: alertKindLabel("feed_down") }));
+      await user.click(await screen.findByRole("option", { name: alertKindLabel("feed_down") }));
       expect(await screen.findByText("the one past the bound", undefined, T)).toBeInTheDocument();
       expect(gets(calls, "/alerts").some((c) => c.query.get("kind") === "feed_down" && c.query.get("state") === "open" && c.query.get("area") === "health")).toBe(true);
     },

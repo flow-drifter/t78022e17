@@ -1,4 +1,5 @@
 import * as React from "react";
+import { InModal } from "./modal-context";
 import { AlertDialog as AlertDialogPrimitive } from "radix-ui";
 import { cn } from "@/lib/utils";
 import { buttonVariants } from "@/components/ui/button";
@@ -7,6 +8,7 @@ export const AlertDialog = AlertDialogPrimitive.Root;
 export const AlertDialogTrigger = AlertDialogPrimitive.Trigger;
 
 export function AlertDialogContent({
+  children,
   className,
   ...props
 }: React.ComponentProps<typeof AlertDialogPrimitive.Content>) {
@@ -19,7 +21,9 @@ export function AlertDialogContent({
           className,
         )}
         {...props}
-      />
+      >
+        <InModal value>{children}</InModal>
+      </AlertDialogPrimitive.Content>
     </AlertDialogPrimitive.Portal>
   );
 }
