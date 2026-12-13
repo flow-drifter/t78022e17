@@ -380,6 +380,24 @@ impl<B: Backend> Engine<B> {
 
     /// Socket requests have already been validated, without retaining their decoded strings.
     fn apply_desired(&mut self, d: Desired) -> ApplyResponse {
+        // A crash after persisting a removal can strand the interface's sets in
+        // the kernel. Never attach those permissions to a newly protected link.
+        // Clear them before persisting the new policy so a restart retries this
+        // step. Leave grants on continuously protected interfaces alone.
+        let previous = self.desired.pair_interfaces();
+        for link in d.pair_interfaces().iter().filter(|link| !previous.contains(link)) {
+            for v4 in [true, false] {
+                let name = sets::pair_set(v4, link);
+                if let Err(e) = self.b.ipset_destroy(&name)
+                    && !e.is_no_set()
+                {
+                    return ApplyResponse {
+                        pending: vec![format!("reset:{name}:{}", e.reason())],
+                        ..Default::default()
+                    };
+                }
+            }
+        }
         self.desired = d;
         self.has_rules = true;
         self.persist_due = true;

@@ -306,12 +306,13 @@ pub struct DumpRequest {
     pub limit: u32,
 }
 
-/// The response to `apply`, `disable` and `enable` (edge-firewall.md §4).
+/// The response to `apply`, `disable` and `enable`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApplyResponse {
-    /// The request was valid and is in force; the helper keeps converging on it at every
-    /// re-assert even if a step failed now. It is persisted in `rules.json` (while that write
+    /// False when the helper could not reset a newly protected interface. Retry the request.
+    /// Once accepted, the helper keeps converging on the request at each re-assert even if
+    /// a later step fails. It is persisted in `rules.json` (while that write
     /// fails, `pending` holds `persist`, retried at every re-assert).
     pub ok: bool,
     /// Every set, chain and jump is in place right now (false while `disable` is in force, while a protected interface has no place for its

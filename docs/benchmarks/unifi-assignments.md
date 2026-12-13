@@ -248,6 +248,14 @@ one client's interface lets only that client reach the blocked destination,
 over IPv4 and IPv6, and nothing remains for it after the address moves or the
 interface stops being protected.
 
+Repeating the original experiment with the per-interface helper and a
+simulated UniFi layout allowed only the authorised sender through in both
+families. The administrator exception stayed reachable from both links.
+A separate restart test interrupted removal after saving the new policy,
+leaving kernel entries behind. Re-enabling that interface originally
+restored its old permissions. Clearing its abandoned sets before activation
+removed those entries and preserved the other interface's grants.
+
 ## A move ahead of the inventory
 
 A simulated controller reported a wired move only in the port timeline.

@@ -4356,6 +4356,12 @@ impl FwClient {
                 let r: ApplyResponse = c
                     .request(kind::APPLY, &v.apply, self.tuning.apply_timeout, &mut on_event)
                     .await?;
+                if !r.ok {
+                    return Err(ConnError::Helper {
+                        code: error_code::BUSY.into(),
+                        message: format!("firewall policy not applied: {:?}", r.pending),
+                    });
+                }
                 applied = true;
                 self.state.rcu(|cur| {
                     let mut st = HelperState::clone(cur);

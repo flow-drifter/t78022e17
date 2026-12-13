@@ -128,6 +128,39 @@ fn per_device_sets_follow_the_protected_interfaces() {
 }
 
 #[test]
+fn reactivating_an_interface_after_interrupted_cleanup_starts_empty() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    assert!(g.apply(&lan()).rules_ok);
+    for iface in ["br0", "br10"] {
+        assert!(
+            g.b.ipset_add(&[SetOp {
+                ingress: Some(ifn(iface)),
+                set: sets::PICKET4,
+                elem: Elem::host_pair(ip("192.0.2.8"), ip("203.0.113.1")),
+                timeout: Some(100),
+            }])[0]
+                .is_ok()
+        );
+    }
+
+    // A crash after saving the new policy but before removing the old kernel sets.
+    let file = RulesFile {
+        version: RulesFile::VERSION,
+        disabled: false,
+        dns_bypass: false,
+        apply: Some(req(&[("br0", FwMode::Enforce)])),
+    };
+    g.b.st()
+        .files
+        .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
+    let mut restarted = Engine::new(g.b.clone(), Shared::new(), Platform::Unifi);
+    restarted.startup();
+    assert!(restarted.apply(&lan()).unwrap().rules_ok);
+    assert_eq!(g.b.members(&pair(true, "br0")).len(), 1);
+    assert!(g.b.members(&pair(true, "br10")).is_empty());
+}
+
+#[test]
 fn startup_while_disabled_creates_no_set_and_no_rule() {
     let b = Arc::new(FakeBackend::new());
     b.set_table(
