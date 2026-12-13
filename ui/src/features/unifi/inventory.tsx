@@ -1,3 +1,4 @@
+import { GatewayPolicy } from "./gateway";
 import { useControllerStatus } from "@/api/queries";
 import { useMemo, useState } from "react";
 import { inventoryKey } from "./search";
@@ -162,6 +163,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
               ["DNS access", <DnsAccess policy={current.policy} />],
             ]} />
             <MembershipEditor key={keyOf(current)} device={current} />
+            {"tags" in current && current.is_gateway && current.adoption === "adopted" && <GatewayPolicy edge={current.edge} site={current.site} />}
           </div>
         )}
       </DetailSheet>

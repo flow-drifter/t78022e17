@@ -58,8 +58,17 @@ controller URL as an address.
 
 ## Destination modes
 
-Set the mode under **UniFi Devices** (`unifi.gateway` in the edge's settings).
-It is `off` by default.
+In **UniFi Devices**, open the adopted gateway on the intended edge. Its
+destination mode starts **Off**. Run **Monitor** first and check the
+reported uplinks, blocks and misses for each family. The UI withholds
+**Enforce** while the edge is offline or the placement check is incomplete.
+The helper checks management connectivity again before installing Enforce.
+
+Before switching the edge to another site or platform, use **Clear gateway
+settings** in the edge’s settings and save. This also removes the extra
+management checks and protected destinations. The control remains available
+when the controller inventory is unavailable. Verify access before changing
+the site. UniFi’s own blocks remain in place.
 
 | Mode | With a verified UniFi block | Block absent or unverified |
 | --- | --- | --- |
@@ -91,7 +100,9 @@ return without intervention when it does.
 The checks of the gateway's `OUTPUT` path were written against synthetic
 tables, not tables read from a gateway. On a firmware that lays the path out
 differently the family reports `unavailable` and nothing is placed. Check
-`gateway.families` before relying on Enforce.
+`gateway.families` before relying on Enforce. Verify that the administrator
+rules permit IPv6 neighbour discovery on the uplink. An IPv6 grant for the
+destination alone cannot establish the next hop.
 
 ### What Enforce keeps reachable
 
