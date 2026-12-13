@@ -89,7 +89,7 @@ export function ControllerWrite({ body, label, disabled, preview }: {
   });
   const status = result.data?.find((w) => w.id === write.data?.id) ?? write.data;
   const pending = !!status && pendingWrite(status);
-  const blocked = controller.data?.controller?.generation !== body.generation || disabled || pending || write.isPending || !controller.data?.writes_enabled || controller.isError;
+  const blocked = controller.data?.controller?.generation !== body.generation || disabled || pending || write.isPending || !controller.data.writes_enabled || controller.isError;
   React.useEffect(() => {
     if (status?.state === "verified") void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "writes" });
   }, [qc, status?.state, pending]);
@@ -134,7 +134,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
   const kind = clientDevice ? "client_group" : "device_tag";
   const mapped = groups.data?.flatMap((g) => {
     const binding = g.bindings.find((b) => b.edge === d.edge && b.state === "active");
-    return g.site === d.site && g.kind === kind && binding ? [{ ...g, profile: binding.profile }] : [];
+    return g.generation === d.generation && g.site === d.site && g.kind === kind && binding ? [{ ...g, profile: binding.profile }] : [];
   }) ?? [];
   const member = (id: string) => memberships.includes(id);
   const changes = {

@@ -74,6 +74,23 @@ describe("UniFi assignments", () => {
     expect(router.state.location.search).toMatchObject({ edge: scope.edge, q: "192.0.2.44" });
   });
 
+  it("discards a draft when a replacement controller reuses the client and site", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(true);
+    const { queryClient } = renderApp("/client-devices?edge=north");
+    await user.click(await screen.findByRole("button", { name: client.name }, T));
+    await user.type(await screen.findByLabelText("Client alias"), " draft");
+    await user.click(screen.getByRole("button", { name: "Rename in UniFi" }));
+    expect(await screen.findByRole("alertdialog")).toBeVisible();
+    act(() => {
+      queryClient.setQueryData(["unifi", "clients", scope.edge], [{ ...client, generation: "replacement" }]);
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByLabelText("Client alias")).toHaveValue(client.name);
+    expect(screen.getByRole("button", { name: "Rename in UniFi" })).toBeDisabled();
+    expect(calls.some((c) => c.method !== "GET")).toBe(false);
+  });
+
   it("drops obsolete client edits when the controller reports new values", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(true);

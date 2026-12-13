@@ -162,7 +162,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
               ["Policy tags ($ctag)", <SafeText>{current.policy.ctags.join(", ") || "None"}</SafeText>],
               ["DNS access", <DnsAccess policy={current.policy} />],
             ]} />
-            <MembershipEditor key={keyOf(current)} device={current} />
+            <MembershipEditor key={JSON.stringify([current.generation, keyOf(current)])} device={current} />
             {"tags" in current && current.is_gateway && current.adoption === "adopted" && <GatewayPolicy edge={current.edge} site={current.site} />}
           </div>
         )}

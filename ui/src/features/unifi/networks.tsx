@@ -72,7 +72,7 @@ export function SiteNetworksPage() {
         </QueryView>
       </Panel>
       <Panel title="Client groups and device tags" description="Choose an existing object to associate its stable ID with a shared profile.">
-        <CreateGroup edge={edge} />
+        <CreateGroup key={status.data?.controller?.generation} edge={edge} />
         <QueryView query={groups} what="Groups and tags">
           {() => <CollectionTable<Row> label="Groups and tags" rows={groupRows} rowKey={keyOf} rowLabel={(r) => r.name} columns={columns} empty={<Empty title="No groups or tags reported" />} />}
         </QueryView>
@@ -85,7 +85,7 @@ export function SiteNetworksPage() {
         </div>)}
       </Panel>}
       <DetailSheet open={!!current} title={current?.name ?? "Assignment"} onClose={() => change(edge)}>
-        {current && <BindingEditor key={JSON.stringify([status.data?.controller?.generation, keyOf(current), current.bindings])} row={current} close={() => change(edge)} />}
+        {current && <BindingEditor key={JSON.stringify([current.generation, keyOf(current), current.bindings])} row={current} close={() => change(edge)} />}
       </DetailSheet>
     </div>
   );
