@@ -4,7 +4,7 @@ import { client, unwrap } from "@/api/http";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import type { ControllerBody, ControllerView } from "@/api/schema";
 import { errorMessage } from "@/api/errors";
-import { useEdges } from "@/api/queries";
+import { useControllerStatus, useEdges } from "@/api/queries";
 import { Confirm } from "@/components/patterns/confirm";
 import { Field, FieldGrid } from "@/components/patterns/field";
 import { PageHeader, Panel } from "@/components/patterns/page";
@@ -18,7 +18,6 @@ import { SecretField } from "@/features/secrets/secret-fields";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { TimeAgo } from "@/components/patterns/time";
 import { RecentWrites } from "./memberships";
-import { useControllerStatus } from "./shared";
 
 export function ControllerPage() {
   const status = useControllerStatus();

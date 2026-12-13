@@ -54,9 +54,10 @@ export const effectiveRoots = (store: Pick<TrustStoreDef, "mozilla_roots" | "cer
  * The upstreams and providers that trust a store: core refuses to delete it while any does
  * (config/store.rs, from the references graph), so its page lists them and says so.
  */
-export function trustStoreUsers(id: string, upstreams: UpstreamDef[], feedProviders: FeedProviderDef[], lookupProviders: LookupProviderDef[], proxies: ProxyDef[]): Consumer[] {
+export function trustStoreUsers(id: string, upstreams: UpstreamDef[], feedProviders: FeedProviderDef[], lookupProviders: LookupProviderDef[], proxies: ProxyDef[], controller?: { trust_store?: string | null; edge: string } | null): Consumer[] {
   const label = (x: { name?: string | null; id?: string | null }) => x.name || x.id || "";
   return [
+    ...(controller?.trust_store === id ? [{ kind: "UniFi controller", label: controller.edge, to: "/networks/controller" as const, effect: "verifies the controller certificate on the designated edge" }] : []),
     ...upstreams
       .filter((u) => u.trust_store === id)
       .map((u) => ({ kind: "Upstream", label: label(u), to: "/upstreams/$upstreamId" as const, params: { upstreamId: u.id ?? "" }, effect: "checks its resolver's certificate against it" })),
