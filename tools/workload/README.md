@@ -6,8 +6,11 @@ puts them through a fixed scenario, and records DNS latency, throughput, CPU, me
 writes per phase, plus how long a feed change takes to become active policy, stage by stage.
 
 It treats the binaries as black boxes and drives only their command lines, core's UI API,
-`/metrics` and log, and DNS on the edges' listeners. So one version of the harness can measure
-any commit that keeps those interfaces, the pre-rework commit included. It is its own Cargo
+`/metrics` and log, and DNS on the edges' listeners. The harness requests separate
+administration, edge, download and metrics ports at startup. Use it with
+commits that support those interfaces. For a baseline predating the listener
+split, run that revision’s harness separately and record both harness revisions.
+It is its own Cargo
 workspace and never links picket's crates. CI checks that it builds, lints clean and passes its
 unit tests (the `workload` job); running it is by hand.
 
@@ -51,7 +54,7 @@ drift in the machine's load falls on every build alike and neither always runs f
 writing a comparison of each build against the first:
 
 ```sh
-tools/workload/baseline.sh --repeat 3 4b93300 HEAD
+tools/workload/baseline.sh --repeat 3 "$BASE_COMMIT" HEAD
 tools/workload/baseline.sh --bins DIR ...   # reuse DIR/<short>/picket-{core,edge}
 ```
 
