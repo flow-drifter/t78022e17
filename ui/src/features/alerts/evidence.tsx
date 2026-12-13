@@ -19,7 +19,7 @@ import { saveBase64, saveJson } from "@/lib/bytes";
 import { formatNumber, formatTime } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { copyKeys, fetchAllEvidence, type Copy, type Evidence, type useEvidence } from "./evidence-data";
-import type { AlertSearch } from "./search";
+import { requestScope, type AlertSearch } from "./search";
 
 type EvidenceQuery = ReturnType<typeof useEvidence>;
 
@@ -78,6 +78,7 @@ const ANSWER_SOURCE: Record<string, { label: string; help: string }> = {
 /** One copy in words, then as core stored it. */
 function CopyDetail({ copy: it, alertId }: { copy: Copy; alertId: number }) {
   const who = it.device ?? it.source_addr;
+  const scope = requestScope(it.edge, it.ts);
   // The same words as the record's own page (features/queries/reason.ts), not the reason's raw fields.
   const reason = it.decision ? reasonWords(it.decision, it.reason, it.profile).sentence : "";
   const answers = Array.isArray(it.answers) ? it.answers : [];
@@ -99,9 +100,12 @@ function CopyDetail({ copy: it, alertId }: { copy: Copy; alertId: number }) {
     [
       "Device",
       who ? (
-        <Link to="/devices/$deviceKey" params={{ deviceKey: who }} className={link}>
-          <SafeText>{who}</SafeText>
-        </Link>
+        <span className="flex flex-wrap gap-x-3">
+          <Link to="/devices/$deviceKey" params={{ deviceKey: who }} search={scope} className={link}>
+            <SafeText>{who}</SafeText>
+          </Link>
+          <Link to="/queries" search={{ ...scope, device: who }} className={link}>View surrounding queries</Link>
+        </span>
       ) : (
         "Not reported"
       ),

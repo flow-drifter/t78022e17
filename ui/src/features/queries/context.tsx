@@ -1,3 +1,4 @@
+import { assignmentReason } from "@/features/unifi/reasons";
 // A query record against today's configuration (DESIGN §6.11): which profile the client list
 // gives the source now, and what is known to have changed since the request. Core does not serve
 // this yet (API-NEEDS A-17), so both panels say what they compare with and how far they can see;
@@ -71,8 +72,24 @@ function passedWords(x: PassedOver): React.ReactNode {
   );
 }
 
-/** Which profile the client list as it is now gives the record's source, beside the profile the edge applied then. */
+/** Replay must explain the edge's choice at query time even if the device has moved. */
 export function WhyProfile({ r }: { r: LogDetail }) {
+  if (!r.assignment && !r.refusal) return <StandaloneProfile r={r} />;
+  const reason = r.refusal ?? r.selected;
+  return (
+    <Panel title="DNS assignment at query time">
+      <Facts items={[
+        ["Outcome", <SafeText>{r.refusal ? "Refused" : r.profile ?? "Unknown"}</SafeText>],
+        ["Reason", <SafeText>{reason ? assignmentReason(reason) : "Not recorded"}</SafeText>],
+        ["Policy revision", <SafeText mono>{r.assignment ?? "Unavailable"}</SafeText>],
+        ["Network ID", <SafeText mono>{r.network ?? "Unknown"}</SafeText>],
+        ["Observed MAC address", <SafeText mono>{r.mac ?? "Unknown"}</SafeText>],
+      ]} />
+    </Panel>
+  );
+}
+
+function StandaloneProfile({ r }: { r: LogDetail }) {
   const clients = useEntities("clients");
   const profiles = useEntities("profiles");
   const networks = useEntities("networks");
