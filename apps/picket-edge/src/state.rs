@@ -85,11 +85,11 @@ pub struct State {
     /// create goes out.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub unifi_nat: std::collections::BTreeMap<String, picket_api::unifi_nat::NatRule>,
-    /// The listener ports proven port-53 redirects reach (#729, [`crate::network_dns`]), and the
+    /// The socket addresses proven port-53 redirects reach (#729, [`crate::network_dns`]), and the
     /// `dns` listeners kept past their config on them: a restart binds those again, so a redirect
     /// not yet moved to a replacement listener keeps reaching one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub dns_held_ports: Vec<u16>,
+    pub dns_held_targets: Vec<std::net::SocketAddr>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_retained: Vec<crate::dns::listeners::RetainedDns>,
     /// Fields this release doesn't know, kept as they were: an edge rolled back to N−1 and

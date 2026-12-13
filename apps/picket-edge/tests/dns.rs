@@ -5453,7 +5453,7 @@ async fn a_retained_listener_is_bound_again_after_a_restart() {
     std::fs::write(
         d.data.join("state.json"),
         serde_json::to_vec(&json!({
-            "dns_held_ports": [old.port()],
+            "dns_held_targets": [old],
             "dns_retained": [{"id": "old-dns", "bind": "127.0.0.1:0", "local": [old.to_string()], "interfaces": []}],
         }))
         .unwrap(),
@@ -5494,8 +5494,8 @@ async fn a_retained_listener_is_bound_again_after_a_restart() {
     assert_ne!(new.port(), old.port());
     // No helper proves the redirect reaches the replacement: the old port stays held.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(edge.dns.listeners.held_ports(), vec![old.port()]);
-    assert_eq!(edge.state.get().dns_held_ports, vec![old.port()]);
+    assert_eq!(edge.dns.listeners.held_targets(), vec![old]);
+    assert_eq!(edge.state.get().dns_held_targets, vec![old]);
     assert!(udp(old, &Q::new("x.example", 1).bytes()).await.is_some());
     r.shutdown().await;
 }
@@ -5513,9 +5513,12 @@ async fn a_moved_listener_serves_its_held_port_until_the_replacement_is_proven()
     let old = env.addr("lan-dns");
     assert!(wait_until(T, || edge.state.get().ready_version.is_some()).await);
     // The redirect is proven to reach the old port.
-    edge.dns.listeners.hold_ports(vec![old.port()]);
+    edge.dns.listeners.hold_targets(vec![old]);
     let mut c = cfg.clone();
-    c["listeners"] = json!([{"id": "lan-dns2", "proto": "dns", "bind": "127.0.0.1:0"}]);
+    c["listeners"] = json!([
+        {"id": "lan-dns2", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "dns-v6", "proto": "dns", "bind": format!("[::1]:{}", old.port())}
+    ]);
     env.set_config(&c).await;
     assert!(
         wait_until(T, || edge
@@ -5538,7 +5541,7 @@ async fn a_moved_listener_serves_its_held_port_until_the_replacement_is_proven()
     // Still held: nothing to release.
     assert_eq!(edge.dns.listeners.release_unheld().await, 0);
     // The redirect now reaches the new port: the old listener closes.
-    edge.dns.listeners.hold_ports(vec![new.port()]);
+    edge.dns.listeners.hold_targets(vec![new]);
     assert_eq!(edge.dns.listeners.release_unheld().await, 1);
     assert!(
         udp(old, &Q::new("x.example", 1).bytes()).await.is_none(),
@@ -5548,7 +5551,7 @@ async fn a_moved_listener_serves_its_held_port_until_the_replacement_is_proven()
     // Unheld: a move closes the old listener with its config.
     let mut c2 = cfg.clone();
     c2["listeners"] = json!([{"id": "lan-dns3", "proto": "dns", "bind": "127.0.0.1:0"}]);
-    edge.dns.listeners.hold_ports(vec![]);
+    edge.dns.listeners.hold_targets(vec![]);
     env.set_config(&c2).await;
     assert!(
         wait_until(T, || edge
