@@ -137,12 +137,15 @@ pub fn cancellations(
 
 /// A network rule's option values as a set of `|`-separated, lowercased tokens. Two rules whose
 /// option sets [`exactly_cancels`] finds equal (aliases resolved, list values sorted and
-/// lowercased, `important` / `badfilter` aside: none has a value) have the same tokens, whatever
-/// their written order or case, so the tokens may file the rule; they never decide alone.
+/// lowercased, `important` / `badfilter` aside) have the same tokens, whatever their written
+/// order or case, so the tokens may file the rule; they never decide alone. `important` and
+/// `badfilter` are left out because [`exactly_cancels`] may ignore them, though the parser
+/// accepts a value on them (`$badfilter=`).
 fn value_tokens(n: &NetworkRule) -> Vec<String> {
     let mut v: Vec<String> = n
         .options
         .iter()
+        .filter(|o| o.name != "important" && o.name != "badfilter")
         .filter_map(|o| o.value.as_deref())
         .flat_map(|val| val.split('|'))
         .map(str::to_ascii_lowercase)
@@ -999,6 +1002,17 @@ mod tests {
             );
         }
         assert!(!cancellations(&rules, |_, _| true).is_empty());
+    }
+
+    /// `badfilter` and `important` may be written with a value (`$badfilter=`), which exact
+    /// cancellation ignores: the index finds those cancellations too (fuzz crash, issue #708).
+    #[test]
+    fn index_ignores_values_on_badfilter_and_important() {
+        let texts = ["", "$badfilter=", "||a.example^", "@@||a.example^$important=x"];
+        let rules: Vec<BrowserRule> = texts.iter().map(|t| parse_browser(t)).collect();
+        let naive = cancellations_naive(&rules, |_, _| true);
+        assert_eq!(naive, vec![(1, vec![0]), (3, vec![2])]);
+        assert_eq!(cancellations(&rules, |_, _| true), naive);
     }
 
     /// An exception meets only its candidates: 20,000 cosmetic rules and as many exceptions on
