@@ -52,6 +52,11 @@ controller accepted is not protection until the edge proves the traffic reaches 
 The read's `capabilities.nat` is what the controller answered for the NAT rule list on every
 site read, never assumed.
 
+The designated edge takes a site's NAT list whole or not at all. An entry without a valid id,
+an id listed twice, or a `meta.count` other than the entries listed fails the pass for that
+site (`failed`, `incompatible` or `truncated`), and nothing is written: a rule left out could be
+an administrator's conflicting redirect, or Picket's own rule that a create would duplicate.
+
 ## The managed rule
 
 On Network 11.1.61 the rule is a DNAT with the network's id as ingress, any source and

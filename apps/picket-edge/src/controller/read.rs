@@ -98,26 +98,33 @@ impl<T> Legacy<T> {
                 format!("{}: the reply has no data", super::client::endpoint(path)),
             )
         })?;
-        if let Some(count) = &self.meta.count {
-            let n = count
-                .as_u64()
-                .or_else(|| count.as_str().and_then(|s| s.trim().parse().ok()));
-            if n != u64::try_from(data.len()).ok() {
-                return Err(ControllerError::new(
-                    code::TRUNCATED,
-                    format!(
-                        "{}: the reply holds {} of {count} entries",
-                        super::client::endpoint(path),
-                        data.len()
-                    ),
-                ));
-            }
-        }
+        self.meta.holds(path, data.len())?;
         Ok(data)
     }
 }
 
 impl Meta {
+    /// `Ok` when `count`, if the controller says it, is `len`: a paged or cut list is
+    /// `truncated`.
+    pub fn holds(&self, path: &str, len: usize) -> Result<(), ControllerError> {
+        let Some(count) = &self.count else {
+            return Ok(());
+        };
+        let n = count
+            .as_u64()
+            .or_else(|| count.as_str().and_then(|s| s.trim().parse().ok()));
+        if n == u64::try_from(len).ok() {
+            return Ok(());
+        }
+        Err(ControllerError::new(
+            code::TRUNCATED,
+            format!(
+                "{}: the reply holds {len} of {count} entries",
+                super::client::endpoint(path)
+            ),
+        ))
+    }
+
     /// `Ok` when `rc` is `ok`; else the error it names.
     pub fn check(&self, path: &str) -> Result<(), ControllerError> {
         if self.rc == "ok" {

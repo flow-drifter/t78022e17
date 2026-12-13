@@ -1643,6 +1643,44 @@ mod nat_rules {
         assert!(rules(&f).iter().any(|r| r["_id"] == id.as_str()));
     }
 
+    /// A list Picket can't read whole writes nothing: an administrator's redirect of the same
+    /// traffic listed without a usable id, or Picket's own rule listed twice, fails the pass
+    /// instead of being left out, so no create goes around the conflict or beside the rule.
+    #[tokio::test]
+    async fn a_list_with_an_unreadable_rule_writes_nothing() {
+        let theirs = json!({
+            "type": "DNAT", "enabled": true, "in_interface": "s1n2", "ip_version": "IPV4",
+            "protocol": "tcp_udp", "ip_address": "10.0.0.53", "port": "53", "destination_filter": {"port": "53"}
+        });
+        let f = with_nat(vec![admin_rule(), theirs]).await;
+        let cfg = f.config(&["s1"], true);
+        let c = client(&cfg);
+        let mut sim = Sim::default();
+        let x = ctx(true, Role::Admin);
+        let i = managed("k", "192.168.20.1:53");
+        for _ in 0..2 {
+            let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+            assert_eq!(out.results["k"].state, NatState::Failed, "{:?}", out.results["k"]);
+            assert_eq!(
+                out.results["k"].error.as_ref().map(|e| e.code.as_str()),
+                Some("incompatible")
+            );
+            assert!(out.retry);
+        }
+        assert!(f.writes_seen().is_empty());
+
+        // Readable again: Picket's rule is made once; listed twice, nothing more is written.
+        f.with(|s| s.sites[0].nat = Some(vec![admin_rule()]));
+        let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        let mine = rules(&f).into_iter().find(|r| r["_id"] != "admin1").unwrap();
+        f.with(|s| s.sites[0].nat.as_mut().unwrap().push(mine.clone()));
+        let n = f.writes_seen().len();
+        let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        assert_eq!(out.results["k"].state, NatState::Failed);
+        assert_eq!(f.writes_seen().len(), n);
+    }
+
     /// A create whose answer is lost is found by its marker at the next pass, not created twice;
     /// a rule merely named like Picket's is never taken for it.
     #[tokio::test]

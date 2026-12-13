@@ -53,7 +53,7 @@ use picket_api::unifi_nat::{
 };
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode};
-use super::read::{MAX_META_BYTES, NETWORK};
+use super::read::{MAX_META_BYTES, Meta, NETWORK};
 
 /// Where the rules core hasn't acknowledged are kept between passes and restarts. A save must
 /// succeed before a create goes out.
@@ -273,27 +273,57 @@ async fn list(client: &ControllerClient, site: &str) -> Result<Option<Vec<Rule>>
     if r.status == http::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let v: Value = decode(&p, &r)?;
-    // A bare array, or an object wrapping one in `data`.
+    parse_list(&p, decode(&p, &r)?).map(Some)
+}
+
+/// The rules in a NAT list reply: a bare array, or an object wrapping one in `data` whose
+/// `meta`, when there, says `ok` and counts every entry. The list is whole or nothing: an entry
+/// without an id the API could have issued, or an id listed twice, fails it. Leaving a rule out
+/// could hide an administrator's conflicting rule, or Picket's own one that a create would
+/// then duplicate.
+fn parse_list(p: &str, v: Value) -> Result<Vec<Rule>, ControllerError> {
+    let incompatible = |what: String| {
+        ControllerError::new(
+            code::INCOMPATIBLE,
+            format!("{}: {what}", super::client::endpoint(p)),
+        )
+    };
+    let not_a_list = || incompatible("the NAT list isn't a list".into());
     let arr = match v {
         Value::Array(a) => a,
-        Value::Object(mut o) => match o.remove("data") {
-            Some(Value::Array(a)) => a,
-            _ => {
-                return Err(ControllerError::new(
-                    code::INCOMPATIBLE,
-                    "the NAT list isn't a list",
-                ));
+        Value::Object(mut o) => {
+            if let Some(m) = o.remove("meta") {
+                let meta: Meta = serde_json::from_value(m).map_err(|_| not_a_list())?;
+                if !meta.rc.is_empty() {
+                    meta.check(p)?;
+                }
+                let Some(Value::Array(a)) = o.remove("data") else {
+                    return Err(not_a_list());
+                };
+                meta.holds(p, a.len())?;
+                a
+            } else {
+                match o.remove("data") {
+                    Some(Value::Array(a)) => a,
+                    _ => return Err(not_a_list()),
+                }
             }
-        },
-        _ => {
-            return Err(ControllerError::new(
-                code::INCOMPATIBLE,
-                "the NAT list isn't a list",
-            ));
         }
+        _ => return Err(not_a_list()),
     };
-    Ok(Some(arr.into_iter().filter_map(Rule::of).collect()))
+    let mut ids = BTreeSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, raw) in arr.into_iter().enumerate() {
+        let r = Rule::of(raw).ok_or_else(|| incompatible(format!("NAT rule {i} has no valid id")))?;
+        if !ids.insert(r.id.clone()) {
+            return Err(incompatible(format!(
+                "NAT rule {} is listed twice",
+                crate::diag::cap(&r.id)
+            )));
+        }
+        out.push(r);
+    }
+    Ok(out)
 }
 
 /// Sends one write; any 2xx is acceptance.
@@ -887,6 +917,48 @@ mod tests {
 
     fn rule(v: Value) -> Rule {
         Rule::of(v).unwrap()
+    }
+
+    /// A NAT list is taken whole or not at all: an entry without a valid id, an id listed twice,
+    /// a count that isn't the entries' or a failed `rc` fails it.
+    #[test]
+    fn a_list_with_anything_it_cant_account_for_fails() {
+        let p = nat_path("default", None);
+        let a = json!({"_id": "a1", "type": "DNAT"});
+        let b = json!({"_id": "b2", "type": "DNAT"});
+        let ids = |v: Value| -> Result<Vec<String>, String> {
+            parse_list(&p, v)
+                .map(|r| r.into_iter().map(|r| r.id).collect())
+                .map_err(|e| e.code)
+        };
+        assert_eq!(ids(json!([a, b])), Ok(vec!["a1".into(), "b2".into()]));
+        assert_eq!(ids(json!({"data": [a]})), Ok(vec!["a1".into()]));
+        assert_eq!(
+            ids(json!({"meta": {"rc": "ok", "count": 2}, "data": [a, b]})),
+            Ok(vec!["a1".into(), "b2".into()])
+        );
+        assert_eq!(
+            ids(json!({"meta": {"count": "1"}, "data": [a]})),
+            Ok(vec!["a1".into()])
+        );
+        let incompatible = Err(code::INCOMPATIBLE.to_owned());
+        for bad in [
+            json!([a, {"type": "DNAT"}]),
+            json!([a, {"_id": "", "type": "DNAT"}]),
+            json!([a, {"_id": "bad id!", "type": "DNAT"}]),
+            json!([a, "a1"]),
+            json!([a, b, a]),
+            json!({"data": {"_id": "a1"}}),
+            json!({"meta": {"rc": "ok"}}),
+            json!("nat"),
+        ] {
+            assert_eq!(ids(bad.clone()), incompatible, "{bad}");
+        }
+        assert_eq!(
+            ids(json!({"meta": {"rc": "ok", "count": 3}, "data": [a, b]})),
+            Err(code::TRUNCATED.to_owned())
+        );
+        assert!(ids(json!({"meta": {"rc": "error", "msg": "api.err.NoPermission"}, "data": [a]})).is_err());
     }
 
     #[test]
