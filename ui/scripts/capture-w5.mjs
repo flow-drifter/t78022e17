@@ -25,7 +25,7 @@
 // raised and bulk-deleted that makes `alert` events list only some (`alerts_truncated`), and
 // `dnssec_queued` counting every queue change.
 // Node built-ins, the openssl and unshare CLIs only. It starts a throwaway core on ports
-// 18963/18964 (the unsynchronised one on 18965/18966) and stops it at the end.
+// 18963–18965 (the unsynchronised one on 18966–18968) and stops it at the end.
 //
 // Usage: node ui/scripts/capture-w5.mjs <picket-core binary> <empty work dir> <out.json>
 // Then replace the work dir's path in out.json (core_disk_low names it) before saving it as
@@ -86,10 +86,11 @@ check("abc", "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
 const [bin, work, outFile] = process.argv.slice(2);
 const WEB = 18963;
 const EDGE = 18964;
+const DOWNLOADS = 18965;
 const data = path.join(work, "data");
 fs.rmSync(work, { recursive: true, force: true });
 fs.mkdirSync(work, { recursive: true });
-execFileSync(bin, ["init", "--data-dir", data, "--web-port", String(WEB), "--edge-port", String(EDGE)], { stdio: "inherit" });
+execFileSync(bin, ["init", "--data-dir", data, "--web-port", String(WEB), "--edge-port", String(EDGE), "--downloads-port", String(DOWNLOADS)], { stdio: "inherit" });
 const log = fs.openSync(path.join(work, "core.log"), "w");
 // The clock counts as synchronised (README §2 Clocks): rotations, CSR signing and scheduled work wait for it.
 const core = spawn(bin, ["run", "--data-dir", data], { stdio: ["ignore", log, log], env: { ...process.env, PICKET_CLOCK_SYNCED: "1" } });
@@ -729,12 +730,12 @@ uiEvents.close();
 // --- a core whose clock isn't synchronised (README §2 Clocks) ---------------------------------
 // `clock_synced` false and a rotation refused with 503. In a user and mount namespace, with
 // systemd-timesyncd's flag hidden (a tmpfs over its directory) and a `timedatectl` that says no.
-const W2 = 18965;
+const W2 = 18966;
 const data2 = path.join(work, "data-unsynced");
 const fakeBin = path.join(work, "fakebin");
 fs.mkdirSync(fakeBin, { recursive: true });
 fs.writeFileSync(path.join(fakeBin, "timedatectl"), "#!/bin/sh\necho no\n", { mode: 0o755 });
-execFileSync(bin, ["init", "--data-dir", data2, "--web-port", String(W2), "--edge-port", String(W2 + 1)], { stdio: "inherit" });
+execFileSync(bin, ["init", "--data-dir", data2, "--web-port", String(W2), "--edge-port", String(W2 + 1), "--downloads-port", String(W2 + 2)], { stdio: "inherit" });
 const env2 = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` };
 delete env2.PICKET_CLOCK_SYNCED;
 const log2 = fs.openSync(path.join(work, "core-unsynced.log"), "w");
