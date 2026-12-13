@@ -109,6 +109,9 @@ pub struct AppState {
     /// The managed web certificate the web port serves (`web.tls = managed`), swapped when it is
     /// re-issued ([`crate::web::refresh_web_cert`]).
     pub web_cert: std::sync::OnceLock<Arc<crate::web::SwapCert>>,
+    /// The HTTP ports this run listens on ([`crate::web::start`]), for the service URLs the UI API
+    /// gives: a saved port or bind address applies only at the next start.
+    pub services: std::sync::OnceLock<crate::web::Services>,
     /// Whether the wall clock is synchronised (README §2 Clocks): retention waits for it.
     pub clock: Arc<crate::clock::Clock>,
     /// The data directory's lock, held for as long as this core runs, and by what may still write

@@ -104,8 +104,8 @@ pub struct ConfigStore {
     /// Where secret values come from, core's own store first (#122).
     sources: Arc<sources::Sources>,
     settings: Arc<ArcSwap<Snapshot>>,
-    /// The shared references as they run (core's resolver, the cross-check's group, the web
-    /// port's allow lists), published with the settings after each commit (#11, [`shared`]).
+    /// The shared references as they run (core's resolver, the cross-check's group), published
+    /// with the settings after each commit (#11, [`shared`]).
     refs: Arc<ArcSwap<shared::Refs>>,
     generation: Arc<watch::Sender<u64>>,
     /// Reads the shared references again after a publication failed to ([`Publisher`]).
@@ -122,10 +122,8 @@ pub struct ConfigStore {
 pub type CommitHook = Arc<dyn Fn(&rusqlite::Connection) + Send + Sync>;
 
 /// Reading the shared references again, in the background, after a commit's publication failed
-/// to read them: until a read succeeds, core's resolver and the cross-check stay stopped and the
-/// web port answers `503` to every request, its allow lists unknown (fail closed). A transient
-/// fault mustn't outlast itself until the next commit or a restart: the web port can't be used to
-/// make that commit, so a fault would otherwise lock the admin out.
+/// to read them: until a read succeeds, core's resolver and the cross-check stay stopped (fail
+/// closed). A transient fault mustn't outlast itself until the next commit or a restart.
 struct RefsRetry {
     /// The runtime the store was made on (the writer thread has none of its own).
     rt: Option<tokio::runtime::Handle>,
@@ -199,7 +197,7 @@ impl RefsRetry {
                     r_.store(Arc::new(r));
                     g_.send_modify(|g| *g = g.wrapping_add(1));
                     tracing::info!(
-                        "the shared references were read again; core's resolver, the cross-check and the web port's allow lists resume"
+                        "the shared references were read again; core's resolver and the cross-check resume"
                     );
                     Ok::<_, CoreError>(())
                 })
@@ -784,13 +782,12 @@ impl Publisher {
                 }
             }
             // The commit stands, but what it resolves to is unknown: fail closed. Not-loaded
-            // references build no resolver client (`core_resolver`), give the cross-check no
-            // member and leave the web port's allow lists unknown (it answers `503`), so nothing
-            // keeps using the route or the access the commit may have replaced. They are read
+            // references build no resolver client (`core_resolver`) and give the cross-check no
+            // member, so nothing keeps using the route the commit may have replaced. They are read
             // again in the background until a read succeeds ([`RefsRetry`]), and by the next
             // commit's publication.
             Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed; core's resolver, the cross-check and the web port stop until they are read again");
+                tracing::warn!(error = %format!("{e:#}"), "reading the shared references after a commit failed; core's resolver and the cross-check stop until they are read again");
                 self.refs.store(Arc::new(shared::Refs::default()));
                 self.retry
                     .start(self.db.clone(), self.refs.clone(), self.generation.clone());
@@ -830,22 +827,22 @@ mod tests {
     #[tokio::test]
     async fn a_save_whose_caller_went_away_still_reaches_the_running_copy() {
         // README §2 "Settings reach their user": the write was queued, so it commits; the
-        // running copy (the web guard's allowlist) must follow it.
+        // running copy must follow it.
         let (_d, c) = store();
         let gen_rx = c.subscribe();
         let resume = c.db().pause_writer();
         poll_once_then_drop(c.patch_settings(
-            serde_json::json!({"web": {"allow_networks": [{"network": "private"}]}}),
+            serde_json::json!({"web": {"names": ["core.home.arpa"]}}),
             Actor::cli(),
         ));
         resume.send(()).unwrap();
         // The point is that the queued save commits at all, not how fast: a loaded CI runner
         // can take tens of seconds to drain it (#506).
         assert!(c.db().ping(std::time::Duration::from_secs(120)).await);
-        let private = vec![model::NetworkRef::new("private")];
-        assert_eq!(stored(&c).await.web.allow_networks, private);
-        assert_eq!(c.settings().web.allow_networks, private);
-        assert!(c.refs().allow.web.contains(&"10.0.0.0/8".parse().unwrap()));
+        let names = vec!["core.home.arpa".to_string()];
+        assert_eq!(stored(&c).await.web.names, names);
+        assert_eq!(c.settings().web.names, names);
+        assert!(c.refs().loaded);
         assert!(gen_rx.has_changed().unwrap(), "subscribers are told");
     }
 
@@ -863,7 +860,7 @@ mod tests {
         })));
         assert!(!c.on_commit(Arc::new(|_| {})), "a second hook is refused");
         c.patch_settings(
-            serde_json::json!({"web": {"allow_networks": [{"network": "private"}]}}),
+            serde_json::json!({"web": {"names": ["core.home.arpa"]}}),
             Actor::cli(),
         )
         .await
@@ -903,8 +900,8 @@ mod tests {
             "unread: core's resolver and the cross-check stop"
         );
         assert!(
-            c.refs().allow.web.is_empty(),
-            "and the web port's allow list is unknown"
+            c.refs().dnssec.is_none(),
+            "and the DNSSEC audit asks nobody"
         );
         let generation = *c.subscribe().borrow();
         rename("saved_groups", "upstream_groups").await.unwrap();
@@ -915,10 +912,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(c.refs().loaded, "read again without another commit");
-        assert!(
-            crate::net::nets_contain(&c.refs().allow.web, "192.0.2.1".parse().unwrap()),
-            "the web port admits again: the default allow list names everyone"
-        );
+        assert!(c.refs().dnssec.is_some(), "the DNSSEC audit resumes");
         assert!(*c.subscribe().borrow() > generation, "the runtime is told");
     }
 
@@ -972,22 +966,22 @@ mod tests {
         let resume = c.db().pause_writer();
         let waker = futures_util::task::noop_waker();
         let mut first = pin!(c.patch_settings(
-            serde_json::json!({"web": {"allow_networks": [{"network": "everyone"}]}}),
+            serde_json::json!({"web": {"names": ["first.home.arpa"]}}),
             Actor::cli()
         ));
         assert!(first.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
         resume.send(()).unwrap();
-        // The second save commits after the first and restricts access.
+        // The second save commits after the first.
         c.patch_settings(
-            serde_json::json!({"web": {"allow_networks": [{"network": "this-machine"}]}}),
+            serde_json::json!({"web": {"names": ["second.home.arpa"]}}),
             Actor::cli(),
         )
         .await
         .unwrap();
         // The first caller resumes last.
         first.await.unwrap();
-        let local = vec![model::NetworkRef::new("this-machine")];
-        assert_eq!(stored(&c).await.web.allow_networks, local);
-        assert_eq!(c.settings().web.allow_networks, local);
+        let second = vec!["second.home.arpa".to_string()];
+        assert_eq!(stored(&c).await.web.names, second);
+        assert_eq!(c.settings().web.names, second);
     }
 }

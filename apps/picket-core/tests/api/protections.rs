@@ -28,6 +28,15 @@ async fn get(c: &Core, path: &str, cookie: Option<&str>) -> reqwest::Response {
     r.send().await.unwrap()
 }
 
+/// A GET on the downloads port over the core's scheme.
+async fn download(c: &Core, path: &str) -> reqwest::Response {
+    client()
+        .get(format!("{}{path}", c.downloads(scheme(c))))
+        .send()
+        .await
+        .unwrap()
+}
+
 /// The `error.code` of a JSON error response.
 async fn code(r: reqwest::Response) -> String {
     let v: Value = r.json().await.unwrap();
@@ -93,20 +102,21 @@ async fn a_session_where_needed_and_nowhere_else() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     // Open paths: no session asked.
     assert_eq!(get(&c, "/healthz", None).await.status(), StatusCode::OK);
-    let ca = get(&c, "/lanca/ca.crt", None).await;
+    let ca = download(&c, "/lanca/ca.crt").await;
     assert_eq!(ca.status(), StatusCode::OK);
+    assert_eq!(ca.headers().get("content-security-policy").unwrap(), CSP);
     assert_eq!(
         ca.bytes().await.unwrap().as_ref(),
         c.state.lanca.load().cert_der.as_slice()
     );
-    assert_eq!(get(&c, "/lanca/ca.pem", None).await.status(), StatusCode::OK);
+    assert_eq!(download(&c, "/lanca/ca.pem").await.status(), StatusCode::OK);
     // A bundle no config has: core builds its own lists in the background from start, so
     // block-common may already be served (200) or not yet (404). Either way, no session is asked.
     assert_eq!(
-        get(&c, "/lists/no-such-bundle.txt", None).await.status(),
+        download(&c, "/lists/no-such-bundle.txt").await.status(),
         StatusCode::NOT_FOUND
     );
-    let lists = get(&c, "/lists/block-common.txt", None).await;
+    let lists = download(&c, "/lists/block-common.txt").await;
     assert!(
         matches!(lists.status(), StatusCode::OK | StatusCode::NOT_FOUND),
         "{}",
@@ -114,12 +124,11 @@ async fn a_session_where_needed_and_nowhere_else() {
     );
     assert!(lists.headers().get("www-authenticate").is_none());
     assert_eq!(
-        get(&c, "/browser-extension/picket-brave.zip", None)
-            .await
-            .status(),
+        download(&c, "/browser-extension/picket-brave.zip").await.status(),
         StatusCode::NOT_FOUND
     );
-    // /metrics is off (404) while metrics.allow_networks names no network.
+    // The metrics export is off: no port listens for it, and no other port answers it.
+    assert_eq!(c.info.web.metrics, None);
     let m = get(&c, "/metrics", None).await;
     assert_eq!(m.status(), StatusCode::NOT_FOUND);
     assert_eq!(m.headers().get("content-security-policy").unwrap(), CSP);
@@ -137,8 +146,8 @@ async fn a_session_where_needed_and_nowhere_else() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn open_paths_serve_only_their_own_resources() {
-    // core.md §12: /lists/*, the LAN CA root and the extension downloads need no session, so
-    // nothing else may answer under them: never the UI document.
+    // /lists/*, the LAN CA root and the extension downloads need no session, so nothing else
+    // may answer under them on the downloads port: never the UI document.
     let c = start_core(plain()).await;
     for path in [
         "/lists",
@@ -147,23 +156,163 @@ async fn open_paths_serve_only_their_own_resources() {
         "/lanca/",
         "/browser-extension/x/y",
     ] {
-        let r = get(&c, path, None).await;
+        let r = download(&c, path).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
         let body = r.text().await.unwrap();
         assert!(!body.contains("<html"), "{path}: {body}");
     }
-    assert_eq!(get(&c, "/lanca/ca.crt", None).await.status(), StatusCode::OK);
+    assert_eq!(download(&c, "/lanca/ca.crt").await.status(), StatusCode::OK);
+}
+
+/// Every service path on every port: each port answers its own audience's paths and `404`s the
+/// others', with or without a session, so no download is served where the UI is and no session
+/// is taken where the downloads are. The metrics port listens only while it is enabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_port_serves_its_own_paths_only() {
+    let c = start_core(Some(json!({
+        "web": {"tls": "off"},
+        "downloads": {"http_port": 1},
+        "metrics": {"enabled": true}
+    })))
+    .await;
+    let pw = c.cookie();
+    let w = c.info.web;
+    let ports = [
+        ("admin", w.admin.port()),
+        ("downloads", w.downloads.port()),
+        ("downloads_http", w.downloads_http.unwrap().port()),
+        ("metrics", w.metrics.unwrap().port()),
+    ];
+    assert_eq!(
+        ports.iter().map(|(_, p)| *p).collect::<std::collections::BTreeSet<_>>().len(),
+        4,
+        "a port each: {ports:?}"
+    );
+    // (path, the ports that serve it)
+    let paths: [(&str, &[&str]); 9] = [
+        ("/", &["admin"]),
+        ("/settings", &["admin"]),
+        ("/api/ui/v1/identity", &["admin"]),
+        ("/healthz", &["admin"]),
+        ("/lanca/ca.crt", &["downloads", "downloads_http"]),
+        ("/lanca/ca.pem", &["downloads", "downloads_http"]),
+        ("/lists/profiles/default-all.txt", &["downloads", "downloads_http"]),
+        ("/browser-extension/picket-browser-extension-1.0.0-brave.zip", &[]),
+        ("/metrics", &["metrics"]),
+    ];
+    for (name, port) in ports {
+        for (path, served) in paths {
+            let r = client()
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .header("cookie", &pw)
+                .send()
+                .await
+                .unwrap();
+            assert!(r.headers().get("set-cookie").is_none(), "{name} {path}");
+            assert_eq!(r.headers().get("content-security-policy").unwrap(), CSP, "{name} {path}");
+            if served.contains(&name) {
+                // A profile list may not be built yet: anything but 404 from the guard.
+                assert!(
+                    r.status() == StatusCode::OK || path.starts_with("/lists/"),
+                    "{name} {path}: {}",
+                    r.status()
+                );
+            } else {
+                assert_eq!(r.status(), StatusCode::NOT_FOUND, "{name} {path}");
+                let body = r.text().await.unwrap();
+                assert!(!body.contains("<html"), "{name} {path}: {body}");
+            }
+        }
+    }
+    // Signing in works only where the UI is.
+    for (name, port) in ports {
+        let r = sign_in(&format!("http://127.0.0.1:{port}"), &c.init.password).await;
+        if name == "admin" {
+            assert_eq!(r.status(), StatusCode::OK);
+        } else {
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{name}");
+            assert!(set_session(&r).is_none(), "{name}");
+        }
+    }
+    // The Host check holds on every port.
+    for (name, port) in ports {
+        let path = match name {
+            "admin" => "/healthz",
+            "metrics" => "/metrics",
+            _ => "/lanca/ca.crt",
+        };
+        let r = client()
+            .get(format!("http://127.0.0.1:{port}{path}"))
+            .header("Host", "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_names_the_service_ports_running_now() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}, "downloads": {"http_port": 1}}))).await;
+    let id: Value = client()
+        .get(format!("{}/api/ui/v1/identity", c.base("http")))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let w = c.info.web;
+    assert_eq!(id["services"]["downloads"], format!("http://127.0.0.1:{}", w.downloads.port()));
+    assert_eq!(
+        id["services"]["downloads_http"],
+        format!("http://127.0.0.1:{}", w.downloads_http.unwrap().port())
+    );
+    assert_eq!(id["services"]["metrics"], Value::Null);
+    assert_eq!(id["lanca_download"], "/lanca/ca.crt");
+    // The host the browser used names the ports that listen on every address.
+    c.state.core_ips.store(std::sync::Arc::new(vec!["127.0.0.1".parse().unwrap(), "fd00::5".parse().unwrap()]));
+    let id: Value = client()
+        .get(format!("{}/api/ui/v1/identity", c.base("http")))
+        .header("cookie", c.cookie())
+        .header("Host", format!("[fd00::5]:{}", w.admin.port()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(id["services"]["downloads"], format!("http://[fd00::5]:{}", w.downloads.port()));
+    // A saved port applies at the next start: the URLs keep naming the running ports.
+    let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
+        .json(&json!({"downloads": {"port": 18444}, "metrics": {"enabled": true}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let id: Value = client()
+        .get(format!("{}/api/ui/v1/identity", c.base("http")))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(id["services"]["downloads"], format!("http://127.0.0.1:{}", w.downloads.port()));
+    assert_eq!(id["services"]["metrics"], Value::Null);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_plain_http_port_never_asks_for_the_password() {
-    // core.md §11: web.http_port serves only /lists/* and the LAN CA root; every other path is
-    // 404 before any session check, with or without a session cookie, and signing in there is
-    // 404 too, so neither a password nor a session crosses that port.
-    // Managed TLS on web.port. The plain-HTTP port binds 0 like every test port (the setting
-    // only switches it on), and the bound address is read back.
-    let c = start_core(Some(json!({"web": {"http_port": 1}}))).await;
-    let http = c.info.web[1].port();
+    // downloads.http_port serves only /lists/* and the LAN CA root; every other path is 404
+    // before any session check, with or without a session cookie, and signing in there is 404
+    // too, so neither a password nor a session crosses that port.
+    // Managed TLS on the other ports. The plain-HTTP port binds 0 like every test port (the
+    // setting only switches it on), and the bound address is read back.
+    let c = start_core(Some(json!({"downloads": {"http_port": 1}}))).await;
+    let http = c.info.web.downloads_http.unwrap().port();
     let pw = c.cookie();
     for (path, cookie) in [
         ("/api/ui/v1/identity", None),
@@ -246,24 +395,28 @@ async fn handshake(port: u16, version: &'static rustls::SupportedProtocolVersion
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_web_port_speaks_only_tls_1_3() {
-    // api.md: every interface uses TLS 1.3.
-    let c = start_core(None).await; // managed TLS
-    let port = c.web().port();
-    assert!(handshake(port, &rustls::version::TLS13).await);
-    assert!(!handshake(port, &rustls::version::TLS12).await);
+async fn the_web_ports_speak_only_tls_1_3() {
+    // Every interface uses TLS 1.3.
+    let c = start_core(Some(json!({"metrics": {"enabled": true}}))).await; // managed TLS
+    let w = c.info.web;
+    for port in [w.admin.port(), w.downloads.port(), w.metrics.unwrap().port()] {
+        assert!(handshake(port, &rustls::version::TLS13).await, "{port}");
+        assert!(!handshake(port, &rustls::version::TLS12).await, "{port}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn metrics_open_for_its_ranges() {
-    let c = start_core(Some(
-        json!({"web": {"tls": "off"}, "metrics": {"allow_networks": [{"network": "this-machine"}]}}),
-    ))
-    .await;
-    let r = get(&c, "/metrics", None).await;
+async fn metrics_are_served_on_their_own_port_when_enabled() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}, "metrics": {"enabled": true}}))).await;
+    let r = client()
+        .get(c.metrics_url("http").unwrap())
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let scrape = common::prom::parse(&r.text().await.unwrap());
     assert_eq!(scrape.value("picket_up", &[]), Some(1.0));
+    assert_eq!(get(&c, "/metrics", None).await.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -634,29 +787,19 @@ async fn mandatory_protections() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    // lists.allow_networks governs the LAN CA root; web.allow_networks the rest.
-    let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
-        .json(&json!({"lists": {"allow_networks": [{"network": "private"}]}}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(
-        get(&c, "/lanca/ca.crt", None).await.status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(get(&c, "/healthz", None).await.status(), StatusCode::OK);
-    let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
-        .json(&json!({"web": {"allow_networks": [{"network": "private"}]}}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(get(&c, "/healthz", None).await.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        get(&c, "/api/ui/v1/identity", Some(&pw)).await.status(),
-        StatusCode::FORBIDDEN
-    );
+    // No setting filters peers by address any more: the retired allow lists are refused.
+    for retired in [
+        json!({"web": {"allow_networks": [{"network": "private"}]}}),
+        json!({"lists": {"allow_networks": [{"network": "private"}]}}),
+        json!({"metrics": {"allow_networks": [{"network": "private"}]}}),
+    ] {
+        let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
+            .json(&retired)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY, "{retired}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

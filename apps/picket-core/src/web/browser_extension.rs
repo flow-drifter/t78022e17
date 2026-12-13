@@ -1,5 +1,4 @@
-//! The browser extension downloads (core.md §1 `web`, §11 `lists.allow_networks`, §12 "Browser
-//! extension"; browser-extension.md §1; build-and-test.md §3).
+//! The browser extension downloads (browser-extension.md §1; build-and-test.md §3).
 //!
 //! The core package carries the CI-built extension under `/usr/share/picket-core/browser-extension/`
 //! (build-and-test.md §3: "the edge release tarballs and extension builds are under
@@ -13,9 +12,9 @@
 //!   ignored) and each build's SHA-256 is computed then; callers meanwhile wait without holding a
 //!   runtime worker. Released files never change while core runs. Newest version first per
 //!   browser, versions compared part by part, numbers as numbers (`0.10` after `0.9`).
-//! - `GET /browser-extension/<file>` streams a listed build (never read whole into memory), open under
-//!   `lists.allow_networks` without a session (devices and browsers fetch it without credentials,
-//!   core.md §12); any other name is `404`, so no path outside the listing is ever read.
+//! - `GET /browser-extension/<file>` on the downloads port streams a listed build (never read
+//!   whole into memory), without a session (devices and browsers fetch it without credentials);
+//!   any other name is `404`, so no path outside the listing is ever read.
 //! - `GET /api/ui/v1/browser-extension` lists the builds: browser, version, file, download path, size
 //!   and SHA-256.
 
@@ -49,7 +48,8 @@ pub struct BrowserExtensionBuild {
     pub version: String,
     /// The file name.
     pub file: String,
-    /// Where to download it: `/browser-extension/<file>` (open, no session).
+    /// Where to download it on the downloads port (`services.downloads` in GET identity):
+    /// `/browser-extension/<file>` (open, no session).
     pub path: String,
     pub size: u64,
     /// The file's SHA-256, hex.

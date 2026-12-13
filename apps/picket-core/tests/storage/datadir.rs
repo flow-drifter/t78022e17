@@ -190,9 +190,8 @@ fn init_cut_off_at_each_step_then_restarted() {
             let opts = InitOptions {
                 data_dir: d.path().to_path_buf(),
                 web_port: Some(w),
-                web_addresses: None,
                 edge_port: Some(e),
-                lanca_zones: None,
+                ..Default::default()
             };
             let r = instance::init_with_hook(&opts, &mut |s: InitStep| {
                 if s == stop {

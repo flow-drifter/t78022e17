@@ -490,7 +490,7 @@ pub fn start(state: SharedState, any_port: bool) -> Result<(SocketAddr, JoinHand
     } else {
         state.settings().edge_api.port
     };
-    let listener: TcpListener = crate::web::bind(port)?;
+    let listener: TcpListener = crate::web::bind(None, port)?;
     let addr = listener.local_addr()?;
     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config(&state)?);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
