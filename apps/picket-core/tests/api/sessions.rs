@@ -988,7 +988,7 @@ async fn a_restart_ends_every_session_and_an_offline_reset_applies_at_it() {
         .unwrap();
     let _stop = stop.drop_guard();
     assert_eq!(state.auth.sessions.count(), 0);
-    let base = format!("http://127.0.0.1:{}", info.web[0].port());
+    let base = format!("http://127.0.0.1:{}", info.web.admin.port());
     let r = get_session(&base, &before).await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(code(r).await, "session_expired");
