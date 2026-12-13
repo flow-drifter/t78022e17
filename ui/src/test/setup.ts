@@ -14,9 +14,8 @@ function polyfill(target: object, key: PropertyKey, value: unknown) {
   if (Reflect.get(target, key) === undefined) Reflect.set(target, key, value);
 }
 
-// jsdom 31 supplies Blob/File reading APIs; Vitest 5 adapts them for Node's Request.
-// Keep those constructors intact so Vitest can recognize their underlying bytes.
-// jsdom still lacks stream(), which the import reader uses.
+// jsdom 31 supplies Blob/File reading APIs but still lacks stream(), which the import reader and
+// the request bodies below use.
 polyfill(Blob.prototype, "stream", function (this: Blob) {
   return new ReadableStream<Uint8Array<ArrayBuffer>>({
     start: async (controller) => {
@@ -25,6 +24,12 @@ polyfill(Blob.prototype, "stream", function (this: Blob) {
     },
   });
 });
+
+// Vitest hands a jsdom Blob to Node's Request and URL.createObjectURL by reading its bytes through
+// jsdom's internal modules, and throws when jsdom moves them (jsdom 31.3 did). Hand Node no jsdom
+// Blob: a request body goes as its stream (BrowserLikeRequest), and an object URL refers to
+// nothing (tests read what the page saves through test/downloads.ts).
+URL.createObjectURL = () => `blob:${window.location.origin}/${crypto.randomUUID()}`;
 
 // The routers the file's tests rendered settle before its environment goes (test/render.tsx).
 afterAll(async () => {
@@ -65,6 +70,8 @@ class BrowserLikeRequest extends NativeRequest {
       const { signal: _drop, ...rest } = init;
       init = rest;
     }
+    // A jsdom Blob body as its stream (see URL.createObjectURL above); the UI sets its Content-Type.
+    if (init?.body instanceof Blob) init = { ...init, body: init.body.stream(), duplex: "half" } as RequestInit;
     super(input, init);
     if (originalSignal) this.#signal = originalSignal;
   }
