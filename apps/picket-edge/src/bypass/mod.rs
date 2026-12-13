@@ -470,17 +470,38 @@ fn device_addrs(neighbours: &Neighbours, key: &DeviceKey, src: IpAddr) -> Vec<Ip
     v
 }
 
-/// The governing profiles of a device's allows (edge.md §12): the profile each of its addresses
-/// gets without a profile in the URL (steps 2 and 3 of §5). `None` when no profile admits one.
-fn governing(rt: &DnsRuntime, key: &DeviceKey, addrs: &[IpAddr]) -> Option<Vec<Arc<ProfileRt>>> {
+/// The device `src` is under `rt`: on an integrated edge (#729) only its MAC verified on its
+/// link names it, never a client entry.
+fn source_device(edge: &Edge, rt: &DnsRuntime, src: IpAddr) -> crate::dns::profiles::Device {
+    if crate::dns::assigned::integrated(rt) {
+        crate::dns::assigned::identity(edge, src, None).1
+    } else {
+        rt.device(src, edge.neighbours.mac_of(&src))
+    }
+}
+
+/// The governing profiles of a device's allows: the profile each of its addresses gets without
+/// a profile in the URL (its client entry or the default profile). `None` when no profile
+/// admits one. On an integrated edge (#729) the applied UniFi assignment chooses, and only a device with a
+/// MAC verified at each address has any: an address alone never carries an allow, so none
+/// passes to the next device to hold it.
+fn governing(edge: &Edge, rt: &DnsRuntime, key: &DeviceKey, addrs: &[IpAddr]) -> Option<Vec<Arc<ProfileRt>>> {
     let mac = match key {
         DeviceKey::Mac(m) => Some(*m),
         _ => None,
     };
+    let integrated = crate::dns::assigned::integrated(rt);
     let mut out: Vec<Arc<ProfileRt>> = Vec::new();
     for a in addrs {
-        let d = rt.device(*a, mac);
-        match rt.choose(None, &d) {
+        let choice = if integrated {
+            match mac.and_then(|m| crate::dns::assigned::ordinary_profile(edge, rt, *a, m)) {
+                Some(p) => Choice::Profile(p),
+                None => Choice::Refused,
+            }
+        } else {
+            rt.choose(None, &rt.device(*a, mac))
+        };
+        match choice {
             Choice::Profile(p) => {
                 let pr = rt.profile(&p)?;
                 if !out.iter().any(|x| x.id == pr.id) {
@@ -540,6 +561,7 @@ fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
 /// Evaluates the current governing profiles and limits for `a` against a live runtime and
 /// neighbour snapshot, returning `(current_device_addrs, governing_limits)`.
 fn evaluate_allow_policy(
+    edge: &Edge,
     rt: &DnsRuntime,
     a: &StoredAllow,
     key: &DeviceKey,
@@ -563,7 +585,7 @@ fn evaluate_allow_policy(
     } else {
         src.into_iter().collect()
     };
-    let gov = governing(rt, key, &gov_addrs);
+    let gov = governing(edge, rt, key, &gov_addrs);
     let mut profs: Vec<Arc<ProfileRt>> = gov.unwrap_or_default();
     let mut ok = !profs.is_empty();
     if a.kind == AllowKind::Dns
@@ -577,6 +599,16 @@ fn evaluate_allow_policy(
             }
             None => ok = false,
         }
+    }
+    // On an integrated edge a DNS allow holds only while its device may still use the profile
+    // it was made under, at one of its addresses (#729).
+    if ok
+        && a.kind == AllowKind::Dns
+        && crate::dns::assigned::integrated(rt)
+        && let Some(p) = &a.profile
+    {
+        ok = matches!(key, DeviceKey::Mac(m)
+            if gov_addrs.iter().any(|ip| crate::dns::assigned::authorised(edge, rt, *ip, *m, p)));
     }
     let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
     let lim = if ok { limits(&refs, a.kind) } else { None };
@@ -784,7 +816,7 @@ impl Bypass {
             ));
         };
         let src = peer.ip().to_canonical();
-        let device = rt.device(src, edge.neighbours.mac_of(&src));
+        let device = source_device(edge, &rt, src);
         let key = rt.clients.key(&device);
         match *req.method() {
             Method::GET => {
@@ -1079,7 +1111,7 @@ impl Bypass {
         };
         let check_now = self.now();
         let live_addrs = device_addrs(&edge.neighbours, key, src);
-        let live_gov = governing(&live_rt, key, &live_addrs);
+        let live_gov = governing(edge, &live_rt, key, &live_addrs);
         let mut live_lim_all: Option<Limits> = None;
         for (p, &entry) in plans.iter_mut().zip(plan_entries) {
             let (a, prev): (&mut StoredAllow, Option<&StoredAllow>) = match p {
@@ -1146,7 +1178,7 @@ impl Bypass {
             ));
         };
         let rt = &*active_rt;
-        let device = rt.device(src, edge.neighbours.mac_of(&src));
+        let device = source_device(edge, rt, src);
         if rt.clients.key(&device) != *key {
             return Err(Refusal::new(
                 StatusCode::FORBIDDEN,
@@ -1164,7 +1196,7 @@ impl Bypass {
             .into_iter()
             .filter(|a| a.device == text && a.expires_at > now)
             .collect();
-        let gov = governing(rt, key, &addrs);
+        let gov = governing(edge, rt, key, &addrs);
         let device_name = rt.clients.log_name(&device);
         let mut plans: Vec<Plan> = Vec::new();
         let mut plan_entries: Vec<Option<usize>> = Vec::new();
@@ -1801,7 +1833,7 @@ impl Bypass {
                     continue;
                 }
             };
-            let device = rt.device(src, edge.neighbours.mac_of(&src));
+            let device = source_device(edge, &rt, src);
             let key = rt.clients.key(&device);
             let name = rt.clients.log_name(&device);
             if g.device.as_ref().is_some_and(|d| name.as_ref() != Some(d)) {
@@ -1810,7 +1842,7 @@ impl Bypass {
             }
             let text = key.text();
             let addrs = device_addrs(&edge.neighbours, &key, src);
-            let Some(gov) = governing(&rt, &key, &addrs) else {
+            let Some(gov) = governing(edge, &rt, &key, &addrs) else {
                 out.push(refuse("bypass_off"));
                 continue;
             };
@@ -2177,7 +2209,8 @@ impl Bypass {
         let live_lim = if Arc::ptr_eq(&live_rt, cached.rt) && Arc::ptr_eq(&live_snap, cached.snap) {
             cached.lim
         } else {
-            let (_, Some(lim)) = evaluate_allow_policy(&live_rt, allow, key, Some(mac), src, &live_snap)
+            let (_, Some(lim)) =
+                evaluate_allow_policy(edge, &live_rt, allow, key, Some(mac), src, &live_snap)
             else {
                 return SourceGrantOutcome::PolicyDisabled;
             };
@@ -2357,7 +2390,7 @@ impl Bypass {
         };
         let post_snap = edge.neighbours.snapshot();
         let revoked = outcomes.policy_disabled
-            || match evaluate_allow_policy(&post_rt, n, key, Some(mac), src, &post_snap).1 {
+            || match evaluate_allow_policy(edge, &post_rt, n, key, Some(mac), src, &post_snap).1 {
                 None => true,
                 Some(post_lim) => {
                     let post_max_end = ends_by(self.now(), post_lim.max_duration);
@@ -2546,7 +2579,7 @@ impl Bypass {
         };
         let (key, mac) = Self::device_key_and_mac(&changes[pos].0.device);
         let src = changes[pos].0.source_addr.parse::<IpAddr>().ok();
-        let (_, lim) = evaluate_allow_policy(live_rt, &changes[pos].0, &key, mac, src, snap);
+        let (_, lim) = evaluate_allow_policy(edge, live_rt, &changes[pos].0, &key, mac, src, snap);
         let Some(lim) = lim else {
             Self::drop_invalidated_provisional(edge, p, changes, granted);
             if let Some(cur_pos) = changes.iter().position(|(n, _)| n.allow_id == p.allow_id) {
@@ -2710,7 +2743,7 @@ impl Bypass {
         let (key, mac) = Self::device_key_and_mac(&a.device);
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
-        let (current, lim) = evaluate_allow_policy(&rt, &a, &key, mac, src, &snap);
+        let (current, lim) = evaluate_allow_policy(edge, &rt, &a, &key, mac, src, &snap);
         let Some(l) = lim else {
             acc.revoke.push(a);
             return true;
@@ -2841,7 +2874,7 @@ impl Bypass {
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
         // An allow the policy no longer permits is left to the re-check that follows the change.
-        let (current, Some(lim)) = evaluate_allow_policy(&rt, &a, &key, Some(mac), src, &snap) else {
+        let (current, Some(lim)) = evaluate_allow_policy(edge, &rt, &a, &key, Some(mac), src, &snap) else {
             return true;
         };
         let ip = match expand_ip_allow_eligibility(&a.target, &edge.dns.interfaces) {

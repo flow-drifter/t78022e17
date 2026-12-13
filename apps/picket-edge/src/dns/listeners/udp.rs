@@ -161,6 +161,8 @@ struct Datagram {
     client: SocketAddr,
     /// The address the query was sent to, which the reply leaves from.
     dst_ip: Option<IpAddr>,
+    /// The interface it arrived on.
+    ingress: Option<u32>,
     internal: bool,
     /// The query's in-flight slot (its socket's, or the test query's lane), held until it is
     /// answered.
@@ -184,6 +186,7 @@ async fn query(d: Datagram) -> Spent {
         spec,
         client,
         dst_ip,
+        ingress,
         internal,
         permit,
         msg,
@@ -195,6 +198,7 @@ async fn query(d: Datagram) -> Spent {
         Inbound {
             msg: &msg,
             client,
+            ingress,
             listener: &spec.id,
             udp_payload: spec.limits.udp_payload,
             proto: Proto::Udp,
@@ -412,6 +416,7 @@ async fn recv_loop(
                     spec: Arc::clone(&sp),
                     client: m.addr,
                     dst_ip: m.dst_ip,
+                    ingress: m.interface_index,
                     internal,
                     permit,
                     msg: seg.to_vec(),
@@ -426,6 +431,7 @@ async fn recv_loop(
                 spec: Arc::clone(&sp),
                 client: m.addr,
                 dst_ip: m.dst_ip,
+                ingress: m.interface_index,
                 internal,
                 permit,
                 msg,
