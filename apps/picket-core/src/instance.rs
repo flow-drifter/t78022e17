@@ -63,6 +63,19 @@ const INIT_CREATES: &[&str] = &[
     MARKER,
 ];
 
+/// The oldest release this build accepts as an upgrade source.
+pub const UPGRADE_FLOOR: &str = env!("PICKET_UPGRADE_FLOOR");
+
+pub(crate) fn unsupported_release(version: &str) -> Option<String> {
+    match picket_api::update::compare_versions(version, UPGRADE_FLOOR) {
+        Some(std::cmp::Ordering::Less) => Some(format!(
+            "release {version} is below the upgrade floor {UPGRADE_FLOOR}"
+        )),
+        None => Some(format!("unrecognized release {version:?}")),
+        _ => None,
+    }
+}
+
 /// The marker's content.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Marker {
@@ -72,6 +85,8 @@ pub struct Marker {
     /// The release that created the instance (informational).
     #[serde(default)]
     pub created_by: String,
+    /// The release that initialized this data or last confirmed a successful start.
+    pub confirmed_release: String,
 }
 
 /// `.picket-core-init`'s content: whether `identity/` was pre-placed (kept on a restart).
@@ -360,6 +375,7 @@ pub fn init_with_hook(
         instance_id,
         created_at: crate::clock::host_now_ts(),
         created_by: picket_api::release_version().to_string(),
+        confirmed_release: picket_api::release_version().to_string(),
     };
     crate::util::write_atomic(
         &dir.join(MARKER),
@@ -517,7 +533,12 @@ pub fn require_marker(dir: &Path) -> Result<Marker, ExitError> {
         ))
     };
     match read_marker(dir) {
-        Ok(Some(m)) if m.format >= 1 && !m.instance_id.is_empty() => Ok(m),
+        Ok(Some(m)) if m.format >= 1 && !m.instance_id.is_empty() => {
+            if let Some(why) = unsupported_release(&m.confirmed_release) {
+                return Err(ExitError::config(format!("{}: {why}", dir.display())));
+            }
+            Ok(m)
+        }
         Ok(Some(_)) => Err(ExitError::config(format!(
             "{}/{MARKER} is malformed",
             dir.display()

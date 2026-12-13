@@ -90,7 +90,7 @@ impl Default for StartOptions {
     }
 }
 
-/// Opens everything and starts serving; returns once the ports are bound.
+/// Opens everything and returns after the listeners start and any pending install confirms.
 pub async fn start(
     data_dir: &Path,
     shutdown: CancellationToken,
@@ -154,9 +154,12 @@ pub async fn open_headless(
     // Before anything changes: another process (an older core still running, a CLI) may use
     // the directory.
     let dir_lock = instance::lock_data_dir(data_dir)?;
-    // An instance recovery installs, finishes or rolls back before anything opens a database
-    // (decision record 0240).
-    let at = crate::recovery::at_start(data_dir)?;
+    // Keep the lock with the blocking job even if the caller cancels the start.
+    let dir = data_dir.to_path_buf();
+    let (dir_lock, at) =
+        tokio::task::spawn_blocking(move || crate::recovery::upgrade::prepare(&dir).map(|at| (dir_lock, at)))
+            .await
+            .map_err(|e| failed(format!("cannot prepare the instance: {e}")))??;
     // The lock stays held until a failure is recorded: the state goes with it only once built.
     let mut lock = Some(dir_lock);
     let opened = open_after_recovery(data_dir, shutdown, opts, &mut lock, at.clone()).await;
@@ -374,17 +377,18 @@ pub async fn start_with(
     // Until the heavy lane's worker starts, a failed start closes the lane as it drops.
     let headless = open_headless(data_dir, shutdown.clone(), opts.clone()).await?;
     let state = headless.state().clone();
-    let started = start_opened(headless, data_dir, shutdown, opts)
+    let started = start_opened(headless, shutdown, opts)
         .await
         .map_err(|e| crate::recovery::start_failed(data_dir, &state.recovery.at_start, e))?;
-    // The recovered instance started: the install is confirmed (decision record 0240).
-    let dir = data_dir.to_path_buf();
-    let at = state.recovery.at_start.clone();
-    tokio::task::spawn_blocking(move || crate::recovery::confirm_start(&dir, &at))
-        .await
-        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
-        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
-    state.recovery.set_confirmed();
+    let state = confirm_install(state).await?;
+    tracing::info!(
+        version = picket_api::release_version(),
+        fingerprint = %started.fingerprint,
+        web = ?started.web,
+        edge = %started.edge,
+        data_dir = %data_dir.display(),
+        "picket-core started"
+    );
     if let Some(id) = state.recovery.at_start.validate.clone() {
         tracing::info!(operation = %id, "validating the backup a stop interrupted");
         crate::recovery::api::spawn_validation(state.clone(), id);
@@ -392,9 +396,36 @@ pub async fn start_with(
     Ok((state, started))
 }
 
+async fn confirm_install(state: SharedState) -> Result<SharedState, ExitError> {
+    if state.recovery.confirmed() {
+        return Ok(state);
+    }
+    // A stalled writer must leave the trial open for rollback, before the
+    // release marker advances or the UI and edges can change the instance.
+    if !state.db.writer_ready().await {
+        let error = crate::recovery::start_failed(
+            &state.data_dir,
+            &state.recovery.at_start,
+            failed("the database writer failed its startup health check".into()),
+        );
+        state.shutdown.cancel();
+        // The last Db handle joins the writer. Leave that work and the directory
+        // lock on the blocking pool so the CLI can enforce its shutdown deadline.
+        tokio::task::spawn_blocking(move || drop(state));
+        return Err(error);
+    }
+    let dir = state.data_dir.clone();
+    let at = state.recovery.at_start.clone();
+    tokio::task::spawn_blocking(move || crate::recovery::confirm_start(&dir, &at))
+        .await
+        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
+        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
+    state.recovery.set_confirmed();
+    Ok(state)
+}
+
 async fn start_opened(
     headless: Headless,
-    data_dir: &Path,
     shutdown: CancellationToken,
     opts: StartOptions,
 ) -> Result<RunInfo, ExitError> {
@@ -509,14 +540,6 @@ async fn start_opened(
         edge,
         fingerprint: state.identity.fingerprint.clone(),
     };
-    tracing::info!(
-        version = picket_api::release_version(),
-        fingerprint = %info.fingerprint,
-        web = ?info.web,
-        edge = %info.edge,
-        data_dir = %data_dir.display(),
-        "picket-core started"
-    );
     Ok(info)
 }
 
@@ -779,6 +802,88 @@ impl crate::compiler::publication::Publication for CorePublication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_writer_keeps_the_upgrade_unconfirmed_for_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut marker = instance::init(&instance::InitOptions {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .marker;
+        marker.confirmed_release = "999.0.0".into();
+        std::fs::write(
+            dir.path().join(instance::MARKER),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "run::tests::stalled_writer_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("PICKET_STALLED_WRITER_DIR", dir.path())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(30), child.output())
+            .await
+            .expect("failed startup must exit even while the database writer is blocked")
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(instance::require_marker(dir.path()).unwrap(), marker);
+        let journal = crate::recovery::read_state(dir.path()).unwrap();
+        let trial = journal.current.unwrap();
+        assert_eq!(trial.phase, crate::recovery::Phase::Starting);
+        assert!(trial.error.unwrap().contains("database writer"));
+
+        let lock = instance::lock_data_dir(dir.path()).unwrap();
+        let err = crate::recovery::upgrade::prepare(dir.path()).unwrap_err();
+        assert_eq!(err.code, crate::error::EXIT_CONFIG);
+        let journal = crate::recovery::read_state(dir.path()).unwrap();
+        assert_eq!(journal.recent[0].phase, crate::recovery::Phase::Failed);
+        assert_eq!(instance::require_marker(dir.path()).unwrap(), marker);
+        drop(lock);
+    }
+
+    #[test]
+    #[ignore = "run in a subprocess by a_stalled_writer_keeps_the_upgrade_unconfirmed_for_rollback"]
+    fn stalled_writer_child() {
+        let Some(dir) = std::env::var_os("PICKET_STALLED_WRITER_DIR") else {
+            return;
+        };
+        // Keep the writer blocked through runtime shutdown. Only process exit
+        // can release the data directory for the supervisor's next start.
+        let mut resume = None;
+        let shutdown = CancellationToken::new();
+        let err = crate::cli::run_service(async {
+            let headless = open_headless(Path::new(&dir), shutdown.clone(), StartOptions::default()).await?;
+            let state = headless.state().clone();
+            drop(headless);
+            let recovery = state.recovery.clone();
+            resume = Some(state.db.pause_writer());
+            let Err(err) = confirm_install(state).await else {
+                panic!("a blocked writer confirmed the upgrade");
+            };
+            assert!(!recovery.confirmed());
+            Err(err)
+        })
+        .unwrap_err();
+        assert!(resume.is_some());
+        assert!(shutdown.is_cancelled());
+        assert_eq!(
+            instance::lock_data_dir(Path::new(&dir)).unwrap_err().code,
+            crate::error::EXIT_IN_USE
+        );
+        std::process::exit(i32::from(err.code));
+    }
 
     /// A start cancelled while the database check runs off the runtime keeps the data
     /// directory locked until that check (a `metrics.db` build and rename) has finished; one that

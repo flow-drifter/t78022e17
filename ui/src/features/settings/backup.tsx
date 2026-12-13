@@ -147,6 +147,12 @@ const underWayPhase = (phase: string) => !ENDED.has(phase);
 
 /** What an operation's phase means, in words. */
 export function phaseText(op: RecoveryOperation, restarting: boolean): string {
+  if (op.upgrade_to) {
+    const version = escapeControl(op.upgrade_to);
+    if (op.phase === "completed") return `Core ${version} started successfully.`;
+    if (op.phase === "failed") return `Core ${version} failed to start. The previous instance data was restored.`;
+    return `Core is starting release ${version}.`;
+  }
   switch (op.phase) {
     case "validating":
       return "Core is checking the backup. Nothing has changed yet.";
@@ -229,8 +235,8 @@ function OperationLine({ op, restarting }: Readonly<{ op: RecoveryOperation; res
     <li className="space-y-0.5" data-slot="recovery-operation" data-phase={op.phase}>
       <p className={tone}>{phaseText(op, restarting)}</p>
       <p className="text-small text-muted-foreground">
-        Received {formatTime(op.received_at)} ({formatBytes(op.archive_bytes)}
-        {op.source === "cli" ? ", from picket-core recover" : ""})
+        {op.upgrade_to ? "Started" : "Received"} {formatTime(op.received_at)}
+        {!op.upgrade_to && ` (${formatBytes(op.archive_bytes)}${op.source === "cli" ? ", from picket-core recover" : ""})`}
         {op.backup ? ` · a backup of ${escapeControl(op.backup.instance_id)} taken ${formatTime(op.backup.created_at)} by core ${escapeControl(op.backup.core_version)}` : ""}
         {op.finished_at ? ` · ended ${formatTime(op.finished_at)}` : ""}
       </p>

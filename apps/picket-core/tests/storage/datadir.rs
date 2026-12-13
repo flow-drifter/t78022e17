@@ -803,3 +803,147 @@ fn init_accepts_and_persists_reachable_addresses() {
     assert!(!run_bin(&refs).status.success());
     assert!(!bad.path().join(MARKER).exists());
 }
+
+fn set_confirmed_release(dir: &Path, version: &str) {
+    let mut marker = instance::require_marker(dir).unwrap();
+    marker.confirmed_release = version.into();
+    fs::write(dir.join(MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+}
+
+#[test]
+fn release_info_reports_the_compiled_upgrade_floor_without_an_instance() {
+    let out = run_bin(&["release-info"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!("{} {}\n", picket_api::VERSION, instance::UPGRADE_FLOOR)
+    );
+}
+
+#[test]
+fn upgrade_floor_refuses_before_cleanup_or_writes() {
+    let (d, init, _, _) = init_dir();
+    assert_eq!(init.marker.confirmed_release, picket_api::VERSION);
+    let dir = d.path();
+    let db = fs::read(dir.join("core.db")).unwrap();
+    fs::write(dir.join("staging/pending"), b"untouched").unwrap();
+    set_confirmed_release(dir, "0.0.0");
+    let marker = fs::read(dir.join(MARKER)).unwrap();
+    for cmd in ["run", "passwd"] {
+        let out = run_bin(&[cmd, "--data-dir", dir.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(78), "{}", stderr(&out));
+        assert!(stderr(&out).contains("upgrade floor"));
+        assert_eq!(fs::read(dir.join("core.db")).unwrap(), db);
+        assert_eq!(fs::read(dir.join(MARKER)).unwrap(), marker);
+        assert_eq!(fs::read(dir.join("staging/pending")).unwrap(), b"untouched");
+        assert!(!dir.join("recovery").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_confirms_the_release_only_after_startup() {
+    let (d, init, _, _) = init_dir();
+    let dir = d.path();
+    // The development floor and build version coincide. Exercise the same-schema
+    // switch in the direction a package rollback takes.
+    set_confirmed_release(dir, "999.0.0");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let state = start_on(dir, &stop).await.unwrap();
+    let marker = instance::require_marker(dir).unwrap();
+    assert_eq!(marker.confirmed_release, picket_api::VERSION);
+    assert_eq!(marker.instance_id, init.marker.instance_id);
+    assert_eq!(state.identity.fingerprint, init.fingerprint);
+    assert!(state.recovery.confirmed());
+    let journal = picket_core::recovery::read_state(dir).unwrap();
+    let op = journal.latest().unwrap();
+    assert_eq!(op.phase, picket_core::recovery::Phase::Completed);
+    assert_eq!(op.upgrade_to.as_deref(), Some(picket_api::VERSION));
+    let prev = picket_core::recovery::previous_dir(dir, &op.id);
+    assert_eq!(
+        instance::require_marker(&prev).unwrap().confirmed_release,
+        "999.0.0"
+    );
+    stop.cancel();
+}
+
+#[test]
+fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry() {
+    let (d, _, _, _) = init_dir();
+    let dir = d.path();
+    let busy = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    set_settings(dir, serde_json::json!({"web": {"tls": "off", "port": port}}));
+    set_confirmed_release(dir, "999.0.0");
+    fs::write(dir.join("logs/probe"), b"old").unwrap();
+    let original = ["core.db", "metrics.db", MARKER, "identity/core.key", "logs/probe"]
+        .map(|name| (name, fs::read(dir.join(name)).unwrap()));
+    let run = || run_bin(&["run", "--data-dir", dir.to_str().unwrap()]);
+    let retry = || run_bin(&["retry-upgrade", "--data-dir", dir.to_str().unwrap()]);
+    assert_eq!(retry().status.code(), Some(78));
+    let first = run();
+    assert_eq!(first.status.code(), Some(1), "{}", stderr(&first));
+    assert!(stderr(&first).contains("web port"), "{}", stderr(&first));
+    let journal = picket_core::recovery::read_state(dir).unwrap();
+    assert_eq!(
+        journal.latest().unwrap().phase,
+        picket_core::recovery::Phase::Starting
+    );
+    let passwd = run_bin(&["passwd", "--generate", "--data-dir", dir.to_str().unwrap()]);
+    assert_eq!(passwd.status.code(), Some(78), "{}", stderr(&passwd));
+    assert_eq!(retry().status.code(), Some(78), "rollback is still pending");
+    fs::write(dir.join("logs/probe"), b"changed").unwrap();
+    for _ in 0..2 {
+        let again = run();
+        assert_eq!(again.status.code(), Some(78), "{}", stderr(&again));
+        assert!(stderr(&again).contains("rolled back"), "{}", stderr(&again));
+        for (name, bytes) in &original {
+            assert_eq!(&fs::read(dir.join(name)).unwrap(), bytes, "{name}");
+        }
+    }
+    // Even a valid backup cannot authorize the failed release to start.
+    let archive = dir.join("instance.tar.zst");
+    let backup = run_bin(&[
+        "backup",
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "--output",
+        archive.to_str().unwrap(),
+    ]);
+    assert!(backup.status.success(), "{}", stderr(&backup));
+    let before = picket_core::recovery::read_state(dir).unwrap();
+    let rejected = run_bin(&[
+        "recover",
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "--archive",
+        archive.to_str().unwrap(),
+    ]);
+    assert_eq!(rejected.status.code(), Some(78), "{}", stderr(&rejected));
+    assert!(stderr(&rejected).contains("retry-upgrade"));
+    assert_eq!(picket_core::recovery::read_state(dir).unwrap(), before);
+    assert_eq!(run().status.code(), Some(78));
+    assert!(retry().status.success());
+    assert_eq!(run().status.code(), Some(1), "the port is still busy");
+    assert_eq!(run().status.code(), Some(78), "the retry also rolled back");
+    drop(busy);
+    // Recreate the durable journal just after Unpark, before at_start settles it.
+    let mut interrupted = picket_core::recovery::read_state(dir).unwrap();
+    interrupted.current = Some(interrupted.recent.remove(0));
+    // A different release had already rolled back. Settling this failure and
+    // authorizing a retry must both preserve the earlier release's block.
+    let earlier = std::collections::BTreeSet::from(["0.0.1".to_owned()]);
+    interrupted.blocked_upgrades.clone_from(&earlier);
+    picket_core::recovery::write_state(dir, &interrupted).unwrap();
+    assert!(retry().status.success());
+    let (child, _) = spawn_run(dir);
+    kill(child);
+    let state = picket_core::recovery::read_state(dir).unwrap();
+    assert_eq!(state.blocked_upgrades, earlier);
+    assert_eq!(state.recent[0].phase, picket_core::recovery::Phase::Completed);
+    assert_eq!(state.recent[1].phase, picket_core::recovery::Phase::Failed);
+    assert_eq!(
+        instance::require_marker(dir).unwrap().confirmed_release,
+        picket_api::VERSION
+    );
+    assert_eq!(retry().status.code(), Some(78), "this release already retried");
+}

@@ -163,6 +163,7 @@ enum Delivery {
     UpdateOnly {
         id: String,
         release: Option<ReleaseOffer>,
+        revocations: Option<Arc<Requests>>,
     },
 }
 
@@ -175,9 +176,17 @@ impl Delivery {
             return Err(anyhow!("manifest isn't a JSON object"));
         }
         if value.get("config").is_some_and(serde_json::Value::is_null) && value.get("release").is_some() {
+            let requests = requests_of(&value);
             return Ok(Self::UpdateOnly {
                 id,
-                release: requests_of(&value).release,
+                release: requests.release,
+                // A response without policy can revoke an allow, never grant one.
+                revocations: requests.revoked_allows.map(|list| {
+                    Arc::new(Requests {
+                        revoked_allows: Some(list),
+                        ..Default::default()
+                    })
+                }),
             });
         }
         Ok(Self::Policy(Box::new(Fetched::policy(id, &value)?)))
@@ -740,6 +749,9 @@ pub struct Convergence {
     client: Arc<CoreClient>,
     timings: Timings,
     latest: Option<Fetched>,
+    /// A withdrawal can revoke temporary allows without replacing the policy.
+    /// Keep the list for retry on a later round, including a 304.
+    held_revocations: Option<Arc<Requests>>,
     /// The active config's exact bytes until both its file and state entry are durable.
     pending_write: Option<(String, Arc<Vec<u8>>)>,
     /// The object whose contents fully run.
@@ -786,6 +798,7 @@ impl Convergence {
             client,
             timings,
             latest: None,
+            held_revocations: None,
             pending_write: None,
             converged: None,
             failed: None,
@@ -908,11 +921,11 @@ impl Convergence {
         {
             tracing::warn!("applying release offer: {}", crate::diag::cap_chain(&e));
         }
-        let Some(f) = self.latest.clone() else { return };
         // Requests and secrets first, each on its own: neither waits on the config (#154).
-        if let Err(e) = self.apply_requests(&f).await {
+        if let Err(e) = self.apply_requests().await {
             tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
         }
+        let Some(f) = self.latest.clone() else { return };
         self.apply_secrets(&f).await;
         if self.retry_at.is_none_or(|t| Instant::now() >= t) {
             // Targets the edge didn't live through are held back before their config is even
@@ -1207,10 +1220,14 @@ impl Convergence {
             }
             ObjectReply::NotModified => {}
             ObjectReply::Body { bytes, etag } => match Delivery::parse(&bytes, etag.as_deref()) {
-                Ok(Delivery::UpdateOnly { id, release }) => {
-                    // No policy was offered. Leave the active state, secrets and
-                    // acknowledgements alone. Do not retry the superseded manifest.
+                Ok(Delivery::UpdateOnly {
+                    id,
+                    release,
+                    revocations,
+                }) => {
+                    // Keep the active policy and secrets. Do not retry the superseded manifest.
                     self.latest = None;
+                    self.held_revocations = revocations;
                     self.retry_at = None;
                     self.rejected = false;
                     st.fetched = Some(id);
@@ -1218,6 +1235,7 @@ impl Convergence {
                     st.in_progress = None;
                 }
                 Ok(Delivery::Policy(policy)) => {
+                    self.held_revocations = None;
                     let mut f = *policy;
                     st.release = f.requests.release.clone();
                     // The same config as the last manifest: only targets, requests or secrets
@@ -1254,13 +1272,23 @@ impl Convergence {
         Ok(())
     }
 
-    /// Applies every request whose id differs from the last applied one (edge.md §13).
-    pub async fn apply_requests(&mut self, f: &Fetched) -> Result<()> {
-        let edge = &self.edge;
+    fn current_requests(&self) -> Option<Arc<Requests>> {
+        let Some(f) = &self.latest else {
+            return self.held_revocations.clone();
+        };
         let mut req = Arc::clone(&f.requests);
         if let Some(Ok(c)) = &f.config {
             Arc::make_mut(&mut req).lookup_providers = c.lookup_providers.keys().cloned().collect();
         }
+        Some(req)
+    }
+
+    /// Apply pending requests, pruning acknowledgements only with a policy.
+    async fn apply_requests(&self) -> Result<()> {
+        let Some(req) = self.current_requests() else {
+            return Ok(());
+        };
+        let edge = &self.edge;
         let state = edge.state.get();
         let mut applied: Applied = state.applied.clone();
         let handler = edge.hooks.requests();
@@ -1288,7 +1316,6 @@ impl Convergence {
                 Err(e) => tracing::warn!("flush.lookups.{provider} {id}: {}", crate::diag::cap_chain(&e)),
             }
         }
-        prune_flush_lookups(&mut applied.flush_lookups, &req);
         if let Some(list) = req.revoked_allows.as_ref().filter(|l| id_ok(&l.id))
             && applied.revoked_allows.as_deref() != Some(list.id.as_str())
         {
@@ -1310,9 +1337,12 @@ impl Convergence {
                 Err(e) => tracing::warn!("granted_allows: {}", crate::diag::cap_chain(&e)),
             }
         }
-        applied
-            .grants
-            .retain(|id, _| req.granted_allows.iter().any(|g| g.id == *id));
+        if self.latest.is_some() {
+            prune_flush_lookups(&mut applied.flush_lookups, &req);
+            applied
+                .grants
+                .retain(|id, _| req.granted_allows.iter().any(|g| g.id == *id));
+        }
         if applied != state.applied {
             edge.state
                 .update_async(move |s| {

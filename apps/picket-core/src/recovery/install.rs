@@ -84,7 +84,7 @@ fn move_items(from: &Path, to: &Path) -> Result<()> {
 /// Creates a parked or failed instance's directory (`recovery/previous/<op>`,
 /// `recovery/failed/<op>`) and makes its name durable up to the data directory, also when an
 /// interrupted step had made it: the step recorded next depends on it.
-fn durable_dir(data_dir: &Path, dir: &Path) -> Result<()> {
+pub(super) fn durable_dir(data_dir: &Path, dir: &Path) -> Result<()> {
     ensure_private_dir(dir)?;
     if let Some(kind) = dir.parent() {
         crate::util::fsync_dir(kind)?;

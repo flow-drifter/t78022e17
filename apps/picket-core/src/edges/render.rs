@@ -817,6 +817,15 @@ pub fn release_relation(running: Option<&str>, offered: &str) -> ReleaseRelation
 /// downgrades nothing. An edge that reports a newer release is otherwise left alone: rolling
 /// core back to recover core must not reinstall a router that serves DNS normally.
 fn release_offer(edge: &EdgeDef, state: &EdgeState) -> (Option<ReleaseOffer>, Option<InstallNow>) {
+    if state
+        .running
+        .version
+        .as_deref()
+        .and_then(crate::instance::unsupported_release)
+        .is_some()
+    {
+        return (None, None);
+    }
     let Some(rel) = state.release.as_ref() else {
         return (None, None);
     };

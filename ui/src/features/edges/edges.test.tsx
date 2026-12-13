@@ -319,6 +319,14 @@ describe("a new edge", () => {
 });
 
 describe("an edge's page", () => {
+  it("explains when an edge needs a manual update", async () => {
+    const message = "Edge release 1.0.0 is below the upgrade floor 1.2.0. Reinstall a supported release on the device.";
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus({ config_held: { reason: "unsupported_release", message } }) } });
+    renderApp(`/edges/${EDGE_ID}`);
+    const attention = await screen.findByRole("group", { name: "What needs attention on this edge" }, T);
+    expect(within(attention).getByText(message)).toBeInTheDocument();
+  });
+
   it("shows what needs attention, its listeners with what it reports, and what it runs of what core published", async () => {
     networkCore({ statuses: { [EDGE_ID]: edgeStatus({ conditions: [FAILED] }) } });
     renderApp(`/edges/${EDGE_ID}`);

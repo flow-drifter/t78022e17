@@ -1450,6 +1450,23 @@ mod tests {
 
     mod firmware_build_support {
         include!("../../../build-support/firmware.rs");
+        include!("../../../build-support/upgrade.rs");
+
+        #[test]
+        fn upgrade_floor_is_in_the_ordered_releases_ending_at_this_build() {
+            let policy = |floor: &str, versions: &[&str]| {
+                let json = serde_json::json!({"upgrade_floor":floor, "releases":versions});
+                upgrade_floor(&json.to_string(), "2.0.0")
+            };
+            let releases = ["1.0.2", "1.0.10", "2.0.0"];
+            assert_eq!(policy("1.0.10", &releases).unwrap(), "1.0.10");
+            assert!(policy("1.0.9", &releases).is_err());
+            assert!(policy("1.0.2", &releases[..2]).is_err());
+            assert!(policy("2.0.0", &["2.0.0", "2.0.0"]).is_err());
+            assert!(policy("2.0.0", &["3.0.0", "2.0.0"]).is_err());
+            assert!(policy("2.0.0", &["01.0.0", "2.0.0"]).is_err());
+            assert!(policy("2.0.0", &["broken", "2.0.0"]).is_err());
+        }
 
         #[test]
         fn validates_three_component_bounded_versions_matching_updater() {

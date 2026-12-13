@@ -2136,7 +2136,7 @@ export type EdgeConfigHeld = {
     reason: EdgeConfigHeldReason;
 };
 
-export type EdgeConfigHeldReason = 'over_budget' | 'missing_module' | 'too_large' | 'cannot_seal';
+export type EdgeConfigHeldReason = 'over_budget' | 'unsupported_release' | 'missing_module' | 'too_large' | 'cannot_seal';
 
 /**
  * A registered edge and its per-edge settings.
@@ -5426,13 +5426,17 @@ export type Operation = {
      */
     received_at: string;
     /**
-     * `upload` (the UI API) or `cli` (`picket-core recover`).
+     * `upload` (the UI API), `cli` (offline recovery), or `upgrade` (a new core release).
      */
     source: string;
     /**
      * When the phase last changed.
      */
     updated_at: string;
+    /**
+     * Set only for an automatic release change. The old marker stays in the snapshot.
+     */
+    upgrade_to?: string | null;
 };
 
 /**

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 include!("../../build-support/firmware.rs");
+include!("../../build-support/upgrade.rs");
 include!("../../build-support/release_keys.rs");
 
 fn main() {
@@ -32,6 +33,15 @@ fn main() {
         fail_firmware(&src, &e);
     }
     fs::write(out.join("firmware.json"), content).expect("write firmware.json");
+
+    let policy = root.join("packaging/upgrade.json");
+    println!("cargo:rerun-if-changed={}", policy.display());
+    let floor = upgrade_floor(
+        &fs::read_to_string(policy).expect("read packaging/upgrade.json"),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .expect("invalid packaging/upgrade.json");
+    println!("cargo:rustc-env=PICKET_UPGRADE_FLOOR={floor}");
 
     emit_release_keys("picket-core's build.rs", &workspace_root, &out);
 }

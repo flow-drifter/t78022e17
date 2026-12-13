@@ -367,7 +367,12 @@ impl Db {
         .await
     }
 
-    /// True when the writer answers within `timeout` (`/healthz`, core.md §12).
+    /// Use the same writer probe for install confirmation and `/healthz`.
+    pub(crate) async fn writer_ready(&self) -> bool {
+        self.ping(Duration::from_secs(2)).await
+    }
+
+    /// True when the writer answers within `timeout`.
     pub async fn ping(&self, timeout: Duration) -> bool {
         let fut = self.write::<_, anyhow::Error, _>(|c| {
             c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?;

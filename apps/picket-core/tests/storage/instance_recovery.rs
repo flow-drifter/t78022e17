@@ -833,7 +833,10 @@ async fn nothing_is_taken_until_the_install_is_confirmed() {
         "held.example",
         None,
     );
+    let health = || common::client().get(format!("{}/healthz", a.base("http"))).send();
     a.state.recovery.set_confirmed_for_tests(false);
+    assert_eq!(health().await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(edge.manifest(None).await.0, 503);
     let r = ui(&a, Method::PUT, "/secrets/held")
         .json(&json!({"value": "v"}))
         .send()
@@ -860,6 +863,8 @@ async fn nothing_is_taken_until_the_install_is_confirmed() {
         0
     );
     a.state.recovery.set_confirmed_for_tests(true);
+    assert_eq!(health().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(edge.manifest(None).await.0, 200);
     let r = ui(&a, Method::PUT, "/secrets/held")
         .json(&json!({"value": "v"}))
         .send()
@@ -959,7 +964,7 @@ async fn a_validation_a_stop_interrupted_runs_at_the_next_start() {
         dir.path(),
         &recovery::State {
             current: Some(recovery::Operation::new(id.clone(), "upload", bytes.len() as u64)),
-            recent: vec![],
+            ..recovery::State::default()
         },
     )
     .unwrap();

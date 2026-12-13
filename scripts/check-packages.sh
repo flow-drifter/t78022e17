@@ -773,12 +773,12 @@ core_active() { as_root systemctl is-active --quiet picket-core.service; }
 wait_core() { # seconds
 	i=0
 	while [ "$i" -lt "$1" ]; do
-		if core_active && core_curl -s -o /dev/null --max-time 5 "https://127.0.0.1:8443/" 2>/dev/null; then return 0; fi
+		if core_active && core_curl -fs -o /dev/null --max-time 5 "https://127.0.0.1:8443/healthz" 2>/dev/null; then return 0; fi
 		i=$((i + 1))
 		sleep 1
 	done
 	# The last try says why.
-	core_active && core_curl -sS -o /dev/null --max-time 5 "https://127.0.0.1:8443/"
+	core_active && core_curl -fsS -o /dev/null --max-time 5 "https://127.0.0.1:8443/healthz"
 }
 
 mode_owner() { # path -> "<octal mode> <user>:<group>"
@@ -1199,7 +1199,10 @@ next_deb() {
 registered_releases() {
 	expected_version=$1
 	as_root python3 -I - "$expected_version" <<-'EOF'
-		import sqlite3, sys
+		import json, sqlite3, sys
+		with open("/var/lib/picket-core/.picket-core-instance", encoding="utf-8") as marker:
+		    if json.load(marker)["confirmed_release"] != sys.argv[1]:
+		        sys.exit("core answered before confirming the installed release")
 		db = sqlite3.connect("file:/var/lib/picket-core/core.db?mode=ro", uri=True)
 		rows = db.execute("SELECT arch FROM edge_releases WHERE version=? ORDER BY arch", (sys.argv[1],))
 		if rows.fetchall() != [("aarch64",), ("x86_64",)]:

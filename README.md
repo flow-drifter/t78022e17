@@ -212,8 +212,9 @@ There are no existing installs yet, so renaming a config or schema field (in `ed
 stored config or state, or the `picket-api` types) doesn't need a migration or compatibility
 handling for previously stored data. `core.db` and `metrics.db` each have one baseline schema
 (`apps/picket-core/src/db/schema.rs`): a schema change edits it and bumps its version, and core
-refuses a file of another version (exit 78) instead of migrating it. Revisit this once there are
-real deployments.
+refuses a file of another version (exit 78). The [production upgrade decision](docs/decisions/0250-production-upgrades.md)
+covers the configured floor, same-schema release changes, recovery and the v1 cutover.
+The development release entry is disposable.
 
 ## CI
 

@@ -27,10 +27,10 @@
 //!    the candidate, the current state is parked in `recovery/previous/<op>`, the candidate is put
 //!    in its place, and a new dataset id is recorded. Each step is recorded first, so an
 //!    interrupted install finishes at the next start.
-//! 5. **Confirm or roll back:** the first start that reaches its ports confirms it (`completed`).
-//!    One that doesn't (a failure, or a stop before confirming) is followed by a start that rolls
-//!    back to the parked state (`failed`), once: a candidate that can't start never makes core
-//!    restart in a loop. The parked state is kept for [`WINDOW`] after a completed recovery.
+//! 5. **Confirm or roll back.** Both listeners bind and the writer answers before confirmation.
+//!    If core fails or stops before confirmation, the next start rolls back to the parked
+//!    state (`failed`) once, so a candidate that can't start never makes core restart in a loop.
+//!    The parked state is kept for [`WINDOW`] after a completed recovery.
 //!
 //! An operation outlives the cores that run it and parts of it run with none, so its times are the
 //! host's ([`crate::clock::host_now`]), never a core's clock.
@@ -42,7 +42,9 @@ pub mod archive;
 pub mod backup;
 pub mod candidate;
 pub mod install;
+pub(crate) mod upgrade;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -159,8 +161,11 @@ pub enum Step {
 pub struct Operation {
     pub id: String,
     pub phase: Phase,
-    /// `upload` (the UI API) or `cli` (`picket-core recover`).
+    /// `upload` (the UI API), `cli` (offline recovery), or `upgrade` (a new core release).
     pub source: String,
+    /// Set only for an automatic release change. The old marker stays in the snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade_to: Option<String>,
     /// The archive's size.
     pub archive_bytes: u64,
     /// When the archive was received.
@@ -198,6 +203,7 @@ impl Operation {
             id,
             phase: Phase::Validating,
             source: source.into(),
+            upgrade_to: None,
             archive_bytes,
             received_at: now.clone(),
             updated_at: now,
@@ -224,6 +230,9 @@ impl Operation {
 /// `recovery/state.json`: the operation under way, if any, and the last few that ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    /// Each rollback requires its own explicit retry, even after its history expires.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub blocked_upgrades: BTreeSet<String>,
     #[serde(default)]
     pub current: Option<Operation>,
     #[serde(default)]
@@ -231,11 +240,28 @@ pub struct State {
 }
 
 impl State {
+    /// A backup can be accepted and installed by different binaries. Check the
+    /// release performing each step, independently of the backup's marker.
+    pub(crate) fn require_unblocked_release(&self) -> Result<(), ExitError> {
+        let target = picket_api::release_version();
+        if self.blocked_upgrades.contains(target) {
+            return Err(ExitError::config(format!(
+                "the previous start of {target} failed and its changes were rolled back. Use the previous release to finish any pending recovery, or fix the cause and run `picket-core retry-upgrade` with this release and data directory"
+            )));
+        }
+        Ok(())
+    }
+
     /// Moves a final current operation into `recent`, which keeps the last [`RECENT`] and any
     /// older one whose parked state is still kept: the history is also what [`expire`] keeps
     /// directories by, so later refusals never shorten a parked instance's window.
     pub fn settle(&mut self) {
         if let Some(op) = self.current.take_if(|o| o.phase.is_final()) {
+            if op.phase == Phase::Failed
+                && let Some(target) = &op.upgrade_to
+            {
+                self.blocked_upgrades.insert(target.clone());
+            }
             self.recent.insert(0, op);
         }
         let now = host_now();
@@ -368,6 +394,7 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                 out.validate = Some(op.id.clone());
             }
             Phase::Accepted | Phase::Installing => {
+                st.require_unblocked_release()?;
                 tracing::info!(operation = %op.id, "installing the accepted backup");
                 match install::install(data_dir, &mut op, &mut persist) {
                     Ok(()) => out.unconfirmed = Some(op.id.clone()),
@@ -424,6 +451,8 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     st.settle();
     write_state(data_dir, &st).map_err(fail)?;
     expire(data_dir, &st);
+    // Let rollback finish and persist its block before deciding whether to start.
+    st.require_unblocked_release()?;
     Ok(out)
 }
 
@@ -510,7 +539,7 @@ fn expire(data_dir: &Path, st: &State) {
     }
 }
 
-/// After a start reached its ports: confirms the install it ran with (`completed`).
+/// Confirms the install after its listeners and database writer are ready.
 pub fn confirm_start(data_dir: &Path, at: &AtStart) -> Result<()> {
     let Some(id) = at.unconfirmed.as_deref() else {
         return Ok(());
@@ -521,10 +550,18 @@ pub fn confirm_start(data_dir: &Path, at: &AtStart) -> Result<()> {
         .as_mut()
         .filter(|o| o.id == id && o.phase == Phase::Starting)
     else {
-        return Ok(());
+        anyhow::bail!("cannot confirm missing start operation {id}");
     };
+    upgrade::confirm(data_dir)?;
     op.set(Phase::Completed);
-    op.previous_kept_until = Some(crate::util::ts(&plus_window(host_now())));
+    let until = if op.upgrade_to.is_some() {
+        host_now()
+            .checked_add(jiff::SignedDuration::from_hours(72))
+            .unwrap_or_else(|_| plus_window(host_now()))
+    } else {
+        plus_window(host_now())
+    };
+    op.previous_kept_until = Some(crate::util::ts(&until));
     tracing::info!(operation = %id, "the recovered instance started");
     // One parked state at a time (decision record 0240, Disk): an earlier recovery's goes once
     // this one is confirmed, first from the history, then from the disk (or by `expire`).
@@ -814,6 +851,7 @@ mod tests {
                 instance_id: format!("i-{tag}"),
                 created_at: "now".into(),
                 created_by: String::new(),
+                confirmed_release: picket_api::release_version().into(),
             })
             .unwrap(),
         )
@@ -844,7 +882,7 @@ mod tests {
             dir,
             &State {
                 current: Some(op),
-                recent: vec![],
+                ..State::default()
             },
         )
         .unwrap();
@@ -852,9 +890,33 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_release_leaves_an_accepted_backup_for_another_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let id = accepted(d.path());
+        let mut state = read_state(d.path()).unwrap();
+        state
+            .blocked_upgrades
+            .insert(picket_api::release_version().into());
+        write_state(d.path(), &state).unwrap();
+
+        let err = upgrade::prepare(d.path()).unwrap_err();
+        assert_eq!(err.code, crate::error::EXIT_CONFIG);
+        assert_eq!(read_state(d.path()).unwrap(), state);
+        assert_eq!(file(d.path(), "feeds/x"), "old");
+        assert_eq!(
+            file(&candidate_dir(d.path(), &id).join(archive::DATA), "feeds/x"),
+            "new"
+        );
+        assert!(!previous_dir(d.path(), &id).try_exists().unwrap());
+    }
+
+    #[test]
     fn an_accepted_candidate_is_installed_and_confirmed() {
         let d = tempfile::tempdir().unwrap();
         let id = accepted(d.path());
+        let mut state = read_state(d.path()).unwrap();
+        state.blocked_upgrades.insert("0.0.1".into());
+        write_state(d.path(), &state).unwrap();
         let at = at_start(d.path()).unwrap();
         assert_eq!(at.unconfirmed.as_deref(), Some(id.as_str()));
         // What stays local: the admin password of the instance it replaced.
@@ -876,6 +938,7 @@ mod tests {
         assert_eq!(st.current.as_ref().unwrap().phase, Phase::Starting);
         confirm_start(d.path(), &at).unwrap();
         let st = read_state(d.path()).unwrap();
+        assert!(st.blocked_upgrades.contains("0.0.1"));
         assert!(st.current.is_none());
         assert_eq!(st.recent[0].phase, Phase::Completed);
         assert!(st.recent[0].previous_kept_until.is_some());

@@ -75,10 +75,10 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
     assert_eq!(offer.manifests.get("x86_64"), Some(&b3));
     assert!(!offer.manifests.contains_key("aarch64"));
 
-    // An older edge: offered core's version.
+    // An edge at the floor is offered core's version.
     let old = FakeEdge::registered(&c, "old").await;
     let mut h = hello("b1");
-    h["edge_version"] = json!("0.0.1");
+    h["edge_version"] = json!(picket_core::instance::UPGRADE_FLOOR);
     let (_ws1, _) = old.session(h).await;
     assert!(eventually(|| async { old.config(None).await.2["release"]["version"] == VERSION }).await);
     let cfg = old.config(None).await.2;
@@ -1021,7 +1021,6 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     let edge = FakeEdge::registered(&c, "retry").await;
     let mut h = hello("old");
     h["lookup_modules"] = json!([]);
-    h["edge_version"] = json!("0.0.1");
     let (_ws, _) = edge.session(h).await;
     let request = picket_core::edges::requests::install_now(&c.state, &edge.id, false)
         .await
@@ -1287,4 +1286,61 @@ async fn a_start_removes_blob_files_no_row_names() {
     assert!(!orphan.exists(), "a file no row names goes at start");
     assert!(kept.exists(), "a registered file stays");
     stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_floor_withdraws_the_offer_and_keeps_the_last_policy() {
+    use picket_core::edges::{publish::HeldReason, requests, status};
+    let (c, _dir, _) = core_with_releases(&[VERSION]).await;
+    let edge = FakeEdge::registered(&c, "held").await;
+    let (ws, _) = edge.session(hello("supported")).await;
+    requests::install_now(&c.state, &edge.id, false).await.unwrap();
+    let publisher = &c.state.edges.publisher;
+    publisher.render(&c.state, None).await.unwrap();
+    let (_, before, manifest) = edge.manifest(None).await;
+    assert_eq!(manifest["release"]["version"], VERSION);
+    assert!(manifest["requests"]["install_now"]["id"].is_string());
+    drop(ws);
+    let mut old = hello("below-floor");
+    old["edge_version"] = json!("0.0.0");
+    let (mut ws, _) = edge.session(old).await;
+    let (code, withdrawn, withdrawal) = edge.manifest(before.as_deref()).await;
+    assert_eq!(code, 200);
+    assert_eq!(withdrawal["config"], serde_json::Value::Null);
+    assert!(withdrawal["release"].is_null());
+    assert!(withdrawal["requests"]["install_now"].is_null());
+    let revoke = requests::revoke_allow(&c.state, &edge.id, "a-19").await.unwrap();
+    publisher.render(&c.state, None).await.unwrap();
+    let (code, _, held) = edge.manifest(withdrawn.as_deref()).await;
+    assert_eq!(code, 200);
+    assert!(held["config"].is_null() && held["release"].is_null());
+    assert_eq!(
+        held["requests"]["revoked_allows"],
+        json!({"id": revoke, "allows": ["a-19"]})
+    );
+    let mut hb = heartbeat("below-floor", Timestamp::now(), 3000, 0);
+    hb["applied"] = json!({"revoked_allows": revoke});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(
+        eventually(|| async { edge.manifest(None).await.2["requests"]["revoked_allows"].is_null() }).await
+    );
+    publisher.render(&c.state, None).await.unwrap();
+    let view = status::view(&c.state, &edge.id).await.unwrap();
+    assert_eq!(view.config_held.unwrap().reason, HeldReason::UnsupportedRelease);
+    assert!(view.release_state.offered.is_none() && view.release.is_none());
+    assert_eq!(publisher.current(&edge.id).unwrap().config_id, manifest["config"]);
+    assert!(
+        requests::install_now(&c.state, &edge.id, true)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("upgrade floor")
+    );
+    drop(ws);
+    let (_ws, _) = edge.session(hello("reinstalled")).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let (_, _, next) = edge.manifest(None).await;
+    assert_eq!(next["release"]["version"], VERSION);
+    assert_eq!(next["config"], manifest["config"]);
+    assert!(next["requests"]["install_now"].is_null());
 }
