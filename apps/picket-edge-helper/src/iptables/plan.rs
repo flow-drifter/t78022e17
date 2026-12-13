@@ -170,6 +170,30 @@ pub struct IfFinding {
 }
 
 impl IfFinding {
+    /// A network whose family's table can't be read or verified: no place known, and why.
+    pub fn unverified(iface: &str, mode: FwMode, reason: String) -> Self {
+        let ca = CatchAll::Unknown(reason);
+        IfFinding {
+            iface: iface.to_string(),
+            mode,
+            catch_all: ca.clone(),
+            local_set: None,
+            place: NetPlace::plain(ca, false, iface),
+            jump_ok: false,
+        }
+    }
+    /// An `enforce` network with no block below its place: UniFi's default (or the chain policy)
+    /// accepts. It gets no accepting jump, as there is nothing for Picket to stand in for.
+    pub fn no_block(&self) -> bool {
+        self.mode == FwMode::Enforce
+            && matches!(
+                self.catch_all,
+                CatchAll::At {
+                    found: Some(Found::Allow),
+                    ..
+                }
+            )
+    }
     /// An `enforce` network whose accepting jump would skip an administrator rule it can't
     /// re-check: no jump, and the reason.
     pub fn withheld(&self) -> Option<&str> {
@@ -196,7 +220,9 @@ impl IfFinding {
             CatchAll::Unknown(_) => "unavailable",
             CatchAll::Partial { .. } => "partial",
             CatchAll::At { found, .. } => {
-                if self.withheld().is_some() || !self.jump_ok {
+                if self.no_block() {
+                    "no_block"
+                } else if self.withheld().is_some() || !self.jump_ok {
                     "unavailable"
                 } else if *found == Some(Found::Allow) {
                     "no_block"
@@ -370,8 +396,19 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
         let ca = place.catch_all.clone();
         p.shadowed |= place.shadowed;
         let withheld = *mode == FwMode::Enforce && place.unsafe_reason.is_some();
+        let no_block = *mode == FwMode::Enforce
+            && matches!(
+                ca,
+                CatchAll::At {
+                    found: Some(Found::Allow),
+                    ..
+                }
+            );
         let mut jump_ok = false;
         match &ca {
+            // Nothing below refuses the network's traffic: an accepting jump has nothing to
+            // stand in for, and is no object of `rules_ok`.
+            CatchAll::At { .. } if no_block => {}
             CatchAll::At { chain, index, .. } if !withheld => {
                 let Some(rule) = network_jump(&place.matches, *mode) else {
                     continue;
@@ -398,7 +435,7 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
             }
         }
         let local_set = match (&ca, w.platform, *mode) {
-            (CatchAll::At { chain, .. }, Platform::Unifi, FwMode::Enforce) if !withheld => {
+            (CatchAll::At { chain, .. }, Platform::Unifi, FwMode::Enforce) if !withheld && !no_block => {
                 Some(layout::unifi_local_set(t, iface, chain))
             }
             _ => None,

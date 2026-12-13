@@ -126,8 +126,25 @@ fn condition_title(c: &Condition, name: &str) -> String {
     let what = match c.kind.as_str() {
         "upstream_down" => format!("every upstream of group {key} is down"),
         "redirect_missing" => {
+            let d = c.detail.as_ref();
+            let nets: Vec<String> = d
+                .and_then(|d| d["interfaces"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|i| crate::util::sanitize_for_message(i, 32))
+                .collect();
+            let on = if nets.is_empty() {
+                String::new()
+            } else {
+                format!(" on {}", nets.join(", "))
+            };
+            let why = d
+                .and_then(|d| d["reason"].as_str())
+                .map(|r| format!(" ({})", crate::util::sanitize_for_message(r, 160)))
+                .unwrap_or_default();
             format!(
-                "Picket can't verify the port-53 redirect for {key}; some queries on monitor and off networks may be unfiltered"
+                "Picket can't verify that every {key} DNS query{on} is intercepted{why}; clients there may use another resolver and bypass its DNS filtering"
             )
         }
         "helper_unreachable" => "picket-edge-helper is unreachable".into(),
@@ -149,7 +166,28 @@ fn condition_title(c: &Condition, name: &str) -> String {
         "fw_set_full" => format!("firewall set {key} is nearly full"),
         "spool_evicting" => "the log spool is evicting records".into(),
         "helper_disabled" => "Picket's firewall rules are disabled (picket-edge-helper disable)".into(),
-        "fw_layout_unknown" => format!("no place for the firewall check on {key}"),
+        "fw_layout_unknown" => {
+            // Per family, why it has no place (a table that can't be read, say).
+            let why: Vec<String> = c
+                .detail
+                .as_ref()
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(f, r)| {
+                    Some(format!(
+                        "{}: {}",
+                        crate::util::sanitize_for_message(f, 8),
+                        crate::util::sanitize_for_message(r.as_str()?, 160)
+                    ))
+                })
+                .collect();
+            if why.is_empty() {
+                format!("no place for the firewall check on {key}")
+            } else {
+                format!("no place for the firewall check on {key} ({})", why.join("; "))
+            }
+        }
         "fw_catch_all" => format!("{key}'s catch-all isn't a Block All policy with action Reject"),
         "fw_drift" => "kernel firewall entries differ from the edge's own".into(),
         "firmware_check_failed" => "the self-check after a firmware change failed".into(),
@@ -216,6 +254,22 @@ fn condition_steps(
             let family = c.key.as_deref().unwrap_or("ipv4");
             let redirect = edge.and_then(|e| e.settings.unifi.redirect.as_ref());
             let nets = redirect.map(|r| r.interfaces.join(", ")).unwrap_or_default();
+            let bypass =
+                "so clients on these networks may use another resolver and bypass Picket's DNS filtering";
+            if c.detail.as_ref().is_some_and(|d| d["reason"].is_string()) {
+                return Some(format!(
+                    "Picket couldn't check {family} DNS interception on the redirected networks ({nets}) at all, {bypass}. \
+                     It checks again every few seconds; if this persists, see picket-edge-helper's log on the edge."
+                ));
+            }
+            if family == "ipv6" && redirect.is_some_and(|r| !r.ipv6) {
+                // No IPv6 redirect: the edge's helper rejects IPv6 DNS instead.
+                return Some(format!(
+                    "Picket couldn't verify that every IPv6 port-53 query and DNS-over-TLS connection on the \
+                     redirected networks ({nets}) meets its IPv6 DNS reject, {bypass}. In the UniFi Network app, \
+                     check that no firewall policy accepts that traffic ahead of the gateway's user hooks."
+                ));
+            }
             // The listener the edge checks against: the first `dns` one covering the redirect's
             // interfaces.
             let bind = model.zip(edge).zip(redirect).and_then(|((m, e), r)| {
@@ -237,8 +291,7 @@ fn condition_steps(
                 Some(ip) if ip.is_ipv6() != (family == "ipv6") => {
                     return Some(format!(
                         "The dns listener the redirected networks ({nets}) use is bound to {ip} only, so \
-                         it can't receive {family} queries, and some queries on monitor and off networks \
-                         may be unfiltered."
+                         it can't receive {family} queries, {bypass}."
                     ));
                 }
                 Some(ip) => format!("{ip}, the address the dns listener is bound to,"),
@@ -246,8 +299,7 @@ fn condition_steps(
             };
             Some(format!(
                 "Picket couldn't verify that every TCP and UDP port-53 flow on the redirected networks ({nets}) \
-                 reaches {target} port {port}, so some queries on \
-                 monitor and off networks may be unfiltered. In the UniFi Network app, under Settings → Policy \
+                 reaches {target} port {port}, {bypass}. In the UniFi Network app, under Settings → Policy \
                  Table, check that each of these networks has a Destination NAT rule for both TCP and UDP port \
                  53 to that address and port, and that no earlier NAT rule sends some port-53 traffic \
                  elsewhere. Picket checks a limited number of NAT rules, so a long chain of earlier rules can \
@@ -2183,6 +2235,76 @@ mod tests {
         );
         assert!(firmware_problem(Some("???"), &mins).is_some());
         assert!(firmware_problem(None, &mins).is_some());
+    }
+
+    #[test]
+    fn redirect_and_layout_titles_name_the_networks_and_why() {
+        let cond = |kind: &str, key: &str, detail: Option<Value>| Condition {
+            kind: kind.into(),
+            key: Some(key.into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail,
+        };
+        let t = condition_title(&cond("redirect_missing", "ipv6", None), "gw");
+        assert_eq!(
+            t,
+            "Edge gw: Picket can't verify that every ipv6 DNS query is intercepted; clients there may use \
+             another resolver and bypass its DNS filtering"
+        );
+        assert!(!t.contains("monitor and off"), "{t}");
+        let t = condition_title(
+            &cond(
+                "redirect_missing",
+                "ipv4",
+                Some(
+                    json!({"interfaces": ["br0", "br10"], "reason": "the ipv4 nat table can't be read (exec_timeout)"}),
+                ),
+            ),
+            "gw",
+        );
+        assert!(
+            t.contains("every ipv4 DNS query on br0, br10 is intercepted (the ipv4 nat table can't be read (exec_timeout))"),
+            "{t}"
+        );
+        let t = condition_title(
+            &cond(
+                "fw_layout_unknown",
+                "br0",
+                Some(json!({"ipv6": "the ipv6 filter table can't be read (exec_timeout)"})),
+            ),
+            "gw",
+        );
+        assert_eq!(
+            t,
+            "Edge gw: no place for the firewall check on br0 (ipv6: the ipv6 filter table can't be read (exec_timeout))"
+        );
+    }
+
+    #[test]
+    fn redirect_steps_for_the_ipv6_reject_and_an_unreadable_table() {
+        let edge: crate::config::model::EdgeDef = serde_json::from_value(serde_json::json!({
+            "id": "e1", "unifi": {"redirect": {"interfaces": ["br0"], "ipv6": false}},
+        }))
+        .unwrap();
+        let c = |key: &str, detail: Option<Value>| Condition {
+            kind: "redirect_missing".into(),
+            key: Some(key.into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail,
+        };
+        let s = condition_steps(&c("ipv6", None), Some(&edge), None).unwrap();
+        assert!(s.contains("meets its IPv6 DNS reject"), "{s}");
+        assert!(!s.contains("Destination NAT"), "{s}");
+        let s = condition_steps(
+            &c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"}))),
+            Some(&edge),
+            None,
+        )
+        .unwrap();
+        assert!(s.contains("couldn't check ipv4 DNS interception"), "{s}");
+        let s = condition_steps(&c("ipv4", None), Some(&edge), None).unwrap();
+        assert!(s.contains("Destination NAT rule"), "{s}");
+        assert!(!s.contains("monitor and off"), "{s}");
     }
 
     #[test]

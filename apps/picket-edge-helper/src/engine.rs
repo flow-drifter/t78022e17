@@ -50,6 +50,9 @@ const ADDR_TTL: Duration = Duration::from_secs(60);
 /// …but reads them again first, at most this often, when they would report a redirect
 /// missing (the gateway may have been renumbered and the rule with it).
 const ADDR_RETRY: Duration = Duration::from_secs(10);
+/// Addresses older than this (every read since has failed) prove no redirect: the gateway may
+/// have been renumbered.
+const ADDR_MAX_AGE: Duration = Duration::from_secs(180);
 
 /// One of Picket's sets (edge-firewall.md §2).
 #[derive(Clone, Copy, Debug)]
@@ -158,12 +161,14 @@ pub struct Engine<B: Backend> {
     /// When each object (internal key) was last seen in place.
     last_ok: HashMap<String, Duration>,
     counter_last: HashMap<(Family, &'static str), u64>,
-    /// Per family checked: each redirect interface and whether its redirect is proven. A family
-    /// whose nat table can't be read keeps its last result.
-    redirect_cov: BTreeMap<Family, BTreeMap<String, bool>>,
+    /// Per family checked: each redirect interface and whether its redirect is proven, or why
+    /// nothing can be proven (its nat table or the gateway's addresses can't be read). A failed
+    /// read never keeps an earlier result: the redirect or its listener may have changed since.
+    redirect_cov: BTreeMap<Family, Result<BTreeMap<String, bool>, String>>,
     /// IPv6 DNS reject interfaces: whether the reject is in place and every query meets it
-    /// (`plan::Plan::dns6_reached`), from the last IPv6 filter table read.
-    dns6_reached: BTreeMap<String, bool>,
+    /// (`plan::Plan::dns6_reached`), from the last IPv6 filter table read, or why it can't be
+    /// verified.
+    dns6_reached: Result<BTreeMap<String, bool>, String>,
     /// The gateway's addresses and when they were read.
     addrs: Option<(Duration, Vec<IfAddr>)>,
     dnsfilter_nat: bool,
@@ -218,7 +223,7 @@ impl<B: Backend> Engine<B> {
             last_ok: HashMap::new(),
             counter_last: HashMap::new(),
             redirect_cov: BTreeMap::new(),
-            dns6_reached: BTreeMap::new(),
+            dns6_reached: Ok(BTreeMap::new()),
             addrs: None,
             dnsfilter_nat: false,
             findings: BTreeMap::new(),
@@ -622,13 +627,17 @@ impl<B: Backend> Engine<B> {
         self.last_nat_check = Some(now);
         let mut tables = Vec::with_capacity(2);
         let mut dnsfilter = false;
+        let mut failed = BTreeMap::new();
         for f in Family::BOTH {
             match self.read(f, TableName::Nat) {
                 Ok(t) => {
                     dnsfilter |= layout::dnsfilter_active(&t);
                     tables.push((f, t));
                 }
-                Err(code) => pending.push(format!("nat{}:{code}", f.digit())),
+                Err(code) => {
+                    pending.push(format!("nat{}:{code}", f.digit()));
+                    failed.insert(f, format!("the {} nat table can't be read ({code})", f.label()));
+                }
             }
         }
         self.dnsfilter_nat = dnsfilter;
@@ -641,34 +650,34 @@ impl<B: Backend> Engine<B> {
         let fresh = age(&self.addrs) == Some(Duration::ZERO);
         let read_now = ((force && !fresh) || age(&self.addrs).is_none_or(|a| a >= ADDR_TTL))
             && self.read_addrs(now, pending);
-        let mut cov = self.redirect_check(&tables, &r);
+        let mut cov = self.redirect_check(&tables, &r, now);
         if !read_now
             && !fresh
             && cov.values().any(|m| m.values().any(|ok| !*ok))
             && age(&self.addrs).is_some_and(|a| a >= ADDR_RETRY)
             && self.read_addrs(now, pending)
         {
-            cov = self.redirect_check(&tables, &r);
+            cov = self.redirect_check(&tables, &r, now);
         }
         for f in Family::BOTH {
             if f == Family::V6 && !r.ipv6 {
                 self.redirect_cov.remove(&f);
                 continue;
             }
-            match cov.remove(&f) {
-                Some(m) => {
-                    self.redirect_cov.insert(f, m);
-                }
-                // Never checked successfully: missing until proven present. A failed read keeps
-                // the last result rather than flapping.
-                None => {
-                    let e = self.redirect_cov.entry(f).or_default();
-                    e.retain(|i, _| r.interfaces.contains(i));
-                    for i in &r.interfaces {
-                        e.entry(i.clone()).or_insert(false);
-                    }
-                }
-            }
+            // Only this pass's read proves anything: a failed one reports the family unverified,
+            // never its last result (the redirect or the listener it must reach may have changed).
+            let v = match (failed.remove(&f), cov.remove(&f)) {
+                (Some(e), _) => Err(e),
+                (None, Some(m)) => Ok(m),
+                (None, None) => Err(match &self.addrs {
+                    None => "the gateway's addresses can't be read".to_string(),
+                    Some((t, _)) => format!(
+                        "the gateway's addresses can't be read (the last read is {} s old)",
+                        now.saturating_sub(*t).as_secs()
+                    ),
+                }),
+            };
+            self.redirect_cov.insert(f, v);
         }
     }
 
@@ -686,13 +695,18 @@ impl<B: Backend> Engine<B> {
     }
 
     /// Per family checked: each redirect interface and whether its redirect is proven, by the
-    /// cached addresses.
+    /// cached addresses. None while those are unknown or older than [`ADDR_MAX_AGE`].
     fn redirect_check(
         &self,
         tables: &[(Family, Table)],
         r: &RedirectCheck,
+        now: Duration,
     ) -> BTreeMap<Family, BTreeMap<String, bool>> {
-        let Some((_, addrs)) = &self.addrs else {
+        let Some((_, addrs)) = self
+            .addrs
+            .as_ref()
+            .filter(|(t, _)| now.saturating_sub(*t) <= ADDR_MAX_AGE)
+        else {
             return BTreeMap::new();
         };
         tables
@@ -744,7 +758,28 @@ impl<B: Backend> Engine<B> {
         sc
     }
 
+    /// Family `f`'s filter table can't be read, or a change to it can't be verified: forget
+    /// everything learned from it (each network's place and state, local destinations,
+    /// shadowed rules, the IPv6 DNS reject) and report every network of the family unavailable,
+    /// with `why`. The other family keeps its own results.
+    fn unverified(&mut self, f: Family, why: String) {
+        self.local_dst.remove(&f);
+        self.shadowed.remove(&f);
+        let findings = self
+            .desired
+            .interfaces
+            .iter()
+            .filter(|(_, m)| *m != FwMode::Off)
+            .map(|(i, m)| IfFinding::unverified(i, *m, why.clone()))
+            .collect();
+        self.findings.insert(f, findings);
+        if f == Family::V6 {
+            self.dns6_reached = Err(why);
+        }
+    }
+
     fn conditions(&self, dnsfilter_filter: bool) -> Conditions {
+        static NONE_PROVEN: BTreeMap<String, bool> = BTreeMap::new();
         let mut c = Conditions {
             helper_disabled: self.disabled,
             ..Default::default()
@@ -752,22 +787,23 @@ impl<B: Backend> Engine<B> {
         if let Some(r) = &self.desired.redirect {
             for f in Family::BOTH {
                 for iface in &r.interfaces {
-                    let coverage = if f == Family::V6 && !r.ipv6 {
+                    let (proven, kind) = if f == Family::V6 && !r.ipv6 {
                         // No IPv6 redirect asked for: only a verified reject counts.
-                        if self.dns6_reached.get(iface) == Some(&true) {
-                            "reject"
-                        } else {
-                            "missing"
-                        }
-                    } else if self.redirect_cov.get(&f).and_then(|m| m.get(iface)) == Some(&true) {
-                        "redirect"
+                        (self.dns6_reached.as_ref(), "reject")
                     } else {
-                        "missing"
+                        let cov = self.redirect_cov.get(&f).map(Result::as_ref);
+                        (cov.unwrap_or(Ok(&NONE_PROVEN)), "redirect")
+                    };
+                    let (coverage, reason) = match proven {
+                        Ok(m) if m.get(iface) == Some(&true) => (kind, None),
+                        Ok(_) => ("missing", None),
+                        Err(e) => ("missing", Some(e.clone())),
                     };
                     c.dns_coverage.push(DnsCoverage {
                         interface: iface.clone(),
                         family: f.label().into(),
                         coverage: coverage.into(),
+                        reason,
                     });
                 }
                 if c.dns_coverage
@@ -1089,7 +1125,10 @@ impl<B: Backend> Engine<B> {
                 Err(code) => {
                     all_ok = false;
                     rep.pending.push(format!("save{}:{code}", f.digit()));
-                    self.local_dst.remove(&f);
+                    self.unverified(
+                        f,
+                        format!("the {} filter table can't be read ({code})", f.label()),
+                    );
                     continue;
                 }
             };
@@ -1106,8 +1145,8 @@ impl<B: Backend> Engine<B> {
             };
             let first = plan::plan(&table, &want);
             let mut last = first.clone();
-            // Whether `last` describes the table as it is: not after a write whose read-back failed.
-            let mut verified = true;
+            // Why `last` may not describe the table as it is: a write whose read-back failed.
+            let mut unverified = None;
             // Write, then read back to verify: UniFi may have changed the chain in between.
             for _ in 0..2 {
                 let Some(text) = last.restore.clone() else { break };
@@ -1115,7 +1154,11 @@ impl<B: Backend> Engine<B> {
                     rep.pending.push(format!("restore{}:{}", f.digit(), e.code()));
                     // A failed restore (a timeout, say) may still have committed: the layout is
                     // unknown until the next pass reads it.
-                    verified = false;
+                    unverified = Some(format!(
+                        "a change to the {} filter table failed ({}) and may have been applied in part",
+                        f.label(),
+                        e.code()
+                    ));
                     tracing::warn!(family = f.label(), error = %e, "iptables-restore failed; retrying at the next re-assert");
                     break;
                 }
@@ -1129,7 +1172,10 @@ impl<B: Backend> Engine<B> {
                     Ok(t) => last = plan::plan(&t, &want),
                     Err(code) => {
                         rep.pending.push(format!("save{}:{code}", f.digit()));
-                        verified = false;
+                        unverified = Some(format!(
+                            "the {} filter table can't be read back after a change ({code})",
+                            f.label()
+                        ));
                         break;
                     }
                 }
@@ -1164,7 +1210,14 @@ impl<B: Backend> Engine<B> {
                     self.last_ok.insert(internal_key(f, o, target), now);
                 }
             }
-            if verified {
+            if let Some(why) = unverified {
+                // Nothing read in this pass describes the table any more: none of it is reported,
+                // only that the family is unverified, until a read succeeds.
+                all_ok = false;
+                self.unverified(f, why);
+                continue;
+            }
+            {
                 let local = self.local_dst(f, &last.findings);
                 for l in &local {
                     let before = self
@@ -1176,18 +1229,11 @@ impl<B: Backend> Engine<B> {
                     }
                 }
                 self.local_dst.insert(f, local);
-            } else {
-                // The layout the local networks rest on is unknown until a table read succeeds.
-                self.local_dst.remove(&f);
             }
             self.findings.insert(f, last.findings.clone());
             self.shadowed.insert(f, last.shadowed);
             if f == Family::V6 {
-                self.dns6_reached = if verified {
-                    last.dns6_reached.iter().cloned().collect()
-                } else {
-                    BTreeMap::new()
-                };
+                self.dns6_reached = Ok(last.dns6_reached.iter().cloned().collect());
             }
         }
 

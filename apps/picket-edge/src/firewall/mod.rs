@@ -3590,20 +3590,32 @@ impl FwClient {
             return;
         }
         let mut cur: Vec<(String, Option<String>, Option<serde_json::Value>)> = Vec::new();
-        // Per family, which networks lack proven coverage: one network's gap never hides
+        // Per family, which networks lack proven coverage, and why when nothing could be checked
+        // (a table or the gateway's addresses can't be read): one network's gap never hides
         // behind another's redirect.
         for f in c.redirect_missing.iter().take(8) {
-            let missing: Vec<serde_json::Value> = c
+            let gaps: Vec<&picket_api::helper::DnsCoverage> = c
                 .dns_coverage
                 .iter()
                 .filter(|d| &d.family == f && d.coverage == "missing")
                 .take(64)
-                .map(|d| crate::diag::truncate(&d.interface, 32).into())
                 .collect();
+            let mut detail = serde_json::Map::new();
+            if !gaps.is_empty() {
+                detail.insert(
+                    "interfaces".into(),
+                    gaps.iter()
+                        .map(|d| serde_json::Value::from(crate::diag::truncate(&d.interface, 32)))
+                        .collect(),
+                );
+            }
+            if let Some(why) = gaps.iter().find_map(|d| d.reason.as_deref()) {
+                detail.insert("reason".into(), crate::diag::truncate(why, 160).into());
+            }
             cur.push((
                 condition_kind::REDIRECT_MISSING.into(),
                 Some(crate::diag::truncate(f, 16)),
-                (!missing.is_empty()).then(|| serde_json::json!({ "interfaces": missing })),
+                (!detail.is_empty()).then_some(serde_json::Value::Object(detail)),
             ));
         }
         for f in c.unifi_conflict.iter().take(32) {
@@ -4738,6 +4750,7 @@ mod tests {
             interface: interface.into(),
             family: family.into(),
             coverage: coverage.into(),
+            reason: None,
         };
         c.apply_conditions(&HelperConditions {
             redirect_missing: vec!["ipv6".into()],
@@ -4773,6 +4786,48 @@ mod tests {
         assert!(
             !c.conditions
                 .is_set(condition_kind::REDIRECT_MISSING, Some("ipv4"))
+        );
+
+        // A family whose tables can't be read: every network unavailable and unverified, with why.
+        let why = "the ipv4 filter table can't be read (exec_timeout)";
+        let nat = "the ipv4 nat table can't be read (exec_timeout)";
+        let mut v4 = fw("ipv4", Some(why));
+        v4.interface = "br10".into();
+        c.apply_conditions(&HelperConditions {
+            redirect_missing: vec!["ipv4".into()],
+            fw_layout_unknown: vec!["br10".into()],
+            fw_networks: vec![v4, fw("ipv6", None)],
+            dns_coverage: vec![
+                DnsCoverage {
+                    reason: Some(nat.into()),
+                    ..dns("br0", "ipv4", "missing")
+                },
+                dns("br0", "ipv6", "redirect"),
+            ],
+            ..Default::default()
+        });
+        let snap = c.conditions.snapshot();
+        let detail = |kind: &str, key: &str| {
+            snap.iter()
+                .find(|x| x.kind == kind && x.key.as_deref() == Some(key))
+                .and_then(|x| x.detail.clone())
+        };
+        assert_eq!(
+            detail(condition_kind::REDIRECT_MISSING, "ipv4"),
+            Some(serde_json::json!({ "interfaces": ["br0"], "reason": nat }))
+        );
+        assert_eq!(
+            detail(condition_kind::FW_LAYOUT_UNKNOWN, "br10"),
+            Some(serde_json::json!({ "ipv4": why }))
+        );
+        // Recovered: the earlier family's alerts clear.
+        assert!(
+            !c.conditions
+                .is_set(condition_kind::REDIRECT_MISSING, Some("ipv6"))
+        );
+        assert!(
+            !c.conditions
+                .is_set(condition_kind::FW_LAYOUT_UNKNOWN, Some("br0"))
         );
     }
 
