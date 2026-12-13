@@ -7,7 +7,7 @@
 //! - **Snapshot events**: each complete read's active clients and connected devices, as a diff
 //!   against the last batch core acknowledged ([`Tracker`]): an `observed` event for each MAC
 //!   that is new or moved, a `disconnected` one for each MAC no longer listed. After a restart
-//!   the base is empty, so every MAC is sent once; core drops events that repeat a MAC's state.
+//!   and once an hour, send a full snapshot. Core drops repeated observations.
 //!   Without a base the batch also lists every MAC the read showed ([`snapshot_macs`]), so core
 //!   marks as departed those it still holds connected that left while no base was kept.
 //! - **History events**: the controller's event list (`api/s/<site>/stat/event`), newest first,
@@ -465,15 +465,29 @@ pub fn batch(
 #[derive(Debug, Default)]
 pub struct Tracker {
     generation: String,
-    base: BTreeMap<String, BTreeMap<String, Place>>,
+    base: BTreeMap<String, SnapshotBase>,
     ports: BTreeMap<String, HashMap<String, PortSeen>>,
 }
 
+// Reconcile omitted departures after the port history has settled, and rebuild
+// unchanged rows that Core may have expired during a prolonged outage.
+const FULL_SNAPSHOT_MS: i64 = 60 * 60_000;
+
+#[derive(Debug)]
+struct SnapshotBase {
+    full_at: i64,
+    places: BTreeMap<String, Place>,
+}
+
 impl Tracker {
-    pub fn base(&self, generation: &str, site: &str) -> Option<&BTreeMap<String, Place>> {
-        (self.generation == generation)
-            .then(|| self.base.get(site))
-            .flatten()
+    fn valid_base(&self, generation: &str, site: &str, at_ms: i64) -> Option<&SnapshotBase> {
+        let base = self.base.get(site)?;
+        (self.generation == generation && (0..FULL_SNAPSHOT_MS).contains(&at_ms.saturating_sub(base.full_at)))
+            .then_some(base)
+    }
+
+    pub fn base(&self, generation: &str, site: &str, at_ms: i64) -> Option<&BTreeMap<String, Place>> {
+        self.valid_base(generation, site, at_ms).map(|b| &b.places)
     }
 
     fn generation(&mut self, generation: &str) {
@@ -490,6 +504,7 @@ impl Tracker {
         &mut self,
         generation: &str,
         site: &str,
+        at_ms: i64,
         mut places: BTreeMap<String, Place>,
         held: BTreeMap<String, Option<Place>>,
     ) {
@@ -500,7 +515,11 @@ impl Tracker {
                 None => places.remove(&m),
             };
         }
-        self.base.insert(site.to_owned(), places);
+        let full_at = self
+            .valid_base(generation, site, at_ms)
+            .map_or(at_ms, |b| b.full_at);
+        self.base
+            .insert(site.to_owned(), SnapshotBase { full_at, places });
     }
 
     /// The latest port event per MAC that `site`'s timeline gave under `generation`.
@@ -857,8 +876,8 @@ mod tests {
             ("aa:00:00:00:00:01".to_string(), place(3, Some(true))),
             ("aa:00:00:00:00:02".to_string(), place(5, Some(true))),
         ]);
-        t.acknowledged("g1", "s1", base.clone(), BTreeMap::new());
         let at = 100 * 60_000;
+        t.acknowledged("g1", "s1", at, base.clone(), BTreeMap::new());
         t.note_ports(
             "g1",
             "s1",
@@ -894,8 +913,8 @@ mod tests {
         b.snapshot_macs = snapshot_macs(None, &now);
         assert_eq!(b.check(), Ok(()));
         assert_eq!(b.snapshot_macs.as_ref().map(Vec::len), Some(3));
-        t.acknowledged("g1", "s1", now.clone(), held);
-        let b = t.base("g1", "s1").unwrap();
+        t.acknowledged("g1", "s1", at, now.clone(), held);
+        let b = t.base("g1", "s1", at).unwrap();
         assert_eq!(b["aa:00:00:00:00:01"].uplink.port, Some(4));
         assert!(!b.contains_key("aa:00:00:00:00:02"));
 
@@ -904,7 +923,7 @@ mod tests {
         moved.insert("aa:00:00:00:00:01".into(), place(4, Some(true)));
         let held = stale(&moved, t.ports("g1", "s1"), at + 60_000);
         assert!(!held.contains_key("aa:00:00:00:00:01"));
-        let ev = snapshot_events(t.base("g1", "s1"), &moved, &held, "r2", at + 60_000);
+        let ev = snapshot_events(t.base("g1", "s1", at + 60_000), &moved, &held, "r2", at + 60_000);
         assert!(ev.iter().all(|e| e.mac != "aa:00:00:00:00:03"), "unchanged");
 
         // Past the lag a disagreeing snapshot is believed.
@@ -931,11 +950,17 @@ mod tests {
                 ips: vec![],
             },
         )]);
-        t.acknowledged("g1", "s1", p.clone(), BTreeMap::new());
-        assert_eq!(t.base("g1", "s1"), Some(&p));
-        assert_eq!(t.base("g2", "s1"), None);
-        t.acknowledged("g2", "s2", p.clone(), BTreeMap::new());
-        assert_eq!(t.base("g1", "s1"), None, "the old generation's bases go");
+        t.acknowledged("g1", "s1", 0, p.clone(), BTreeMap::new());
+        assert_eq!(t.base("g1", "s1", 1), Some(&p));
+        t.acknowledged("g1", "s1", 1, p.clone(), BTreeMap::new());
+        assert!(t.base("g1", "s1", FULL_SNAPSHOT_MS - 1).is_some());
+        assert!(
+            t.base("g1", "s1", FULL_SNAPSHOT_MS).is_none(),
+            "a diff never extends the full snapshot deadline"
+        );
+        assert_eq!(t.base("g2", "s1", 1), None);
+        t.acknowledged("g2", "s2", 0, p.clone(), BTreeMap::new());
+        assert_eq!(t.base("g1", "s1", 1), None, "the old generation's bases go");
 
         let mut c = None;
         crate::state::TopologyCursor::advance(&mut c, "g1", "s1", complete(100));

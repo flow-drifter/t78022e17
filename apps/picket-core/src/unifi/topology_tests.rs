@@ -1044,6 +1044,16 @@ fn a_restart_snapshot_marks_unlisted_macs_departed() {
         Some(AP1)
     );
 
+    // The controller still omits the recently moved device on the next full read.
+    let later = read + H;
+    let followup = Topology {
+        snapshot_macs: restart.snapshot_macs.clone(),
+        ..snapshot("b4", later, vec![])
+    };
+    assert_eq!(store(&c, &followup).stored, 1);
+    let host = at(&c, &rec(later + 1, Some(HOST), "192.168.1.53"));
+    assert!(host.flags.iter().any(|f| f == "disconnected"));
+
     // Only with a snapshot, and only MACs.
     let mut bad = restart.clone();
     bad.snapshot_read = None;

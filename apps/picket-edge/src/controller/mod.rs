@@ -1127,7 +1127,7 @@ impl Worker {
             supported &= history.supported;
             let places = topology::places(site);
             let held = topology::stale(&places, self.topology.ports(generation, &site.id), at_ms);
-            let base = self.topology.base(generation, &site.id);
+            let base = self.topology.base(generation, &site.id, at_ms);
             let macs = topology::snapshot_macs(base, &places);
             let snapshot = topology::snapshot_events(base, &places, &held, &inv.read_id, at_ms);
             let mut b = topology::batch(
@@ -1170,7 +1170,10 @@ impl Worker {
             };
             match core.post_unifi_topology(body).await {
                 Ok(TopologyAck { batch_id, .. }) if batch_id == b.batch_id => {
-                    self.topology.acknowledged(&b.generation, &b.site, places, held);
+                    if let Some(at) = b.snapshot_ms {
+                        self.topology
+                            .acknowledged(&b.generation, &b.site, at, places, held);
+                    }
                     if let Some(to) = cursor {
                         let (generation, site) = (b.generation.clone(), b.site.clone());
                         if let Err(e) = self

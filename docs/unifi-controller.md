@@ -51,6 +51,11 @@ even when that read reaches Core before the edge reports the write. It is
 active on an edge only while that edge applies the current, unexpired
 assignment from a read that still shows it.
 
+Core can withdraw write permission while the edge is still running an older
+configuration. The edge checks permission again before each change. A request
+already sent may still finish. If the API key changes, collection pauses
+until the active configuration and the secret refer to the same key revision.
+
 ## Replacing the controller
 
 Changing the designated edge, console URL, API key secret, trust store or pin
@@ -121,6 +126,11 @@ for 15 minutes. This allowance is an estimate for delayed controller
 updates. Unsupported or forbidden timelines, unrecognised replies and
 partial results leave explicit gaps. A working inventory alone cannot
 prove that a device was on a particular port at query time.
+
+On restart and on the first complete read at least an hour after the last
+full snapshot, the edge sends Core the full list of connected devices.
+Between these snapshots it sends changes. This rechecks departures that a
+recent port move may have hidden. It uses the same controller reads.
 
 ## Optional refresh hints
 
@@ -200,8 +210,11 @@ up to four reported parents and sixteen other devices sharing the port.
 | Stale | An earlier location exists, but a gap prevents confirming it at the time of the query. |
 | Unknown | There is insufficient evidence. A device’s current location cannot fill this gap. |
 
-Check for clock ambiguity around a move. Core keeps location changes through
-the query retention window and the last observation preceding it. After an
+Check for clock ambiguity around a move. Core keeps location changes for
+the query retention window or six hours, whichever is longer. For devices
+still present or seen during that window, it also keeps the starting location
+and address snapshot. Departed devices and old controller generations age
+out once their history no longer covers that window. After an
 interruption the edge looks back at most 72 hours. While evidence is missing,
 Core can update the saved alert context from earlier observations arriving
 within six hours of the query. The saved context stays with the alert when

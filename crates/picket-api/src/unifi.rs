@@ -663,8 +663,8 @@ pub struct Topology {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_ms: Option<i64>,
     /// Every MAC the snapshot's read listed as an active client or connected device, sorted,
-    /// when the edge has no acknowledged snapshot to diff against (after a restart or under a
-    /// new generation) and so can't send departures. Core marks as disconnected at
+    /// on a full snapshot (after a restart, on changing controller generation or when the
+    /// last full snapshot is an hour old). Core marks as disconnected at
     /// `snapshot_ms` each MAC it holds as connected that this list leaves out, except one whose
     /// last change is a history event within [`PORT_LAG_MS`] before the read, which the read may
     /// not show yet. `None` when the snapshot events are a diff (they carry the departures).

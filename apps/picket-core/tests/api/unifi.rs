@@ -494,6 +494,48 @@ async fn an_old_snapshot_expires() {
     assert_eq!(alerts["items"], json!([]), "{alerts}");
 }
 
+/// Changing write authority must reach the edge even if its new configuration cannot be sealed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_config_still_revokes_controller_writes() {
+    use picket_api::envelope::{self, KeyPair};
+    use picket_core::edges::publish::HeldReason;
+
+    let (c, edge, _) = setup(json!({"writes":true, "url":"https://console.example"})).await;
+    let publisher = &c.state.edges.publisher;
+    let mut h = hello("initial");
+    h["have"]["secrets_key"] = json!(KeyPair::generate().unwrap().report());
+    let (ws, _) = edge.session(h).await;
+    common::settled(&c).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let initial = edge.manifest(None).await.2;
+    assert_eq!(initial["requests"]["controller_authority"]["writes"], true);
+    assert!(initial["secrets"]["id"].is_string());
+    drop(ws);
+
+    let mut h = hello("unsealable");
+    h["have"]["secrets_key"] = json!({"id":envelope::key_id(&[0;32]), "public":"A".repeat(43)});
+    let (_ws, _) = edge.session(h).await;
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/controller",
+        Some(json!({
+            "edge": edge.id, "url": "https://console.example", "api_key_secret": "unifi_key", "writes": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(
+        publisher.served(&edge.id).1.held.unwrap().reason,
+        HeldReason::CannotSeal
+    );
+    let held = edge.manifest(None).await.2;
+    assert_eq!(held["requests"]["controller_authority"]["writes"], false);
+    assert_eq!(held["secrets"], initial["secrets"]);
+    assert_eq!(edge.config(None).await.2["unifi"]["controller"]["writes"], true);
+}
+
 /// Writes need writes turned on and a key that may write; they go to the designated edge alone,
 /// leave its manifest once it reports them, and are verified by a read that shows them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
