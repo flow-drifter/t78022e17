@@ -109,6 +109,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::UNIFI_ASSIGNMENT => (delayed::EDGE_UNIFI_ASSIGNMENT, Severity::Critical),
         c::UNIFI_CONTROLLER => (delayed::EDGE_UNIFI_CONTROLLER, Severity::Warning),
         c::UNIFI_ASSIGNMENT_CONFLICT => (delayed::EDGE_UNIFI_ASSIGNMENT_CONFLICT, Severity::Warning),
+        c::GATEWAY_DESTINATION => (delayed::EDGE_GATEWAY_DESTINATION, Severity::Critical),
         _ => return None,
     })
 }
@@ -155,6 +156,31 @@ fn condition_title(c: &Condition, name: &str) -> String {
             _ => "it has no UniFi assignment yet; it refuses integrated access".into(),
         },
         "unifi_controller" => format!("its UniFi controller request failed ({key})"),
+        "gateway_destination" => {
+            let d = c.detail.as_ref();
+            let mode = d
+                .and_then(|d| d["mode"].as_str())
+                .map_or_else(|| "its".into(), |m| crate::util::sanitize_for_message(m, 16));
+            let why: Vec<String> = d
+                .and_then(|d| d["reasons"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(4)
+                .map(|r| crate::util::sanitize_for_message(r, 160))
+                .collect();
+            let why = if why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", why.join("; "))
+            };
+            match key {
+                "rolled_back" => format!(
+                    "the UniFi gateway lost management with {mode} destination access, so Picket's gateway rules were rolled back{why}"
+                ),
+                _ => format!("the UniFi gateway's {mode} destination access isn't in place; UniFi alone decides{why}"),
+            }
+        }
         "unifi_assignment_conflict" => match key.split_once(':') {
             Some(("tag", mac)) => format!("UniFi device {mac}'s tags map to several profiles; it is refused"),
             Some((_, mac)) => format!("client {mac}'s UniFi groups map to several profiles, none its network's; it is refused"),
@@ -340,6 +366,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_unifi_assignment",
     "edge_unifi_controller",
     "edge_unifi_assignment_conflict",
+    "edge_gateway_destination",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -1942,6 +1969,10 @@ pub struct EdgeStatusView {
     /// Where the edge's diagnostic lines go, why not its SSD, and how many were lost, as its
     /// last heartbeat says (#248); null before one that says.
     pub diag_log: Option<picket_api::session::DiagLog>,
+    /// The UniFi gateway's destination access as the edge's helper last found it (#729): mode,
+    /// state, each family's verified block or why it has none, the uplinks, the reasons and
+    /// the management watchdog. Null while the mode is off.
+    pub gateway: Option<picket_api::gateway::GatewayStatus>,
     pub conditions: Vec<Value>,
     /// The config core serves the edge now (its id: what the edge reports running).
     pub config: Option<String>,
@@ -2134,6 +2165,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .as_ref()
             .and_then(|h| serde_json::to_value(&**h).ok()),
         diag_log: live.heartbeat.as_ref().and_then(|h| h.diag_log.clone()),
+        gateway: live.heartbeat.as_ref().and_then(|h| h.gateway.clone()),
         conditions: live
             .conditions
             .iter()
@@ -2375,6 +2407,7 @@ mod tests {
             "unifi_assignment",
             "unifi_controller",
             "unifi_assignment_conflict",
+            "gateway_destination",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
             assert!(crate::alerts::is_known_kind(alert), "{alert}");
@@ -2382,6 +2415,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 23);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 24);
     }
 }

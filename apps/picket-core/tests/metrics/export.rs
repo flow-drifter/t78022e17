@@ -300,6 +300,9 @@ const NOT_METRICS: &[&str] = &[
     // Where the edge's diagnostics go and the lines lost since it started (#248): shown in the
     // edge's status (`EdgeStatusView.diag_log`), not a series.
     "diag_log",
+    // The gateway's destination preflight (#729): shown in the edge's status
+    // (`EdgeStatusView.gateway`), not a series.
+    "gateway",
 ];
 
 /// Heartbeat fields core records under a series name of its own (A-15): the host's values, the

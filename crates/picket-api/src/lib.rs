@@ -24,6 +24,7 @@ pub mod edge_config;
 pub mod edge_limits;
 #[cfg(feature = "envelope")]
 pub mod envelope;
+pub mod gateway;
 pub mod helper;
 pub mod histogram;
 pub mod host;

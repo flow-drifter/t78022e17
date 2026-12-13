@@ -384,6 +384,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         controller: crate::controller::Controller::new(),
         assignment,
         origins,
+        gateway: Default::default(),
         admin: admin_reg,
         hooks,
         dns,
@@ -587,6 +588,11 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                 crate::controller::webhook::run(Arc::clone(&c), w.clone())
             });
         }
+        // The gateway's destination access (#729): the helper does the work and the watching.
+        let e = Arc::clone(&edge);
+        sup.spawn("gateway", Kind::Background, move || {
+            crate::gateway::client::run(Arc::clone(&e))
+        });
         let e = Arc::clone(&edge);
         sup.spawn("allows-expiry", Kind::Background, move || {
             allows_expiry(Arc::clone(&e))

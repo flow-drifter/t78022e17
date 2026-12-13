@@ -965,6 +965,9 @@ pub struct UnifiConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub controller: Option<crate::unifi::ControllerConfig>,
+    /// The gateway's own destination access (#729): `off` unless set.
+    #[serde(skip_serializing_if = "crate::gateway::GatewayDestination::is_default")]
+    pub gateway: crate::gateway::GatewayDestination,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

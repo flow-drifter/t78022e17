@@ -22,6 +22,7 @@ pub mod engine;
 #[cfg(any(test, feature = "testkit"))]
 pub mod fake;
 pub mod fast;
+pub mod gateway;
 pub mod ipset;
 pub mod iptables;
 pub mod rules;

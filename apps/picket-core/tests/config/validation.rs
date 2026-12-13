@@ -693,6 +693,53 @@ fn unifi_redirect_rules() {
     );
 }
 
+/// #729: the gateway's destination access is UniFi's, its protected destinations and
+/// management endpoints addresses the helper can use.
+#[test]
+fn unifi_gateway_destination_rules() {
+    let mut c = Cfg::new();
+    let fp = picket_api::ids::fingerprint_spki(b"g");
+    c.ok(EntityKind::Edge, json!({"id": "g1", "name": "g1", "key": fp}));
+    let edge = |gateway: Value| json!({"name": "g1", "key": fp, "unifi": {"gateway": gateway}});
+    c.update(
+        EntityKind::Edge,
+        "g1",
+        edge(json!({"mode": "enforce", "protect": [{"net": "203.0.113.0/24", "proto": "tcp", "port": 443, "why": "updates"}], "management": ["192.0.2.50:22"]})),
+    )
+    .unwrap();
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "monitor", "protect": [{"net": "updates.example"}]})),
+        ),
+        "bad_protected",
+    );
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "enforce", "protect": [{"net": "192.0.2.1", "proto": "icmp"}]})),
+        ),
+        "bad_protected",
+    );
+    refused(
+        c.update(
+            EntityKind::Edge,
+            "g1",
+            edge(json!({"mode": "enforce", "management": ["console.example:443"]})),
+        ),
+        "bad_management",
+    );
+    let fp2 = picket_api::ids::fingerprint_spki(b"g2");
+    refused(
+        c.create(EntityKind::Edge, json!({"id": "g2", "name": "g2", "key": fp2, "platform": "debian", "unifi": {"gateway": {"mode": "monitor"}}})),
+        "gateway_not_unifi",
+    );
+    // Off on any platform.
+    c.ok(EntityKind::Edge, json!({"id": "g3", "name": "g3", "key": picket_api::ids::fingerprint_spki(b"g3"), "platform": "debian", "unifi": {"gateway": {"mode": "off"}}}));
+}
+
 /// #11: the cross-check names a shared upstream group. Each member is checked against the
 /// upstreams that forward queries (the profiles' groups and their forward zones' groups), in
 /// either order; an upstream that only sits in the registry, the checker's own included, never

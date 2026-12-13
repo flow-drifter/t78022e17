@@ -744,6 +744,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         integrated: resolved.as_ref().map(|r| Integrated {
             client: r.device.mac.as_ref().map(MacText::new),
             ctags: r.ctags(),
+            gateway: r.gateway,
         }),
     };
     let out = ctx.run(&mut log).await;
@@ -866,6 +867,8 @@ struct Ctx<'a> {
 struct Integrated<'a> {
     client: Option<MacText>,
     ctags: &'a [String],
+    /// The gateway's own query (#729): its answers are the gateway's grants.
+    gateway: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -1353,7 +1356,14 @@ impl<'a> Ctx<'a> {
     /// True when answers' addresses go to the firewall: the profile adds entries and a firewall
     /// client is installed. Callers check it before working out the addresses.
     fn wants_firewall(&self) -> bool {
-        self.profile.cfg.firewall.add_entries && self.edge.dns.hooks.firewall.load().enabled()
+        self.gateway_grants()
+            || (self.profile.cfg.firewall.add_entries && self.edge.dns.hooks.firewall.load().enabled())
+    }
+
+    /// The gateway's own query while its mode is Monitor or Enforce (#729): the answer's
+    /// addresses become the gateway's grants instead of any client's entries.
+    fn gateway_grants(&self) -> bool {
+        self.integrated.as_ref().is_some_and(|i| i.gateway) && self.edge.gateway.granting()
     }
 
     /// The firewall ensure point (edge.md §9, edge-firewall.md §3): each address with the
@@ -1364,6 +1374,16 @@ impl<'a> Ctx<'a> {
     /// mapped answers all come through here. The record's `fw` says what happened; a refused
     /// answer's record is kept at `query_log: blocked_and_problems` too.
     async fn firewall(&self, log: &mut QLog<'_>, addrs: &[FwAddr]) -> Option<FwRefusal> {
+        if self.integrated.as_ref().is_some_and(|i| i.gateway) {
+            // The gateway's own answer: its grants, best effort (UniFi's block decides what a
+            // missed one means); never a client entry.
+            if self.gateway_grants() && !addrs.is_empty() {
+                let span = self.trace.begin("gateway grant", None);
+                let ok = self.edge.gateway.grant(self.edge, addrs).await;
+                span.end(if ok { "granted" } else { "not confirmed" });
+            }
+            return None;
+        }
         if addrs.is_empty() || !self.profile.cfg.firewall.add_entries {
             return None;
         }
