@@ -103,3 +103,23 @@ with the simulated controller unreachable and the last assignment still
 valid. After deliberate controller removal reached both edges, all 16
 queries were refused. On a restricted network, changing the neighbour
 binding to another MAC at the same address lost the original group grant.
+
+The same comparison with optimized binaries built at `c9064e7f` gave the
+following results, again alongside the Rust suite.
+
+| Release build | Standalone | Integrated |
+| --- | ---: | ---: |
+| DNS p99, median in µs | 102 | 85 |
+| DNS p99, range in µs | 61–124 | 66–143 |
+| Median CPU, Core / edge in cores | 0.0223 / 0.0130 | 0.0230 / 0.0130 |
+| Highest sample-end RSS, Core / edge in MiB | 71.4 / 28.8 | 70.8 / 30.2 |
+| Replies / requests | 45,000 / 45,000 | 45,000 / 45,000 |
+| Controller calls during the samples | 0 | 0 |
+
+The median stays within budget. Variation between runs exceeds the difference
+between medians. These samples measure steady policy only.
+
+Under a separate continuous 500 queries/s load at `3d487523`, adding an
+unrelated group binding caused 68 refusals in 22,500 requests. The edge
+reported a missing assignment for 136 ms while replacing the old revision.
+Check continuity during activation separately from steady DNS latency.
