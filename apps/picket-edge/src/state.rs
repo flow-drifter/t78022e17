@@ -58,6 +58,14 @@ pub struct State {
     /// The last kill for memory the edge found (#56).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oom_kill: Option<crate::oom::OomKill>,
+    /// The lease of the UniFi assignment stored in `assignments/` (#729,
+    /// [`crate::assignment`]): a start without core applies it until the lease ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_assignment: Option<picket_api::unifi::AssignmentLease>,
+    /// Controller writes whose request went out without a result recorded yet (#729,
+    /// [`crate::controller`]): found at start, they are reported `interrupted`, never resent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unifi_writes_started: Vec<String>,
     /// Fields this release doesn't know, kept as they were: an edge rolled back to N−1 and
     /// forward again keeps what N wrote (README §2 Compatibility).
     #[serde(flatten)]

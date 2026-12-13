@@ -86,6 +86,9 @@ pub struct LocalConfig {
     pub release_keys: Vec<String>,
     /// `data_dir` from the file, if set (`--data-dir` and the platform default come on top).
     pub data_dir: Option<PathBuf>,
+    /// The designated edge's UniFi webhook listener (#729), off unless set:
+    /// `{"listen": "ip:port", "token": "<32–128 of A-Za-z0-9_->"}`.
+    pub unifi_webhook: Option<crate::controller::webhook::WebhookConfig>,
 }
 
 impl Default for LocalConfig {
@@ -98,6 +101,7 @@ impl Default for LocalConfig {
             updates_enabled: true,
             release_keys: default_release_keys(),
             data_dir: None,
+            unifi_webhook: None,
         }
     }
 }
@@ -200,6 +204,13 @@ struct Raw {
     updates_enabled: Option<bool>,
     release_keys: Option<Vec<String>>,
     data_dir: Option<PathBuf>,
+    unifi_webhook: Option<RawWebhook>,
+}
+
+#[derive(Deserialize)]
+struct RawWebhook {
+    listen: String,
+    token: String,
 }
 
 /// Parses and validates `edge.json` text.
@@ -266,6 +277,19 @@ pub fn parse(text: &[u8]) -> Result<LocalConfig> {
         c.release_keys = keys.into_iter().map(|k| k.trim().to_owned()).collect();
     }
     c.data_dir = raw.data_dir;
+    if let Some(w) = raw.unifi_webhook {
+        let listen = w
+            .listen
+            .parse::<SocketAddr>()
+            .map_err(|_| anyhow!("edge.json: unifi_webhook.listen isn't ip:port"))?;
+        if !crate::controller::webhook::WebhookConfig::token_ok(&w.token) {
+            bail!("edge.json: unifi_webhook.token must be 32–128 of A-Z, a-z, 0-9, - and _");
+        }
+        c.unifi_webhook = Some(crate::controller::webhook::WebhookConfig {
+            listen,
+            token: w.token,
+        });
+    }
     Ok(c)
 }
 

@@ -468,6 +468,39 @@ impl CoreClient {
         }
     }
 
+    /// `POST /v1/unifi/inventory`: the designated edge's controller read, gzip JSON (#729). `Ok`
+    /// once core answers 200; [`ClientError::Status`] 400/413 means core can't take this read.
+    pub async fn post_unifi_inventory(&self, gz_body: Bytes) -> Result<(), ClientError> {
+        let (resp, sender) = self
+            .send(|| {
+                self.request(
+                    Method::POST,
+                    paths::UNIFI_INVENTORY,
+                    gz_body.clone(),
+                    &[
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CONTENT_ENCODING, "gzip"),
+                    ],
+                )
+            })
+            .await?;
+        let status = resp.status();
+        let body = read_body(
+            resp.into_body(),
+            MAX_SMALL_BODY,
+            self.timeouts.body_idle,
+            self.timeouts.body_total,
+        )
+        .await;
+        if body.is_ok() {
+            self.give_back(sender);
+        }
+        if status != StatusCode::OK {
+            return Err(status_error(status));
+        }
+        body.map(|_| ())
+    }
+
     /// `POST /v1/csr`: core signs a managed listener's key (api.md §2 CSR).
     pub async fn post_csr(&self, req: &CsrRequest) -> Result<CsrResponse, ClientError> {
         let body =
@@ -551,7 +584,12 @@ fn status_error(s: StatusCode) -> ClientError {
 /// Reads a body of at most `max` bytes, with an idle timeout between chunks and an overall
 /// deadline (README §2 Bounded: a core dripping one byte per idle period can't hold a reply, and
 /// with it convergence or log shipping, open indefinitely).
-async fn read_body<B>(mut body: B, max: u64, idle: Duration, total: Duration) -> Result<Bytes, ClientError>
+pub(crate) async fn read_body<B>(
+    mut body: B,
+    max: u64,
+    idle: Duration,
+    total: Duration,
+) -> Result<Bytes, ClientError>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: std::fmt::Display,

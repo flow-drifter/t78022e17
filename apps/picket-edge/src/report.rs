@@ -48,6 +48,7 @@ pub fn have(edge: &Edge) -> Have {
         }),
         secrets: edge.secrets.have(),
         secrets_key: edge.secrets.report(),
+        assignment: crate::assignment::have(edge),
     }
 }
 
