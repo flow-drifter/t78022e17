@@ -1,7 +1,7 @@
 // The Alerts pages' state, all of it in the URL (DESIGN §5): the tab (the alert's area), the
 // filters, and on an alert's page the evidence copy that is open.
 import type { AlertArea } from "@/lib/terms";
-import { searchText } from "@/lib/time-range";
+import { searchText, toUrlInstant, type InvestigationSearch } from "@/lib/time-range";
 
 export const SEVERITIES = ["critical", "warning", "info"] as const;
 export type Severity = (typeof SEVERITIES)[number];
@@ -71,4 +71,12 @@ export interface AlertSearch {
 
 export function parseAlertSearch(s: Record<string, unknown>): AlertSearch {
   return { copy: searchText(s.copy, 512) };
+}
+
+/** A replay can raise an alert days after the query. Never centre a search on the raise time. */
+export function requestScope(edge: string | undefined, answeredAt: string | undefined): InvestigationSearch {
+  const time = answeredAt ? Date.parse(answeredAt) : NaN;
+  if (!Number.isFinite(time)) return { edge };
+  const radius = 5 * 60_000;
+  return { edge, from: toUrlInstant(new Date(time - radius)), to: toUrlInstant(new Date(time + radius)) };
 }

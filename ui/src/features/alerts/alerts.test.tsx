@@ -741,7 +741,7 @@ describe("an alert's page", () => {
     mockApi(routes);
     renderApp(`/alerts/${id}`);
     const who = (await screen.findByRole("heading", { name: "Who asked for what" }, T)).closest("section") as HTMLElement;
-    expect(within(who).getByRole("link", { name: "tablet" })).toHaveAttribute("href", "/devices/tablet");
+    expect(within(who).getByRole("link", { name: "tablet" })).toHaveAttribute("href", expect.stringMatching(/^\/devices\/tablet\?edge=/));
     expect(within(who).getByRole("link", { name: "Its queries" }).getAttribute("href")).toContain("device=tablet");
     expect(within(who).getByRole("link", { name: "p1" })).toHaveAttribute("href", "/profiles/p1");
     expect(within(who).getByRole("link", { name: "Queries for this name" }).getAttribute("href")).toContain("name=ads.example");
@@ -750,6 +750,22 @@ describe("an alert's page", () => {
     expect(check).toContain("name=ads.example");
     expect(check).toContain("profile=p1");
     expect(within(who).getByRole("link", { name: "The request that last raised this alert, explained" })).toHaveAttribute("href", `/queries/${(detail.alert.details as { record: string }).record}`);
+  });
+
+  it("opens a replay on the recorded edge around the original query, even across midnight", async () => {
+    const details = { ...(detail.alert.details as object), edge: "east", answered_at: "2026-11-21T23:58:10.500Z", assignment: "rev-at-answer", selected: "group_profile", network: "lab-at-answer" };
+    mockApi([{ method: "GET", path: `/alerts/${id}`, body: { ...detail, alert: { ...detail.alert, edge: null, details } } }]);
+    renderApp(`/alerts/${id}`);
+    const who = (await screen.findByRole("heading", { name: "Who asked for what" }, T)).closest("section")!;
+    expect(who).toHaveTextContent("rev-at-answer");
+    expect(who).toHaveTextContent("Client group");
+    expect(who).toHaveTextContent("lab-at-answer");
+    for (const name of ["tablet", "View surrounding queries", "Queries for this name"]) {
+      const href = within(who).getByRole("link", { name }).getAttribute("href")!;
+      expect(Object.fromEntries(new URL(href, location.href).searchParams)).toMatchObject({
+        edge: "east", from: "2026-11-21T23:53:10Z", to: "2026-11-22T00:03:10Z",
+      });
+    }
   });
 
   it("checks the name asked for, not the domain core groups it under, and links the domain's queries apart", async () => {
