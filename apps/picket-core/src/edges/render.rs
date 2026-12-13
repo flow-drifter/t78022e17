@@ -66,6 +66,10 @@ pub struct Requests {
     pub revoked_allows: Option<RevokedAllows>,
     /// The temporary allows core asks the edge to make (UI need A-26, `edges::grants`).
     pub granted_allows: Vec<picket_api::edge_config::GrantedAllow>,
+    /// The UniFi assignment's lease (`crate::unifi::issue`).
+    pub assignment: Option<picket_api::unifi::AssignmentLease>,
+    /// Controller writes for the designated edge (`crate::unifi::listed_writes`).
+    pub controller_writes: Vec<picket_api::unifi::ControllerWrite>,
 }
 
 /// Whether an edge may run a synchronous lookup provider of `module`: only once the edge has
@@ -95,6 +99,10 @@ pub struct EdgeState {
     /// The LAN CA's current root: edges replace managed certificates another root issued
     /// (`EdgeConfig.lanca_root`; core.md §11, edge.md §5).
     pub lanca_root: Option<String>,
+    /// The UniFi controller, on the designated edge only (`crate::unifi::controller_config`).
+    pub unifi_controller: Option<picket_api::unifi::ControllerConfig>,
+    /// The UniFi assignment issued to the edge now, whose lease is `requests.assignment`.
+    pub unifi_issued: Option<std::sync::Arc<crate::unifi::Issued>>,
 }
 
 impl EdgeState {
@@ -612,6 +620,8 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         ack_wait_ms: s.firewall.ack_wait_ms,
     };
     cfg.unifi = s.unifi.clone();
+    // Never from the edge's settings: only the designated edge gets the controller (#729).
+    cfg.unifi.controller = state.unifi_controller.clone();
     cfg.logging = s.logging;
     cfg.logging.retention_h = log_retention_h(settings);
     cfg.limits = s.limits;
@@ -707,6 +717,12 @@ fn finish(
                 .values()
                 .flat_map(|p| p.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
         )
+        .chain(
+            cfg.unifi
+                .controller
+                .as_ref()
+                .and_then(crate::unifi::controller_secret),
+        )
         .collect();
     for n in names {
         match state.secrets.get(&n) {
@@ -762,7 +778,10 @@ fn finish(
                 .clone()
                 .filter(|r| !r.allows.is_empty()),
             granted_allows: state.requests.granted_allows.clone(),
+            controller_writes: state.requests.controller_writes.clone(),
+            controller_refresh: None,
         },
+        assignment: state.requests.assignment.clone(),
     };
     // The manifest is bounded alike (its requests can be long). The publisher checks it again
     // once it names its envelope, and checks the envelope too (`publish::candidate`).

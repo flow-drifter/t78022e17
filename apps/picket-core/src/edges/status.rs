@@ -106,6 +106,9 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::DIAG_OFF_SSD => (delayed::EDGE_DIAG_OFF_SSD, Severity::Warning),
         c::SPOOL_OFF_SSD => (delayed::EDGE_SPOOL_OFF_SSD, Severity::Warning),
         c::PROXY_UNREACHABLE => (delayed::EDGE_PROXY_UNREACHABLE, Severity::Warning),
+        c::UNIFI_ASSIGNMENT => (delayed::EDGE_UNIFI_ASSIGNMENT, Severity::Critical),
+        c::UNIFI_CONTROLLER => (delayed::EDGE_UNIFI_CONTROLLER, Severity::Warning),
+        c::UNIFI_ASSIGNMENT_CONFLICT => (delayed::EDGE_UNIFI_ASSIGNMENT_CONFLICT, Severity::Warning),
         _ => return None,
     })
 }
@@ -129,6 +132,17 @@ fn condition_title(c: &Condition, name: &str) -> String {
         }
         "helper_unreachable" => "picket-edge-helper is unreachable".into(),
         "unifi_conflict" => format!("a UniFi setting conflicts with Picket ({key})"),
+        "unifi_assignment" => match key {
+            "expired" => "its UniFi assignment expired; it refuses integrated access".into(),
+            "unverifiable" => "its clock isn't synchronised, so it can't check its UniFi assignment; it refuses integrated access".into(),
+            _ => "it has no UniFi assignment yet; it refuses integrated access".into(),
+        },
+        "unifi_controller" => format!("its UniFi controller request failed ({key})"),
+        "unifi_assignment_conflict" => match key.split_once(':') {
+            Some(("tag", mac)) => format!("UniFi device {mac}'s tags map to several profiles; it is refused"),
+            Some((_, mac)) => format!("client {mac}'s UniFi groups map to several profiles, none its network's; it is refused"),
+            None => format!("a UniFi assignment conflicts ({key})"),
+        },
         "listener_failed" => format!("listener {key} failed"),
         "ssd_unavailable" => "the SSD is unavailable".into(),
         "memory_low" => "memory is low".into(),
@@ -271,6 +285,9 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_diag_off_ssd",
     "edge_spool_off_ssd",
     "edge_proxy_unreachable",
+    "edge_unifi_assignment",
+    "edge_unifi_controller",
+    "edge_unifi_assignment_conflict",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -716,6 +733,8 @@ pub async fn on_hello(
             fx.acked = crate::edges::requests::ack_revoke_list(&tx, &edge_id, h.applied.revoked_allows.as_deref(), &acked_at)?;
             fx.grants = crate::edges::grants::ack(&tx, &edge_id, &h.applied.grants, &acked_at)?;
             fx.rerender = fx.acked.changed || fx.grants;
+            fx.rerender |= crate::unifi::store::ack_writes(&tx, &edge_id, &h.applied.controller_writes, &acked_at)?;
+            crate::unifi::store::applied(&tx, &edge_id, h.have.assignment.as_deref(), &now_s)?;
             // The edge's secrets key, reported over this authenticated session: a new one has
             // its envelope sealed to it (decision record 0131).
             fx.rerender |= enroll_key(&tx, &edge_id, h.have.secrets_key.as_ref(), &now_s)?;
@@ -950,6 +969,9 @@ pub async fn on_heartbeat(
             )?;
             fx.grants = crate::edges::grants::ack(&tx, &edge_id, &hb2.applied.grants, &acked_at)?;
             fx.rerender = fx.acked.changed || fx.grants;
+            fx.rerender |=
+                crate::unifi::store::ack_writes(&tx, &edge_id, &hb2.applied.controller_writes, &acked_at)?;
+            crate::unifi::store::applied(&tx, &edge_id, hb2.have.assignment.as_deref(), &now_s)?;
             fx.rerender |= enroll_key(&tx, &edge_id, hb2.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &hb2.have, &now_s)?;
             fx.lags = converge(&tx, &edge_id, hb2.versions.as_ref(), &hb2.have, now)?;
@@ -1387,6 +1409,9 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
         if let Err(e) = crate::lanca::rotation::other_root_tick(state, &model, id, &def.name).await {
             tracing::warn!(edge = %id, error = %e, "lanca_listener_other_root check failed");
         }
+    }
+    if let Err(e) = crate::unifi::watch(state, &model).await {
+        tracing::warn!(error = %e, "UniFi snapshot check failed");
     }
     crate::lanca::rotation::forget_deleted_edges(state, &model);
     state.metrics.retain_cpu(|e| model.edges.contains_key(e));
@@ -2225,6 +2250,9 @@ mod tests {
             "diag_off_ssd",
             "spool_off_ssd",
             "proxy_unreachable",
+            "unifi_assignment",
+            "unifi_controller",
+            "unifi_assignment_conflict",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
             assert!(crate::alerts::is_known_kind(alert), "{alert}");
@@ -2232,6 +2260,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 20);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 23);
     }
 }

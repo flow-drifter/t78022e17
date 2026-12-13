@@ -1,0 +1,542 @@
+//! The UniFi integration on core (#729): the controller the designated edge reads, the
+//! snapshots its complete reads leave, the bindings that map networks, client groups and device
+//! tags to profiles, the assignment each integrated edge gets with its lease, and the controller
+//! writes core asks the designated edge to make.
+//!
+//! - **Controller** (`unifi_controller`, [`api`]): one, read and written only by the designated
+//!   edge, which gets it in its config ([`controller_config`]) with the API key as a
+//!   `${secret:name}` reference sealed into its envelope. Core never calls the controller.
+//! - **Reads** ([`ingest`]): the designated edge posts each read (`POST /v1/unifi/inventory`). A
+//!   complete read replaces the snapshot of each site it holds (`unifi_sites`) unless that site
+//!   already has a read at least as new; an incomplete or failed one updates status alone, so the
+//!   last complete snapshot stays in force across failed and truncated reads and restarts. A read
+//!   is never dated later than core received it.
+//! - **Bindings** (`unifi_bindings`): an object of an edge's site, by its controller id, mapped to
+//!   a profile. Only an object an operator binds maps: never one by its name alone, so a
+//!   same-name replacement isn't bound, and a rename keeps the binding.
+//! - **Assignment** ([`build`]): what an integrated edge (`unifi.site` set) applies, worked out at
+//!   each render from its site's snapshot and its bindings. Its lease ends `max_age_s` after the
+//!   read it rests on ([`issue`]): only a newer complete read renews it, never a restart.
+//! - **Writes** ([`store`]): listed in the designated edge's manifest until it reports them, then
+//!   verified by core when a complete read shows their effect.
+//!
+//! Profile selection from an assignment is `picket_api::unifi::effective`, which the edge applies
+//! and core's views and previews call.
+
+pub mod api;
+pub mod ingest;
+pub mod store;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use jiff::Timestamp;
+use picket_api::unifi::{
+    Adoption, Assignment, AssignmentLease, ClientAssignment, ControllerConfig, ControllerWrite,
+    DeviceAssignment, NetworkAssignment, PROFILE_OBJECT_PREFIX, SiteInventory,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::config::Model;
+use crate::config::model::EdgeDef;
+use crate::error::CoreResult;
+use crate::state::AppState;
+
+/// How long a write waits for the designated edge before it is no longer sent (`expired`).
+pub const WRITE_TTL_S: i64 = 15 * 60;
+/// A snapshot older than this many refresh periods means reconciliation stopped
+/// (`unifi_snapshot_stale`).
+pub const STALE_REFRESHES: u64 = 3;
+/// Most bindings in all.
+pub const MAX_BINDINGS: usize = 4096;
+
+/// What a binding maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingKind {
+    Network,
+    ClientGroup,
+    DeviceTag,
+}
+
+impl BindingKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::ClientGroup => "client_group",
+            Self::DeviceTag => "device_tag",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Network, Self::ClientGroup, Self::DeviceTag]
+            .into_iter()
+            .find(|k| k.as_str() == s)
+    }
+}
+
+/// A stored binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub id: String,
+    pub edge: String,
+    pub site: String,
+    pub kind: BindingKind,
+    pub object: String,
+    pub profile: String,
+    pub additional: bool,
+    pub ctag: Option<String>,
+    pub name_at_bind: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// The stored controller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Controller {
+    pub edge: String,
+    pub url: String,
+    pub api_key_secret: String,
+    pub trust_store: Option<String>,
+    pub pin_sha256: Option<String>,
+    pub writes: bool,
+    pub refresh_s: u32,
+    pub max_age_s: u64,
+    pub updated_at: String,
+}
+
+/// A site's last complete read.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub site: String,
+    pub read_id: String,
+    pub observed_at: Timestamp,
+    /// The read reported adoption state (`Capabilities::adoption`).
+    pub adoption: bool,
+    pub inventory: Arc<SiteInventory>,
+}
+
+/// What renders read of the integration, once per pass.
+#[derive(Clone, Debug, Default)]
+pub struct Inputs {
+    pub controller: Option<Controller>,
+    /// By site.
+    pub snapshots: BTreeMap<String, Snapshot>,
+    pub bindings: Vec<Binding>,
+}
+
+/// An assignment issued to an edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issued {
+    pub assignment: Assignment,
+    pub bytes: Vec<u8>,
+    pub lease: AssignmentLease,
+    pub read_id: String,
+}
+
+/// The integration's in-memory state: parsed snapshots by site and read.
+#[derive(Default)]
+pub struct Runtime {
+    parsed: std::sync::Mutex<BTreeMap<String, (String, Arc<SiteInventory>)>>,
+    /// Per edge, the assignment and read last kept ([`keep_issued`]): a render that issues the
+    /// same writes nothing.
+    kept: std::sync::Mutex<BTreeMap<String, (String, String)>>,
+}
+
+impl Runtime {
+    /// The parsed body of `site`'s snapshot `read_id`, parsing `body` only when it is a read not
+    /// parsed before.
+    fn parse(&self, site: &str, read_id: &str, body: &str) -> Option<Arc<SiteInventory>> {
+        if let Ok(m) = self.parsed.lock()
+            && let Some((r, inv)) = m.get(site)
+            && r == read_id
+        {
+            return Some(inv.clone());
+        }
+        let inv: Arc<SiteInventory> = Arc::new(serde_json::from_str(body).ok()?);
+        if let Ok(mut m) = self.parsed.lock() {
+            m.insert(site.to_owned(), (read_id.to_owned(), inv.clone()));
+        }
+        Some(inv)
+    }
+}
+
+/// The edge's site when it is integrated.
+pub fn edge_site(def: &EdgeDef) -> Option<&str> {
+    def.settings.unifi.site.as_deref()
+}
+
+/// The sites the designated edge reads: every integrated edge's.
+pub fn controller_sites(model: &Model) -> Vec<String> {
+    let set: BTreeSet<&str> = model.edges.values().filter_map(edge_site).collect();
+    set.into_iter().map(str::to_owned).collect()
+}
+
+/// The controller as the designated edge reaches it (`EdgeConfig.unifi.controller`).
+pub fn controller_config(c: &Controller, model: &Model) -> ControllerConfig {
+    let store = c.trust_store.as_ref().and_then(|t| model.trust_stores.get(t));
+    ControllerConfig {
+        url: c.url.clone(),
+        api_key: format!("{}{}}}", picket_lookup::secrets::SECRET_PREFIX, c.api_key_secret),
+        trust_store: store.map(|s| s.pem.clone()),
+        mozilla_roots: store.is_some_and(|s| s.mozilla_roots),
+        pin_sha256: c.pin_sha256.clone(),
+        writes: c.writes,
+        refresh_s: c.refresh_s,
+        sites: controller_sites(model),
+    }
+}
+
+/// The secret a controller config references.
+pub fn controller_secret(c: &ControllerConfig) -> Option<String> {
+    c.api_key
+        .strip_prefix(picket_lookup::secrets::SECRET_PREFIX)
+        .and_then(|r| r.strip_suffix('}'))
+        .map(str::to_owned)
+}
+
+/// Why a binding doesn't apply now, or `None` when it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingState {
+    /// It applies.
+    Active,
+    /// The edge serves another site now (or none).
+    SiteMismatch,
+    /// No complete read of the site yet.
+    NoSnapshot,
+    /// The site's last complete read doesn't hold the object (deleted, or replaced by another
+    /// object, even one of the same name: never bound automatically).
+    ObjectMissing,
+    /// The profile no longer exists.
+    ProfileMissing,
+    /// An additional network profile without the network's own profile.
+    NeedsNetworkProfile,
+}
+
+/// Whether `b` applies on `edge_site` with `snapshot` and `model`'s profiles.
+pub fn binding_state(
+    b: &Binding,
+    edge_site: Option<&str>,
+    snapshot: Option<&Snapshot>,
+    model: &Model,
+    all: &[Binding],
+) -> BindingState {
+    if edge_site != Some(b.site.as_str()) {
+        return BindingState::SiteMismatch;
+    }
+    let Some(s) = snapshot else {
+        return BindingState::NoSnapshot;
+    };
+    if object_name(&s.inventory, b.kind, &b.object).is_none() {
+        return BindingState::ObjectMissing;
+    }
+    if !model.profiles.contains_key(&b.profile) {
+        return BindingState::ProfileMissing;
+    }
+    if b.additional
+        && !all.iter().any(|p| {
+            p.edge == b.edge
+                && p.kind == BindingKind::Network
+                && p.object == b.object
+                && !p.additional
+                && model.profiles.contains_key(&p.profile)
+        })
+    {
+        return BindingState::NeedsNetworkProfile;
+    }
+    BindingState::Active
+}
+
+/// The current name of a site's object, when the snapshot holds it.
+pub fn object_name<'a>(inv: &'a SiteInventory, kind: BindingKind, id: &str) -> Option<&'a str> {
+    match kind {
+        BindingKind::Network => inv.networks.iter().find(|n| n.id == id).map(|n| n.name.as_str()),
+        BindingKind::ClientGroup => inv.groups.iter().find(|g| g.id == id).map(|g| g.name.as_str()),
+        BindingKind::DeviceTag => inv.tags.iter().find(|g| g.id == id).map(|g| g.name.as_str()),
+    }
+}
+
+/// A name that says the object is another profile's (`Picket:Profile:<other>`): flagged, never
+/// acted on.
+pub fn misleading_name(name: &str, profile: &str) -> bool {
+    name.strip_prefix(PROFILE_OBJECT_PREFIX)
+        .is_some_and(|p| p != profile)
+}
+
+/// Remote-user VPN and site-to-site networks: their clients arrive routed.
+fn routed(purpose: &str) -> bool {
+    matches!(purpose, "remote-user-vpn" | "site-vpn" | "vpn-client")
+}
+
+/// The assignment of an edge from its site's snapshot and its bindings (module docs). Only
+/// active bindings count; unrelated memberships are left out.
+pub fn build(snapshot: &Snapshot, bindings: &[Binding], edge: &str, model: &Model) -> Assignment {
+    let inv = &snapshot.inventory;
+    let mine: Vec<&Binding> = bindings
+        .iter()
+        .filter(|b| {
+            b.edge == edge
+                && binding_state(b, Some(&snapshot.site), Some(snapshot), model, bindings)
+                    == BindingState::Active
+        })
+        .collect();
+    let networks = inv
+        .networks
+        .iter()
+        .filter(|n| n.purpose != "wan")
+        .map(|n| {
+            let of = |additional: bool| {
+                mine.iter()
+                    .filter(move |b| {
+                        b.kind == BindingKind::Network && b.object == n.id && b.additional == additional
+                    })
+                    .map(|b| b.profile.clone())
+            };
+            let profile = of(false).next();
+            let mut additional: Vec<String> = of(true).filter(|p| Some(p) != profile.as_ref()).collect();
+            additional.sort();
+            additional.dedup();
+            NetworkAssignment {
+                id: n.id.clone(),
+                subnets: n.subnets.clone(),
+                routed: routed(&n.purpose),
+                profile,
+                additional,
+            }
+        })
+        .collect();
+    let mapped = |kind: BindingKind| -> BTreeMap<&str, (&str, Option<&str>)> {
+        mine.iter()
+            .filter(|b| b.kind == kind)
+            .map(|b| (b.object.as_str(), (b.profile.as_str(), b.ctag.as_deref())))
+            .collect()
+    };
+    let (groups, tags) = (mapped(BindingKind::ClientGroup), mapped(BindingKind::DeviceTag));
+    // Membership as either list says: a client's groups, or a group's members (offline ones too).
+    type Mapped = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
+    fn add(mac: &str, (profile, ctag): (&str, Option<&str>), into: &mut Mapped) {
+        let e = into.entry(mac.to_owned()).or_default();
+        e.0.insert(profile.to_owned());
+        e.1.extend(ctag.map(str::to_owned));
+    }
+    let mut by_client = Mapped::new();
+    for c in &inv.clients {
+        for g in &c.groups {
+            if let Some(m) = groups.get(g.as_str()) {
+                add(&c.mac, *m, &mut by_client);
+            }
+        }
+    }
+    for g in &inv.groups {
+        if let Some(m) = groups.get(g.id.as_str()) {
+            for mac in &g.members {
+                add(mac, *m, &mut by_client);
+            }
+        }
+    }
+    let mut by_device = Mapped::new();
+    for t in &inv.tags {
+        if let Some(m) = tags.get(t.id.as_str()) {
+            for mac in &t.members {
+                add(mac, *m, &mut by_device);
+            }
+        }
+    }
+    let mut devices: Vec<DeviceAssignment> = inv
+        .devices
+        .iter()
+        .map(|d| {
+            let (profiles, ctags) = by_device.get(&d.mac).cloned().unwrap_or_default();
+            DeviceAssignment {
+                mac: d.mac.clone(),
+                adoption: if snapshot.adoption {
+                    d.adoption
+                } else {
+                    Adoption::Unknown
+                },
+                is_gateway: d.is_gateway,
+                profiles: profiles.into_iter().collect(),
+                ctags: ctags.into_iter().collect(),
+            }
+        })
+        .collect();
+    devices.sort_by(|a, b| a.mac.cmp(&b.mac));
+    devices.dedup_by(|a, b| a.mac == b.mac);
+    Assignment {
+        site: snapshot.site.clone(),
+        adoption_known: snapshot.adoption,
+        networks,
+        clients: by_client
+            .into_iter()
+            .map(|(mac, (profiles, ctags))| ClientAssignment {
+                mac,
+                profiles: profiles.into_iter().collect(),
+                ctags: ctags.into_iter().collect(),
+            })
+            .collect(),
+        devices,
+    }
+}
+
+/// The assignment `def` gets now with its lease, or `None` when it isn't integrated, no
+/// controller is set, or its site has no complete read yet (the edge then refuses integrated
+/// access). An assignment past what an edge accepts is withheld alike.
+pub fn issue(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Option<Issued> {
+    let c = inputs.controller.as_ref()?;
+    let site = edge_site(def)?;
+    let snapshot = inputs.snapshots.get(site)?;
+    let assignment = build(snapshot, &inputs.bindings, &def.id, model);
+    let bytes = assignment.canonical_bytes();
+    if let Err(e) = picket_api::edge_limits::check_object(&bytes) {
+        tracing::warn!(edge = %def.id, error = %e, "the UniFi assignment is larger than an edge accepts");
+        return None;
+    }
+    let observed_at = snapshot.observed_at.as_second();
+    Some(Issued {
+        lease: AssignmentLease {
+            id: picket_api::ids::object_id(&bytes),
+            observed_at,
+            expires_at: observed_at.saturating_add(crate::util::sat_i64(c.max_age_s)),
+        },
+        assignment,
+        bytes,
+        read_id: snapshot.read_id.clone(),
+    })
+}
+
+/// Loads what a render pass needs.
+pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
+    let rows = state.db.read(store::load_inputs).await?;
+    let mut snapshots = BTreeMap::new();
+    for r in rows.snapshots {
+        let Some(inventory) = state.unifi.parse(&r.site, &r.read_id, &r.body) else {
+            tracing::warn!(site = %r.site, "a stored UniFi snapshot doesn't parse");
+            continue;
+        };
+        snapshots.insert(
+            r.site.clone(),
+            Snapshot {
+                site: r.site,
+                read_id: r.read_id,
+                observed_at: r.observed_at,
+                adoption: r.adoption,
+                inventory,
+            },
+        );
+    }
+    Ok(Inputs {
+        controller: rows.controller,
+        snapshots,
+        bindings: rows.bindings,
+    })
+}
+
+/// The edge's render inputs from the integration: its lease and assignment, the controller on
+/// the designated edge, and the writes waiting for it.
+pub fn edge_inputs(
+    inputs: &Inputs,
+    model: &Model,
+    def: &EdgeDef,
+) -> (Option<Arc<Issued>>, Option<ControllerConfig>) {
+    let issued = issue(inputs, model, def).map(Arc::new);
+    let controller = inputs
+        .controller
+        .as_ref()
+        .filter(|c| c.edge == def.id)
+        .map(|c| controller_config(c, model));
+    (issued, controller)
+}
+
+/// Keeps `issued` as `edge`'s current assignment (`unifi_assignments`, `unifi_edge_state`), before
+/// any manifest names it.
+pub async fn keep_issued(state: &AppState, edge: &str, issued: &Issued) -> CoreResult<()> {
+    let key = (issued.lease.id.clone(), issued.read_id.clone());
+    if state.unifi.kept.lock().is_ok_and(|k| k.get(edge) == Some(&key)) {
+        return Ok(());
+    }
+    let (e, i) = (edge.to_owned(), issued.clone());
+    let now = state.clock.now_ts();
+    state
+        .db
+        .write(move |c| store::keep_issued(c, &e, &i, &now))
+        .await?;
+    if let Ok(mut k) = state.unifi.kept.lock() {
+        k.insert(edge.to_owned(), key);
+    }
+    Ok(())
+}
+
+/// The writes listed for the designated edge (`requests.controller_writes`).
+pub fn listed_writes(
+    c: &rusqlite::Connection,
+    edge: &str,
+    now: Timestamp,
+) -> rusqlite::Result<Vec<ControllerWrite>> {
+    store::listed_writes(c, edge, now)
+}
+
+/// One round of the integration's alerts (from the edge watcher): `unifi_snapshot_stale` and
+/// `unifi_snapshot_expired` per site an integrated edge serves.
+pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
+    use crate::alerts::{RaiseSpec, Severity};
+    let (controller, times, open) = state
+        .db
+        .read(|c| {
+            Ok::<_, crate::error::CoreError>((
+                store::controller(c)?,
+                store::site_times(c)?,
+                store::open_snapshot_alerts(c)?,
+            ))
+        })
+        .await?;
+    let now = state.clock.now();
+    let mut want: BTreeSet<String> = BTreeSet::new();
+    if let Some(c) = &controller {
+        for site in controller_sites(model) {
+            let observed = times.get(&site).copied();
+            let age = observed.map(|o| u64::try_from((now - o).as_secs()).unwrap_or(0));
+            let expired = age.is_none_or(|a| a >= c.max_age_s);
+            let stale = age.is_none_or(|a| a >= u64::from(c.refresh_s).saturating_mul(STALE_REFRESHES));
+            let observed_s = observed.map(|o| crate::util::ts(&o));
+            let detail =
+                serde_json::json!({"site": site, "observed_at": observed_s, "max_age_s": c.max_age_s});
+            let mut raise = |kind: &str, severity: Severity, title: String| {
+                let key = format!("{kind}:{site}");
+                want.insert(key.clone());
+                (!open.contains(&key)).then(|| RaiseSpec::new(kind, severity, key, title, detail.clone()))
+            };
+            let spec = if expired {
+                raise(
+                    "unifi_snapshot_expired",
+                    Severity::Critical,
+                    format!(
+                        "UniFi site {site}: no complete controller read within the maximum age; its edges refuse integrated access"
+                    ),
+                )
+            } else if stale {
+                raise(
+                    "unifi_snapshot_stale",
+                    Severity::Warning,
+                    format!("UniFi site {site}: controller reconciliation has stopped"),
+                )
+            } else {
+                None
+            };
+            if let Some(spec) = spec {
+                state.alerts.raise(spec).await?;
+            }
+        }
+    }
+    for key in open.iter().filter(|k| !want.contains(*k)) {
+        state
+            .alerts
+            .resolve(key, Some(serde_json::json!({"cleared": crate::util::ts(&now)})))
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

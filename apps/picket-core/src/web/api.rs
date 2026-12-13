@@ -2357,6 +2357,7 @@ pub fn routes() -> Routes {
         .merge(crate::web::local_live::routes())
         .merge(crate::dnssec::api::routes())
         .merge(crate::alerts::kinds::routes())
+        .merge(crate::unifi::api::routes())
 }
 
 /// `IssuePage`: every current problem at once (`GET config/issues` takes no cursor or limit).

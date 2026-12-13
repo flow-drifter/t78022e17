@@ -360,6 +360,7 @@ async fn open_after_recovery(
                 opts.browser_extension_dir.clone(),
             )),
             recovery: Arc::new(crate::recovery::Runtime::new(dataset, at)),
+            unifi: crate::unifi::Runtime::default(),
             shutdown,
             metrics_db,
             db,

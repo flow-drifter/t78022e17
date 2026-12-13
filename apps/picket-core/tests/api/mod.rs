@@ -11,3 +11,4 @@ mod sessions;
 mod settings_versions;
 mod temp_allow_views;
 mod ui_backend;
+mod unifi;
