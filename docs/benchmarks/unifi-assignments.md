@@ -224,3 +224,17 @@ Two failure cases at that revision are important for regression testing.
 - With separate listeners bound to the network’s IPv4 and IPv6 gateway
   addresses at the same port, the edge offered only the IPv4 target.
   Each family needs its own check of the bound listeners.
+
+## Overlapping source addresses
+
+At `e70c7593` the helper reported Enforce active on two interfaces with
+separate UniFi blocks. Each of two client namespaces had the same additional
+source address. A third namespace recorded the datagrams it received,
+so the test did not depend on the return route. Both clients could reach
+an administrator exception. Neither reached the blocked test destination.
+
+After a single helper grant for that source and destination, the receiver
+got datagrams from **both** interfaces. The experiment reproduced the
+problem independently over IPv4 and IPv6. The helper grant identified
+the address pair only. Isolation requires proving that only the authorised
+link can use a grant, or withholding it when the source is ambiguous.
