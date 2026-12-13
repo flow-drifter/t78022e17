@@ -239,6 +239,18 @@ problem independently over IPv4 and IPv6. The helper grant identified
 the address pair only. Isolation requires proving that only the authorised
 link can use a grant, or withholding it when the source is ambiguous.
 
+## A move ahead of the inventory
+
+A simulated controller reported a wired move only in the port timeline.
+The regular inventory continued to report the old port. A new neighbour
+triggered a refresh. An IPv4 UDP query before the move and an IPv6 TCP
+query after it kept the same device key and applied assignment. After
+both queries arrived, Core returned the original port for the earlier
+query and the new port for the later query. The earlier observation had
+history coverage. The later query was beyond the last read, so Core
+marked the new location stale and showed an explicit gap. The controller
+saw at most one concurrent request across both sites.
+
 ## Delayed feed alerts
 
 With Core at `436619d5` and the edge at `8aaa5cf5`, two clients asked for
