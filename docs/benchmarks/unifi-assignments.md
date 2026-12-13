@@ -188,3 +188,33 @@ IPv4 coverage intact and all four IPv4 cases passed. Removing IPv4 left
 both families uncovered. There were zero controller requests during these
 20 queries. Provisioning through a real controller and automatic listener
 retirement were outside this experiment.
+
+## Managed DNS redirect exercise
+
+At `bdcaa93d`, Core, two edges and the helper ran with two sites and a
+simulated HTTPS controller. The fixture translated the controller writes
+into kernel DNAT rules in a private network namespace. The client was in a
+separate namespace. A wildcard listener served both address families.
+
+| Change | Controller operations | DNS result |
+| --- | --- | --- |
+| Enable Manage on one network | Two creates | 8 of 8 replies |
+| Move the listener to a different port | Two updates using the original rule IDs | 8 of 8 replies |
+| Turn redirection off | Two deletes | Both rules removed |
+
+Each set of eight covered TCP and UDP over IPv4 and IPv6, addressed to the
+gateway and to a destination outside the network. For the first two rows,
+both the controller readback and the helper’s coverage check succeeded.
+Deletion in the fixture preceded Core learning that cleanup had finished.
+The fixture exercises the application and kernel paths. The request body
+still needs verification against the supported controller firmware.
+
+Two failure cases at that revision are important for regression testing.
+
+- When the controller accepted the new IPv4 port but refused the IPv6 change,
+  the old listener initially answered the remaining IPv6 traffic. Within
+  about ten seconds IPv6 stopped working while IPv4 continued. Retiring
+  the old port requires proof for every affected family and network.
+- With separate listeners bound to the network’s IPv4 and IPv6 gateway
+  addresses at the same port, the edge offered only the IPv4 target.
+  Each family needs its own check of the bound listeners.
