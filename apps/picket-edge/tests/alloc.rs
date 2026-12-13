@@ -263,6 +263,7 @@ fn inbound_from(msg: &[u8], client: SocketAddr) -> Inbound<'_> {
     Inbound {
         msg,
         client,
+        ingress: None,
         listener: "lan-dns",
         udp_payload: 1232,
         proto: Proto::Udp,

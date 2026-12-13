@@ -421,6 +421,7 @@ async fn handle(
         Inbound {
             msg: &msg,
             client: peer,
+            ingress: None,
             listener: &sp.id,
             udp_payload: sp.limits.udp_payload,
             proto: Proto::Doh,

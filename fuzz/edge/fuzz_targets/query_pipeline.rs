@@ -158,6 +158,7 @@ fuzz_target!(|data: &[u8]| {
         Inbound {
             msg,
             client,
+            ingress: None,
             listener: "x",
             udp_payload: payload,
             proto,

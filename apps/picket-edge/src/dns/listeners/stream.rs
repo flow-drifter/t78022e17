@@ -443,6 +443,7 @@ pub async fn serve_stream<S>(
                     Inbound {
                         msg: &msg,
                         client: peer,
+                        ingress: None,
                         listener: &sp.id,
                         udp_payload: sp.limits.udp_payload,
                         proto,

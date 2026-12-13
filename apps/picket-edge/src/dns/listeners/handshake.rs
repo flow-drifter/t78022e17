@@ -356,11 +356,18 @@ fn log(edge: &Edge, dues: Vec<Due>) {
     let active = edge.active();
     for d in dues {
         let ip = d.refusal.client.to_canonical();
-        let mac = edge.neighbours.mac_of(&ip);
-        let device = active
-            .dns
-            .as_ref()
-            .and_then(|rt| rt.clients.log_name(&rt.device(ip, mac)));
+        // An integrated edge names a device only by the MAC verified on its link (#729).
+        let (mac, device) = match active.dns.as_ref() {
+            Some(rt) if crate::dns::assigned::integrated(rt) => {
+                let mac = crate::dns::assigned::identity(edge, ip, None).1.mac;
+                (mac, mac.map(|m| crate::neighbours::format_mac(&m)))
+            }
+            Some(rt) => {
+                let mac = edge.neighbours.mac_of(&ip);
+                (mac, rt.clients.log_name(&rt.device(ip, mac)))
+            }
+            None => (edge.neighbours.mac_of(&ip), None),
+        };
         let mut f = fields(&[
             ("listener", d.listener.to_string().into()),
             ("transport", d.refusal.transport.as_str().into()),
