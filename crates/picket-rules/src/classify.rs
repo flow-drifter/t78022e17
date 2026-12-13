@@ -237,12 +237,23 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, strict: bo
     if let Some(items) = host_rule_items(line, strict) {
         return Line::Items(items);
     }
-    // 3. Network rule.
+    // 3. Network rule, without an end-of-line comment.
+    let line = strip_end_comment(line);
     let (item, notice) = classify_network_noting(line, in_conditional, false, strict);
     Line::Items(match notice {
         Some(n) => vec![item, Item::Notice(n)],
         None => vec![item],
     })
+}
+
+/// A network rule without its end-of-line comment: whitespace, `#`, then the rest of the line
+/// (`||x^$badfilter  # note` is `||x^$badfilter`). A `#` with no whitespace before it is rule text
+/// (`||x^#y`). urlfilter rejects such lines; Picket reads them as uBlock Origin does (PARITY.md §1).
+fn strip_end_comment(line: &str) -> &str {
+    line.match_indices('#')
+        .map(|(i, _)| line.get(..i).unwrap_or(line))
+        .find(|before| before.ends_with([' ', '\t']))
+        .map_or(line, str::trim_end)
 }
 
 /// urlfilter `isComment`: `!…`, or `#…` that isn't a cosmetic rule without domains.
@@ -1097,6 +1108,25 @@ mod tests {
         ] {
             assert_eq!(classify_adblock_line(l, false), Line::Skipped, "{l}");
         }
+    }
+
+    #[test]
+    fn end_of_line_comments() {
+        for (with, without) in [
+            ("||x.example^$badfilter  # note", "||x.example^$badfilter"),
+            ("||x.example^$important # note", "||x.example^$important"),
+            ("||x.example^\t# note # more", "||x.example^"),
+            ("@@||x.example^ #note", "@@||x.example^"),
+            ("||ads*.example^ # note", "||ads*.example^"),
+        ] {
+            assert_eq!(
+                classify_adblock_line(with, false),
+                classify_adblock_line(without, false),
+                "{with}"
+            );
+        }
+        // A `#` without whitespace before it stays rule text.
+        assert_eq!(rule("||x.example^#y").key, "||x.example^#y");
     }
 
     #[test]

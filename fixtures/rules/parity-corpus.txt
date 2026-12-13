@@ -616,3 +616,12 @@ e prefixxn--9ca.com none
 r ||xn--999999999999.com^
 e xn--999999999999.com none
 e child.xn--999999999999.com none
+
+= a network rule may end with a comment (picket)
+r ||comment.example^
+r ||comment.example^$badfilter  # note
+r ||ads.comment.test^ # note
+r @@||ok.ads.comment.test^	# note
+e comment.example none
+e ads.comment.test block
+e ok.ads.comment.test exception
