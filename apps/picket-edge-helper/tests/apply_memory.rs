@@ -110,6 +110,7 @@ fn bounded_apply_decode_and_semantic_parity() {
             port: 5335,
             addr: None,
             ipv6: true,
+            ipv6_listener: None,
         }],
     };
     for mode in [FwMode::Enforce, FwMode::Monitor, FwMode::Off] {

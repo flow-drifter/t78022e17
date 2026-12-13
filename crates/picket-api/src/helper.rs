@@ -136,6 +136,33 @@ pub struct RedirectCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub addr: Option<IpAddr>,
     pub ipv6: bool,
+    /// With `ipv6`: the listener IPv6's redirect must target when it isn't `port` and `addr`
+    /// (separate `dns` listeners per family).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6_listener: Option<ListenerTarget>,
+}
+
+/// A `dns` listener a redirect must target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenerTarget {
+    pub port: u16,
+    /// Its address when it binds a specific one; `None` for a wildcard bind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addr: Option<IpAddr>,
+}
+
+impl RedirectCheck {
+    /// The listener the redirect of IPv4 (`v6` false) or IPv6 must target.
+    pub fn listener(&self, v6: bool) -> ListenerTarget {
+        match self.ipv6_listener {
+            Some(l) if v6 => l,
+            _ => ListenerTarget {
+                port: self.port,
+                addr: self.addr,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +357,10 @@ pub struct DnsCoverage {
     /// `redirect`: every query is proven to reach the listener; `reject`: every IPv6 query is
     /// proven to meet Picket's reject; `missing`: neither (a family whose read failed included).
     pub coverage: String,
+    /// With `redirect`: the listener the redirect was proven to reach, so a proof of an earlier
+    /// check is never taken for the current one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listener: Option<ListenerTarget>,
     /// Why coverage can't be checked at all (a table or the gateway's addresses can't be read),
     /// when that is why it is `missing`.
     #[serde(skip_serializing_if = "Option::is_none")]

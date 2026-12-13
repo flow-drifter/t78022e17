@@ -151,6 +151,7 @@ struct Redirect {
     port: u16,
     addr: Option<IpAddr>,
     ipv6: bool,
+    ipv6_listener: Option<picket_api::helper::ListenerTarget>,
 }
 
 #[derive(Default, Deserialize)]
@@ -186,6 +187,7 @@ impl Apply {
                     port: r.port,
                     addr: r.addr,
                     ipv6: r.ipv6,
+                    ipv6_listener: r.ipv6_listener,
                 })
                 .collect(),
             ..ApplyRequest::default()

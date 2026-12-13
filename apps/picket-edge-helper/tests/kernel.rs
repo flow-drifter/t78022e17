@@ -343,6 +343,7 @@ fn kernel_inner() {
         port: 5335,
         addr: None,
         ipv6: false,
+        ipv6_listener: None,
     }];
     let r = e.apply(&with_dns6).unwrap();
     assert!(r.rules_ok, "{r:?}");

@@ -804,12 +804,13 @@ impl<B: Backend> Engine<B> {
         let mut out: BTreeMap<Family, BTreeMap<String, bool>> = BTreeMap::new();
         for (f, t) in tables {
             for r in checks.iter().filter(|r| *f == Family::V4 || r.ipv6) {
+                let l = r.listener(*f == Family::V6);
                 out.entry(*f).or_default().extend(redirect_coverage(
                     t,
                     *f,
                     &r.interfaces,
-                    r.port,
-                    r.addr,
+                    l.port,
+                    l.addr,
                     addrs,
                 ));
             }
@@ -927,6 +928,7 @@ impl<B: Backend> Engine<B> {
                         interface: iface.clone(),
                         family: f.label().into(),
                         coverage: coverage.into(),
+                        listener: (coverage == "redirect").then(|| r.listener(f == Family::V6)),
                         reason,
                     });
                 }
