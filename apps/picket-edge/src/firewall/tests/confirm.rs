@@ -856,8 +856,6 @@ fn matrix_cfg() -> EdgeConfig {
                 {"name": "br1", "mode": "monitor"},
                 {"name": "br2", "mode": "off"},
             ],
-            "exempt_sources": ["192.168.1.200/32"],
-            "always_reachable": ["203.0.113.0/24"],
             "ack_wait_ms": 30,
         },
     }))
@@ -896,13 +894,6 @@ async fn only_answers_on_a_path_the_rules_decide_must_be_confirmed() {
         ("an unknown interface", "10.9.9.9", "8.8.0.5", refused),
         ("a link-local client", "169.254.7.7", "8.8.0.6", refused),
         ("a link-local IPv6 client", "fe80::7", "2001:db8::6", refused),
-        ("an exempt client", "192.168.1.200", "8.8.0.7", None),
-        (
-            "a always_reachable destination",
-            "192.168.1.10",
-            "203.0.113.9",
-            None,
-        ),
         ("a local destination", "192.168.1.10", "192.168.50.9", None),
         (
             "a local destination, unknown interface",
@@ -934,7 +925,6 @@ async fn only_answers_on_a_path_the_rules_decide_must_be_confirmed() {
         &["192.168.1.10".parse().unwrap()],
         "192.168.50.9".parse().unwrap()
     ));
-    assert!(!c.ip_blocked(&["192.168.1.10".parse().unwrap()], "203.0.113.9".parse().unwrap()));
     // A dual-stack device: its addresses in the destination's family decide, and one with none
     // there has nothing to lift (#134 item 84).
     let (v4c, v6c): (IpAddr, IpAddr) = ("192.168.1.10".parse().unwrap(), "fe80::10".parse().unwrap());
@@ -1091,10 +1081,17 @@ async fn refresh_failure_preserves_known_firewall_classification_and_recovers() 
 // was recreated.
 
 /// A confirming answer waits only for entries the client depends on: an address the rules let
-/// it reach anyway (`always_reachable` here) is extended as for any other answer.
+/// it reach anyway (one of UniFi's local networks here) is extended as for any other answer.
 #[tokio::test]
 async fn a_confirming_answer_doesnt_wait_for_an_entry_the_client_doesnt_depend_on() {
     let f = fake(Duration::ZERO);
+    f.st().local_dst = vec![LocalDst {
+        interface: "br0".into(),
+        family: "ipv4".into(),
+        set: "UBIOS_ALL_NETv4_br0".into(),
+        nets: vec!["203.0.113.0/24".into()],
+        unavailable: None,
+    }];
     let c = client(&f.path);
     c.interfaces.set(table());
     let mut cfg = matrix_cfg();
@@ -1110,7 +1107,7 @@ async fn a_confirming_answer_doesnt_wait_for_an_entry_the_client_doesnt_depend_o
     f.st().pause_ensure = Some(Arc::clone(&pause));
     let o = ensure(&c, &strict(), "203.0.113.9", 3000)
         .now_or_never()
-        .expect("no wait for an address in always_reachable");
+        .expect("no wait for an address in a local network");
     assert_eq!(got(&o), (0, false, None));
     let k = pkey("192.168.1.10", "8.8.1.1");
     let ans = spawn_ensure(&c, strict(), "8.8.1.1", 3000);

@@ -1865,7 +1865,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
         if br.kind == BlockResponseType::CustomIp && ep.firewall.add_entries {
             // core.md §12: block answers open no firewall entries.
             o.warn(e, id, Some("block_response"), "custom_ip_firewall",
-                "under firewall enforce, clients reach the block-page host only if it is on their own subnet or in the edge's always_reachable".into());
+                "under firewall enforce, clients reach the block-page host only if it is on one of UniFi's local networks or allowed in UniFi".into());
         }
     }
 }

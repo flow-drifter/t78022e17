@@ -737,7 +737,7 @@ async fn ip_allows_go_through_the_firewall_and_the_ptr_probe_sees_them() {
     let h = helperkit::start();
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": true}),
-        json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "always_reachable": ["192.168.1.0/24"], "ack_wait_ms": 1000}),
+        json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 1000}),
         Some(h.path.clone()),
     )
     .await;
@@ -805,14 +805,7 @@ async fn ip_allows_go_through_the_firewall_and_the_ptr_probe_sees_them() {
     let p = e.probe("4.3.2.1.in-addr.arpa", 12).await;
     assert_eq!(p.rcode, 0, "not blocked any more");
     assert!(p.ede().is_empty());
-    // Not blocked: in always_reachable, or the edge itself.
-    let (st, _) = e
-        .ext(
-            "PATCH",
-            Some(json!([{"ip": "192.168.1.5", "expires_at": now() + 600}])),
-        )
-        .await;
-    assert_eq!(st, 409);
+    // Not blocked: the edge itself.
     let (st, _) = e
         .ext(
             "PATCH",

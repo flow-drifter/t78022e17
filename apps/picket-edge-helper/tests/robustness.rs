@@ -246,7 +246,7 @@ fn netlink_replies() {
 fn socket_requests_and_ip_addr_json() {
     let mut rng = Rng(0x5eed_0003);
     let frames: [&[u8]; 4] = [
-        br#"{"type":"apply","id":1,"data":{"interfaces":[{"name":"br0","mode":"enforce"}],"static":["10.0.0.0/8","::/0"],"exempt":["192.0.2.1"],"redirect":{"interfaces":["br0"],"port":5335,"ipv6":false}}}"#,
+        br#"{"type":"apply","id":1,"data":{"interfaces":[{"name":"br0","mode":"enforce"}],"redirect":{"interfaces":["br0"],"port":5335,"ipv6":false}}}"#,
         br#"{"type":"ensure","id":2,"data":{"entries":[{"set":"picket4","src":"192.168.1.10","dst":"1.1.1.1","timeout_s":300},{"set":"picket-g6","dst":"2001:db8::1","timeout_s":0}]}}"#,
         br#"{"type":"dump","id":3,"data":{"set":"picket6","cursor":"1.4096","limit":4096}}"#,
         br#"{"type":"hello","id":4,"data":{"proto_version":1,"events":false}}"#,

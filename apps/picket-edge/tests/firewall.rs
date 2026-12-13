@@ -63,7 +63,7 @@ fn config(up: &FakeUpstream, interfaces: Value) -> Value {
             "firewall": {"add_entries": true, "granularity": "per_device", "grace_s": 120}}},
         "upstreams": {"up1": plain_upstream(up, "udp")},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
-        "firewall": {"interfaces": interfaces, "always_reachable": ["192.168.1.0/24"], "exempt_sources": [], "ack_wait_ms": 1000},
+        "firewall": {"interfaces": interfaces, "ack_wait_ms": 1000},
         "logging": {"spool_after_s": 1},
     })
 }

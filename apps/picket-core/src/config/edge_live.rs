@@ -7,8 +7,7 @@
 //! 3. **The edge's overrides.**
 //!
 //! - **Managed** fields never inherit: identity (`id`, `name`, `key`, `created_at`), the
-//!   `platform` itself, what names this host's own interfaces and networks
-//!   (`firewall.interfaces`, `firewall.always_reachable`, `firewall.exempt_sources`, and
+//!   `platform` itself, what names this host's own interfaces (`firewall.interfaces`, and
 //!   `unifi`, whose redirect names interfaces), and `logging.retention_h`, which follows core's
 //!   `retention.query_logs` whatever is stored.
 //! - Everything else inherits key by key: `auto_update`, the memory budgets, `cache`, `limits`,
@@ -29,12 +28,7 @@ use picket_api::edge_config::Platform;
 pub const MANAGED: &[&str] = &["id", "name", "key", "platform", "created_at", "unifi"];
 
 /// The edge's own fields inside its settings' objects.
-pub const MANAGED_PATHS: &[&str] = &[
-    "firewall.interfaces",
-    "firewall.always_reachable",
-    "firewall.exempt_sources",
-    "logging.retention_h",
-];
+pub const MANAGED_PATHS: &[&str] = &["firewall.interfaces", "logging.retention_h"];
 
 fn all_managed() -> impl Iterator<Item = &'static str> {
     MANAGED.iter().chain(MANAGED_PATHS).copied()
@@ -230,7 +224,7 @@ mod tests {
 
     fn body(platform: &str, settings: Value) -> Value {
         let mut b = json!({"id": "e1", "name": "e1", "key": "SHA256:x", "platform": platform,
-            "firewall": {"interfaces": [{"name": "br0"}], "exempt_sources": [{"network": "private"}]}});
+            "firewall": {"interfaces": [{"name": "br0"}]}});
         b = layers::overlay(&b, &settings);
         b
     }
@@ -276,7 +270,6 @@ mod tests {
         assert!(stored.get("logging").is_none(), "{stored}");
         let (e, r) = resolve(&managed, &stored).unwrap();
         assert_eq!(e.settings.firewall.interfaces.len(), 1);
-        assert_eq!(e.settings.firewall.exempt_sources.len(), 1);
         assert_eq!(e.settings.firewall.ack_wait_ms, 50);
         assert_eq!(e.settings.logging.retention_h, 12);
         assert!(!r.provenance.contains_key("firewall.interfaces"));

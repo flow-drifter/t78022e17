@@ -367,7 +367,7 @@ async fn ensure_never_waits_behind_a_held_restore() {
     let apply_id = control
         .send(
             "apply",
-            json!({"interfaces": [{"name": "br0", "mode": "enforce"}], "static": [], "exempt": []}),
+            json!({"interfaces": [{"name": "br0", "mode": "enforce"}]}),
         )
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;

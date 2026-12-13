@@ -614,11 +614,8 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
 
     let s = &edge.settings;
     cfg.cache = s.cache;
-    // The firewall's networks as their address ranges (decision record 0220).
     cfg.firewall = picket_api::edge_config::FirewallConfig {
         interfaces: s.firewall.interfaces.clone(),
-        always_reachable: crate::config::networks::expand_addresses(model, &s.firewall.always_reachable),
-        exempt_sources: crate::config::networks::expand_addresses(model, &s.firewall.exempt_sources),
         ack_wait_ms: s.firewall.ack_wait_ms,
     };
     cfg.unifi = s.unifi.clone();

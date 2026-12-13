@@ -936,8 +936,6 @@ pub struct FwInterface {
 #[serde(default)]
 pub struct FirewallConfig {
     pub interfaces: Vec<FwInterface>,
-    pub always_reachable: Vec<String>,
-    pub exempt_sources: Vec<String>,
     pub ack_wait_ms: u32,
 }
 
@@ -945,8 +943,6 @@ impl Default for FirewallConfig {
     fn default() -> Self {
         Self {
             interfaces: vec![],
-            always_reachable: vec![],
-            exempt_sources: vec![],
             ack_wait_ms: 20,
         }
     }

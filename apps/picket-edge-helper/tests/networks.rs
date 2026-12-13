@@ -258,7 +258,7 @@ impl Eval<'_> {
 /// set (a DNS answer seen for them).
 fn verdict(g: &Env, x: &Fam, granted: &[&str], iface: &str, src: &str, dst: &str, dport: u16) -> Verdict {
     let t = Table::parse(&g.b.table(x.f, TableName::Filter).render("filter", false)).unwrap();
-    let (_, _, _, global) = x.f.sets();
+    let (_, global) = x.f.sets();
     let mut sets: HashMap<String, Vec<IpNet>> = HashMap::new();
     sets.insert(x.set.into(), vec![x.br0_net.parse().unwrap()]);
     sets.insert(

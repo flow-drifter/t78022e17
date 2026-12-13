@@ -1065,7 +1065,6 @@ fn core_accepts_exactly_what_an_edge_runs() {
         let mut m = Model::default();
         // Networks of 256 entries each, as many as the longest list an edge takes needs.
         let per = picket_core::config::networks::MAX_ENTRIES;
-        assert_eq!(lim::PROFILE_SOURCES, lim::FIREWALL_NETS);
         let nets: Vec<Value> = (0..lim::PROFILE_SOURCES / per)
             .map(|n| {
                 let id = format!("n{n:02}");
@@ -1091,7 +1090,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
                 "limits": {"client_qps": lim::CLIENT_QPS.end(), "client_inflight": lim::CLIENT_INFLIGHT.end()},
                 "logging": {"spool_after_s": lim::LOG_SPOOL_AFTER_S.end(), "spool_max_mib": lim::LOG_SPOOL_MIB.end(),
                     "batch_max": lim::LOG_BATCH_MAX.end()},
-                "firewall": {"interfaces": fw, "always_reachable": nets, "exempt_sources": nets}}))
+                "firewall": {"interfaces": fw}}))
             .unwrap(),
         );
         for i in 0..lim::LISTENERS {
@@ -1208,7 +1207,7 @@ fn core_accepts_exactly_what_an_edge_runs() {
     };
 
     type Change = fn(&mut Model);
-    let past: [(&str, Option<&str>, &str, Change); 28] = [
+    let past: [(&str, Option<&str>, &str, Change); 26] = [
         ("edge", None, "too_many_listeners", |m| {
             let mut l = m.listeners["l01"].clone();
             l.id = "l99".into();
@@ -1248,18 +1247,6 @@ fn core_accepts_exactly_what_an_edge_runs() {
             let p = m.profiles.get_mut("p").unwrap();
             p.admitted_sources
                 .push(picket_core::config::model::SourceRef::Network(n));
-        }),
-        ("edge", Some("firewall.always_reachable"), "too_many", |m| {
-            let n = one_more(m);
-            let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
-            fw.always_reachable
-                .push(picket_core::config::model::NetworkRef::new(n));
-        }),
-        ("edge", Some("firewall.exempt_sources"), "too_many", |m| {
-            let n = one_more(m);
-            let fw = &mut m.edges.get_mut("e1").unwrap().settings.firewall;
-            fw.exempt_sources
-                .push(picket_core::config::model::NetworkRef::new(n));
         }),
         ("profile", Some("ttl"), "range", |m| {
             m.profiles.get_mut("p").unwrap().edge.ttl.max += 1
@@ -1689,7 +1676,8 @@ fn profile_warnings() {
         "{:?}",
         out.warnings
     );
-    // core.md §12: custom_ip under firewall entries reaches the block page only via always_reachable.
+    // Block answers open no firewall entries, so a custom_ip block page under enforcement needs a
+    // local network or a UniFi exception.
     let out = c
         .create(
             EntityKind::Profile,

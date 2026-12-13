@@ -282,28 +282,6 @@ async fn an_edge_gets_networks_and_clients_expanded() {
     )
     .await;
 
-    let mut def = c.state.config.model().await.unwrap().edges[&edge.id].clone();
-    def.settings.firewall.interfaces =
-        vec![serde_json::from_value(json!({"name": "br0", "mode": "enforce"})).unwrap()];
-    def.settings.firewall.always_reachable = vec![picket_core::config::model::NetworkRef::new("nas")];
-    def.settings.firewall.exempt_sources = vec![
-        picket_core::config::model::NetworkRef::new("iot"),
-        picket_core::config::model::NetworkRef::new("this-machine"),
-    ];
-    let (st, out) = send(
-        &c,
-        Method::PUT,
-        &format!("/edges/{}", edge.id),
-        serde_json::to_value(&def).unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
-    let (_, issues) = get(&c, "/config/issues").await;
-    assert!(
-        issues.to_string().contains("macs_ignored"),
-        "the IoT network's MAC doesn't apply to the firewall: {issues}"
-    );
-
     let cfg = served(&c, &edge).await;
     assert_eq!(
         cfg["profiles"]["kids"]["admitted_sources"],
@@ -322,16 +300,6 @@ async fn an_edge_gets_networks_and_clients_expanded() {
         json!(["0.0.0.0/0", "::/0"]),
         "everyone, as before"
     );
-    assert_eq!(
-        cfg["firewall"]["always_reachable"],
-        json!(["192.168.1.5", "192.168.1.0/24"]),
-        "{cfg}"
-    );
-    assert_eq!(
-        cfg["firewall"]["exempt_sources"],
-        json!(["192.168.40.0/24", "127.0.0.0/8", "::1/128"]),
-        "address ranges only: {cfg}"
-    );
 
     // An edit to a network is an edit to every edge config that expands it.
     put_entity(
@@ -343,11 +311,6 @@ async fn an_edge_gets_networks_and_clients_expanded() {
     .await;
     let cfg = served(&c, &edge).await;
     assert_eq!(
-        cfg["firewall"]["always_reachable"],
-        json!(["192.168.1.6"]),
-        "{cfg}"
-    );
-    assert_eq!(
         cfg["profiles"]["kids"]["admitted_sources"]
             .as_array()
             .unwrap()
@@ -356,14 +319,14 @@ async fn an_edge_gets_networks_and_clients_expanded() {
         "192.168.1.6",
         "{cfg}"
     );
-    // A network an edge's firewall names can't be deleted.
+    // A network a profile names can't be deleted.
     let (st, out) = delete(&c, "/networks/iot").await;
     assert_eq!(st, StatusCode::CONFLICT, "{out}");
     assert!(
         out["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("firewall.exempt_sources"),
+            .contains("admitted_sources"),
         "{out}"
     );
     c.stop.cancel();

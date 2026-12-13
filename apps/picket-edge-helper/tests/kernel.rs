@@ -186,8 +186,6 @@ fn kernel_inner() {
                 mode: FwMode::Monitor,
             },
         ],
-        always_reachable: vec!["10.0.0.0/8".into(), "0.0.0.0/0".into(), "fd00::/8".into()],
-        exempt: vec!["192.168.1.50".into()],
         redirect: None,
     };
     let r = e.apply(&req_lo_eth9).unwrap();
@@ -230,15 +228,6 @@ fn kernel_inner() {
         strip(&b.save(Family::V4, TableName::Filter).unwrap()),
         strip(&before)
     );
-
-    // Static set: /0 stored as its halves.
-    let mut s4 = Vec::new();
-    b.ipset_list(sets::STATIC4, &mut |m| {
-        s4.push(format!("{}/{}", m.elem.ip, m.elem.cidr.unwrap()))
-    })
-    .unwrap();
-    s4.sort();
-    assert_eq!(s4, vec!["0.0.0.0/1", "10.0.0.0/8", "128.0.0.0/1"]);
 
     // ensure / list / delete over netlink, adds acting as -exist.
     let pair = Elem::host_pair(ip("192.168.1.10"), ip("93.184.216.34"));
@@ -420,8 +409,6 @@ fn unifi_table(f: Family, fixture: &str) -> String {
             .replace("UBIOS_local_zoned_subnets", "UBIOS6_local_zoned_subnets")
             .replace("UBIOS_GRP_", "UBIOS6_GRP_")
             .replace("icmp-port-unreachable", "icmp6-port-unreachable")
-            .replace("picket-exempt4", "picket-exempt6")
-            .replace("picket-static4", "picket-static6")
             .replace("picket4 ", "picket6 ")
             .replace("picket-g4", "picket-g6");
     }
@@ -504,8 +491,6 @@ fn unifi_layouts() {
                 mode: FwMode::Monitor,
             },
         ],
-        always_reachable: vec![],
-        exempt: vec![],
         redirect: None,
     };
     let r = e.apply(&lan).unwrap();

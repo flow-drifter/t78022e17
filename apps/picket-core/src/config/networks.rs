@@ -1,31 +1,28 @@
 //! Networks (decision record 0220, "Networks"): named sets of address ranges and MAC addresses
-//! that a profile's admitted sources and an edge's firewall lists refer to, instead of typing
-//! addresses where they are used.
+//! that a profile's admitted sources refer to, instead of typing addresses where they are used.
 //!
 //! - **Built-in networks** come from code ([`builtins`]): `everyone`, `private` (what
 //!   [`crate::net`] counts as LAN or link-local, and carrier-grade NAT's shared space) and
 //!   `this-machine` (loopback). They are listed with the admin's networks but never stored, and
 //!   can't be edited or deleted. Their ids are reserved.
 //! - **References stay references** in the model. Core expands them where they are used, with
-//!   the pure functions here: an edge's config gets a profile's admitted sources and its firewall
-//!   lists as the strings it always read (ranges, MACs and client names). An edit to a network
+//!   the pure functions here: an edge's config gets a profile's admitted sources as the strings
+//!   it always read (ranges, MACs and client names). An edit to a network
 //!   is therefore an edit to everything that names it: the edges' configs change.
 //! - **What applies where.** A profile's admitted sources take a network's ranges and MAC
 //!   addresses, and client entries (their names, which the edge reads as the entry's MACs and
-//!   ranges). The edge's firewall sees addresses only: it takes a network's
-//!   ranges, and a warning names a network whose MAC addresses it leaves out. The firewall's
-//!   lists take no client entries: the edge reads only ranges there.
+//!   ranges).
 //! - **Limits.** An expansion stays within what its consumer takes
-//!   ([`edge_limits::PROFILE_SOURCES`], [`edge_limits::FIREWALL_NETS`]). One
-//!   past it is refused against the consumer, naming the networks it expands.
+//!   ([`edge_limits::PROFILE_SOURCES`]). One past it is refused against the consumer, naming
+//!   the networks it expands.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use ipnet::IpNet;
 use picket_api::edge_limits;
 
-use super::model::{Model, NetworkDef, NetworkRef, ProfileDef, SourceRef};
+use super::model::{Model, NetworkDef, ProfileDef, SourceRef};
 use super::validate::{Issue, MAX_LIST, Severity, is_display_name, is_slug};
 
 /// Every address, IPv4 and IPv6.
@@ -146,37 +143,6 @@ pub fn admitted_sources(m: &Model, p: &ProfileDef) -> Vec<String> {
     expand_sources(m, &p.admitted_sources)
 }
 
-/// A list of networks for a consumer that sees addresses only (the edge's firewall): the
-/// networks' address ranges, in order, each once. MAC addresses are left out.
-pub fn expand_addresses(m: &Model, refs: &[NetworkRef]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for r in refs {
-        for e in get(m, &r.network)
-            .map(|n| n.entries.as_slice())
-            .unwrap_or_default()
-        {
-            if matches!(parse_entry(e), Some(Entry::Net(_))) {
-                push_once(&mut out, &mut seen, e);
-            }
-        }
-    }
-    out
-}
-
-/// [`expand_addresses`], parsed.
-pub fn address_nets(m: &Model, refs: &[NetworkRef]) -> Vec<IpNet> {
-    let mut out: Vec<IpNet> = Vec::new();
-    for e in expand_addresses(m, refs) {
-        if let Some(n) = crate::net::parse_net(&e)
-            && !out.contains(&n)
-        {
-            out.push(n);
-        }
-    }
-    out
-}
-
 /// Why a network can't be deleted: it is built in (`403`), or something still names it (`409`,
 /// naming what does, as "Used by" lists it).
 pub fn refuse_delete(m: &Model, id: &str) -> crate::error::CoreResult<()> {
@@ -231,9 +197,6 @@ impl Out {
     fn err(&mut self, entity: &str, id: &str, field: Option<&str>, code: &str, message: String) {
         self.push(Severity::Error, entity, id, field, code, message);
     }
-    fn warn(&mut self, entity: &str, id: &str, field: Option<&str>, code: &str, message: String) {
-        self.push(Severity::Warning, entity, id, field, code, message);
-    }
 }
 
 /// Where a list of references sits, for its issues: a field of an entity, or a setting (whose
@@ -279,29 +242,6 @@ pub fn issues(m: &Model) -> Vec<Issue> {
                     )
                 ),
             );
-        }
-    }
-    for (id, e) in &m.edges {
-        let fw = &e.settings.firewall;
-        for (field, list, what) in [
-            (
-                "firewall.always_reachable",
-                &fw.always_reachable,
-                "the firewall's always-reachable destinations",
-            ),
-            (
-                "firewall.exempt_sources",
-                &fw.exempt_sources,
-                "the devices the firewall doesn't check",
-            ),
-        ] {
-            let at = At {
-                entity: "edge",
-                id,
-                field: Some(field),
-                what,
-            };
-            address_list(m, &mut o, &at, list, edge_limits::FIREWALL_NETS);
         }
     }
     o.0
@@ -436,63 +376,6 @@ fn unknown_network(m: &Model, o: &mut Out, at: &At<'_>, id: &str) {
     }
 }
 
-/// A list of networks for a consumer that sees addresses only: bounded, each once, each naming
-/// a network, its ranges within `max`; a network's MAC addresses don't apply (a warning).
-fn address_list(m: &Model, o: &mut Out, at: &At<'_>, refs: &[NetworkRef], max: usize) {
-    if refs.len() > MAX_LIST {
-        o.err(
-            at.entity,
-            at.id,
-            at.field,
-            "too_many",
-            format!("{} names more than {MAX_LIST} networks", at.what),
-        );
-    }
-    let mut seen = BTreeSet::new();
-    for r in refs {
-        if !seen.insert(&r.network) {
-            o.err(
-                at.entity,
-                at.id,
-                at.field,
-                "duplicate",
-                format!("{} names network {:?} twice", at.what, r.network),
-            );
-        }
-        unknown_network(m, o, at, &r.network);
-        if let Some(n) = get(m, &r.network)
-            && n.entries
-                .iter()
-                .any(|e| matches!(parse_entry(e), Some(Entry::Mac(_))))
-        {
-            o.warn(
-                at.entity,
-                at.id,
-                at.field,
-                "macs_ignored",
-                format!(
-                    "network {:?} holds MAC addresses, which don't apply to {}: only its address ranges do",
-                    n.name, at.what
-                ),
-            );
-        }
-    }
-    let n = expand_addresses(m, refs).len();
-    if n > max {
-        o.err(
-            at.entity,
-            at.id,
-            at.field,
-            "too_many",
-            format!(
-                "{} expands to {n} address ranges, more than the {max} it takes ({})",
-                at.what,
-                sizes(m, refs.iter().map(|r| r.network.as_str()))
-            ),
-        );
-    }
-}
-
 /// `"Home LAN": 200, "Guest Wi-Fi": 100` for the networks named.
 fn sizes<'a>(m: &Model, ids: impl Iterator<Item = &'a str>) -> String {
     ids.filter_map(|id| get(m, id))
@@ -576,9 +459,6 @@ mod tests {
             expand_sources(&m, &refs),
             vec!["192.168.1.0/24", "aa:bb:cc:dd:ee:ff", "tablet", "192.168.1.5"]
         );
-        let refs = vec![NetworkRef::new("home"), NetworkRef::new("nas")];
-        assert_eq!(expand_addresses(&m, &refs), vec!["192.168.1.0/24", "192.168.1.5"]);
-        assert_eq!(address_nets(&m, &[NetworkRef::everyone()]).len(), 2);
     }
 
     #[test]
