@@ -209,7 +209,7 @@ pub fn approve(
     Ok(())
 }
 
-/// Whether `p` asks nothing (every field off).
+/// Whether interception and destination access are both off.
 pub fn is_off(p: &NetworkPolicy) -> bool {
     // The IPv6 choice is inactive when there is no DNS redirect.
     p.redirect == RedirectMode::Off && p.destination == picket_api::edge_config::FwMode::Off
@@ -1278,7 +1278,12 @@ mod tests {
     /// confirmed again.
     #[test]
     fn a_policy_applies_only_as_confirmed_under_the_controller_in_force() {
-        let m = model();
+        let mut m = model();
+        // An inactive IPv6 choice needs no approval. A destination-only policy does.
+        let third = &mut m.edges.get_mut("a").unwrap().settings.unifi.networks[2];
+        assert!(is_off(third));
+        third.destination = picket_api::edge_config::FwMode::Monitor;
+        assert!(!is_off(third));
         let mut i = inputs(Some(controller("d")));
         let k = nat_key("a", "s1", "n1", Family::Ipv4);
         i.nat_rules.push(RuleRow {
