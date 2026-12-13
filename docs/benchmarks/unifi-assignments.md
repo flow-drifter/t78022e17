@@ -371,3 +371,10 @@ did not gain verified coverage during the partial update.
 Replacing the controller suspended the network policy and its DNS profile
 binding. No rule was written until confirmation under the new controller.
 A policy for a network absent from the new read could still be turned off.
+
+A same-port test started with separate IPv4 and IPv6 listeners. It changed
+the IPv4 listener from a specific gateway address to an interface-restricted
+wildcard and back. After each change the kernel showed the requested TCP
+bind and all eight redirected probes passed across both address families.
+The test checked each completed change and did not measure the interval
+between closing and reopening the overlapping sockets.
