@@ -137,20 +137,38 @@ async fn setup(controller: Value) -> (common::Core, FakeEdge, FakeEdge) {
     (c, e1, e2)
 }
 
+/// The stored heartbeat event follows the status transaction. Wait for the matching
+/// edge before asserting that the report did not change its manifest.
+async fn stored_heartbeat(c: &common::Core, edge: &FakeEdge, ws: &mut common::edge::Ws, message: Value) {
+    let mut events = c.state.events.subscribe();
+    send(ws, message).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.kind == "edge_status" && ev.data["event"] == "heartbeat" && ev.data["edge"] == edge.id {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the heartbeat was processed");
+    common::wait::settled(c).await;
+}
+
 /// The lease in `edge`'s manifest, once it names one other than `not`.
 async fn lease(edge: &FakeEdge, not: Option<&str>) -> Value {
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut retry = common::wait::Retry::new(
+        Duration::from_secs(60),
+        Duration::from_millis(10),
+        Duration::from_millis(100),
+    );
     loop {
         let (_, _, m) = edge.manifest(None).await;
         let id = m["assignment"]["id"].as_str();
         if id.is_some() && id != not {
             return m["assignment"].clone();
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no new lease in the manifest: {m}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(retry.again().await, "no new lease in the manifest: {m}");
     }
 }
 
@@ -524,7 +542,11 @@ async fn lease_now(edge: &FakeEdge) -> Value {
 
 /// The lease in `edge`'s manifest and its assignment, once that assignment satisfies `f`.
 async fn assigned(edge: &FakeEdge, f: impl Fn(&Value) -> bool) -> (Value, Value) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut retry = common::wait::Retry::new(
+        Duration::from_secs(60),
+        Duration::from_millis(10),
+        Duration::from_millis(100),
+    );
     loop {
         let l = lease_now(edge).await;
         if let Some(id) = l["id"].as_str() {
@@ -533,21 +555,16 @@ async fn assigned(edge: &FakeEdge, f: impl Fn(&Value) -> bool) -> (Value, Value)
                 return (l, a);
             }
         }
-        assert!(std::time::Instant::now() < deadline, "no such assignment: {l}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(retry.again().await, "no such assignment: {l}");
     }
 }
 
 /// Waits until `edge`'s manifest names no lease.
 async fn no_lease(edge: &FakeEdge) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while !lease_now(edge).await.is_null() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the lease stays in the manifest"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until("the lease to leave the manifest", || async {
+        lease_now(edge).await.is_null()
+    })
+    .await;
 }
 
 /// Acceptance (#729): removing the controller and putting another console in its place, with
@@ -598,8 +615,11 @@ async fn a_replaced_controller_inherits_nothing() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let new = generation(&c).await;
     assert_ne!(new, old);
-    // Nothing is issued before the new console is read.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Check after the new console configuration has reached the designated edge.
+    until("the new controller generation", || async {
+        e1.config(None).await.2["unifi"]["controller"]["generation"] == new
+    })
+    .await;
     assert!(lease_now(&e1).await.is_null());
     let (_, status) = get(&c, "/unifi/status").await;
     assert_eq!(status["sites"][0]["freshness"], "missing", "{status}");
@@ -847,8 +867,7 @@ async fn an_assignment_conflict_on_any_edge_asks_for_one_refresh() {
     let (mut ws1, _) = e1.session(hello("b1")).await;
     let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
     hb["conditions"] = conflict(MAC2);
-    send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    stored_heartbeat(&c, &e1, &mut ws1, json!({"type": "heartbeat", "data": hb})).await;
     assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
     assert!(e2.manifest(None).await.2["requests"]["controller_refresh"].is_null());
 }
