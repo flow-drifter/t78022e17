@@ -1808,10 +1808,22 @@ async fn the_gateways_own_answers_are_its_only_grants() {
     assert_eq!(
         h.shared.gateway.status().state,
         "rolled_back",
-        "held until the setting changes"
+        "held until Monitor verifies placement"
     );
 
-    // The setting changes: armed again.
+    // Confirm the gateway path in Monitor before re-arming Enforce.
+    cfg["unifi"]["gateway"] = json!({"mode": "monitor", "management": ["192.0.2.99:22"]});
+    let (_, _, m) = env.publish(&assignment(), 3600, cfg.clone(), None);
+    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await);
+    assert!(
+        wait_until(long, || edge
+            .gateway
+            .status()
+            .is_some_and(|s| s.state == "monitoring"))
+        .await,
+        "{:#?}",
+        edge.gateway.status()
+    );
     cfg["unifi"]["gateway"] = json!({"mode": "enforce", "management": ["192.0.2.99:22"]});
     let (_, _, m) = env.publish(&assignment(), 3600, cfg, None);
     assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await);

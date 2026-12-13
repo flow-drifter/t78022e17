@@ -268,9 +268,26 @@ fn enforce_needs_management_before_and_rolls_back_when_it_goes() {
         state::ROLLED_BACK
     );
     assert!(no_picket(&b, Family::V4));
-    // A changed setting arms it again.
+    // Changes to the derived settings cannot re-arm Enforce.
     let mut changed = r.clone();
     changed.management.push("192.0.2.11:443".parse().unwrap());
+    assert_eq!(
+        restarted.pass(&b, &net, Some(&changed), false).state,
+        state::ROLLED_BACK
+    );
+    let monitor = req(GatewayMode::Monitor);
+    assert_eq!(
+        restarted.pass(&b, &net, Some(&monitor), true).state,
+        state::UNAVAILABLE
+    );
+    assert_eq!(
+        restarted.pass(&b, &net, Some(&changed), false).state,
+        state::ROLLED_BACK
+    );
+    assert_eq!(
+        restarted.pass(&b, &net, Some(&monitor), false).state,
+        state::MONITORING
+    );
     assert_eq!(
         restarted.pass(&b, &net, Some(&changed), false).state,
         state::ENFORCING
@@ -284,7 +301,7 @@ fn enforce_needs_management_before_and_rolls_back_when_it_goes() {
 
 /// A helper restarted after a rollback, with management back, keeps the rollback through the
 /// passes before the edge's first request and through that request when it repeats the
-/// rolled-back setting; an explicit off from the edge is a changed setting and ends it.
+/// rolled-back setting. A temporary Off cannot re-arm Enforce either.
 #[test]
 fn a_rollback_survives_a_restart_before_the_edges_first_request() {
     let b = backend();
@@ -318,10 +335,14 @@ fn a_rollback_survives_a_restart_before_the_edges_first_request() {
         );
     }
     assert!(Family::BOTH.into_iter().all(|f| no_picket(&b, f)));
-    // An explicit off is a changed setting: the rollback ends.
+    // Off still removes all rules, but is no substitute for a verified Monitor pass.
     let off = GatewayRequest::default();
     assert_eq!(restarted.pass(&b, &net, Some(&off), false).state, state::OFF);
-    assert!(!b.st().files.contains_key(LATCH_FILE));
+    assert!(b.st().files.contains_key(LATCH_FILE));
+    assert_eq!(
+        restarted.pass(&b, &net, Some(&r), false).state,
+        state::ROLLED_BACK
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@
 //!
 //! Enforce is placed only with management reachable before, and stays only while the
 //! [`watchdog`] keeps reaching it: losing it takes Picket's rules out (a rollback), and they stay
-//! out, across helper restarts (`gateway.json`), until the setting changes. `disable` takes
+//! out, across helper restarts (`gateway.json`), until Monitor verifies the path. `disable` takes
 //! them out too. Mode off, the helper's emergency switch, an unreadable table, an unknown
 //! uplink or anything [`layout`] can't verify leave nothing of Picket's in the gateway's path.
 
@@ -127,24 +127,11 @@ impl Handle {
     }
 }
 
-/// A rollback that holds until the setting changes.
+/// A rollback that holds until Monitor verifies the path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Latch {
-    pub mode: GatewayMode,
-    pub protect: Vec<picket_api::gateway::Protected>,
-    pub management: Vec<SocketAddr>,
     pub at_ms: i64,
     pub reason: String,
-}
-
-impl Latch {
-    fn of(r: &GatewayRequest) -> (GatewayMode, &[picket_api::gateway::Protected], &[SocketAddr]) {
-        (r.mode, &r.protect, &r.management)
-    }
-
-    fn holds_for(&self, r: &GatewayRequest) -> bool {
-        Self::of(r) == (self.mode, self.protect.as_slice(), self.management.as_slice())
-    }
 }
 
 /// The gateway's state across passes.
@@ -325,14 +312,9 @@ impl Driver {
         disabled: bool,
     ) -> GatewayStatus {
         self.load(b);
-        // Before the edge's first request (a restarted helper) nothing is placed, but a
-        // rollback isn't forgotten: only a request with another setting ends it.
-        if let Some(r) = req
-            && self.latch.as_ref().is_some_and(|l| !l.holds_for(r))
-        {
-            self.latch = None;
-            self.store_latch(b);
-        }
+        // A changed upstream, a temporary Off (for example an oversized request)
+        // or a restart must not re-arm Enforce. Only a verified Monitor pass may do so.
+        let explicit_off = req.is_some_and(|r| r.mode == GatewayMode::Off);
         let req = req.cloned().unwrap_or_default();
         let mut status = GatewayStatus {
             mode: req.mode,
@@ -346,7 +328,9 @@ impl Driver {
                 .push("the helper is disabled (picket-edge-helper disable)".into());
             mode = GatewayMode::Off;
         }
-        if let Some(l) = &self.latch {
+        if let Some(l) = &self.latch
+            && req.mode == GatewayMode::Enforce
+        {
             status.reasons.push(format!("rolled back: {}", l.reason));
             mode = GatewayMode::Off;
         }
@@ -401,9 +385,6 @@ impl Driver {
                     );
                     tracing::warn!("gateway: {reason}: rolling back");
                     self.latch = Some(Latch {
-                        mode: req.mode,
-                        protect: req.protect.clone(),
-                        management: req.management.clone(),
                         at_ms: b.wall_ms(),
                         reason: reason.clone(),
                     });
@@ -421,13 +402,21 @@ impl Driver {
         } else {
             self.armed = false;
         }
+        if self.latch.is_some()
+            && mode == GatewayMode::Monitor
+            && status.families.iter().all(|f| f.state == "verified")
+        {
+            self.latch = None;
+            self.store_latch(b);
+            self.watchdog.reset();
+        }
         status.watchdog = GatewayWatchdog {
             endpoints: req.management.iter().map(ToString::to_string).collect(),
             failures: self.watchdog.failures,
             last_ok_ms: self.watchdog.last_ok_ms,
             rolled_back_ms: self.latch.as_ref().map(|l| l.at_ms),
         };
-        status.state = if self.latch.is_some() {
+        status.state = if self.latch.is_some() && !explicit_off && req.mode != GatewayMode::Monitor {
             state::ROLLED_BACK
         } else {
             match req.mode {

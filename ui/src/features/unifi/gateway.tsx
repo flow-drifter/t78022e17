@@ -24,7 +24,7 @@ function Preflight({ report }: { report?: GatewayStatus | null }) {
   const watch = report.watchdog;
   return <div className="space-y-2 text-small">
     <p>Gateway preflight · <SafeText>{report.state?.replaceAll("_", " ") ?? "Unknown"}</SafeText></p>
-    {report.state === "rolled_back" && <p role="alert">The watchdog removed Picket’s gateway rules. Restore management access and verify the UniFi block before changing this setting.</p>}
+    {report.state === "rolled_back" && <p role="alert">The watchdog removed Picket’s gateway rules. Restore management access, then run Monitor to verify the UniFi block before enabling Enforce again.</p>}
     {!!report.uplinks?.length && <p>Uplinks · <SafeText>{report.uplinks.join(", ")}</SafeText></p>}
     {report.families?.map((f) => <div key={f.family} className="border-l-2 pl-3">
       <p>{f.family === "ipv4" ? "IPv4" : "IPv6"} · <SafeText>{f.state?.replaceAll("_", " ")}</SafeText> · {f.misses ?? 0} misses</p>

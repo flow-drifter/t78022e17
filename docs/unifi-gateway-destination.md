@@ -129,9 +129,10 @@ Core, and each `unifi.gateway.management` entry (`ip:port`). The helper itself
 connects every five seconds while Enforce is in place, by address and
 independently of the edge, DNS and any grant. After three failed checks in a
 row it removes Picket's rules (`rolled_back`). They stay out, across helper
-restarts (`gateway.json` in the helper's state directory), until the edge
-sends a request with another setting; a helper restart before the edge's next
-request doesn't end the rollback.
+restarts (`gateway.json` in the helper's state directory), until Monitor verifies
+both families again. Restore management, select Monitor, check the uplinks
+and protected destinations, then enable Enforce. A change to an upstream
+or a temporary switch to Off cannot re-arm Enforce.
 
 The edge sends the setting's protected destinations and management endpoints
 together with the built-in ones (Core, upstreams, proxies, the controller,
