@@ -128,8 +128,14 @@ Core, and each `unifi.gateway.management` entry (`ip:port`). The helper itself
 connects every five seconds while Enforce is in place, by address and
 independently of the edge, DNS and any grant. After three failed checks in a
 row it removes Picket's rules (`rolled_back`). They stay out, across helper
-restarts (`gateway.json` in the helper's state directory), until the setting
-changes.
+restarts (`gateway.json` in the helper's state directory), until the edge
+sends a request with another setting; a helper restart before the edge's next
+request doesn't end the rollback.
+
+The edge sends the setting's protected destinations and management endpoints
+together with the built-in ones (Core, upstreams, proxies, the controller,
+time). More than 256 destinations or 16 endpoints in all can't be carried
+whole: the edge then asks for Off and reports Enforce `unavailable`.
 
 A rollback only removes what Picket added. It cannot remove a UniFi block, so
 whether the gateway regains management then depends on UniFi's rules alone.
@@ -158,7 +164,9 @@ reports what it can't count in the status only.
   `picket-gw4` and `picket-gw6` stay and expire.
 - Stopping the edge leaves the helper's last request in force, still watched,
   but no new grants arrive. A restarted helper places nothing until the edge
-  sends its request again, within five seconds.
+  sends its request again, within five seconds. A restarted edge sends its
+  setting once even when it is Off, so the helper drops what an earlier run
+  asked.
 - Stopping the helper leaves its rules in the kernel, unwatched. For a planned
   decommission set Off first, check that `state` is `off`, then stop the edge
   and the helper.

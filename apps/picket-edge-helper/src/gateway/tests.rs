@@ -282,6 +282,48 @@ fn enforce_needs_management_before_and_rolls_back_when_it_goes() {
     );
 }
 
+/// A helper restarted after a rollback, with management back, keeps the rollback through the
+/// passes before the edge's first request and through that request when it repeats the
+/// rolled-back setting; an explicit off from the edge is a changed setting and ends it.
+#[test]
+fn a_rollback_survives_a_restart_before_the_edges_first_request() {
+    let b = backend();
+    let net = Net(AtomicBool::new(true));
+    let mut d = Driver::default();
+    let r = req(GatewayMode::Enforce);
+    assert_eq!(d.pass(&b, &net, Some(&r), false).state, state::ENFORCING);
+    net.0.store(false, Ordering::SeqCst);
+    for _ in 0..watchdog::FAIL_AFTER {
+        b.advance(watchdog::EVERY);
+        d.pass(&b, &net, Some(&r), false);
+    }
+    assert_eq!(d.pass(&b, &net, Some(&r), false).state, state::ROLLED_BACK);
+    assert!(b.st().files.contains_key(LATCH_FILE));
+    // Restarted with management back: no request yet.
+    net.0.store(true, Ordering::SeqCst);
+    let mut restarted = Driver::default();
+    for _ in 0..3 {
+        b.advance(PASS_EVERY);
+        let s = restarted.pass(&b, &net, None, false);
+        assert_eq!(s.state, state::ROLLED_BACK, "{s:#?}");
+        assert!(Family::BOTH.into_iter().all(|f| no_picket(&b, f)));
+    }
+    assert!(b.st().files.contains_key(LATCH_FILE), "kept until a request");
+    // The edge's first request repeats the setting: still rolled back, nothing placed.
+    for _ in 0..3 {
+        b.advance(PASS_EVERY);
+        assert_eq!(
+            restarted.pass(&b, &net, Some(&r), false).state,
+            state::ROLLED_BACK
+        );
+    }
+    assert!(Family::BOTH.into_iter().all(|f| no_picket(&b, f)));
+    // An explicit off is a changed setting: the rollback ends.
+    let off = GatewayRequest::default();
+    assert_eq!(restarted.pass(&b, &net, Some(&off), false).state, state::OFF);
+    assert!(!b.st().files.contains_key(LATCH_FILE));
+}
+
 #[test]
 fn the_emergency_switch_and_unreadable_tables_leave_nothing_in_place() {
     let b = backend();
