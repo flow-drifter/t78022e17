@@ -436,10 +436,6 @@ impl Resolved {
     }
 }
 
-fn now_s() -> i64 {
-    jiff::Timestamp::now().as_second()
-}
-
 /// The source of a query from `ip` (arrived on `ingress`) and the profile it gets, `named` in
 /// the DoH path or DoT name. Refusals of conflicting groups or tags raise
 /// `unifi_assignment_conflict`, which [`sweep_conflicts`] clears. Nothing allocated, except
@@ -468,7 +464,10 @@ pub fn resolve(
         tags: Tags::None,
     };
     let site = rt.config.unifi.site.as_deref();
-    let held = match edge.assignment.usable(site, edge.clock.synced(), now_s()) {
+    let held = match edge
+        .assignment
+        .usable(site, edge.clock.synced(), crate::assignment::Now::read())
+    {
         Ok(h) => h,
         Err(why) => {
             let expired = why == refusal::EXPIRED;

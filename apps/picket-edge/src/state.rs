@@ -62,11 +62,11 @@ pub struct State {
     /// [`crate::assignment`]): a start without core applies it until the lease ends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unifi_assignment: Option<picket_api::unifi::AssignmentLease>,
-    /// The latest synchronised time (Unix seconds) a UniFi assignment lease was judged at
-    /// ([`crate::assignment::Assignments::usable`]): no lease grants again at or past its end
-    /// by this, whatever the clock says after a restart.
+    /// The latest synchronised time a UniFi assignment lease was judged at, with the boot clock
+    /// then ([`crate::assignment::Assignments::usable`]): no lease grants again at or past its
+    /// end by this, whatever the clock says after a restart.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unifi_clock_floor: Option<i64>,
+    pub unifi_clock_floor: Option<crate::assignment::ClockFloor>,
     /// Controller writes whose request went out without a result recorded yet (#729,
     /// [`crate::controller`]): found at start, they are reported `interrupted`, never resent.
     #[serde(skip_serializing_if = "Vec::is_empty")]
