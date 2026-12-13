@@ -621,9 +621,10 @@ contents() {
 	# The release binary must serve this UI, not the placeholder (which also answers 200).
 	data="$work/data"
 	core_data=$data
-	web_port=$(free_port)
-	download_port=$(free_port)
-	edge_port=$(free_port)
+	ports=$(free_core_ports) || die "select Core ports"
+	read -r web_port download_port edge_port <<EOF
+$ports
+EOF
 	check "core init on an empty data directory" "$work/root/usr/bin/picket-core" init --data-dir "$data" \
 		--web-port "$web_port" --downloads-port "$download_port" --edge-port "$edge_port"
 	"$work/root/usr/bin/picket-core" run --data-dir "$data" > "$work/core.log" 2>&1 &
@@ -666,8 +667,15 @@ verify_units() {
 	[ "$s" -eq 0 ] && [ ! -s "$work/verify" ]
 }
 
-free_port() {
-	python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+# Keep all three sockets open during selection so Core gets distinct ports.
+free_core_ports() {
+	python3 - <<'PYTHON'
+import socket
+sockets = [socket.socket() for _ in range(3)]
+for sock in sockets:
+    sock.bind(("127.0.0.1", 0))
+print(*(sock.getsockname()[1] for sock in sockets))
+PYTHON
 }
 
 wait_http() { # url, seconds
@@ -1499,10 +1507,12 @@ edge_install_dns() {
 	fi
 	as_root rm -f "$E2_UPSTREAM_LOG"
 	check "a local resolver for e2.picket.example.org on 127.0.0.1:$E2_UPSTREAM_PORT" e2_upstream
-	core_web_port=$(free_port)
-	core_edge_port=$(free_port)
+	ports=$(free_core_ports) || die "select Core ports"
+	read -r core_web_port core_download_port core_edge_port <<EOF
+$ports
+EOF
 	check "local core init for edge DNS check" "$core_bin" init --data-dir "$work/core-data" \
-		--web-port "$core_web_port" --downloads-port "$(free_port)" --edge-port "$core_edge_port"
+		--web-port "$core_web_port" --downloads-port "$core_download_port" --edge-port "$core_edge_port"
 	"$core_bin" run --data-dir "$work/core-data" > "$work/core.log" 2>&1 &
 	edge_core_pid=$!
 	core_data="$work/core-data"
