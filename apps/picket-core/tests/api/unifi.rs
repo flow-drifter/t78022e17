@@ -852,3 +852,60 @@ async fn an_assignment_conflict_on_any_edge_asks_for_one_refresh() {
     assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
     assert!(e2.manifest(None).await.2["requests"]["controller_refresh"].is_null());
 }
+
+/// A selector from a controller can choose local artwork, never a path or a server to fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thumbnails_use_local_content_and_ignore_supplied_urls() {
+    use sha2::{Digest, Sha256};
+    let (c, e, _) = setup(json!({})).await;
+    let dir = c.state.data_dir.join("unifi-icons");
+    std::fs::create_dir(&dir).unwrap();
+    // A one pixel PNG.
+    let png = hex::decode(concat!(
+        "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02",
+        "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082"
+    ))
+    .unwrap();
+    let hash = hex::encode(Sha256::digest(&png));
+    let file = dir.join(format!("{hash}.png"));
+    std::fs::write(&file, &png).unwrap();
+    let generation = generation(&c).await;
+    let manual = "b".repeat(64);
+    let detected = "c".repeat(64);
+    let index = json!({
+        (format!("custom/{generation}/s1/guest.png")): hash,
+        "model/Lab": hash, "fingerprint/7": manual, "fingerprint/9": detected
+    });
+    std::fs::write(dir.join("index.json"), index.to_string()).unwrap();
+    let mut body = read("images", c.state.clock.now(), true, false, "Guest");
+    let site = &mut body["sites"][0];
+    site["clients"][0]["artwork"] = json!({"custom":"guest.png","manual":7,"detected":9});
+    site["clients"][1]["artwork"] = json!({"custom":"https://example.test/guest","manual":7,"detected":9});
+    site["clients"][1]["icon"] = json!("https://example.test/guest");
+    site["devices"][0]["model"] = json!("Lab");
+    assert_eq!(post_read(&c, &e, &body).await.0, StatusCode::OK);
+    let clients = get(&c, "/unifi/clients").await.1;
+    assert_eq!(clients[0]["icon"], hash);
+    assert!(clients[0].get("artwork").is_none());
+    assert_eq!(clients[1]["icon"], manual);
+    assert_eq!(get(&c, "/unifi/devices").await.1[0]["icon"], hash);
+    let path = format!("/unifi/icons/{hash}");
+    let image = || common::client().get(format!("{}/api/ui/v1{path}", c.base("http")));
+    assert_eq!(image().send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    // A browser image request has the session cookie but no custom UI header.
+    let r = image().header("cookie", c.cookie()).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.bytes().await.unwrap(), png);
+    let mut oversized = png.clone();
+    oversized[19] = 130;
+    let digest = hex::encode(Sha256::digest(&oversized));
+    std::fs::write(dir.join(format!("{digest}.png")), oversized).unwrap();
+    assert_eq!(
+        get(&c, &format!("/unifi/icons/{digest}")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    std::fs::write(&file, b"<svg/>").unwrap();
+    assert_eq!(get(&c, &path).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&c, "/unifi/icons/bad").await.0, StatusCode::NOT_FOUND);
+}

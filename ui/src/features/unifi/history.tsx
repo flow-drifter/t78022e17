@@ -2,6 +2,7 @@ import type { DeviceContext } from "@/api/schema";
 import { Facts, Panel } from "@/components/patterns/page";
 import { SafeText } from "@/components/patterns/text";
 import { formatTime } from "@/lib/format";
+import { DeviceIcon } from "./device-icon";
 import { assignmentReason } from "./reasons";
 
 const gaps = new Map([
@@ -31,7 +32,10 @@ export function DeviceHistory({ context: c, alert = false }: { context: DeviceCo
         <Facts items={[
           ["Query time", formatTime(c.at)],
           ["Edge and site", <>{text(c.edge)} · {text(c.site)}</>],
-          ["Device", text(c.name)],
+          ["Device", <span className="inline-flex items-center gap-2">
+            {c.icon && <DeviceIcon id={c.icon} kind={c.device ? "infrastructure" : c.ap_mac ? "wireless" : "wired"} />}
+            {text(c.name)}
+          </span>],
           ["Source address", text(c.source_addr)],
           ["MAC address", text(c.mac)],
           ["Identity", text(c.identity)],

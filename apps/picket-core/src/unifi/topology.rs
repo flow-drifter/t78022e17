@@ -535,6 +535,8 @@ pub struct DeviceContext {
     pub identity: Identity,
     pub location: Location,
     pub confidence: Confidence,
+    /// Digest of the icon selected at the time, independent of later controller changes.
+    pub icon: Option<String>,
     /// The controller's name for it at the time.
     pub name: Option<String>,
     /// A UniFi device rather than a client; null when unknown.
@@ -749,7 +751,8 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         ctx.flags = flags.into_iter().map(str::to_owned).collect();
         return Ok(ctx);
     };
-    if let Some((objects, at_ms)) = membership_at(c, sc, &mac, f.at_ms)? {
+    if let Some((objects, at_ms, icon)) = membership_at(c, sc, &mac, f.at_ms)? {
+        ctx.icon = icon;
         ctx.membership = split_list(Some(objects));
         ctx.membership_at = Some(ts_ms(at_ms));
     }
@@ -898,13 +901,13 @@ fn membership_at(
     s: Scope<'_>,
     mac: &str,
     at_ms: i64,
-) -> rusqlite::Result<Option<(String, i64)>> {
+) -> rusqlite::Result<Option<(String, i64, Option<String>)>> {
     c.prepare_cached(
-        "SELECT objects, at_ms FROM unifi_membership WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
+        "SELECT objects, at_ms, icon FROM unifi_membership WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
            AND at_ms <= ?4 ORDER BY at_ms DESC, id DESC LIMIT 1",
     )?
     .query_row(params![s.generation, s.site, mac, at_ms], |r| {
-        Ok((r.get(0)?, r.get(1)?))
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     })
     .optional()
 }
@@ -920,12 +923,12 @@ pub fn store_membership(
     at_ms: i64,
 ) -> rusqlite::Result<usize> {
     use std::collections::BTreeMap;
-    let mut now: BTreeMap<String, String> = BTreeMap::new();
+    let mut now = BTreeMap::new();
     for cl in &site.clients {
         let mut g: Vec<&str> = cl.groups.iter().map(String::as_str).collect();
         g.sort_unstable();
         g.dedup();
-        now.insert(cl.mac.clone(), g.join(" "));
+        now.insert(cl.mac.clone(), (g.join(" "), cl.icon.clone()));
     }
     let mut tags: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for t in &site.tags {
@@ -937,35 +940,33 @@ pub fn store_membership(
         let mut t = tags.remove(d.mac.as_str()).unwrap_or_default();
         t.sort_unstable();
         t.dedup();
-        now.insert(d.mac.clone(), t.join(" "));
+        now.insert(d.mac.clone(), (t.join(" "), d.icon.clone()));
     }
-    let last: BTreeMap<String, String> = c
+    let last: BTreeMap<String, (String, Option<String>)> = c
         .prepare_cached(
-            "SELECT mac, objects FROM (SELECT mac, objects, row_number() OVER (PARTITION BY mac
+            "SELECT mac, objects, icon FROM (SELECT mac, objects, icon, row_number() OVER (PARTITION BY mac
                  ORDER BY at_ms DESC, id DESC) AS n FROM unifi_membership WHERE generation = ?1 AND site_id = ?2)
              WHERE n = 1",
         )?
-        .query_map(params![generation, site.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![generation, site.id], |r| Ok((r.get(0)?, (r.get(1)?,r.get(2)?))))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut changed: Vec<(&str, &str)> = now
-        .iter()
-        .filter(|(m, o)| last.get(*m) != Some(*o))
-        .map(|(m, o)| (m.as_str(), o.as_str()))
-        .collect();
-    changed.extend(
-        last.iter()
-            .filter(|(m, o)| !o.is_empty() && !now.contains_key(*m))
-            .map(|(m, _)| (m.as_str(), "")),
-    );
-    let at = ts_ms(at_ms);
-    for (mac, objects) in &changed {
-        c.prepare_cached(
-            "INSERT INTO unifi_membership(generation, site_id, mac, at_ms, at, read_id, objects)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?
-        .execute(params![generation, site.id, mac, at_ms, at, read_id, objects])?;
+    for mac in last.keys() {
+        now.entry(mac.clone()).or_default();
     }
-    Ok(changed.len())
+    let at = ts_ms(at_ms);
+    let mut insert = c.prepare_cached(
+        "INSERT INTO unifi_membership(generation, site_id, mac, at_ms, at, read_id, objects, icon)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    let mut changed = 0;
+    for (mac, value) in now {
+        if last.get(&mac) != Some(&value) {
+            changed += insert.execute(params![
+                generation, site.id, mac, at_ms, at, read_id, value.0, value.1
+            ])?;
+        }
+    }
+    Ok(changed)
 }
 
 fn confidence(identity: Identity, location: Location) -> Confidence {
@@ -1017,9 +1018,9 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         "INSERT OR REPLACE INTO alert_device_context(alert_id, edge_id, site_id, at, at_ms, record_id, source_addr,
             mac, device_key, network_id, assignment_id, profile_id, selected, refusal, ctags, identity, location,
             name, device, wired, switch_mac, port, ap_mac, essid, located_at_ms, gap_reason, flags,
-            enrich_until_ms, resolved_at, generation, port_name, membership, membership_at_ms)
+            enrich_until_ms, resolved_at, generation, port_name, membership, membership_at_ms, icon)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
+            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
     )?
     .execute(params![
         alert_id,
@@ -1055,6 +1056,7 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         ctx.port_name,
         join_list(&ctx.membership),
         ctx.membership_at.as_deref().and_then(crate::util::parse_ts).map(|t| t.as_millisecond()),
+        ctx.icon,
     ])?;
     c.prepare_cached("DELETE FROM alert_device_neighbours WHERE alert_id = ?1")?
         .execute([alert_id])?;
@@ -1105,7 +1107,7 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
             "SELECT edge_id, site_id, at, record_id, source_addr, mac, device_key, network_id, assignment_id,
                 profile_id, selected, refusal, ctags, identity, location, name, device, wired, switch_mac, port,
                 ap_mac, essid, located_at_ms, gap_reason, flags, resolved_at, generation, port_name, membership,
-                membership_at_ms
+                membership_at_ms, icon
              FROM alert_device_context WHERE alert_id = ?1",
         )?
         .query_row([alert_id], |r| {
@@ -1151,6 +1153,7 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
                 port_name: r.get(27)?,
                 membership: split_list(r.get(28)?),
                 membership_at: r.get::<_, Option<i64>>(29)?.map(ts_ms),
+                icon: r.get(30)?,
                 ..Default::default()
             })
         })

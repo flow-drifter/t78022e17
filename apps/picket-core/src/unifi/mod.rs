@@ -32,6 +32,7 @@
 //! and core's views and previews call.
 
 pub mod api;
+mod icons;
 pub mod ingest;
 pub mod store;
 pub mod topology;

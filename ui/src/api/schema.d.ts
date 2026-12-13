@@ -1482,6 +1482,10 @@ export type ClientView = {
      */
     groups?: Array<string>;
     hostname?: string | null;
+    /**
+     * SHA-256 of the local thumbnail, when available.
+     */
+    icon?: string | null;
     ips?: Array<string>;
     /**
      * Unix seconds.
@@ -2000,6 +2004,10 @@ export type DeviceContext = {
      * assignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.
      */
     gap?: string | null;
+    /**
+     * Digest of the icon selected at the time, independent of later controller changes.
+     */
+    icon?: string | null;
     identity: Identity;
     /**
      * From when the location holds (the row it rests on).
@@ -2087,6 +2095,10 @@ export type DeviceView = {
     adoption?: Adoption;
     connected?: boolean;
     effective: Array<EffectiveView>;
+    /**
+     * SHA-256 of the local thumbnail, when available.
+     */
+    icon?: string | null;
     ips?: Array<string>;
     is_gateway?: boolean;
     last_seen?: number | null;
@@ -18788,6 +18800,41 @@ export type ListUnifiGroupsResponses = {
 
 export type ListUnifiGroupsResponse = ListUnifiGroupsResponses[keyof ListUnifiGroupsResponses];
 
+export type GetUnifiIconData = {
+    body?: never;
+    path: {
+        hash: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/unifi/icons/{hash}';
+};
+
+export type GetUnifiIconErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * No such thumbnail
+     */
+    404: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetUnifiIconError = GetUnifiIconErrors[keyof GetUnifiIconErrors];
+
+export type GetUnifiIconResponses = {
+    /**
+     * Success
+     */
+    200: Blob | File;
+};
+
+export type GetUnifiIconResponse = GetUnifiIconResponses[keyof GetUnifiIconResponses];
+
 export type ListUnifiNetworksData = {
     body?: never;
     path?: never;
@@ -20378,6 +20425,7 @@ export interface operations {
   putUnifiController: { method: "PUT"; data: PutUnifiControllerData; response: PutUnifiControllerResponse };
   listUnifiDevices: { method: "GET"; data: ListUnifiDevicesData; response: ListUnifiDevicesResponse };
   listUnifiGroups: { method: "GET"; data: ListUnifiGroupsData; response: ListUnifiGroupsResponse };
+  getUnifiIcon: { method: "GET"; data: GetUnifiIconData; response: GetUnifiIconResponse };
   listUnifiNetworks: { method: "GET"; data: ListUnifiNetworksData; response: ListUnifiNetworksResponse };
   previewUnifiBindings: { method: "POST"; data: PreviewUnifiBindingsData; response: PreviewUnifiBindingsResponse };
   getUnifiProfileUsage: { method: "GET"; data: GetUnifiProfileUsageData; response: GetUnifiProfileUsageResponse };

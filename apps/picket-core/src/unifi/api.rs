@@ -1810,6 +1810,12 @@ pub fn routes() -> Routes {
             networks,
         )
         .route(
+            Op::get("/unifi/icons/{hash}", "getUnifiIcon", "A cached UniFi device thumbnail", T)
+                .ok_raw(&["image/png"], |_| serde_json::json!({"type":"string","format":"binary"}))
+                .err("404", "No such thumbnail"),
+            super::icons::get,
+        )
+        .route(
             Op::get("/unifi/clients", "listUnifiClients", "The clients of the sites' snapshots, with the profiles each gets on each edge and why", T)
                 .query::<EdgeFilter>()
                 .ok::<Vec<ClientView>>(),

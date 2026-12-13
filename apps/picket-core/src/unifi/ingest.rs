@@ -106,6 +106,7 @@ pub async fn inventory(
         }
         Ok(Ok(b)) => b,
     };
+    let dir = state.data_dir.join("unifi-icons");
     let parsed =
         tokio::task::spawn_blocking(move || -> Result<Inventory, (StatusCode, &'static str, String)> {
             let raw = if gzip {
@@ -119,7 +120,7 @@ pub async fn inventory(
             } else {
                 bytes.to_vec()
             };
-            let inv: Inventory = serde_json::from_slice(&raw).map_err(|e| {
+            let mut inv: Inventory = serde_json::from_slice(&raw).map_err(|e| {
                 (
                     StatusCode::BAD_REQUEST,
                     "bad_body",
@@ -128,6 +129,7 @@ pub async fn inventory(
             })?;
             inv.check()
                 .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;
+            super::icons::resolve(&dir, &mut inv);
             Ok(inv)
         })
         .await;

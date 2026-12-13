@@ -119,9 +119,10 @@ pub struct Schema {
 /// (`unifi_controller.refresh_id`).
 /// Version 40 retires Network Lists (#729): `networks` is gone, and a profile's
 /// `admitted_sources` hold address ranges, addresses and MACs rather than references.
+/// Version 41 keeps the device artwork digest with memberships and saved alert evidence.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 40,
+    version: 41,
     sql: CORE_SQL,
 };
 
@@ -2338,7 +2339,8 @@ CREATE TABLE unifi_membership (
     at_ms INTEGER NOT NULL,
     at TEXT NOT NULL,
     read_id TEXT NOT NULL,
-    objects TEXT NOT NULL
+    objects TEXT NOT NULL,
+    icon TEXT
 ) STRICT;
 CREATE INDEX unifi_membership_mac ON unifi_membership(generation, site_id, mac, at_ms);
 CREATE INDEX unifi_membership_at ON unifi_membership(at);
@@ -2409,7 +2411,8 @@ CREATE TABLE alert_device_context (
     resolved_at TEXT NOT NULL,
     -- The device's client groups (or tags) at the time, space-separated, and the read's time.
     membership TEXT NOT NULL DEFAULT '',
-    membership_at_ms INTEGER
+    membership_at_ms INTEGER,
+    icon TEXT
 ) STRICT;
 CREATE INDEX alert_device_context_enrich ON alert_device_context(generation, site_id, enrich_until_ms) WHERE enrich_until_ms IS NOT NULL;
 

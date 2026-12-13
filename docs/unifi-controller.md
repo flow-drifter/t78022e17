@@ -161,3 +161,40 @@ Core can update the saved alert context from earlier observations arriving
 within six hours of the query. The saved context stays with the alert when
 history expires. Suppressed queries and temporary transition checks do not
 gain an identity from this history.
+
+## Local device images
+
+The UI uses generic icons until Core has matching thumbnails. A missing
+image has no effect on policy. Browsers request images only from the
+authenticated Picket UI. The edge sends artwork hints with inventory and
+never fetches an image while processing a query.
+
+Run the optional importer as the Core service user with Python 3 and Pillow.
+Use Core’s data directory in place of `DATA` and an operator-controlled
+directory in place of `SOURCE`.
+
+```sh
+python3 scripts/unifi-icons.py DATA/unifi-icons --import-dir SOURCE
+```
+
+Place a custom upload under `custom/<generation>/<site>/<icon_filename>`.
+Use the controller generation and site ID from `GET /api/ui/v1/unifi/status`
+and the exact filename the controller reports. Re-import for a replacement
+controller. Automatic retrieval of custom uploads is unavailable. For a
+fingerprint or infrastructure model, use `fingerprint/<number>.png` or
+`model/<model>.png`. JPEG works too. The importer accepts still images up
+to 256 KiB and 1024 pixels per side, strips metadata and creates PNG files
+up to 129 pixels per side.
+
+Alternatively, run the importer with `--fingerprints` to download the
+[public fingerprint catalogue](https://static.ui.com/fingerprint/0/devicelist.json)
+and its thumbnails. This can make thousands of requests. The request list
+comes entirely from the public catalogue. No local inventory is sent.
+Use the local import option on isolated systems.
+
+On the next complete read, a matching custom icon takes precedence over
+a manual fingerprint, then an automatically detected fingerprint or model.
+Core saves the content hash for historical queries and alerts. Keep earlier
+images in the private cache with the database for as long as those alerts
+may be needed. Replacing a file in the source directory and running the
+import again changes future observations only.

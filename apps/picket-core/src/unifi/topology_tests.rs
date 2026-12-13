@@ -677,6 +677,7 @@ fn memberships_and_port_labels_at_the_record_time() {
         clients: listed
             .then(|| ClientInfo {
                 mac: LAPTOP.into(),
+                icon: Some(if tagged { "a" } else { "b" }.repeat(64)),
                 groups: groups.iter().map(|g| (*g).to_owned()).collect(),
                 ..Default::default()
             })
@@ -795,6 +796,7 @@ fn memberships_and_port_labels_at_the_record_time() {
     );
     let moved = at(&c, &rec(T0 + 6 * H, Some(LAPTOP), "192.168.1.10"));
     assert_eq!(moved.membership, ["g1"]);
+    assert_eq!(moved.icon, Some("b".repeat(64)));
     assert_eq!(
         (moved.port, moved.port_name.as_deref()),
         (Some(7), Some("Lab")),
@@ -802,6 +804,7 @@ fn memberships_and_port_labels_at_the_record_time() {
     );
     let gone = at(&c, &rec(T0 + 9 * H, Some(LAPTOP), "192.168.1.10"));
     assert!(gone.membership.is_empty());
+    assert!(gone.icon.is_none());
     assert_eq!(gone.membership_at, Some(ts(T0 + 8 * H)));
 
     // Kept with an alert.
@@ -815,6 +818,7 @@ fn memberships_and_port_labels_at_the_record_time() {
     .unwrap();
     let kept = load(&c, a).unwrap().unwrap();
     assert_eq!(kept.membership, ["g1", "g2"]);
+    assert_eq!(kept.icon, Some("a".repeat(64)));
     assert_eq!(kept.port_name.as_deref(), Some("Desk"));
     assert_eq!(kept.parents[1].port_name.as_deref(), Some("Uplink"));
 }

@@ -10,7 +10,7 @@ const context = {
   edge: "north", site: "campus", at, record: recordId(2), source_addr: "192.0.2.42",
   mac: "02:00:00:00:00:01", network: "classroom", assignment: "revision-at-query",
   profile: "students", selected: "group_profile", ctags: ["library"], identity: "observed",
-  location: "observed", confidence: "observed", name: "Bridged guest", wired: true,
+  location: "observed", confidence: "observed", name: "Bridged guest", icon: "a".repeat(64), wired: true,
   switch_mac: "02:00:00:00:00:02", port: 7, port_name: "Bench outlet", located_at: at,
   membership: ["group-at-query"], membership_at: at,
   parents: [{ mac: "02:00:00:00:00:02", name: "Classroom switch", port: 7 }],
@@ -30,6 +30,7 @@ it.each([
   const { calls } = mockApi([{ path: "/alerts/5", body: { alert, history: [], device_context: context } }]);
   renderApp("/alerts/5");
   const panel = (await screen.findByRole("heading", { name: "Device at the first matching query" })).closest("section")!;
+  expect(panel.querySelector("img")).toHaveAttribute("src", "/api/ui/v1/unifi/icons/" + context.icon);
   for (const value of [formatTime(at), context.mac, "Bridged guest", "Classroom switch", "Port 7", "Bench outlet", "group-at-query", "Other guest", "Only some devices", "revision-at-query", "students", "Client group", "library"]) {
     expect(panel).toHaveTextContent(value);
   }

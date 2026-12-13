@@ -246,10 +246,26 @@ pub struct Uplink {
     pub port_name: Option<String>,
 }
 
+/// Inventory metadata only. None of these values can select an assignment or a URL.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Artwork {
+    pub custom: Option<String>,
+    pub manual: Option<u32>,
+    pub detected: Option<u32>,
+}
+
 /// A client (active, or known and saved).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ClientInfo {
+    /// Controller artwork selectors. Core replaces them with a local content digest.
+    #[schemars(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<Artwork>,
+    /// SHA-256 of the local thumbnail, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Lowercase `aa:bb:cc:dd:ee:ff`.
     pub mac: String,
     /// The alias an operator gave it.
@@ -288,6 +304,13 @@ pub enum Adoption {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct DeviceInfo {
+    /// Controller artwork selectors. Core replaces them with a local content digest.
+    #[schemars(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<Artwork>,
+    /// SHA-256 of the local thumbnail, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub mac: String,
     pub name: String,
     pub model: String,

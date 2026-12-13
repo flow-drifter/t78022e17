@@ -3007,6 +3007,13 @@
               "null"
             ]
           },
+          "icon": {
+            "description": "SHA-256 of the local thumbnail, when available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "ips": {
             "default": [],
             "items": {
@@ -3974,6 +3981,13 @@
               "null"
             ]
           },
+          "icon": {
+            "description": "Digest of the icon selected at the time, independent of later controller changes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "identity": {
             "$ref": "#/components/schemas/Identity"
           },
@@ -4197,6 +4211,13 @@
               "$ref": "#/components/schemas/EffectiveView"
             },
             "type": "array"
+          },
+          "icon": {
+            "description": "SHA-256 of the local thumbnail, when available.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "ips": {
             "default": [],
@@ -36680,6 +36701,61 @@
           }
         },
         "summary": "The client groups and device tags of the sites' snapshots, with their bindings",
+        "tags": [
+          "unifi"
+        ]
+      }
+    },
+    "/api/ui/v1/unifi/icons/{hash}": {
+      "get": {
+        "operationId": "getUnifiIcon",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "hash",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such thumbnail"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "A cached UniFi device thumbnail",
         "tags": [
           "unifi"
         ]

@@ -173,6 +173,11 @@ pub struct WNetwork {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct WClient {
+    // Optional presentation fields have changed type across controller releases. A malformed
+    // one must never invalidate a membership read.
+    pub icon_filename: serde_json::Value,
+    pub dev_id_override: serde_json::Value,
+    pub dev_id: serde_json::Value,
     #[serde(rename = "_id")]
     pub id: Option<String>,
     pub mac: String,
@@ -205,6 +210,7 @@ pub struct WDeviceUplink {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct WDevice {
+    pub icon_filename: serde_json::Value,
     pub mac: String,
     pub name: Option<String>,
     pub model: String,
@@ -524,6 +530,11 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
         }
         adoption_reported &= d.adopted.is_some();
         devices.push(DeviceInfo {
+            artwork: icon_name(&d.icon_filename).map(|custom| picket_api::unifi::Artwork {
+                custom: Some(custom),
+                ..Default::default()
+            }),
+            icon: None,
             mac: m,
             name: clean(d.name.as_deref().unwrap_or("")),
             model: clean(&d.model),
@@ -583,12 +594,38 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     Ok((site, adoption_reported))
 }
 
+fn icon_name(v: &serde_json::Value) -> Option<String> {
+    let value = v.as_str()?;
+    (value.len() <= 128
+        && !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    .then(|| value.to_owned())
+}
+
+fn fingerprint(v: &serde_json::Value) -> Option<u32> {
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|n| *n != 0)
+}
+
 fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), ControllerError> {
     let set = |dst: &mut Option<String>, v: Option<&str>| {
         if let Some(v) = clean_opt(v) {
             *dst = Some(v);
         }
     };
+    let custom = icon_name(&c.icon_filename);
+    let manual = fingerprint(&c.dev_id_override);
+    let detected = fingerprint(&c.dev_id);
+    if custom.is_some() || manual.is_some() || detected.is_some() {
+        let a = e.artwork.get_or_insert_default();
+        a.custom = custom.or(a.custom.take());
+        a.manual = manual.or(a.manual);
+        a.detected = detected.or(a.detected);
+    }
     set(&mut e.name, c.name.as_deref());
     set(&mut e.hostname, c.hostname.as_deref());
     set(&mut e.oui, c.oui.as_deref());
@@ -758,6 +795,22 @@ async fn read_sites(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn artwork_hints_do_not_affect_memberships() {
+        let mut client = ClientInfo::default();
+        for doc in [
+            serde_json::json!({"icon_filename":"desk.png", "dev_id_override":"7"}),
+            serde_json::json!({"dev_id":8, "icon_filename":"../other", "dev_id_override":true}),
+        ] {
+            let raw: WClient = serde_json::from_value(doc).unwrap();
+            merge_client(&mut client, &raw, true).unwrap();
+        }
+        let a = client.artwork.unwrap();
+        assert_eq!(a.custom.as_deref(), Some("desk.png"));
+        assert_eq!((a.manual, a.detected), (Some(7), Some(8)));
+        assert!(client.groups.is_empty());
+    }
+
     use super::*;
 
     fn client(mac: &str, groups: &[&str]) -> WClient {

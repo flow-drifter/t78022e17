@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { inventoryKey } from "./search";
 import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { MonitorSmartphoneIcon, RouterIcon, WifiIcon, NetworkIcon } from "lucide-react";
+import { DeviceIcon } from "./device-icon";
 import { client, unwrap } from "@/api/http";
 import type { ClientView, DeviceView, EffectiveView } from "@/api/schema";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
@@ -102,10 +102,10 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const columns: Column<Device>[] = [
     { id: "device", header: "Device", priority: "primary", sort: (a, b) => nameOf(a).localeCompare(nameOf(b)), cell: (d) => {
       const connected = "tags" in d ? d.connected : d.active;
-      const Icon = "tags" in d ? d.is_gateway ? RouterIcon : NetworkIcon : d.wired ? MonitorSmartphoneIcon : WifiIcon;
+      const kind = "tags" in d ? d.is_gateway ? "gateway" : "infrastructure" : d.wired ? "wired" : "wireless";
       return (
         <div className="flex items-start gap-2">
-          <Icon aria-hidden className="mt-1 size-4 shrink-0 text-muted-foreground" />
+          <DeviceIcon id={d.icon} kind={kind} />
           <div>
             <button type="button" className="text-left font-medium underline underline-offset-2" onClick={() => change(edge, keyOf(d))}><SafeText>{nameOf(d)}</SafeText></button>
             <div className="text-caption"><EdgeName edge={d.edge} /></div>
