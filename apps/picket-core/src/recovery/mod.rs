@@ -240,6 +240,18 @@ pub struct State {
 }
 
 impl State {
+    /// A backup can be accepted and installed by different binaries. Check the
+    /// release performing each step, independently of the backup's marker.
+    pub(crate) fn require_unblocked_release(&self) -> Result<(), ExitError> {
+        let target = picket_api::release_version();
+        if self.blocked_upgrades.contains(target) {
+            return Err(ExitError::config(format!(
+                "the previous start of {target} failed and its changes were rolled back. Use the previous release to finish any pending recovery, or fix the cause and run `picket-core retry-upgrade` with this release and data directory"
+            )));
+        }
+        Ok(())
+    }
+
     /// Moves a final current operation into `recent`, which keeps the last [`RECENT`] and any
     /// older one whose parked state is still kept: the history is also what [`expire`] keeps
     /// directories by, so later refusals never shorten a parked instance's window.
@@ -382,6 +394,7 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                 out.validate = Some(op.id.clone());
             }
             Phase::Accepted | Phase::Installing => {
+                st.require_unblocked_release()?;
                 tracing::info!(operation = %op.id, "installing the accepted backup");
                 match install::install(data_dir, &mut op, &mut persist) {
                     Ok(()) => out.unconfirmed = Some(op.id.clone()),
@@ -438,6 +451,8 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     st.settle();
     write_state(data_dir, &st).map_err(fail)?;
     expire(data_dir, &st);
+    // Let rollback finish and persist its block before deciding whether to start.
+    st.require_unblocked_release()?;
     Ok(out)
 }
 
@@ -875,11 +890,32 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_release_leaves_an_accepted_backup_for_another_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let id = accepted(d.path());
+        let mut state = read_state(d.path()).unwrap();
+        state
+            .blocked_upgrades
+            .insert(picket_api::release_version().into());
+        write_state(d.path(), &state).unwrap();
+
+        let err = upgrade::prepare(d.path()).unwrap_err();
+        assert_eq!(err.code, crate::error::EXIT_CONFIG);
+        assert_eq!(read_state(d.path()).unwrap(), state);
+        assert_eq!(file(d.path(), "feeds/x"), "old");
+        assert_eq!(
+            file(&candidate_dir(d.path(), &id).join(archive::DATA), "feeds/x"),
+            "new"
+        );
+        assert!(!previous_dir(d.path(), &id).try_exists().unwrap());
+    }
+
+    #[test]
     fn an_accepted_candidate_is_installed_and_confirmed() {
         let d = tempfile::tempdir().unwrap();
         let id = accepted(d.path());
         let mut state = read_state(d.path()).unwrap();
-        state.blocked_upgrades.insert("2.0.0".into());
+        state.blocked_upgrades.insert("0.0.1".into());
         write_state(d.path(), &state).unwrap();
         let at = at_start(d.path()).unwrap();
         assert_eq!(at.unconfirmed.as_deref(), Some(id.as_str()));
@@ -902,7 +938,7 @@ mod tests {
         assert_eq!(st.current.as_ref().unwrap().phase, Phase::Starting);
         confirm_start(d.path(), &at).unwrap();
         let st = read_state(d.path()).unwrap();
-        assert!(st.blocked_upgrades.contains("2.0.0"));
+        assert!(st.blocked_upgrades.contains("0.0.1"));
         assert!(st.current.is_none());
         assert_eq!(st.recent[0].phase, Phase::Completed);
         assert!(st.recent[0].previous_kept_until.is_some());

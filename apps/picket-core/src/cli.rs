@@ -103,7 +103,7 @@ pub enum Cmd {
     },
     /// Validate a backup and accept it to replace the instance, offline (core stopped): the next
     /// `picket-core run` installs it, keeping the state it replaces for 7 days (decision record
-    /// 0240). Exits 1, changing nothing, when the backup is refused.
+    /// 0240). Exits 1 when the backup is refused or 78 when this release is blocked.
     Recover {
         #[command(flatten)]
         dir: DataDir,
@@ -539,12 +539,14 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
 fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues) -> Result<(), ExitError> {
     let (_lock, mut st) = lock_offline(data_dir)?;
     let fail = |e: anyhow::Error| ExitError::failed(format!("{e:#}"));
-    if let Some(op) = st.current.as_ref().filter(|o| !o.phase.is_final()) {
+    st.settle();
+    if let Some(op) = &st.current {
         return Err(ExitError::failed(format!(
             "recovery {} is under way ({:?}); start core to let it finish",
             op.id, op.phase
         )));
     }
+    st.require_unblocked_release()?;
     let size = std::fs::metadata(archive)
         .map_err(|e| ExitError::failed(format!("cannot read {}: {e}", archive.display())))?
         .len();
@@ -589,7 +591,6 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
         }
     };
     op.updated_at = crate::clock::host_now_ts();
-    st.settle();
     st.current = Some(op.clone());
     st.settle();
     crate::recovery::write_state(data_dir, &st).map_err(fail)?;

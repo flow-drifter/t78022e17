@@ -52,8 +52,10 @@ device. A supported hello resumes normal publication.
    stop core and run `picket-core retry-upgrade --data-dir DIR` with the failed release's
    binary as the service user. Start core normally. The command requires a completed
    rollback and preserves its history. Each failed release stays blocked independently,
-   even after a backup restore or another rollback. A failed retry blocks that release
-   again. Keep this command out of the service's automatic restart sequence.
+   even after a backup restore or another rollback. A blocked release exits 78 before
+   accepting or installing a backup. If another release already accepted a backup,
+   finish the restore with that release first. A failed retry blocks the release again.
+   Keep this command out of the service's automatic restart sequence.
 
 The deployment system owns all binary and image changes. The previous upgrade snapshot
 is eligible for cleanup on a start after 72 hours or when the next replacement confirms.

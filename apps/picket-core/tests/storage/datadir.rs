@@ -900,17 +900,27 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
             assert_eq!(&fs::read(dir.join(name)).unwrap(), bytes, "{name}");
         }
     }
-    // An unrelated rejected backup cannot clear the failed release's block.
-    let bad = dir.join("bad.tar.zst");
-    fs::write(&bad, b"not an archive").unwrap();
+    // Even a valid backup cannot authorize the failed release to start.
+    let archive = dir.join("instance.tar.zst");
+    let backup = run_bin(&[
+        "backup",
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "--output",
+        archive.to_str().unwrap(),
+    ]);
+    assert!(backup.status.success(), "{}", stderr(&backup));
+    let before = picket_core::recovery::read_state(dir).unwrap();
     let rejected = run_bin(&[
         "recover",
         "--data-dir",
         dir.to_str().unwrap(),
         "--archive",
-        bad.to_str().unwrap(),
+        archive.to_str().unwrap(),
     ]);
-    assert_eq!(rejected.status.code(), Some(1));
+    assert_eq!(rejected.status.code(), Some(78), "{}", stderr(&rejected));
+    assert!(stderr(&rejected).contains("retry-upgrade"));
+    assert_eq!(picket_core::recovery::read_state(dir).unwrap(), before);
     assert_eq!(run().status.code(), Some(78));
     assert!(retry().status.success());
     assert_eq!(run().status.code(), Some(1), "the port is still busy");
