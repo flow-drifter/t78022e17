@@ -472,19 +472,22 @@ fn bind(
     })
 }
 
-/// The config hash fixes the order of up to 64 listeners. An activation wakes
-/// reconciliation asynchronously, so don't report the previous config's binds.
+/// Use the same bounded list as reconciliation, in config order. Activation
+/// wakes it asynchronously, so don't report the previous config's binds.
 pub(crate) fn bound_mask(edge: &Edge) -> Option<u64> {
     const { assert!(super::runtime::bounds::MAX_LISTENERS <= u64::BITS as usize) };
     let active = edge.active();
-    let wanted = active.config.as_ref().map_or(&[][..], |c| c.listeners.as_slice());
+    let wanted = active.dns.as_ref().map_or(&[][..], |rt| rt.listeners.as_slice());
     let status = edge.dns.listeners.status();
-    if wanted.len() != status.len() || wanted.len() > super::runtime::bounds::MAX_LISTENERS {
+    if wanted.len() != status.len() {
         return None;
     }
     let mut mask = 0;
     for (i, (listener, actual)) in wanted.iter().zip(status.iter()).enumerate() {
-        if listener.id != actual.id || listener.proto != actual.proto || listener.bind != actual.bind {
+        if listener.id.as_ref() != actual.id
+            || listener.proto != actual.proto
+            || listener.bind_text != actual.bind
+        {
             return None;
         }
         if actual.state == ListenerState::Bound {

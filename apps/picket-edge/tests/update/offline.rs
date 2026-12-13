@@ -362,6 +362,11 @@ async fn listener_handoff(d: &Dirs, listeners: Value, binds: &[&str]) {
     let (rel, sig) = release("9.9.9");
     serve(&core, "9.9.9", &rel, &sig);
     let mut cfg = config(json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3}));
+    let expected = listeners
+        .as_array()
+        .unwrap()
+        .len()
+        .min(picket_api::edge_limits::LISTENERS);
     cfg["listeners"] = listeners;
     let id = core.set_config(&cfg);
     updater(d);
@@ -376,7 +381,7 @@ async fn listener_handoff(d: &Dirs, listeners: Value, binds: &[&str]) {
     assert!(
         wait_until(T, || {
             source.edge.active().object_id.as_ref() == Some(&id)
-                && source.edge.dns.listeners.status().len() == cfg["listeners"].as_array().unwrap().len()
+                && source.edge.dns.listeners.status().len() == expected
         })
         .await
     );
@@ -407,6 +412,25 @@ async fn listener_trial_accepts_enrolled_policy_before_listener_assignment() {
     assert!(candidate.edge.active().config_hash.is_some());
     assert!(candidate.socket.exists());
     assert!(d.data.join(READY_FILE).exists());
+    candidate.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listener_trial_preserves_the_last_runtime_listener_when_config_exceeds_the_limit() {
+    let d = dirs();
+    let limit = picket_api::edge_limits::LISTENERS;
+    let mut listeners: Vec<_> = (0..=limit)
+        .map(|i| json!({"id":format!("dns-{i}"), "proto":"dns", "bind":"127.0.0.2:0"}))
+        .collect();
+    // Only the last listener inside the runtime limit may bind.
+    listeners[limit - 1]["bind"] = json!("127.0.0.1:0");
+    listener_handoff(&d, Value::Array(listeners), &["127.0.0.1:0"]).await;
+    let handoff: Handoff = serde_json::from_slice(&fs::read(d.data.join(HANDOFF)).unwrap()).unwrap();
+    assert_eq!(handoff.bound_listeners, 1u64 << (limit - 1));
+    let candidate = restart(&d, None).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    assert_eq!(candidate.edge.dns.listeners.status().len(), limit);
+    assert!(candidate.edge.dns.listeners.status()[limit - 1].local.is_some());
     candidate.shutdown().await;
 }
 
