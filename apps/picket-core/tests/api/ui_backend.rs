@@ -591,6 +591,60 @@ async fn protection_says_why_and_reach_counts_by_way() {
     assert_eq!(d["items"][0]["key"], "192.0.2.77", "{d}");
 }
 
+/// #729: a device seen only on integrated edges is given its profile by their UniFi assignment.
+/// Its protection and its row in the device list say so (`unifi_assignment`, no profile) rather
+/// than what a standalone edge's client entries and default would give it now, even when a client
+/// entry carries its name or range; a device also seen on a standalone edge keeps that answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn integrated_devices_are_not_given_standalone_protection() {
+    let s = common::logs::Setup::new(None).await;
+    common::bundles::put_entity(
+        &s.c,
+        "clients",
+        "tablet",
+        json!({"name": "tablet", "source_ips": ["192.0.2.0/24"], "profile": "p1"}),
+    )
+    .await;
+    let now = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
+    let mut unifi = s.q("b1", 1, now, "news.example", "allow", Value::Null);
+    (
+        unifi["mac"],
+        unifi["network"],
+        unifi["selected"],
+        unifi["device_key"],
+    ) = (
+        json!("aa:00:00:00:00:01"),
+        json!("lan"),
+        json!("network_profile"),
+        json!("mac:aa:00:00:00:00:01"),
+    );
+    let mut standalone = s.q("b1", 2, now, "news.example", "allow", Value::Null);
+    (standalone["device"], standalone["source_addr"]) = (json!("laptop"), json!("192.0.2.20"));
+    s.post(vec![unifi, standalone]).await;
+    let (st, p) = get(&s.c, "/devices/tablet/protection?window=1h").await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert_eq!(
+        p["configured"],
+        json!({"profile": null, "reason": "unifi_assignment", "client": null}),
+        "{p}"
+    );
+    assert!(p["client"].is_null(), "{p}");
+    assert_eq!(p["observed"][0]["selected"], "network_profile");
+    let (_, d) = get(&s.c, "/devices?window=1h").await;
+    let item = |key: &str| {
+        d["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["key"] == key)
+            .cloned()
+            .unwrap_or_else(|| panic!("{key}: {d}"))
+    };
+    assert_eq!(item("tablet")["configured"]["reason"], "unifi_assignment", "{d}");
+    assert!(item("tablet")["client"].is_null(), "{d}");
+    assert_eq!(item("laptop")["configured"]["reason"], "client_range", "{d}");
+}
+
 /// #145: a client entry's preview lists the seen devices whose configured profile it changes, by
 /// core's selection (the most specific source range wins wherever the entry is in the list), and
 /// a change that selects no profile lists none.

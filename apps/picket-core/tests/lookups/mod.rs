@@ -236,6 +236,15 @@ impl Setup {
         assert_eq!(r.status(), 200, "{:?}", r.text().await);
     }
 
+    /// The key of provider q9's `category_answered` alert for the device of [`Setup::query`]'s
+    /// answers under `domain`.
+    fn ans_key(&self, domain: &str) -> String {
+        format!(
+            "category_answered:provider:q9:{}:emma-tablet:{domain}",
+            self.edge.id
+        )
+    }
+
     fn query(&self, qname: &str) -> Value {
         common::edge::query("b1", self.next(), &now_ts(), qname, None)
     }

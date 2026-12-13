@@ -775,11 +775,11 @@ async fn one_busy_name_hides_no_other_answer() {
         "{details:?}"
     );
     assert!(by_name("evil.two.test").is_some(), "{details:?}");
-    let count = |key: &'static str| {
+    let count = |key: String| {
         let st = s.c.state.clone();
         async move {
             st.alerts
-                .get_by_key(key)
+                .get_by_key(&key)
                 .await
                 .unwrap()
                 .map(|a| a.count)
@@ -787,11 +787,11 @@ async fn one_busy_name_hides_no_other_answer() {
         }
     };
     assert_eq!(
-        count("category_answered:provider:q9:one.test").await,
+        count(s.ans_key("one.test")).await,
         70,
         "one occurrence per answer"
     );
-    assert_eq!(count("category_answered:provider:q9:two.test").await, 1);
+    assert_eq!(count(s.ans_key("two.test")).await, 1);
 }
 
 /// A provider at its in-flight limit holds its rows back without polling: the dispatcher looks
@@ -907,7 +907,7 @@ async fn lookup_effects_survive_a_failure_after_the_partitions_commit() {
     let count = || async {
         s.c.state
             .alerts
-            .get_by_key("category_answered:provider:q9:resent.example")
+            .get_by_key(&s.ans_key("resent.example"))
             .await
             .unwrap()
             .map(|a| a.count)

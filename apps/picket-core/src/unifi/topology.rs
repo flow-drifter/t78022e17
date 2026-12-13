@@ -561,7 +561,9 @@ pub struct DeviceContext {
     /// reasons), `not_observed` (no read covers it), `no_assignment` (the record names no
     /// assignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.
     pub gap: Option<String>,
-    /// `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`.
+    /// `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`, and
+    /// `ctags_truncated` (the record kept 16 tags, which may be cut, and the assignment it names
+    /// no longer gives them exactly: `ctags` is not the complete set).
     pub flags: Vec<String>,
     /// When core worked it out.
     pub resolved_at: String,
@@ -583,11 +585,30 @@ pub struct Facts {
     pub selected: Option<String>,
     pub refusal: Option<String>,
     pub ctags: Vec<String>,
+    /// False when `ctags` may be cut (the record kept [`crate::logs::ingest::MAX_RECORD_CTAGS`])
+    /// and the assignment it names can't give them exactly: the context flags
+    /// `ctags_truncated`.
+    pub ctags_complete: bool,
 }
 
 impl Facts {
+    /// Record `r`'s facts with its exact `$ctag` values ([`crate::logs::replay::exact_ctags`]),
+    /// else those it kept, marked incomplete.
+    pub fn exact(c: &Connection, r: &Rec) -> rusqlite::Result<Self> {
+        let mut f = Self::of(r);
+        if !f.ctags_complete
+            && let Some(t) = crate::logs::replay::exact_ctags(c, r)?
+        {
+            f.ctags = t;
+            f.ctags_complete = true;
+        }
+        Ok(f)
+    }
+
+    /// Record `r`'s facts as it keeps them: tags it may have cut are marked incomplete.
     pub fn of(r: &Rec) -> Self {
         let hour = crate::util::parse_ts(&r.ts);
+        let ctags = crate::logs::replay::recorded_ctags(r);
         Self {
             edge: r.edge.clone(),
             at: r.ts.clone(),
@@ -601,16 +622,8 @@ impl Facts {
             profile: r.profile.clone(),
             selected: r.selected.clone(),
             refusal: r.refusal.clone(),
-            ctags: r
-                .ctags
-                .as_deref()
-                .map(|t| {
-                    t.split(' ')
-                        .filter(|x| !x.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            ctags_complete: ctags.len() < crate::logs::ingest::MAX_RECORD_CTAGS,
+            ctags,
         }
     }
 
@@ -705,6 +718,9 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         ..Default::default()
     };
     let mut flags = BTreeSet::new();
+    if !f.ctags_complete {
+        flags.insert("ctags_truncated");
+    }
     let key_mac = f
         .device_key
         .as_deref()
@@ -721,6 +737,7 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         Ok(s) => s,
         Err(gap) => {
             ctx.gap = Some(gap.into());
+            ctx.flags = flags.into_iter().map(str::to_owned).collect();
             ctx.confidence = confidence(ctx.identity, ctx.location);
             return Ok(ctx);
         }
@@ -1084,7 +1101,7 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
 /// Keeps the context of record `r` with alert `alert_id`, unless the alert has one (the record
 /// that raised it first). Only an integrated edge's records get one.
 pub fn capture_in(c: &Connection, alert_id: i64, r: &Rec, now: &str) -> rusqlite::Result<()> {
-    let f = Facts::of(r);
+    let f = Facts::exact(c, r)?;
     if !f.integrated() {
         return Ok(());
     }
@@ -1218,6 +1235,7 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
                     selected: r.get(11)?,
                     refusal: r.get(12)?,
                     ctags: split_list(r.get(13)?),
+                    ctags_complete: true,
                 },
                 r.get(14)?,
             ))
@@ -1226,6 +1244,8 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
     let mut n = 0;
     for (id, mut f, identity) in rows {
         let Some(old) = load(c, id)? else { continue };
+        // The tags were resolved at capture: still incomplete when it said so.
+        f.ctags_complete = !old.flags.iter().any(|x| x == "ctags_truncated");
         // The stored MAC is the record's, or the one inferred at capture, which stays inferred:
         // enrichment fills where, not who.
         f.mac.clone_from(&old.mac);

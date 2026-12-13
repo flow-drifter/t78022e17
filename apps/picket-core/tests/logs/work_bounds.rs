@@ -294,6 +294,7 @@ async fn retro_steps_are_capped_by_work_and_count_every_match() {
     );
     let key = picket_core::alerts::category_answered_key(
         picket_core::alerts::AnsweredBy::Feed("f-sec"),
+        Some((&s.edge.id, "tablet")),
         "w0.wide.example",
     );
     let a = s.alert(&key).await.expect("category_answered");

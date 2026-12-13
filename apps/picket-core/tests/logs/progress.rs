@@ -217,6 +217,7 @@ async fn retro_match_steps_survive_a_stop_and_count_once() {
     );
     let key = picket_core::alerts::category_answered_key(
         picket_core::alerts::AnsweredBy::Feed("f-sec"),
+        Some((&s.edge.id, "tablet")),
         "later.example",
     );
     let a = s.alert(&key).await.expect("category_answered");
@@ -265,6 +266,7 @@ async fn retro_match_evaluates_conditional_patterns_per_record() {
     assert_eq!(hits, 1, "the A query only");
     let key = picket_core::alerts::category_answered_key(
         picket_core::alerts::AnsweredBy::Feed("f-sec"),
+        Some((&s.edge.id, "tablet")),
         "cond1.example",
     );
     assert!(s.alert(&key).await.is_some());

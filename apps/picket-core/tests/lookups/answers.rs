@@ -41,7 +41,7 @@ async fn category_answered_fires_in_either_order() {
         None
     );
     s.post(vec![s.query("evil.example.com")]).await;
-    let key = "category_answered:provider:q9:example.com";
+    let key = &s.ans_key("example.com");
     let count_of = |k: &str| {
         let k = k.to_string();
         let st = s.c.state.clone();
@@ -71,14 +71,14 @@ async fn category_answered_fires_in_either_order() {
     s.post(vec![s.late("q9", "bad.other.org", "block", &now_ts())])
         .await;
     wait_for("the alert from the Block", 10, || async {
-        count_of("category_answered:provider:q9:other.org").await == 1
+        count_of(&s.ans_key("other.org")).await == 1
     })
     .await;
     // Raised by the Block's scan: the edge of the answer it found.
     let a =
         s.c.state
             .alerts
-            .get_by_key("category_answered:provider:q9:other.org")
+            .get_by_key(&s.ans_key("other.org"))
             .await
             .unwrap()
             .unwrap();
@@ -101,7 +101,7 @@ async fn category_answered_fires_in_either_order() {
     s.post(vec![hit]).await;
     // The ingest is done at the ack; a Block it stored would be scanned by the Block checker.
     blocks_checked(&s.c).await;
-    assert_eq!(count_of("category_answered:provider:q9:other.org").await, 1);
+    assert_eq!(count_of(&s.ans_key("other.org")).await, 1);
     // A profile that alerts on no provider raises nothing.
     s.post(vec![s.late("q9", "bad.quiet.net", "block", &now_ts())])
         .await;
@@ -110,12 +110,12 @@ async fn category_answered_fires_in_either_order() {
     s.post(vec![quiet]).await;
     // The answer's own check ran before the ack; the Block's scan is what remains.
     blocks_checked(&s.c).await;
-    assert_eq!(count_of("category_answered:provider:q9:quiet.net").await, 0);
+    assert_eq!(count_of(&s.ans_key("quiet.net")).await, 0);
     // A name with no registrable domain keys on the full name.
     s.post(vec![s.late("q9", "bad-host", "block", &now_ts())]).await;
     s.post(vec![s.query("bad-host")]).await;
     wait_for("the full-name key", 10, || async {
-        count_of("category_answered:provider:q9:bad-host").await == 1
+        count_of(&s.ans_key("bad-host")).await == 1
     })
     .await;
 }
@@ -130,11 +130,11 @@ async fn category_answered_from_sync_and_async_blocks() {
         by_name(),
     )
     .await;
-    let count_of = |k: &'static str| {
+    let count_of = |k: String| {
         let st = s.c.state.clone();
         async move {
             st.alerts
-                .get_by_key(k)
+                .get_by_key(&k)
                 .await
                 .unwrap()
                 .map(|a| a.count)
@@ -162,19 +162,19 @@ async fn category_answered_from_sync_and_async_blocks() {
     answered["source_addr"] = json!("192.168.1.141");
     s.post(vec![answered]).await;
     wait_for("the alert", 10, || async {
-        count_of("category_answered:provider:q9:sync.example").await == 1
+        count_of(s.ans_key("sync.example")).await == 1
     })
     .await;
     // Core's async lookup finds the Block after the answer.
     s.post(vec![s.query("bad.async.example")]).await;
     wait_for("the alert from core's own lookup", 20, || async {
-        count_of("category_answered:provider:q9:async.example").await == 1
+        count_of(s.ans_key("async.example")).await == 1
     })
     .await;
     let a =
         s.c.state
             .alerts
-            .get_by_key("category_answered:provider:q9:async.example")
+            .get_by_key(&s.ans_key("async.example"))
             .await
             .unwrap()
             .unwrap();
@@ -219,7 +219,7 @@ async fn answer_alerts_store_their_evidence_rule_with_the_alert() {
     .await
     .unwrap()
     .expect("the edge key holds");
-    let key = "category_answered:provider:q9:evidence.example";
+    let key = &s.ans_key("evidence.example");
     assert_eq!(alert_count(&s.c, key).await, 1);
     let rules = "SELECT count(*) FROM alert_evidence_rules r JOIN alerts a ON a.id = r.alert_id
                  WHERE a.kind = 'category_answered'";
@@ -262,7 +262,7 @@ async fn a_batch_spanning_many_boots_is_applied_once() {
         })
         .collect();
     s.post(batch.clone()).await;
-    let key = "category_answered:provider:q9:replay.example";
+    let key = &s.ans_key("replay.example");
     assert_eq!(alert_count(&s.c, key).await, 100);
     assert_eq!(
         q::<i64>(&s.c, "SELECT count(*) FROM lookup_ingested").await,
@@ -306,7 +306,8 @@ fn answer_at(c: &Core, edge: &str, seq: u64, qname: &str, ts: &str) -> picket_ap
             ("seq", &seq),
             ("ts", &ts),
             ("profile", &"kids"),
-            ("client_ip", &"10.0.0.2"),
+            ("client_ip", &rec.source_addr),
+            ("device", &rec.device),
             ("qname", &qname),
             ("qtype", &"A"),
             ("rcode", &"NOERROR"),
@@ -336,7 +337,7 @@ async fn each_answer_counts_once_across_block_rows() {
         s.query("bad.count.example"),
     ])
     .await;
-    let key = "category_answered:provider:q9:count.example";
+    let key = &s.ans_key("count.example");
     let t1 = ts_at(Timestamp::now() - jiff::SignedDuration::from_hours(2));
     s.post(vec![s.late("q9", "bad.count.example", "block", &t1)])
         .await;
@@ -392,7 +393,7 @@ async fn an_answer_counts_once_whether_the_scan_or_the_ingest_sees_it_first() {
     let info = |r: &picket_api::logs::QueryRecord| picket_core::lookups::ingest::QueryInfo::of(r, false);
 
     // The scan counts the answer, then the answer's own lookup step runs.
-    let key = "category_answered:provider:q9:after.example";
+    let key = &s.ans_key("after.example");
     insert_block(&s.c, "bad.after.example", &generation).await;
     let rec = answer_in_partition(&s.c, &s.edge.id, 9001, "bad.after.example");
     picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
@@ -415,7 +416,7 @@ async fn an_answer_counts_once_whether_the_scan_or_the_ingest_sees_it_first() {
 
     // The scan reads the answer and stalls (older partitions held exclusively, each up to its
     // busy timeout); the answer's lookup step runs while the Block is claimed.
-    let key = "category_answered:provider:q9:during.example";
+    let key = &s.ans_key("during.example");
     let store = picket_core::logs::LogStore::new(&s.c.state.data_dir);
     let mut held = Vec::new();
     for h in 1..=3 {
@@ -483,7 +484,7 @@ async fn answers_with_equal_times_are_counted_once() {
     // No background worker from here on: the test orders the scans and the ingest.
     stop_workers(&s.c).await;
     let generation = s.generation("q9");
-    let (name, key) = ("bad.equal.example", "category_answered:provider:q9:equal.example");
+    let (name, key) = ("bad.equal.example", &s.ans_key("equal.example"));
     insert_block(&s.c, name, &generation).await;
     picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
     let ts = now_ts();
@@ -521,10 +522,7 @@ async fn a_running_scan_keeps_the_counted_answers_it_holds() {
     .await;
     stop_workers(&s.c).await;
     let generation = s.generation("q9");
-    let (name, key) = (
-        "bad.racing.example",
-        "category_answered:provider:q9:racing.example",
-    );
+    let (name, key) = ("bad.racing.example", &s.ans_key("racing.example"));
     let info = |r: &picket_api::logs::QueryRecord| picket_core::lookups::ingest::QueryInfo::of(r, false);
     insert_block(&s.c, name, &generation).await;
     picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
@@ -678,7 +676,7 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
 
     let first = vec![s.check("bad.example.org", true, true, &[])];
     s.post(first.clone()).await;
-    let key = "category_answered:provider:q9:example.org";
+    let key = "category_answered:provider:q9:unrecorded:example.org";
     // The alert commits with the Block; the lookup's row goes once its result is stored.
     wait_for(
         "the alert from core's own Block, and its row settled",
@@ -761,7 +759,9 @@ async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
     ])
     .await;
     wait_for("the alert from the unclaimed Block", 10, || async {
-        s.alert_count("category_answered:provider:q9:one.org").await == 1
+        s.alert_count("category_answered:provider:q9:unrecorded:one.org")
+            .await
+            == 1
     })
     .await;
     // A failed sync lookup answered anyway (fail open): the retry is queued and the answer
@@ -787,13 +787,15 @@ async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
     s.post(vec![s.late("q9", "evil.two.org", "block", &now_ts())])
         .await;
     wait_for("the alert from the row", 10, || async {
-        s.alert_count("category_answered:provider:q9:two.org").await == 1
+        s.alert_count("category_answered:provider:q9:unrecorded:two.org")
+            .await
+            == 1
     })
     .await;
     let a =
         s.c.state
             .alerts
-            .get_by_key("category_answered:provider:q9:two.org")
+            .get_by_key("category_answered:provider:q9:unrecorded:two.org")
             .await
             .unwrap()
             .unwrap();
@@ -842,7 +844,7 @@ async fn an_answer_without_a_record_meets_a_sync_attachments_later_block() {
         .await,
         1
     );
-    let key = "category_answered:provider:q9:three.org";
+    let key = "category_answered:provider:q9:unrecorded:three.org";
     assert_eq!(s.alert_count(key).await, 0, "no Block yet");
     s.post(vec![s.late("q9", "evil.three.org", "block", &now_ts())])
         .await;
@@ -895,7 +897,7 @@ async fn an_answer_without_a_record_meets_a_block_after_a_clean() {
             .is_some_and(|p| p.config.checks.get("kids").is_some_and(|k| k.answers))
     })
     .await;
-    let key = "category_answered:provider:q9:example.org";
+    let key = "category_answered:provider:q9:unrecorded:example.org";
     s.post(vec![s.check("flip.example.org", true, true, &[])]).await;
     wait_for("core's first lookup (Clean) to settle its row", 20, || async {
         s.module.calls() == 1 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
@@ -941,9 +943,174 @@ async fn an_answer_without_a_record_alerts_on_a_provider_the_profile_only_names(
     let mut other = s.late("q9", "evil.four.org", "block", &now_ts());
     other["profile"] = json!("default");
     s.post(vec![other]).await;
-    let key = "category_answered:provider:q9:four.org";
+    let key = "category_answered:provider:q9:unrecorded:four.org";
     assert_eq!(s.alert_count(key).await, 1);
     let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
     assert_eq!(a.details["unrecorded_answers"], 1);
     assert_eq!(a.details["evidence_retained"], false, "kids keeps no records");
+}
+
+/// #729: a provider's Block meets each device's answers on its own. Two devices sharing one
+/// display name (the first an integrated edge's, seen twice) and a profile that keeps no query
+/// records answer one name: the device alerts count their own answers, name the oldest one newly
+/// counted (`answered_at`, record, device key), keep that record's context and copy only their own
+/// device's records; the answer no record holds stays in an alert of its own with no device,
+/// context or evidence. The same holds when the answers come first and the Block's scan finds
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_alerts_each_device_and_keep_unrecorded_answers_apart() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    s.c.state
+        .config
+        .apply(
+            EntityKind::Profile,
+            Op::Create(json!({"id": "nolog", "name": "No log", "query_log": "none",
+                              "traffic_alerts": {"lookup_providers": ["q9"]}})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        s.c.state
+            .lookups
+            .reloaded(&s.c.state, Duration::from_secs(10))
+            .await,
+        "the lookups runtime saw the profile"
+    );
+    let t0 = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let at = |secs: i64| common::logs::ts(t0 + jiff::SignedDuration::from_secs(secs));
+    // The first device: an integrated edge's, by its MAC; the second: an address of its own.
+    let first = |qname: &str, secs: i64| {
+        let mut q = common::edge::query("b1", s.next(), &at(secs), qname, None);
+        q["mac"] = json!("aa:00:00:00:00:0a");
+        q["network"] = json!("lan");
+        q["device_key"] = json!("mac:aa:00:00:00:00:0a");
+        q
+    };
+    let second = |qname: &str, secs: i64| {
+        let mut q = common::edge::query("b1", s.next(), &at(secs), qname, None);
+        q["source_addr"] = json!("192.168.1.141");
+        q["device_key"] = json!("addr:192.168.1.141");
+        q
+    };
+    let edge = s.edge.id.clone();
+    let key = |device: &str, domain: &str| {
+        picket_core::alerts::category_answered_key(
+            picket_core::alerts::AnsweredBy::Provider("q9"),
+            Some((&edge, &format!("{edge}/{device}"))),
+            domain,
+        )
+    };
+    let unrecorded = |domain: &str| {
+        picket_core::alerts::category_answered_key(
+            picket_core::alerts::AnsweredBy::Provider("q9"),
+            None,
+            domain,
+        )
+    };
+    let alert = |k: String| {
+        let st = s.c.state.clone();
+        async move { st.alerts.get_by_key(&k).await.unwrap() }
+    };
+
+    // The Block first, then the answers: each device's arrive in one batch.
+    s.post(vec![s.late("q9", "bad.first.example", "block", &now_ts())])
+        .await;
+    blocks_checked(&s.c).await;
+    let check = json!({"t": "check", "ts": at(3), "boot": "b1", "seq": s.next(), "profile": "nolog",
+                       "qname": "bad.first.example", "qtype": "A", "late": false, "answer": true, "retry": []});
+    s.post(vec![
+        first("bad.first.example", 1),
+        second("bad.first.example", 2),
+        first("bad.first.example", 4),
+        check,
+    ])
+    .await;
+    let a = alert(key("mac:aa:00:00:00:00:0a", "first.example"))
+        .await
+        .expect("the first device's alert");
+    assert_eq!(a.count, 2, "its own two answers");
+    assert_eq!(a.details["answered_at"], json!(at(1)), "its oldest answer");
+    assert_eq!(a.details["device_key"], "mac:aa:00:00:00:00:0a");
+    assert_eq!(a.details["evidence_retained"], true);
+    assert_eq!(a.edge.as_deref(), Some(edge.as_str()));
+    let b = alert(key("addr:192.168.1.141", "first.example"))
+        .await
+        .expect("the second device's alert");
+    assert_eq!(b.count, 1);
+    assert_eq!(b.details["answered_at"], json!(at(2)));
+    assert_eq!(b.details["source_addr"], "192.168.1.141");
+    let u = alert(unrecorded("first.example"))
+        .await
+        .expect("the answer no record holds");
+    assert_eq!(u.count, 1);
+    assert_eq!(u.details["unrecorded_answers"], 1);
+    assert_eq!(u.details["evidence_retained"], false);
+    assert!(u.details.get("device").is_none() && u.details.get("answered_at").is_none());
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM alerts WHERE kind = 'category_answered'"
+        )
+        .await,
+        3
+    );
+    // Context: the first device's first answer; none for the others.
+    let (st, v) = common::bundles::get(&s.c, &format!("/alerts/{}", a.id)).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["device_context"]["at"], json!(at(1)));
+    assert_eq!(v["device_context"]["device_key"], "mac:aa:00:00:00:00:0a");
+    for id in [b.id, u.id] {
+        let (_, v) = common::bundles::get(&s.c, &format!("/alerts/{id}")).await;
+        assert!(v["device_context"].is_null(), "{v}");
+    }
+    // Evidence: each device's own records only; none for the answer no record holds.
+    let c = &s.c;
+    let copies = |id: i64| async move {
+        q::<i64>(
+            c,
+            &format!("SELECT count(*) FROM alert_evidence WHERE alert_id = {id}"),
+        )
+        .await
+    };
+    wait_for("each device's evidence", 20, || async {
+        copies(a.id).await == 2 && copies(b.id).await == 1
+    })
+    .await;
+    assert_eq!(copies(u.id).await, 0);
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            &format!(
+                "SELECT count(*) FROM alert_evidence_rules WHERE alert_id = {}",
+                u.id
+            )
+        )
+        .await,
+        0
+    );
+
+    // The answers first, then the Block: its scan raises one alert per device.
+    s.post(vec![
+        first("bad.second.example", 5),
+        second("bad.second.example", 6),
+    ])
+    .await;
+    s.post(vec![s.late("q9", "bad.second.example", "block", &now_ts())])
+        .await;
+    blocks_checked(&s.c).await;
+    for (device, secs) in [("mac:aa:00:00:00:00:0a", 5), ("addr:192.168.1.141", 6)] {
+        let a = alert(key(device, "second.example"))
+            .await
+            .unwrap_or_else(|| panic!("{device}'s alert from the scan"));
+        assert_eq!(a.count, 1, "{device}");
+        assert_eq!(a.details["answered_at"], json!(at(secs)), "{device}");
+    }
+    assert!(alert(unrecorded("second.example")).await.is_none());
 }

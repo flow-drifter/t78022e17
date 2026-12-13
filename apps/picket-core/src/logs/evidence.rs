@@ -72,6 +72,10 @@ pub struct EvidenceRule {
     /// record's `<edge>/<device_key>`, else its `device`, else its client address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Only this edge's records (`category_answered` keys on the edge and device): the same
+    /// address or name on another edge is another network's device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<String>,
     /// Only records of these profiles (empty: any).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<String>,
@@ -141,6 +145,7 @@ impl EvidenceRule {
     /// The device, profile and decision filters.
     fn filters(&self, r: &Rec) -> bool {
         self.device.as_ref().is_none_or(|d| *d == group_of(r))
+            && self.edge.as_ref().is_none_or(|e| *e == r.edge)
             && (self.profiles.is_empty() || r.profile.as_ref().is_some_and(|p| self.profiles.contains(p)))
             && (self.decisions.is_empty() || self.decisions.contains(&r.decision))
     }

@@ -1134,6 +1134,10 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
     // record keeps no waterfall: nothing shows it (decision record 0043).
     let trace = q.us.trace.take();
     let trace_json = if transition_only { None } else { json_opt(&trace) };
+    // A transition-only record serves core's replay alone: it never carries the device's MAC,
+    // network, key or tags, whatever the edge sent.
+    let who = asker_of(&q);
+    let device = |v: Option<String>| v.filter(|_| !transition_only);
     let r = q.reason.as_ref();
     EventRow {
         edge_id: edge.to_string(),
@@ -1175,32 +1179,34 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         timings_json: json_str(&q.us),
         trace_json,
         edns_json: json_opt(&q.edns),
-        selected: q.selected.map(|s| s.as_str().to_string()),
+        selected: who.selected,
         attempt_id: q.attempt_id.clone(),
         publication_id: q.publication_id.and_then(|p| i64::try_from(p).ok()),
         temp_allowed: q.temp_allowed,
-        // A transition-only record serves core's replay alone: it never carries the device's
-        // MAC, network, key or tags, whatever the edge sent.
-        mac: q
-            .mac
-            .clone()
-            .filter(|m| !transition_only && picket_api::unifi::is_mac(m)),
-        network: q
-            .network
-            .clone()
-            .filter(|n| !transition_only && picket_api::unifi::is_object_id(n)),
+        mac: device(who.mac),
+        network: device(who.network),
+        assignment: who.assignment,
+        refusal: who.refusal,
+        device_key: device(who.device_key),
+        ctags: device(who.ctags),
+        transition_only,
+    }
+}
+
+/// Who asked, as the `events` row of `q` keeps it: its source address and device name, how the
+/// edge chose its profile, and an integrated edge's evidence, each checked here (a value that
+/// isn't one is left out). Nothing is added from elsewhere.
+pub fn asker_of(q: &picket_api::logs::QueryRecord) -> crate::lookups::answered::Asker {
+    crate::lookups::answered::Asker {
+        client: Some(q.source_addr.clone()),
+        device: q.device.clone(),
+        selected: q.selected.map(|s| s.as_str().to_string()),
+        mac: q.mac.clone().filter(|m| picket_api::unifi::is_mac(m)),
+        network: q.network.clone().filter(|n| picket_api::unifi::is_object_id(n)),
         assignment: q.assignment.clone().filter(|a| crate::unifi::api::is_hex64(a)),
         refusal: q.refusal.map(|r| r.as_str().to_string()),
-        device_key: q
-            .device_key
-            .clone()
-            .filter(|k| !transition_only && valid_device_key(k)),
-        ctags: if transition_only {
-            None
-        } else {
-            ctags_text(&q.ctags)
-        },
-        transition_only,
+        device_key: q.device_key.clone().filter(|k| valid_device_key(k)),
+        ctags: ctags_text(&q.ctags),
     }
 }
 
