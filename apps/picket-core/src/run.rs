@@ -150,7 +150,7 @@ pub async fn open_headless(
     shutdown: CancellationToken,
     opts: StartOptions,
 ) -> Result<Headless, ExitError> {
-    let _ = instance::require_marker(data_dir)?;
+    instance::require_instance(data_dir)?;
     // Before anything changes: another process (an older core still running, a CLI) may use
     // the directory.
     let dir_lock = instance::lock_data_dir(data_dir)?;

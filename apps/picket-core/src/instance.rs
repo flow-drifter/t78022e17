@@ -522,8 +522,9 @@ pub fn read_marker(dir: &Path) -> Result<Option<Marker>> {
     }
 }
 
-/// `run`'s first check: the marker must be there (exit 78 otherwise, naming the directory).
-pub fn require_marker(dir: &Path) -> Result<Marker, ExitError> {
+/// Check presence and shape before locking. An interrupted restore can leave a
+/// trial marker here until the journal directs startup back to the parked data.
+pub(crate) fn require_instance(dir: &Path) -> Result<Marker, ExitError> {
     let missing = || {
         ExitError::config(format!(
             "{} holds no picket-core instance (no {MARKER}); run `picket-core init --data-dir {}` to create one, \
@@ -533,12 +534,7 @@ pub fn require_marker(dir: &Path) -> Result<Marker, ExitError> {
         ))
     };
     match read_marker(dir) {
-        Ok(Some(m)) if m.format >= 1 && !m.instance_id.is_empty() => {
-            if let Some(why) = unsupported_release(&m.confirmed_release) {
-                return Err(ExitError::config(format!("{}: {why}", dir.display())));
-            }
-            Ok(m)
-        }
+        Ok(Some(m)) if m.format >= 1 && !m.instance_id.is_empty() => Ok(m),
         Ok(Some(_)) => Err(ExitError::config(format!(
             "{}/{MARKER} is malformed",
             dir.display()
@@ -546,6 +542,15 @@ pub fn require_marker(dir: &Path) -> Result<Marker, ExitError> {
         Ok(None) => Err(missing()),
         Err(e) => Err(ExitError::config(format!("{}: {e:#}", dir.display()))),
     }
+}
+
+/// Check the release floor before using the instance at `dir`.
+pub fn require_marker(dir: &Path) -> Result<Marker, ExitError> {
+    let marker = require_instance(dir)?;
+    if let Some(why) = unsupported_release(&marker.confirmed_release) {
+        return Err(ExitError::config(format!("{}: {why}", dir.display())));
+    }
+    Ok(marker)
 }
 
 /// Start-time cleanup (README §2, Restarts): temporary files and an `init` file a crash after

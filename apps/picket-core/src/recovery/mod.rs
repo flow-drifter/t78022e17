@@ -379,8 +379,11 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     if !exists(&dir(data_dir)).map_err(fail)? {
         return Ok(AtStart::default());
     }
-    remove_any(&work_dir(data_dir)).map_err(fail)?;
     let mut st = read_state(data_dir).map_err(fail)?;
+    // Check under the lock before even recovery cleanup can change a refused instance.
+    let source = install::source_dir(data_dir, st.current.as_ref()).map_err(fail)?;
+    crate::instance::require_marker(&source)?;
+    remove_any(&work_dir(data_dir)).map_err(fail)?;
     let mut out = AtStart::default();
     if let Some(mut op) = st.current.take() {
         let mut persist = |op: &Operation| write_op(data_dir, op);
@@ -396,7 +399,22 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
             Phase::Accepted | Phase::Installing => {
                 st.require_unblocked_release()?;
                 tracing::info!(operation = %op.id, "installing the accepted backup");
-                match install::install(data_dir, &mut op, &mut persist) {
+                // Acceptance may have used a different floor. Preserve a pending
+                // restore for that binary, but unwind a switch already in progress.
+                let candidate = candidate_dir(data_dir, &op.id).join(archive::DATA);
+                let unsupported = crate::instance::require_instance(&candidate)
+                    .map(|marker| crate::instance::unsupported_release(&marker.confirmed_release));
+                let installed = match unsupported {
+                    Ok(None) => install::install(data_dir, &mut op, &mut persist),
+                    Ok(Some(why)) if op.phase == Phase::Accepted => {
+                        return Err(ExitError::config(format!(
+                            "the accepted backup's {why}. Finish the restore with a release that supports both instances"
+                        )));
+                    }
+                    Ok(Some(why)) => Err(anyhow::anyhow!("the backup's {why}")),
+                    Err(e) => Err(e.into()),
+                };
+                match installed {
                     Ok(()) => out.unconfirmed = Some(op.id.clone()),
                     Err(e) if op.step.is_none() && op.phase != Phase::Starting => {
                         // Nothing was moved yet: the current state stays as it was.
@@ -890,6 +908,152 @@ mod tests {
     }
 
     #[test]
+    fn a_below_floor_backup_stays_accepted_without_touching_either_instance() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let id = accepted(dir);
+        let cand = candidate_dir(dir, &id).join(archive::DATA);
+        below_floor(&cand);
+        let before = read_state(dir).unwrap();
+        for _ in 0..2 {
+            let error = upgrade::prepare(dir).unwrap_err();
+            assert_eq!(error.code, crate::error::EXIT_CONFIG);
+            assert!(error.message.contains("upgrade floor"), "{error}");
+            assert_eq!(read_state(dir).unwrap(), before);
+            assert_eq!(file(dir, "feeds/x"), "old");
+            assert_eq!(tag_of(&cand), "new", "carry must not run");
+            assert!(!previous_dir(dir, &id).exists());
+        }
+    }
+
+    fn below_floor(dir: &Path) {
+        let mut marker = crate::instance::require_marker(dir).unwrap();
+        marker.confirmed_release = "0.0.0".into();
+        fs::write(
+            dir.join(crate::instance::MARKER),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_missing_candidate_marker_fails_the_restore_without_blocking_startup() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let id = accepted(dir);
+        let cand = candidate_dir(dir, &id).join(archive::DATA);
+        fs::remove_file(cand.join(crate::instance::MARKER)).unwrap();
+        assert!(upgrade::prepare(dir).unwrap().unconfirmed.is_none());
+        assert_eq!(file(dir, "feeds/x"), "old");
+        assert_eq!(read_state(dir).unwrap().recent[0].phase, Phase::Failed);
+    }
+
+    #[test]
+    fn a_below_floor_instance_keeps_recovery_scratch_untouched() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        instance(dir, "old");
+        below_floor(dir);
+        fs::create_dir_all(work_dir(dir)).unwrap();
+        let error = upgrade::prepare(dir).unwrap_err();
+        assert_eq!(error.code, crate::error::EXIT_CONFIG);
+        assert!(work_dir(dir).exists());
+        assert!(!super::dir(dir).join(STATE_FILE).exists());
+    }
+
+    #[test]
+    fn a_below_floor_trial_can_finish_rolling_back_to_a_supported_instance() {
+        for stop in [None, Some(Step::Unplace), Some(Step::Unpark)] {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path();
+            accepted(dir);
+            at_start(dir).unwrap();
+            below_floor(dir);
+            if stop.is_some() {
+                let mut op = read_state(dir).unwrap().current.unwrap();
+                install::roll_back(dir, &mut op, &mut |o| {
+                    write_op(dir, o)?;
+                    anyhow::ensure!(o.step != stop, "stopped");
+                    Ok(())
+                })
+                .unwrap_err();
+            }
+            assert!(upgrade::prepare(dir).unwrap().unconfirmed.is_none());
+            assert_eq!(file(dir, "feeds/x"), "old");
+            assert_eq!(crate::instance::require_marker(dir).unwrap().instance_id, "i-old");
+            assert_eq!(read_state(dir).unwrap().recent[0].phase, Phase::Failed);
+        }
+    }
+
+    #[test]
+    fn an_interrupted_install_rolls_back_if_the_candidate_is_now_below_floor() {
+        for stop_after in [Step::Park, Step::Place] {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path();
+            let id = accepted(dir);
+            let mut op = read_state(dir).unwrap().current.unwrap();
+            // Stop at the end of the step, before recording the following one.
+            install::install(dir, &mut op, &mut |o| {
+                if (stop_after == Step::Park && o.step == Some(Step::Place)) || o.phase == Phase::Starting {
+                    anyhow::bail!("stopped");
+                }
+                write_op(dir, o)
+            })
+            .unwrap_err();
+            assert_eq!(read_state(dir).unwrap().current.unwrap().step, Some(stop_after));
+            below_floor(&candidate_dir(dir, &id).join(archive::DATA));
+            if stop_after == Step::Place {
+                below_floor(dir);
+            }
+            assert!(upgrade::prepare(dir).unwrap().unconfirmed.is_none());
+            assert_eq!(file(dir, "feeds/x"), "old");
+            assert_eq!(read_state(dir).unwrap().recent[0].phase, Phase::Failed);
+        }
+    }
+
+    #[test]
+    fn a_partial_placement_never_labels_failed_files_with_the_original_marker() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let id = accepted(dir);
+        let mut op = read_state(dir).unwrap().current.unwrap();
+        install::install(dir, &mut op, &mut |o| {
+            write_op(dir, o)?;
+            anyhow::ensure!(o.step != Some(Step::Place), "stopped");
+            Ok(())
+        })
+        .unwrap_err();
+        let cand = candidate_dir(dir, &id).join(archive::DATA);
+        // The first file moved, but the live marker still names the original.
+        fs::rename(cand.join("core.db"), dir.join("core.db")).unwrap();
+        below_floor(&cand);
+        upgrade::prepare(dir).unwrap();
+        let failed = failed_dir(dir, &id);
+        assert!(failed.join("core.db").is_file());
+        assert!(!failed.join(crate::instance::MARKER).exists());
+        assert_eq!(crate::instance::require_marker(dir).unwrap().instance_id, "i-old");
+        assert_eq!(file(dir, "feeds/x"), "old");
+    }
+
+    #[test]
+    fn a_below_floor_rollback_source_is_refused_before_cleanup() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let id = accepted(dir);
+        at_start(dir).unwrap();
+        let prev = previous_dir(dir, &id);
+        below_floor(&prev);
+        let before = read_state(dir).unwrap();
+        fs::create_dir_all(work_dir(dir)).unwrap();
+        let error = upgrade::prepare(dir).unwrap_err();
+        assert_eq!(error.code, crate::error::EXIT_CONFIG);
+        assert_eq!(read_state(dir).unwrap(), before);
+        assert!(work_dir(dir).exists());
+        assert_eq!(file(dir, "feeds/x"), "new");
+        assert_eq!(file(&prev, "feeds/x"), "old");
+    }
+
+    #[test]
     fn a_blocked_release_leaves_an_accepted_backup_for_another_binary() {
         let d = tempfile::tempdir().unwrap();
         let id = accepted(d.path());
@@ -1007,6 +1171,12 @@ mod tests {
             "i-old"
         );
         assert_eq!(file(&failed_dir(d.path(), &id), "feeds/x"), "new");
+        assert_eq!(
+            crate::instance::require_marker(&failed_dir(d.path(), &id))
+                .unwrap()
+                .instance_id,
+            "i-new"
+        );
         let st = read_state(d.path()).unwrap();
         assert!(st.current.is_none());
         let op = &st.recent[0];

@@ -353,7 +353,7 @@ fn reexec_with_env(data_dir: &Path) -> Result<(), ExitError> {
         return Ok(());
     }
     // Without the marker there is nothing to re-execute for: report it now.
-    crate::instance::require_marker(data_dir)?;
+    crate::instance::require_instance(data_dir)?;
     let exe = std::env::current_exe().map_err(|e| ExitError::new(1, format!("current_exe: {e}")))?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1))
@@ -397,9 +397,11 @@ fn read_password_tty() -> Result<String, ExitError> {
     Ok(a)
 }
 
-/// A stopped upgrade still owns the live data until startup rolls it back.
-/// An offline edit now would disappear when the parked copy returns.
+/// The live directory can hold a partial install or an unconfirmed trial.
+/// Offline edits would disappear when startup restores the parked copy.
 fn lock_offline(dir: &Path) -> Result<(crate::instance::DataDirLock, crate::recovery::State), ExitError> {
+    use crate::recovery::Phase;
+
     crate::instance::require_marker(dir)?;
     let lock = crate::instance::lock_data_dir(dir)?;
     crate::instance::require_marker(dir)?;
@@ -408,10 +410,10 @@ fn lock_offline(dir: &Path) -> Result<(crate::instance::DataDirLock, crate::reco
     if journal
         .current
         .as_ref()
-        .is_some_and(|op| op.upgrade_to.is_some() && !op.phase.is_final())
+        .is_some_and(|op| matches!(op.phase, Phase::Installing | Phase::Starting | Phase::RollingBack))
     {
         return Err(ExitError::config(
-            "an upgrade was interrupted. Start core to finish rollback first",
+            "instance recovery was interrupted. Start a compatible core to finish recovery first",
         ));
     }
     Ok((lock, journal))
