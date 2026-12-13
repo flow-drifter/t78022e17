@@ -103,8 +103,9 @@ async fn detail(
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<query::LogDetail>> {
     let store = s.logs.writer().store().clone();
+    let now = s.clock.now_ts();
     let d =
-        s.db.read(move |c| query::detail(&store, c, &id))
+        s.db.read(move |c| query::detail(&store, c, &id, &now))
             .await
             .map_err(map_err)?
             .ok_or_else(|| ApiError::not_found("no such record (it may have aged out of the log)"))?;

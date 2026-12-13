@@ -489,6 +489,11 @@ fn edge_sets(spec: &RaiseSpec, param: &str) -> (String, bool) {
 }
 
 impl Alerts {
+    /// Now, by the alerts' clock.
+    pub fn now_ts(&self) -> String {
+        self.clock.now_ts()
+    }
+
     pub fn new(db: Db, events: UiEvents, clock: Arc<Clock>) -> Self {
         Self {
             db,
@@ -1516,6 +1521,9 @@ fn delete_alert_rows_in(tx: &rusqlite::Transaction<'_>, id: i64) -> rusqlite::Re
         "DELETE FROM wire_examples WHERE alert_id = ?1",
         "DELETE FROM alert_evidence_answers WHERE alert_id = ?1",
         "DELETE FROM alert_evidence_rules WHERE alert_id = ?1",
+        "DELETE FROM alert_device_context WHERE alert_id = ?1",
+        "DELETE FROM alert_device_neighbours WHERE alert_id = ?1",
+        "DELETE FROM alert_device_parents WHERE alert_id = ?1",
         "DELETE FROM alerts WHERE id = ?1",
     ];
     for sql in STMTS {

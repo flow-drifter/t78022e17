@@ -169,6 +169,10 @@ pub struct MockState {
     pub diag_replies: Vec<picket_api::diag::Reply>,
     /// Controller reads the designated edge sent (`POST /v1/unifi/inventory`, #729).
     pub inventories: Vec<picket_api::unifi::Inventory>,
+    /// Topology batches it sent (`POST /v1/unifi/topology`, #729), acknowledged.
+    pub topologies: Vec<picket_api::unifi::Topology>,
+    /// Answer the next topology batches with 503.
+    pub topology_fail: u32,
 }
 
 /// A LAN CA stand-in for CSR tests.
@@ -638,6 +642,32 @@ async fn handle(
         };
         st.lock().unwrap().inventories.push(inv);
         return Ok(resp(200, "{}"));
+    }
+    if path == picket_api::edge_api::paths::UNIFI_TOPOLOGY {
+        let body = req
+            .into_body()
+            .collect()
+            .await
+            .map(|b| b.to_bytes())
+            .unwrap_or_default();
+        let mut text = String::new();
+        if flate2::read::GzDecoder::new(&body[..])
+            .read_to_string(&mut text)
+            .is_err()
+        {
+            return Ok(resp(400, ""));
+        }
+        let Ok(t) = serde_json::from_str::<picket_api::unifi::Topology>(&text) else {
+            return Ok(resp(400, ""));
+        };
+        let mut s = st.lock().unwrap();
+        if s.topology_fail > 0 {
+            s.topology_fail -= 1;
+            return Ok(resp(503, ""));
+        }
+        let ack = serde_json::json!({"batch_id": t.batch_id, "stored": t.events.len(), "duplicates": 0});
+        s.topologies.push(t);
+        return Ok(resp(200, ack.to_string()));
     }
     if path == "/v1/csr" {
         let body = req

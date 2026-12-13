@@ -107,9 +107,13 @@ pub struct Schema {
 /// (`unifi_reads`), each site's last complete read (`unifi_sites`), bindings of networks, client
 /// groups and device tags to profiles (`unifi_bindings`), the assignments issued to edges
 /// (`unifi_assignments`, `unifi_edge_state`) and controller writes (`unifi_writes`).
+/// Version 38: UniFi event-time topology (#729): timestamped moves (`unifi_topology`, with their
+/// addresses in `unifi_topology_ips`), the times they cover (`unifi_topology_spans`) and those
+/// they can't (`unifi_topology_gaps`), and each alert's device context at its event time
+/// (`alert_device_context`, `alert_device_neighbours`, `alert_device_parents`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 37,
+    version: 38,
     sql: CORE_SQL,
 };
 
@@ -2270,6 +2274,125 @@ CREATE TABLE unifi_writes (
     verified_observed_at TEXT
 ) STRICT;
 CREATE INDEX unifi_writes_requested ON unifi_writes(requested_at);
+
+-- Where each client and UniFi device of a site was attached, and from when (#729): one row per
+-- change, from the designated edge's snapshots and the controller's history. at: at_ms as a
+-- timestamp, for retention, which keeps each MAC's last row before the query-log window (its
+-- state at the window's start). event_key: the edge's key, unique per site.
+CREATE TABLE unifi_topology (
+    id INTEGER PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    mac TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    device INTEGER NOT NULL,
+    name TEXT,
+    network_id TEXT,
+    wired INTEGER,
+    switch_mac TEXT,
+    port INTEGER,
+    ap_mac TEXT,
+    essid TEXT,
+    clock_ahead INTEGER NOT NULL,
+    received_at TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX unifi_topology_key ON unifi_topology(site_id, event_key);
+CREATE INDEX unifi_topology_mac ON unifi_topology(site_id, mac, at_ms);
+CREATE INDEX unifi_topology_port ON unifi_topology(site_id, switch_mac, port, at_ms) WHERE switch_mac IS NOT NULL;
+CREATE INDEX unifi_topology_at ON unifi_topology(at);
+
+-- The addresses a snapshot row saw the MAC use (deleted with their row).
+CREATE TABLE unifi_topology_ips (
+    topology_id INTEGER NOT NULL,
+    ip TEXT NOT NULL,
+    PRIMARY KEY (topology_id, ip)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX unifi_topology_ips_ip ON unifi_topology_ips(ip);
+
+-- Times a site's topology is complete for: the controller history read in full, and snapshots
+-- at most unifi::SNAPSHOT_GAP_MS apart. to_at: to_ms as a timestamp, for retention.
+CREATE TABLE unifi_topology_spans (
+    id INTEGER PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    from_ms INTEGER NOT NULL,
+    to_ms INTEGER NOT NULL,
+    to_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX unifi_topology_spans_site ON unifi_topology_spans(site_id, kind, to_ms);
+
+-- Times the designated edge reported it couldn't read (truncated, unsupported, backfill_bound).
+CREATE TABLE unifi_topology_gaps (
+    id INTEGER PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    from_ms INTEGER NOT NULL,
+    to_ms INTEGER NOT NULL,
+    to_at TEXT NOT NULL,
+    reason TEXT NOT NULL
+) STRICT;
+CREATE INDEX unifi_topology_gaps_site ON unifi_topology_gaps(site_id, to_ms);
+
+-- The device context of the record that raised an alert, worked out at the record's time and
+-- kept with the alert, so it outlives the topology history. identity: how the MAC is known
+-- (observed on ingress, inferred from an address, unknown); location: observed, stale or
+-- unknown; flags: space-separated (gap, address_reused, clock_ambiguous, disconnected,
+-- neighbours_truncated). enrich_until: while the location is unknown or stale, a later topology
+-- batch may still fill it from evidence at or before at_ms.
+CREATE TABLE alert_device_context (
+    alert_id INTEGER PRIMARY KEY,
+    edge_id TEXT NOT NULL,
+    site_id TEXT,
+    at TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    record_id TEXT NOT NULL,
+    source_addr TEXT NOT NULL,
+    mac TEXT,
+    device_key TEXT,
+    network_id TEXT,
+    assignment_id TEXT,
+    profile_id TEXT,
+    selected TEXT,
+    refusal TEXT,
+    ctags TEXT,
+    identity TEXT NOT NULL,
+    location TEXT NOT NULL,
+    name TEXT,
+    device INTEGER,
+    wired INTEGER,
+    switch_mac TEXT,
+    port INTEGER,
+    ap_mac TEXT,
+    essid TEXT,
+    located_at_ms INTEGER,
+    gap_reason TEXT,
+    flags TEXT NOT NULL,
+    enrich_until_ms INTEGER,
+    resolved_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX alert_device_context_enrich ON alert_device_context(site_id, enrich_until_ms) WHERE enrich_until_ms IS NOT NULL;
+
+-- The devices that shared the alert device's port at its time, at most unifi::MAX_NEIGHBOURS.
+CREATE TABLE alert_device_neighbours (
+    alert_id INTEGER NOT NULL,
+    mac TEXT NOT NULL,
+    name TEXT,
+    device INTEGER NOT NULL,
+    PRIMARY KEY (alert_id, mac)
+) STRICT, WITHOUT ROWID;
+
+-- The controller-reported uplinks above it at its time, nearest first (depth 1), at most
+-- unifi::MAX_PARENTS.
+CREATE TABLE alert_device_parents (
+    alert_id INTEGER NOT NULL,
+    depth INTEGER NOT NULL,
+    mac TEXT NOT NULL,
+    name TEXT,
+    port INTEGER,
+    PRIMARY KEY (alert_id, depth)
+) STRICT, WITHOUT ROWID;
 "#;
 
 /// `metrics.db`'s tables and indexes.
@@ -2329,6 +2452,9 @@ mod tests {
     const CORE_TABLES: &[&str] = &[
         "activation_query_bounds",
         "activation_windows",
+        "alert_device_context",
+        "alert_device_neighbours",
+        "alert_device_parents",
         "alert_evidence",
         "alert_evidence_answers",
         "alert_evidence_counts",
@@ -2432,6 +2558,10 @@ mod tests {
         "unifi_edge_state",
         "unifi_reads",
         "unifi_sites",
+        "unifi_topology",
+        "unifi_topology_gaps",
+        "unifi_topology_ips",
+        "unifi_topology_spans",
         "unifi_writes",
         "upstream_groups",
         "upstreams",
