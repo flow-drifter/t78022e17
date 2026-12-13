@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mockApi, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
@@ -57,6 +57,30 @@ describe("UniFi assignments", () => {
     expect(await sheet.findByRole("checkbox", { name: /Pupils/ })).toBeDisabled();
     expect(sheet.queryByRole("checkbox", { name: /Other/ })).toBeNull();
     expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
+  });
+
+  it("drops obsolete client edits when the controller reports new values", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(true);
+    const { queryClient } = renderApp("/client-devices?edge=north");
+    await user.click(await screen.findByRole("button", { name: client.name }, T));
+    const alias = await screen.findByLabelText("Client alias");
+    await user.type(alias, " draft");
+    await user.click(await screen.findByRole("checkbox", { name: /Pupils/ }));
+    await user.click(screen.getByRole("button", { name: "Update membership in UniFi" }));
+    expect(await screen.findByRole("alertdialog")).toBeVisible();
+    act(() => {
+      queryClient.setQueryData(["unifi", "clients", scope.edge], [{ ...client, name: "New alias", groups: [group.id] }]);
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByLabelText("Client alias")).toHaveValue("New alias");
+    expect(screen.getByRole("button", { name: "Rename in UniFi" })).toBeDisabled();
+    act(() => {
+      queryClient.setQueryData(["unifi", "clients", scope.edge], [client]);
+    });
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Pupils/ })).not.toBeChecked());
+    expect(screen.getByRole("button", { name: "Update membership in UniFi" })).toBeDisabled();
+    expect(calls.some((c) => c.method !== "GET")).toBe(false);
   });
 
   it("writes only mapped membership deltas and distinguishes accepted from activated", async () => {

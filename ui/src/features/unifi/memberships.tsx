@@ -122,6 +122,15 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
   const canEditMemberships = writable && (clientDevice ? capabilities?.groups : capabilities?.tags);
   const [alias, setAlias] = React.useState(d.name ?? "");
   const [edits, setEdits] = React.useState<Record<string, boolean>>({});
+  // Keep write receipts visible across refreshes, but never offer to undo
+  // an external rename or membership change using an old draft.
+  const source = JSON.stringify([d.name, [...memberships].sort()]);
+  const [previous, setPrevious] = React.useState(source);
+  if (source !== previous) {
+    setPrevious(source);
+    setAlias(d.name ?? "");
+    setEdits({});
+  }
   const kind = clientDevice ? "client_group" : "device_tag";
   const mapped = groups.data?.flatMap((g) => {
     const binding = g.bindings.find((b) => b.edge === d.edge && b.state === "active");
@@ -156,7 +165,7 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
               </label>
             ))}
             <p className="text-small text-muted-foreground">Unrelated memberships stay unchanged.</p>
-            <ControllerWrite disabled={!changes.add.length && !changes.remove.length} label="Update membership in UniFi"
+            <ControllerWrite disabled={!canEditMemberships || groups.isError || (!changes.add.length && !changes.remove.length)} label="Update membership in UniFi"
               preview={<>
                 <p><SafeText>{d.name || d.mac}</SafeText> · <SafeText>{d.mac}</SafeText></p>
                 {mapped.filter((g) => changes.add.includes(g.id) || changes.remove.includes(g.id)).map((g) => (

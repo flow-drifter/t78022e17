@@ -83,7 +83,7 @@ export function SiteNetworksPage() {
         </div>)}
       </Panel>}
       <DetailSheet open={!!current} title={current?.name ?? "Assignment"} onClose={() => change(edge)}>
-        {current && <BindingEditor key={keyOf(current)} row={current} close={() => change(edge)} />}
+        {current && <BindingEditor key={JSON.stringify([keyOf(current), current.bindings])} row={current} close={() => change(edge)} />}
       </DetailSheet>
     </div>
   );
