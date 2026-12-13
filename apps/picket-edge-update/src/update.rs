@@ -198,7 +198,13 @@ impl Run<'_> {
                 ));
                 let pending = self.open_data().map(|d| read_pending(&d));
                 let (request_id, version) = pending.as_ref().map(PendingFile::ids).unwrap_or_default();
-                let r = self.write_result(Outcome::Failed, Some(stage::ROLLBACK), request_id, version);
+                let r = self.write_result(
+                    &self.result_id,
+                    Outcome::Failed,
+                    Some(stage::ROLLBACK),
+                    request_id,
+                    version,
+                );
                 self.delete_pending(pending.as_ref())?;
                 return Ok(RunEnd::Result(r));
             }
@@ -365,7 +371,7 @@ impl Run<'_> {
 
         // Success: the result first, so a failed or interrupted snapshot delete can't later
         // trigger a rollback (see `recover`).
-        let r = self.write_result(Outcome::Ok, None, request_id, version.clone());
+        let r = self.write_result(&self.result_id, Outcome::Ok, None, request_id, version.clone());
         if self.unrecorded.get() {
             // Until the edge can see this run's success it has only a trial.
             // Preserve the snapshot and request for interrupted-run recovery.
@@ -719,10 +725,20 @@ impl Run<'_> {
                 " (recorded in another boot)"
             }
         ));
-        // Recovery belongs to the interrupted run. A failed attempt must neither
-        // replace its result ID nor consume a new request waiting behind it.
-        self.roll_back(snap, same_boot)
-            .with_context(|| format!("still restoring from {}", snapshot::NAME))?;
+        if let Err(e) = self.roll_back(snap, same_boot) {
+            // Report the interrupted run once under its saved ID. A waiting
+            // request may belong to a different transfer and must survive.
+            if recorded.is_none() {
+                self.write_result(
+                    &m.result_id,
+                    Outcome::Failed,
+                    Some(stage::ROLLBACK),
+                    m.request_id.clone(),
+                    m.version.clone(),
+                );
+            }
+            crate::bail!("still restoring from {}: {e}", snapshot::NAME);
+        }
         if recorded.is_some() {
             return self.finish_recorded(snap);
         }
@@ -932,13 +948,14 @@ impl Run<'_> {
     /// the updater tries the pending request again.
     fn write_result(
         &self,
+        result_id: &str,
         outcome: Outcome,
         failed_stage: Option<&str>,
         request_id: Option<String>,
         version: String,
     ) -> UpdateResult {
         let r = UpdateResult {
-            result_id: self.result_id.clone(),
+            result_id: result_id.to_owned(),
             request_id,
             outcome,
             stage: failed_stage.map(String::from),
@@ -979,7 +996,7 @@ impl Run<'_> {
         request_id: Option<String>,
         version: String,
     ) -> Result<RunEnd> {
-        let r = self.write_result(outcome, failed_stage, request_id, version);
+        let r = self.write_result(&self.result_id, outcome, failed_stage, request_id, version);
         self.delete_pending(Some(pending))?;
         Ok(RunEnd::Result(r))
     }
