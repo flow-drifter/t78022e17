@@ -177,7 +177,11 @@ pub fn roll_back(
     }
     if op.step == Some(Step::Unplace) {
         durable_dir(data_dir, &failed)?;
-        keep_marker(data_dir, &failed)?;
+        // An interrupted Place can leave a partial candidate beside the
+        // original marker. Only a completed placement has a trial identity.
+        if op.installed_at.is_some() {
+            keep_marker(data_dir, &failed)?;
+        }
         move_items(data_dir, &failed)?;
         op.step = Some(Step::Unpark);
         persist(op)?;

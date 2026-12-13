@@ -26,6 +26,12 @@ instances. If the switch was already underway, core rolls back to the supported
 original instance. During rollback the floor applies to the parked instance,
 even when the trial's marker has already replaced the live one.
 
+While installation, trial startup or rollback is unfinished, offline commands
+that open the database must wait for a compatible core to finish recovery.
+An interrupted placement can leave only part of the candidate under
+`recovery/failed/<id>`. Core omits the instance marker from these partial
+files so they cannot be mistaken for a complete instance.
+
 Core shows a hold for an edge reporting a version below the floor. It withdraws offers,
 refuses install requests and leaves the working policy in place. The withdrawal still
 carries pending temporary allow revocations. The edge applies and acknowledges them

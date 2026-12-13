@@ -1012,6 +1012,30 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_placement_never_labels_failed_files_with_the_original_marker() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let id = accepted(dir);
+        let mut op = read_state(dir).unwrap().current.unwrap();
+        install::install(dir, &mut op, &mut |o| {
+            write_op(dir, o)?;
+            anyhow::ensure!(o.step != Some(Step::Place), "stopped");
+            Ok(())
+        })
+        .unwrap_err();
+        let cand = candidate_dir(dir, &id).join(archive::DATA);
+        // The first file moved, but the live marker still names the original.
+        fs::rename(cand.join("core.db"), dir.join("core.db")).unwrap();
+        below_floor(&cand);
+        upgrade::prepare(dir).unwrap();
+        let failed = failed_dir(dir, &id);
+        assert!(failed.join("core.db").is_file());
+        assert!(!failed.join(crate::instance::MARKER).exists());
+        assert_eq!(crate::instance::require_marker(dir).unwrap().instance_id, "i-old");
+        assert_eq!(file(dir, "feeds/x"), "old");
+    }
+
+    #[test]
     fn a_below_floor_rollback_source_is_refused_before_cleanup() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path();
@@ -1147,6 +1171,12 @@ mod tests {
             "i-old"
         );
         assert_eq!(file(&failed_dir(d.path(), &id), "feeds/x"), "new");
+        assert_eq!(
+            crate::instance::require_marker(&failed_dir(d.path(), &id))
+                .unwrap()
+                .instance_id,
+            "i-new"
+        );
         let st = read_state(d.path()).unwrap();
         assert!(st.current.is_none());
         let op = &st.recent[0];

@@ -820,12 +820,9 @@ fn release_info_reports_the_compiled_upgrade_floor_without_an_instance() {
     );
 }
 
-#[test]
-fn run_restores_the_supported_instance_after_a_below_floor_backup_trial() {
+fn install_backup_trial(dir: &Path) -> std::path::PathBuf {
     use picket_core::recovery;
 
-    let (d, init, _, _) = init_dir();
-    let dir = d.path();
     let archive = dir.join("instance.tar.zst");
     for (cmd, arg) in [("backup", "--output"), ("recover", "--archive")] {
         let out = run_bin(&[
@@ -838,14 +835,52 @@ fn run_restores_the_supported_instance_after_a_below_floor_backup_trial() {
         assert!(out.status.success(), "{}", stderr(&out));
     }
     fs::write(dir.join("logs/probe"), b"before restore").unwrap();
-    // Simulate the accepting binary stopping after installation. Only the
-    // parked instance meets the next binary's floor.
-    {
-        let _lock = instance::lock_data_dir(dir).unwrap();
-        assert!(recovery::at_start(dir).unwrap().unconfirmed.is_some());
-        assert!(!dir.join("logs/probe").exists());
-        set_confirmed_release(dir, "0.0.0");
+    let _lock = instance::lock_data_dir(dir).unwrap();
+    let id = recovery::at_start(dir).unwrap().unconfirmed.unwrap();
+    assert!(!dir.join("logs/probe").exists());
+    recovery::previous_dir(dir, &id)
+}
+
+#[test]
+fn offline_edits_are_refused_when_the_floor_prevents_trial_rollback() {
+    let (d, _, _, _) = init_dir();
+    let dir = d.path();
+    let prev = install_backup_trial(dir);
+    set_confirmed_release(&prev, "0.0.0");
+    let path = dir.to_str().unwrap();
+    let run = run_bin(&["run", "--data-dir", path]);
+    assert_eq!(run.status.code(), Some(78), "{}", stderr(&run));
+    assert!(stderr(&run).contains("upgrade floor"));
+    let key = picket_api::ids::fingerprint_spki(b"an edge key");
+    let db = fs::read(dir.join("core.db")).unwrap();
+    for out in [
+        run_bin(&["passwd", "--generate", "--data-dir", path]),
+        run_bin(&[
+            "edges",
+            "add",
+            "--data-dir",
+            path,
+            "--name",
+            "edge",
+            "--key",
+            &key,
+        ]),
+    ] {
+        assert_eq!(out.status.code(), Some(78), "{}", stderr(&out));
+        assert!(stderr(&out).contains("recovery"), "{}", stderr(&out));
     }
+    assert_eq!(fs::read(dir.join("core.db")).unwrap(), db);
+    assert_eq!(fs::read(prev.join("logs/probe")).unwrap(), b"before restore");
+}
+
+#[test]
+fn run_restores_the_supported_instance_after_a_below_floor_backup_trial() {
+    use picket_core::recovery;
+
+    let (d, init, _, _) = init_dir();
+    let dir = d.path();
+    install_backup_trial(dir);
+    set_confirmed_release(dir, "0.0.0");
     let (child, _) = spawn_run(dir);
     kill(child);
     assert_eq!(instance::require_marker(dir).unwrap(), init.marker);
