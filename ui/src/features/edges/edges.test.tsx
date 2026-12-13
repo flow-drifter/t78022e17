@@ -1126,6 +1126,24 @@ describe("an edge's settings", () => {
     expect(within(debian).getByText("4 MiB, the default on Debian.")).toBeInTheDocument();
   });
 
+  it("accepts the first stable site ID before inventory is available and keeps it on unrelated edits", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = within(await screen.findByRole("form", { name: "Edge settings" }, T));
+    const site = form.getByLabelText("UniFi site ID");
+    expect(site).toHaveValue("");
+    await user.type(site, "campus-a");
+    await user.click(form.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]?.body).toMatchObject({ unifi: { site: "campus-a" } });
+    await waitFor(() => expect(screen.getByLabelText("UniFi site ID")).toHaveValue("campus-a"), T);
+    await user.type(screen.getByLabelText("Name"), " updated");
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[1]?.body).toMatchObject({ unifi: { site: "campus-a" } });
+  });
+
   it("save what was changed and follow it to the edge", async () => {
     const user = userEvent.setup();
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });

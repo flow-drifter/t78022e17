@@ -9,6 +9,7 @@ import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
 import { Button } from "@/components/ui/button";
+import { formatTime } from "@/lib/format";
 import { errorMessage } from "@/api/errors";
 
 export function useControllerStatus() {
@@ -52,6 +53,7 @@ export function InventoryHeader({ title, description }: { title: string; descrip
               <EdgeName edge={e.edge} />
               <StatusText tone={e.freshness === "current" ? "ok" : "attention"}>{e.freshness}</StatusText>
               {e.observed_at && <span>Observed <TimeAgo value={e.observed_at} /></span>}
+              {e.expires_at && <span>Expiry {formatTime(e.expires_at)}</span>}
               <span>Offered <SafeText mono>{e.issued ?? "—"}</SafeText></span>
               <span>Applied <SafeText mono>{e.applied ?? "—"}</SafeText></span>
               {e.issued && e.issued !== e.applied && <StatusText tone="attention">Awaiting activation</StatusText>}

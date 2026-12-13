@@ -102,8 +102,9 @@ Downloads and metrics require no administration session. Keep metrics disabled
 unless a collector needs them. Verify the LAN CA fingerprint over a trusted
 channel before installing a root obtained through plain HTTP.
 
-See [Network assignments and device evidence](docs/decisions/0260-network-assignments.md)
-for the DNS selection rules and the effect of UniFi firewall exceptions.
+See [Connecting UniFi Network](docs/unifi-controller.md) for setup and
+[Network assignments and device evidence](docs/decisions/0260-network-assignments.md)
+for DNS selection and the effect of UniFi firewall exceptions.
 
 ## Signing in to the UI
 
