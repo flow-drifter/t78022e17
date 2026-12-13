@@ -2735,6 +2735,7 @@
     "max_per_minute": 120
    },
    "edge_api": {
+    "bind": null,
     "port": 17443
    },
    "edges": {

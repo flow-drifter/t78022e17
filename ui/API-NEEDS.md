@@ -734,7 +734,7 @@ The UI reads these before `lib/terms.ts`; the CLI and extension can read the sam
 the description says so (`web.session_idle`, `web.session_lifetime`); for the settings core reads
 only at start (`web.port`, `web.bind`, `web.tls`, `web.cert_file`, `web.key_file`,
 `downloads.port`, `downloads.bind`, `downloads.http_port`, `metrics.enabled`, `metrics.port`, `metrics.bind`,
-`edge_api.port`) the page states "takes effect when picket-core is
+`edge_api.port`, `edge_api.bind`) the page states "takes effect when picket-core is
 restarted" from a list in `features/settings/model.ts`. Wanted in the schema:
 `x-picket.applies: "now" | "restart" | "new_sessions"` per settings property, so that list goes.
 

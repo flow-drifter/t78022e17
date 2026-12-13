@@ -4802,6 +4802,18 @@
       },
       "EdgeApiSettings": {
         "properties": {
+          "bind": {
+            "default": null,
+            "description": "The address the edge API port listens on; none (the default) listens on every address.",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket": {
+              "applies": "restart"
+            }
+          },
           "port": {
             "default": 7443,
             "description": "The edge API port (mTLS).",
@@ -18545,6 +18557,7 @@
           "edge_api": {
             "$ref": "#/components/schemas/EdgeApiSettings",
             "default": {
+              "bind": null,
               "port": 7443
             }
           },
@@ -18936,6 +18949,26 @@
           },
           "edge_api": {
             "properties": {
+              "bind": {
+                "anyOf": [
+                  {
+                    "default": null,
+                    "description": "The address the edge API port listens on; none (the default) listens on every address.",
+                    "format": "ip",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "x-picket": {
+                      "applies": "restart"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The address the edge API port listens on; none (the default) listens on every address."
+              },
               "port": {
                 "anyOf": [
                   {

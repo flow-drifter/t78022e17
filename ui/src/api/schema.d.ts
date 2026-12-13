@@ -2426,6 +2426,10 @@ export type Duration = string;
 
 export type EdgeApiSettings = {
     /**
+     * The address the edge API port listens on; none (the default) listens on every address.
+     */
+    bind?: string | null;
+    /**
      * The edge API port (mTLS).
      */
     port?: number;
@@ -8496,6 +8500,10 @@ export type SettingsPatch = {
         port?: number | null;
     };
     edge_api?: {
+        /**
+         * The address the edge API port listens on; none (the default) listens on every address.
+         */
+        bind?: string | null | null;
         /**
          * The edge API port (mTLS).
          */

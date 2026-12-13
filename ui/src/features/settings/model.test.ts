@@ -42,7 +42,7 @@ describe("the settings registry", () => {
     // Keep the service restart warnings separate from live session limits.
     for (const f of ["session_idle", "session_lifetime"]) expect(fieldDescription("WebSettings", f)).toMatch(/Applies at once/);
     expect(SETTINGS.filter((s) => s.applies === "sessions").map((s) => s.key)).toEqual(["web.session_idle", "web.session_lifetime"]);
-    expect(SETTINGS.filter((s) => s.applies === "restart").map((s) => s.key)).toEqual(["web.port", "web.bind", "web.tls", "web.cert_file", "web.key_file", "downloads.port", "downloads.bind", "downloads.http_port", "metrics.enabled", "metrics.port", "metrics.bind", "edge_api.port"]);
+    expect(SETTINGS.filter((s) => s.applies === "restart").map((s) => s.key)).toEqual(["web.port", "web.bind", "web.tls", "web.cert_file", "web.key_file", "downloads.port", "downloads.bind", "downloads.http_port", "metrics.enabled", "metrics.port", "metrics.bind", "edge_api.port", "edge_api.bind"]);
   });
 
   it("treats durations by their length, however they are written", () => {
@@ -157,6 +157,8 @@ describe("the page's own checks keep core's bounds (settings.rs `validate`)", ()
   });
 
   it("requires a separate port for each active listener and one address per bind", () => {
+    expect(problems({ "edge_api.bind": "0.0.0.0" })["edge_api.bind"]).toMatch(/one local IP/);
+    expect(problems({ "edge_api.bind": "2001:db8::2" })).toEqual({});
     expect(problems({ "web.bind": "192.0.2.1/24" })["web.bind"]).toMatch(/one local IP/);
     expect(problems({ "downloads.bind": "2001:db8::1", "metrics.bind": null })).toEqual({});
     expect(problems({ "downloads.port": 9000, "downloads.http_port": 9000 })["downloads.http_port"]).toMatch(/already used/);
