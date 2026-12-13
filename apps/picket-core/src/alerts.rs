@@ -70,14 +70,21 @@ pub enum AnsweredBy<'a> {
     Provider(&'a str),
 }
 
-/// The dedupe key of a `category_answered` alert (core.md §9 Grouping): on (feed or provider,
-/// registrable domain; a name with none uses the full name).
-pub fn category_answered_key(by: AnsweredBy<'_>, name: &str) -> String {
+/// The dedupe key of a `category_answered` alert: on (feed or provider, device, registrable
+/// domain; a name with none uses the full name). The device is the answer's edge and its
+/// [`crate::logs::evidence::group_of`] there, as `category_blocked` groups, so distinct devices
+/// asking for one name get alerts of their own. `None` is the answers no query record holds (a
+/// provider's `check` record answers): they name no device and share one alert per name.
+pub fn category_answered_key(by: AnsweredBy<'_>, device: Option<(&str, &str)>, name: &str) -> String {
     let (kind, id) = match by {
         AnsweredBy::Feed(f) => ("feed", f),
         AnsweredBy::Provider(p) => ("provider", p),
     };
-    format!("category_answered:{kind}:{id}:{}", crate::psl::grouping_key(name))
+    let domain = crate::psl::grouping_key(name);
+    match device {
+        Some((edge, group)) => format!("category_answered:{kind}:{id}:{edge}:{group}:{domain}"),
+        None => format!("category_answered:{kind}:{id}:unrecorded:{domain}"),
+    }
 }
 
 /// A `category_answered` alert's severity: warning for a `security` feed or provider, info

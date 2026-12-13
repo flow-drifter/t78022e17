@@ -53,22 +53,31 @@
 //! window starts only once its hold is taken, so retention never forgets an identity a scan
 //! that started before it may still read.
 //!
-//! The alert keys on (provider, registrable domain) ([`crate::alerts::category_answered_key`]),
-//! names the provider with its reason and detail, and offers the line for a one-click "add to
-//! manual block feed". Evidence goes through the shared capture ([`crate::logs::evidence`]): a
-//! new alert's rule (the registrable domain, the alerting profiles whose `query_log` isn't `none`, real
-//! answers) is stored with its backfill in the transaction that raises the alert, so a stop right
-//! after the commit still copies the window's matching records; then each new one is copied as it
-//! is ingested. When every profile alerting on the provider has `query_log: none` there is no rule (an
-//! empty rule's profiles would mean any profile): the alert holds no evidence. Its details say
-//! `evidence_retained` true only when a profile alerting on the provider has `query_log: all`: one with
-//! `query_log: blocked_and_problems` keeps only some of its real answers (rewrites, answers whose sync lookup
-//! failed or whose on-disk lookup was unchecked), so its rule may copy a few, but most of what the alert counts has no copy.
-//! `unrecorded_answers` counts the answers of a raise that no query record holds, whose evidence
-//! no rule can copy. `answers` and `unrecorded_answers` are the latest raise's (a raise replaces
-//! the details); the alert's `count` adds up every raise's answers. A `check` record stands for
-//! at most one answer per (profile, name, query type) and 10 minutes (decision record 0042), so a
-//! profile without `query_log: all` counts far fewer answers than one with it.
+//! The alert keys on (provider, device, registrable domain)
+//! ([`crate::alerts::category_answered_key`]): the device is the answer's edge and its
+//! [`crate::logs::evidence::group_of`] there, read from the answer's own record, so distinct
+//! devices asking for one name get alerts of their own, each counting only its answers. It names the provider with its reason and detail, the answer that
+//! raised it (`answered_at`, the record and its device), and offers the line for a one-click "add
+//! to manual block feed"; it keeps that first answer's device context
+//! ([`crate::unifi::topology::capture_in`]), so it outlives the logs. Evidence goes through the
+//! shared capture ([`crate::logs::evidence`]): a new alert's rule (the registrable domain, the
+//! device on its edge, the alerting profiles whose `query_log` isn't `none`, real answers) is
+//! stored with its backfill in the transaction that raises the alert, so a stop right after the
+//! commit still copies the window's matching records; then each new one is copied as it is
+//! ingested. When every profile alerting on the provider has `query_log: none` there is no rule
+//! (an empty rule's profiles would mean any profile): the alert holds no evidence. Its details
+//! say `evidence_retained` true only when the answer's profile has `query_log: all`: one with
+//! `query_log: blocked_and_problems` keeps only some of its real answers (rewrites, answers whose
+//! sync lookup failed or whose on-disk lookup was unchecked), so its rule may copy a few, but
+//! most of what the alert counts has no copy.
+//!
+//! Answers no query record holds name no device: they raise one alert per (provider, name) of
+//! their own, never a device's, with `unrecorded_answers` their count, no evidence and no device
+//! context; no record, topology or other answer is used to say whose they were. `answers` and
+//! `unrecorded_answers` are the latest raise's (a raise replaces the details); the alert's
+//! `count` adds up every raise's answers. A `check` record stands for at most one answer per
+//! (profile, name, query type) and 10 minutes (decision record 0042), so a profile without
+//! `query_log: all` counts far fewer answers than one with it.
 
 use std::time::Duration;
 
@@ -119,79 +128,186 @@ pub struct AnswerRef {
     pub seq: i64,
     pub ts: String,
     pub profile: Option<String>,
-    pub client: Option<String>,
-    pub device: Option<String>,
     pub qname: String,
+    pub asker: Asker,
 }
 
-/// The alert for a Block and the answers newly counted for its name: it stands for that many
-/// occurrences (the count goes up by them, as the grouped raises of retro-match do), of which
-/// `unrecorded` are in no query record (module docs).
-pub fn spec(model: &Model, b: &BlockInfo, answers: usize, unrecorded: usize) -> RaiseSpec {
+/// Who got an answer, exactly as its query record keeps it: the source address, the device's
+/// name, and an integrated edge's evidence with the device's edge-scoped key. Nothing is added
+/// from the topology or other records.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Asker {
+    pub client: Option<String>,
+    pub device: Option<String>,
+    pub selected: Option<String>,
+    pub mac: Option<String>,
+    pub network: Option<String>,
+    pub assignment: Option<String>,
+    pub refusal: Option<String>,
+    pub device_key: Option<String>,
+    pub ctags: Option<String>,
+}
+
+impl AnswerRef {
+    /// The record as alert grouping, evidence and the device context read it.
+    pub fn rec(&self) -> crate::logs::record::Rec {
+        let a = &self.asker;
+        crate::logs::record::Rec {
+            edge: self.edge.clone(),
+            boot: self.boot.clone(),
+            seq: self.seq,
+            ts: self.ts.clone(),
+            profile: self.profile.clone(),
+            qname: self.qname.clone(),
+            client_ip: a.client.clone().unwrap_or_default(),
+            device: a.device.clone(),
+            selected: a.selected.clone(),
+            mac: a.mac.clone(),
+            network: a.network.clone(),
+            assignment: a.assignment.clone(),
+            refusal: a.refusal.clone(),
+            device_key: a.device_key.clone(),
+            ctags: a.ctags.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The device an alert groups it under: its edge and [`crate::logs::evidence::group_of`].
+    pub fn group(&self) -> (String, String) {
+        (self.edge.clone(), crate::logs::evidence::group_of(&self.rec()))
+    }
+}
+
+/// Whose answers one raise counts: one device's (the answer shown, the oldest of them newly
+/// counted), or answers no query record holds, on the edge that sent the newest.
+#[derive(Clone, Copy, Debug)]
+pub enum Answered<'a> {
+    Device(&'a AnswerRef),
+    Unrecorded(Option<&'a str>),
+}
+
+/// Groups `answers` by device ([`AnswerRef::group`]), in the order they come.
+pub fn by_device<'a>(answers: impl IntoIterator<Item = &'a AnswerRef>) -> Vec<Vec<&'a AnswerRef>> {
+    let mut at: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    let mut out: Vec<Vec<&AnswerRef>> = Vec::new();
+    for a in answers {
+        let i = *at.entry(a.group()).or_insert_with(|| {
+            out.push(Vec::new());
+            out.len() - 1
+        });
+        out[i].push(a);
+    }
+    out
+}
+
+/// The alert for a Block and the answers newly counted for its name, of one device or of no
+/// query record (module docs): it stands for that many occurrences (the count goes up by them,
+/// as the grouped raises of retro-match do).
+pub fn spec(model: &Model, b: &BlockInfo, answers: usize, who: Answered<'_>) -> RaiseSpec {
     let p = model.lookup_providers.get(&b.provider);
     let security = p.is_some_and(|p| p.category == crate::config::model::Category::Security);
     let domain = crate::psl::grouping_key(&b.name);
     let pname = p.map(|p| p.name.clone()).unwrap_or_default();
+    let mut details = json!({
+        "by": "provider",
+        "provider": b.provider,
+        "provider_name": pname,
+        "name": b.name,
+        "domain": domain,
+        "reason": b.reason,
+        "detail": b.detail,
+        "obtained_at": b.obtained_at,
+        "block_source": b.source,
+        "answers": answers,
+        "unrecorded_answers": 0,
+        "evidence_retained": false,
+        "add_to_manual_block": {"feed": "manual-block", "line": format!("||{domain}^")},
+    });
+    let (key, title) = match who {
+        Answered::Device(a) => {
+            let r = a.rec();
+            let device = crate::logs::evidence::device_of(&r);
+            let group = crate::logs::evidence::group_of(&r);
+            details["evidence_retained"] = json!(keeps_answers(model, &b.provider, a.profile.as_deref()));
+            details["device"] = json!(device);
+            details["source_addr"] = json!(r.client_ip);
+            details["profile"] = json!(r.profile);
+            details["edge"] = json!(r.edge);
+            details["record"] = json!(r.api_id());
+            crate::logs::analysis::record_details(&r, &mut details);
+            (
+                crate::alerts::category_answered_key(
+                    AnsweredBy::Provider(&b.provider),
+                    Some((&a.edge, &group)),
+                    &b.name,
+                ),
+                format!(
+                    "{} got an answer for {} that lookup provider {} blocks",
+                    crate::util::sanitize_for_message(&device, 128),
+                    b.name,
+                    b.provider
+                ),
+            )
+        }
+        Answered::Unrecorded(_) => {
+            details["unrecorded_answers"] = json!(answers);
+            (
+                crate::alerts::category_answered_key(AnsweredBy::Provider(&b.provider), None, &b.name),
+                format!(
+                    "A client got an answer for {} that lookup provider {} blocks",
+                    b.name, b.provider
+                ),
+            )
+        }
+    };
     RaiseSpec::new(
         "category_answered",
         crate::alerts::category_answered_severity(security),
-        crate::alerts::category_answered_key(AnsweredBy::Provider(&b.provider), &b.name),
-        format!(
-            "A client got an answer for {} that lookup provider {} blocks",
-            b.name, b.provider
-        ),
-        json!({
-            "by": "provider",
-            "provider": b.provider,
-            "provider_name": pname,
-            "name": b.name,
-            "domain": domain,
-            "reason": b.reason,
-            "detail": b.detail,
-            "obtained_at": b.obtained_at,
-            "block_source": b.source,
-            "answers": answers,
-            "unrecorded_answers": unrecorded,
-            "evidence_retained": keeps_answers(model, &b.provider),
-            "add_to_manual_block": {"feed": "manual-block", "line": format!("||{domain}^")},
-        }),
+        key,
+        title,
+        details,
     )
     .occurrences(u32::try_from(answers).unwrap_or(u32::MAX))
 }
 
-/// Raises the provider's alert for Block `b` and `answers` newly counted answers (`unrecorded`
-/// of them in no query record), seen on `edge`, in `tx`: with its evidence rule (and backfill)
-/// when a profile alerting on the provider keeps query records, without one otherwise (module
-/// docs). `Some(made_rule)` when raised.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one raise's inputs, in the caller's transaction"
-)]
+/// Raises the provider's alert for Block `b` and `answers` newly counted answers of `who`, in
+/// `tx`. A device's alert is seen on its answer's edge, keeps the context of the answer that
+/// raised it first, and gets its evidence rule (and backfill) when a profile alerting on the
+/// provider keeps query records. Answers no record holds name no device and keep no evidence
+/// (module docs). `Some(made_rule)` when raised.
 pub fn raise_in(
     me: &crate::alerts::Alerts,
     tx: &Transaction<'_>,
     model: &Model,
     b: &BlockInfo,
     answers: usize,
-    unrecorded: usize,
-    edge: Option<&str>,
+    who: Answered<'_>,
     ch: &mut Changes,
 ) -> rusqlite::Result<Option<bool>> {
-    let mut spec = spec(model, b, answers, unrecorded);
-    if let Some(e) = edge {
-        spec = spec.seen_on_edge(e);
-    }
-    let rule = evidence_rule(model, &b.provider, &b.name);
+    let mut spec = spec(model, b, answers, who);
+    let a = match who {
+        Answered::Device(a) => a,
+        Answered::Unrecorded(edge) => {
+            if let Some(e) = edge {
+                spec = spec.seen_on_edge(e);
+            }
+            return Ok(me.raise_in(tx, &spec, ch)?.map(|_| false));
+        }
+    };
+    spec = spec.seen_on_edge(&a.edge);
+    let Some(raised) = me.raise_in(tx, &spec, ch)? else {
+        return Ok(None);
+    };
+    crate::unifi::topology::capture_in(tx, raised.id, &a.rec(), &me.now_ts())?;
+    let rule = evidence_rule(model, &b.provider, &b.name, a);
     if rule.profiles.is_empty() {
-        return Ok(me.raise_in(tx, &spec, ch)?.map(|_| false));
+        return Ok(Some(false));
     }
-    let raised = me.raise_in(tx, &spec, ch)?;
-    let Some(a) = raised else { return Ok(None) };
     Ok(Some(crate::logs::evidence::insert_rule_in(
         tx,
-        a.id,
+        raised.id,
         &rule,
-        &a.last_seen,
+        &raised.last_seen,
     )?))
 }
 
@@ -228,10 +344,10 @@ pub fn bound_unrecorded_in(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
 }
 
 /// The answers no query record holds of `name`, seen since `since` (the log retention window's
-/// start) in profiles alerting on `provider`, raise the provider's alert for those its alert
-/// hasn't counted yet, on the edge that sent the newest, while a Block of the provider for the
-/// name exists (module docs). In the caller's transaction: the one that stored the Block, or the
-/// ingest that noted the answers. `Some(made_rule)` when raised.
+/// start) in profiles alerting on `provider`, raise the provider's alert for them (one per name,
+/// naming no device) for those it hasn't counted yet, on the edge that sent the newest, while a
+/// Block of the provider for the name exists (module docs). In the caller's transaction: the one
+/// that stored the Block, or the ingest that noted the answers. `Some(made_rule)` when raised.
 pub fn raise_unrecorded_in(
     tx: &Transaction<'_>,
     me: &crate::alerts::Alerts,
@@ -289,7 +405,7 @@ pub fn raise_unrecorded_in(
         return Ok(None);
     }
     let n = usize::try_from(new).unwrap_or(usize::MAX);
-    raise_in(me, tx, model, &b, n, n, edge.as_deref(), ch)
+    raise_in(me, tx, model, &b, n, Answered::Unrecorded(edge.as_deref()), ch)
 }
 
 /// The newest Block row of (provider, name) under the provider's current generation.
@@ -316,9 +432,10 @@ fn newest_block(tx: &Transaction<'_>, provider: &str, name: &str) -> rusqlite::R
     .optional()
 }
 
-/// A profile alerting on `provider` keeps its real answers' records (`query_log: all`; module docs).
-pub fn keeps_answers(model: &Model, provider: &str) -> bool {
-    model.profiles.values().any(|p| {
+/// `profile` alerts on `provider` and keeps its real answers' records (`query_log: all`; module
+/// docs).
+pub fn keeps_answers(model: &Model, provider: &str, profile: Option<&str>) -> bool {
+    profile.and_then(|p| model.profiles.get(p)).is_some_and(|p| {
         p.edge.query_log == picket_api::edge_config::QueryLog::All
             && super::traffic_lookup_providers(model, p)
                 .iter()
@@ -341,12 +458,20 @@ pub fn alerting_profiles(model: &Model, provider: &str) -> Vec<String> {
         .collect()
 }
 
-/// The evidence rule of a provider's `category_answered` alert: the records of names under the
-/// registrable domain, in the profiles alerting on the provider, that got real answers.
-pub fn evidence_rule(model: &Model, provider: &str, name: &str) -> crate::logs::evidence::EvidenceRule {
+/// The evidence rule of a provider's `category_answered` alert for the device of answer `a`:
+/// that device's records on its edge of names under the registrable domain, in the profiles
+/// alerting on the provider, that got real answers.
+pub fn evidence_rule(
+    model: &Model,
+    provider: &str,
+    name: &str,
+    a: &AnswerRef,
+) -> crate::logs::evidence::EvidenceRule {
+    let (edge, device) = a.group();
     crate::logs::evidence::EvidenceRule {
         domain: crate::psl::grouping_key(name),
-        device: None,
+        device: Some(device),
+        edge: Some(edge),
         profiles: alerting_profiles(model, provider),
         decisions: vec!["allow".into(), "rewrite".into()],
         ..Default::default()
@@ -512,28 +637,30 @@ impl Drop for ScanHold {
     }
 }
 
-/// Notes `answers` as counted by the provider's alert for `name`, in the transaction that raises
-/// it (module docs): returns how many weren't counted yet. Past [`MAX_COUNTED`] for the name, the
-/// oldest by [`AnswerKey`] are forgotten, except those a running scan holds (`holds`), up to
-/// [`MAX_COUNTED_HELD`].
+/// Notes `answers` as counted by the provider's alerts for `name`, in the transaction that raises
+/// them (module docs): returns the indices of those that weren't counted yet. Past
+/// [`MAX_COUNTED`] for the name, the oldest by [`AnswerKey`] are forgotten, except those a
+/// running scan holds (`holds`), up to [`MAX_COUNTED_HELD`].
 pub fn count_new(
     tx: &Transaction<'_>,
     provider: &str,
     name: &str,
     answers: &[CountedAnswer<'_>],
     holds: &ScanHolds,
-) -> rusqlite::Result<usize> {
-    let mut n = 0;
+) -> rusqlite::Result<Vec<usize>> {
+    let mut fresh = Vec::new();
     {
         let mut st = tx.prepare_cached(
             "INSERT OR IGNORE INTO lookup_answers_counted(provider_id, name, edge_id, boot, seq, ts)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
-        for a in answers {
-            n += st.execute(params![provider, name, a.edge, a.boot, a.seq, a.ts])?;
+        for (i, a) in answers.iter().enumerate() {
+            if st.execute(params![provider, name, a.edge, a.boot, a.seq, a.ts])? > 0 {
+                fresh.push(i);
+            }
         }
     }
-    if n > 0 {
+    if !fresh.is_empty() {
         // The newest by AnswerKey stay (the order scan_answers reads in).
         const BEYOND: &str = "DELETE FROM lookup_answers_counted WHERE provider_id = ?1 AND name = ?2
                AND (edge_id, boot, seq) IN (SELECT edge_id, boot, seq FROM lookup_answers_counted
@@ -575,7 +702,7 @@ pub fn count_new(
             }
         }
     }
-    Ok(n)
+    Ok(fresh)
 }
 
 /// Retention of `lookup_answers_counted` (module docs): forgets the identities older than `cut`,
@@ -766,25 +893,16 @@ async fn check_claimed(
                     if !still {
                         return Ok::<_, anyhow::Error>((ch, false, false));
                     }
-                    // Only answers this alert hasn't counted raise it (module docs).
-                    let counted: Vec<CountedAnswer<'_>> = answers
-                        .iter()
-                        .map(|a| CountedAnswer {
-                            edge: &a.edge,
-                            boot: &a.boot,
-                            seq: a.seq,
-                            ts: a.ts.clone(),
-                        })
-                        .collect();
                     // Its answers go into the ledger with this transaction: its hold is done.
                     drop(hold);
-                    let fresh = count_new(&tx, &b.provider, &b.name, &counted, &holds)?;
                     let mut made_rule = false;
-                    if fresh > 0 {
-                        // The alert's `edge` (core.md §9 record): the edge of the newest answer
-                        // the scan found (a repeat keeps the edge first seen).
-                        let edge = answers.first().map(|a| a.edge.as_str());
-                        made_rule = raise_in(&me, &tx, &m2, &b, fresh, 0, edge, &mut ch)?.unwrap_or(false);
+                    // Each device's answers raise its own alert, for those not counted yet
+                    // (module docs).
+                    for group in by_device(&answers) {
+                        if let Some(a) = raise_new(&tx, &holds, &b, &group)? {
+                            made_rule |= raise_in(&me, &tx, &m2, &b, a.1, Answered::Device(a.0), &mut ch)?
+                                .unwrap_or(false);
+                        }
                     }
                     tx.execute("UPDATE lookup_blocks SET answers_checked = 2 WHERE id = ?1", [id])?;
                     tx.commit()?;
@@ -806,6 +924,31 @@ async fn check_claimed(
         crate::logs::evidence::wake_backfills(state);
     }
     checked
+}
+
+/// Notes one device's `answers` as counted (module docs): the oldest of those not counted yet,
+/// the answer its alert shows, and how many there were; `None` when every one was counted.
+pub fn raise_new<'a>(
+    tx: &Transaction<'_>,
+    holds: &ScanHolds,
+    b: &BlockInfo,
+    answers: &[&'a AnswerRef],
+) -> rusqlite::Result<Option<(&'a AnswerRef, usize)>> {
+    let counted: Vec<CountedAnswer<'_>> = answers
+        .iter()
+        .map(|a| CountedAnswer {
+            edge: &a.edge,
+            boot: &a.boot,
+            seq: a.seq,
+            ts: a.ts.clone(),
+        })
+        .collect();
+    let fresh = count_new(tx, &b.provider, &b.name, &counted, holds)?;
+    let oldest = fresh
+        .iter()
+        .filter_map(|&i| answers.get(i).copied())
+        .min_by_key(|a| AnswerKey::of(a));
+    Ok(oldest.map(|a| (a, fresh.len())))
 }
 
 /// The real answers of `name` in `profiles` since `since`, newest first by [`AnswerKey`] (the
@@ -839,38 +982,53 @@ pub fn scan_answers(
             reason = "best-effort SQLite busy timeout on read-only partition"
         )]
         let _ = c.busy_timeout(Duration::from_secs(2));
-        let r = (|| -> rusqlite::Result<Vec<AnswerRef>> {
-            let mut st = c.prepare(
-                "SELECT edge_id, boot, seq, ts, profile, client_ip, device, qname
+        let r = (|| -> anyhow::Result<Vec<AnswerRef>> {
+            // A partition reads every column alike: one it lacks reads as NULL (logs::partition).
+            let have = crate::logs::partition::table_columns(&c, "events")?;
+            let device_cols = [
+                "selected",
+                "mac",
+                "network",
+                "assignment",
+                "refusal",
+                "device_key",
+                "ctags",
+            ]
+            .map(|col| if have.contains(col) { col } else { "NULL" })
+            .join(", ");
+            let mut st = c.prepare(&format!(
+                "SELECT edge_id, boot, seq, ts, profile, client_ip, device, qname, {device_cols}
                  FROM events
                  WHERE qname = ?1 AND ts >= ?2 AND profile IN (SELECT value FROM json_each(?3))
                    AND rcode = 'NOERROR'
                    AND (decision = 'allow' OR (decision = 'rewrite' AND (coalesce(answers_json, '[]') <> '[]'
                         OR coalesce(targets_json, '[]') <> '[]' OR coalesce(cname_json, '[]') <> '[]'
                         OR response IS NOT NULL)))
-                 ORDER BY ts DESC, edge_id DESC, boot DESC, seq DESC LIMIT ?4",
-            )?;
+                 ORDER BY ts DESC, edge_id DESC, boot DESC, seq DESC LIMIT ?4"
+            ))?;
             st.query_map(params![name, since_s, profiles_json, limit], |r| {
-                let edge: String = r.get(0)?;
-                let boot: String = r.get(1)?;
-                let seq: i64 = r.get(2)?;
-                let ts: String = r.get(3)?;
-                let profile: Option<String> = r.get(4)?;
-                let client: Option<String> = r.get(5)?;
-                let device: Option<String> = r.get(6)?;
-                let qname: String = r.get(7)?;
                 Ok(AnswerRef {
-                    edge,
-                    boot,
-                    seq,
-                    ts,
-                    profile,
-                    client,
-                    device,
-                    qname,
+                    edge: r.get(0)?,
+                    boot: r.get(1)?,
+                    seq: r.get(2)?,
+                    ts: r.get(3)?,
+                    profile: r.get(4)?,
+                    qname: r.get(7)?,
+                    asker: Asker {
+                        client: r.get(5)?,
+                        device: r.get(6)?,
+                        selected: r.get(8)?,
+                        mac: r.get(9)?,
+                        network: r.get(10)?,
+                        assignment: r.get(11)?,
+                        refusal: r.get(12)?,
+                        device_key: r.get(13)?,
+                        ctags: r.get(14)?,
+                    },
                 })
             })?
-            .collect()
+            .collect::<rusqlite::Result<_>>()
+            .map_err(Into::into)
         })();
         match r {
             Ok(v) => out.extend(v),
@@ -979,7 +1137,7 @@ mod tests {
             })
             .collect();
         let tx = c.transaction().unwrap();
-        let n = count_new(&tx, "p", "n", &answers, holds).unwrap();
+        let n = count_new(&tx, "p", "n", &answers, holds).unwrap().len();
         tx.commit().unwrap();
         n
     }

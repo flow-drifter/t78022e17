@@ -44,9 +44,10 @@
 //!   a bundle in the record's profile's `block` list takes (that list as in the record's config
 //!   version), whose `$client`, `$ctag` or `$dnstype`, if any, matches the record. Each match
 //!   counts in `retro_hits{feed}` at the time of the run, and raises `category_answered` (keyed on
-//!   the feed and the registrable domain) for profiles whose `traffic_alerts.feed_categories` include the
-//!   feed's category: a step's matches are grouped by alert key and each key is raised once with
-//!   their count. A feed the profile only trials never counts.
+//!   the feed, the record's device on its edge and the registrable domain) for profiles whose
+//!   `traffic_alerts.feed_categories` include the feed's category: a step's matches are grouped
+//!   by alert key and each key is raised once with their count. A feed the profile only trials
+//!   never counts.
 //!
 //! Work on one partition holds that partition's retro lock, so a close, a run's match and a late
 //! record never race.
@@ -124,8 +125,9 @@ pub struct SeenRun {
     pub at: Timestamp,
 }
 
-/// One `category_answered` key's matches in a step: the first match (shown in the alert), the
-/// feed's category, the name the feed marks bad, the matches' count and up to 16 matched
+/// One `category_answered` key's matches in a step: the first match (shown in the alert, its
+/// device's record), the feed's category, the name the feed marks bad, the device
+/// ([`super::evidence::group_of`] on the record's edge), the matches' count and up to 16 matched
 /// addresses.
 struct Group {
     rec: Arc<Rec>,
@@ -134,6 +136,7 @@ struct Group {
     value: String,
     cat: &'static str,
     bad_name: String,
+    device: String,
     n: u32,
     ips: BTreeSet<String>,
 }
@@ -181,7 +184,14 @@ impl Tally {
         } else {
             value.to_string()
         };
-        let key = alerts_mod::category_answered_key(alerts_mod::AnsweredBy::Feed(&run.feed), &bad_name);
+        // Keyed on the device as `category_blocked` is: each device's answers are an alert of
+        // their own, with its own record's context and evidence.
+        let device = super::evidence::group_of(rec);
+        let key = alerts_mod::category_answered_key(
+            alerts_mod::AnsweredBy::Feed(&run.feed),
+            Some((&rec.edge, &device)),
+            &bad_name,
+        );
         let g = self.groups.entry(key).or_insert_with(|| Group {
             rec: rec.clone(),
             run: run.clone(),
@@ -189,6 +199,7 @@ impl Tally {
             value: value.to_string(),
             cat,
             bad_name,
+            device,
             n: 0,
             ips: BTreeSet::new(),
         });
@@ -1163,11 +1174,12 @@ async fn commit_step(
 }
 
 /// Raises the effects of a step's `tally` in `tx`: `retro_hits{feed}` at each run's time, and
-/// `category_answered` (keyed on the feed and the registrable domain) once per key with its
-/// matches' count. Each key is raised on its own (a savepoint): one that keeps failing is skipped
-/// and counted after [`super::analysis::MAX_ATTEMPTS`] steps (`analysis_skipped{work="retro"}`),
-/// while it has attempts left the step fails and is retried (README §2). Returns the metric
-/// increments and how many keys were skipped.
+/// `category_answered` (keyed on the feed, the device and the registrable domain) once per key
+/// with its matches' count. Each key is raised on its own (a savepoint): one that keeps failing is
+/// skipped and counted after [`super::analysis::MAX_ATTEMPTS`] steps
+/// (`analysis_skipped{work="retro"}`), while it has attempts left the step fails and is retried,
+/// so a bad key never stalls the rest. Returns the metric increments and how many keys were
+/// skipped.
 fn apply_hits_in(
     an: &super::analysis::Analysis,
     hour: Timestamp,
@@ -1217,10 +1229,12 @@ fn apply_hits_in(
         .feed(&g.run.feed)
         .seen_on_edge(&g.rec.edge)
         .occurrences(g.n);
-        // Its evidence: the records for names under the domain, in the query or the answer, and
-        // those whose answer holds a matched address (core.md §9 Evidence).
+        // Its evidence: the device's records on its edge for names under the domain, in the
+        // query or the answer, and those whose answer holds a matched address.
         let rule = EvidenceRule {
             domain,
+            device: Some(g.device.clone()),
+            edge: Some(g.rec.edge.clone()),
             answers: true,
             ips: g.ips.iter().cloned().collect(),
             ..Default::default()

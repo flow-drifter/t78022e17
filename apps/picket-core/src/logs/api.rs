@@ -269,22 +269,28 @@ async fn device_protection(
     let store = s.logs.writer().store().clone();
     let k = key.clone();
     let sc2 = sc.clone();
-    let (observed, last_ip, complete) =
-        tokio::task::spawn_blocking(move || super::protection::observed(&store, &k, &sc2))
-            .await
-            .map_err(|e| ApiError::from(anyhow::anyhow!("protection task: {e}")))?
-            .map_err(map_err)?;
-    let (mac, ip, client) = super::protection::identity(&model, &key, last_ip.as_deref());
+    let seen = tokio::task::spawn_blocking(move || super::protection::observed(&store, &k, &sc2))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("protection task: {e}")))?
+        .map_err(map_err)?;
     let mut used = used;
-    if !complete {
+    if !seen.complete {
         used.cut("row_cap");
     }
+    // A device seen only on integrated edges: their UniFi assignment chooses, so this
+    // configuration's client entries name it nowhere.
+    let (configured, client) = if seen.only_integrated {
+        (super::protection::by_unifi_assignment(), None)
+    } else {
+        let (mac, ip, client) = super::protection::identity(&model, &key, seen.last_ip.as_deref());
+        (super::protection::configured(&model, mac.as_deref(), ip), client)
+    };
     Ok(Json(super::protection::Protection {
-        configured: super::protection::configured(&model, mac.as_deref(), ip),
+        configured,
         device: key,
         client,
-        observed,
-        complete,
+        observed: seen.observed,
+        complete: seen.complete,
         range: used,
     }))
 }

@@ -528,6 +528,7 @@ async fn retro_match_raises_category_answered_for_the_enforcing_profile() {
     assert_eq!(s.metric_total("retro_hits", "\"feed\":\"f-sec\"").await, 2.0);
     let key = picket_core::alerts::category_answered_key(
         picket_core::alerts::AnsweredBy::Feed("f-sec"),
+        Some((&s.edge.id, "tablet")),
         "later.example",
     );
     let a = s.alert(&key).await.expect("category_answered");
@@ -1695,4 +1696,135 @@ async fn integrated_blocks_keep_event_time_device_context() {
         q["device_context"]["gap"], "assignment_unknown",
         "the assignment the record names is gone with the history: an explicit gap"
     );
+}
+
+/// #729 delayed feed alerts: two devices on the first edge, sharing one display name, and the
+/// first device also on a second edge, ask for one name; a device-free record (no key, no name)
+/// asks too. A later feed entry raises one `category_answered` per (edge, device), each counting
+/// its own answer, naming its own record (`answered_at`, edge, device key) and keeping that
+/// record's device context and only that device's evidence on that edge, after the logs are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retro_match_alerts_each_device_on_its_edge() {
+    let s = Setup::new(None).await;
+    let e2 = common::edge::FakeEdge::registered(&s.c, "e2").await;
+    s.c.state.edges.publisher.render(&s.c.state, None).await.unwrap();
+    let mut config2 = String::new();
+    wait("the second edge's config", || {
+        let cur = s.c.state.edges.publisher.current(&e2.id);
+        if let Some(p) = &cur {
+            config2 = p.config_id.clone();
+        }
+        let ok = cur.is_some();
+        async move { ok }
+    })
+    .await;
+    let then = Timestamp::now() - jiff::SignedDuration::from_mins(150);
+    // An integrated edge's record of `mac` from `addr`, its device named `tablet` on both.
+    let integrated = |seq: u64, mac: &str, addr: &str| {
+        let mut r = s.q(
+            "b-d",
+            seq,
+            then + jiff::SignedDuration::from_secs(seq as i64),
+            "late.example",
+            "allow",
+            Value::Null,
+        );
+        r["source_addr"] = json!(addr);
+        r["mac"] = json!(mac);
+        r["network"] = json!("lan");
+        r["selected"] = json!("network_profile");
+        r["device_key"] = json!(format!("mac:{mac}"));
+        r
+    };
+    let first = integrated(1, "aa:00:00:00:00:01", "192.0.2.10");
+    let second = integrated(2, "aa:00:00:00:00:02", "192.0.2.11");
+    let mut anonymous = s.q(
+        "b-d",
+        3,
+        then + jiff::SignedDuration::from_secs(3),
+        "late.example",
+        "allow",
+        Value::Null,
+    );
+    anonymous["source_addr"] = json!("192.0.2.99");
+    anonymous.as_object_mut().unwrap().remove("device");
+    let mut elsewhere = integrated(4, "aa:00:00:00:00:01", "192.0.2.10");
+    elsewhere["versions"]["config"] = json!(short(&config2));
+    s.post(vec![first, second, anonymous]).await;
+    let r = e2.post_logs(&[elsewhere]).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    s.drain().await;
+    picket_core::logs::analysis::drain_retro(&s.c.state)
+        .await
+        .unwrap();
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||late.example^\n",
+    )
+    .await;
+    let hits = picket_core::logs::analysis::drain_retro(&s.c.state)
+        .await
+        .unwrap();
+    assert_eq!(hits, 4);
+    let e1 = s.edge.id.clone();
+    let expected = [
+        (e1.clone(), format!("{e1}/mac:aa:00:00:00:00:01"), 1),
+        (e1.clone(), format!("{e1}/mac:aa:00:00:00:00:02"), 2),
+        (e1.clone(), "192.0.2.99".to_string(), 3),
+        (e2.id.clone(), format!("{}/mac:aa:00:00:00:00:01", e2.id), 4),
+    ];
+    let n: i64 = s
+        .scalar_core("SELECT count(*) FROM alerts WHERE kind = 'category_answered'")
+        .await;
+    assert_eq!(n, 4, "one alert per edge and device");
+    let mut ids = Vec::new();
+    for (edge, device, seq) in &expected {
+        let key = picket_core::alerts::category_answered_key(
+            picket_core::alerts::AnsweredBy::Feed("f-sec"),
+            Some((edge, device)),
+            "late.example",
+        );
+        let a = s.alert(&key).await.unwrap_or_else(|| panic!("{key}"));
+        assert_eq!(a["count"], 1, "{key}");
+        assert_eq!(a["edge"], json!(edge));
+        assert_eq!(a["details"]["edge"], json!(edge));
+        let at = ts(then + jiff::SignedDuration::from_secs(*seq));
+        assert_eq!(a["details"]["answered_at"], json!(at), "{key}");
+        let id = a["id"].as_i64().unwrap();
+        picket_core::logs::evidence::run_backfill(&s.c.state, id)
+            .await
+            .unwrap();
+        ids.push((id, *seq, edge.clone(), device.clone()));
+    }
+    // Each alert's evidence is its own device's record on its edge, nothing else.
+    for (id, seq, edge, _) in &ids {
+        let copies: String = s
+            .scalar_core(&format!(
+                "SELECT group_concat(json_extract(record_json, '$.edge') || '#' || json_extract(record_json, '$.seq'))
+                 FROM alert_evidence WHERE alert_id = {id}"
+            ))
+            .await;
+        assert_eq!(copies, format!("{edge}#{seq}"), "alert {id}");
+    }
+    // The logs go: each alert keeps its own record's context; the device-free one has none.
+    for (hour, path) in picket_core::logs::LogStore::new(&s.c.state.data_dir)
+        .list()
+        .unwrap()
+    {
+        let _ = hour;
+        std::fs::remove_file(path).unwrap();
+    }
+    for (id, seq, edge, device) in &ids {
+        let (st, v) = get(&s.c, &format!("/alerts/{id}")).await;
+        assert_eq!(st, 200, "{v}");
+        let ctx = &v["device_context"];
+        if *seq == 3 {
+            assert!(ctx.is_null(), "{v}");
+            continue;
+        }
+        assert_eq!(ctx["edge"], json!(edge));
+        assert_eq!(ctx["at"], json!(ts(then + jiff::SignedDuration::from_secs(*seq))));
+        assert_eq!(format!("{edge}/{}", ctx["device_key"].as_str().unwrap()), *device);
+    }
 }

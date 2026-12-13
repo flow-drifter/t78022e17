@@ -315,7 +315,7 @@ pub const KINDS: &[KindDef] = &[
         S,
         T,
         "Answered name later found bad",
-        "A name a device was answered was later marked bad by a feed entry or a lookup provider's Block.",
+        "A name a device was answered was later marked bad by a feed entry or a lookup provider's Block. Each device on each edge gets its own alert; answers no query record holds share one that names no device.",
         Now("Raised when the later entry or Block is matched against answers already given."),
         ByHand,
         KeepsEvidence,
@@ -1250,8 +1250,8 @@ pub struct AlertKindView {
     /// Its alerts keep copies of the records they concern as evidence (`GET
     /// alerts/{id}/evidence`: the copied records with their answers, or `wire_mismatch`'s
     /// examples) until the alert is deleted. A provider's `category_answered` alert keeps none
-    /// when no profile alerting on the provider keeps query records (its
-    /// `details.evidence_retained` is false).
+    /// when no profile alerting on the provider keeps query records, nor for answers no query
+    /// record holds (its `details.evidence_retained` is false).
     pub keeps_evidence: bool,
 }
 

@@ -1805,6 +1805,47 @@ pub fn candidates(
     Ok(cands)
 }
 
+/// The `$ctag` values record `r` kept, as stored.
+pub fn recorded_ctags(r: &Rec) -> Vec<String> {
+    r.ctags
+        .as_deref()
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Record `r`'s `$ctag` values exactly: its own when it kept fewer than [`MAX_RECORD_CTAGS`],
+/// else (ingest may have cut them) those the assignment it names maps to the MAC the edge
+/// verified on ingress (its `mac:` key), while core keeps that assignment. `None` when they
+/// can't be told: never another assignment's, a client entry's or the topology's.
+pub fn exact_ctags(c: &Connection, r: &Rec) -> rusqlite::Result<Option<Vec<String>>> {
+    let recorded = recorded_ctags(r);
+    if recorded.len() < MAX_RECORD_CTAGS {
+        return Ok(Some(recorded));
+    }
+    let mac = match (
+        r.device_key.as_deref().and_then(|k| k.split_once(':')),
+        r.mac.as_deref(),
+    ) {
+        (Some(("mac", k)), Some(m)) if k == m => m,
+        _ => return Ok(None),
+    };
+    let Some(id) = r.assignment.as_deref() else {
+        return Ok(None);
+    };
+    let Some((body, _)) = crate::unifi::store::assignment_body(c, &r.edge, id)? else {
+        return Ok(None);
+    };
+    let Ok(a) = serde_json::from_slice::<picket_api::unifi::Assignment>(&body) else {
+        return Ok(None);
+    };
+    Ok(a.device(mac)
+        .map(|d| d.ctags.clone())
+        .or_else(|| a.client(mac).map(|c| c.ctags.clone())))
+}
+
 /// A record's client context for rule conditions: `$client` against its names and address,
 /// `$ctag` against its tags.
 pub struct ClientCtx {
@@ -1866,31 +1907,7 @@ impl ClientCtx {
             (Some(("addr", _)), None) => return Ok(known(Vec::new(), Vec::new())),
             _ => return Ok(unknown),
         };
-        let recorded: Vec<String> = r
-            .ctags
-            .as_deref()
-            .unwrap_or_default()
-            .split(' ')
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if recorded.len() < MAX_RECORD_CTAGS {
-            return Ok(known(vec![mac.to_owned()], recorded));
-        }
-        let Some(id) = r.assignment.as_deref() else {
-            return Ok(unknown);
-        };
-        let Some((body, _)) = crate::unifi::store::assignment_body(c, &r.edge, id)? else {
-            return Ok(unknown);
-        };
-        let Ok(a) = serde_json::from_slice::<picket_api::unifi::Assignment>(&body) else {
-            return Ok(unknown);
-        };
-        let tags = a
-            .device(mac)
-            .map(|d| d.ctags.clone())
-            .or_else(|| a.client(mac).map(|c| c.ctags.clone()));
-        Ok(match tags {
+        Ok(match exact_ctags(c, r)? {
             Some(t) => known(vec![mac.to_owned()], t),
             None => unknown,
         })

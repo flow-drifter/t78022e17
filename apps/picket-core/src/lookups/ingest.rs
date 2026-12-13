@@ -100,6 +100,9 @@ pub struct QueryInfo {
     pub answer: bool,
     /// The client address, for the queue's askers: a `q` record's (a `check` record carries none).
     pub client: Option<String>,
+    /// Who got the answer, as the stored record keeps it (empty for a `check` record): the device
+    /// its `category_answered` alert groups under.
+    pub asker: super::answered::Asker,
     pub lookups: Vec<LookupItem>,
     /// From a `check` record: no query record holds it, so no Block scan of the partitions finds
     /// its answer (module docs).
@@ -141,6 +144,7 @@ impl QueryInfo {
                 ),
             },
             client: Some(q.source_addr.clone()),
+            asker: crate::logs::ingest::asker_of(q),
             lookups: q.lookups.clone(),
             unrecorded: false,
             stored: false,
@@ -161,6 +165,7 @@ impl QueryInfo {
             late: c.late,
             answer: c.answer,
             client: None,
+            asker: super::answered::Asker::default(),
             lookups: c
                 .retry
                 .iter()
@@ -226,10 +231,9 @@ struct AnswerCheck {
     /// The record's index in the batch.
     idx: usize,
     name: String,
-    /// The record's boot, seq and time: how an alert counts it once ([`super::answered`]).
-    boot: String,
-    seq: i64,
-    ts: String,
+    /// The record: its boot, seq and time count it once ([`super::answered`]), its device
+    /// chooses its alert.
+    answer: super::answered::AnswerRef,
     /// The providers whose Blocks alert for the answer's profile.
     alerting: Vec<String>,
 }
@@ -547,9 +551,15 @@ async fn apply_batch(
             answers.push(AnswerCheck {
                 idx,
                 name: q.qname.clone(),
-                boot: q.boot.clone(),
-                seq: i64::try_from(q.seq).unwrap_or(i64::MAX),
-                ts: crate::util::ts(&q.ts),
+                answer: super::answered::AnswerRef {
+                    edge: edge.to_string(),
+                    boot: q.boot.clone(),
+                    seq: i64::try_from(q.seq).unwrap_or(i64::MAX),
+                    ts: crate::util::ts(&q.ts),
+                    profile: q.profile.clone(),
+                    qname: q.qname.clone(),
+                    asker: q.asker.clone(),
+                },
                 alerting,
             });
         }
@@ -821,28 +831,25 @@ async fn apply_batch(
             for (name, counts) in &by_name {
                 let alerting: Vec<String> = counts.keys().map(|p| (*p).to_string()).collect();
                 for b in super::answered::blocks_for_answer(&tx, name, &alerting, &since)? {
-                    // Only answers the alert hasn't counted raise it (super::answered).
-                    let found: Vec<super::answered::CountedAnswer<'_>> = counts
+                    // Each device's answers raise its own alert, for those it hasn't counted
+                    // (super::answered).
+                    let found = counts
                         .get(b.provider.as_str())
                         .into_iter()
                         .flatten()
-                        .map(|a| super::answered::CountedAnswer {
-                            edge: &edge_s,
-                            boot: &a.boot,
-                            seq: a.seq,
-                            ts: a.ts.clone(),
-                        })
-                        .collect();
-                    let n = super::answered::count_new(&tx, &b.provider, &b.name, &found, &holds)?;
-                    if n == 0 {
-                        continue;
+                        .map(|a| &a.answer);
+                    for group in super::answered::by_device(found) {
+                        let Some((first, n)) = super::answered::raise_new(&tx, &holds, &b, &group)? else {
+                            continue;
+                        };
+                        let who = super::answered::Answered::Device(first);
+                        if let Some(made_rule) =
+                            super::answered::raise_in(&me, &tx, &m2, &b, n, who, &mut ch)?
+                        {
+                            new_rules += usize::from(made_rule);
+                        }
+                        out.alerts += 1;
                     }
-                    // The alert's `edge` (core.md §9 record): the edge whose answers raised it.
-                    let raised = super::answered::raise_in(&me, &tx, &m2, &b, n, 0, Some(&edge_s), &mut ch)?;
-                    if let Some(made_rule) = raised {
-                        new_rules += usize::from(made_rule);
-                    }
-                    out.alerts += 1;
                 }
             }
             for (boot, s) in &seqs {
