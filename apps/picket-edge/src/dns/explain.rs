@@ -66,8 +66,18 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
         return Err(AdminError::new("not_ready", "no config is active yet"));
     };
     let src = client.to_canonical();
-    let device = rt.device(src, edge.neighbours.mac_of(&src));
-    let dkey = rt.clients.key(&device);
+    // An integrated edge explains the choice its assignment makes (#729), as a stream query
+    // would get it (no ingress interface).
+    let resolved =
+        super::assigned::integrated(&rt).then(|| super::assigned::resolve(&edge, &rt, src, None, named));
+    let (device, dkey) = match &resolved {
+        Some(r) => (r.device.clone(), r.key.clone()),
+        None => {
+            let d = rt.device(src, edge.neighbours.mac_of(&src));
+            let k = rt.clients.key(&d);
+            (d, k)
+        }
+    };
     let mut out = json!({
         "name": qn.as_name().log_text(),
         "type": picket_wire::types::TypeText(qtype).to_string(),
@@ -75,8 +85,18 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
         "device": {"key": dkey.text(), "name": rt.clients.log_name(&device)},
         "versions": active.versions.as_deref(),
     });
+    if let Some(r) = &resolved {
+        out["assignment"] = json!(r.assignment());
+        out["network"] = json!(r.network());
+        out["selected"] = json!(r.selected.map(|s| s.as_str()));
+        out["refusal"] = json!(r.refusal.map(|s| s.as_str()));
+    }
     // With no profile named, explain as a query without a DoH path or DoT name.
-    let pid = match rt.choose(named, &device) {
+    let choice = match &resolved {
+        Some(r) => r.choice.clone(),
+        None => rt.choose(named, &device),
+    };
+    let pid = match choice {
         Choice::Profile(p) => p,
         Choice::Refused => {
             out["decision"] = json!("refused");
@@ -124,9 +144,14 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
         }
         NameRoute::Default => {}
     }
-    let (names, tags): (Vec<&str>, Vec<&str>) = match rt.clients.naming_client(&device) {
-        Some(c) => (vec![&*c.name], c.tags.iter().map(|t| &**t).collect()),
-        None => (vec![], vec![]),
+    let mac = device.mac.as_ref().map(super::assigned::MacText::new);
+    let (names, tags): (Vec<&str>, Vec<&str>) = match (&resolved, rt.clients.naming_client(&device)) {
+        (Some(r), _) => (
+            mac.iter().map(super::assigned::MacText::as_str).collect(),
+            r.ctags().iter().map(String::as_str).collect(),
+        ),
+        (None, Some(c)) => (vec![&*c.name], c.tags.iter().map(|t| &**t).collect()),
+        (None, None) => (vec![], vec![]),
     };
     let who = Who {
         ip: src,
@@ -142,8 +167,12 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     };
     let mut steps = vec![];
     let mut decided: Option<Value> = None;
-    let allows = edge.dns.temp_allows(&edge);
-    if let Some(h) = allows.find(&dkey, n) {
+    let all = edge.dns.temp_allows(&edge);
+    let allows = super::filter::Scoped {
+        inner: &*all,
+        profile: resolved.as_ref().map(|_| &*profile.id),
+    };
+    if let Some(h) = super::filter::TempAllows::find(&allows, &dkey, n) {
         let s = json!({"step": 1, "temporary_allow": h.allow_id});
         decided.get_or_insert_with(|| s.clone());
         steps.push(s);

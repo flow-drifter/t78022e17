@@ -282,6 +282,18 @@ impl Snapshot {
         self.table.broadcasts.contains(&ip)
     }
 
+    /// The table when this snapshot has current usable mappings: an integrated edge maps an
+    /// ingress link to its networks only from a fresh read (#729).
+    pub fn fresh_table(&self) -> Option<&Arc<Table>> {
+        self.fresh.then_some(&self.table)
+    }
+
+    /// The last table read, fresh or not: what must stay excluded (the edge's own addresses)
+    /// stays so across a failed refresh.
+    pub fn last_table(&self) -> &Arc<Table> {
+        &self.table
+    }
+
     /// The name of interface `index` when this snapshot has current usable mappings, or `None`
     /// if unknown, unavailable, or expired.
     pub fn name_of(&self, index: u32) -> Option<Arc<str>> {

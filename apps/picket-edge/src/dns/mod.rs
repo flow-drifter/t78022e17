@@ -18,6 +18,7 @@
 //! [`crate::bypass::RingHook`]), both installed by [`crate::service::start`].
 
 pub mod activation;
+pub mod assigned;
 pub mod cache;
 pub mod certs;
 pub mod cold;
@@ -278,6 +279,8 @@ pub struct Dns {
     pub tuning: DnsTuning,
     /// Shared with the recent-blocks ring, whose probes look up temporary allows too.
     pub allow_index: Arc<AllowIndexCache>,
+    /// The applied UniFi assignment compiled for the query path (integrated edges, #729).
+    pub assigned: assigned::Cache,
 }
 
 /// The temporary-allow index, rebuilt only when `allows.json` changed: building it walks every
@@ -364,6 +367,7 @@ impl Dns {
             hooks: DnsHooks::default(),
             tuning,
             allow_index: AllowIndexCache::new(),
+            assigned: Default::default(),
         })
     }
 

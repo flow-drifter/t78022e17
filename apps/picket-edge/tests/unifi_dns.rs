@@ -1,0 +1,648 @@
+//! An integrated edge's DNS choice under its UniFi assignment (#729), end to end in process:
+//! the mock core serves the assignment by lease, the test sets the kernel's interface and
+//! neighbour tables the edge reads, and queries go through the pipeline with the ingress link a
+//! UDP listener would report (none for a stream). Nothing here reaches a real controller or
+//! device.
+//!
+//! The interface table is the edge's own reader's, refreshed from the kernel every 30 s: each
+//! case sets it again just before its query, and the test ends well within one refresh.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use picket_api::logs::{AllowKind, Proto};
+use picket_api::time::Timestamp;
+use picket_api::unifi::{Adoption, Assignment, ClientAssignment, DeviceAssignment, NetworkAssignment};
+use picket_edge::allows::StoredAllow;
+use picket_edge::dns::interfaces::Table;
+use picket_edge::dns::pipeline::{self, Admitted, Inbound};
+use picket_edge::edge::Edge;
+use picket_edge::neighbours::{Change, Mac};
+use picket_edge::service::{self, Options, Running, Tuning};
+use picket_rules::matcher::BundlePurpose;
+
+use crate::dnsh::*;
+use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
+
+const T: Duration = Duration::from_secs(10);
+const LAN: u32 = 10;
+const IOT: u32 = 20;
+const CONFLICT: &str = "unifi_assignment_conflict";
+
+fn mac(n: u8) -> Mac {
+    [0x02, 0, 0, 0, 0, n]
+}
+
+fn mac_text(n: u8) -> String {
+    picket_edge::neighbours::format_mac(&mac(n))
+}
+
+fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
+    |m: &Msg, _q: &[u8]| match m.qtype {
+        1 => Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 300)])),
+        _ => Act::Answer(Ans::records(vec![])),
+    }
+}
+
+fn tuning(d: &Dirs) -> Tuning {
+    let mut t = Tuning {
+        platform: Some(picket_edge::paths::HostPlatform::Debian),
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        neighbours: Some(picket_edge::neighbours::Neighbours::new()),
+        update_result: Some(d.result.clone()),
+        service: Some(false),
+        firmware_file: d.data.join("no-such-version-file"),
+        import_every: Duration::from_millis(200),
+        ..Default::default()
+    };
+    t.session.heartbeat = Duration::from_millis(200);
+    t.session.backoff_min = Duration::from_millis(50);
+    t.session.backoff_max = Duration::from_millis(200);
+    t.convergence.retry_min = Duration::from_millis(50);
+    t.convergence.retry_max = Duration::from_millis(200);
+    t.convergence.every = Duration::from_millis(300);
+    t.shipper.tick = Duration::from_millis(50);
+    t.shipper.retry_min = Duration::from_millis(20);
+    t.shipper.retry_max = Duration::from_millis(100);
+    t.supervisor.min = Duration::from_millis(20);
+    t.unifi.dnsfilter = vec![];
+    t.unifi.dnsmasq = vec![];
+    t
+}
+
+/// The edge's config: integrated with site `s1`. The default profile and the client entry are a
+/// standalone edge's and must not apply.
+fn config(up: &FakeUpstream, lease: Option<Value>) -> Value {
+    let allows = json!({"self_service": true, "max_duration": "1d"});
+    let mut v = json!({
+        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+        "default_profile": "home",
+        "clients": [{"name": "pc", "macs": [mac_text(50)], "source_ips": ["0.0.0.0/0"], "profile": "adults"}],
+        "profiles": {
+            "home": {"upstream_group": "g", "block": ["tags"], "temporary_allows": allows},
+            "kids": {"upstream_group": "g", "block": ["b", "tags"], "temporary_allows": allows},
+            "adults": {"upstream_group": "g"},
+            "infra": {"upstream_group": "g"},
+            "quiet": {"upstream_group": "g", "query_log": "none"},
+        },
+        "upstreams": {"up1": plain_upstream(up, "udp")},
+        "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+        "unifi": {"site": "s1"},
+        "logging": {"spool_after_s": 1},
+    });
+    if let Some(l) = lease {
+        v["assignment"] = l;
+    }
+    v
+}
+
+fn net(id: &str, subnet: &str, profile: Option<&str>, additional: &[&str]) -> NetworkAssignment {
+    NetworkAssignment {
+        id: id.into(),
+        subnets: vec![subnet.into()],
+        routed: false,
+        profile: profile.map(Into::into),
+        additional: additional.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn client(n: u8, profiles: &[&str], ctags: &[&str]) -> ClientAssignment {
+    ClientAssignment {
+        mac: mac_text(n),
+        profiles: profiles.iter().map(|s| s.to_string()).collect(),
+        ctags: ctags.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn device(n: u8, adoption: Adoption, profiles: &[&str]) -> DeviceAssignment {
+    DeviceAssignment {
+        mac: mac_text(n),
+        adoption,
+        is_gateway: false,
+        profiles: profiles.iter().map(|s| s.to_string()).collect(),
+        ctags: vec![],
+    }
+}
+
+/// lan (home, may name adults) and iot (blocked); clients 1 kids, 2 home+kids, 3 adults+kids,
+/// 4 quiet; devices 10 adopted infra, 11 conflicting tags, 13 pending.
+fn assignment() -> Assignment {
+    Assignment {
+        site: "s1".into(),
+        read_id: "r1".into(),
+        adoption_known: true,
+        networks: vec![
+            net("lan", "192.168.10.1/24", Some("home"), &["adults"]),
+            net("iot", "192.168.20.1/24", None, &[]),
+        ],
+        clients: vec![
+            client(1, &["kids"], &["kid"]),
+            client(2, &["home", "kids"], &[]),
+            client(3, &["adults", "kids"], &[]),
+            client(4, &["quiet"], &[]),
+        ],
+        devices: vec![
+            device(10, Adoption::Adopted, &["infra"]),
+            device(11, Adoption::Adopted, &["infra", "home"]),
+            device(13, Adoption::Pending, &["infra"]),
+        ],
+    }
+}
+
+/// The interface table: br10 holds lan's gateway, br20 iot's.
+fn table() -> Table {
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    Table {
+        names: HashMap::from([(LAN, "br10".into()), (IOT, "br20".into())]),
+        addrs: HashMap::from([(ip("192.168.10.1"), LAN), (ip("192.168.20.1"), IOT)]),
+        nets: vec![
+            ("192.168.10.1/24".parse().unwrap(), LAN),
+            ("192.168.20.1/24".parse().unwrap(), IOT),
+        ],
+        ..Default::default()
+    }
+}
+
+struct Env {
+    core: MockCore,
+    up: FakeUpstream,
+    _d: Dirs,
+    r: Running,
+}
+
+impl Env {
+    fn edge(&self) -> &Arc<Edge> {
+        &self.r.edge
+    }
+
+    /// Publishes `a` under a lease ending `ttl` seconds from now and waits until the edge holds
+    /// it (or, for an ended lease, holds it unusable).
+    async fn assign(&self, a: &Assignment, ttl: i64) -> String {
+        let bytes = serde_json::to_vec(a).unwrap();
+        let id = picket_api::ids::object_id(&bytes);
+        let fp = self.edge().identity.fp_path();
+        self.core
+            .with(|s| s.objects.insert(format!("assignments/{fp}/{id}.json"), bytes));
+        let now = jiff::Timestamp::now().as_second();
+        let lease = json!({"id": id, "observed_at": now - 10, "expires_at": now + ttl});
+        let m = self.core.set_config(&config(&self.up, Some(lease)));
+        self.core.changed(&m);
+        let edge = Arc::clone(self.edge());
+        assert!(
+            wait_until(T, || edge
+                .assignment
+                .held()
+                .is_some_and(|h| h.lease.id == id && h.lease.expires_at == now + ttl))
+            .await,
+            "the edge holds the assignment"
+        );
+        assert!(
+            wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
+                && edge.bundles.record().object.as_deref() == Some(m.as_str()))
+            .await,
+            "config goes live"
+        );
+        self.bundles();
+        id
+    }
+
+    /// The test's bundles: kids blocks `blocked.example`; `tags` blocks by `$ctag` and
+    /// `$client`. Set by hand, so put back after any activation.
+    fn bundles(&self) {
+        let client = format!("||client.example^$client='{}'", mac_text(50));
+        set_bundles(
+            self.edge(),
+            vec![
+                ("b", bundle("b", BundlePurpose::Block, &["||blocked.example^"])),
+                (
+                    "tags",
+                    bundle(
+                        "tags",
+                        BundlePurpose::Block,
+                        &["||tagged.example^$ctag=kid", &client],
+                    ),
+                ),
+            ],
+        );
+    }
+
+    /// Serves one query as a listener would: UDP with its ingress link, or a stream (DoT, DoH)
+    /// with none.
+    async fn ask(
+        &self,
+        from: &str,
+        ingress: Option<u32>,
+        proto: Proto,
+        named: Option<&str>,
+        name: &str,
+    ) -> Heard {
+        self.edge().dns.interfaces.set(table());
+        let msg = Q::new(name, 1).bytes();
+        let out = pipeline::serve(
+            self.edge(),
+            Inbound {
+                msg: &msg,
+                client: SocketAddr::new(from.parse().unwrap(), 53_000),
+                ingress,
+                listener: "lan-dns",
+                udp_payload: 1232,
+                proto,
+                named_profile: named,
+                extension: false,
+                internal: false,
+                admitted: Admitted::Here,
+            },
+        )
+        .await;
+        if out.named_refused {
+            return Heard::Forbidden;
+        }
+        let m = parse(&out.reply.expect("a reply"));
+        if m.rcode == 5 {
+            assert_eq!(m.ede_codes(), vec![18], "{name}");
+            Heard::Refused
+        } else if m.ede_codes().contains(&15) {
+            Heard::Blocked
+        } else {
+            assert_eq!(m.rcode, 0, "{name}");
+            Heard::Answered
+        }
+    }
+
+    fn records(&self, kind: &str) -> Vec<Value> {
+        self.core
+            .with(|s| s.logs.iter().filter(|l| l["t"] == kind).cloned().collect())
+    }
+
+    async fn record(&self, kind: &str, qname: &str) -> Value {
+        let mut found = None;
+        wait_until(T, || {
+            found = self.records(kind).into_iter().rev().find(|r| r["qname"] == qname);
+            found.is_some()
+        })
+        .await;
+        found.unwrap_or_else(|| panic!("no {kind} record for {qname}"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heard {
+    Answered,
+    Blocked,
+    Refused,
+    Forbidden,
+}
+
+async fn start() -> Env {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let id = core.set_config(&config(&up, None));
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await,
+        "config live"
+    );
+    // The reader's first kernel read is done: the test's table is the last one set.
+    assert!(wait_until(T, || edge.dns.interfaces.available()).await);
+    let n = &edge.neighbours;
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let up_on = |a: &str, m: u8, link: u32| {
+        (
+            Change::Upsert {
+                ip: ip(a),
+                mac: mac(m),
+            },
+            link,
+        )
+    };
+    n.apply_on(&[
+        up_on("192.168.10.5", 1, LAN),
+        up_on("192.168.10.6", 2, LAN),
+        up_on("192.168.10.7", 3, LAN),
+        up_on("192.168.10.4", 4, LAN),
+        up_on("192.168.10.8", 50, LAN),
+        up_on("192.168.20.8", 51, IOT),
+        up_on("192.168.20.10", 10, IOT),
+        up_on("192.168.20.11", 11, IOT),
+        up_on("192.168.20.13", 13, IOT),
+        // One address, a different device on each link.
+        up_on("192.168.10.9", 52, LAN),
+        up_on("192.168.10.9", 53, IOT),
+    ]);
+    Env { core, up, _d: d, r }
+}
+
+/// Every row of the assignment matrix through the pipeline, with its record: network and group
+/// profiles, conflicts with their alert, infrastructure by tags, named requests over DoT and DoH,
+/// unknown and unresolved sources (never falling back to the standalone default or client
+/// entries), per-link identity for an address on two links, `$client`/`$ctag`, and the cache
+/// shared by profiles without one profile's answer passing another's block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_assignment_matrix_decides_every_source() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    // No assignment yet: integrated access is refused, never the default profile.
+    assert_eq!(
+        env.ask("192.168.10.8", Some(LAN), Proto::Udp, None, "early.example")
+            .await,
+        Refused
+    );
+    let early = env.record("q", "early.example").await;
+    assert_eq!(early["refusal"], "assignment_missing");
+    assert!(early.get("profile").is_none() || early["profile"].is_null());
+
+    let id = env.assign(&assignment(), 3600).await;
+    let udp = |from: &'static str, link: u32, name: &'static str| {
+        let env = &env;
+        async move { env.ask(from, Some(link), Proto::Udp, None, name).await }
+    };
+
+    // An ungrouped client: its network's profile, recorded with its MAC, network and assignment.
+    assert_eq!(udp("192.168.10.8", LAN, "net.example").await, Answered);
+    let r = env.record("q", "net.example").await;
+    assert_eq!(r["profile"], "home");
+    assert_eq!(r["selected"], "network_profile");
+    assert_eq!(r["mac"], mac_text(50));
+    assert_eq!(
+        r["device"],
+        mac_text(50),
+        "the verified MAC, never a client entry's name"
+    );
+    assert_eq!(r["network"], "lan");
+    assert_eq!(r["assignment"], id.as_str());
+    // A blocked network refuses.
+    assert_eq!(udp("192.168.20.8", IOT, "iot.example").await, Refused);
+    let r = env.record("q", "iot.example").await;
+    assert_eq!(r["refusal"], "network_unassigned");
+    assert_eq!(r["network"], "iot");
+    // One group: its profile.
+    assert_eq!(udp("192.168.10.5", LAN, "blocked.example").await, Blocked);
+    let r = env.record("q", "blocked.example").await;
+    assert_eq!(
+        (r["profile"].as_str(), r["selected"].as_str()),
+        (Some("kids"), Some("group_profile"))
+    );
+    // Several including the network's: the network's.
+    assert_eq!(udp("192.168.10.6", LAN, "both.example").await, Answered);
+    let r = env.record("q", "both.example").await;
+    assert_eq!(
+        (r["profile"].as_str(), r["selected"].as_str()),
+        (Some("home"), Some("groups_include_network"))
+    );
+    // Several without it: refused, and alerted once per client.
+    assert_eq!(udp("192.168.10.7", LAN, "conflict.example").await, Refused);
+    assert_eq!(
+        env.record("q", "conflict.example").await["refusal"],
+        "group_conflict"
+    );
+    let key = format!("group:{}", mac_text(3));
+    assert!(edge.conditions.is_set(CONFLICT, Some(&key)));
+
+    // Infrastructure by its tags, before any client or network rule.
+    assert_eq!(udp("192.168.20.10", IOT, "infra.example").await, Answered);
+    let r = env.record("q", "infra.example").await;
+    assert_eq!(
+        (r["profile"].as_str(), r["selected"].as_str()),
+        (Some("infra"), Some("device_tag"))
+    );
+    assert_eq!(udp("192.168.20.11", IOT, "tags.example").await, Refused);
+    assert_eq!(env.record("q", "tags.example").await["refusal"], "tag_conflict");
+    assert!(
+        edge.conditions
+            .is_set(CONFLICT, Some(&format!("tag:{}", mac_text(11))))
+    );
+    assert_eq!(udp("192.168.20.13", IOT, "pending.example").await, Refused);
+    assert_eq!(
+        env.record("q", "pending.example").await["refusal"],
+        "pending_adoption"
+    );
+
+    // Named requests: DoT and DoH carry no ingress; the neighbour entry's one link decides.
+    assert_eq!(
+        env.ask("192.168.10.8", None, Proto::Dot, Some("adults"), "named.example")
+            .await,
+        Answered
+    );
+    let r = env.record("q", "named.example").await;
+    assert_eq!(
+        (r["profile"].as_str(), r["selected"].as_str()),
+        (Some("adults"), Some("named_network"))
+    );
+    assert_eq!(
+        env.ask(
+            "192.168.10.5",
+            None,
+            Proto::Dot,
+            Some("adults"),
+            "named-dot.example"
+        )
+        .await,
+        Refused,
+        "a group member may name only its group profiles"
+    );
+    assert_eq!(
+        env.record("q", "named-dot.example").await["refusal"],
+        "named_not_permitted"
+    );
+    assert_eq!(
+        env.ask(
+            "192.168.10.5",
+            None,
+            Proto::Doh,
+            Some("adults"),
+            "named-doh.example"
+        )
+        .await,
+        Forbidden
+    );
+    assert_eq!(
+        env.ask(
+            "192.168.10.5",
+            None,
+            Proto::Doh,
+            Some("kids"),
+            "named-kids.example"
+        )
+        .await,
+        Answered
+    );
+    assert_eq!(
+        env.record("q", "named-kids.example").await["selected"],
+        "named_group"
+    );
+
+    // Unknown and unresolved sources: refused pending verification, never the default profile
+    // or the client entry that covers every address.
+    assert_eq!(udp("192.168.10.77", LAN, "nomac.example").await, Refused);
+    assert_eq!(
+        env.record("q", "nomac.example").await["refusal"],
+        "unresolved_identity"
+    );
+    assert_eq!(udp("172.16.5.5", LAN, "offnet.example").await, Refused);
+    assert_eq!(
+        env.record("q", "offnet.example").await["refusal"],
+        "unknown_network"
+    );
+    assert_eq!(
+        env.ask("127.0.0.1", Some(1), Proto::Udp, Some("infra"), "local.example")
+            .await,
+        Refused,
+        "a loopback source never gets the gateway's privileges"
+    );
+    // One address on two links: each link's own device, and a stream can't tell.
+    assert_eq!(udp("192.168.10.9", LAN, "overlap-lan.example").await, Answered);
+    assert_eq!(env.record("q", "overlap-lan.example").await["mac"], mac_text(52));
+    assert_eq!(udp("192.168.10.9", IOT, "overlap-iot.example").await, Refused);
+    let r = env.record("q", "overlap-iot.example").await;
+    assert_eq!(
+        (r["mac"].as_str(), r["refusal"].as_str()),
+        (Some(mac_text(53).as_str()), Some("unknown_network"))
+    );
+    assert_eq!(
+        env.ask("192.168.10.9", None, Proto::Dot, None, "overlap-tcp.example")
+            .await,
+        Refused
+    );
+    assert_eq!(
+        env.record("q", "overlap-tcp.example").await["refusal"],
+        "unresolved_identity"
+    );
+
+    // `$ctag` comes from the mapped groups, `$client` from the verified MAC.
+    assert_eq!(udp("192.168.10.5", LAN, "tagged.example").await, Blocked);
+    assert_eq!(udp("192.168.10.8", LAN, "tagged.example").await, Answered);
+    assert_eq!(udp("192.168.10.8", LAN, "client.example").await, Blocked);
+    assert_eq!(udp("192.168.10.6", LAN, "client.example").await, Answered);
+
+    // The answer cache is shared, the policy isn't: home caches what kids still blocks.
+    let before = env.up.count();
+    assert_eq!(udp("192.168.10.8", LAN, "blocked.example").await, Answered);
+    assert_eq!(udp("192.168.10.8", LAN, "blocked.example").await, Answered);
+    assert_eq!(
+        env.up.count(),
+        before + 1,
+        "the second answer came from the cache"
+    );
+    assert_eq!(udp("192.168.10.5", LAN, "blocked.example").await, Blocked);
+
+    // Privacy: a profile that logs nothing keeps nothing, and a transition record kept only for
+    // core's replay names the assignment but neither the MAC nor the network.
+    assert_eq!(udp("192.168.10.4", LAN, "quiet.example").await, Answered);
+    set_attempt(&edge, Some("attempt-1"));
+    assert_eq!(udp("192.168.10.4", LAN, "replay.example").await, Answered);
+    set_attempt(&edge, None);
+    let t = env.record("transition", "replay.example").await;
+    assert_eq!(t["assignment"], id.as_str());
+    assert_eq!(t["profile"], "quiet");
+    assert!(t.get("mac").is_none() && t.get("network").is_none(), "{t}");
+    assert!(
+        env.records("q")
+            .iter()
+            .all(|r| r["qname"] != "quiet.example" && r["qname"] != "replay.example")
+    );
+
+    // An ended lease grants nothing, and nothing falls back.
+    env.assign(&assignment(), -1).await;
+    assert_eq!(udp("192.168.10.8", LAN, "expired.example").await, Refused);
+    assert_eq!(
+        env.record("q", "expired.example").await["refusal"],
+        "assignment_expired"
+    );
+    assert!(
+        wait_until(T, || !edge.conditions.is_set(CONFLICT, Some(&key))).await,
+        "conflicts of an assignment no longer in use clear"
+    );
+    env.r.shutdown().await;
+}
+
+fn allow(id: &str, device: u8, profile: &str, source: &str) -> StoredAllow {
+    let now = Timestamp::now();
+    StoredAllow {
+        allow_id: id.into(),
+        kind: AllowKind::Dns,
+        device: mac_text(device),
+        device_name: None,
+        source_addr: source.into(),
+        target: "blocked.example".into(),
+        subdomains: None,
+        block_id: Some("k3j9q2".into()),
+        profile: Some(profile.into()),
+        block_time: None,
+        block_ttl: None,
+        addresses: vec![],
+        created_at: now,
+        expires_at: now + jiff::SignedDuration::from_secs(3600),
+        extra: Default::default(),
+    }
+}
+
+/// Temporary allows hold for their device under the profile they were made for: another
+/// device's or another profile's allow lifts nothing, and a new assignment that takes the
+/// profile away from the device ends its allow while one it may still use stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temporary_allows_hold_per_device_and_authorised_profile() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    env.assign(&assignment(), 3600).await;
+    let ask = |from: &'static str, name: &'static str| {
+        let env = &env;
+        async move { env.ask(from, Some(LAN), Proto::Udp, None, name).await }
+    };
+    assert_eq!(ask("192.168.10.5", "blocked.example").await, Blocked);
+    // Another device's allow, and this device's under another profile: still blocked.
+    edge.allows
+        .upsert(allow("other-device", 2, "kids", "192.168.10.6"))
+        .unwrap();
+    edge.allows
+        .upsert(allow("other-profile", 1, "home", "192.168.10.5"))
+        .unwrap();
+    assert_eq!(ask("192.168.10.5", "blocked.example").await, Blocked);
+    // Its own, under kids: lifted, and the record names the allow.
+    edge.allows
+        .upsert(allow("own", 1, "kids", "192.168.10.5"))
+        .unwrap();
+    assert_eq!(ask("192.168.10.5", "blocked.example").await, Answered);
+    assert!(
+        wait_until(T, || env.records("q").iter().any(|r| r["qname"]
+            == "blocked.example"
+            && r["reason"]["allow_id"] == "own"))
+        .await,
+        "the record names the allow"
+    );
+
+    // A new assignment takes kids from the device: kids' allow ends, home's (now its network
+    // profile) stays.
+    let mut next = assignment();
+    next.clients.retain(|c| c.mac != mac_text(1));
+    env.assign(&next, 3600).await;
+    assert!(
+        wait_until(T, || {
+            let ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
+            !ids.contains(&"own".to_string()) && ids.contains(&"other-profile".to_string())
+        })
+        .await,
+        "{:?}",
+        edge.allows.list().iter().map(|a| &a.allow_id).collect::<Vec<_>>()
+    );
+    env.r.shutdown().await;
+}

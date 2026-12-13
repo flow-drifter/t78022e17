@@ -239,6 +239,9 @@ pub async fn converge(
         lease: lease.clone(),
         assignment: Arc::new(a),
     }));
+    // Another assignment may take a profile away from a device: its temporary allows are
+    // checked again under it.
+    edge.bypass.recheck_all(edge).await;
     Ok(())
 }
 
@@ -253,9 +256,16 @@ pub fn integrated(edge: &Edge) -> bool {
 /// Holds or clears `unifi_assignment` for the state now.
 pub fn check(edge: &Edge) {
     let keys = [refusal::MISSING, refusal::EXPIRED, refusal::UNVERIFIABLE];
-    let why = integrated(edge)
-        .then(|| edge.assignment.usable(edge.clock.synced(), now()).err())
-        .flatten();
+    let state = integrated(edge).then(|| edge.assignment.usable(edge.clock.synced(), now()));
+    let why = state.as_ref().and_then(|r| r.as_ref().err().copied());
+    // Conflicts the assignment in use no longer has (or all, with none in use) clear.
+    crate::dns::assigned::sweep_conflicts(
+        edge,
+        state
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|h| &*h.assignment),
+    );
     for k in keys {
         if Some(k) != why {
             edge.conditions.clear(UNIFI_ASSIGNMENT, Some(k));
