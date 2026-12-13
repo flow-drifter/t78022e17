@@ -397,7 +397,7 @@ export const ZONE_FALLBACK: Terms = {
  */
 export const EDGE_CONDITION: Terms = {
   upstream_down: { label: "Every upstream of a group is down", help: "Devices whose profile uses the group get no answers for names that are not cached." },
-  redirect_missing: { label: "The port-53 redirect is unverified", help: "Picket can't verify that every TCP and UDP port-53 flow is redirected to this edge's DNS listener, so some queries on networks whose firewall mode is Monitor or Off may not be filtered. Check that the gateway's Destination NAT rule covers both protocols and points at the listener's port and at the address the listener is bound to (for a listener bound to all addresses, the gateway's own address on that network), and that no earlier NAT rule sends port-53 traffic elsewhere." },
+  redirect_missing: { label: "The port-53 redirect is unverified", help: "Some plain DNS queries may bypass filtering in any destination mode. Verify TCP and UDP port 53 on each network, including the configured IPv6 redirect or rejection." },
   helper_unreachable: { label: "The edge's helper is unreachable", help: "DNS filtering continues. The edge cannot change firewall entries until its helper answers again." },
   unifi_conflict: { label: "A UniFi setting conflicts with Picket", help: "A UniFi feature that answers or redirects DNS itself is on, so some queries may not reach this edge." },
   listener_failed: { label: "A listener failed", help: "The listener is not serving on this edge. Devices that use it get no answers from it." },
@@ -405,9 +405,9 @@ export const EDGE_CONDITION: Terms = {
   memory_low: { label: "Memory is low", help: "Filtering continues, but the edge's host may restart the edge." },
   fw_set_full: { label: "A firewall set is nearly full", help: "New destinations may not be let through for profiles that enforce the destination firewall." },
   spool_evicting: { label: "The log spool is dropping records", help: "Filtering continues. The query log will have gaps for this edge." },
-  helper_disabled: { label: "Picket's firewall rules are disabled", help: "DNS filtering continues. The destination firewall lets everything through until the helper is enabled again." },
-  fw_layout_unknown: { label: "No place for the firewall check", help: "The destination firewall is not in effect on that network; DNS filtering continues." },
-  fw_catch_all: { label: "A network's catch-all rule does not reject", help: "Connections to addresses no device resolved are let through on that network." },
+  helper_disabled: { label: "Picket's firewall rules are disabled", help: "DNS filtering continues. UniFi rules still apply, including blocks that require a temporary Picket permission." },
+  fw_layout_unknown: { label: "No place for the firewall check", help: "Picket cannot verify a safe place to permit destinations on this network. UniFi rules still apply. DNS filtering continues." },
+  fw_catch_all: { label: "A network's destination block is unverified", help: "UniFi decides which destinations are reachable. Check the block and its position for each address family." },
   fw_drift: { label: "Firewall entries differ from the edge's own", help: "The edge repairs them. Until then some destinations may be wrongly let through or held back." },
   firmware_check_failed: { label: "The self-check after a firmware change failed", help: "The edge keeps running; what the new firmware changed may have broken part of its setup." },
   secrets_unavailable: { label: "The edge cannot use its secrets", help: "Its lookup providers keep the secret values they had. One that has none makes no calls until the edge can open what core sends it." },

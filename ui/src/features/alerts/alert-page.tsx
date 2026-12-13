@@ -23,7 +23,7 @@ import { ALERT_AREA } from "@/lib/terms";
 import { useEvidence } from "./evidence-data";
 import { EvidencePanel, WireExamples } from "./evidence";
 import { leaveNote } from "./flash";
-import { BlockedBy, ColdShare, PublicSuffixes, TlsVersionRefused } from "./findings";
+import { BlockedBy, ColdShare, NetworkCoverage, PublicSuffixes, TlsVersionRefused } from "./findings";
 import { areaOfAlert, detailsOf, keepsEvidence, num, originOf, text, useKindCatalogue } from "./kinds";
 import { areaSearch, kindSearch, requestScope } from "./search";
 import { AlertStateBadge, SeverityBadge } from "./severity";
@@ -320,6 +320,7 @@ export function AlertDetailPage() {
       {a.kind === "category_blocked" && <BlockedBy details={details} />}
       {a.kind === "bundle_cold_share" && <ColdShare details={details} />}
       {a.kind === "bundle_guardrail" && details.warning === "public_suffix" && <PublicSuffixes details={details} />}
+      <NetworkCoverage kind={a.kind} details={details} />
       {a.kind === "edge_tls_version_refused" && <TlsVersionRefused details={details} />}
       {a.kind === "wire_mismatch" && <WireExamples alert={a} evidence={evidence} />}
       {keeps ? (
