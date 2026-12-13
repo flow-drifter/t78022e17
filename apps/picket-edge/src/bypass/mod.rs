@@ -222,11 +222,22 @@ struct ProvisionalExpansion {
 }
 
 /// Cached governing-policy evaluation for one allow expansion pass, reused across per-source
-/// checks as long as neither the active DNS runtime nor the neighbour table snapshot changed.
+/// checks as long as neither the active DNS runtime, the neighbour table snapshot nor an
+/// integrated edge's UniFi assignment (#729) changed.
 struct CachedPolicy<'a> {
     rt: &'a Arc<DnsRuntime>,
     snap: &'a Arc<crate::neighbours::NeighbourMap>,
+    held: Option<Arc<crate::assignment::Held>>,
     lim: Limits,
+}
+
+/// The same assignment (or none) both times.
+fn same_held(a: Option<&Arc<crate::assignment::Held>>, b: Option<&Arc<crate::assignment::Held>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Accumulated state across one `recheck_with_source_hook` scan.
@@ -2206,7 +2217,10 @@ impl Bypass {
         if !live_snap.by_mac.get(&mac).is_some_and(|s| s.contains(&x)) {
             return SourceGrantOutcome::Refused("the device's address changed owner".to_owned());
         }
-        let live_lim = if Arc::ptr_eq(&live_rt, cached.rt) && Arc::ptr_eq(&live_snap, cached.snap) {
+        let live_lim = if Arc::ptr_eq(&live_rt, cached.rt)
+            && Arc::ptr_eq(&live_snap, cached.snap)
+            && same_held(edge.assignment.held().as_ref(), cached.held.as_ref())
+        {
             cached.lim
         } else {
             let (_, Some(lim)) =
@@ -2743,6 +2757,7 @@ impl Bypass {
         let (key, mac) = Self::device_key_and_mac(&a.device);
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
+        let held = edge.assignment.held();
         let (current, lim) = evaluate_allow_policy(edge, &rt, &a, &key, mac, src, &snap);
         let Some(l) = lim else {
             acc.revoke.push(a);
@@ -2763,6 +2778,7 @@ impl Bypass {
             let cached = CachedPolicy {
                 rt: &rt,
                 snap: &snap,
+                held,
                 lim: l,
             };
             match self
@@ -2873,6 +2889,7 @@ impl Bypass {
         let (key, _) = Self::device_key_and_mac(&a.device);
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
+        let held = edge.assignment.held();
         // An allow the policy no longer permits is left to the re-check that follows the change.
         let (current, Some(lim)) = evaluate_allow_policy(edge, &rt, &a, &key, Some(mac), src, &snap) else {
             return true;
@@ -2888,6 +2905,7 @@ impl Bypass {
         let cached = CachedPolicy {
             rt: &rt,
             snap: &snap,
+            held,
             lim,
         };
         let Some(outcomes) = self

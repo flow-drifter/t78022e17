@@ -193,10 +193,13 @@ pub enum Refusal {
     AssignmentMissing,
     /// The profile named in the DoH path or DoT name isn't one the client may use.
     NamedNotPermitted,
+    /// The source's link-layer address is the gateway's: a resolver there may be forwarding any
+    /// LAN client's query, and nothing verifies that the gateway itself asked.
+    GatewayUnverified,
 }
 
 impl Refusal {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::NetworkUnassigned,
         Self::GroupConflict,
         Self::TagConflict,
@@ -208,6 +211,7 @@ impl Refusal {
         Self::AssignmentExpired,
         Self::AssignmentMissing,
         Self::NamedNotPermitted,
+        Self::GatewayUnverified,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -223,6 +227,7 @@ impl Refusal {
             Self::AssignmentExpired => "assignment_expired",
             Self::AssignmentMissing => "assignment_missing",
             Self::NamedNotPermitted => "named_not_permitted",
+            Self::GatewayUnverified => "gateway_unverified",
         }
     }
 
