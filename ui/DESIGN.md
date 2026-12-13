@@ -183,7 +183,8 @@ Rules:
 | `/edges`, `/edges/$edgeId` | Edges | Network |
 | `/listeners`, `/upstreams`, `/lan-ca` | Network objects | Network |
 | `/trust-stores`, `/trust-stores/$storeId` | Trust stores: each store's certificates, first expiry and what uses it; a store's page shows the certificates as core read them, "Used by" and the PEM form (`/new/trust-store` creates one) | Network |
-| `/networks`, `/networks/$networkId` | Networks: named sets of address ranges and MAC addresses (the built-in ones read-only) and what uses each | Network |
+| `/networks`, `/networks/controller` | Per-edge network, group and tag assignments, previews and controller settings | Protect |
+| `/client-devices`, `/unifi-devices` | UniFi clients and infrastructure, with offered DNS access, current location and read-back status | Protect |
 | `/dnssec` | DNSSEC audit (`?outcome=`, `?result=` opens a result); in the Network group of the navigation | Investigate |
 | `/system`, `/system/queues`, `/system/logs` | Status, queues, application logs | System |
 | `/secrets` | Secrets: which have a value, what uses each, names used but not stored | System |

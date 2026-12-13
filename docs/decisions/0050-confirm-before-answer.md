@@ -1,5 +1,8 @@
 # 0050 — Confirming the firewall before answering
 
+> [Decision 0260](0260-network-assignments.md) supersedes the related parts of this record.
+> UniFi now owns permanent exceptions. A UniFi exception cannot waive strict DNS confirmation.
+
 Status: built (#133).
 
 ## Context

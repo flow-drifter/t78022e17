@@ -6,7 +6,7 @@ import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { Field, type ControlProps } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
-import { DurationInput } from "@/components/patterns/inputs";
+import { AddressListInput, DurationInput } from "@/components/patterns/inputs";
 import { Explain } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
 import { SettingField } from "@/components/patterns/setting-field";
@@ -19,7 +19,6 @@ import { profileIdFromName } from "@/lib/ids";
 import { BLOCK_RESPONSE, BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS, CATEGORY, FW_CONFIRM, FW_CONFIRM_LIMITS, FW_GRANULARITY, FW_ON_FULL, PRIVATE_REVERSE, QUERY_LOG, RESPONSE_CHECKS, label, options, term, type Term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { forwardingGroupProblem } from "@/features/network/references";
-import { NetworkPicker } from "@/features/networks/network-picker";
 import { GroupPicker } from "@/features/upstreams/group-picker";
 import { FIELDS, profileWarnings } from "./model";
 import { OrderedIdList } from "./ordered-list";
@@ -213,7 +212,7 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
   const sources = (
     <FormSection
       title="Admitted sources"
-      description="Who may use this profile at all. A query from elsewhere is refused before any rule is looked at."
+      description="Only standalone edges use this list. On integrated edges, use Networks to assign the profile."
       advanced
       errors={api.errorsIn("sources")}
       notes={api.notesIn(["admitted_sources"])}
@@ -222,16 +221,12 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
       <Setting
         api={api}
         path="admitted_sources"
-        help="Networks and client entries admitted to this profile. By default everyone is."
+        help="Enter IP addresses, prefixes or MAC addresses. An empty list refuses all sources on standalone edges."
       >
         {(control) => (
-          <NetworkPicker
+          <AddressListInput
             {...control}
-            allowClients
-            label="Admitted sources"
-            title="Admit networks and clients"
-            purpose="Devices on these networks, and the devices of these client entries, may use this profile. A query from anywhere else is refused before any rule is looked at."
-            empty="No one: this profile answers no one"
+            macs
             value={v.admitted_sources}
             onChange={(x) => api.set("admitted_sources", x)}
           />

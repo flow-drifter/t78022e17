@@ -34,6 +34,21 @@ profile. Selection refusal returns REFUSED on DNS and DoT and HTTP 403 on named 
 Check a temporary allow against the requesting device and the authorised profile
 again after a policy change.
 
+## Standalone edges
+
+Leave the site unset to use the local client rules and default profile.
+A shared address range can select a profile for many devices. Count and
+group each device by the observed MAC on that edge, or by its address
+when no MAC is visible. The client rule’s display name identifies the
+rule only. For a routed source the address alone cannot distinguish two
+successive holders without additional evidence.
+
+Set **Admitted sources** on the profile using IP addresses, prefixes or
+MAC addresses. The default covers IPv4 and IPv6. An empty list admits
+nobody on standalone edges. Edges assigned to a UniFi site ignore this
+list, the client rules and the default profile. Use **Networks** to
+preview their permissions before enabling the new assignments.
+
 ## Investigating a query
 
 Keep the exact applied assignment revision and reason with the permitted record.

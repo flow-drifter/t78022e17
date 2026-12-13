@@ -153,6 +153,12 @@ with a known MAC using the same rule received eight successful replies.
 The range correctly chose a profile but also shared a rate limit between
 routed sources whose MACs the edge could not see.
 
+At `8aaa5cf5` the first routed source again received 300 successful replies
+and 10 refusals. The second routed source and the directly connected
+client each received eight successful replies. The shared rule selected the
+profile while each source had its own limit. All eight standalone checks
+also passed before and after a cold restart without Core or a controller.
+
 ## Packet checks in isolated namespaces
 
 At `0afa57ca`, the debug helper ran with iptables-nft in a private network

@@ -2567,7 +2567,7 @@ export type EdgeDef = {
      */
     created_at?: string | null;
     /**
-     * Firewall interfaces and modes, `always_reachable`, `exempt_sources`.
+     * Firewall interfaces and modes, and how long an answer waits for its entries.
      */
     firewall?: EdgeFirewall;
     /**
@@ -2650,25 +2650,14 @@ export type EdgeDraft = {
 };
 
 /**
- * An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references
- * to networks. Rendering an edge's config expands them to the networks' address ranges
- * (`config::networks`), so the edge receives the same strings as before.
+ * An edge's firewall settings (the edge's `FirewallConfig`). Permanent exceptions belong in
+ * UniFi: Picket keeps no list of destinations or sources its rules let through.
  */
 export type EdgeFirewall = {
     /**
      * How long an answer waits for the firewall to let its addresses through, in ms (0–2000).
      */
     ack_wait_ms?: number;
-    /**
-     * Networks every device may reach without a DNS answer, such as a local server reached by
-     * address. Their address ranges apply; MAC addresses don't.
-     */
-    always_reachable?: Array<NetworkRef>;
-    /**
-     * Networks whose devices' connections the firewall lets through unchecked; their DNS
-     * queries are still filtered. Their address ranges apply; MAC addresses don't.
-     */
-    exempt_sources?: Array<NetworkRef>;
     interfaces?: Array<FwInterface>;
 };
 
@@ -2937,7 +2926,7 @@ export type EdgeView = {
      */
     created_at?: string | null;
     /**
-     * Firewall interfaces and modes, `always_reachable`, `exempt_sources`.
+     * Firewall interfaces and modes, and how long an answer waits for its entries.
      */
     firewall?: EdgeFirewall;
     /**
@@ -3088,7 +3077,7 @@ export type Empty = {
 /**
  * The kinds of entity the UI API edits generically.
  */
-export type EntityKind = 'edge' | 'listener' | 'client' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'network' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
+export type EntityKind = 'edge' | 'listener' | 'client' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
 
 /**
  * One entry of the feed's accepted version (`feed_entries`): as its latest applied
@@ -6044,53 +6033,6 @@ export type Neighbour = {
 };
 
 /**
- * A named set of address ranges and MAC addresses that profiles, edges and settings refer to
- * by id. The built-in ones (`everyone`, `private`, `this-machine`) come from code: they are
- * listed with `system: true` and can't be edited or deleted.
- */
-export type NetworkDef = {
-    /**
-     * Address ranges (CIDR), single addresses and MAC addresses (`aa:bb:cc:dd:ee:ff`): 1 to
-     * 256, each once. A MAC address matches only on an edge that sees the device on its own
-     * network, and only where a consumer matches devices by MAC (a profile's admitted sources).
-     */
-    entries: Array<string>;
-    /**
-     * Stable id (`[a-z0-9-_]`); the built-in networks' ids are reserved.
-     */
-    id: string;
-    /**
-     * How pickers list the network.
-     */
-    name: string;
-    /**
-     * Built in (read-only).
-     */
-    system?: boolean;
-};
-
-/**
- * A page of NetworkDef items (cursor pagination).
- */
-export type NetworkDefPage = {
-    items: Array<NetworkDef>;
-    /**
-     * Pass as `cursor` for the next page; null on the last page.
-     */
-    next_cursor: string | null;
-};
-
-/**
- * One entry of a list of networks only, such as an allow list: `{"network": "<id>"}`.
- */
-export type NetworkRef = {
-    /**
-     * A network's id, built in or the admin's.
-     */
-    network: string;
-};
-
-/**
  * A network of a site.
  */
 export type NetworkView = {
@@ -6871,11 +6813,9 @@ export type ProblemCode = 'bind_not_permitted' | 'interface_missing' | 'address_
  */
 export type ProfileDef = {
     /**
-     * Networks and client entries admitted to this profile; by default everyone
-     * (`[{"network": "everyone"}]`). A query from elsewhere is refused before any rule is looked
-     * at. Edges receive the networks' ranges and MAC addresses and the client entries' names.
+     * Address ranges, addresses and MACs admitted on a standalone edge; default everyone.
      */
-    admitted_sources?: Array<SourceRef>;
+    admitted_sources?: Array<string>;
     /**
      * Allow bundles, in order (ladder step 2).
      */
@@ -9195,16 +9135,6 @@ export type Source = 'default' | 'preset' | 'override' | 'managed';
  * Where diagnostic lines come from.
  */
 export type SourceKind = 'core' | 'edge';
-
-/**
- * One entry of a list of networks and client entries, such as a profile's admitted sources:
- * `{"network": "<id>"}` or `{"client": "<name>"}`.
- */
-export type SourceRef = {
-    network: string;
-} | {
-    client: string;
-};
 
 /**
  * One condition of an `sqs` trigger's `match`.
@@ -16615,211 +16545,6 @@ export type GetMetricsResponses = {
 
 export type GetMetricsResponse = GetMetricsResponses[keyof GetMetricsResponses];
 
-export type ListNetworksData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * The `next_cursor` of the previous page.
-         */
-        cursor?: string;
-        /**
-         * Items per page (default 100, 1 to 500; else 400).
-         */
-        limit?: number;
-    };
-    url: '/api/ui/v1/networks';
-};
-
-export type ListNetworksErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type ListNetworksError = ListNetworksErrors[keyof ListNetworksErrors];
-
-export type ListNetworksResponses = {
-    /**
-     * Success
-     */
-    200: NetworkDefPage;
-};
-
-export type ListNetworksResponse = ListNetworksResponses[keyof ListNetworksResponses];
-
-export type CreateNetworksData = {
-    body: NetworkDef;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/api/ui/v1/networks';
-};
-
-export type CreateNetworksErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type CreateNetworksError = CreateNetworksErrors[keyof CreateNetworksErrors];
-
-export type CreateNetworksResponses = {
-    /**
-     * Success
-     */
-    201: Outcome;
-};
-
-export type CreateNetworksResponse = CreateNetworksResponses[keyof CreateNetworksResponses];
-
-export type DeleteNetworksData = {
-    body?: never;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/networks/{id}';
-};
-
-export type DeleteNetworksErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type DeleteNetworksError = DeleteNetworksErrors[keyof DeleteNetworksErrors];
-
-export type DeleteNetworksResponses = {
-    /**
-     * Success
-     */
-    200: Outcome;
-};
-
-export type DeleteNetworksResponse = DeleteNetworksResponses[keyof DeleteNetworksResponses];
-
-export type GetNetworksData = {
-    body?: never;
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/networks/{id}';
-};
-
-export type GetNetworksErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type GetNetworksError = GetNetworksErrors[keyof GetNetworksErrors];
-
-export type GetNetworksResponses = {
-    /**
-     * Success
-     */
-    200: NetworkDef;
-};
-
-export type GetNetworksResponse = GetNetworksResponses[keyof GetNetworksResponses];
-
-export type PutNetworksData = {
-    body: NetworkDef;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/networks/{id}';
-};
-
-export type PutNetworksErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type PutNetworksError = PutNetworksErrors[keyof PutNetworksErrors];
-
-export type PutNetworksResponses = {
-    /**
-     * Success
-     */
-    200: Outcome;
-};
-
-export type PutNetworksResponse = PutNetworksResponses[keyof PutNetworksResponses];
-
 export type GetOpenApiData = {
     body?: never;
     path?: never;
@@ -17625,7 +17350,7 @@ export type GetReferencesData = {
          * The entity kind (`bundle`, `profile`, `lookup_provider`, …; `settings` with id
          * `settings`).
          */
-        kind: 'edge' | 'listener' | 'client' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'network' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
+        kind: 'edge' | 'listener' | 'client' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
     };
     url: '/api/ui/v1/references';
 };
@@ -20219,9 +19944,6 @@ export interface components {
     NamedVersion: NamedVersion;
     NamedView: NamedView;
     Neighbour: Neighbour;
-    NetworkDef: NetworkDef;
-    NetworkDefPage: NetworkDefPage;
-    NetworkRef: NetworkRef;
     NetworkView: NetworkView;
     Next: Next;
     NotLoadedPart: NotLoadedPart;
@@ -20390,7 +20112,6 @@ export interface components {
     SkippedPage: SkippedPage;
     Source: Source;
     SourceKind: SourceKind;
-    SourceRef: SourceRef;
     SqsMatch: SqsMatch;
     SqsQueueDef: SqsQueueDef;
     SqsQueueDefPage: SqsQueueDefPage;
@@ -20603,11 +20324,6 @@ export interface operations {
   getLookupProviderStatus: { method: "GET"; data: GetLookupProviderStatusData; response: GetLookupProviderStatusResponse };
   testLookupProvider: { method: "POST"; data: TestLookupProviderData; response: TestLookupProviderResponse };
   getMetrics: { method: "GET"; data: GetMetricsData; response: GetMetricsResponse };
-  listNetworks: { method: "GET"; data: ListNetworksData; response: ListNetworksResponse };
-  createNetworks: { method: "POST"; data: CreateNetworksData; response: CreateNetworksResponse };
-  deleteNetworks: { method: "DELETE"; data: DeleteNetworksData; response: DeleteNetworksResponse };
-  getNetworks: { method: "GET"; data: GetNetworksData; response: GetNetworksResponse };
-  putNetworks: { method: "PUT"; data: PutNetworksData; response: PutNetworksResponse };
   getOpenApi: { method: "GET"; data: GetOpenApiData; response: GetOpenApiResponse };
   previewQuery: { method: "POST"; data: PreviewQueryData; response: PreviewQueryResponse };
   resolveProfileDraft: { method: "POST"; data: ResolveProfileDraftData; response: ResolveProfileDraftResponse };

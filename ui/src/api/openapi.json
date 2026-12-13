@@ -5153,11 +5153,9 @@
             "$ref": "#/components/schemas/EdgeFirewall",
             "default": {
               "ack_wait_ms": 20,
-              "always_reachable": [],
-              "exempt_sources": [],
               "interfaces": []
             },
-            "description": "Firewall interfaces and modes, `always_reachable`, `exempt_sources`."
+            "description": "Firewall interfaces and modes, and how long an answer waits for its entries."
           },
           "id": {
             "default": "",
@@ -5310,7 +5308,7 @@
         "type": "object"
       },
       "EdgeFirewall": {
-        "description": "An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references\nto networks. Rendering an edge's config expands them to the networks' address ranges\n(`config::networks`), so the edge receives the same strings as before.",
+        "description": "An edge's firewall settings (the edge's `FirewallConfig`). Permanent exceptions belong in\nUniFi: Picket keeps no list of destinations or sources its rules let through.",
         "properties": {
           "ack_wait_ms": {
             "default": 20,
@@ -5318,22 +5316,6 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
-          },
-          "always_reachable": {
-            "default": [],
-            "description": "Networks every device may reach without a DNS answer, such as a local server reached by\naddress. Their address ranges apply; MAC addresses don't.",
-            "items": {
-              "$ref": "#/components/schemas/NetworkRef"
-            },
-            "type": "array"
-          },
-          "exempt_sources": {
-            "default": [],
-            "description": "Networks whose devices' connections the firewall lets through unchecked; their DNS\nqueries are still filtered. Their address ranges apply; MAC addresses don't.",
-            "items": {
-              "$ref": "#/components/schemas/NetworkRef"
-            },
-            "type": "array"
           },
           "interfaces": {
             "default": [],
@@ -5917,11 +5899,9 @@
             "$ref": "#/components/schemas/EdgeFirewall",
             "default": {
               "ack_wait_ms": 20,
-              "always_reachable": [],
-              "exempt_sources": [],
               "interfaces": []
             },
-            "description": "Firewall interfaces and modes, `always_reachable`, `exempt_sources`."
+            "description": "Firewall interfaces and modes, and how long an answer waits for its entries."
           },
           "id": {
             "default": "",
@@ -6183,7 +6163,6 @@
           "proxy",
           "sqs_queue",
           "trust_store",
-          "network",
           "forward_zone",
           "feed_provider",
           "feed",
@@ -13286,75 +13265,6 @@
         ],
         "type": "object"
       },
-      "NetworkDef": {
-        "additionalProperties": false,
-        "description": "A named set of address ranges and MAC addresses that profiles, edges and settings refer to\nby id. The built-in ones (`everyone`, `private`, `this-machine`) come from code: they are\nlisted with `system: true` and can't be edited or deleted.",
-        "properties": {
-          "entries": {
-            "description": "Address ranges (CIDR), single addresses and MAC addresses (`aa:bb:cc:dd:ee:ff`): 1 to\n256, each once. A MAC address matches only on an edge that sees the device on its own\nnetwork, and only where a consumer matches devices by MAC (a profile's admitted sources).",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "id": {
-            "description": "Stable id (`[a-z0-9-_]`); the built-in networks' ids are reserved.",
-            "type": "string"
-          },
-          "name": {
-            "description": "How pickers list the network.",
-            "type": "string"
-          },
-          "system": {
-            "default": false,
-            "description": "Built in (read-only).",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "entries"
-        ],
-        "type": "object"
-      },
-      "NetworkDefPage": {
-        "description": "A page of NetworkDef items (cursor pagination).",
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/NetworkDef"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` for the next page; null on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items",
-          "next_cursor"
-        ],
-        "type": "object"
-      },
-      "NetworkRef": {
-        "additionalProperties": false,
-        "description": "One entry of a list of networks only, such as an allow list: `{\"network\": \"<id>\"}`.",
-        "properties": {
-          "network": {
-            "description": "A network's id, built in or the admin's.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "network"
-        ],
-        "type": "object"
-      },
       "NetworkView": {
         "description": "A network of a site.",
         "properties": {
@@ -15291,13 +15201,12 @@
         "properties": {
           "admitted_sources": {
             "default": [
-              {
-                "network": "everyone"
-              }
+              "0.0.0.0/0",
+              "::/0"
             ],
-            "description": "Networks and client entries admitted to this profile; by default everyone\n(`[{\"network\": \"everyone\"}]`). A query from elsewhere is refused before any rule is looked\nat. Edges receive the networks' ranges and MAC addresses and the client entries' names.",
+            "description": "Address ranges, addresses and MACs admitted on a standalone edge; default everyone.",
             "items": {
-              "$ref": "#/components/schemas/SourceRef"
+              "type": "string"
             },
             "type": "array"
           },
@@ -20615,37 +20524,6 @@
           "edge"
         ],
         "type": "string"
-      },
-      "SourceRef": {
-        "description": "One entry of a list of networks and client entries, such as a profile's admitted sources:\n`{\"network\": \"<id>\"}` or `{\"client\": \"<name>\"}`.",
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "description": "A network's id, built in or the admin's.",
-            "properties": {
-              "network": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "network"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "description": "A client entry's name: its MACs and address ranges.",
-            "properties": {
-              "client": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "client"
-            ],
-            "type": "object"
-          }
-        ]
       },
       "SqsMatch": {
         "additionalProperties": false,
@@ -33344,311 +33222,6 @@
         ]
       }
     },
-    "/api/ui/v1/networks": {
-      "get": {
-        "operationId": "listNetworks",
-        "parameters": [
-          {
-            "description": "The `next_cursor` of the previous page.",
-            "in": "query",
-            "name": "cursor",
-            "required": false,
-            "schema": {
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          {
-            "description": "Items per page (default 100, 1 to 500; else 400).",
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "maximum": 500,
-              "minimum": 1,
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NetworkDefPage"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "summary": "List networks",
-        "tags": [
-          "networks"
-        ]
-      },
-      "post": {
-        "operationId": "createNetworks",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NetworkDef"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Outcome"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Create one of the networks",
-        "tags": [
-          "networks"
-        ]
-      }
-    },
-    "/api/ui/v1/networks/{id}": {
-      "delete": {
-        "operationId": "deleteNetworks",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Outcome"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Delete one of the networks",
-        "tags": [
-          "networks"
-        ]
-      },
-      "get": {
-        "operationId": "getNetworks",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NetworkDef"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "summary": "Get one of the networks",
-        "tags": [
-          "networks"
-        ]
-      },
-      "put": {
-        "operationId": "putNetworks",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NetworkDef"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Outcome"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Replace one of the networks",
-        "tags": [
-          "networks"
-        ]
-      }
-    },
     "/api/ui/v1/openapi.json": {
       "get": {
         "operationId": "getOpenApi",
@@ -34916,7 +34489,6 @@
                 "proxy",
                 "sqs_queue",
                 "trust_store",
-                "network",
                 "forward_zone",
                 "feed_provider",
                 "feed",

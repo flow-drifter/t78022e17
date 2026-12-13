@@ -213,12 +213,11 @@ function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind)
     void qc.invalidateQueries({ queryKey: qk.browserLists });
     void qc.invalidateQueries({ queryKey: qk.safety_findings_by_reference });
   }
-  // An edge shows its firewall networks, and a network's entries change what its config holds.
-  if (!kind || kind === "listeners" || kind === "networks") void qc.invalidateQueries({ queryKey: qk.edges });
+  if (!kind || kind === "listeners") void qc.invalidateQueries({ queryKey: qk.edges });
   // A listener draft is checked against the other listeners.
   if (!kind || kind === "listeners") void qc.invalidateQueries({ queryKey: ["listener-check"] });
   // What a device gets by the configuration is core's (`configured`, a device's protection, A-4).
-  if (!kind || kind === "clients" || kind === "profiles" || kind === "listeners" || kind === "networks") void qc.invalidateQueries({ queryKey: ["devices"] });
+  if (!kind || kind === "clients" || kind === "profiles" || kind === "listeners") void qc.invalidateQueries({ queryKey: ["devices"] });
   return own;
 }
 

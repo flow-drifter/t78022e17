@@ -17,6 +17,19 @@ const section = (name: RegExp) => screen.getByRole("button", { name, expanded: f
 const PROFILES = ["config", "profiles"];
 
 describe("a profile's settings", () => {
+  it("saves standalone admitted sources as addresses, prefixes and MACs", async () => {
+    const user = userEvent.setup();
+    const { calls } = core([DEFAULT, VALIDATOR, { ...KIDS, admitted_sources: [] }]);
+    renderApp("/profiles/kids?tab=settings");
+    await user.click(await screen.findByRole("button", { name: /^Admitted sources/, expanded: false }, T));
+    expect(screen.getByText(/Only standalone edges use this list/)).toBeVisible();
+    const input = screen.getByLabelText("Admitted sources");
+    await user.type(input, "192.0.2.4{Enter}2001:db8::/64{Enter}02-00-00-00-00-AB{Enter}");
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]?.body).toMatchObject({ admitted_sources: ["192.0.2.4", "2001:db8::/64", "02:00:00:00:00:ab"] });
+  });
+
   it("shows where each value comes from, and Reset writes the default back", async () => {
     const user = userEvent.setup();
     const { calls } = core();
@@ -71,7 +84,7 @@ describe("a profile's settings", () => {
     await screen.findByLabelText("Name", undefined, T);
     const blocked = section(/^Blocked replies/);
     expect(blocked).toHaveTextContent("Changed from default: Blocked reply Custom address");
-    expect(blocked).toHaveTextContent("Blocked answers open no firewall entry. Where an edge's firewall enforces, devices reach the block page's host only if it is on their own subnet or in the edge's static allow list.");
+    expect(blocked).toHaveTextContent("Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.");
     await user.click(blocked);
     expect(screen.getByLabelText("IPv4 address")).toHaveValue("192.168.1.2");
     // Another kind of reply has no addresses to set.
