@@ -929,6 +929,9 @@ pub struct Scopes {
     pub subnets: HashMap<String, Vec<IpNet>>,
     /// Source sets of deny rules ([`source_sets`]): their members, or why they can't be used.
     pub sets: HashMap<String, Result<Vec<IpNet>, String>>,
+    /// Why the interfaces' subnets aren't known now (the gateway's addresses can't be read, or
+    /// the last read is too old): a rule scoped by source can't be placed against them.
+    pub unverified: Option<String>,
 }
 
 /// One network's place in one family (`place_network`).
@@ -1014,6 +1017,11 @@ fn blanket_deny(s: &Spec) -> bool {
 /// How much of `iface`'s forwarded traffic a rule's source matches cover (its `-i` already seen
 /// to match the interface).
 fn cover(s: &Spec, iface: &str, scopes: &Scopes) -> Cover {
+    if let Some(why) = &scopes.unverified
+        && (s.src.is_some() || s.modules.iter().any(|m| m.name == "set" && src_set(m).is_some()))
+    {
+        return Cover::Unverified(why.clone());
+    }
     let subnets = scopes.subnets.get(iface).map_or(&[][..], Vec::as_slice);
     let mut c = Cover::Full;
     if let Some(src) = &s.src {

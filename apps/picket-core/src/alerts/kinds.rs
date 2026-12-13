@@ -117,6 +117,8 @@ delayed_kinds! {
     EDGE_UNIFI_ASSIGNMENT_CONFLICT = "edge_unifi_assignment_conflict", 0, EDGE_CONDITION;
     // The gateway's destination mode isn't in place (#729): raised at once, never claimed active.
     EDGE_GATEWAY_DESTINATION = "edge_gateway_destination", 0, EDGE_CONDITION;
+    // #729 §5: a NAT pass that fails once and works on the retry raises nothing.
+    EDGE_UNIFI_NAT = "edge_unifi_nat", 60, EDGE_CONDITION;
     UPSTREAM_INVALID_SPIKE = "upstream_invalid_spike", 300,
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
@@ -737,6 +739,16 @@ pub const KINDS: &[KindDef] = &[
         "An integrated edge has no UniFi assignment it can apply: none yet, its lease expired (no complete controller read of its site within the maximum age), or its clock isn't synchronised so the lease can't be checked. It refuses integrated access until one applies; it never falls back to broader permissions.",
         Waits(delayed::EDGE_UNIFI_ASSIGNMENT),
         edge("unifi_assignment"),
+        NotRaised,
+    ),
+    k(
+        "edge_unifi_nat",
+        O,
+        H,
+        "UniFi DNS redirect needs attention",
+        "The designated edge's port-53 NAT work for a network's DNS redirection didn't reach its goal: an administrator's rule handles the same traffic (Picket writes nothing), a rule Picket owns couldn't be removed yet, a write failed or wasn't confirmed by a read-back, check mode found no redirect, or writes aren't allowed. The key says which; the detail names the intents. A redirect counts as protection only once the network's edge proves it.",
+        Waits(delayed::EDGE_UNIFI_NAT),
+        edge("unifi_nat"),
         NotRaised,
     ),
     k(
@@ -1448,12 +1460,12 @@ mod tests {
         // #127: the 14 kinds with a stated default and the 10 that default to at once, #160's
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
         // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
-        // (10 min), #66's `edge_proxy_unreachable` (1 min), #729's `edge_unifi_controller` (1 min),
-        // `edge_unifi_assignment`, `edge_unifi_assignment_conflict` and
+        // (10 min), #66's `edge_proxy_unreachable` (1 min), #729's `edge_unifi_controller` and
+        // `edge_unifi_nat` (1 min), `edge_unifi_assignment`, `edge_unifi_assignment_conflict` and
         // `edge_gateway_destination` (at once).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (19, 15));
+        assert_eq!((stated.len(), immediate.len()), (20, 15));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

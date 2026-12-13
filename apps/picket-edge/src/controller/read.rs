@@ -99,26 +99,33 @@ impl<T> Legacy<T> {
                 format!("{}: the reply has no data", super::client::endpoint(path)),
             )
         })?;
-        if let Some(count) = &self.meta.count {
-            let n = count
-                .as_u64()
-                .or_else(|| count.as_str().and_then(|s| s.trim().parse().ok()));
-            if n != u64::try_from(data.len()).ok() {
-                return Err(ControllerError::new(
-                    code::TRUNCATED,
-                    format!(
-                        "{}: the reply holds {} of {count} entries",
-                        super::client::endpoint(path),
-                        data.len()
-                    ),
-                ));
-            }
-        }
+        self.meta.holds(path, data.len())?;
         Ok(data)
     }
 }
 
 impl Meta {
+    /// `Ok` when `count`, if the controller says it, is `len`: a paged or cut list is
+    /// `truncated`.
+    pub fn holds(&self, path: &str, len: usize) -> Result<(), ControllerError> {
+        let Some(count) = &self.count else {
+            return Ok(());
+        };
+        let n = count
+            .as_u64()
+            .or_else(|| count.as_str().and_then(|s| s.trim().parse().ok()));
+        if n == u64::try_from(len).ok() {
+            return Ok(());
+        }
+        Err(ControllerError::new(
+            code::TRUNCATED,
+            format!(
+                "{}: the reply holds {len} of {count} entries",
+                super::client::endpoint(path)
+            ),
+        ))
+    }
+
     /// `Ok` when `rc` is `ok`; else the error it names.
     pub fn check(&self, path: &str) -> Result<(), ControllerError> {
         if self.rc == "ok" {
@@ -731,6 +738,7 @@ async fn read_sites(
     let mut groups_cap = true;
     let mut tags_cap = true;
     let mut adoption = true;
+    let mut nat_cap = true;
     for want in &cfg.sites {
         let Some(site) = listed.iter().find(|s| s.id == *want) else {
             return Err(ControllerError::new(
@@ -764,6 +772,19 @@ async fn read_sites(
         };
         groups_cap &= groups.is_some();
         tags_cap &= tags.is_some();
+        // The NAT rule list, as the redirect work reads it: the capability is what the
+        // controller answers, never assumed. A failure here costs only the capability.
+        nat_cap &=
+            match optional::<serde_json::Value>(client, &super::nat::nat_path(&name, None), MAX_META_BYTES)
+                .await
+            {
+                Ok(Some(v)) => v.is_array() || v.get("data").is_some_and(serde_json::Value::is_array),
+                Ok(None) => false,
+                Err(e) => {
+                    tracing::debug!(code = %e.code, "reading the NAT rule list for its capability");
+                    false
+                }
+            };
         let (s, reported) = assemble(SiteLists {
             site: WSite {
                 id: site.id.clone(),
@@ -787,7 +808,7 @@ async fn read_sites(
         tags: tags_cap && !cfg.sites.is_empty(),
         adoption: adoption && !cfg.sites.is_empty(),
         port_history: false,
-        nat: false,
+        nat: nat_cap && !cfg.sites.is_empty(),
         role,
         writes: cfg.writes && role == Role::Admin,
     };

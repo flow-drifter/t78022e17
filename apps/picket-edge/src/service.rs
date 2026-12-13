@@ -582,6 +582,11 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("unifi-controller", Kind::Background, move || {
             crate::controller::run(Arc::clone(&e), t)
         });
+        // UniFi network policies: ingress, the helper's networks, listener replacement (#729 §5).
+        let e = Arc::clone(&edge);
+        sup.spawn("unifi-networks", Kind::Background, move || {
+            crate::network_dns::run(Arc::clone(&e))
+        });
         if let Some(w) = edge.local.unifi_webhook.clone() {
             let c = Arc::clone(&edge.controller);
             sup.spawn("unifi-webhook", Kind::Background, move || {
@@ -802,6 +807,8 @@ impl Running {
         systemd::notify_stopping();
         // An attempt this stop cuts short wasn't killed (#56).
         crate::oom::stop(&self.edge);
+        // Managed DNS redirects stay in place, so their networks' queries fail closed (#729 §5).
+        crate::network_dns::warn_stop(&self.edge);
         // Pending `tls_version_refused` counts go out with the buffer (listeners::handshake).
         self.edge.dns.listeners.tls_refusals.drain_and_log(&self.edge);
         #[expect(

@@ -26,7 +26,8 @@ pub const RULES_MAX: u64 = 4 << 20;
 pub struct Desired {
     /// Protected interfaces, sorted by name.
     pub interfaces: Vec<(String, FwMode)>,
-    pub redirect: Option<RedirectCheck>,
+    /// The port-53 checks, interfaces sorted; an interface is in at most one.
+    pub redirect: Vec<RedirectCheck>,
 }
 
 /// A kernel interface name, safe to put in an iptables rule.
@@ -61,30 +62,35 @@ impl Desired {
             }
         }
         ifs.sort_by(|a, b| a.0.cmp(&b.0));
-        let redirect = match &r.redirect {
-            None => None,
-            Some(rd) => {
-                if rd.interfaces.len() > MAX_INTERFACES {
-                    return Err(format!("redirect: more than {MAX_INTERFACES} interfaces"));
-                }
-                if rd.port == 0 {
-                    return Err("redirect: port 0".into());
-                }
-                let mut names = BTreeSet::new();
-                for n in &rd.interfaces {
-                    if !valid_ifname(n) {
-                        return Err(format!("redirect: invalid interface name {:?}", truncate(n)));
-                    }
-                    names.insert(n.clone());
-                }
-                Some(RedirectCheck {
-                    interfaces: names.into_iter().collect(),
-                    port: rd.port,
-                    addr: rd.addr,
-                    ipv6: rd.ipv6,
-                })
+        if r.redirect.len() > MAX_INTERFACES {
+            return Err(format!("redirect: more than {MAX_INTERFACES} checks"));
+        }
+        let mut seen = BTreeSet::new();
+        let mut redirect = Vec::with_capacity(r.redirect.len());
+        for rd in &r.redirect {
+            if rd.port == 0 {
+                return Err("redirect: port 0".into());
             }
-        };
+            let mut names = BTreeSet::new();
+            for n in &rd.interfaces {
+                if !valid_ifname(n) {
+                    return Err(format!("redirect: invalid interface name {:?}", truncate(n)));
+                }
+                if !seen.insert(n.clone()) && !names.contains(n) {
+                    return Err(format!("redirect: interface {} in two checks", truncate(n)));
+                }
+                names.insert(n.clone());
+            }
+            if seen.len() > MAX_INTERFACES {
+                return Err(format!("redirect: more than {MAX_INTERFACES} interfaces"));
+            }
+            redirect.push(RedirectCheck {
+                interfaces: names.into_iter().collect(),
+                port: rd.port,
+                addr: rd.addr,
+                ipv6: rd.ipv6,
+            });
+        }
         Ok(Self {
             interfaces: ifs,
             redirect,
@@ -106,12 +112,16 @@ impl Desired {
         }
     }
 
-    /// Redirect interfaces that get the IPv6 DNS reject (`redirect.ipv6: false`).
+    /// Redirect interfaces that get the IPv6 DNS reject (`redirect.ipv6: false`), sorted.
     pub fn dns6_interfaces(&self) -> Vec<String> {
-        match &self.redirect {
-            Some(r) if !r.ipv6 => r.interfaces.clone(),
-            _ => Vec::new(),
-        }
+        let mut v: Vec<String> = self
+            .redirect
+            .iter()
+            .filter(|r| !r.ipv6)
+            .flat_map(|r| r.interfaces.iter().cloned())
+            .collect();
+        v.sort();
+        v
     }
 
     pub fn interface_modes(&self) -> Vec<InterfaceMode> {
@@ -131,11 +141,13 @@ impl Desired {
 pub struct RulesFile {
     pub version: u32,
     pub disabled: bool,
+    /// The local DNS bypass (`dns-bypass on`), kept across restarts until `dns-bypass off`.
+    pub dns_bypass: bool,
     pub apply: Option<ApplyRequest>,
 }
 
 impl RulesFile {
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2;
 }
 
 #[cfg(test)]
@@ -148,7 +160,7 @@ mod tests {
                 name: "br0".into(),
                 mode: FwMode::Enforce,
             }],
-            redirect: None,
+            redirect: vec![],
         }
     }
 
