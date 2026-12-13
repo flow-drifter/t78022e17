@@ -1,3 +1,4 @@
+import { DeviceHistory } from "@/features/unifi/history";
 import { assignmentReason } from "@/features/unifi/reasons";
 // One alert (an object page, DESIGN §3): what it means and where it comes from first, then what
 // was found, the evidence, the history, and the record as core stored it last.
@@ -320,6 +321,7 @@ export function AlertDetailPage() {
       {a.kind === "category_blocked" && <BlockedBy details={details} />}
       {a.kind === "bundle_cold_share" && <ColdShare details={details} />}
       {a.kind === "bundle_guardrail" && details.warning === "public_suffix" && <PublicSuffixes details={details} />}
+      {q.data.device_context && <DeviceHistory context={q.data.device_context} alert />}
       <NetworkCoverage kind={a.kind} details={details} />
       {a.kind === "edge_tls_version_refused" && <TlsVersionRefused details={details} />}
       {a.kind === "wire_mismatch" && <WireExamples alert={a} evidence={evidence} />}

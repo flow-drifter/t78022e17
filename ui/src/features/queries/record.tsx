@@ -1,3 +1,4 @@
+import { DeviceHistory } from "@/features/unifi/history";
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -328,6 +329,7 @@ export function RecordView({ id }: { id: string }) {
       </Panel>
 
       <WhyProfile r={r} />
+      {r.device_context && <DeviceHistory context={r.device_context} />}
       <Today key={`today:${r.id}`} r={r} />
       <SinceThen r={r} />
 
