@@ -488,6 +488,13 @@ async fn stage(
         Err(e) => return Err(anyhow!("fetching the assignment: {e}")),
     };
     let a = verify(&bytes, &lease.id, site)?;
+    let active = edge.active();
+    let cfg = active
+        .config
+        .as_ref()
+        .filter(|_| active.config_version.as_deref() == Some(config))
+        .ok_or_else(|| anyhow!("the assignment's configuration is no longer active"))?;
+    crate::gateway::loops::check_with(edge, &cfg.policy, Some(&a)).map_err(anyhow::Error::msg)?;
     let layout = edge.layout.clone();
     let id = lease.id.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {

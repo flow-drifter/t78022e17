@@ -1600,6 +1600,33 @@ async fn without_a_trusted_owner_no_local_query_is_the_gateways() {
     env.r.shutdown().await;
 }
 
+/// Only the incoming assignment identifies this upstream as a remote gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_gateway_cannot_turn_an_active_upstream_into_a_loop() {
+    let env = start().await;
+    let mut cfg = config(&env.up, None);
+    cfg["upstreams"]["remote"] = json!({"protocol": "udp", "ip": "192.0.2.1", "port": 53});
+    let (_, _, m) = env.publish(&assignment(), 3600, cfg.clone(), None);
+    let edge = env.edge();
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(&m)
+            && edge.assignment.held().is_some())
+        .await
+    );
+    let mut changed = assignment();
+    changed
+        .networks
+        .push(net("remote-lan", "192.0.2.1/24", None, &[]));
+    env.publish(&changed, 3600, cfg, None);
+    assert!(
+        wait_until(T, || edge.assignment.held().is_none()
+            && edge.conditions.is_set("unifi_assignment", Some("missing")))
+        .await
+    );
+    assert!(edge.state.get().unifi_assignment.is_none());
+    env.r.shutdown().await;
+}
+
 /// A config whose upstream or forward zone leads back to the edge's own listener is refused
 /// before it activates: the running config and its assignment keep serving, and the refusal says
 /// which upstream and zone loop.

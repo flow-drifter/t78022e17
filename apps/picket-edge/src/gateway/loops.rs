@@ -197,7 +197,7 @@ fn nameservers(path: &Path) -> Vec<IpAddr> {
 }
 
 /// What this edge's host shows now.
-pub fn context(edge: &crate::edge::Edge) -> Context {
+fn context(edge: &crate::edge::Edge, assignment: Option<&picket_api::unifi::Assignment>) -> Context {
     let local = edge
         .dns
         .interfaces
@@ -207,12 +207,9 @@ pub fn context(edge: &crate::edge::Edge) -> Context {
         .keys()
         .copied()
         .collect();
-    let gateways = edge
-        .assignment
-        .held()
-        .map(|h| {
-            h.assignment
-                .networks
+    let gateways = assignment
+        .map(|a| {
+            a.networks
                 .iter()
                 .flat_map(|n| &n.subnets)
                 .filter_map(|s| s.trim().parse::<ipnet::IpNet>().ok())
@@ -236,7 +233,22 @@ pub fn context(edge: &crate::edge::Edge) -> Context {
 
 /// Refuses `cfg` when it would loop here (the activation's reason).
 pub fn check(edge: &crate::edge::Edge, cfg: &EdgeConfig) -> Result<(), String> {
-    let found = find(cfg, &context(edge));
+    let held = edge.assignment.held();
+    let assignment = held
+        .as_ref()
+        .map(|h| h.assignment.as_ref())
+        .filter(|a| Some(&a.site) == cfg.unifi.site.as_ref());
+    check_with(edge, cfg, assignment)
+}
+
+/// The first assignment and a site network change can introduce a gateway
+/// that was absent when the resolver configuration was activated.
+pub fn check_with(
+    edge: &crate::edge::Edge,
+    cfg: &EdgeConfig,
+    assignment: Option<&picket_api::unifi::Assignment>,
+) -> Result<(), String> {
+    let found = find(cfg, &context(edge, assignment));
     if found.is_empty() {
         Ok(())
     } else {
