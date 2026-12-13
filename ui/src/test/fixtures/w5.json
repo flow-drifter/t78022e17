@@ -7,6 +7,7 @@
    "home.arpa"
   ],
   "lanca_fingerprint": "SHA256:4ec8432d929234bf8eece0779b61a7b909223190cf982cc7f601a89d813ba8e2",
+  "services": {"downloads": "https://core.example:8444", "downloads_http": null, "metrics": null},
   "lanca_download": "/lanca/ca.crt",
   "ui_embedded": true,
   "plain_http": false
@@ -19,16 +20,13 @@
     "cert_file": null,
     "key_file": null,
     "names": [],
-    "http_port": null,
-    "allow_networks": [{"network": "everyone"}]
+    "bind": null
    },
    "lists": {
-    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
-   "metrics": {
-    "allow_networks": []
-   },
+   "downloads": {"port": 8444, "bind": null, "http_port": null},
+   "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
     "port": 18964
    },
@@ -103,6 +101,7 @@
    ],
    "fingerprint": "SHA256:4ec8432d929234bf8eece0779b61a7b909223190cf982cc7f601a89d813ba8e2",
    "created_at": "2026-11-25T01:19:06.320702Z",
+   "pem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
    "download": "/lanca/ca.crt",
    "listeners": [
     {
@@ -802,9 +801,7 @@
    },
    "firewall": {
     "ack_wait_ms": 20,
-    "exempt_sources": [],
-    "interfaces": [],
-    "always_reachable": []
+    "interfaces": []
    },
    "forward_zones": {},
    "lanca_root": "SHA256:4ec8432d929234bf8eece0779b61a7b909223190cf982cc7f601a89d813ba8e2",
@@ -26509,16 +26506,13 @@
      "cert_file": null,
      "key_file": null,
      "names": [],
-     "http_port": null,
-     "allow_networks": [{"network": "everyone"}]
+     "bind": null
     },
     "lists": {
-     "allow_networks": [{"network": "everyone"}],
      "profile_recheck_interval": "30m"
     },
-    "metrics": {
-     "allow_networks": []
-    },
+    "downloads": {"port": 8444, "bind": null, "http_port": null},
+    "metrics": {"enabled": false, "port": 9464, "bind": null},
     "edge_api": {
      "port": 18964
     },
@@ -26595,6 +26589,7 @@
     ],
     "fingerprint": "SHA256:e21808c3addeb6727d703487c00a5d5170f11a12d6b51bd45dc10921055dfde9",
     "created_at": "2026-11-25T01:19:15.839232Z",
+    "pem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
     "download": "/lanca/ca.crt",
     "listeners": [
      {
@@ -26624,16 +26619,13 @@
     "cert_file": null,
     "key_file": null,
     "names": [],
-    "http_port": null,
-    "allow_networks": [{"network": "everyone"}]
+    "bind": null
    },
    "lists": {
-    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
-   "metrics": {
-    "allow_networks": []
-   },
+   "downloads": {"port": 8444, "bind": null, "http_port": null},
+   "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
     "port": 18964
    },
@@ -26710,6 +26702,7 @@
    ],
    "fingerprint": "SHA256:e21808c3addeb6727d703487c00a5d5170f11a12d6b51bd45dc10921055dfde9",
    "created_at": "2026-11-25T01:19:15.839232Z",
+   "pem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
    "download": "/lanca/ca.crt",
    "listeners": [
     {
@@ -26748,16 +26741,13 @@
     "cert_file": null,
     "key_file": null,
     "names": [],
-    "http_port": null,
-    "allow_networks": [{"network": "everyone"}]
+    "bind": null
    },
    "lists": {
-    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
-   "metrics": {
-    "allow_networks": []
-   },
+   "downloads": {"port": 8444, "bind": null, "http_port": null},
+   "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
     "port": 18964
    },
@@ -26834,6 +26824,7 @@
    ],
    "fingerprint": "SHA256:e21808c3addeb6727d703487c00a5d5170f11a12d6b51bd45dc10921055dfde9",
    "created_at": "2026-11-25T01:19:15.839232Z",
+   "pem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
    "download": "/lanca/ca.crt",
    "listeners": [
     {
@@ -26855,16 +26846,13 @@
     "cert_file": null,
     "key_file": null,
     "names": [],
-    "http_port": null,
-    "allow_networks": [{"network": "everyone"}]
+    "bind": null
    },
    "lists": {
-    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
-   "metrics": {
-    "allow_networks": []
-   },
+   "downloads": {"port": 8444, "bind": null, "http_port": null},
+   "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
     "port": 18964
    },
@@ -26941,6 +26929,7 @@
    ],
    "fingerprint": "SHA256:e21808c3addeb6727d703487c00a5d5170f11a12d6b51bd45dc10921055dfde9",
    "created_at": "2026-11-25T01:19:15.839232Z",
+   "pem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
    "download": "/lanca/ca.crt",
    "listeners": [
     {
@@ -26963,6 +26952,7 @@
    "lan.example"
   ],
   "lanca_fingerprint": "SHA256:e21808c3addeb6727d703487c00a5d5170f11a12d6b51bd45dc10921055dfde9",
+  "services": {"downloads": "https://core.example:8444", "downloads_http": null, "metrics": null},
   "lanca_download": "/lanca/ca.crt",
   "ui_embedded": true,
   "plain_http": false
@@ -26975,16 +26965,13 @@
     "cert_file": null,
     "key_file": null,
     "names": [],
-    "http_port": null,
-    "allow_networks": [{"network": "everyone"}]
+    "bind": null
    },
    "lists": {
-    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
-   "metrics": {
-    "allow_networks": []
-   },
+   "downloads": {"port": 8444, "bind": null, "http_port": null},
+   "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
     "port": 18964
    },
@@ -27061,6 +27048,7 @@
    ],
    "fingerprint": "SHA256:e21808c3addeb6727d703487c00a5d5170f11a12d6b51bd45dc10921055dfde9",
    "created_at": "2026-11-25T01:19:15.839232Z",
+   "pem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
    "download": "/lanca/ca.crt",
    "listeners": [
     {
@@ -28632,16 +28620,13 @@
     "cert_file": null,
     "key_file": null,
     "names": [],
-    "http_port": null,
-    "allow_networks": [{"network": "everyone"}]
+    "bind": null
    },
    "lists": {
-    "allow_networks": [{"network": "everyone"}],
     "profile_recheck_interval": "30m"
    },
-   "metrics": {
-    "allow_networks": []
-   },
+   "downloads": {"port": 8444, "bind": null, "http_port": null},
+   "metrics": {"enabled": false, "port": 9464, "bind": null},
    "edge_api": {
     "port": 18966
    },
@@ -28716,6 +28701,7 @@
    ],
    "fingerprint": "SHA256:08eec5e45c89e087cfba1d61305536d4ac363bd55309d3a5746b2b626a12e7c5",
    "created_at": "2026-11-25T01:19:17.863160Z",
+   "pem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
    "download": "/lanca/ca.crt",
    "listeners": [],
    "clock_synced": false

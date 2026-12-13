@@ -62,6 +62,11 @@ function middleware(state: DemoState) {
         // An answer without a body (204) has no content type either.
         if (a.body === undefined) return void res.end();
         res.setHeader("content-type", "application/json");
+        // The demo serves its sample downloads alongside the UI.
+        if (url.pathname === PREFIX + "/identity" && a.status === 200) {
+          const identity = a.body as { services: { downloads: string } };
+          identity.services.downloads = new URL("/", "http://" + req.headers.host).origin;
+        }
         res.end(JSON.stringify(a.body));
       })
       // A handler that throws on an unexpected request answers 500 rather than taking the dev

@@ -39,10 +39,10 @@ describe("the settings registry", () => {
   });
 
   it("says when the session limits apply in the words core's document uses", () => {
-    // APPLIES_TEXT.sessions restates these; the six restart keys are not stated by the document (API-NEEDS A-12).
+    // Keep the service restart warnings separate from live session limits.
     for (const f of ["session_idle", "session_lifetime"]) expect(fieldDescription("WebSettings", f)).toMatch(/Applies at once/);
     expect(SETTINGS.filter((s) => s.applies === "sessions").map((s) => s.key)).toEqual(["web.session_idle", "web.session_lifetime"]);
-    expect(SETTINGS.filter((s) => s.applies === "restart").map((s) => s.key)).toEqual(["web.port", "web.tls", "web.cert_file", "web.key_file", "web.http_port", "edge_api.port"]);
+    expect(SETTINGS.filter((s) => s.applies === "restart").map((s) => s.key)).toEqual(["web.port", "web.bind", "web.tls", "web.cert_file", "web.key_file", "downloads.port", "downloads.bind", "downloads.http_port", "metrics.enabled", "metrics.port", "metrics.bind", "edge_api.port"]);
   });
 
   it("treats durations by their length, however they are written", () => {
@@ -154,8 +154,14 @@ describe("the page's own checks keep core's bounds (settings.rs `validate`)", ()
     expect(problems({ "web.addresses": ["192.168.1.10", "fd00::10"] })).toEqual({});
     expect(problems({ "web.addresses": ["192.168.1.0/24"] })["web.addresses"]).toBe("Every entry must be one IP address, written out; a range is not accepted here. Not an address: 192.168.1.0/24.");
     for (const a of ["0.0.0.0", "255.255.255.255", "224.0.0.1", "::", "ff02::1"]) expect(problems({ "web.addresses": [a] })["web.addresses"], a).toMatch(/Not an address a server is reached at/);
-    // The allow lists name networks: what a network holds is checked on the network, and core refuses a name of nothing.
-    expect(problems({ "web.allow_networks": [{ network: "private" }, { network: "home" }] })).toEqual({});
+  });
+
+  it("requires a separate port for each active listener and one address per bind", () => {
+    expect(problems({ "web.bind": "192.0.2.1/24" })["web.bind"]).toMatch(/one local IP/);
+    expect(problems({ "downloads.bind": "2001:db8::1", "metrics.bind": null })).toEqual({});
+    expect(problems({ "downloads.port": 9000, "downloads.http_port": 9000 })["downloads.http_port"]).toMatch(/already used/);
+    expect(problems({ "metrics.enabled": true, "metrics.port": 9000, "downloads.port": 9000 })["metrics.port"]).toMatch(/already used/);
+    expect(problems({ "metrics.enabled": false, "metrics.port": 9000, "downloads.port": 9000 })).toEqual({});
   });
 
   it("asks for the shared upstream group core's resolver and the cross-check name, as core does (#11)", () => {

@@ -57,12 +57,12 @@ docker run --rm -v <dir>:/var/lib/picket-core picket-core:<version> \
     init --data-dir /var/lib/picket-core --web-addresses 192.168.1.50
 ```
 
-On an existing instance, set it under Settings → Web and access. Forward the host port to core's
+On an existing instance, set it under Settings → Access. Forward the host port to core's
 `web.port` (8443 by default); the external port may differ. Entries are exact IPv4 or IPv6
 literals: no names, brackets, ports or CIDR prefixes, and no unspecified, multicast or broadcast
 addresses. `::ffff:192.168.1.50` and `192.168.1.50` are the same entry. Unknown DNS names stay
-refused even when they resolve to a declared address. The setting changes nothing else: not what
-core binds, not who may connect (`web.allow_networks`), not outbound source addresses, not DNS.
+refused even when they resolve to a declared address. Set service bind addresses separately. Restrict inbound connections with
+the network or host firewall.
 
 With managed TLS (the default), declared RFC 1918 and ULA addresses join the web certificate's IP
 SANs, re-issued as soon as the setting is saved, so a client that trusts the LAN CA root verifies
@@ -72,6 +72,38 @@ LAN CA. The LAN CA never signs other addresses: core still accepts them as `Host
 HTTPS by such an address needs `web.tls = file` with a certificate that covers it, or access by
 one of `web.names`. Edge listeners with managed certificates can't claim a declared address, and
 core refuses an edge's certificate request that covers one.
+
+## Isolating Core services
+
+Place Core on a dedicated VLAN and allow only the required traffic to each port.
+Use the network firewall for routed traffic. Peers on the same VLAN can reach
+Core directly without crossing that firewall. Isolate them or apply host firewall
+rules, including for IPv6. Check every published port if using a container.
+
+| Audience | Permit access to |
+| --- | --- |
+| Administrators (8443) | UI, authenticated UI API and status-only health check |
+| Download clients (8444) | Lists, LAN CA root and browser extension builds |
+| Bootstrap clients, if enabled | Plain HTTP lists and LAN CA root only |
+| Monitoring collectors (9464, disabled by default) | Metrics only |
+| Picket edges (7443) | Mutually authenticated edge API |
+
+These are the default ports. Set bind addresses and ports in Settings → Access,
+then restart Core. Give each service a distinct port and update client URLs
+when changing a port. When a service binds to a specific address, check that
+its TLS certificate covers the IP address in the generated download or metrics URL.
+
+To recover from an unreachable administration listener,
+stop Core, run `picket-core reset-listeners` with the same data directory
+and start Core again. Check host firewall rules first. This restores managed
+TLS and administration on port 8443 on all addresses.
+
+Downloads and metrics require no administration session. Keep metrics disabled
+unless a collector needs them. Verify the LAN CA fingerprint over a trusted
+channel before installing a root obtained through plain HTTP.
+
+See [Network assignments and device evidence](docs/decisions/0260-network-assignments.md)
+for the DNS selection rules and the effect of UniFi firewall exceptions.
 
 ## Signing in to the UI
 

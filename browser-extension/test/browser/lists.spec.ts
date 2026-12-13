@@ -9,13 +9,13 @@ test('the options page builds browser-list URLs on core’s address', async ({ e
   await setUp(ext, edge, { coreUrl: 'https://core.test:8443/ui' });
   const page = (await ext.openExtensionTab('options.html')).surface();
   // Filled from the saved core UI URL.
-  await expect.poll(() => page.run(() => document.querySelector<HTMLInputElement>('#list-base')!.value, null)).toBe('https://core.test:8443');
+  await expect.poll(() => page.run(() => document.querySelector<HTMLInputElement>('#list-base')!.value, null)).toBe('https://core.test:8444');
   const url = (): Promise<string> => page.run(() => document.querySelector<HTMLInputElement>('#list-url')!.value, null);
 
   await page.fill('#list-id', 'kids');
-  await expect.poll(url).toBe('https://core.test:8443/lists/profiles/kids-all.txt');
+  await expect.poll(url).toBe('https://core.test:8444/lists/profiles/kids-all.txt');
   await page.select('#list-kind', 'not_covered_by_dns');
-  await expect.poll(url).toBe('https://core.test:8443/lists/profiles/kids.txt');
+  await expect.poll(url).toBe('https://core.test:8444/lists/profiles/kids.txt');
   await page.select('#list-kind', 'bundle');
   expect(await page.text('#list-id-label')).toBe('Bundle ID');
   await page.fill('#list-id', 'block-common');

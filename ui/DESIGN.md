@@ -827,9 +827,9 @@ access; edge certificate rollout is shown apart from device trust. The new root 
 installed first: core makes it inside the request that changes the zones
 (`lanca/rotation.rs`), and with `web.tls` managed (the default) core's web certificate comes from
 it at once. So the page says this before the change, lists the ways back in (the browser's
-certificate warning, which the missing HSTS header keeps available; `web.http_port` when set;
-`lanca/ca.crt` in core's data directory), fetches the new root over the connection it still has
-the moment core answers, holds it to save or copy, and asks before the page is left without it.
+certificate warning, the optional `downloads.http_port` and `lanca/ca.crt` in Core's data
+directory), holds the new root from the authenticated response to save or copy, and asks
+before the page is left without it.
 With `web.tls` `file` or `off` the browser is not affected and the page says that instead. Names
 in use the new zones would not cover (`web.names`, listeners' LAN CA names) are listed before the
 change, as core refuses it (API-NEEDS A-33 would put the new root in core's answer).
@@ -1085,16 +1085,10 @@ keeps `useWindowState` for the old pages that still import it).
   provider's Connection section (not a `dns` provider's: its servers carry their own trust; a
   managed field, never shown as inherited) and in an HTTPS proxy's dialog (for the proxy's own
   certificate only). Under the chosen store: a warning when one of its certificates has expired
-  or expires within 30 days, and a link to open it. The page's three allow lists (who may open
-  the page, download lists, read the metrics export) name **networks** with the network
-  picker (decision record 0220, "Networks"; `features/networks/network-picker.tsx`): the chosen
-  networks are chips with × (the field holds several), "Everyone" by default, and an empty
-  metrics list reads "Nobody: the export is off". Add opens a searchable dialog, never a long
-  dropdown, so it works at phone width: the built-in networks, the admin's, client entries where
-  the field takes them (a profile's admitted sources; not the firewall's or Settings' lists, which
-  core matches by address), and "New network…", made in place with the network page's own form
-  and then chosen. A field that sees addresses only says which chosen networks hold MAC addresses
-  it leaves out. The same picker is a profile's Admitted sources and an edge's two firewall lists.
+  or expires within 30 days, and a link to open it. Settings → Access groups listener ports with their
+  bind addresses. Show the active download and metrics URLs independently of the draft.
+  Metrics start disabled. Network isolation belongs to the host or VLAN firewall.
+  The administration API still requires authentication.
   A stored secret (#122,
   `features/secrets/secret-fields.tsx`) is chosen with one pair of fields everywhere a setting
   takes one, and the reference syntax is never shown or typed (descriptions from core's schema

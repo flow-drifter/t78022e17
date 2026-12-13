@@ -52,7 +52,7 @@ export const lancaEvent = (event: string) => {
   return found;
 };
 
-/** A settings view with other web settings (`web.tls`, `web.http_port`, `web.names`). */
+/** A settings view with other web settings (`web.tls`, `web.names`). */
 export const withWeb = (s: SettingsView, web: Rec): SettingsView => ({ ...s, settings: { ...s.settings, web: { ...s.settings.web, ...web } } });
 
 /** The settings view the query client holds now. */
@@ -79,3 +79,10 @@ export async function rotate(user: ReturnType<typeof userEvent.setup>) {
   await user.click(await screen.findByRole("button", { name: "Make a new root" }, T));
   return zones;
 }
+
+/** The active bootstrap service can differ from the saved configuration until restart. */
+export const bootstrap = {
+  method: "GET",
+  path: "/identity",
+  body: { ...(W5["/identity"] as object), services: { downloads: "https://core.example:8444", downloads_http: "http://downloads.example:8080", metrics: null } },
+} as const;

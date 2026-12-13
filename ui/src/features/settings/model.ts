@@ -12,13 +12,12 @@
 // stored value: it sends `null` for the key, and the setting then follows core's default, also
 // when a later version changes it. A value typed in that happens to equal the default is sent as
 // typed.
-import type { Issue, SettingsView, SourceRef } from "@/api/types";
+import type { Issue, SettingsView } from "@/api/types";
 import { ApiError } from "@/api/errors";
 import { formatSeconds, parseDuration } from "@/lib/format";
 import { deepEqual } from "@/lib/merge";
 import { isSchemaDefault, schemaDefault } from "@/lib/provenance";
 import { isAddressOrRange } from "@/components/patterns/inputs";
-import { refWords } from "@/features/profiles/model";
 import { delayLabel } from "./alert-delays";
 
 export type Settings = SettingsView["settings"];
@@ -63,8 +62,8 @@ export type Control =
   /** `maxS` null: core sets no upper bound. */
   | { kind: "duration"; units: readonly ("s" | "m" | "h" | "d")[]; minS: number; maxS: number | null; range: string }
   | { kind: "int"; unit: string; min: number; max: number }
-  /** References to networks (decision record 0220, "Networks"); `empty` says what none means. */
-  | { kind: "networks"; empty: string; purpose: string }
+  | { kind: "bind" }
+  | { kind: "switch" }
   /** IP addresses as literals, no ranges (settings.rs `normalize_web_addresses`). */
   | { kind: "addresses"; placeholder?: string }
   | { kind: "names"; placeholder?: string }
@@ -92,16 +91,19 @@ const retention = (name: string, label: string, help: string): SettingDef => ({ 
 
 export const SETTINGS: SettingDef[] = [
   // Access
-  { key: "web.port", tab: "web", label: "Web port", help: "The port this page, the API, browser lists and the health check are served on.", control: { kind: "port" }, applies: "restart" },
+  { key: "web.port", tab: "web", label: "Web port", help: "Serves administration, its API and the status-only health check.", control: { kind: "port" }, applies: "restart" },
+  { key: "web.bind", tab: "web", label: "Administration bind address", help: "One local IP address. Leave empty to listen on all addresses.", control: { kind: "bind" }, applies: "restart" },
   { key: "web.tls", tab: "web", label: "HTTPS certificate", help: "How the web port is secured.", control: { kind: "custom" }, applies: "restart" },
   { key: "web.cert_file", tab: "web", label: "Certificate file", help: "The PEM certificate chain, as an absolute path on the machine core runs on.", control: { kind: "path" }, applies: "restart" },
   { key: "web.key_file", tab: "web", label: "Private key file", help: "The PEM private key that belongs to the certificate, as an absolute path on the machine core runs on.", control: { kind: "path" }, applies: "restart" },
   { key: "web.names", tab: "web", label: "Names of this server", help: "DNS names people open this page by. They must be under one of the LAN CA's zones. The managed certificate is issued for them, and requests for any other name are refused.", control: { kind: "names", placeholder: "picket.home.arpa" } },
   { key: "web.addresses", tab: "web", label: "Extra addresses of this server", help: "IP addresses this server is reached at that it does not have itself, such as a forwarded or translated address. Private addresses are also put into the managed certificate; a public address needs a certificate file or a name.", control: { kind: "addresses", placeholder: "192.168.1.10" } },
-  { key: "web.http_port", tab: "web", label: "Plain HTTP port for lists", help: "An extra port without encryption that serves only browser lists and the LAN CA certificate, for devices that do not trust the LAN CA yet. Leave empty to have none.", control: { kind: "optional-port" }, applies: "restart" },
-  { key: "web.allow_networks", tab: "web", label: "Who may open this page", help: "Networks allowed to reach this page, the API and the health check. Everything else is refused.", control: { kind: "networks", empty: "Nobody: every request is refused", purpose: "Requests from these networks' addresses may reach this page, the API and the health check. Everything else is refused, this browser included if it is not on one of them." } },
-  { key: "lists.allow_networks", tab: "web", label: "Who may download lists", help: "Networks allowed to download browser lists, the LAN CA certificate and the browser extension.", control: { kind: "networks", empty: "Nobody: downloads are refused", purpose: "Devices on these networks may download browser lists, the LAN CA certificate and the browser extension." } },
-  { key: "metrics.allow_networks", tab: "web", label: "Who may read the metrics export", help: "Networks allowed to read the metrics export for monitoring systems (/metrics). With none, the export is off.", control: { kind: "networks", empty: "Nobody: the export is off", purpose: "Monitoring systems on these networks may read /metrics. With none, the export is off." } },
+  { key: "downloads.port", tab: "web", label: "Downloads port", help: "Serves lists, the LAN CA root and browser extension builds without a session.", control: { kind: "port" }, applies: "restart" },
+  { key: "downloads.bind", tab: "web", label: "Downloads bind address", help: "One local IP address for both download ports. Leave empty to listen on all addresses.", control: { kind: "bind" }, applies: "restart" },
+  { key: "downloads.http_port", tab: "web", label: "Plain HTTP port for lists", help: "Optional unencrypted port for lists and the LAN CA root only. Verify the root fingerprint before installing it.", control: { kind: "optional-port" }, applies: "restart" },
+  { key: "metrics.enabled", tab: "web", label: "Enable metrics export", help: "Allow monitoring systems to read /metrics without signing in. When off, Core closes this listener.", control: { kind: "switch" }, applies: "restart" },
+  { key: "metrics.port", tab: "web", label: "Metrics port", help: "Use this port for the Prometheus scrape target.", control: { kind: "port" }, applies: "restart" },
+  { key: "metrics.bind", tab: "web", label: "Metrics bind address", help: "One local IP address. Leave empty to listen on all addresses.", control: { kind: "bind" }, applies: "restart" },
   { key: "web.session_idle", tab: "web", label: "Sign out after inactivity", help: "A sign-in ends this long after its last request from any open tab. Live updates do not count as activity.", control: { kind: "duration", units: ["m", "h", "d"], minS: 300, maxS: 7 * 86_400, range: "between 5 minutes and 7 days" }, applies: "sessions" },
   { key: "web.session_lifetime", tab: "web", label: "Longest sign-in", help: "A sign-in ends this long after it began, however active it is. At least the inactivity time.", control: { kind: "duration", units: ["m", "h", "d"], minS: 300, maxS: 30 * 86_400, range: "at least the inactivity time and at most 30 days" }, applies: "sessions" },
   { key: "edge_api.port", tab: "web", label: "Edge port", help: "The port edges connect to. Edges that are already set up keep using the port they were given: change it only together with them.", control: { kind: "port" }, applies: "restart" },
@@ -230,7 +232,7 @@ export function valueWords(key: string, value: unknown): string | undefined {
   if (c.kind === "int") return `${Number(value).toLocaleString("en-US")} ${c.unit}`;
   if (c.kind === "port") return typeof value === "number" || typeof value === "string" ? String(value) : "";
   if (c.kind === "optional-port") return value === null ? "no port" : typeof value === "number" || typeof value === "string" ? String(value) : "";
-  if (c.kind === "networks") return Array.isArray(value) && value.length > 0 ? (value as SourceRef[]).map(refWords).join(", ") : "none";
+  if (c.kind === "bind") return value == null ? "all addresses" : String(value);
   if (c.kind === "addresses" || c.kind === "names") return Array.isArray(value) && value.length > 0 ? value.join(", ") : "none";
   if (c.kind === "path") return value === null ? "none" : typeof value === "string" ? value : "";
   if (typeof value === "boolean") return value ? "on" : "off";
@@ -345,7 +347,7 @@ export function settingsRefusal(e: unknown): unknown {
   return new ApiError(e.status, e.code, e.message, [...byKey.values(), ...rest], e.retryAfter, e.path);
 }
 
-const isPort = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 65_535;
+const isPort = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 65_535;
 
 /** An IP address written out, not a range (core parses these as `IpAddr`). */
 export const isAddress = (text: string) => !text.includes("/") && isAddressOrRange(text);
@@ -385,6 +387,7 @@ export function validate(v: Values): Record<string, string> {
       const secs = parseDuration(x as string);
       if (secs === null || secs < c.minS || (c.maxS !== null && secs > c.maxS)) bad[s.key] = `Enter a time ${c.range}.`;
     }
+    if (c.kind === "bind" && x != null && (typeof x !== "string" || !isAddress(x) || !isUnicast(x))) bad[s.key] = "Enter one local IP address or leave empty for all addresses.";
     if (c.kind === "addresses" && Array.isArray(x)) {
       const notAddress = x.map(String).filter((r) => !isAddress(r));
       const notUnicast = x.map(String).filter((r) => isAddress(r) && !isUnicast(r));
@@ -392,8 +395,15 @@ export function validate(v: Values): Record<string, string> {
       else if (notUnicast.length > 0) bad[s.key] = `Not an address a server is reached at (unspecified, broadcast or multicast): ${notUnicast.join(", ")}.`;
     }
   }
-  if (isPort(v["web.port"]) && v["web.port"] === v["edge_api.port"]) bad["edge_api.port"] = "The edge port must differ from the web port.";
-  if (v["web.http_port"] !== null && (v["web.http_port"] === v["web.port"] || v["web.http_port"] === v["edge_api.port"])) bad["web.http_port"] = "The plain HTTP port must differ from the web port and the edge port.";
+  const ports = new Map<number, string>();
+  for (const key of ["web.port", "edge_api.port", "downloads.port", "downloads.http_port", "metrics.port"]) {
+    if (key === "metrics.port" && !v["metrics.enabled"]) continue;
+    const port = v[key];
+    if (!isPort(port)) continue;
+    const first = ports.get(port);
+    if (first) bad[key] = `Port ${port} is already used by ${SETTING[first]?.label}. Choose a different port.`;
+    else ports.set(port, key);
+  }
   if (v["web.tls"] === "file") {
     for (const k of ["web.cert_file", "web.key_file"]) {
       const p = v[k];
