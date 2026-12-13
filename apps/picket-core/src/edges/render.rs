@@ -72,6 +72,8 @@ pub struct Requests {
     pub controller_writes: Vec<picket_api::unifi::ControllerWrite>,
     /// A read core asks the designated edge for (`crate::unifi::store::refresh_request`).
     pub controller_refresh: Option<String>,
+    /// The designated edge's port-53 NAT intents (`crate::unifi::nat::intents`).
+    pub controller_nat: Vec<picket_api::unifi_nat::NatIntent>,
 }
 
 /// Whether an edge may run a synchronous lookup provider of `module`: only once the edge has
@@ -782,6 +784,7 @@ fn finish(
             granted_allows: state.requests.granted_allows.clone(),
             controller_writes: state.requests.controller_writes.clone(),
             controller_refresh: state.requests.controller_refresh.clone(),
+            controller_nat: state.requests.controller_nat.clone(),
         },
         assignment: state.requests.assignment.clone(),
     };

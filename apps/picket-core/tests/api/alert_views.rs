@@ -202,9 +202,9 @@ async fn alert_kinds_say_which_delays_apply_and_settings_refuse_the_rest() {
         .collect();
     // #122 added `edge_secrets_unavailable`, #56 `edge_oom_killed` (raised at once by default)
     // #248 `edge_diag_off_ssd` and `edge_spool_off_ssd`, #66 `edge_proxy_unreachable`, and
-    // #729 `edge_unifi_assignment`, `edge_unifi_controller`, `edge_unifi_assignment_conflict` and
-    // `edge_gateway_destination`.
-    assert_eq!(applicable.len(), 34, "{applicable:?}");
+    // #729 `edge_unifi_assignment`, `edge_unifi_controller`, `edge_unifi_assignment_conflict`,
+    // `edge_gateway_destination` and `edge_unifi_nat`.
+    assert_eq!(applicable.len(), 35, "{applicable:?}");
     let off = by("edge_offline");
     assert_eq!(off["area"], "health");
     assert_eq!(off["type"], "operational");

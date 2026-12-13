@@ -300,6 +300,7 @@ fn sanitize_applied(a: &mut Applied) {
         grants,
         controller_writes,
         controller_refresh,
+        controller_nat,
     } = a;
     let id = |o: &mut Option<String>| {
         if o.as_deref().is_some_and(|i| !picket_api::ids::is_id64(i)) {
@@ -351,6 +352,54 @@ fn sanitize_applied(a: &mut Applied) {
     *controller_writes = writes;
     if controller_refresh.as_deref().is_some_and(|r| r.len() > 64) {
         *controller_refresh = None;
+    }
+    // NAT results (#729 §5): keys as core makes them, controller ids, bounded text.
+    let mut nat = BTreeMap::new();
+    for (k, mut v) in std::mem::take(controller_nat) {
+        if nat.len() >= picket_api::unifi_nat::MAX_NAT_INTENTS || !picket_api::unifi::is_object_id(&k) {
+            continue;
+        }
+        let id_ok = |o: &Option<String>| o.as_deref().is_none_or(picket_api::unifi::is_object_id);
+        if !id_ok(&v.rule_id) {
+            v.rule_id = None;
+        }
+        if !id_ok(&v.matched) {
+            v.matched = None;
+        }
+        v.conflicts.retain(|c| picket_api::unifi::is_object_id(c));
+        v.conflicts.truncate(16);
+        if let Some(e) = &mut v.error {
+            cut(&mut e.code, 64);
+            cut(&mut e.detail, 512);
+        }
+        nat.insert(k, v);
+    }
+    *controller_nat = nat;
+}
+
+/// `unifi_networks` (#729 §5): at most one entry per policy an edge may carry, ids as the
+/// controller makes them, two families each, bounded text.
+fn sanitize_networks(list: &mut Vec<picket_api::unifi_nat::NetworkStatus>) {
+    let mut seen = std::collections::BTreeSet::new();
+    list.retain(|n| picket_api::unifi::is_object_id(&n.network) && seen.insert(n.network.clone()));
+    list.truncate(picket_api::unifi_nat::MAX_NETWORK_POLICIES);
+    for n in list.iter_mut() {
+        if let Some(i) = &mut n.interface {
+            cut(i, 32);
+        }
+        if let Some(r) = &mut n.ingress_reason {
+            cut(r, 256);
+        }
+        let mut fams = std::collections::BTreeSet::new();
+        n.families.retain(|f| fams.insert(f.family));
+        for f in &mut n.families {
+            for r in [&mut f.dns_reason, &mut f.destination_reason]
+                .into_iter()
+                .flatten()
+            {
+                cut(r, 256);
+            }
+        }
     }
 }
 
@@ -566,8 +615,10 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         host: _,
         diag_log,
         gateway,
+        unifi_networks,
     } = hb;
     check_boot(boot)?;
+    sanitize_networks(unifi_networks);
     sanitize_metrics(metrics);
     bounded_map(dropped, MAX_REASONS);
     if let Some(v) = versions

@@ -188,7 +188,7 @@ fn kernel_inner() {
         ],
         always_reachable: vec!["10.0.0.0/8".into(), "0.0.0.0/0".into(), "fd00::/8".into()],
         exempt: vec!["192.168.1.50".into()],
-        redirect: None,
+        redirect: vec![],
     };
     let r = e.apply(&req_lo_eth9).unwrap();
     assert!(r.rules_ok, "{r:?}");
@@ -338,12 +338,12 @@ fn kernel_inner() {
     // The IPv6 DNS reject (redirect.ipv6: false) as the real ip6tables prints it: first in INPUT
     // and FORWARD, and stable across passes.
     let mut with_dns6 = req_lo_eth9.clone();
-    with_dns6.redirect = Some(RedirectCheck {
+    with_dns6.redirect = vec![RedirectCheck {
         interfaces: vec!["eth9".into()],
         port: 5335,
         addr: None,
         ipv6: false,
-    });
+    }];
     let r = e.apply(&with_dns6).unwrap();
     assert!(r.rules_ok, "{r:?}");
     assert_eq!(rules(&b, Family::V6, DNS6), chain_rules(Family::V6, DNS6));
@@ -506,7 +506,7 @@ fn unifi_layouts() {
         ],
         always_reachable: vec![],
         exempt: vec![],
-        redirect: None,
+        redirect: vec![],
     };
     let r = e.apply(&lan).unwrap();
     assert!(r.rules_ok, "{r:?}");

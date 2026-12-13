@@ -64,9 +64,15 @@ pub struct EdgeConfig {
 
 impl EdgeConfig {
     /// True when this config needs picket-edge-helper (edge.md §9): any firewall interface or a
-    /// UniFi redirect.
+    /// UniFi redirect, or a UniFi network policy that checks DNS or destination access.
     pub fn needs_helper(&self) -> bool {
-        !self.firewall.interfaces.is_empty() || self.unifi.redirect.is_some()
+        !self.firewall.interfaces.is_empty()
+            || self.unifi.redirect.is_some()
+            || self
+                .unifi
+                .networks
+                .iter()
+                .any(crate::unifi_nat::NetworkPolicy::needs_helper)
     }
 }
 
@@ -138,6 +144,12 @@ pub struct Requests {
     /// `applied.controller_refresh` once the read it started has been sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_refresh: Option<String>,
+    /// The designated edge's NAT work (#729 §5), at most [`crate::unifi_nat::MAX_NAT_INTENTS`]:
+    /// the port-53 redirect of every integrated edge's network that checks or manages one. Each
+    /// reported in `applied.controller_nat`; a rule Picket owns under a key no longer listed is
+    /// removed. Unlike `controller_writes`, the list is desired state, not one-shot commands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controller_nat: Vec<crate::unifi_nat::NatIntent>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -955,7 +967,13 @@ impl Default for FirewallConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UnifiConfig {
+    /// The port-53 redirect check by interface name, for an edge without `networks`.
     pub redirect: Option<Redirect>,
+    /// An integrated edge's UniFi networks (#729 §5), by controller id: DNS redirection, IPv6
+    /// DNS and destination access per network, each off unless set. With `site` set, a
+    /// non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<crate::unifi_nat::NetworkPolicy>,
     /// The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile
     /// choice follows the site's assignment (networks, client groups, device tags), and the
     /// default profile, client entries and `admitted_sources` don't apply. Unset: standalone.

@@ -151,9 +151,9 @@ async fn hello_subscribes_to_events() {
         ..admin_cfg()
     });
     let mut edge = Client::connect(&h).await;
-    let r = edge.call("hello", json!({"proto_version": 1})).await;
+    let r = edge.call("hello", json!({"proto_version": 2})).await;
     assert_eq!(r["type"], "hello");
-    assert_eq!(r["data"]["proto_version"], 1);
+    assert_eq!(r["data"]["proto_version"], 2);
     assert_eq!(r["data"]["helper_version"], picket_api::VERSION);
     // The CLI disables; the subscribed connection hears about it.
     let mut cli = Client::connect(&h).await;
@@ -167,7 +167,7 @@ async fn hello_subscribes_to_events() {
     // A connection that opted out gets no events.
     let mut quiet = Client::connect(&h).await;
     quiet
-        .call("hello", json!({"proto_version": 1, "events": false}))
+        .call("hello", json!({"proto_version": 2, "events": false}))
         .await;
     cli.call("enable", json!({})).await;
     let ev = edge.recv().await.unwrap();
@@ -489,7 +489,7 @@ async fn disable_and_enable_need_root() {
 async fn ensure_into_a_full_set_fails_and_sends_set_full() {
     let h = harness(admin_cfg());
     let mut events = Client::connect(&h).await;
-    events.call("hello", json!({"proto_version": 1})).await;
+    events.call("hello", json!({"proto_version": 2})).await;
     // Shrink picket-g4 to two entries and fill it.
     h.b.st().sets.get_mut("picket-g4").unwrap().maxelem = 2;
     let mut c = Client::connect(&h).await;

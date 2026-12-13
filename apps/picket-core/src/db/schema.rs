@@ -118,9 +118,12 @@ pub struct Schema {
 /// topology rows and alert contexts keep switch port labels, and the controller keeps the
 /// refresh core asks for while an edge reports an assignment conflict
 /// (`unifi_controller.refresh_id`).
+/// Version 40: UniFi network DNS redirection (#729): what integrated edges report of each
+/// network and family (`unifi_network_status`) and the designated edge's port-53 NAT results
+/// (`unifi_nat_results`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 39,
+    version: 40,
     sql: CORE_SQL,
 };
 
@@ -2263,6 +2266,41 @@ CREATE TABLE unifi_edge_state (
     applied_at TEXT
 ) STRICT;
 
+-- Per integrated edge, network and family, what the edge last reported of its network policy
+-- (#729 §5). target: the listener a redirect must reach (`ip:port`), kept from the last report
+-- that named one, so an edge's outage keeps its NAT intent's target (queries fail closed).
+CREATE TABLE unifi_network_status (
+    edge_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    interface TEXT,
+    ingress_reason TEXT,
+    dns_state TEXT NOT NULL,
+    dns_reason TEXT,
+    destination_state TEXT NOT NULL,
+    destination_reason TEXT,
+    target TEXT,
+    target_at TEXT,
+    reported_at TEXT NOT NULL,
+    PRIMARY KEY (edge_id, network_id, family)
+) STRICT, WITHOUT ROWID;
+
+-- The designated edge's result for each port-53 NAT intent (`applied.controller_nat`), by the
+-- intent's key (`unifi_nat::nat_key`). conflicts: administrators' rule ids, space-separated.
+CREATE TABLE unifi_nat_results (
+    intent_key TEXT PRIMARY KEY,
+    edge_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    rule_id TEXT,
+    matched TEXT,
+    conflicts TEXT NOT NULL,
+    drift INTEGER NOT NULL,
+    error_code TEXT,
+    error_detail TEXT,
+    checked_at INTEGER NOT NULL,
+    reported_at TEXT NOT NULL
+) STRICT;
+
 -- Controller writes requested from the UI, listed in the designated edge's manifest while
 -- `requested` and younger than the write lifetime; then `accepted`, `verified` or `failed` as
 -- the edge reports, and `verified` once a complete read shows it. op_json: the `unifi::WriteOp`.
@@ -2601,6 +2639,8 @@ mod tests {
         "unifi_controller",
         "unifi_edge_state",
         "unifi_membership",
+        "unifi_nat_results",
+        "unifi_network_status",
         "unifi_reads",
         "unifi_sites",
         "unifi_topology",

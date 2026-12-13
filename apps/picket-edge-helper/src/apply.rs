@@ -162,7 +162,7 @@ pub(crate) struct Apply {
     always_reachable: Nets,
     #[serde(deserialize_with = "exempt_nets")]
     exempt: Nets,
-    redirect: Option<Redirect>,
+    redirect: Vec<Redirect>,
 }
 
 impl Apply {
@@ -178,12 +178,16 @@ impl Apply {
                     mode: i.mode,
                 })
                 .collect(),
-            redirect: self.redirect.map(|r| RedirectCheck {
-                interfaces: r.interfaces.into_iter().map(|Ifname(s)| s).collect(),
-                port: r.port,
-                addr: r.addr,
-                ipv6: r.ipv6,
-            }),
+            redirect: self
+                .redirect
+                .into_iter()
+                .map(|r| RedirectCheck {
+                    interfaces: r.interfaces.into_iter().map(|Ifname(s)| s).collect(),
+                    port: r.port,
+                    addr: r.addr,
+                    ipv6: r.ipv6,
+                })
+                .collect(),
             ..ApplyRequest::default()
         };
         let mut d = Desired::from_request(&r)?;

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::edge_config::FwMode;
 
 /// Protocol version checked at `hello`; a mismatch makes the edge refuse to start.
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 /// Largest frame on either side.
 pub const MAX_FRAME: usize = 1 << 20;
 /// Largest `dump` page.
@@ -62,6 +62,10 @@ pub mod kind {
     pub const APPLY: &str = "apply";
     pub const DISABLE: &str = "disable";
     pub const ENABLE: &str = "enable";
+    /// Local recovery (root only, `picket-edge-helper dns-bypass on|off`): port-53 traffic skips
+    /// every nat rule, UniFi's DNS redirects included, and reaches what it was sent to.
+    pub const DNS_BYPASS_ON: &str = "dns_bypass_on";
+    pub const DNS_BYPASS_OFF: &str = "dns_bypass_off";
     pub const ENSURE: &str = "ensure";
     pub const DELETE: &str = "delete";
     pub const DUMP: &str = "dump";
@@ -124,8 +128,10 @@ pub struct ApplyRequest {
     #[serde(rename = "static")]
     pub always_reachable: Vec<String>,
     pub exempt: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub redirect: Option<RedirectCheck>,
+    /// The port-53 checks: one per listener target and IPv6 choice (a standalone edge's
+    /// `unifi.redirect`, or an integrated edge's networks). An interface is in at most one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redirect: Vec<RedirectCheck>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +289,9 @@ pub struct Conditions {
     pub fw_layout_unknown: Vec<String>,
     pub fw_catch_all: Vec<CatchAllFinding>,
     pub helper_disabled: bool,
+    /// The local DNS bypass is on (`picket-edge-helper dns-bypass on`): no redirect is in force.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dns_bypass: bool,
     /// UniFi: per `enforce` interface and family, the destinations whose traffic never reaches
     /// Picket's jump. Not a condition the edge raises:
     /// `FwClient::ip_blocked` uses it.

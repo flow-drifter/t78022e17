@@ -371,6 +371,10 @@ pub struct Heartbeat {
     /// its mode is off and nothing is reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<crate::gateway::GatewayStatus>,
+    /// An integrated edge's UniFi network policies as applied (#729 §5): ingress, DNS
+    /// interception and destination access per family, and each redirect's target.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unifi_networks: Vec<crate::unifi_nat::NetworkStatus>,
 }
 
 /// Where the edge's diagnostic lines go (heartbeat `diag_log`, #248): its own, and those
@@ -688,6 +692,12 @@ pub mod condition_kind {
     /// A client's assignment conflicts (#729): key `group:<mac>` (groups map to several
     /// profiles, none the network's) or `tag:<mac>` (a device's tags do).
     pub const UNIFI_ASSIGNMENT_CONFLICT: &str = "unifi_assignment_conflict";
+    /// The designated edge's port-53 NAT work needs attention (#729 §5): key `conflict` (an
+    /// administrator's rule also handles the network's port 53), `cleanup_pending` (a rule
+    /// Picket owns couldn't be removed yet), `failed`, `unverified` (accepted, read-back
+    /// differs), `missing` (check mode found no redirect), `read_only`, `writes_disabled` or
+    /// `unsupported`. Detail `{"keys": [...]}`: the intent keys, at most 16.
+    pub const UNIFI_NAT: &str = "unifi_nat";
 }
 
 /// Activation attempts on the same targets the edge may not live through before it refuses
@@ -714,6 +724,11 @@ pub struct Applied {
     /// The last `controller_refresh` request whose read was sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_refresh: Option<String>,
+    /// The designated edge's NAT work (#729 §5), by intent key: each intent of the manifest,
+    /// and each rule Picket still owns under a key the manifest no longer lists
+    /// (`cleanup_pending`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub controller_nat: BTreeMap<String, crate::unifi_nat::NatResult>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
