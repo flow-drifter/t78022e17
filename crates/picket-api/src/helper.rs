@@ -65,7 +65,7 @@ pub mod kind {
     /// The gateway's own traffic (#729): [`crate::gateway::GatewayRequest`] in,
     /// [`crate::gateway::GatewayStatus`] out.
     pub const GATEWAY: &str = "gateway";
-    /// [`crate::gateway::GatewayGrants`] in, [`EnsureResponse`] out.
+    /// [`crate::gateway::GatewayGrants`] in, [`super::EnsureResponse`] out.
     pub const GATEWAY_GRANT: &str = "gateway_grant";
     pub const ERROR: &str = "error";
     // events

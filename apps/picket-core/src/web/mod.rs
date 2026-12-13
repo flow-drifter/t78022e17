@@ -665,7 +665,7 @@ pub struct Services {
 }
 
 /// Starts core's HTTP ports ([module docs](self)) and records them in the state
-/// ([`crate::state::State::services`]). With `any_port`, each binds port 0 instead (tests).
+/// ([`crate::state::AppState::services`]). With `any_port`, each binds port 0 instead (tests).
 /// Called inside the runtime (it spawns the servers).
 pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
     let s = state.settings();

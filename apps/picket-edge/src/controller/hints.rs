@@ -67,6 +67,16 @@ fn add<T: Ord>(set: &mut BTreeSet<T>, v: T, max: usize) -> bool {
     set.insert(v)
 }
 
+/// Multiple temporary addresses can arrive before a read. They share one deadline,
+/// so the next device never has to wait a minute for each address in a burst.
+pub(super) fn v6_deadline(previous: Option<Instant>, now: Instant, earliest: Instant) -> Instant {
+    match previous {
+        Some(at) if at > now => at,
+        Some(at) => earliest.max(at + V6_EVERY),
+        None => earliest,
+    }
+}
+
 /// The hint state (module docs).
 #[derive(Debug, Default)]
 pub struct Hints {
@@ -118,7 +128,7 @@ impl Hints {
             Change::None => {}
             Change::Mapping => self.at(now + coalesce),
             Change::V6 => {
-                let at = (now + coalesce).max(self.last_v6.map_or(now, |l| l + V6_EVERY));
+                let at = v6_deadline(self.last_v6, now, now + coalesce);
                 self.last_v6 = Some(at);
                 self.at(at);
             }
@@ -231,6 +241,23 @@ mod tests {
             );
         }
         assert!(h.seen[&A].v6.len() <= MAX_V6);
+    }
+
+    #[test]
+    fn ipv6_address_bursts_do_not_build_up_a_queue() {
+        let t = Instant::now();
+        let mut h = Hints::default();
+        for _ in 0..100 {
+            h.schedule(Change::V6, t, C);
+        }
+        assert!(h.fire(t + C, 200, |_| true, R));
+        for _ in 0..100 {
+            h.schedule(Change::V6, t + C, C);
+        }
+        assert_eq!(h.due, Some(t + C + V6_EVERY));
+        assert!(h.fire(t + C + V6_EVERY, 260, |_| true, R));
+        h.schedule(Change::V6, t + C + V6_EVERY, C);
+        assert_eq!(h.due, Some(t + C + V6_EVERY * 2));
     }
 
     #[test]

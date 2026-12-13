@@ -18,7 +18,7 @@
 //!   own session client, complete or not: core builds assignments only from complete reads, and
 //!   takes an incomplete one for status. `applied.controller_refresh` names a refresh request once
 //!   a read it started was sent.
-//! - **Writes** ([`write`]) are made once each, in manifest order, and reported in
+//! - **Writes** ([`mod@write`]) are made once each, in manifest order, and reported in
 //!   `applied.controller_writes` until the manifest drops them. A write asked under another
 //!   controller generation than the config in force waits (core's manifest can run ahead of the
 //!   config); one needing a capability or role the last complete read didn't find fails without
@@ -400,9 +400,8 @@ impl Worker {
     /// A read for a new IPv6 address: as [`Self::soon`], but at most every [`hints::V6_EVERY`].
     fn soon_v6(&mut self) {
         let now = Instant::now();
-        let at = (now + self.t.coalesce)
-            .max(self.last_read.map_or(now, |l| l + self.t.min_gap))
-            .max(self.last_v6.map_or(now, |l| l + hints::V6_EVERY));
+        let earliest = (now + self.t.coalesce).max(self.last_read.map_or(now, |l| l + self.t.min_gap));
+        let at = hints::v6_deadline(self.last_v6, now, earliest);
         self.last_v6 = Some(at);
         self.next_read = Some(self.next_read.map_or(at, |n| n.min(at)));
     }

@@ -161,7 +161,23 @@ fn entry(v: &Value, now_ms: i64, devices: &BTreeSet<String>) -> Option<TopologyE
 pub fn parse(v: &Value, from_ms: i64, to_ms: i64, now_ms: i64, devices: &BTreeSet<String>) -> Option<Reply> {
     let list = match v {
         Value::Array(a) => a,
-        Value::Object(o) => o.get("data")?.as_array()?,
+        Value::Object(o) => {
+            let rows = o.get("data")?.as_array()?;
+            // The data field alone cannot prove coverage on a failed or paginated read.
+            if let Some(meta) = o.get("meta") {
+                let meta = meta.as_object()?;
+                if meta.get("rc").is_some_and(|rc| rc != "ok") {
+                    return None;
+                }
+                if let Some(count) = meta.get("count") {
+                    let n = count.as_u64().or_else(|| count.as_str()?.parse().ok())?;
+                    if n != rows.len() as u64 {
+                        return None;
+                    }
+                }
+            }
+            rows
+        }
         _ => return None,
     };
     let mut events = Vec::new();
@@ -339,6 +355,9 @@ mod tests {
         }
         for shape in [
             json!({"items": [good.clone()]}),
+            json!({"meta":{"rc":"error"},"data":[]}),
+            json!({"meta":{"rc":"ok","count":"1"},"data":[]}),
+            json!({"meta":{"count":null},"data":[]}),
             json!("x"),
             json!({"data": {"a": 1}}),
             json!(null),

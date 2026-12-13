@@ -68,3 +68,15 @@ it("distinguishes a stale wireless observation from a proven location", async ()
   expect(within(panel).queryByText("Switch and port")).toBeNull();
   expect(screen.getByText("library")).toBeVisible();
 });
+
+it.each([
+  ["ports_unsupported", "does not provide a wired port timeline"],
+  ["ports_forbidden", "denied access to wired port history"],
+  ["ports_unrecognised", "could not verify the format or completeness"],
+])("explains a wired history gap (%s) using only the record", async (gap, reason) => {
+  const body = { ...recordDetail(2), device_context: { ...context, gap, confidence: "stale", location: "stale" } };
+  const { calls } = mockApi([{ path: `/logs/${recordId(2)}`, body }]);
+  renderApp(`/queries/${recordId(2)}`);
+  expect(await screen.findByText(new RegExp(reason))).toBeVisible();
+  expect(calls.some((c) => c.path.startsWith("/unifi/"))).toBe(false);
+});
