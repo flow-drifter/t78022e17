@@ -107,7 +107,8 @@ channel before installing a root obtained through plain HTTP.
 
 See [Connecting UniFi Network](docs/unifi-controller.md) for setup and
 [Network assignments and device evidence](docs/decisions/0260-network-assignments.md)
-for DNS selection and the effect of UniFi firewall exceptions.
+for DNS selection and the effect of UniFi firewall exceptions. Before changing
+a block, check [how to edit UniFi rules on an Enforce network](docs/unifi-firewall-changes.md).
 
 ## Signing in to the UI
 
