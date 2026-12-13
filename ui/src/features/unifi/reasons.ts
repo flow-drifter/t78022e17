@@ -9,6 +9,7 @@ const REASONS: Record<string, string> = {
   named_group: "Named profile permitted by a client group",
   named_tag: "Named profile permitted by a device tag",
   named_not_permitted: "Named profile refused",
+  gateway_unverified: "Could not verify that the gateway originated this query",
 };
 
 export function assignmentReason(value: string): string {
