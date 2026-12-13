@@ -41,6 +41,13 @@ before attributing a change to the assignment code.
 | Steady mean CPU, cores | 0.02 | 0.02 |
 | Steady peak resident memory, MiB | 88.0 | 31.7 |
 
+Three more release runs at `c9064e7f` used the same seed and quick profile.
+Each revision used its own workload harness because the metrics listener
+changed. Steady DNS p99 was 121 µs (112–137 µs). The harness flagged CPU
+contention in the first run. Median steady CPU stayed at 0.02 cores for
+each process. Median steady peak RSS was 89.1 MiB for Core and 32.6 MiB
+for the edge, increases of 1.1 and 0.9 MiB respectively.
+
 The quick workload has no controller. It cannot validate the inventory budget
 or establish the cost of refreshing assignments.
 
