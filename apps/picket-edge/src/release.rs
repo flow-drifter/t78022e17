@@ -179,7 +179,7 @@ impl Job {
         }
     }
 
-    async fn run(&self) -> std::result::Result<bool, JobError> {
+    async fn run(&self, handoff: &Mutex<HandoffState>) -> std::result::Result<bool, JobError> {
         let before = self.edge.state.get();
         let (version, id) = &self.key;
         let bytes = self.metadata("manifest.json", MAX_MANIFEST).await?;
@@ -189,6 +189,8 @@ impl Job {
         let sig = self.metadata("manifest.json.minisig", MAX_SIGNATURE).await?;
         let manifest = Manifest::verify(&bytes[..], &sig[..], &self.release_keys, version, self.arch)
             .map_err(|e| JobError::Refused(e.into()))?;
+        // A corrected signature clears the refusal even if staging fails before the receipt.
+        lock_state(handoff).refused.remove(&self.key);
         let pending = Pending {
             transfer_id: rand::random(),
             version: version.clone(),
@@ -401,7 +403,7 @@ impl ReleaseHandoff {
     ) -> tokio::task::JoinHandle<std::result::Result<bool, JobError>> {
         let wake = self.wake.clone();
         tokio::spawn(async move {
-            let r = job.run().await;
+            let r = job.run(&slot.st).await;
             if let Err(JobError::Refused(e) | JobError::Retry(e)) = &r {
                 tracing::warn!("{}: {}", job.what, crate::diag::cap_chain(e));
             }

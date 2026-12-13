@@ -556,6 +556,14 @@ async fn only_a_local_install_rechecks_a_corrected_signature() {
     let p = pending(&d).unwrap();
     assert!(p["request_id"].is_null());
     assert_eq!(p["minisig"].as_str().unwrap().as_bytes(), trusted);
+
+    // The updater can retire the local handoff without switching releases.
+    // The pending core request should now get its own verified transfer.
+    std::fs::remove_file(d.data.join("releases/pending.json")).unwrap();
+    edge.fetch_now.notify_one();
+    assert!(wait_until(T, || edge.state.get().applied.install_now.as_deref() == Some(REQ)).await);
+    assert_eq!(pending(&d).unwrap()["request_id"], REQ);
+    assert_eq!(gets(&core, &signature), 4);
     r.shutdown().await;
 }
 

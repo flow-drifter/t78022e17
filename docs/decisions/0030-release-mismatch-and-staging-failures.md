@@ -113,7 +113,9 @@ the same release again.
   It suppresses both automatic updates and core's `install_now` for that offer.
   Core can replace the detached signature without changing the digest. A local
   `picket-edge update --install` fetches both files again and repeats every
-  check. It still requires updates to be enabled and a newer release.
+  check. It still requires updates to be enabled and a newer release. Once
+  the manifest verifies, the edge clears that offer's refusal. A later
+  transfer or staging failure follows the normal retry backoff.
 - The privileged updater independently verifies the manifest. A failure at
   `verify` blocks that version even for a local install until core offers
   a different version.
