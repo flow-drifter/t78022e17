@@ -10,7 +10,7 @@
 //! | networks | `api/s/<site>/rest/networkconf` | read fails |
 //! | active clients | `api/s/<site>/stat/sta` | read fails |
 //! | known clients (offline ones too) | `api/s/<site>/rest/user` | read fails |
-//! | UniFi devices | `api/s/<site>/stat/device` | read fails |
+//! | UniFi devices, and switch port labels (`port_table`) | `api/s/<site>/stat/device` | read fails |
 //! | client groups | `v2/api/site/<site>/network-members-groups` | `groups: false` |
 //! | device tags | `api/s/<site>/rest/tag` | `tags: false` |
 //!
@@ -215,7 +215,21 @@ pub struct WDevice {
     pub last_seen: Option<i64>,
     pub ip: Option<String>,
     pub uplink: Option<WDeviceUplink>,
+    /// A switch's ports, for their labels.
+    pub port_table: Vec<WPort>,
 }
+
+/// One port of a switch's `port_table`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WPort {
+    #[serde(deserialize_with = "loose_u16")]
+    pub port_idx: Option<u16>,
+    pub name: Option<String>,
+}
+
+/// Ports of one switch whose labels are read at most.
+const MAX_PORTS: usize = 128;
 
 /// A client group (`network-members-groups`): `type` `CLIENTS` holds client MACs.
 #[derive(Debug, Default, Deserialize)]
@@ -526,12 +540,35 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
             uplink: Uplink {
                 switch_mac: d.uplink.as_ref().and_then(|u| mac(u.uplink_mac.as_deref()?)),
                 port: d.uplink.as_ref().and_then(|u| u.uplink_remote_port),
-                ap_mac: None,
-                essid: None,
+                ..Default::default()
             },
         });
     }
     devices.sort_by(|a, b| a.mac.cmp(&b.mac));
+    // Each uplink names its switch port's label, as that switch's port table had it.
+    let labels: BTreeMap<(String, u16), String> = l
+        .devices
+        .iter()
+        .filter_map(|d| Some((mac(&d.mac)?, d)))
+        .flat_map(|(m, d)| {
+            d.port_table
+                .iter()
+                .take(MAX_PORTS)
+                .filter_map(move |p| Some(((m.clone(), p.port_idx?), clean_opt(p.name.as_deref())?)))
+        })
+        .collect();
+    let label = |u: &mut Uplink| {
+        u.port_name = match (&u.switch_mac, u.port) {
+            (Some(sw), Some(p)) => labels.get(&(sw.clone(), p)).cloned(),
+            _ => None,
+        };
+    };
+    for c in clients.values_mut() {
+        label(&mut c.uplink);
+    }
+    for d in &mut devices {
+        label(&mut d.uplink);
+    }
 
     let site = SiteInventory {
         id: object_id("site", &l.site.id)?,
@@ -574,6 +611,7 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
             port: c.sw_port,
             ap_mac: c.ap_mac.as_deref().and_then(mac),
             essid: clean_opt(c.essid.as_deref()),
+            port_name: None,
         };
     }
     Ok(())
@@ -749,6 +787,14 @@ mod tests {
                 sw_port: Some(4),
                 ..Default::default()
             }],
+            devices: vec![
+                serde_json::from_value(serde_json::json!({"mac": "aa:00:00:00:00:01", "type": "usw",
+                    "port_table": [{"port_idx": 4, "name": "Desk"}, {"port_idx": "9", "name": "Port 9"}]}))
+                .unwrap(),
+                serde_json::from_value(serde_json::json!({"mac": "aa:00:00:00:00:02", "type": "uap",
+                    "uplink": {"uplink_mac": "aa:00:00:00:00:01", "uplink_remote_port": 9}}))
+                .unwrap(),
+            ],
             groups: Some(vec![
                 WGroup {
                     id: "g1".into(),
@@ -784,6 +830,9 @@ mod tests {
         assert!(!c["aa:bb:cc:dd:ee:01"].active, "offline, still known");
         assert!(c["aa:bb:cc:dd:ee:02"].active);
         assert_eq!(c["aa:bb:cc:dd:ee:02"].uplink.port, Some(4));
+        assert_eq!(c["aa:bb:cc:dd:ee:02"].uplink.port_name.as_deref(), Some("Desk"));
+        let d: BTreeMap<_, _> = s.devices.iter().map(|d| (d.mac.as_str(), d)).collect();
+        assert_eq!(d["aa:00:00:00:00:02"].uplink.port_name.as_deref(), Some("Port 9"));
         assert_eq!(
             c["aa:bb:cc:dd:ee:02"].uplink.switch_mac.as_deref(),
             Some("aa:00:00:00:00:01")

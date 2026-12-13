@@ -61,6 +61,52 @@ pub const STALE_REFRESHES: u64 = 3;
 pub const MAX_BINDINGS: usize = 4096;
 /// How far ahead of core's clock a read or snapshot may be dated and still count.
 pub const MAX_SKEW_S: i64 = 60;
+/// The edge condition an integrated edge holds while its assignment maps a client's groups or a
+/// device's tags to conflicting profiles.
+pub const CONFLICT_CONDITION: &str = "unifi_assignment_conflict";
+/// A conflict an edge newly reports asks the designated edge for a read at most this often.
+pub const CONFLICT_RETRY_S: i64 = 10;
+/// While conflicts persist, the designated edge is asked to read again at most this often.
+pub const CONFLICT_REFRESH_S: i64 = 60;
+/// How long a conflict refresh stays listed for the designated edge.
+pub const CONFLICT_REFRESH_KEEP_S: i64 = 10 * 60;
+
+/// An integrated edge's heartbeat: while it reports an assignment conflict, the designated edge
+/// is asked for a read (`requests.controller_refresh`), so a membership change that resolves it
+/// is seen soon. A conflict the edge didn't report before asks within [`CONFLICT_RETRY_S`], a
+/// standing one every [`CONFLICT_REFRESH_S`]; every edge shares one request, so many conflicts
+/// ask for one read. Nothing here waits on the controller.
+pub async fn conflict_refresh(
+    state: &AppState,
+    had: &[picket_api::session::Condition],
+    now: &[picket_api::session::Condition],
+) {
+    let keys = |l: &[picket_api::session::Condition]| -> BTreeSet<Option<String>> {
+        l.iter()
+            .filter(|c| c.kind == CONFLICT_CONDITION)
+            .map(|c| c.key.clone())
+            .collect()
+    };
+    let now_keys = keys(now);
+    if now_keys.is_empty() {
+        return;
+    }
+    let gap = if now_keys.is_subset(&keys(had)) {
+        CONFLICT_REFRESH_S
+    } else {
+        CONFLICT_RETRY_S
+    };
+    let at = state.clock.now();
+    match state
+        .db
+        .write(move |c| store::request_conflict_refresh(c, at, gap).map_err(crate::error::CoreError::from))
+        .await
+    {
+        Ok(Some(edge)) => state.edges.publisher.trigger(Some(&edge)),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "asking for a UniFi refresh on a conflict failed"),
+    }
+}
 
 /// What a binding maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]

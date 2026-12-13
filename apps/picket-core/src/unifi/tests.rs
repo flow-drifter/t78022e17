@@ -703,3 +703,102 @@ fn disabled_networks_are_neither_offered_nor_assigned() {
         BindingState::ObjectDisabled
     );
 }
+
+/// A new controller reusing the site and object ids, with every binding confirmed under it,
+/// still issues another assignment id: a record's assignment never names the old controller's
+/// revision, and core keeps an assignment only under the generation in force.
+#[test]
+fn a_new_generation_issues_another_assignment_id() {
+    let m = model();
+    let mut i = inputs(standard());
+    let old = issue(&i, &m, &m.edges["e1"]).unwrap();
+    i.controller.as_mut().unwrap().generation = "gen2".into();
+    for b in &mut i.bindings {
+        b.generation = "gen2".into();
+    }
+    let new = issue(&i, &m, &m.edges["e1"]).unwrap();
+    assert_eq!(
+        (old.assignment.networks.clone(), old.assignment.clients.clone()),
+        (new.assignment.networks.clone(), new.assignment.clients.clone()),
+        "the same policy"
+    );
+    assert_ne!(old.lease.id, new.lease.id, "another revision");
+
+    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+    let mut ctl = i.controller.clone().unwrap();
+    ctl = store::put_controller(&mut c, &ctl).unwrap();
+    let mut stale = new.clone();
+    stale.assignment.generation = "gen-old".into();
+    assert!(matches!(
+        store::keep_issued(&mut c, "e1", &stale, "2026-12-01T00:00:00Z"),
+        Err(crate::error::CoreError::Conflict(_))
+    ));
+    let mut current = new.clone();
+    current.assignment.generation.clone_from(&ctl.generation);
+    store::keep_issued(&mut c, "e1", &current, "2026-12-01T00:00:00Z").unwrap();
+    let kept: String = c
+        .query_row("SELECT generation FROM unifi_assignments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, ctl.generation);
+}
+
+/// Assignment conflicts on any number of edges ask the designated edge for one read at a
+/// time; a write waiting for its proof comes first; the request lapses.
+#[test]
+fn conflict_refreshes_are_coalesced() {
+    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+    let t0 = Timestamp::from_second(1_800_000_000).unwrap();
+    let after = |s: i64| t0 + jiff::SignedDuration::from_secs(s);
+    assert_eq!(
+        store::request_conflict_refresh(&c, t0, CONFLICT_RETRY_S).unwrap(),
+        None,
+        "no controller"
+    );
+    store::put_controller(&mut c, &inputs(vec![]).controller.unwrap()).unwrap();
+    assert_eq!(
+        store::request_conflict_refresh(&c, t0, CONFLICT_RETRY_S)
+            .unwrap()
+            .as_deref(),
+        Some("e1")
+    );
+    let first = store::refresh_request(&c, "e1", t0).unwrap().expect("asked");
+    assert_eq!(
+        store::refresh_request(&c, "e2", t0).unwrap(),
+        None,
+        "only the designated edge"
+    );
+    // Another edge's conflict moments later shares it.
+    assert_eq!(
+        store::request_conflict_refresh(&c, after(3), CONFLICT_RETRY_S).unwrap(),
+        None
+    );
+    assert_eq!(
+        store::refresh_request(&c, "e1", after(3)).unwrap().as_ref(),
+        Some(&first)
+    );
+    // A standing conflict asks again only after the longer period.
+    assert_eq!(
+        store::request_conflict_refresh(&c, after(30), CONFLICT_REFRESH_S).unwrap(),
+        None
+    );
+    assert!(
+        store::request_conflict_refresh(&c, after(61), CONFLICT_REFRESH_S)
+            .unwrap()
+            .is_some()
+    );
+    let second = store::refresh_request(&c, "e1", after(61)).unwrap().unwrap();
+    assert_ne!(second, first);
+    // A clock set back never holds a request off.
+    assert!(
+        store::request_conflict_refresh(&c, t0, CONFLICT_REFRESH_S)
+            .unwrap()
+            .is_some()
+    );
+    // It lapses.
+    assert_eq!(
+        store::refresh_request(&c, "e1", after(CONFLICT_REFRESH_KEEP_S + 1)).unwrap(),
+        None
+    );
+}

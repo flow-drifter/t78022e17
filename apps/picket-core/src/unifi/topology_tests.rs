@@ -664,3 +664,157 @@ fn records_without_unifi_evidence_get_no_context() {
     capture_in(&c, a, &plain, &ts(T0 + H)).unwrap();
     assert!(load(&c, a).unwrap().is_none());
 }
+
+/// Each complete read's memberships are kept apart from the topology: a record gets what its
+/// device was a member of at its own time, never a later read's, and a read that no longer lists
+/// it leaves none. Port labels come from snapshots and name a history row's port too.
+#[test]
+fn memberships_and_port_labels_at_the_record_time() {
+    use picket_api::unifi::{ClientInfo, DeviceInfo, Group, SiteInventory};
+    let c = db();
+    let inv = |groups: &[&str], tagged: bool, listed: bool| SiteInventory {
+        id: SITE.into(),
+        clients: listed
+            .then(|| ClientInfo {
+                mac: LAPTOP.into(),
+                groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+                ..Default::default()
+            })
+            .into_iter()
+            .collect(),
+        devices: vec![DeviceInfo {
+            mac: SW1.into(),
+            ..Default::default()
+        }],
+        tags: vec![Group {
+            id: "t-infra".into(),
+            name: "Infra".into(),
+            members: if tagged { vec![SW1.into()] } else { vec![] },
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        store_membership(&c, GEN, &inv(&["g2", "g1"], true, true), "r1", T0 + H).unwrap(),
+        2
+    );
+    assert_eq!(
+        store_membership(&c, GEN, &inv(&["g1", "g2"], true, true), "r2", T0 + 2 * H).unwrap(),
+        0,
+        "unchanged"
+    );
+    assert_eq!(
+        store_membership(&c, GEN, &inv(&["g1"], false, true), "r3", T0 + 5 * H).unwrap(),
+        2
+    );
+    assert_eq!(
+        store_membership(&c, GEN, &inv(&[], false, false), "r4", T0 + 8 * H).unwrap(),
+        1,
+        "no longer listed"
+    );
+    // Another generation's reads are another history.
+    assert_eq!(
+        store_membership(&c, "g2", &inv(&["g9"], false, true), "r5", T0 + 3 * H).unwrap(),
+        2
+    );
+
+    store(
+        &c,
+        &snapshot(
+            "b1",
+            T0 + H,
+            vec![
+                observed(
+                    "s:1:l",
+                    T0 + H,
+                    LAPTOP,
+                    Uplink {
+                        port_name: Some("Desk".into()),
+                        ..port(SW1, 3)
+                    },
+                    &[],
+                ),
+                device(
+                    "s:1:sw",
+                    T0 + H,
+                    SW1,
+                    "Office switch",
+                    Uplink {
+                        port_name: Some("Uplink".into()),
+                        ..port(GW, 1)
+                    },
+                ),
+            ],
+        ),
+    );
+    // A history move to another port the snapshot labelled for another device earlier.
+    store(
+        &c,
+        &snapshot(
+            "b2",
+            T0 + H + 1,
+            vec![observed(
+                "s:2:p",
+                T0 + H + 1,
+                PHONE,
+                Uplink {
+                    port_name: Some("Lab".into()),
+                    ..port(SW1, 7)
+                },
+                &[],
+            )],
+        ),
+    );
+    store(
+        &c,
+        &history(
+            "b3",
+            T0,
+            T0 + 10 * H,
+            vec![connected("h:1", T0 + 4 * H, LAPTOP, port(SW1, 7))],
+        ),
+    );
+
+    let before = at(&c, &rec(T0 + 30 * 60_000, Some(LAPTOP), "192.168.1.10"));
+    assert!(
+        before.membership.is_empty() && before.membership_at.is_none(),
+        "no read before it"
+    );
+    let r = at(&c, &rec(T0 + 3 * H, Some(LAPTOP), "192.168.1.10"));
+    assert_eq!(r.membership, ["g1", "g2"]);
+    assert_eq!(
+        r.membership_at,
+        Some(ts(T0 + H)),
+        "the read where it last changed"
+    );
+    assert_eq!((r.port, r.port_name.as_deref()), (Some(3), Some("Desk")));
+    assert_eq!(r.parents[0].port_name.as_deref(), Some("Desk"));
+    assert_eq!(
+        r.parents[1].port_name.as_deref(),
+        Some("Uplink"),
+        "the switch's own uplink port"
+    );
+    let moved = at(&c, &rec(T0 + 6 * H, Some(LAPTOP), "192.168.1.10"));
+    assert_eq!(moved.membership, ["g1"]);
+    assert_eq!(
+        (moved.port, moved.port_name.as_deref()),
+        (Some(7), Some("Lab")),
+        "a history row takes the port's label"
+    );
+    let gone = at(&c, &rec(T0 + 9 * H, Some(LAPTOP), "192.168.1.10"));
+    assert!(gone.membership.is_empty());
+    assert_eq!(gone.membership_at, Some(ts(T0 + 8 * H)));
+
+    // Kept with an alert.
+    let a = alert(&c, "k1");
+    capture_in(
+        &c,
+        a,
+        &rec(T0 + 3 * H, Some(LAPTOP), "192.168.1.10"),
+        &ts(T0 + 3 * H),
+    )
+    .unwrap();
+    let kept = load(&c, a).unwrap().unwrap();
+    assert_eq!(kept.membership, ["g1", "g2"]);
+    assert_eq!(kept.port_name.as_deref(), Some("Desk"));
+    assert_eq!(kept.parents[1].port_name.as_deref(), Some("Uplink"));
+}

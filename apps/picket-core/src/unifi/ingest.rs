@@ -214,6 +214,13 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                         }
                     }
                     super::store::put_site(&tx, s, &inv.read_id, &observed_s, controller.max_age_s)?;
+                    super::topology::store_membership(
+                        &tx,
+                        &controller.generation,
+                        s,
+                        &inv.read_id,
+                        observed.as_millisecond(),
+                    )?;
                     super::store::verify_writes(
                         &tx,
                         s,

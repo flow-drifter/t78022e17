@@ -25,6 +25,12 @@
 //!   or from a controller clock ahead, flag `clock_ambiguous`. Devices sharing a wired port then
 //!   are listed up to [`MAX_NEIGHBOURS`], bridged guests included; translated traffic shows only
 //!   the host the edge saw. Uplinks are followed up to [`MAX_PARENTS`] hops.
+//! - **Membership** ([`store_membership`]): each complete read's client groups and device tags,
+//!   by MAC, one `unifi_membership` row per change, kept apart from the topology; the join gives
+//!   what the device was a member of at the record's time (the latest read at or before it,
+//!   never a later one), and none when no read before it listed the device.
+//! - **Port labels**: a snapshot's uplink names its switch port's label; a history row, which
+//!   carries none, takes the label the latest snapshot at or before it gave that port.
 //! - **Alerts** ([`capture_in`]): a record-raised alert keeps the context of the record that
 //!   raised it first (`alert_device_context`), so it outlives the history. While its location
 //!   isn't `observed`, a later batch may still fill it from evidence at or before its time, for
@@ -216,9 +222,10 @@ pub struct Row {
     pub ap_mac: Option<String>,
     pub essid: Option<String>,
     pub clock_ahead: bool,
+    pub port_name: Option<String>,
 }
 
-const ROW_COLS: &str = "id, at_ms, mac, kind, source, device, name, network_id, wired, switch_mac, port, ap_mac, essid, clock_ahead";
+const ROW_COLS: &str = "id, at_ms, mac, kind, source, device, name, network_id, wired, switch_mac, port, ap_mac, essid, clock_ahead, port_name";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -236,6 +243,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         ap_mac: r.get(11)?,
         essid: r.get(12)?,
         clock_ahead: r.get::<_, i64>(13)? != 0,
+        port_name: r.get(14)?,
     })
 }
 
@@ -253,6 +261,7 @@ impl Row {
             && self.port == o.port
             && self.ap_mac == o.ap_mac
             && self.essid == o.essid
+            && (self.port_name == o.port_name || o.port_name.is_none())
     }
 }
 
@@ -316,6 +325,7 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
             port: e.uplink.port,
             ap_mac: e.uplink.ap_mac.clone(),
             essid: e.uplink.essid.clone(),
+            port_name: e.uplink.port_name.clone(),
             ..Default::default()
         };
         let ips: BTreeSet<String> = e
@@ -333,8 +343,8 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
         }
         c.prepare_cached(
             "INSERT INTO unifi_topology(generation, site_id, event_key, at_ms, at, mac, kind, source, device, name,
-                network_id, wired, switch_mac, port, ap_mac, essid, clock_ahead, received_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                network_id, wired, switch_mac, port, ap_mac, essid, clock_ahead, received_at, port_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )?
         .execute(params![
             t.generation,
@@ -355,6 +365,7 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
             e.uplink.essid,
             e.clock_ahead,
             received,
+            e.uplink.port_name,
         ])?;
         let id = c.last_insert_rowid();
         for ip in &ips {
@@ -493,6 +504,8 @@ pub struct Hop {
     pub name: Option<String>,
     /// The port on this device the one below is attached to; null for an access point.
     pub port: Option<u16>,
+    /// That port's label at the time, when a read gave one.
+    pub port_name: Option<String>,
 }
 
 /// A record's device and where it was at the record's time (module docs).
@@ -529,12 +542,19 @@ pub struct DeviceContext {
     pub wired: Option<bool>,
     pub switch_mac: Option<String>,
     pub port: Option<u16>,
+    /// The switch port's label at the time, when a read gave one.
+    pub port_name: Option<String>,
     pub ap_mac: Option<String>,
     pub essid: Option<String>,
     /// From when the location holds (the row it rests on).
     pub located_at: Option<String>,
     /// Uplinks above it, nearest first.
     pub parents: Vec<Hop>,
+    /// The client group ids (a UniFi device's tag ids) the latest complete read at or before the
+    /// record's time listed it in, mapped or not, sorted; empty when in none or not known.
+    pub membership: Vec<String>,
+    /// The time of that read; null when no read at or before the record's time listed the device.
+    pub membership_at: Option<String>,
     /// Others on its wired port then, at most `unifi::MAX_NEIGHBOURS`.
     pub neighbours: Vec<Neighbour>,
     /// Why the time isn't covered: `truncated`, `unsupported`, `backfill_bound` (the edge's
@@ -729,6 +749,10 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         ctx.flags = flags.into_iter().map(str::to_owned).collect();
         return Ok(ctx);
     };
+    if let Some((objects, at_ms)) = membership_at(c, sc, &mac, f.at_ms)? {
+        ctx.membership = split_list(Some(objects));
+        ctx.membership_at = Some(ts_ms(at_ms));
+    }
     let now_row = state_at(c, sc, &mac, f.at_ms)?;
     // Disagreeing events too close to the record to order against it.
     let close: Vec<Row> = c
@@ -776,6 +800,7 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
     ctx.wired = at.wired;
     ctx.switch_mac = at.switch_mac.clone();
     ctx.port = at.port;
+    ctx.port_name = port_label(c, sc, &at, f.at_ms)?;
     ctx.ap_mac = at.ap_mac.clone();
     ctx.essid = at.essid.clone();
     ctx.located_at = Some(ts_ms(at.at_ms));
@@ -815,31 +840,132 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
     }
     // Uplinks.
     let mut seen = BTreeSet::from([mac.clone()]);
-    let mut up = at
-        .switch_mac
-        .clone()
-        .map(|m| (m, at.port))
-        .or_else(|| at.ap_mac.clone().map(|m| (m, None)));
-    while let Some((m, port)) = up.take() {
-        if ctx.parents.len() >= MAX_PARENTS || !seen.insert(m.clone()) {
+    // The hop above a row: its switch and port (with the port's label), or its access point.
+    let hop_of = |c: &Connection, r: &Row| -> rusqlite::Result<Option<Hop>> {
+        Ok(match (&r.switch_mac, &r.ap_mac) {
+            (Some(m), _) => Some(Hop {
+                mac: m.clone(),
+                name: None,
+                port: r.port,
+                port_name: port_label(c, sc, r, f.at_ms)?,
+            }),
+            (None, Some(m)) => Some(Hop {
+                mac: m.clone(),
+                ..Default::default()
+            }),
+            (None, None) => None,
+        })
+    };
+    let mut up = hop_of(c, &at)?;
+    while let Some(mut hop) = up.take() {
+        if ctx.parents.len() >= MAX_PARENTS || !seen.insert(hop.mac.clone()) {
             break;
         }
-        let s = state_at(c, sc, &m, f.at_ms)?;
-        ctx.parents.push(Hop {
-            mac: m,
-            name: s.as_ref().and_then(|s| s.name.clone()),
-            port,
-        });
-        up = s.filter(Row::connected).and_then(|s| {
-            s.switch_mac
-                .clone()
-                .map(|m| (m, s.port))
-                .or_else(|| s.ap_mac.clone().map(|m| (m, None)))
-        });
+        let s = state_at(c, sc, &hop.mac, f.at_ms)?;
+        hop.name = s.as_ref().and_then(|s| s.name.clone());
+        ctx.parents.push(hop);
+        up = match s.filter(Row::connected) {
+            Some(s) => hop_of(c, &s)?,
+            None => None,
+        };
     }
     ctx.flags = flags.into_iter().map(str::to_owned).collect();
     ctx.confidence = confidence(ctx.identity, ctx.location);
     Ok(ctx)
+}
+
+/// The label of `r`'s switch port at `at_ms`: its own, else the one the latest snapshot at or
+/// before then gave that port.
+fn port_label(c: &Connection, s: Scope<'_>, r: &Row, at_ms: i64) -> rusqlite::Result<Option<String>> {
+    if r.port_name.is_some() {
+        return Ok(r.port_name.clone());
+    }
+    let (Some(sw), Some(port)) = (&r.switch_mac, r.port) else {
+        return Ok(None);
+    };
+    c.prepare_cached(
+        "SELECT port_name FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND switch_mac = ?3
+           AND port = ?4 AND at_ms <= ?5 AND port_name IS NOT NULL ORDER BY at_ms DESC, id DESC LIMIT 1",
+    )?
+    .query_row(params![s.generation, s.site, sw, port, at_ms], |r| r.get(0))
+    .optional()
+}
+
+/// `mac`'s memberships as the latest complete read at or before `at_ms` listed them, with that
+/// read's time.
+fn membership_at(
+    c: &Connection,
+    s: Scope<'_>,
+    mac: &str,
+    at_ms: i64,
+) -> rusqlite::Result<Option<(String, i64)>> {
+    c.prepare_cached(
+        "SELECT objects, at_ms FROM unifi_membership WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
+           AND at_ms <= ?4 ORDER BY at_ms DESC, id DESC LIMIT 1",
+    )?
+    .query_row(params![s.generation, s.site, mac, at_ms], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
+    .optional()
+}
+
+/// Records the memberships a complete read of `site` found (module docs): for each client its
+/// client groups, for each UniFi device its tags, a row when they differ from its last row under
+/// the generation, and an empty one for a MAC the read no longer lists. `at_ms`: the read's time.
+pub fn store_membership(
+    c: &Connection,
+    generation: &str,
+    site: &picket_api::unifi::SiteInventory,
+    read_id: &str,
+    at_ms: i64,
+) -> rusqlite::Result<usize> {
+    use std::collections::BTreeMap;
+    let mut now: BTreeMap<String, String> = BTreeMap::new();
+    for cl in &site.clients {
+        let mut g: Vec<&str> = cl.groups.iter().map(String::as_str).collect();
+        g.sort_unstable();
+        g.dedup();
+        now.insert(cl.mac.clone(), g.join(" "));
+    }
+    let mut tags: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for t in &site.tags {
+        for m in &t.members {
+            tags.entry(m.as_str()).or_default().push(t.id.as_str());
+        }
+    }
+    for d in &site.devices {
+        let mut t = tags.remove(d.mac.as_str()).unwrap_or_default();
+        t.sort_unstable();
+        t.dedup();
+        now.insert(d.mac.clone(), t.join(" "));
+    }
+    let last: BTreeMap<String, String> = c
+        .prepare_cached(
+            "SELECT mac, objects FROM (SELECT mac, objects, row_number() OVER (PARTITION BY mac
+                 ORDER BY at_ms DESC, id DESC) AS n FROM unifi_membership WHERE generation = ?1 AND site_id = ?2)
+             WHERE n = 1",
+        )?
+        .query_map(params![generation, site.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut changed: Vec<(&str, &str)> = now
+        .iter()
+        .filter(|(m, o)| last.get(*m) != Some(*o))
+        .map(|(m, o)| (m.as_str(), o.as_str()))
+        .collect();
+    changed.extend(
+        last.iter()
+            .filter(|(m, o)| !o.is_empty() && !now.contains_key(*m))
+            .map(|(m, _)| (m.as_str(), "")),
+    );
+    let at = ts_ms(at_ms);
+    for (mac, objects) in &changed {
+        c.prepare_cached(
+            "INSERT INTO unifi_membership(generation, site_id, mac, at_ms, at, read_id, objects)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![generation, site.id, mac, at_ms, at, read_id, objects])?;
+    }
+    Ok(changed.len())
 }
 
 fn confidence(identity: Identity, location: Location) -> Confidence {
@@ -891,9 +1017,9 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         "INSERT OR REPLACE INTO alert_device_context(alert_id, edge_id, site_id, at, at_ms, record_id, source_addr,
             mac, device_key, network_id, assignment_id, profile_id, selected, refusal, ctags, identity, location,
             name, device, wired, switch_mac, port, ap_mac, essid, located_at_ms, gap_reason, flags,
-            enrich_until_ms, resolved_at, generation)
+            enrich_until_ms, resolved_at, generation, port_name, membership, membership_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
+            ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
     )?
     .execute(params![
         alert_id,
@@ -926,6 +1052,9 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         enrich,
         ctx.resolved_at,
         ctx.generation,
+        ctx.port_name,
+        join_list(&ctx.membership),
+        ctx.membership_at.as_deref().and_then(crate::util::parse_ts).map(|t| t.as_millisecond()),
     ])?;
     c.prepare_cached("DELETE FROM alert_device_neighbours WHERE alert_id = ?1")?
         .execute([alert_id])?;
@@ -937,14 +1066,16 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
     }
     for (i, h) in ctx.parents.iter().enumerate() {
         c.prepare_cached(
-            "INSERT INTO alert_device_parents(alert_id, depth, mac, name, port) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO alert_device_parents(alert_id, depth, mac, name, port, port_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?
         .execute(params![
             alert_id,
             i64::try_from(i).unwrap_or(i64::MAX) + 1,
             h.mac,
             h.name,
-            h.port
+            h.port,
+            h.port_name
         ])?;
     }
     Ok(())
@@ -973,7 +1104,8 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
         .prepare_cached(
             "SELECT edge_id, site_id, at, record_id, source_addr, mac, device_key, network_id, assignment_id,
                 profile_id, selected, refusal, ctags, identity, location, name, device, wired, switch_mac, port,
-                ap_mac, essid, located_at_ms, gap_reason, flags, resolved_at, generation
+                ap_mac, essid, located_at_ms, gap_reason, flags, resolved_at, generation, port_name, membership,
+                membership_at_ms
              FROM alert_device_context WHERE alert_id = ?1",
         )?
         .query_row([alert_id], |r| {
@@ -1016,6 +1148,9 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
                 flags: split_list(r.get(24)?),
                 resolved_at: r.get(25)?,
                 generation: r.get(26)?,
+                port_name: r.get(27)?,
+                membership: split_list(r.get(28)?),
+                membership_at: r.get::<_, Option<i64>>(29)?.map(ts_ms),
                 ..Default::default()
             })
         })
@@ -1035,13 +1170,14 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
         .collect::<rusqlite::Result<_>>()?;
     ctx.parents = c
         .prepare_cached(
-            "SELECT mac, name, port FROM alert_device_parents WHERE alert_id = ?1 ORDER BY depth",
+            "SELECT mac, name, port, port_name FROM alert_device_parents WHERE alert_id = ?1 ORDER BY depth",
         )?
         .query_map([alert_id], |r| {
             Ok(Hop {
                 mac: r.get(0)?,
                 name: r.get(1)?,
                 port: r.get::<_, Option<i64>>(2)?.and_then(|p| u16::try_from(p).ok()),
+                port_name: r.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;

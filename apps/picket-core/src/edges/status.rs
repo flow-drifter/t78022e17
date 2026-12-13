@@ -926,6 +926,14 @@ pub async fn on_heartbeat(
     let now_s = crate::util::ts(&now);
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
     clamp_conditions(&mut hb.conditions, now);
+    if hb
+        .conditions
+        .iter()
+        .any(|c| c.kind == crate::unifi::CONFLICT_CONDITION)
+    {
+        let had = state.edges.hub.live(&edge.id).conditions;
+        crate::unifi::conflict_refresh(state, &had, &hb.conditions).await;
+    }
     // The interface report, when this heartbeat carries one, is merged into its own field: the
     // heartbeat replaces the last one whole, and most say nothing about interfaces.
     let interfaces = take_interfaces(&mut hb.interfaces, now);
