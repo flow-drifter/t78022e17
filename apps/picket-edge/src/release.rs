@@ -29,7 +29,7 @@ const AUTO_MAX: Duration = Duration::from_secs(6 * 3600);
 /// First and largest delay before an offer whose download or check failed is tried again.
 const FAIL_FIRST: Duration = Duration::from_secs(60);
 const FAIL_MAX: Duration = Duration::from_secs(3600);
-/// Most refused offers remembered (README §2 Bounded).
+/// Maximum number of refused offers remembered by the running service.
 const MAX_REFUSED: usize = 64;
 
 /// An offer: (version, blake3).
@@ -37,7 +37,7 @@ type Key = (String, String);
 
 #[derive(Default)]
 struct HandoffState {
-    /// Offers that failed their signature check: not tried again.
+    /// Offers that failed manifest verification. Only a local install may retry them.
     refused: HashSet<Key>,
     /// Auto-update backoff after a handoff, per offer.
     auto: HashMap<Key, (Instant, Duration)>,
@@ -65,7 +65,7 @@ impl HandoffState {
                 }
             }
             Err(JobError::Refused(_)) => {
-                if self.refused.len() >= MAX_REFUSED {
+                if self.refused.len() >= MAX_REFUSED && !self.refused.contains(key) {
                     self.refused.clear();
                 }
                 self.refused.insert(key.clone());
@@ -134,7 +134,7 @@ impl Drop for Reservation {
 
 /// Why a download failed.
 enum JobError {
-    /// Never handed over; not tried again until core offers another release.
+    /// Failed manifest verification before handoff. Suppress unattended retries.
     Refused(anyhow::Error),
     /// May pass later: tried again after the backoff.
     Retry(anyhow::Error),
@@ -179,7 +179,7 @@ impl Job {
         }
     }
 
-    async fn run(&self) -> std::result::Result<bool, JobError> {
+    async fn run(&self, handoff: &Mutex<HandoffState>) -> std::result::Result<bool, JobError> {
         let before = self.edge.state.get();
         let (version, id) = &self.key;
         let bytes = self.metadata("manifest.json", MAX_MANIFEST).await?;
@@ -189,6 +189,8 @@ impl Job {
         let sig = self.metadata("manifest.json.minisig", MAX_SIGNATURE).await?;
         let manifest = Manifest::verify(&bytes[..], &sig[..], &self.release_keys, version, self.arch)
             .map_err(|e| JobError::Refused(e.into()))?;
+        // A corrected signature clears the refusal even if staging fails before the receipt.
+        lock_state(handoff).refused.remove(&self.key);
         let pending = Pending {
             transfer_id: rand::random(),
             version: version.clone(),
@@ -313,10 +315,9 @@ impl ReleaseHandoff {
         lock_state(&self.st)
     }
 
-    /// What to do about `offer` now; [`Next::Go`] holds the download slot, reserved in the same
-    /// lock acquisition that found it free (edge.md §14: one download at a time). `explicit`
-    /// (`picket-edge update --install`) skips the failure backoff, which only paces the
-    /// automatic retries.
+    /// Reserve the download slot under the lock that found it free. A local
+    /// `picket-edge update --install` can retry immediately because core can
+    /// replace a detached signature without changing the manifest digest.
     fn next(
         &self,
         edge: &Arc<Edge>,
@@ -338,7 +339,7 @@ impl ReleaseHandoff {
         if g.busy.is_some() {
             return Ok(Next::Later("a download is in progress"));
         }
-        if g.refused.contains(&key) {
+        if !explicit && g.refused.contains(&key) {
             return Ok(Next::Later("the offered release failed its signature check"));
         }
         if !explicit && g.failed.get(&key).is_some_and(|(at, _)| Instant::now() < *at) {
@@ -402,7 +403,7 @@ impl ReleaseHandoff {
     ) -> tokio::task::JoinHandle<std::result::Result<bool, JobError>> {
         let wake = self.wake.clone();
         tokio::spawn(async move {
-            let r = job.run().await;
+            let r = job.run(&slot.st).await;
             if let Err(JobError::Refused(e) | JobError::Retry(e)) = &r {
                 tracing::warn!("{}: {}", job.what, crate::diag::cap_chain(e));
             }
@@ -414,12 +415,10 @@ impl ReleaseHandoff {
         })
     }
 
-    /// Downloads, verifies and hands a release to the updater (`picket-edge update
-    /// --install`), waiting for at most three quarters of the admin command's budget:
-    /// [`HandOff::Done`] after durable acknowledgement; [`HandOff::Downloading`] when the download
-    /// goes on past that (it still hands the release over when it ends); [`HandOff::Later`] when
-    /// another handoff is pending, there is no core session, the offer was refused or a download
-    /// is in progress.
+    /// A local install waits up to three quarters of the admin command's budget
+    /// for durable acknowledgement. A longer transfer continues in the background
+    /// and returns [`HandOff::Downloading`]. If the transfer cannot start, the
+    /// command returns [`HandOff::Later`] with the reason.
     pub async fn hand_off_release(&self, edge: &Arc<Edge>, offer: &ReleaseOffer) -> Result<HandOff> {
         let (job, slot) = match self.next(edge, None, offer, true)? {
             Next::Later(why) => return Ok(HandOff::Later(why)),
@@ -599,6 +598,18 @@ mod tests {
 
     fn key() -> Key {
         ("9.9.9".to_owned(), "b".repeat(64))
+    }
+
+    #[test]
+    fn repeating_a_refusal_keeps_other_offers_blocked() {
+        let mut state = HandoffState::default();
+        let refused = Err(JobError::Refused(anyhow!("invalid signature")));
+        for i in 0..MAX_REFUSED {
+            state.record(&("9.9.9".into(), format!("{i:064x}")), false, &refused);
+        }
+        let before = state.refused.clone();
+        state.record(&("9.9.9".into(), format!("{:064x}", 0)), false, &refused);
+        assert_eq!(state.refused, before);
     }
 
     fn reserve(st: &Arc<Mutex<HandoffState>>, key: &Key) -> Reservation {

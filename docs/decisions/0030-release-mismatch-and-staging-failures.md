@@ -107,10 +107,18 @@ reports the outcome and remembers the completed ID in its bounded history.
 Only a matching offer from core can make that ID current, without installing
 the same release again.
 
-- A wrong manifest signature, architecture, version or signed format fails at
-  `verify`. The edge blocks that release until the offer changes. A mismatch
-  between the downloaded document and the offered digest is retried by the edge
-  before asking the updater to authenticate anything.
+- Before handoff the edge checks the manifest digest and retries a mismatch
+  with backoff. If the signature, architecture, version or signed format fails
+  verification, the running service remembers the refusal by version and digest.
+  It suppresses both automatic updates and core's `install_now` for that offer.
+  Core can replace the detached signature without changing the digest. A local
+  `picket-edge update --install` fetches both files again and repeats every
+  check. It still requires updates to be enabled and a newer release. Once
+  the manifest verifies, the edge clears that offer's refusal. A later
+  transfer or staging failure follows the normal retry backoff.
+- The privileged updater independently verifies the manifest. A failure at
+  `verify` blocks that version even for a local install until core offers
+  a different version.
 - A timeout, short transfer, corrupt payload, full disk or local I/O error during
   staging fails at `stage`. The same applies if the serving policy cannot yet
   restart from disk or the updater cannot capture the installed units and
