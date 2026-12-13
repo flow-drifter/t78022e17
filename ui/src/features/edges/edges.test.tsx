@@ -16,7 +16,7 @@ import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
 import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, diagLogWords, eventWords, overlayDefault, verdictTotal } from "./facts";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "./search";
-import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallLists, withoutUnchangedUnifi } from "./settings";
+import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallInterfaces, withoutUnchangedUnifi } from "./settings";
 import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
 
 const T = { timeout: 8000 };
@@ -138,9 +138,8 @@ describe("an edge's settings, checked before saving", () => {
       overlay_budget_mib: "",
       verdict_budget_mib: "16",
       "firewall.interfaces": [],
-      "firewall.always_reachable": [],
-      "firewall.exempt_sources": [],
       "firewall.ack_wait_ms": "20",
+      "unifi.site": null,
       redirect: false,
       "unifi.redirect.interfaces": [],
       redirect_ipv6: true,
@@ -169,8 +168,6 @@ describe("an edge's settings, checked before saving", () => {
     expect(bad["logging.batch_max"]).toBe("A whole number from 1 to 1,000 records.");
     expect(Object.keys(bad).sort()).toEqual(["bundle_budget_mib", "cache.size_mib", "firewall.ack_wait_ms", "key", "limits.client_qps", "logging.batch_max", "name", "overlay_budget_mib"]);
     expect(validateEdge(values({ "firewall.interfaces": [{ name: "br0", mode: "enforce" }, { name: "br0", mode: "off" }] }), EDGE_ID, [])["firewall.interfaces"]).toBe("An interface is listed twice.");
-    // The firewall's lists name networks: what they hold is checked on the network (core refuses a name of nothing).
-    expect(validateEdge(values({ "firewall.always_reachable": [{ network: "private" }] }), EDGE_ID, [])).toEqual({});
   });
 
   it("the port-53 redirect check needs a firewall network and a plain-DNS listener that accepts its networks", () => {
@@ -503,7 +500,7 @@ describe("an edge's page", () => {
     // The edge's own settings cover br0, and two networks it does not report (br40, br41).
     const edge = {
       ...EDGE,
-      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br0", mode: "enforce" }, { name: "br40", mode: "monitor" }] },
+      firewall: { ack_wait_ms: 20, interfaces: [{ name: "br0", mode: "enforce" }, { name: "br40", mode: "monitor" }] },
       unifi: { redirect: { interfaces: ["br0", "br41"], ipv6: true } },
     };
     const bound = { ...LISTENER, id: "by-ip", name: "Bound DNS", bind: "[2001:0db8::2]:53", interfaces: [] };
@@ -544,7 +541,7 @@ describe("an edge's page", () => {
     };
     const edge = {
       ...EDGE,
-      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br0", mode: "off" }, { name: "br40", mode: "monitor" }] },
+      firewall: { ack_wait_ms: 20, interfaces: [{ name: "br0", mode: "off" }, { name: "br40", mode: "monitor" }] },
       unifi: { redirect: null },
     };
     let resolveListeners!: (v: unknown) => void;
@@ -588,7 +585,7 @@ describe("an edge's page", () => {
   });
 
   it("does not call a settings network missing when the report is stale or cut short (#7)", async () => {
-    const edge = { ...EDGE, firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br40", mode: "monitor" }] }, unifi: { redirect: null } };
+    const edge = { ...EDGE, firewall: { ack_wait_ms: 20, interfaces: [{ name: "br40", mode: "monitor" }] }, unifi: { redirect: null } };
     const cut = { ...INTERFACES_OK, truncated: true };
     networkCore({ edges: [edge], statuses: { [EDGE_ID]: edgeStatus({ interfaces: cut }) } });
     const view = renderApp(`/edges/${EDGE_ID}`);
@@ -698,7 +695,7 @@ describe("an edge's page", () => {
     const user = userEvent.setup();
     const edge = {
       ...EDGE,
-      firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [{ name: "br40", mode: "monitor" }] },
+      firewall: { ack_wait_ms: 20, interfaces: [{ name: "br40", mode: "monitor" }] },
       unifi: { redirect: null },
     };
     let resolveStatus!: (v: unknown) => void;
@@ -723,7 +720,7 @@ describe("an edge's page", () => {
     // Typing an uncommitted draft while status is still loading keeps the input mounted and text intact once status lands.
     let resolveSecond!: (v: unknown) => void;
     networkCore(
-      { edges: [{ ...EDGE, firewall: { ack_wait_ms: 20, always_reachable: [], exempt_sources: [], interfaces: [] }, unifi: { redirect: null } }] },
+      { edges: [{ ...EDGE, firewall: { ack_wait_ms: 20, interfaces: [] }, unifi: { redirect: null } }] },
       [{ method: "GET", path: `/edges/${EDGE_ID}/status`, body: () => new Promise((r) => (resolveSecond = r)) }],
     );
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
@@ -1164,7 +1161,7 @@ describe("an edge's settings", () => {
       key: EDGE.key,
       platform: "unifi",
       bundle_budget_mib: 512,
-      firewall: { interfaces: [{ name: "br0", mode: "monitor" }], always_reachable: [], exempt_sources: [] },
+      firewall: { interfaces: [{ name: "br0", mode: "monitor" }] },
       unifi: { redirect: null },
       logging: { query_waterfall: true },
     });
@@ -1324,9 +1321,9 @@ describe("an edge's settings", () => {
     expect(mergeIntents(fw, redirected, dropped, EDGE_LAYERS)).toEqual(redirected);
     // Firewall lists a stored intent leaves out are the empty lists a save sends: a rename
     // elsewhere does not make a firewall change here an overlap.
-    const sent = { name: "e", platform: "unifi", firewall: { interfaces: [], always_reachable: [], exempt_sources: [] } };
+    const sent = { name: "e", platform: "unifi", firewall: { interfaces: [] } };
     const acked = { ...sent, firewall: { ...sent.firewall, ack_wait_ms: 500 } };
-    const renamed = withFirewallLists({ name: "f", platform: "unifi" });
+    const renamed = withFirewallInterfaces({ name: "f", platform: "unifi" });
     expect(overlapsOf(sent, acked, renamed, EDGE_LAYERS)).toEqual([]);
     expect(mergeIntents(sent, acked, renamed, EDGE_LAYERS)).toEqual({ ...acked, name: "f" });
     // An edge stored without `unifi`: the form's `redirect: null` is not a change elsewhere.

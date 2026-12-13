@@ -2,7 +2,7 @@
 // uses it, the built-in ones marked. A network is opened on its own page.
 import { Link } from "@tanstack/react-router";
 import { PlusIcon } from "lucide-react";
-import { useEdges, useEntities, useSettings } from "@/api/queries";
+import { useEntities } from "@/api/queries";
 import type { NetworkDef } from "@/api/types";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import type { Consumer } from "@/components/patterns/impact";
@@ -61,16 +61,14 @@ function networkColumns(usersOf: (n: NetworkDef) => ReturnType<typeof networkUse
 export function NetworksPage() {
   const networks = useEntities("networks");
   const profiles = useEntities("profiles");
-  const edges = useEdges();
-  const settings = useSettings();
   // Never "Not used" while a part of what could use it is unread.
-  const usersOf = (n: NetworkDef) => (profiles.data && edges.data && settings.data ? networkUsers(n.id, profiles.data, edges.data, settings.data.settings) : null);
+  const usersOf = (n: NetworkDef) => (profiles.data ? networkUsers(n.id, profiles.data) : null);
   const columns = networkColumns(usersOf);
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Networks"
-        description="Named sets of address ranges and MAC addresses. Profiles' admitted sources, edges' firewalls and Settings' allow lists refer to them by name, so a change here reaches all of them."
+        title="Network Lists"
+        description="Named sets of address ranges and MAC addresses. Used for standalone profile admission."
         actions={
           <Button asChild>
             <Link to="/new/network">

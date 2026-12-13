@@ -18,18 +18,22 @@ afterEach(() => clearFollows());
 
 describe("the profiles collection", () => {
   it("lists each profile with who gets it, what it blocks with and what is on trial", async () => {
-    core();
+    core(undefined, [{ path: "/unifi/profile-usage", body: [
+      { profile: "kids", bindings: [
+        { edge: "north", site: "campus", kind: "network", object: "n1", name: "Classroom" },
+        { edge: "south", site: "annex", kind: "client_group", object: "g2", name: "Tablets" },
+      ] },
+    ] }]);
     renderApp("/profiles");
     const table = await screen.findByRole("table", { name: "Profiles" }, T);
     const kids = within(table).getByRole("link", { name: "Kids" }).closest("tr")!;
-    await waitFor(() => expect(kids).toHaveTextContent(/1 client entry: \d+ seen device/), T);
+    await waitFor(() => expect(kids).toHaveTextContent("north · Classroom, south · Tablets"), T);
     expect(within(kids).getByRole("link", { name: "block-common" })).toHaveAttribute("href", "/bundles/block-common");
     // A trial observes: its link leads to what it would have blocked.
     expect(within(kids).getByRole("link", { name: "block-new" })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
     expect(kids).toHaveTextContent("Observing");
     const def = within(table).getByRole("link", { name: "Default" }).closest("tr")!;
-    expect(def).toHaveTextContent("Default profile");
-    expect(def).toHaveTextContent(/The default profile: \d+ seen device/);
+    expect(def).toHaveTextContent("Unassigned");
     expect(screen.getByRole("link", { name: "New profile" })).toHaveAttribute("href", "/new/profile");
     expect(within(kids).getByRole("link", { name: "Duplicate Kids" })).toHaveAttribute("href", "/new/profile?from=kids");
   });

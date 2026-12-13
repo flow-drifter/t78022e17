@@ -1,12 +1,12 @@
 // Networks (decision record 0220, "Networks"): named sets of address ranges and MAC addresses that
-// a profile's admitted sources, an edge's firewall lists and Settings' allow lists refer to. The
+// a standalone profile can admit. The
 // built-in ones (`everyone`, `private`, `this-machine`) come from core with `system: true`.
 // Consumers store references only; core expands them where they apply.
 import type { Consumer } from "@/components/patterns/impact";
 import { isAddressOrRange, normalizeMac } from "@/components/patterns/inputs";
-import type { ClientDef, EdgeView, NetworkDef, NetworkRef, ProfileDef, Settings, SourceRef } from "@/api/types";
+import type { ClientDef, NetworkDef, NetworkRef, ProfileDef, SourceRef } from "@/api/types";
 
-/** Every address: the default of a profile's admitted sources and of two allow lists. */
+/** Every address: the default of a profile's admitted sources. */
 export const EVERYONE = "everyone";
 /** The most entries one network holds (core's `networks::MAX_ENTRIES`). */
 export const MAX_ENTRIES = 256;
@@ -85,39 +85,11 @@ export function networksWithMacs(refs: readonly NetworkRef[], networks: readonly
   return refs.map((r) => networks.find((n) => n.id === r.network)).filter((n): n is NetworkDef => !!n && n.entries.some((e) => entryKind(e) === "mac"));
 }
 
-/** The settings that name networks, with how they read. */
-export const SETTING_LISTS = [
-  { key: "web.allow_networks", label: "Who may open this page" },
-  { key: "lists.allow_networks", label: "Who may download lists" },
-  { key: "metrics.allow_networks", label: "Who may read the metrics export" },
-] as const;
-
-const settingList = (s: Settings | undefined, key: string): NetworkRef[] => {
-  const [section, field] = key.split(".") as [keyof Settings, string];
-  const v = (s?.[section] as Record<string, unknown> | undefined)?.[field];
-  return Array.isArray(v) ? (v as NetworkRef[]) : [];
-};
-
-/**
- * What names a network (core's `refs`: roles `admits`, `always_reachable`, `firewall_exempt`,
- * `allow_list`): profiles that admit it, edges whose firewall names it, and the settings' allow
- * lists. Core refuses to delete a network any of these names.
- */
-export function networkUsers(id: string, profiles: readonly ProfileDef[], edges: readonly Pick<EdgeView, "id" | "name" | "firewall">[], settings: Settings | undefined): Consumer[] {
+/** The standalone profile admissions referencing this address set. */
+export function networkUsers(id: string, profiles: readonly ProfileDef[]): Consumer[] {
   const out: Consumer[] = [];
   for (const p of profiles) {
     if ((p.admitted_sources ?? []).some((r) => networkOf(r) === id)) out.push({ kind: "Profile", label: p.name || p.id || "", to: "/profiles/$profileId", params: { profileId: p.id ?? "" }, effect: "admits it" });
-  }
-  for (const e of edges) {
-    const fw = e.firewall;
-    const reach = (fw?.always_reachable ?? []).some((r) => r.network === id);
-    const exempt = (fw?.exempt_sources ?? []).some((r) => r.network === id);
-    if (!reach && !exempt) continue;
-    const effect = [reach && "its firewall always lets devices reach it", exempt && "its firewall does not check its devices"].filter(Boolean).join("; ");
-    out.push({ kind: "Edge", label: e.name || e.id || "", to: "/edges/$edgeId", params: { edgeId: e.id ?? "" }, search: { tab: "settings" }, effect });
-  }
-  for (const l of SETTING_LISTS) {
-    if (settingList(settings, l.key).some((r) => r.network === id)) out.push({ kind: "Setting", label: l.label, to: "/settings", search: { tab: "web" }, effect: "allows it" });
   }
   return out;
 }

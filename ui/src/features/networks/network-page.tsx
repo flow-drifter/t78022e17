@@ -15,7 +15,7 @@ import { QueryView } from "@/components/patterns/states";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useDeleteEntity, useEdges, useEntities, useEntity, useSaveEntity, useSettings } from "@/api/queries";
+import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/queries";
 import type { NetworkDef } from "@/api/types";
 import { consumersFrom } from "@/features/network/references";
 import { IdField, idProblem, useNameAndId } from "@/features/network/id-field";
@@ -46,15 +46,14 @@ function validate(v: NetworkValues, isNew: boolean, builtIn: (id: string) => boo
   return out;
 }
 
-/** What the users of a saved network get from a change: profiles and edges once the edges apply it, the web port at once. */
+/** What the users of a saved network get from a change: each standalone edge applies the change separately. */
 function Impact({ saved }: { saved: NetworkDef | undefined }) {
-  if (!saved) return <ImpactNote title="What uses this network" lines={["A new network changes nothing until a profile, an edge's firewall or a setting names it."]} />;
+  if (!saved) return <ImpactNote title="What uses this network" lines={["A new network changes nothing until a profile names it."]} />;
   return (
     <ImpactNote
       title="What a change reaches"
       lines={[
-        "Profiles and edges that name it get the change once each edge applies its new configuration; an offline edge follows when it reconnects.",
-        "Settings' allow lists that name it apply the change at once, to every request after the save.",
+        "Each standalone edge applies the change with its next configuration update. An offline edge follows when it reconnects.",
       ]}
     />
   );
@@ -77,8 +76,6 @@ function FormActions({ saved, del, onCancel }: { saved?: NetworkDef; del: React.
 export function NetworkForm({ saved, onSaved, onDeleted, onCancel, saveLabel }: { saved?: NetworkDef; onSaved: (n: NetworkDef) => void; onDeleted?: () => void; onCancel?: () => void; saveLabel?: string }) {
   const networks = useEntities("networks");
   const profiles = useEntities("profiles");
-  const edges = useEdges();
-  const settings = useSettings();
   const save = useSaveEntity("networks");
   const remove = useDeleteEntity("networks");
   const guard = usePageDraftGuard();
@@ -100,7 +97,7 @@ export function NetworkForm({ saved, onSaved, onDeleted, onCancel, saveLabel }: 
   const del = useDelete({
     what: "network",
     name: saved?.name || saved?.id || "",
-    consumers: consumersFrom([profiles, edges, settings], () => networkUsers(saved?.id ?? "", profiles.data ?? [], edges.data ?? [], settings.data?.settings)),
+    consumers: consumersFrom([profiles], () => networkUsers(saved?.id ?? "", profiles.data ?? [])),
     effect: "Nothing names it, so no device, edge or setting changes.",
     none: "Nothing uses it.",
     run: () => remove.mutateAsync(saved?.id ?? ""),
@@ -120,7 +117,7 @@ export function NetworkForm({ saved, onSaved, onDeleted, onCancel, saveLabel }: 
           <Field
             label="Addresses"
             required
-            help={`Address ranges (CIDR), single addresses and MAC addresses, up to ${MAX_ENTRIES}. A MAC address matches only on an edge that sees the device on its own network, and only where devices are matched by MAC (a profile's admitted sources); the firewall and Settings use the addresses.`}
+            help={`Address ranges (CIDR), single addresses and MAC addresses, up to ${MAX_ENTRIES}. A MAC address matches only on an edge that sees the device on its own network, and only where devices are matched by MAC (a profile's admitted sources).`}
             {...form.field("entries")}
           >
             {(control) => <AddressListInput {...control} macs value={v.entries} onChange={(x) => form.set("entries", x)} />}
@@ -133,13 +130,13 @@ export function NetworkForm({ saved, onSaved, onDeleted, onCancel, saveLabel }: 
   );
 }
 
-const CRUMB = { label: "Networks", to: "/networks" } as const;
+const CRUMB = { label: "Network Lists", to: "/network-lists" } as const;
 
 export function NewNetworkPage() {
   const navigate = useNavigate();
   return (
     <div className="space-y-4">
-      <PageHeader title="New network" crumbs={[CRUMB, { label: "New network" }]} description="A named set of address ranges and MAC addresses. Profiles, edges and Settings refer to it by name, so a change here reaches all of them." />
+      <PageHeader title="New network" crumbs={[CRUMB, { label: "New network" }]} description="A named set of address ranges and MAC addresses. Standalone profiles can refer to it by name." />
       <NetworkForm onSaved={(n) => void navigate({ to: "/networks/$networkId", params: { networkId: n.id } })} />
     </div>
   );
@@ -165,8 +162,6 @@ export function NetworkPage() {
   const navigate = useNavigate();
   const network = useEntity("networks", networkId);
   const profiles = useEntities("profiles");
-  const edges = useEdges();
-  const settings = useSettings();
   const n = network.data;
   return (
     <div className="space-y-4">
@@ -188,17 +183,17 @@ export function NetworkPage() {
             </PairBadges>
           )
         }
-        description="A named set of address ranges and MAC addresses that profiles, edges and Settings refer to."
+        description="A named set of address ranges and MAC addresses for standalone profile admission."
       />
-      <Panel title="What uses it" description="Profiles that admit it, edges whose firewall names it, and Settings' allow lists.">
-        <UsedBy label="What uses it" consumers={consumersFrom([profiles, edges, settings], () => networkUsers(networkId, profiles.data ?? [], edges.data ?? [], settings.data?.settings))} none="Nothing uses it, so it changes nothing yet." />
+      <Panel title="What uses it" description="Standalone profiles that admit it.">
+        <UsedBy label="What uses it" consumers={consumersFrom([profiles], () => networkUsers(networkId, profiles.data ?? []))} none="Nothing uses it, so it changes nothing yet." />
       </Panel>
       <QueryView query={network} what="The network" rows={4}>
-        {(saved) => (saved.system ? <BuiltIn network={saved} /> : <NetworkForm key={saved.id} saved={saved} onSaved={() => undefined} onDeleted={() => void navigate({ to: "/networks" })} />)}
+        {(saved) => (saved.system ? <BuiltIn network={saved} /> : <NetworkForm key={saved.id} saved={saved} onSaved={() => undefined} onDeleted={() => void navigate({ to: "/network-lists" })} />)}
       </QueryView>
       <Explain>
         All networks are listed on{" "}
-        <Link to="/networks" className="underline underline-offset-2">
+        <Link to="/network-lists" className="underline underline-offset-2">
           Networks
         </Link>
         .

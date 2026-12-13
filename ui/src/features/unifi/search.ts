@@ -1,0 +1,6 @@
+import { searchText } from "@/lib/time-range";
+
+export function parseInventorySearch(s: Record<string, unknown>): { edge?: string; record?: string } {
+  const edge = searchText(s.edge, 128);
+  return { edge: edge === "all" ? undefined : edge, record: searchText(s.record, 512) };
+}
