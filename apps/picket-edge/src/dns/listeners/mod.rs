@@ -648,11 +648,15 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         if !edge.watchdog.in_pipeline_mode() {
             edge.watchdog.use_pipeline();
         }
-        // A recovered port cannot replace the admin check for a trial
-        // that started with no working listeners.
-        if (required_listeners != 0 || !edge.bundles.in_trial())
-            && let Err(e) = publish_readiness(edge, required_listeners).await
+        if edge.fw.incompatible().is_none()
+            && can_confirm_dns(edge, required_listeners).await
+            && !mgr.ready_marked.swap(true, Relaxed)
+            && let Err(e) = edge
+                .state
+                .update_async(|s| s.ready_version = Some(picket_api::release_version().to_owned()))
+                .await
         {
+            mgr.ready_marked.store(false, Relaxed);
             tracing::warn!("writing ready_version: {}", crate::diag::cap_chain(&e));
             retry = true;
         }
@@ -662,27 +666,13 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
     retry
 }
 
-pub(crate) async fn publish_readiness(edge: &Edge, required: u64) -> anyhow::Result<()> {
-    // An incompatible helper stops the edge, even if DNS is already bound.
-    if edge.fw.incompatible().is_some()
+async fn can_confirm_dns(edge: &Edge, required: u64) -> bool {
+    // When no listener worked at handoff, only the admin socket can confirm.
+    !edge.bundles.in_trial()
         || (required != 0
             && bound_mask(edge)
                 .await
-                .is_none_or(|mask| mask & required != required))
-    {
-        return Ok(());
-    }
-    let marked = &edge.dns.listeners.ready_marked;
-    if !marked.swap(true, Relaxed)
-        && let Err(e) = edge
-            .state
-            .update_async(|s| s.ready_version = Some(picket_api::release_version().to_owned()))
-            .await
-    {
-        marked.store(false, Relaxed);
-        return Err(e);
-    }
-    Ok(())
+                .is_some_and(|mask| mask & required == required))
 }
 
 /// The listener task: reconciles at each activation, and retries failed binds.

@@ -438,6 +438,31 @@ async fn listener_trial_waits_for_the_admin_socket_to_recover() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listener_trial_serves_admin_while_the_ready_file_is_unwritable() {
+    let d = dirs();
+    listener_handoff(&d, json!([]), &[]).await;
+    let socket = d.run.join(picket_edge::paths::ADMIN_SOCKET);
+    fs::write(&socket, b"occupied").unwrap();
+    let mut settings = tuning(&d);
+    settings.supervisor.min = Duration::from_millis(50);
+    settings.dns.rebind_every = Duration::from_millis(100);
+    let candidate = restart_with(&d, None, settings).await;
+
+    // Fail the rename after startup clears stale reports, before admin binds.
+    let ready = d.data.join(READY_FILE);
+    fs::create_dir(&ready).unwrap();
+    fs::remove_file(&socket).unwrap();
+    assert!(wait_until(T, || socket.exists()).await);
+    picket_edge::admin::call(&socket, "status", json!({}))
+        .await
+        .unwrap();
+    assert!(candidate.edge.state.get().ready_version.is_none());
+    fs::remove_dir(&ready).unwrap();
+    assert!(wait_until(T, || ready.is_file()).await);
+    candidate.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listener_trial_includes_a_bind_recovered_during_download() {
     let d = dirs();
     let core = MockCore::start().await;
