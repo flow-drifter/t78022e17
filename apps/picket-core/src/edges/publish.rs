@@ -583,7 +583,7 @@ impl Publisher {
 
     /// A key replacement can precede the debounced render that clears the
     /// previous device's withdrawal or architecture-specific offer.
-    pub(super) fn served_for(
+    pub(crate) fn served_for(
         &self,
         edge: &str,
         fingerprint: &str,

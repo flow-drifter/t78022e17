@@ -129,10 +129,17 @@ async fn a_replacement_needs_its_own_hello_for_an_install() {
     let old = FakeEdge::registered(&c, "edge-a").await;
     let (_ws, _) = old.session(hello("original")).await;
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
-    assert!(old.manifest(None).await.2["release"].is_object());
+    let original = old.manifest(None).await.2;
+    assert!(original["release"].is_object());
+    let path = format!("/edges/{}/config", old.id);
+    assert_eq!(common::bundles::get(&c, &path).await.1["manifest"], original);
 
     let new = FakeEdge::new(&c, "edge-a");
     replace_key(&c, &old.id, &new.fingerprint).await;
+    // The preview may be empty or already refreshed, but the old offer is gone.
+    let (code, preview) = common::bundles::get(&c, &path).await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    assert!(preview["manifest"]["release"].is_null(), "{preview}");
     let err = install_now(&c.state, &old.id, false).await.unwrap_err();
     assert!(err.to_string().contains("architecture is unknown"), "{err}");
     let status = picket_core::edges::status::view(&c.state, &old.id).await.unwrap();
