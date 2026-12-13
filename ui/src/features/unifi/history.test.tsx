@@ -1,5 +1,6 @@
 import { screen, within } from "@testing-library/react";
 import { expect, it } from "vitest";
+import { formatTime } from "@/lib/format";
 import { recordDetail, recordId } from "@/test/core-w5";
 import { mockApi } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
@@ -17,17 +18,34 @@ const context = {
   flags: ["neighbours_truncated"], resolved_at: at,
 };
 
-it("uses the saved first query context after the individual query has expired", async () => {
+it.each([
+  { source: "block", seen: at, details: {} },
+  { source: "feed replay", seen: "2026-03-11T12:00:00Z", details: { source: "feed", feed: "risk" } },
+  { source: "provider replay", seen: "2026-03-12T12:00:00Z", details: { by: "provider", provider: "risk" } },
+])("shows the original query time and saved device after log expiry for a $source", async ({ source, seen, details }) => {
   const alert = {
-    id: 5, type: "security", severity: "warning", kind: "category_blocked", area: "traffic",
-    dedupe_key: "blocked", title: "Blocked request", details: {}, first_seen: at, last_seen: at, count: 2, state: "open",
+    id: 5, edge: "north", type: "security", severity: "warning", kind: source === "block" ? "category_blocked" : "category_answered", area: "traffic",
+    dedupe_key: "match", title: "Category match", details, first_seen: seen, last_seen: seen, count: 2, state: "open",
   };
   const { calls } = mockApi([{ path: "/alerts/5", body: { alert, history: [], device_context: context } }]);
   renderApp("/alerts/5");
   const panel = (await screen.findByRole("heading", { name: "Device at the first matching query" })).closest("section")!;
-  for (const value of ["Bridged guest", "Classroom switch", "Port 7", "Bench outlet", "group-at-query", "Other guest", "Only some devices", "revision-at-query", "Client group", "library"]) {
+  for (const value of [formatTime(at), context.mac, "Bridged guest", "Classroom switch", "Port 7", "Bench outlet", "group-at-query", "Other guest", "Only some devices", "revision-at-query", "students", "Client group", "library"]) {
     expect(panel).toHaveTextContent(value);
   }
+  expect(calls.some((c) => c.path.startsWith("/logs/") || c.path.startsWith("/unifi/"))).toBe(false);
+});
+
+it("leaves a device-free provider match anonymous", async () => {
+  const alert = {
+    id: 5, edge: "north", type: "security", severity: "warning", kind: "category_answered", area: "traffic",
+    dedupe_key: "match", title: "Provider match", first_seen: at, last_seen: at, count: 1, state: "open",
+    details: { by: "provider", provider: "risk", evidence_retained: false, unrecorded_answers: 1 },
+  };
+  const { calls } = mockApi([{ path: "/alerts/5", body: { alert, history: [], device_context: null } }]);
+  renderApp("/alerts/5");
+  expect(await screen.findByText("Evidence not retained.")).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "Device at the first matching query" })).toBeNull();
   expect(calls.some((c) => c.path.startsWith("/logs/") || c.path.startsWith("/unifi/"))).toBe(false);
 });
 
