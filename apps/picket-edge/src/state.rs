@@ -71,6 +71,11 @@ pub struct State {
     /// [`crate::controller`]): found at start, they are reported `interrupted`, never resent.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unifi_writes_started: Vec<String>,
+    /// Per site, the end of the controller history core acknowledged (Unix ms, #729,
+    /// [`crate::controller::topology`]): the next history read resumes there, overlapping a
+    /// little.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unifi_topology_cursor: std::collections::BTreeMap<String, i64>,
     /// Fields this release doesn't know, kept as they were: an edge rolled back to N−1 and
     /// forward again keeps what N wrote (README §2 Compatibility).
     #[serde(flatten)]

@@ -780,6 +780,16 @@ pub struct QueryRecord {
         deserialize_with = "refusal_token"
     )]
     pub refusal: Option<Refusal>,
+    /// The device's edge-scoped stable identity (#729): the key the edge counts its limits and
+    /// holds its temporary allows by, `mac:<mac>`, `client:<name>` or `addr:<address>`. A
+    /// randomised (locally administered) MAC is a device of its own, and an address alone never
+    /// names one beyond its own records. `None` when the edge doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    /// The `$ctag` values the applied assignment gives the device (its mapped groups' or tags'
+    /// policy tags), sorted; empty when none or not integrated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ctags: Vec<String>,
     /// Log-text name (`names` module).
     #[serde(default)]
     pub qname: String,

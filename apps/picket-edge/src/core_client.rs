@@ -501,6 +501,42 @@ impl CoreClient {
         body.map(|_| ())
     }
 
+    /// `POST /v1/unifi/topology`: one site's timestamped topology, gzip JSON (#729). `Ok` with
+    /// core's acknowledgement once it answers 200.
+    pub async fn post_unifi_topology(
+        &self,
+        gz_body: Bytes,
+    ) -> Result<picket_api::unifi::TopologyAck, ClientError> {
+        let (resp, sender) = self
+            .send(|| {
+                self.request(
+                    Method::POST,
+                    paths::UNIFI_TOPOLOGY,
+                    gz_body.clone(),
+                    &[
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CONTENT_ENCODING, "gzip"),
+                    ],
+                )
+            })
+            .await?;
+        let status = resp.status();
+        let body = read_body(
+            resp.into_body(),
+            MAX_SMALL_BODY,
+            self.timeouts.body_idle,
+            self.timeouts.body_total,
+        )
+        .await;
+        if body.is_ok() {
+            self.give_back(sender);
+        }
+        if status != StatusCode::OK {
+            return Err(status_error(status));
+        }
+        serde_json::from_slice(&body?).map_err(|e| ClientError::Invalid(crate::diag::cap(e)))
+    }
+
     /// `POST /v1/csr`: core signs a managed listener's key (api.md §2 CSR).
     pub async fn post_csr(&self, req: &CsrRequest) -> Result<CsrResponse, ClientError> {
         let body =

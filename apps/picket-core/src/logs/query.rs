@@ -51,10 +51,29 @@ pub struct LogRecord {
     /// The client's name, else the device's MAC, else null.
     pub device: Option<String>,
     pub profile: Option<String>,
-    /// How the edge chose `profile`: `listener_endpoint` (a DoH path or DoT name),
-    /// `client_mac`, `client_range` or `default`; null when not recorded (an older edge or
-    /// partition, or a record without a profile).
+    /// How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or
+    /// DoT name), `client_mac`, `client_range` or `default`, or an integrated edge's
+    /// `network_profile`, `group_profile`, `groups_include_network`, `device_tag`,
+    /// `routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded
+    /// (a record without a profile).
     pub selected: Option<String>,
+    /// Why an integrated edge refused to choose a profile (`network_unassigned`,
+    /// `group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,
+    /// `adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,
+    /// `assignment_missing`, `named_not_permitted`); null otherwise.
+    pub refusal: Option<String>,
+    /// The link-layer address an integrated edge saw for the source on its ingress link.
+    pub mac: Option<String>,
+    /// The UniFi network (its controller id) the query arrived from.
+    pub network: Option<String>,
+    /// The UniFi assignment (its id) the profile was chosen under: the exact revision replay
+    /// reads.
+    pub assignment: Option<String>,
+    /// The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,
+    /// temporary allows and alert grouping use it.
+    pub device_key: Option<String>,
+    /// The `$ctag` values the applied assignment gave the device, sorted.
+    pub ctags: Vec<String>,
     pub qname: String,
     pub qtype: String,
     pub rcode: String,
@@ -125,6 +144,21 @@ fn record_with_timings(r: &Rec, us: Option<Json>) -> LogRecord {
         device: r.device.clone(),
         profile: r.profile.clone(),
         selected: r.selected.clone(),
+        refusal: r.refusal.clone(),
+        mac: r.mac.clone(),
+        network: r.network.clone(),
+        assignment: r.assignment.clone(),
+        device_key: r.device_key.clone(),
+        ctags: r
+            .ctags
+            .as_deref()
+            .map(|t| {
+                t.split(' ')
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
         qname: r.qname.clone(),
         qtype: r.qtype.clone(),
         rcode: r.rcode.clone(),
@@ -688,6 +722,9 @@ pub struct LogDetail {
     pub would_blocks: Vec<WouldBlockView>,
     /// What the record was decided with and what changed since (A-17), typed, with whole ids.
     pub context: RecordContext,
+    /// An integrated edge's record (#729): its device and where it was at the record's time,
+    /// from the UniFi topology core still keeps; null for a standalone edge's record.
+    pub device_context: Option<crate::unifi::topology::DeviceContext>,
 }
 
 /// How the edge chose the record's profile (A-4's `selected`).
@@ -1204,7 +1241,7 @@ pub fn reply_of(r: &Rec, cfg: Option<&super::replay::PublishedConfig>) -> Reply 
 }
 
 /// `GET logs/{id}`.
-pub fn detail(store: &LogStore, core: &Connection, id: &str) -> Result<Option<LogDetail>> {
+pub fn detail(store: &LogStore, core: &Connection, id: &str, now: &str) -> Result<Option<LogDetail>> {
     let Some((hour, edge, boot, seq)) = record::parse_record_id(id) else {
         return Err(bad("id: a record id from the log search"));
     };
@@ -1320,6 +1357,12 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str) -> Result<Option<Lo
     let record = record_with_timings(&r, us);
     let model = crate::config::store::load_model(core)?;
     let context = context(core, &model, &record, &r.versions_json)?;
+    let facts = crate::unifi::topology::Facts::of(&r);
+    let device_context = if facts.integrated() {
+        Some(crate::unifi::topology::context_at(core, &facts, now)?)
+    } else {
+        None
+    };
     let async_waterfall = if trace.is_some() {
         crate::lookups::waterfall::best_effort(crate::lookups::waterfall::read(core, &edge, &boot, seq))
             .flatten()
@@ -1337,6 +1380,7 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str) -> Result<Option<Lo
         response: reply,
         would_blocks,
         context,
+        device_context,
     }))
 }
 

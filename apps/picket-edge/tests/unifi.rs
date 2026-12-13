@@ -67,6 +67,8 @@ struct Site {
     groups: Vec<Value>,
     /// `None`: no `rest/tag` (404).
     tags: Option<Vec<Value>>,
+    /// The event list (`stat/event`), newest first; `None`: none (404).
+    events: Option<Vec<Value>>,
 }
 
 #[derive(Default)]
@@ -237,6 +239,7 @@ impl Fixture {
 async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+    let query = req.uri().query().unwrap_or("").to_owned();
     let authorised = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) == Some(KEY);
     let body: Value = req
         .into_body()
@@ -288,6 +291,20 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
         (Method::GET, false, "rest/networkconf") => reply(200, &legacy(&site.networks)),
         (Method::GET, false, "stat/sta") => reply(200, &legacy(&site.sta)),
         (Method::GET, false, "rest/user") => reply(200, &legacy(&site.users)),
+        (Method::GET, false, "stat/event") => match &site.events {
+            Some(e) => {
+                let arg = |k: &str| {
+                    query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix(k)?.strip_prefix('='))
+                        .and_then(|v| v.parse::<usize>().ok())
+                };
+                let start = arg("_start").unwrap_or(0).min(e.len());
+                let end = (start + arg("_limit").unwrap_or(e.len())).min(e.len());
+                reply(200, &legacy(&e[start..end]))
+            }
+            None => reply(404, &json!({})),
+        },
         (Method::GET, false, "stat/device") => reply(200, &legacy(&site.devices)),
         (Method::GET, false, "rest/tag") => match &site.tags {
             Some(t) => reply(200, &legacy(t)),
@@ -381,6 +398,7 @@ fn site(id: &str, name: &str, role: &str) -> Site {
             json!({"id": "g2", "name": "Streaming", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:01"]}),
         ],
         tags: None,
+        events: None,
     }
 }
 
@@ -1072,5 +1090,93 @@ async fn the_assignment_is_verified_stored_and_leased() {
         .expect("stored assignment applies at start");
     assert_eq!(held.lease.expires_at, now - 1);
     assert!(picket_edge::assignment::have(&r.edge).is_none());
+    r.shutdown().await;
+}
+
+/// After each complete read the designated edge sends the site's moves and the controller's
+/// history to core, one batch per site, in the same serialised pass. A batch core didn't
+/// acknowledge moves nothing: the next read sends every MAC again and reads the history from the
+/// same start. Once acknowledged, the next history read resumes at that end, a little earlier,
+/// and only moves are sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topology_follows_each_complete_read_and_resumes() {
+    use picket_api::unifi::{TOPOLOGY_BACKFILL_MS, TOPOLOGY_OVERLAP_MS, TopologySource};
+    let core = MockCore::start().await;
+    let d = dirs();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut s = site("s1", "default", "admin");
+    s.events = Some(vec![
+        json!({"_id": "e2", "key": "EVT_WU_Roam", "time": now - 60_000, "user": "aa:bb:cc:00:00:01",
+               "ap_from": "f0:00:00:00:00:03", "ap_to": "f0:00:00:00:00:02", "ssid": "home"}),
+        json!({"_id": "e1", "key": "EVT_LU_Connected", "time": now - 3_600_000, "user": "aa:bb:cc:00:00:02",
+               "sw": "f0:00:00:00:00:01", "port": 5}),
+        json!({"_id": "e0", "key": "EVT_AP_Upgraded", "time": now - 7_200_000}),
+    ]);
+    core.with(|st| st.topology_fail = 1);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let (r, _env) = designated(&core, &d, &f, false, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || core.with(|st| st.topology_fail == 0)).await,
+        "the first batch was refused"
+    );
+    assert!(edge.state.get().unifi_topology_cursor.is_empty());
+    assert!(
+        core.with(|st| st
+            .inventories
+            .iter()
+            .any(|i| i.complete && i.capabilities.port_history)),
+        "the controller's history is readable"
+    );
+
+    edge.controller.hint();
+    assert!(wait_until(T, || core.with(|st| !st.topologies.is_empty())).await);
+    let first = core.with(|st| st.topologies[0].clone());
+    assert_eq!(first.site, "s1");
+    assert!(first.check().is_ok());
+    let snapshot = first
+        .events
+        .iter()
+        .filter(|e| e.source == TopologySource::Snapshot)
+        .count();
+    assert_eq!(
+        snapshot, 3,
+        "the active client and both devices, again: {first:?}"
+    );
+    let mut history: Vec<&str> = first
+        .events
+        .iter()
+        .filter(|e| e.source == TopologySource::History)
+        .map(|e| e.key.as_str())
+        .collect();
+    history.sort_unstable();
+    assert_eq!(history, ["h:e1", "h:e2"], "connects and roams, not other events");
+    let from = first.history_from_ms.unwrap();
+    assert!(
+        from <= now - TOPOLOGY_BACKFILL_MS + 60_000,
+        "the first read backfills the window"
+    );
+    let to = first.history_to_ms.unwrap();
+    assert!(
+        wait_until(T, || edge.state.get().unifi_topology_cursor.get("s1")
+            == Some(&to))
+        .await,
+        "the acknowledged end is kept"
+    );
+
+    edge.controller.hint();
+    assert!(wait_until(T, || core.with(|st| st.topologies.len() >= 2)).await);
+    let second = core.with(|st| st.topologies[1].clone());
+    assert_eq!(second.history_from_ms, Some(to - TOPOLOGY_OVERLAP_MS));
+    assert!(
+        second.events.iter().all(|e| e.source == TopologySource::History),
+        "nothing moved: {:?}",
+        second.events
+    );
+    assert_eq!(
+        f.max_inflight.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one request at a time"
+    );
     r.shutdown().await;
 }
