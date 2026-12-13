@@ -6,6 +6,7 @@ mod analysis;
 mod attribution;
 mod evidence;
 mod evidence_capture;
+mod integrated_replay;
 mod progress;
 mod query_preview;
 mod retro_probes;
