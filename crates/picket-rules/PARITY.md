@@ -7,7 +7,8 @@ Picket reads an adblock network rule that ends with a comment (whitespace, `#`, 
 the line) as the rule without it: `||x.example^$badfilter  # note` is `||x.example^$badfilter`, as
 uBlock Origin reads it. urlfilter strips `#` comments only from hosts lines and drops such a network
 rule (`unknown filter modifier`), so Picket keeps rules AdGuard drops there. A `#` with no
-whitespace before it stays rule text (`||x.example^#y`, `example.org##.ad`). The corpus group "a
+whitespace before it stays rule text (`||x.example^#y`, `example.org##.ad`), and so does one
+before a regex rule's last `/` (`/[ #a-z]+\.example/`). The corpus group "a
 network rule may end with a comment (picket)" checks it.
 
 Picket deliberately validates literal A-labels with the same UTS 46 policy as Unicode feed text.

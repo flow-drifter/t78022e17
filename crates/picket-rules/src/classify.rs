@@ -251,7 +251,16 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, strict: bo
 /// (`||x^#y`). urlfilter rejects such lines; Picket reads them as uBlock Origin does
 /// (`crates/picket-rules/PARITY.md`).
 fn strip_end_comment(line: &str) -> &str {
+    // A regex pattern may hold ` #`: only text after its last `/` can be a comment, so a regex
+    // rule whose comment holds a `/` keeps it (and is dropped, as before).
+    let rule = line.strip_prefix("@@").unwrap_or(line);
+    let after = if rule.starts_with('/') {
+        line.rfind('/').unwrap_or(0)
+    } else {
+        0
+    };
     line.match_indices('#')
+        .filter(|(i, _)| *i > after)
         .map(|(i, _)| line.get(..i).unwrap_or(line))
         .find(|before| before.ends_with([' ', '\t']))
         .map_or(line, str::trim_end)
@@ -1119,6 +1128,8 @@ mod tests {
             ("||x.example^\t# note # more", "||x.example^"),
             ("@@||x.example^ #note", "@@||x.example^"),
             ("||ads*.example^ # note", "||ads*.example^"),
+            ("/^ad[0-9]+\\./ # note", "/^ad[0-9]+\\./"),
+            ("@@/^ad[0-9]+\\./$important # note", "@@/^ad[0-9]+\\./$important"),
         ] {
             assert_eq!(
                 classify_adblock_line(with, false),
@@ -1128,6 +1139,9 @@ mod tests {
         }
         // A `#` without whitespace before it stays rule text.
         assert_eq!(rule("||x.example^#y").key, "||x.example^#y");
+        // So does a ` #` inside a regex (Suricata `pcre` bodies arrive as `/…/`).
+        let r = rule("/^[ #a-z]+\\.example$/");
+        assert_eq!((r.kind, r.key.as_str()), (Kind::Regex, "/^[ #a-z]+\\.example$/"));
     }
 
     #[test]
