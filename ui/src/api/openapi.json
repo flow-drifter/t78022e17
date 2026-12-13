@@ -630,6 +630,17 @@
           "alert": {
             "$ref": "#/components/schemas/Alert"
           },
+          "device_context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceContext"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The device context of the integrated edge's record that raised the alert first, worked\nout at that record's time and kept with the alert (#729); null otherwise."
+          },
           "history": {
             "description": "Every raise and resolve core keeps: the first row and the newest, 1,000 in all.",
             "items": {
@@ -3070,6 +3081,16 @@
           }
         ]
       },
+      "Confidence": {
+        "description": "The weaker of identity and location.",
+        "enum": [
+          "unknown",
+          "stale",
+          "inferred",
+          "observed"
+        ],
+        "type": "string"
+      },
       "ConfigChange": {
         "description": "One journal row (diffs are redacted).",
         "properties": {
@@ -3885,6 +3906,213 @@
           "key",
           "before",
           "after"
+        ],
+        "type": "object"
+      },
+      "DeviceContext": {
+        "description": "A record's device and where it was at the record's time (module docs).",
+        "properties": {
+          "ap_mac": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assignment": {
+            "description": "The assignment (revision) the profile was chosen under.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "description": "The record's time.",
+            "type": "string"
+          },
+          "confidence": {
+            "$ref": "#/components/schemas/Confidence"
+          },
+          "ctags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "device": {
+            "description": "A UniFi device rather than a client; null when unknown.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "device_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edge": {
+            "type": "string"
+          },
+          "essid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flags": {
+            "description": "`address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gap": {
+            "description": "Why the time isn't covered: `truncated`, `unsupported`, `backfill_bound` (the edge's\nreasons), `not_observed` (no read covers it), `no_assignment` (the record names no\nassignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "identity": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "located_at": {
+            "description": "From when the location holds (the row it rests on).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location"
+          },
+          "mac": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "membership": {
+            "description": "The client group ids (a UniFi device's tag ids) the latest complete read at or before the\nrecord's time listed it in, mapped or not, sorted; empty when in none or not known.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "membership_at": {
+            "description": "The time of that read; null when no read at or before the record's time listed the device.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The controller's name for it at the time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "neighbours": {
+            "description": "Others on its wired port then, at most `unifi::MAX_NEIGHBOURS`.",
+            "items": {
+              "$ref": "#/components/schemas/Neighbour"
+            },
+            "type": "array"
+          },
+          "network": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parents": {
+            "description": "Uplinks above it, nearest first.",
+            "items": {
+              "$ref": "#/components/schemas/Hop"
+            },
+            "type": "array"
+          },
+          "port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "port_name": {
+            "description": "The switch port's label at the time, when a read gave one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "record": {
+            "description": "The record (its id in the log search; it may have gone with the query log).",
+            "type": "string"
+          },
+          "refusal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_at": {
+            "description": "When core worked it out.",
+            "type": "string"
+          },
+          "selected": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "site": {
+            "description": "The UniFi site (controller id) the edge served; null when it served none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_addr": {
+            "type": "string"
+          },
+          "switch_mac": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wired": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "edge",
+          "at",
+          "record",
+          "source_addr",
+          "ctags",
+          "identity",
+          "location",
+          "confidence",
+          "parents",
+          "membership",
+          "neighbours",
+          "flags",
+          "resolved_at"
         ],
         "type": "object"
       },
@@ -6275,6 +6503,13 @@
             },
             "type": "array"
           },
+          "assignment": {
+            "description": "The UniFi assignment (its id) the profile was chosen under: the exact revision replay\nreads.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "boot": {
             "type": "string"
           },
@@ -6298,12 +6533,26 @@
             },
             "type": "array"
           },
+          "ctags": {
+            "description": "The `$ctag` values the applied assignment gave the device, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "decision": {
             "description": "`allow`, `block`, `rewrite`, `refused` or `servfail`.",
             "type": "string"
           },
           "device": {
             "description": "The client's name, else the device's MAC, else null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_key": {
+            "description": "The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,\ntemporary allows and alert grouping use it.",
             "type": [
               "string",
               "null"
@@ -6338,6 +6587,20 @@
             },
             "type": "array"
           },
+          "mac": {
+            "description": "The link-layer address an integrated edge saw for the source on its ingress link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "description": "The UniFi network (its controller id) the query arrived from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "profile": {
             "type": [
               "string",
@@ -6366,6 +6629,13 @@
               "null"
             ]
           },
+          "refusal": {
+            "description": "Why an integrated edge refused to choose a profile (`network_unassigned`,\n`group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,\n`adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,\n`assignment_missing`, `named_not_permitted`); null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "response": {
             "description": "The reply the edge made (base64), when it logged one: captured as the edge sent it.",
             "type": [
@@ -6385,7 +6655,7 @@
             "description": "`response` decoded (A-30), added when the copy is read."
           },
           "selected": {
-            "description": "How the edge chose `profile`: `listener_endpoint` (a DoH path or DoT name),\n`client_mac`, `client_range` or `default`; null when not recorded (an older edge or\npartition, or a record without a profile).",
+            "description": "How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or\nDoT name), `client_mac`, `client_range` or `default`, or an integrated edge's\n`network_profile`, `group_profile`, `groups_include_network`, `device_tag`,\n`routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded\n(a record without a profile).",
             "type": [
               "string",
               "null"
@@ -6443,6 +6713,7 @@
           "listener",
           "proto",
           "source_addr",
+          "ctags",
           "qname",
           "qtype",
           "rcode",
@@ -6475,7 +6746,7 @@
             "type": "array"
           },
           "device": {
-            "description": "Only this device (`category_blocked` keys on (device, domain)): the record's `device`,\nelse its client address.",
+            "description": "Only this device (`category_blocked` keys on (device, domain)): an integrated edge's\nrecord's `<edge>/<device_key>`, else its `device`, else its client address.",
             "type": [
               "string",
               "null"
@@ -8142,6 +8413,61 @@
         ],
         "type": "object"
       },
+      "Hop": {
+        "description": "One uplink hop: the UniFi device (switch or access point) above, and the port on it.",
+        "properties": {
+          "mac": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "The port on this device the one below is attached to; null for an access point.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "port_name": {
+            "description": "That port's label at the time, when a read gave one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mac"
+        ],
+        "type": "object"
+      },
+      "Identity": {
+        "description": "How the context knows the device's MAC.",
+        "oneOf": [
+          {
+            "const": "unknown",
+            "description": "Neither the record nor an address held by one MAC names it.",
+            "type": "string"
+          },
+          {
+            "const": "inferred",
+            "description": "The one MAC whose snapshot at the time held the source address.",
+            "type": "string"
+          },
+          {
+            "const": "observed",
+            "description": "The edge saw it on the query's ingress link.",
+            "type": "string"
+          }
+        ]
+      },
       "IdentityInfo": {
         "description": "Core's identity and LAN CA (Settings → Identity).",
         "properties": {
@@ -9655,6 +9981,26 @@
         },
         "type": "object"
       },
+      "Location": {
+        "description": "How the context knows where the device was.",
+        "oneOf": [
+          {
+            "const": "unknown",
+            "description": "No row at or before the time.",
+            "type": "string"
+          },
+          {
+            "const": "stale",
+            "description": "An earlier row, but the time isn't covered (see `gap`), or the device had left.",
+            "type": "string"
+          },
+          {
+            "const": "observed",
+            "description": "A row at or before the time, and the topology covers the time.",
+            "type": "string"
+          }
+        ]
+      },
       "LogDetail": {
         "description": "`GET logs/{id}`: the record, the reply the client got, the upstream answer, the attribution\nwith roles, each lookup's verdict, reason and detail, the trial would-blocks and the versions.",
         "properties": {
@@ -9691,6 +10037,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "assignment": {
+            "description": "The UniFi assignment (its id) the profile was chosen under: the exact revision replay\nreads.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "async_waterfall": {
             "anyOf": [
@@ -9739,12 +10092,37 @@
             "$ref": "#/components/schemas/RecordContext",
             "description": "What the record was decided with and what changed since (A-17), typed, with whole ids."
           },
+          "ctags": {
+            "description": "The `$ctag` values the applied assignment gave the device, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "decision": {
             "description": "`allow`, `block`, `rewrite`, `refused` or `servfail`.",
             "type": "string"
           },
           "device": {
             "description": "The client's name, else the device's MAC, else null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceContext"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An integrated edge's record (#729): its device and where it was at the record's time,\nfrom the UniFi topology core still keeps; null for a standalone edge's record."
+          },
+          "device_key": {
+            "description": "The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,\ntemporary allows and alert grouping use it.",
             "type": [
               "string",
               "null"
@@ -9775,6 +10153,20 @@
             },
             "type": "array"
           },
+          "mac": {
+            "description": "The link-layer address an integrated edge saw for the source on its ingress link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "description": "The UniFi network (its controller id) the query arrived from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "profile": {
             "type": [
               "string",
@@ -9803,12 +10195,19 @@
               "null"
             ]
           },
+          "refusal": {
+            "description": "Why an integrated edge refused to choose a profile (`network_unassigned`,\n`group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,\n`adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,\n`assignment_missing`, `named_not_permitted`); null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "response": {
             "$ref": "#/components/schemas/Reply",
             "description": "The reply the client got."
           },
           "selected": {
-            "description": "How the edge chose `profile`: `listener_endpoint` (a DoH path or DoT name),\n`client_mac`, `client_range` or `default`; null when not recorded (an older edge or\npartition, or a record without a profile).",
+            "description": "How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or\nDoT name), `client_mac`, `client_range` or `default`, or an integrated edge's\n`network_profile`, `group_profile`, `groups_include_network`, `device_tag`,\n`routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded\n(a record without a profile).",
             "type": [
               "string",
               "null"
@@ -9881,6 +10280,7 @@
           "listener",
           "proto",
           "source_addr",
+          "ctags",
           "qname",
           "qtype",
           "rcode",
@@ -9949,6 +10349,13 @@
             },
             "type": "array"
           },
+          "assignment": {
+            "description": "The UniFi assignment (its id) the profile was chosen under: the exact revision replay\nreads.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "boot": {
             "type": "string"
           },
@@ -9972,12 +10379,26 @@
             },
             "type": "array"
           },
+          "ctags": {
+            "description": "The `$ctag` values the applied assignment gave the device, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "decision": {
             "description": "`allow`, `block`, `rewrite`, `refused` or `servfail`.",
             "type": "string"
           },
           "device": {
             "description": "The client's name, else the device's MAC, else null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_key": {
+            "description": "The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,\ntemporary allows and alert grouping use it.",
             "type": [
               "string",
               "null"
@@ -10001,6 +10422,20 @@
           },
           "listener": {
             "type": "string"
+          },
+          "mac": {
+            "description": "The link-layer address an integrated edge saw for the source on its ingress link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "description": "The UniFi network (its controller id) the query arrived from.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "profile": {
             "type": [
@@ -10030,8 +10465,15 @@
               "null"
             ]
           },
+          "refusal": {
+            "description": "Why an integrated edge refused to choose a profile (`network_unassigned`,\n`group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,\n`adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,\n`assignment_missing`, `named_not_permitted`); null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "selected": {
-            "description": "How the edge chose `profile`: `listener_endpoint` (a DoH path or DoT name),\n`client_mac`, `client_range` or `default`; null when not recorded (an older edge or\npartition, or a record without a profile).",
+            "description": "How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or\nDoT name), `client_mac`, `client_range` or `default`, or an integrated edge's\n`network_profile`, `group_profile`, `groups_include_network`, `device_tag`,\n`routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded\n(a record without a profile).",
             "type": [
               "string",
               "null"
@@ -10086,6 +10528,7 @@
           "listener",
           "proto",
           "source_addr",
+          "ctags",
           "qname",
           "qtype",
           "rcode",
@@ -12649,6 +13092,29 @@
         },
         "required": [
           "profiles"
+        ],
+        "type": "object"
+      },
+      "Neighbour": {
+        "description": "A device sharing the port at the time.",
+        "properties": {
+          "device": {
+            "description": "A UniFi device rather than a client.",
+            "type": "boolean"
+          },
+          "mac": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mac",
+          "device"
         ],
         "type": "object"
       },
@@ -21458,6 +21924,13 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "port_name": {
+            "description": "The switch port's label as the switch's port table named it at the read (an operator's\nname, else the controller's default); controller history events carry none.",
+            "type": [
+              "string",
               "null"
             ]
           },

@@ -304,6 +304,11 @@ export type AlertCounts = {
 export type AlertDetail = {
     alert: Alert;
     /**
+     * The device context of the integrated edge's record that raised the alert first, worked
+     * out at that record's time and kept with the alert (#729); null otherwise.
+     */
+    device_context?: DeviceContext | null;
+    /**
      * Every raise and resolve core keeps: the first row and the newest, 1,000 in all.
      */
     history: Array<HistoryEntry>;
@@ -1503,6 +1508,11 @@ export type ColdShardVersion = string | [
 ];
 
 /**
+ * The weaker of identity and location.
+ */
+export type Confidence = 'unknown' | 'stale' | 'inferred' | 'observed';
+
+/**
  * One journal row (diffs are redacted).
  */
 export type ConfigChange = {
@@ -1956,6 +1966,92 @@ export type DeviceChange = {
      * The device's key, as `GET devices` lists it.
      */
     key: string;
+};
+
+/**
+ * A record's device and where it was at the record's time (module docs).
+ */
+export type DeviceContext = {
+    ap_mac?: string | null;
+    /**
+     * The assignment (revision) the profile was chosen under.
+     */
+    assignment?: string | null;
+    /**
+     * The record's time.
+     */
+    at: string;
+    confidence: Confidence;
+    ctags: Array<string>;
+    /**
+     * A UniFi device rather than a client; null when unknown.
+     */
+    device?: boolean | null;
+    device_key?: string | null;
+    edge: string;
+    essid?: string | null;
+    /**
+     * `address_reused`, `clock_ambiguous`, `disconnected`, `neighbours_truncated`.
+     */
+    flags: Array<string>;
+    /**
+     * Why the time isn't covered: `truncated`, `unsupported`, `backfill_bound` (the edge's
+     * reasons), `not_observed` (no read covers it), `no_assignment` (the record names no
+     * assignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.
+     */
+    gap?: string | null;
+    identity: Identity;
+    /**
+     * From when the location holds (the row it rests on).
+     */
+    located_at?: string | null;
+    location: Location;
+    mac?: string | null;
+    /**
+     * The client group ids (a UniFi device's tag ids) the latest complete read at or before the
+     * record's time listed it in, mapped or not, sorted; empty when in none or not known.
+     */
+    membership: Array<string>;
+    /**
+     * The time of that read; null when no read at or before the record's time listed the device.
+     */
+    membership_at?: string | null;
+    /**
+     * The controller's name for it at the time.
+     */
+    name?: string | null;
+    /**
+     * Others on its wired port then, at most `unifi::MAX_NEIGHBOURS`.
+     */
+    neighbours: Array<Neighbour>;
+    network?: string | null;
+    /**
+     * Uplinks above it, nearest first.
+     */
+    parents: Array<Hop>;
+    port?: number | null;
+    /**
+     * The switch port's label at the time, when a read gave one.
+     */
+    port_name?: string | null;
+    profile?: string | null;
+    /**
+     * The record (its id in the log search; it may have gone with the query log).
+     */
+    record: string;
+    refusal?: string | null;
+    /**
+     * When core worked it out.
+     */
+    resolved_at: string;
+    selected?: string | null;
+    /**
+     * The UniFi site (controller id) the edge served; null when it served none.
+     */
+    site?: string | null;
+    source_addr: string;
+    switch_mac?: string | null;
+    wired?: boolean | null;
 };
 
 /**
@@ -3135,6 +3231,11 @@ export type EvidenceRecord = {
      */
     answer_missing: boolean;
     answers: Array<string>;
+    /**
+     * The UniFi assignment (its id) the profile was chosen under: the exact revision replay
+     * reads.
+     */
+    assignment?: string | null;
     boot: string;
     cname: Array<string>;
     /**
@@ -3146,6 +3247,10 @@ export type EvidenceRecord = {
      */
     cold_unchecked: Array<string>;
     /**
+     * The `$ctag` values the applied assignment gave the device, sorted.
+     */
+    ctags: Array<string>;
+    /**
      * `allow`, `block`, `rewrite`, `refused` or `servfail`.
      */
     decision: string;
@@ -3153,6 +3258,11 @@ export type EvidenceRecord = {
      * The client's name, else the device's MAC, else null.
      */
     device?: string | null;
+    /**
+     * The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,
+     * temporary allows and alert grouping use it.
+     */
+    device_key?: string | null;
     /**
      * The client's DO bit.
      */
@@ -3176,6 +3286,14 @@ export type EvidenceRecord = {
      * Each provider's verdict, reason and detail.
      */
     lookups: Array<EvidenceLookup>;
+    /**
+     * The link-layer address an integrated edge saw for the source on its ingress link.
+     */
+    mac?: string | null;
+    /**
+     * The UniFi network (its controller id) the query arrived from.
+     */
+    network?: string | null;
     profile?: string | null;
     /**
      * `udp`, `tcp`, `dot` or `doh`.
@@ -3190,6 +3308,13 @@ export type EvidenceRecord = {
     reason?: unknown;
     received_at?: string | null;
     /**
+     * Why an integrated edge refused to choose a profile (`network_unassigned`,
+     * `group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,
+     * `adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,
+     * `assignment_missing`, `named_not_permitted`); null otherwise.
+     */
+    refusal?: string | null;
+    /**
      * The reply the edge made (base64), when it logged one: captured as the edge sent it.
      */
     response?: string | null;
@@ -3198,9 +3323,11 @@ export type EvidenceRecord = {
      */
     response_decoded?: DecodedMessage | null;
     /**
-     * How the edge chose `profile`: `listener_endpoint` (a DoH path or DoT name),
-     * `client_mac`, `client_range` or `default`; null when not recorded (an older edge or
-     * partition, or a record without a profile).
+     * How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or
+     * DoT name), `client_mac`, `client_range` or `default`, or an integrated edge's
+     * `network_profile`, `group_profile`, `groups_include_network`, `device_tag`,
+     * `routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded
+     * (a record without a profile).
      */
     selected?: string | null;
     seq: number;
@@ -3243,8 +3370,8 @@ export type EvidenceRule = {
      */
     decisions?: Array<string>;
     /**
-     * Only this device (`category_blocked` keys on (device, domain)): the record's `device`,
-     * else its client address.
+     * Only this device (`category_blocked` keys on (device, domain)): an integrated edge's
+     * record's `<edge>/<device_key>`, else its `device`, else its client address.
      */
     device?: string | null;
     /**
@@ -4102,6 +4229,27 @@ export type Hits = {
 };
 
 /**
+ * One uplink hop: the UniFi device (switch or access point) above, and the port on it.
+ */
+export type Hop = {
+    mac: string;
+    name?: string | null;
+    /**
+     * The port on this device the one below is attached to; null for an access point.
+     */
+    port?: number | null;
+    /**
+     * That port's label at the time, when a read gave one.
+     */
+    port_name?: string | null;
+};
+
+/**
+ * How the context knows the device's MAC.
+ */
+export type Identity = 'unknown' | 'inferred' | 'observed';
+
+/**
  * Core's identity and LAN CA (Settings → Identity).
  */
 export type IdentityInfo = {
@@ -4905,6 +5053,11 @@ export type ListsSettings = {
 };
 
 /**
+ * How the context knows where the device was.
+ */
+export type Location = 'unknown' | 'stale' | 'observed';
+
+/**
  * `GET logs/{id}`: the record, the reply the client got, the upstream answer, the attribution
  * with roles, each lookup's verdict, reason and detail, the trial would-blocks and the versions.
  */
@@ -4920,6 +5073,11 @@ export type LogDetail = {
      */
     answer_missing: boolean;
     answers: Array<string>;
+    /**
+     * The UniFi assignment (its id) the profile was chosen under: the exact revision replay
+     * reads.
+     */
+    assignment?: string | null;
     async_waterfall?: AsyncWaterfall | null;
     attribution?: AttributionView | null;
     boot: string;
@@ -4937,6 +5095,10 @@ export type LogDetail = {
      */
     context: RecordContext;
     /**
+     * The `$ctag` values the applied assignment gave the device, sorted.
+     */
+    ctags: Array<string>;
+    /**
      * `allow`, `block`, `rewrite`, `refused` or `servfail`.
      */
     decision: string;
@@ -4944,6 +5106,16 @@ export type LogDetail = {
      * The client's name, else the device's MAC, else null.
      */
     device?: string | null;
+    /**
+     * An integrated edge's record (#729): its device and where it was at the record's time,
+     * from the UniFi topology core still keeps; null for a standalone edge's record.
+     */
+    device_context?: DeviceContext | null;
+    /**
+     * The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,
+     * temporary allows and alert grouping use it.
+     */
+    device_key?: string | null;
     /**
      * The client's DO bit.
      */
@@ -4960,6 +5132,14 @@ export type LogDetail = {
     incomplete: boolean;
     listener: string;
     lookups: Array<LookupView>;
+    /**
+     * The link-layer address an integrated edge saw for the source on its ingress link.
+     */
+    mac?: string | null;
+    /**
+     * The UniFi network (its controller id) the query arrived from.
+     */
+    network?: string | null;
     profile?: string | null;
     /**
      * `udp`, `tcp`, `dot` or `doh`.
@@ -4974,13 +5154,22 @@ export type LogDetail = {
     reason?: unknown;
     received_at?: string | null;
     /**
+     * Why an integrated edge refused to choose a profile (`network_unassigned`,
+     * `group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,
+     * `adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,
+     * `assignment_missing`, `named_not_permitted`); null otherwise.
+     */
+    refusal?: string | null;
+    /**
      * The reply the client got.
      */
     response: Reply;
     /**
-     * How the edge chose `profile`: `listener_endpoint` (a DoH path or DoT name),
-     * `client_mac`, `client_range` or `default`; null when not recorded (an older edge or
-     * partition, or a record without a profile).
+     * How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or
+     * DoT name), `client_mac`, `client_range` or `default`, or an integrated edge's
+     * `network_profile`, `group_profile`, `groups_include_network`, `device_tag`,
+     * `routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded
+     * (a record without a profile).
      */
     selected?: string | null;
     seq: number;
@@ -5032,6 +5221,11 @@ export type LogRecord = {
      */
     answer_missing: boolean;
     answers: Array<string>;
+    /**
+     * The UniFi assignment (its id) the profile was chosen under: the exact revision replay
+     * reads.
+     */
+    assignment?: string | null;
     boot: string;
     cname: Array<string>;
     /**
@@ -5043,6 +5237,10 @@ export type LogRecord = {
      */
     cold_unchecked: Array<string>;
     /**
+     * The `$ctag` values the applied assignment gave the device, sorted.
+     */
+    ctags: Array<string>;
+    /**
      * `allow`, `block`, `rewrite`, `refused` or `servfail`.
      */
     decision: string;
@@ -5050,6 +5248,11 @@ export type LogRecord = {
      * The client's name, else the device's MAC, else null.
      */
     device?: string | null;
+    /**
+     * The device's edge-scoped stable key (`mac:…`, `client:…` or `addr:…`): limits,
+     * temporary allows and alert grouping use it.
+     */
+    device_key?: string | null;
     /**
      * The client's DO bit.
      */
@@ -5065,6 +5268,14 @@ export type LogRecord = {
      */
     incomplete: boolean;
     listener: string;
+    /**
+     * The link-layer address an integrated edge saw for the source on its ingress link.
+     */
+    mac?: string | null;
+    /**
+     * The UniFi network (its controller id) the query arrived from.
+     */
+    network?: string | null;
     profile?: string | null;
     /**
      * `udp`, `tcp`, `dot` or `doh`.
@@ -5079,9 +5290,18 @@ export type LogRecord = {
     reason?: unknown;
     received_at?: string | null;
     /**
-     * How the edge chose `profile`: `listener_endpoint` (a DoH path or DoT name),
-     * `client_mac`, `client_range` or `default`; null when not recorded (an older edge or
-     * partition, or a record without a profile).
+     * Why an integrated edge refused to choose a profile (`network_unassigned`,
+     * `group_conflict`, `tag_conflict`, `device_untagged`, `pending_adoption`,
+     * `adoption_unknown`, `unknown_network`, `unresolved_identity`, `assignment_expired`,
+     * `assignment_missing`, `named_not_permitted`); null otherwise.
+     */
+    refusal?: string | null;
+    /**
+     * How the edge chose `profile`: a standalone edge's `listener_endpoint` (a DoH path or
+     * DoT name), `client_mac`, `client_range` or `default`, or an integrated edge's
+     * `network_profile`, `group_profile`, `groups_include_network`, `device_tag`,
+     * `routed_network`, `named_network`, `named_group` or `named_tag`; null when not recorded
+     * (a record without a profile).
      */
     selected?: string | null;
     seq: number;
@@ -5710,6 +5930,18 @@ export type NamedView = {
      * Why they are permitted (`named_network`, `named_group`, `named_tag`).
      */
     selected?: string | null;
+};
+
+/**
+ * A device sharing the port at the time.
+ */
+export type Neighbour = {
+    /**
+     * A UniFi device rather than a client.
+     */
+    device: boolean;
+    mac: string;
+    name?: string | null;
 };
 
 /**
@@ -9512,6 +9744,11 @@ export type Uplink = {
     ap_mac?: string | null;
     essid?: string | null;
     port?: number | null;
+    /**
+     * The switch port's label as the switch's port table named it at the read (an operator's
+     * name, else the controller's default); controller history events carry none.
+     */
+    port_name?: string | null;
     switch_mac?: string | null;
 };
 
@@ -19630,6 +19867,7 @@ export interface components {
     ClientOrder: ClientOrder;
     ClientView: ClientView;
     ColdShardVersion: ColdShardVersion;
+    Confidence: Confidence;
     ConfigChange: ConfigChange;
     ConfigChangePage: ConfigChangePage;
     ConfigPreview: ConfigPreview;
@@ -19651,6 +19889,7 @@ export interface components {
     DeliveryState: DeliveryState;
     Device: Device;
     DeviceChange: DeviceChange;
+    DeviceContext: DeviceContext;
     DeviceCount: DeviceCount;
     DeviceList: DeviceList;
     DeviceView: DeviceView;
@@ -19765,6 +20004,8 @@ export interface components {
     HelloInfo: HelloInfo;
     HistoryEntry: HistoryEntry;
     Hits: Hits;
+    Hop: Hop;
+    Identity: Identity;
     IdentityInfo: IdentityInfo;
     Impact: Impact;
     ImpactBody: ImpactBody;
@@ -19813,6 +20054,7 @@ export interface components {
     ListingPage: ListingPage;
     ListingSummary: ListingSummary;
     ListsSettings: ListsSettings;
+    Location: Location;
     LogDetail: LogDetail;
     LogPage: LogPage;
     LogRecord: LogRecord;
@@ -19853,6 +20095,7 @@ export interface components {
     NamedState: NamedState;
     NamedVersion: NamedVersion;
     NamedView: NamedView;
+    Neighbour: Neighbour;
     NetworkDef: NetworkDef;
     NetworkDefPage: NetworkDefPage;
     NetworkRef: NetworkRef;
