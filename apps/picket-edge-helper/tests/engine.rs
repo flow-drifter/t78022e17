@@ -18,11 +18,11 @@ use std::time::Duration;
 
 use common::*;
 use picket_api::edge_config::FwMode;
-use picket_api::helper::sets;
-use picket_edge_helper::backend::{Backend, SetOp};
-use picket_edge_helper::engine::{Engine, Mode, SETS};
+use picket_api::helper::{IfName, sets};
+use picket_edge_helper::backend::{Backend, SetOp, kernel_set};
+use picket_edge_helper::engine::{Engine, Mode, kernel_sets};
 use picket_edge_helper::fake::FakeBackend;
-use picket_edge_helper::ipset::Elem;
+use picket_edge_helper::ipset::{CreateSpec, Elem};
 use picket_edge_helper::iptables::layout::{DNS6, FWD, MON};
 use picket_edge_helper::iptables::plan::chain_rules;
 use picket_edge_helper::iptables::{ExecError, Family, Platform, TableName};
@@ -40,29 +40,91 @@ fn ip(s: &str) -> std::net::IpAddr {
 
 #[test]
 fn startup_creates_sets_and_chains() {
-    let g = unifi("filter-block-all-reject.rules");
-    assert_eq!(g.b.st().created.len(), 4);
-    for d in &SETS {
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Without rules only the global sets: per-device ones belong to protected interfaces.
+    assert_eq!(g.b.st().created.len(), 2);
+    for (d, i) in kernel_sets(&[]) {
+        assert!(i.is_none());
         let h = g.b.ipset_header(d.name).unwrap().unwrap();
         assert_eq!(h.maxelem, Some(d.maxelem));
     }
-    let h = g.b.ipset_header(sets::PICKET4).unwrap().unwrap();
-    assert_eq!(
-        (h.type_name.as_str(), h.timeout, h.maxelem),
-        ("hash:net,net", Some(300), Some(262_144))
-    );
+    assert!(g.b.ipset_header(sets::PICKET4).unwrap().is_none());
     assert_eq!(
         g.b.ipset_header(sets::PICKET_G6).unwrap().unwrap().type_name,
         "hash:ip"
     );
+    g.apply(&lan());
+    // One per-device set per protected interface and family.
+    for iface in ["br0", "br10"] {
+        for v4 in [true, false] {
+            let h = g.b.ipset_header(&pair(v4, iface)).unwrap().unwrap();
+            assert_eq!(
+                (h.type_name.as_str(), h.timeout, h.maxelem),
+                ("hash:net,net", Some(300), Some(262_144))
+            );
+        }
+    }
+    assert!(
+        g.b.ipset_header(sets::PICKET4).unwrap().is_none(),
+        "no set for every interface"
+    );
     for f in [Family::V4, Family::V6] {
-        assert_eq!(g.chain(f, FWD), chain_rules(f, FWD));
-        assert_eq!(g.chain(f, MON), chain_rules(f, MON));
+        assert_eq!(g.chain(f, FWD), chain_rules(f, FWD, &lan_pairs()));
+        assert_eq!(g.chain(f, MON), chain_rules(f, MON, &lan_pairs()));
     }
     assert_eq!(
-        g.chain(Family::V6, FWD)[2],
-        "-m set --match-set picket6 src,dst -j ACCEPT"
+        g.chain(Family::V6, FWD)[2..4],
+        [
+            "-i br0 -m set --match-set picket6-br0 src,dst -j ACCEPT",
+            "-i br10 -m set --match-set picket6-br10 src,dst -j ACCEPT",
+        ]
     );
+}
+
+#[test]
+fn per_device_sets_follow_the_protected_interfaces() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.apply(&lan());
+    g.b.ipset_add(&[SetOp {
+        ingress: Some(ifn("br10")),
+        set: sets::PICKET4,
+        elem: Elem::host_pair(ip("192.168.10.5"), ip("1.1.1.1")),
+        timeout: Some(100),
+    }]);
+    assert_eq!(g.b.members(&pair(true, "br10")).len(), 1);
+    assert!(
+        g.b.members(&pair(true, "br0")).is_empty(),
+        "only br10's set holds it"
+    );
+    // br10 goes off: its chain rules go, then its sets with whatever they held.
+    let r = g.apply(&req(&[("br0", FwMode::Enforce), ("br10", FwMode::Off)]));
+    assert!(r.rules_ok, "{r:?}");
+    for v4 in [true, false] {
+        assert!(g.b.ipset_header(&pair(v4, "br10")).unwrap().is_none());
+        assert!(g.b.ipset_header(&pair(v4, "br0")).unwrap().is_some());
+    }
+    assert_eq!(
+        g.chain(Family::V4, FWD),
+        chain_rules(Family::V4, FWD, &[ifn("br0")])
+    );
+    // Back to monitor: a fresh, empty set; the entry it had doesn't come back. A newly
+    // protected interface's set isn't a recreated one: the edge has nothing to re-send for it.
+    let _ = g.take_events();
+    g.apply(&lan());
+    assert!(g.b.members(&pair(true, "br10")).is_empty());
+    assert!(
+        g.take_events()
+            .repaired
+            .is_none_or(|r| r.recreated_sets.is_empty())
+    );
+    // An entry for an interface without a set is refused, never put in another one's.
+    let r = g.b.ipset_add(&[SetOp {
+        ingress: Some(ifn("br20")),
+        set: sets::PICKET4,
+        elem: Elem::host_pair(ip("192.168.10.5"), ip("1.1.1.1")),
+        timeout: Some(100),
+    }]);
+    assert!(r[0].as_ref().is_err_and(|e| e.is_no_set()));
 }
 
 #[test]
@@ -132,11 +194,10 @@ fn oversized_rules_json_is_not_trusted() {
 // ---- snapshot ----------------------------------------------------------------------------------
 
 /// Writes a snapshot at the backend's current time holding these entries.
+/// Writes a snapshot holding these entries; the per-device ones as granted on br0.
 fn snapshot_with(b: &Arc<FakeBackend>, entries: &[(&'static str, Option<&str>, &str, u32)]) {
     let tmp = FakeBackend::new();
-    for d in &SETS {
-        tmp.ipset_create(&d.spec()).unwrap();
-    }
+    create_sets(&tmp, &[ifn("br0")]);
     for (set, src, dst, t) in entries {
         let elem = match src {
             Some(s) => Elem::host_pair(ip(s), ip(dst)),
@@ -144,6 +205,7 @@ fn snapshot_with(b: &Arc<FakeBackend>, entries: &[(&'static str, Option<&str>, &
         };
         assert!(
             tmp.ipset_add(&[SetOp {
+                ingress: src.map(|_| ifn("br0")),
                 set,
                 elem,
                 timeout: Some(*t)
@@ -152,9 +214,33 @@ fn snapshot_with(b: &Arc<FakeBackend>, entries: &[(&'static str, Option<&str>, &
         );
     }
     tmp.st().wall_ms = b.st().wall_ms;
-    snapshot::write(&tmp).unwrap();
+    snapshot::write(&tmp, &[ifn("br0")]).unwrap();
     let bytes = tmp.st().files[SNAP_FILE].clone();
     b.st().files.insert(SNAP_FILE.into(), bytes);
+}
+
+/// Creates every kernel set of Picket's for these protected interfaces.
+fn create_sets(b: &FakeBackend, pairs: &[IfName]) {
+    for (d, i) in kernel_sets(pairs) {
+        b.ipset_create(&CreateSpec {
+            name: kernel_set(d.name, i.as_ref()).into_owned(),
+            ..d.spec()
+        })
+        .unwrap();
+    }
+}
+
+/// Saved rules protecting br0, as before a reboot.
+fn rules_on_br0(b: &Arc<FakeBackend>) {
+    let file = RulesFile {
+        version: RulesFile::VERSION,
+        disabled: false,
+        dns_bypass: false,
+        apply: Some(req(&[("br0", FwMode::Enforce)])),
+    };
+    b.st()
+        .files
+        .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
 }
 
 fn boot(b: &Arc<FakeBackend>) -> Engine<FakeBackend> {
@@ -178,9 +264,10 @@ fn snapshot_restored_after_reboot_with_elapsed_time() {
     // 20 s of downtime by the clock, uptime 35 s (the larger counts), as after a reboot.
     b.st().wall_ms += 20_000;
     b.st().uptime = Some(Duration::from_secs(35));
+    rules_on_br0(&b);
     boot(&b);
     assert_eq!(
-        b.members(sets::PICKET4),
+        b.members(&pair(true, "br0")),
         vec![(
             Elem::host_pair(ip("192.168.1.10"), ip("93.184.216.34")),
             Some(265)
@@ -191,7 +278,7 @@ fn snapshot_restored_after_reboot_with_elapsed_time() {
         vec![(Elem::ip(ip("1.1.1.1")), Some(65))]
     );
     assert_eq!(
-        b.members(sets::PICKET6),
+        b.members(&pair(false, "br0")),
         vec![(Elem::host_pair(ip("fd00::10"), ip("2001:db8::1")), Some(5))]
     );
     assert!(
@@ -237,9 +324,7 @@ fn snapshot_not_restored_when_clock_is_earlier() {
 fn snapshot_not_restored_after_a_helper_restart() {
     // The kernel's sets survived (a helper restart, not a reboot): they are newer.
     let b = Arc::new(FakeBackend::new());
-    for d in &SETS {
-        b.ipset_create(&d.spec()).unwrap();
-    }
+    create_sets(&b, &[ifn("br0")]);
     snapshot_with(&b, &[(sets::PICKET_G4, None, "1.1.1.1", 100)]);
     boot(&b);
     assert!(b.members(sets::PICKET_G4).is_empty());
@@ -283,9 +368,7 @@ fn restore_env(n: u32, t: u32, uptime: u64) -> Arc<FakeBackend> {
         .map(|d| (sets::PICKET_G4, None, d.as_str(), t))
         .collect();
     snapshot_with(&b, &entries);
-    for d in &SETS {
-        b.ipset_create(&d.spec()).unwrap();
-    }
+    create_sets(&b, &[ifn("br0")]);
     b.st().uptime = Some(Duration::from_secs(uptime));
     b
 }
@@ -296,7 +379,7 @@ fn snapshot_retries_entries_a_transport_failure_left_unsent() {
     // on the retry.
     let b = restore_env(600, 30, 0);
     b.st().add_ctl_cuts.push_back(100);
-    let r = snapshot::restore(&*b, &[sets::PICKET_G4]).unwrap();
+    let r = snapshot::restore(&*b, &[(sets::PICKET_G4, None)]).unwrap();
     assert_eq!((r.restored, r.skipped, r.failed), (600, 0, 0));
     assert_eq!(b.members(sets::PICKET_G4).len(), 600);
 }
@@ -313,13 +396,11 @@ fn snapshot_retry_skips_entries_that_ran_out_meanwhile() {
             (sets::PICKET_G4, None, "2.2.2.2", 12),
         ],
     );
-    for d in &SETS {
-        b.ipset_create(&d.spec()).unwrap();
-    }
+    create_sets(&b, &[ifn("br0")]);
     b.st().uptime = Some(Duration::from_secs(5));
     b.st().add_ctl_delay = Duration::from_secs(8);
     b.st().add_ctl_cuts.push_back(0);
-    let r = snapshot::restore(&*b, &[sets::PICKET_G4]).unwrap();
+    let r = snapshot::restore(&*b, &[(sets::PICKET_G4, None)]).unwrap();
     assert_eq!((r.restored, r.skipped, r.failed), (1, 1, 0));
     assert_eq!(
         b.members(sets::PICKET_G4),
@@ -335,7 +416,7 @@ fn snapshot_persistent_transport_failure_is_reported_once() {
     b.st().ctl_write_fail.push(sets::PICKET_G4.into());
     b.st().add_ctl_delay = Duration::from_secs(1);
     let start = b.mono();
-    let r = snapshot::restore(&*b, &[sets::PICKET_G4]).unwrap();
+    let r = snapshot::restore(&*b, &[(sets::PICKET_G4, None)]).unwrap();
     assert_eq!((r.restored, r.skipped, r.failed), (0, 0, 600));
     assert_eq!(b.mono() - start, Duration::from_secs(3), "three add calls");
     assert!(b.members(sets::PICKET_G4).is_empty());
@@ -345,6 +426,7 @@ fn snapshot_persistent_transport_failure_is_reported_once() {
 fn shutdown_writes_remaining_timeouts() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.ipset_add(&[SetOp {
+        ingress: None,
         set: sets::PICKET_G4,
         elem: Elem::ip(ip("9.9.9.9")),
         timeout: Some(120),
@@ -418,8 +500,11 @@ fn disable_removes_jumps_keeps_sets_and_chains_and_survives_restart() {
     assert!(r.conditions.helper_disabled && !r.rules_ok);
     assert!(!g.chain(Family::V4, WAN).iter().any(|x| x.contains("PICKET")));
     assert!(!g.chain(Family::V6, WAN).iter().any(|x| x.contains("PICKET")));
-    assert_eq!(g.chain(Family::V4, FWD), chain_rules(Family::V4, FWD));
-    assert_eq!(g.b.st().sets.len(), 4);
+    assert_eq!(
+        g.chain(Family::V4, FWD),
+        chain_rules(Family::V4, FWD, &lan_pairs())
+    );
+    assert_eq!(g.b.st().sets.len(), 6);
     assert!(
         g.take_events().conditions.unwrap().helper_disabled,
         "conditions sent on disable"
@@ -477,7 +562,11 @@ fn enable_after_disabled_boot_reports_created_sets() {
     let ev = m.take().repaired.expect("rules_repaired");
     let mut sets_: Vec<String> = ev.recreated_sets.clone();
     sets_.sort();
-    assert_eq!(sets_, vec!["picket-g4", "picket-g6", "picket4", "picket6"]);
+    assert_eq!(
+        sets_,
+        vec!["picket-g4", "picket-g6", "picket4", "picket6"],
+        "each once"
+    );
 }
 
 // ---- re-assert -----------------------------------------------------------------------------------
@@ -517,25 +606,29 @@ fn wiped_table_and_lost_set_are_recreated() {
         &fx("filter-block-all-reject.rules"),
     );
     g.b.ipset_add(&[SetOp {
+        ingress: Some(ifn("br0")),
         set: sets::PICKET4,
         elem: Elem::host_pair(ip("192.168.1.2"), ip("1.1.1.1")),
         timeout: Some(100),
     }]);
-    g.b.destroy_behind_back(sets::PICKET4);
+    g.b.destroy_behind_back(&pair(true, "br0"));
     g.b.advance(Duration::from_secs(2));
     g.e.pass(Mode::Reassert);
     let ev = g.take_events().repaired.expect("rules_repaired");
     assert_eq!(ev.recreated_sets, vec!["picket4".to_string()]);
     for x in [
-        "set:picket4",
+        "set:picket4-br0",
         "chain4:PICKET-FWD",
         "chain4:PICKET-MON",
         "jump4:br0",
     ] {
         assert!(ev.missing.contains(&x.to_string()), "{x} in {:?}", ev.missing);
     }
-    assert!(g.b.members(sets::PICKET4).is_empty(), "recreated empty");
-    assert_eq!(g.chain(Family::V4, FWD), chain_rules(Family::V4, FWD));
+    assert!(g.b.members(&pair(true, "br0")).is_empty(), "recreated empty");
+    assert_eq!(
+        g.chain(Family::V4, FWD),
+        chain_rules(Family::V4, FWD, &lan_pairs())
+    );
 }
 
 #[test]
@@ -586,9 +679,14 @@ fn lock_permission_error_is_not_a_timeout() {
 fn reject_counters_grow_per_client_and_restart_from_zero() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.apply(&lan());
-    let last = chain_rules(Family::V4, FWD).len() - 1;
+    let last = chain_rules(Family::V4, FWD, &lan_pairs()).len() - 1;
     g.b.set_counter(Family::V4, FWD, last, 10);
-    g.b.set_counter(Family::V6, MON, chain_rules(Family::V6, MON).len() - 1, 3);
+    g.b.set_counter(
+        Family::V6,
+        MON,
+        chain_rules(Family::V6, MON, &lan_pairs()).len() - 1,
+        3,
+    );
     g.e.pass(Mode::Reassert);
     let take = |g: &Env, uid| g.shared.counters.lock().unwrap().take_growth(uid);
     assert_eq!(take(&g, 1000), (10, 3));
@@ -616,6 +714,7 @@ fn set_at_eighty_percent_raises_set_full() {
     g.b.st().sets.get_mut(sets::PICKET_G4).unwrap().maxelem = 10;
     let ops: Vec<SetOp> = (1..=8)
         .map(|i| SetOp {
+            ingress: None,
             set: sets::PICKET_G4,
             elem: Elem::ip(ip(&format!("1.1.1.{i}"))),
             timeout: Some(100),
@@ -642,6 +741,7 @@ fn set_full_event_from_fill() {
     let n = (sets::MAXELEM as u64 * 4).div_ceil(5) as u32; // 80 %, rounded up
     let ops: Vec<SetOp> = (0..n)
         .map(|i| SetOp {
+            ingress: None,
             set: sets::PICKET_G4,
             elem: Elem::ip(std::net::Ipv4Addr::from(0x0b00_0000 + i).into()),
             timeout: Some(100),
@@ -774,7 +874,7 @@ fn ipv6_dns_reject_installed_with_ipv6_false() {
     r.redirect = vec![redirect(false)];
     let resp = g.apply(&r);
     assert!(resp.rules_ok, "{resp:?}");
-    assert_eq!(g.chain(Family::V6, DNS6), chain_rules(Family::V6, DNS6));
+    assert_eq!(g.chain(Family::V6, DNS6), chain_rules(Family::V6, DNS6, &[]));
     let input = g.chain(Family::V6, "UBIOS_INPUT_USER_HOOK");
     assert_eq!(input.len(), 5);
     assert!(
@@ -1034,13 +1134,15 @@ fn timed_set_first_created_after_startup_is_named_in_recreated_sets() {
     // `recreated_sets`, also when creating it failed at start-up, so the edge re-sends its
     // entries for it now rather than at its 10-minute reconcile.
     let b = Arc::new(FakeBackend::new());
-    b.st().create_fail = vec![sets::PICKET4.into()];
+    rules_on_br0(&b);
+    b.st().create_fail = vec![pair(true, "br0")];
     let shared = Shared::new();
     let events = shared.subscribe();
     let mut e = Engine::new(b.clone(), shared, Platform::Debian);
     let rep = e.startup();
     assert!(
-        rep.pending.contains(&"set:picket4:netlink_timeout".to_string()),
+        rep.pending
+            .contains(&"set:picket4-br0:netlink_timeout".to_string()),
         "{:?}",
         rep.pending
     );
@@ -1066,7 +1168,7 @@ fn corrupt_rules_and_snapshot_files_are_survived() {
     b.st().files.insert(RULES_FILE.into(), b"{not json".to_vec());
     let wall = b.st().wall_ms;
     let snap = format!(
-        r#"{{"version":1,"written_at_ms":{wall},"sets":[{{"set":"picket4","entries":[["192.168.1.10","1.1.1.1",300],[null,5]]}}]}}"#
+        r#"{{"version":1,"written_at_ms":{wall},"sets":[{{"set":"picket-g4","entries":[[null,"1.1.1.1",300],[null,5]]}}]}}"#
     );
     b.st().files.insert(SNAP_FILE.into(), snap.into_bytes());
     let mut e = Engine::new(b.clone(), Shared::new(), Platform::Unifi);
@@ -1077,13 +1179,14 @@ fn corrupt_rules_and_snapshot_files_are_survived() {
     );
     assert!(rep.rules_ok, "{:?}", rep.pending);
     // What parsed before the malformed entry is restored; the snapshot is deleted either way.
-    assert_eq!(b.members(sets::PICKET4).len(), 1);
+    assert_eq!(b.members(sets::PICKET_G4).len(), 1);
     assert!(!b.st().files.contains_key(SNAP_FILE));
 }
 
 #[test]
 fn snapshot_leaves_out_members_picket_never_adds() {
     let mut g = unifi("filter-block-all-reject.rules");
+    g.apply(&lan());
     let wide = Elem {
         ip: ip("10.9.0.0"),
         cidr: Some(24),
@@ -1093,6 +1196,7 @@ fn snapshot_leaves_out_members_picket_never_adds() {
     for elem in [wide, Elem::host_pair(ip("192.168.1.10"), ip("1.1.1.1"))] {
         assert!(
             g.b.ipset_add(&[SetOp {
+                ingress: Some(ifn("br0")),
                 set: sets::PICKET4,
                 elem,
                 timeout: Some(100)
@@ -1106,7 +1210,7 @@ fn snapshot_leaves_out_members_picket_never_adds() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["set"] == "picket4")
+        .find(|s| s["set"] == "picket4" && s["ingress"] == "br0")
         .unwrap();
     assert_eq!(
         p4["entries"],
@@ -1138,7 +1242,7 @@ fn disable_removes_the_ipv6_dns_reject_too() {
     }
     assert_eq!(
         g.chain(Family::V6, DNS6),
-        chain_rules(Family::V6, DNS6),
+        chain_rules(Family::V6, DNS6, &[]),
         "the chain stays"
     );
     g.e.enable();

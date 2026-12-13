@@ -18,11 +18,12 @@ mod common;
 
 use common::fx;
 use picket_api::edge_config::FwMode;
-use picket_api::helper::sets;
-use picket_edge_helper::backend::Backend;
-use picket_edge_helper::engine::SETS;
+use picket_api::helper::IfName;
+use picket_edge_helper::backend::{Backend, kernel_set};
+use picket_edge_helper::engine::kernel_sets;
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::fast::to_op;
+use picket_edge_helper::ipset::CreateSpec;
 use picket_edge_helper::ipset::proto::{self, Reply, SetHeader};
 use picket_edge_helper::iptables::exec::{parse_ip_addr_json, restore_bytes, save_text};
 use picket_edge_helper::iptables::layout::{self, Platform};
@@ -279,29 +280,43 @@ fn socket_requests_and_ip_addr_json() {
     }
 }
 
+/// The timed kernel sets with br0 protected: what a restore after a reboot fills.
+fn timed_targets() -> Vec<(&'static str, Option<IfName>)> {
+    kernel_sets(&[IfName::new("br0").unwrap()])
+        .into_iter()
+        .filter(|(d, _)| d.timed())
+        .map(|(d, i)| (d.name, i))
+        .collect()
+}
+
 #[test]
 fn snapshot_files() {
     let mut rng = Rng(0x5eed_0004);
     let wall = FakeBackend::new().wall_ms();
     let base = format!(
-        r#"{{"version":1,"written_at_ms":{wall},"sets":[{{"set":"picket4","entries":[["192.168.1.10","93.184.216.34",250],["192.168.1.11","1.1.1.1",9]]}},{{"set":"picket-g6","entries":[[null,"2001:db8::1",30]]}}]}}"#
+        r#"{{"version":1,"written_at_ms":{wall},"sets":[{{"set":"picket4","ingress":"br0","entries":[["192.168.1.10","93.184.216.34",250],["192.168.1.11","1.1.1.1",9]]}},{{"set":"picket-g6","entries":[[null,"2001:db8::1",30]]}}]}}"#
     )
     .into_bytes();
     for _ in 0..1000 {
         let b = FakeBackend::new();
-        for d in &SETS {
-            b.ipset_create(&d.spec()).unwrap();
+        for (d, i) in kernel_sets(&[IfName::new("br0").unwrap()]) {
+            b.ipset_create(&CreateSpec {
+                name: kernel_set(d.name, i.as_ref()).into_owned(),
+                ..d.spec()
+            })
+            .unwrap();
         }
         b.st().files.insert(SNAP_FILE.into(), mutate(&mut rng, &base));
         #[expect(
             clippy::let_underscore_must_use,
             reason = "fuzz/robustness test checks no-panic behavior; parse outcome is irrelevant"
         )]
-        let _ = snapshot::restore(&b, &sets::TIMED);
-        for s in sets::TIMED {
-            for (_, t) in b.members(s) {
+        let _ = snapshot::restore(&b, &timed_targets());
+        for (s, i) in timed_targets() {
+            let name = kernel_set(s, i.as_ref());
+            for (_, t) in b.members(&name) {
                 // Never more than an entry had at stop, never permanent.
-                assert!(t.is_some_and(|t| (1..=250).contains(&t)), "{s}: {t:?}");
+                assert!(t.is_some_and(|t| (1..=250).contains(&t)), "{name}: {t:?}");
             }
         }
     }

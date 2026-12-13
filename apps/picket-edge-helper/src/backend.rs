@@ -3,6 +3,7 @@
 //! implementation is [`RealBackend`]; `fake::FakeBackend` (feature `testkit`) backs the tests, so
 //! the protocol and the state machine run without root or `CAP_NET_ADMIN`.
 
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,19 +11,41 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use picket_api::helper::{IfName, sets};
+
 use crate::ipset::client::NetlinkIpset;
 use crate::ipset::{CreateSpec, Elem, IpsetError, Member, SetHeader, SetMember};
 use crate::iptables::exec;
 use crate::iptables::nat::IfAddr;
 use crate::iptables::{ExecError, Family, TableName};
 
-/// One add or delete. Set names are always one of Picket's eight (validated before this).
+/// One add or delete. Set names are always one of Picket's own (validated before this).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetOp {
     pub set: &'static str,
+    /// For `picket4`/`picket6`: the interface whose kernel set the entry is in
+    /// ([`sets::pair_set`]).
+    pub ingress: Option<IfName>,
     pub elem: Elem,
-    /// Timeout for an add to a timed set; `None` for the static and exempt sets.
+    /// Timeout for an add to a timed set; `None` for a permanent entry.
     pub timeout: Option<u32>,
+}
+
+impl SetOp {
+    /// The kernel set the op goes to.
+    pub fn kernel_set(&self) -> Cow<'static, str> {
+        kernel_set(self.set, self.ingress.as_ref())
+    }
+}
+
+/// The kernel set of `set`'s entries granted on `ingress`: its own name for any set but
+/// `picket4`/`picket6`.
+pub fn kernel_set(set: &'static str, ingress: Option<&IfName>) -> Cow<'static, str> {
+    match ingress {
+        Some(i) if set == sets::PICKET4 => Cow::Owned(sets::pair_set(true, i)),
+        Some(i) if set == sets::PICKET6 => Cow::Owned(sets::pair_set(false, i)),
+        _ => Cow::Borrowed(set),
+    }
 }
 
 pub trait Backend: Send + Sync + 'static {
@@ -123,11 +146,16 @@ impl RealBackend {
             },
         };
         let sock = g.insert(sock);
+        let names: Vec<Cow<'static, str>> = ops.iter().map(SetOp::kernel_set).collect();
         let r = if add {
-            let v: Vec<(&str, Elem, Option<u32>)> = ops.iter().map(|o| (o.set, o.elem, o.timeout)).collect();
+            let v: Vec<(&str, Elem, Option<u32>)> = ops
+                .iter()
+                .zip(&names)
+                .map(|(o, n)| (&**n, o.elem, o.timeout))
+                .collect();
             sock.add(&v)
         } else {
-            let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
+            let v: Vec<(&str, Elem)> = ops.iter().zip(&names).map(|(o, n)| (&**n, o.elem)).collect();
             sock.del(&v)
         };
         if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) {

@@ -34,12 +34,14 @@ use std::time::Duration;
 
 use picket_api::edge_config::FwMode;
 use picket_api::helper::{
-    ApplyRequest, Conditions, DumpRequest, FwNetwork, InterfaceMode, LocalDst, RedirectCheck, sets,
+    ApplyRequest, Conditions, DumpRequest, FwNetwork, IfName, InterfaceMode, LocalDst, RedirectCheck,
+    SetEntry, sets, sets::pair_set,
 };
-use picket_edge_helper::backend::{Backend, RealBackend, SetOp};
+use picket_edge_helper::backend::{Backend, RealBackend, SetOp, kernel_set};
 use picket_edge_helper::dump::{self, DumpStore};
-use picket_edge_helper::engine::{Engine, Mode, SETS};
+use picket_edge_helper::engine::{Engine, Mode, kernel_sets};
 use picket_edge_helper::fake::FakeTable;
+use picket_edge_helper::fast::to_op;
 use picket_edge_helper::ipset::{CreateSpec, Elem, SetFamily, SetType};
 use picket_edge_helper::iptables::layout::{DNS6, FWD, MON};
 use picket_edge_helper::iptables::model::Table;
@@ -136,6 +138,10 @@ fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
+fn ifname(s: &str) -> IfName {
+    IfName::new(s).unwrap()
+}
+
 fn rules(b: &RealBackend, f: Family, chain: &str) -> Vec<String> {
     let t = Table::parse(&b.save(f, TableName::Filter).unwrap()).unwrap();
     t.chain(chain)
@@ -163,7 +169,9 @@ fn kernel_inner() {
         "the engine couldn't set up its sets and chains: {:?} (a set's kernel_error: ip_set or one of its hash types isn't available; exec_failed: iptables refused the rules, often a missing match or target module)",
         rep.pending
     );
-    for d in &SETS {
+    // Without rules only the global sets exist: per-device sets are per protected interface.
+    for (d, i) in kernel_sets(&[]) {
+        assert!(i.is_none());
         let h = b.ipset_header(d.name).unwrap().expect("set created");
         assert_eq!(h.type_name, d.set_type.name());
         assert_eq!(h.maxelem, Some(d.maxelem));
@@ -171,8 +179,8 @@ fn kernel_inner() {
     }
     // The chains as the real iptables-save prints them match what the planner expects.
     for f in Family::BOTH {
-        assert_eq!(rules(&b, f, FWD), chain_rules(f, FWD), "{f:?}");
-        assert_eq!(rules(&b, f, MON), chain_rules(f, MON), "{f:?}");
+        assert_eq!(rules(&b, f, FWD), chain_rules(f, FWD, &[]), "{f:?}");
+        assert_eq!(rules(&b, f, MON), chain_rules(f, MON, &[]), "{f:?}");
     }
 
     let req_lo_eth9 = ApplyRequest {
@@ -190,6 +198,20 @@ fn kernel_inner() {
     };
     let r = e.apply(&req_lo_eth9).unwrap();
     assert!(r.rules_ok, "{r:?}");
+    let pairs = [ifname("eth9"), ifname("lo")];
+    for (d, i) in kernel_sets(&pairs) {
+        let h = b
+            .ipset_header(&kernel_set(d.name, i.as_ref()))
+            .unwrap()
+            .expect("set created");
+        assert_eq!(h.type_name, d.set_type.name());
+        assert_eq!(h.maxelem, Some(d.maxelem));
+    }
+    // Each protected interface matches its own per-device set, as the real iptables prints it.
+    for f in Family::BOTH {
+        assert_eq!(rules(&b, f, FWD), chain_rules(f, FWD, &pairs), "{f:?}");
+        assert_eq!(rules(&b, f, MON), chain_rules(f, MON, &pairs), "{f:?}");
+    }
     for f in Family::BOTH {
         let fwd = rules(&b, f, "FORWARD");
         let n = fwd.len();
@@ -233,21 +255,25 @@ fn kernel_inner() {
     let pair = Elem::host_pair(ip("192.168.1.10"), ip("93.184.216.34"));
     let ops = [
         SetOp {
+            ingress: Some(ifname("lo")),
             set: sets::PICKET4,
             elem: pair,
             timeout: Some(100),
         },
         SetOp {
+            ingress: Some(ifname("lo")),
             set: sets::PICKET4,
             elem: pair,
             timeout: Some(300),
         },
         SetOp {
+            ingress: None,
             set: sets::PICKET_G6,
             elem: Elem::ip(ip("2001:db8::1")),
             timeout: Some(50),
         },
         SetOp {
+            ingress: None,
             set: sets::PICKET_G4,
             elem: Elem::ip(ip("2001:db8::1")),
             timeout: Some(50),
@@ -257,7 +283,8 @@ fn kernel_inner() {
     assert!(res[0].is_ok() && res[1].is_ok() && res[2].is_ok(), "{res:?}");
     assert!(res[3].is_err(), "family mismatch refused by the kernel");
     let mut got = Vec::new();
-    b.ipset_list(sets::PICKET4, &mut |m| got.push(m)).unwrap();
+    b.ipset_list(&pair_set(true, &ifname("lo")), &mut |m| got.push(m))
+        .unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].elem, pair);
     let t = got[0].timeout.unwrap();
@@ -268,12 +295,17 @@ fn kernel_inner() {
     b.ipset_probe().unwrap();
 
     // Snapshot of the real sets.
-    assert!(snapshot::write(&*b).unwrap() >= 2);
+    assert!(snapshot::write(&*b, &pairs).unwrap() >= 2);
     let snap = std::fs::read_to_string(dir.path().join(snapshot::SNAP_FILE)).unwrap();
     assert!(snap.contains("[\"192.168.1.10\",\"93.184.216.34\","), "{snap}");
+    assert!(
+        snap.contains("{\"set\":\"picket4\",\"ingress\":\"lo\",\"entries\":[[\"192.168.1.10\""),
+        "{snap}"
+    );
 
     assert!(
         b.ipset_del(&[SetOp {
+            ingress: Some(ifname("lo")),
             set: sets::PICKET4,
             elem: pair,
             timeout: None
@@ -282,6 +314,7 @@ fn kernel_inner() {
     );
     assert!(
         b.ipset_del(&[SetOp {
+            ingress: Some(ifname("lo")),
             set: sets::PICKET4,
             elem: pair,
             timeout: None
@@ -300,11 +333,13 @@ fn kernel_inner() {
     let host = Elem::host_pair(ip("192.168.1.11"), ip("1.1.1.1"));
     let res = b.ipset_add(&[
         SetOp {
+            ingress: Some(ifname("lo")),
             set: sets::PICKET4,
             elem: wide,
             timeout: Some(100),
         },
         SetOp {
+            ingress: Some(ifname("lo")),
             set: sets::PICKET4,
             elem: host,
             timeout: Some(100),
@@ -317,11 +352,13 @@ fn kernel_inner() {
         cursor: None,
         limit: 100,
     };
-    let page = dump::page(&store, &*b, &req).unwrap();
+    let page = dump::page(&store, &*b, &req, &pairs).unwrap();
     assert_eq!(page.entries.len(), 1, "{page:?}");
     assert_eq!(page.entries[0].src, Some(ip("192.168.1.11")));
+    assert_eq!(page.entries[0].ingress, Some(ifname("lo")));
     let mut left = Vec::new();
-    b.ipset_list(sets::PICKET4, &mut |m| left.push(m.elem)).unwrap();
+    b.ipset_list(&pair_set(true, &ifname("lo")), &mut |m| left.push(m.elem))
+        .unwrap();
     assert_eq!(left, vec![host]);
 
     // The IPv6 DNS reject (redirect.ipv6: false) as the real ip6tables prints it: first in INPUT
@@ -335,7 +372,7 @@ fn kernel_inner() {
     }];
     let r = e.apply(&with_dns6).unwrap();
     assert!(r.rules_ok, "{r:?}");
-    assert_eq!(rules(&b, Family::V6, DNS6), chain_rules(Family::V6, DNS6));
+    assert_eq!(rules(&b, Family::V6, DNS6), chain_rules(Family::V6, DNS6, &[]));
     let input = rules(&b, Family::V6, "INPUT");
     assert_eq!(&input[..2], &dns6_rules("eth9", false)[..], "{input:#?}");
     let fwd6 = rules(&b, Family::V6, "FORWARD");
@@ -366,7 +403,7 @@ fn kernel_inner() {
             .iter()
             .any(|r| r.contains("PICKET"))
     );
-    assert_eq!(rules(&b, Family::V4, FWD), chain_rules(Family::V4, FWD));
+    assert_eq!(rules(&b, Family::V4, FWD), chain_rules(Family::V4, FWD, &pairs));
     let r = e.enable();
     assert!(r.rules_ok, "{r:?}");
 
@@ -378,6 +415,438 @@ fn kernel_inner() {
     assert_eq!(rep.repaired, vec!["jump4:lo".to_string()]);
 
     unifi_layouts();
+
+    // Per-device grants against real forwarding, in a network namespace of their own.
+    let exe = std::env::current_exe().unwrap();
+    let st = Command::new("unshare")
+        .arg("-n")
+        .arg(&exe)
+        .args(["--exact", "kernel_grants", "--nocapture", "--test-threads=1"])
+        .env(GRANTS, "1")
+        .status()
+        .unwrap();
+    assert!(st.success(), "the per-device grant scenario failed ({st})");
+}
+
+const GRANTS: &str = "PICKET_HELPER_KERNEL_GRANTS";
+/// The role a re-run of this binary plays in [`kernel_grants`]: `recv` or `send`.
+const ROLE: &str = "PICKET_HELPER_KERNEL_ROLE";
+/// The UDP port every test datagram goes to.
+const PORT: u16 = 9000;
+/// Each client's source port, which tells the receiver who sent a datagram from the shared
+/// address.
+const A_PORT: u16 = 1111;
+const B_PORT: u16 = 2222;
+
+/// The addresses of one family: each client's own subnet address and the gateway's, the source
+/// address both clients hold, and the receiver's administrator exception and blocked
+/// destination.
+struct Net {
+    f: Family,
+    a: (&'static str, &'static str),
+    b: (&'static str, &'static str),
+    prefix: u8,
+    shared: &'static str,
+    gw_out: &'static str,
+    exception: &'static str,
+    blocked: &'static str,
+    out_prefix: u8,
+}
+
+const NET4: Net = Net {
+    f: Family::V4,
+    a: ("10.1.0.1", "10.1.0.2"),
+    b: ("10.2.0.1", "10.2.0.2"),
+    prefix: 24,
+    shared: "192.0.2.50",
+    gw_out: "203.0.113.1",
+    exception: "203.0.113.2",
+    blocked: "203.0.113.5",
+    out_prefix: 24,
+};
+
+const NET6: Net = Net {
+    f: Family::V6,
+    a: ("fd0a::1", "fd0a::2"),
+    b: ("fd0b::1", "fd0b::2"),
+    prefix: 64,
+    shared: "fd99::50",
+    gw_out: "2001:db8:5::1",
+    exception: "2001:db8:5::2",
+    blocked: "2001:db8:5::5",
+    out_prefix: 64,
+};
+
+fn run(cmd: &str, args: &[&str]) {
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("{cmd}: {e}"));
+    assert!(
+        out.status.success(),
+        "{cmd} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `ip` in the network namespace of `pid` (`None`: this one).
+fn ip_in(pid: Option<u32>, args: &[&str]) {
+    match pid {
+        None => run("ip", args),
+        Some(p) => {
+            let mut v = vec!["-t".to_string(), p.to_string(), "-n".into(), "ip".into()];
+            v.extend(args.iter().map(|a| a.to_string()));
+            let v: Vec<&str> = v.iter().map(String::as_str).collect();
+            run("nsenter", &v);
+        }
+    }
+}
+
+fn sysctl(path: &str, v: &str) {
+    std::fs::write(format!("/proc/sys/{path}"), v).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+/// A process holding a network namespace of its own, killed on drop.
+struct Ns(std::process::Child);
+
+impl Ns {
+    fn new() -> Ns {
+        // Dropped (killed and reaped) whatever happens below.
+        let ns = Ns(Command::new("unshare")
+            .args(["-n", "sleep", "60"])
+            .spawn()
+            .unwrap());
+        // Until `unshare` has switched namespaces and exec'd `sleep`.
+        let pid = ns.pid();
+        let me = std::fs::read_link("/proc/self/ns/net").unwrap();
+        for _ in 0..200 {
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            let other = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok();
+            if comm.trim() == "sleep" && other.is_some_and(|n| n != me) {
+                return ns;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the namespace process didn't start");
+    }
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for Ns {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort cleanup of a process that may have exited"
+    )]
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// What the receiver got: (destination, sender's source address, sender's source port).
+type Got = std::collections::BTreeSet<(IpAddr, IpAddr, u16)>;
+
+/// Runs a receiver in `recv`'s namespace, both clients' datagrams to every destination while it
+/// listens, and returns what it got.
+fn exchange(recv: &Ns, a: &Ns, b: &Ns) -> Got {
+    use std::io::{BufRead, BufReader};
+    let exe = std::env::current_exe().unwrap();
+    let mut r = Command::new("nsenter")
+        .args(["-t", &recv.pid().to_string(), "-n"])
+        .arg(&exe)
+        .args(["--exact", "kernel_role", "--nocapture", "--test-threads=1"])
+        .env(ROLE, "recv")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(r.stdout.take().unwrap()).lines();
+    loop {
+        // libtest's `test kernel_role ... ` comes first, on the same line.
+        let l = lines.next().expect("receiver output").unwrap();
+        if l.ends_with("ready") {
+            break;
+        }
+    }
+    for (ns, port) in [(a, A_PORT), (b, B_PORT)] {
+        let st = Command::new("nsenter")
+            .args(["-t", &ns.pid().to_string(), "-n"])
+            .arg(&exe)
+            .args(["--exact", "kernel_role", "--nocapture", "--test-threads=1"])
+            .env(ROLE, format!("send:{port}"))
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "sender failed");
+    }
+    // The last datagrams are forwarded within this; then the receiver stops.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(r.stdin.take());
+    let mut got = Got::new();
+    for l in lines {
+        let l = l.unwrap();
+        if let Some(rest) = l.strip_prefix("got ") {
+            let v: Vec<&str> = rest.split(' ').collect();
+            if let [dst, src, port] = v[..] {
+                got.insert((ip(dst), ip(src), port.parse().unwrap()));
+            }
+        }
+    }
+    assert!(r.wait().unwrap().success(), "receiver failed");
+    got
+}
+
+/// What each client reaches, per family: `(exception, blocked)`.
+fn reach(got: &Got, n: &Net, port: u16) -> (bool, bool) {
+    let has = |dst: &str| got.contains(&(ip(dst), ip(n.shared), port));
+    (has(n.exception), has(n.blocked))
+}
+
+/// A re-run of this binary in another namespace: the receiver or a client.
+#[test]
+fn kernel_role() {
+    let Ok(role) = std::env::var(ROLE) else { return };
+    let dsts: Vec<IpAddr> = [NET4, NET6]
+        .iter()
+        .flat_map(|n| [ip(n.exception), ip(n.blocked)])
+        .collect();
+    if role == "recv" {
+        // Until stdin closes (the clients are done), at most 10 s.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = done.clone();
+        std::thread::spawn(move || {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "stdin closing (or failing) both mean the clients are done"
+            )]
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            d.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let socks: Vec<std::net::UdpSocket> = dsts
+            .iter()
+            .map(|d| {
+                let s = std::net::UdpSocket::bind((*d, PORT)).unwrap();
+                s.set_nonblocking(true).unwrap();
+                s
+            })
+            .collect();
+        println!("ready");
+        let mut buf = [0u8; 64];
+        loop {
+            let last = done.load(std::sync::atomic::Ordering::SeqCst) || std::time::Instant::now() > deadline;
+            for (s, d) in socks.iter().zip(&dsts) {
+                while let Ok((_, from)) = s.recv_from(&mut buf) {
+                    println!("got {d} {} {}", from.ip(), from.port());
+                }
+            }
+            if last {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let port: u16 = role.strip_prefix("send:").unwrap().parse().unwrap();
+    for n in [NET4, NET6] {
+        // A client without the address (it moved) sends nothing from it.
+        let Ok(s) = std::net::UdpSocket::bind((ip(n.shared), port)) else {
+            continue;
+        };
+        for d in [n.exception, n.blocked] {
+            for _ in 0..3 {
+                // A refused datagram may come back as an error on a later send: ignored.
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the receiver decides what got through"
+                )]
+                let _ = s.send_to(b"picket", (ip(d), PORT));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+/// Two clients on separate protected interfaces hold the same additional source address (an
+/// overlapping network). The gateway forwards with an administrator exception and a final
+/// reject; Picket enforces on both interfaces. A per-device grant for one client's interface
+/// lets only that client through, in both families; a grant without an interface is refused.
+#[test]
+fn kernel_grants() {
+    if std::env::var(GRANTS).is_err() {
+        return;
+    }
+    sysctl("net/ipv4/ip_forward", "1");
+    sysctl("net/ipv6/conf/all/forwarding", "1");
+    for c in ["all", "default"] {
+        sysctl(&format!("net/ipv4/conf/{c}/rp_filter"), "0");
+    }
+    ip_in(None, &["link", "set", "lo", "up"]);
+    let (a, b, recv) = (Ns::new(), Ns::new(), Ns::new());
+    // Fixed MACs and permanent neighbour entries: no datagram waits on address resolution.
+    let mac = |dev: &str| format!("02:00:00:00:{:02x}:{:02x}", dev.as_bytes()[0], dev.as_bytes()[1]);
+    for (ns, here, there) in [(&a, "a0", "a1"), (&b, "b0", "b1"), (&recv, "r0", "r1")] {
+        let pid = ns.pid().to_string();
+        ip_in(
+            None,
+            &[
+                "link", "add", here, "type", "veth", "peer", "name", there, "netns", &pid,
+            ],
+        );
+        ip_in(None, &["link", "set", here, "address", &mac(here), "up"]);
+        ip_in(
+            Some(ns.pid()),
+            &["link", "set", there, "address", &mac(there), "up"],
+        );
+        ip_in(Some(ns.pid()), &["link", "set", "lo", "up"]);
+    }
+    let neigh = |pid: Option<u32>, addr: &str, dev: &str, peer: &str| {
+        ip_in(
+            pid,
+            &[
+                "neigh",
+                "replace",
+                addr,
+                "lladdr",
+                &mac(peer),
+                "dev",
+                dev,
+                "nud",
+                "permanent",
+            ],
+        );
+    };
+    for n in [NET4, NET6] {
+        let six = n.f == Family::V6;
+        let addr = |a: &str, p: u8| format!("{a}/{p}");
+        let host = if six { 128 } else { 32 };
+        let add = |pid: Option<u32>, dev: &str, a: String| {
+            let mut v = vec!["addr", "add", a.as_str(), "dev", dev];
+            if six {
+                v.push("nodad");
+            }
+            ip_in(pid, &v);
+        };
+        for (ns, (gw, me), here, there) in [(&a, n.a, "a0", "a1"), (&b, n.b, "b0", "b1")] {
+            add(None, here, addr(gw, n.prefix));
+            add(Some(ns.pid()), there, addr(me, n.prefix));
+            add(Some(ns.pid()), there, addr(n.shared, host));
+            ip_in(Some(ns.pid()), &["route", "add", "default", "via", gw]);
+            neigh(Some(ns.pid()), gw, there, here);
+        }
+        add(None, "r0", addr(n.gw_out, n.out_prefix));
+        add(Some(recv.pid()), "r1", addr(n.exception, n.out_prefix));
+        add(Some(recv.pid()), "r1", addr(n.blocked, n.out_prefix));
+        // A route back, so a reverse-path filter there takes the datagrams (never used: UDP).
+        ip_in(Some(recv.pid()), &["route", "add", "default", "via", n.gw_out]);
+        neigh(None, n.exception, "r0", "r1");
+        neigh(None, n.blocked, "r0", "r1");
+    }
+    for i in ["a0", "b0", "r0"] {
+        sysctl(&format!("net/ipv4/conf/{i}/rp_filter"), "0");
+    }
+
+    // The gateway: established traffic, the administrator's exception, then the block.
+    for n in [NET4, NET6] {
+        let t = format!(
+            "*filter\n-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A FORWARD -d {} -j ACCEPT\n-A FORWARD -j REJECT\nCOMMIT\n",
+            n.exception
+        );
+        assert!(restore_raw(n.f, t.as_bytes(), true), "{t}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let back = Arc::new(RealBackend::new(dir.path().to_path_buf()));
+    let mut e = Engine::new(back.clone(), Shared::new(), Platform::Debian);
+    e.startup();
+    let both = ApplyRequest {
+        interfaces: vec![
+            InterfaceMode {
+                name: "a0".into(),
+                mode: FwMode::Enforce,
+            },
+            InterfaceMode {
+                name: "b0".into(),
+                mode: FwMode::Enforce,
+            },
+        ],
+        redirect: vec![],
+    };
+    let r = e.apply(&both).unwrap();
+    assert!(r.rules_ok, "{r:?}");
+
+    // No grant: both reach the exception, neither the blocked destination.
+    let got = exchange(&recv, &a, &b);
+    for n in [NET4, NET6] {
+        assert_eq!(reach(&got, &n, A_PORT), (true, false), "{:?} {got:?}", n.f);
+        assert_eq!(reach(&got, &n, B_PORT), (true, false), "{:?} {got:?}", n.f);
+    }
+
+    // The helper's checks on an `ensure`: an entry without the interface it is for is refused.
+    let entry = |n: &Net, ingress: Option<&str>| SetEntry {
+        set: if n.f == Family::V4 {
+            sets::PICKET4
+        } else {
+            sets::PICKET6
+        }
+        .into(),
+        src: Some(ip(n.shared)),
+        dst: ip(n.blocked),
+        timeout_s: 90,
+        ingress: ingress.map(ifname),
+    };
+    for n in [NET4, NET6] {
+        assert_eq!(to_op(&entry(&n, None), true), Err("missing_ingress"));
+    }
+    // A grant to the shared source on a0 (client A's interface): A gets through, B doesn't.
+    let ops: Vec<SetOp> = [NET4, NET6]
+        .iter()
+        .map(|n| to_op(&entry(n, Some("a0")), true).unwrap())
+        .collect();
+    assert!(back.ipset_add(&ops).iter().all(Result::is_ok));
+    let got = exchange(&recv, &a, &b);
+    for n in [NET4, NET6] {
+        assert_eq!(reach(&got, &n, A_PORT), (true, true), "{:?} {got:?}", n.f);
+        assert_eq!(reach(&got, &n, B_PORT), (true, false), "{:?} {got:?}", n.f);
+    }
+
+    // The address moves: client A gives it up, and b0 still has no entry for it.
+    for n in [NET4, NET6] {
+        let host = if n.f == Family::V6 { 128 } else { 32 };
+        ip_in(
+            Some(a.pid()),
+            &["addr", "del", &format!("{}/{host}", n.shared), "dev", "a1"],
+        );
+    }
+    let got = exchange(&recv, &a, &b);
+    for n in [NET4, NET6] {
+        assert_eq!(reach(&got, &n, A_PORT), (false, false), "{:?} {got:?}", n.f);
+        assert_eq!(reach(&got, &n, B_PORT), (true, false), "{:?} {got:?}", n.f);
+    }
+    // a0 stops being protected: its sets go with their entries, so client A, back with the
+    // address once a0 is protected again, finds nothing left over.
+    let mut only_b = both.clone();
+    only_b.interfaces[0].mode = FwMode::Off;
+    assert!(e.apply(&only_b).unwrap().rules_ok);
+    for v4 in [true, false] {
+        assert!(back.ipset_header(&pair_set(v4, &ifname("a0"))).unwrap().is_none());
+    }
+    assert!(e.apply(&both).unwrap().rules_ok);
+    for n in [NET4, NET6] {
+        let host = if n.f == Family::V6 { 128 } else { 32 };
+        let mut v = vec!["addr", "add"];
+        let a_addr = format!("{}/{host}", n.shared);
+        v.extend([a_addr.as_str(), "dev", "a1"]);
+        if n.f == Family::V6 {
+            v.push("nodad");
+        }
+        ip_in(Some(a.pid()), &v);
+    }
+    let got = exchange(&recv, &a, &b);
+    for n in [NET4, NET6] {
+        assert_eq!(reach(&got, &n, A_PORT), (true, false), "{:?} {got:?}", n.f);
+        assert_eq!(reach(&got, &n, B_PORT), (true, false), "{:?} {got:?}", n.f);
+    }
 }
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
@@ -409,7 +878,7 @@ fn unifi_table(f: Family, fixture: &str) -> String {
             .replace("UBIOS_local_zoned_subnets", "UBIOS6_local_zoned_subnets")
             .replace("UBIOS_GRP_", "UBIOS6_GRP_")
             .replace("icmp-port-unreachable", "icmp6-port-unreachable")
-            .replace("picket4 ", "picket6 ")
+            .replace("picket4-", "picket6-")
             .replace("picket-g4", "picket-g6");
     }
     FakeTable::from_text(&s).render("filter", false)

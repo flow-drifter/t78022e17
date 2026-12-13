@@ -88,11 +88,24 @@ pub fn start() -> Helper {
 }
 
 impl Helper {
-    /// The live members of a set as (src, dst, remaining seconds).
+    /// The live members of a set as (src, dst, remaining seconds): of a per-device set, every
+    /// interface's.
     pub fn members(&self, set: &str) -> Vec<(std::net::IpAddr, Option<std::net::IpAddr>, Option<u32>)> {
-        self.b
-            .members(set)
-            .into_iter()
+        let names: Vec<String> = if set == "picket4" || set == "picket6" {
+            let prefix = format!("{set}-");
+            self.b
+                .st()
+                .sets
+                .keys()
+                .filter(|n| n.starts_with(&prefix))
+                .cloned()
+                .collect()
+        } else {
+            vec![set.to_string()]
+        };
+        names
+            .iter()
+            .flat_map(|n| self.b.members(n))
             .map(|(e, t)| (e.ip, e.ip2, t))
             .collect()
     }

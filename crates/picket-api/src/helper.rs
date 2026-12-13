@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::edge_config::FwMode;
 
 /// Protocol version checked at `hello`; a mismatch makes the edge refuse to start.
-pub const PROTO_VERSION: u32 = 2;
+pub const PROTO_VERSION: u32 = 3;
 /// Largest frame on either side.
 pub const MAX_FRAME: usize = 1 << 20;
 /// Largest `dump` page.
@@ -26,7 +26,90 @@ pub const MAX_LOCAL_DST_NETS: usize = 1024;
 /// reported `too_large`.
 pub const MAX_LOCAL_DST_TOTAL: usize = 4096;
 
-/// The four timed sets `ensure` and `delete` may touch.
+/// A kernel interface name as Picket puts it in a rule or a set name: 1–15 bytes of ASCII
+/// letters, digits, `.`, `_` and `-`, not starting with `-`, and neither `.` nor `..` (no `+`
+/// wildcard, quotes or spaces). Held inline, so a key carrying one stays `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IfName {
+    len: u8,
+    buf: [u8; IfName::MAX],
+}
+
+impl IfName {
+    /// `IFNAMSIZ` - 1.
+    pub const MAX: usize = 15;
+
+    /// Whether `s` is such a name.
+    pub fn valid(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= Self::MAX
+            && s != "."
+            && s != ".."
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+
+    pub fn new(s: &str) -> Option<IfName> {
+        if !Self::valid(s) {
+            return None;
+        }
+        let mut buf = [0u8; Self::MAX];
+        buf[..s.len()].copy_from_slice(s.as_bytes());
+        Some(IfName {
+            len: u8::try_from(s.len()).ok()?,
+            buf,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only ever built from a valid (ASCII) name.
+        std::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+impl Ord for IfName {
+    /// By name.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for IfName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Debug for IfName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for IfName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for IfName {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for IfName {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        IfName::new(&s).ok_or_else(|| serde::de::Error::custom("invalid interface name"))
+    }
+}
+
+/// The four timed sets `ensure` and `delete` may touch. `picket4` and `picket6` name a family's
+/// per-device entries; each protected interface has its own kernel set of them
+/// ([`sets::pair_set`]), matched only on traffic that interface receives, so an entry carries the
+/// interface it was granted on (`ingress`).
 pub mod sets {
     pub const PICKET4: &str = "picket4";
     pub const PICKET6: &str = "picket6";
@@ -39,6 +122,12 @@ pub mod sets {
     pub const PICKET_GW6: &str = "picket-gw6";
     pub const MAXELEM: u32 = 262_144;
     pub const DEFAULT_TIMEOUT_S: u32 = 300;
+
+    /// The kernel set holding `picket4` (`v4`) or `picket6` entries granted on `ingress`:
+    /// `picket4-<ingress>` (at most 23 bytes, within ipset's 31).
+    pub fn pair_set(v4: bool, ingress: &super::IfName) -> String {
+        format!("{}-{ingress}", if v4 { PICKET4 } else { PICKET6 })
+    }
 }
 
 /// One frame on the helper socket.
@@ -148,6 +237,10 @@ pub struct SetEntry {
     pub dst: IpAddr,
     #[serde(default)]
     pub timeout_s: u32,
+    /// The interface a `picket4`/`picket6` entry is granted on: only traffic arriving there
+    /// matches it. Required for those sets, refused for the global ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<IfName>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +335,9 @@ pub struct DumpEntry {
     /// timeout (permanent, so not Picket's own).
     #[serde(default)]
     pub timeout_s: u32,
+    /// The interface a `picket4`/`picket6` entry is granted on (its kernel set's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<IfName>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -434,5 +530,49 @@ mod tests {
         assert_eq!(s.rejects, 3);
         let a: ApplyResponse = serde_json::from_str(r#"{"ok":true,"unknown_field":1}"#).unwrap();
         assert!(a.ok && !a.rules_ok && a.pending.is_empty());
+    }
+
+    #[test]
+    fn interface_names_are_plain_kernel_names() {
+        for bad in [
+            "",
+            "br+",
+            "a b",
+            "br0\"",
+            "-x",
+            "verylonginterface0",
+            "br0;",
+            ".",
+            "..",
+            "eth\n0",
+        ] {
+            assert!(IfName::new(bad).is_none(), "{bad:?}");
+            assert!(serde_json::from_value::<IfName>(serde_json::json!(bad)).is_err());
+        }
+        for good in [
+            "br0",
+            "eth4",
+            "br10",
+            "switch0.10",
+            "wg_0",
+            "vlan-1",
+            "abcdefghijklmno",
+        ] {
+            let n = IfName::new(good).unwrap();
+            assert_eq!(n.as_str(), good);
+            assert_eq!(serde_json::to_value(n).unwrap(), serde_json::json!(good));
+        }
+        let e: SetEntry =
+            serde_json::from_str(r#"{"set":"picket4","src":"10.0.0.1","dst":"1.1.1.1","ingress":"br10"}"#)
+                .unwrap();
+        assert_eq!(e.ingress, IfName::new("br10"));
+        assert_eq!(
+            sets::pair_set(true, &IfName::new("br10").unwrap()),
+            "picket4-br10"
+        );
+        assert_eq!(
+            sets::pair_set(false, &IfName::new("abcdefghijklmno").unwrap()).len(),
+            23
+        );
     }
 }

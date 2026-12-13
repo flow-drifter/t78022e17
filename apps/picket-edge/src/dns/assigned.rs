@@ -141,7 +141,7 @@ pub fn peer_ingress(peer: &SocketAddr) -> Option<u32> {
 
 /// The link the route back to `ip` leaves by: the connected subnet of `t` holding it most
 /// specifically. `Err` when two links hold it equally.
-fn route_link(t: &Table, ip: IpAddr) -> Result<Option<u32>, ()> {
+pub(crate) fn route_link(t: &Table, ip: IpAddr) -> Result<Option<u32>, ()> {
     let mut best: Option<(u8, u32)> = None;
     let mut tied = false;
     for (n, l) in &t.nets {

@@ -476,18 +476,19 @@ impl FakeBackend {
         let mut st = self.st();
         let now = st.mono;
         // Expired members are collected once per call (as the kernel's gc would), not per add.
-        let mut purged: Vec<&str> = Vec::new();
+        let mut purged: Vec<String> = Vec::new();
         ops.iter()
             .map(|op| {
-                let Some(s) = st.sets.get_mut(op.set) else {
+                let name = op.kernel_set();
+                let Some(s) = st.sets.get_mut(&*name) else {
                     return Err(IpsetError::Kernel(2));
                 };
                 if Self::elem_family(&op.elem) != s.family {
                     return Err(IpsetError::Kernel(IPSET_ERR_INVALID_FAMILY));
                 }
-                if !purged.contains(&op.set) {
+                if !purged.iter().any(|p| *p == name) {
                     Self::purge(s, now);
-                    purged.push(op.set);
+                    purged.push(name.into_owned());
                 }
                 let t = op.timeout.or(s.timeout);
                 let exp = match t {
@@ -510,7 +511,7 @@ impl FakeBackend {
     fn do_del(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         let mut st = self.st();
         ops.iter()
-            .map(|op| match st.sets.get_mut(op.set) {
+            .map(|op| match st.sets.get_mut(&*op.kernel_set()) {
                 Some(s) => {
                     s.members.remove(&op.elem);
                     Ok(())
@@ -524,7 +525,7 @@ impl FakeBackend {
     fn ctl_write_refused(&self, ops: &[SetOp]) -> Option<Vec<Result<(), IpsetError>>> {
         let st = self.st();
         ops.iter()
-            .any(|op| st.ctl_write_fail.iter().any(|s| s == op.set))
+            .any(|op| st.ctl_write_fail.iter().any(|s| *s == op.kernel_set()))
             .then(|| ops.iter().map(|_| Err(IpsetError::Timeout)).collect())
     }
 
