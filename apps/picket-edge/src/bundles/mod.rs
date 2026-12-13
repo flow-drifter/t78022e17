@@ -2507,22 +2507,19 @@ impl BundleManager {
         }
     }
 
-    /// The runtime maps of a stored config run from disk (edge.md §3 step 5): the stored file
-    /// leaves `bundles` and `verdict_sets` out, `active.json` keeps them.
-    fn disk_config(&self, t: &ActivationTarget) -> Result<Arc<Desired>, Activation> {
-        let r = self.lock_record();
-        match r.maps_for(&t.config_hash) {
+    /// The stored file leaves `bundles` and `verdict_sets` out. Both startup and
+    /// update preflight take them from the config's entry in `active.json`.
+    fn disk_config(r: &Record, hash: &str, config: &Arc<Desired>) -> Result<Arc<Desired>, Activation> {
+        match r.maps_for(hash) {
             Some(m) => {
-                let mut c = Desired::clone(&t.config);
+                let mut c = Desired::clone(config);
                 c.bundles = m.bundles.clone();
                 c.verdict_sets = m.verdict_sets.clone();
                 // Only verdict sets of providers a profile attaches sync, as for a fetched config (#44).
                 crate::dns::runtime::keep_required_providers(&mut c);
                 Ok(Arc::new(c))
             }
-            None if !t.config.bundles.is_empty() || !referenced_bundles(&t.config) => {
-                Ok(Arc::clone(&t.config))
-            }
+            None if !config.bundles.is_empty() || !referenced_bundles(config) => Ok(Arc::clone(config)),
             None => Err(Activation::Retry {
                 at: Box::new(Component::config()),
                 stage: "load".into(),
@@ -2840,7 +2837,7 @@ impl BundleManager {
             self.reload_record(edge);
         }
         let mut cfg = if t.from_disk {
-            match self.disk_config(t) {
+            match Self::disk_config(&self.lock_record(), &t.config_hash, &t.config) {
                 Ok(c) => c,
                 Err(a) => return a,
             }

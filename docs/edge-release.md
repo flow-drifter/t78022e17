@@ -92,9 +92,12 @@ grants access to the admin socket.
 4. Only the updater writes `bin/.incoming/`. It verifies the files on disk before
    enabling execution and syncs them and their directory. It sends `0xff` to
    request the serving edge's offline policy fingerprint. The edge holds its
-   activation lock while checking that the current policy is stored. If a filter
-   exists only in memory, it closes the socket and keeps serving. The updater
-   leaves completed files in staging for a retry.
+   activation lock while checking the startup order in `state.json` and the
+   bundle and verdict-set targets in `active.json`. A working fallback head
+   must still be available. A bundle already absent can stay absent. If the
+   saved selection has changed or a working filter exists only in memory, the
+   edge closes the socket and keeps serving. The updater leaves completed files
+   in staging for a retry.
 5. The edge sends 32 bytes of BLAKE3 over the JSON tuple of config hash,
    sorted bundle names with full head IDs and cold-part presence, and sorted
    verdict set names with full head IDs. All zeros indicate an edge with no
