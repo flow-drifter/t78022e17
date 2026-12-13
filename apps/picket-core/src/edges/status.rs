@@ -961,6 +961,17 @@ pub async fn on_heartbeat(
         let had = state.edges.hub.live(&edge.id).conditions;
         crate::unifi::conflict_refresh(state, &had, &hb.conditions).await;
     }
+    if let Some(h) = hb.unifi_hint.as_deref()
+        && state
+            .edges
+            .hub
+            .live(&edge.id)
+            .heartbeat
+            .as_ref()
+            .is_none_or(|last| last.unifi_hint.as_deref() != Some(h))
+    {
+        crate::unifi::hint_refresh(state).await;
+    }
     // The interface report, when this heartbeat carries one, is merged into its own field: the
     // heartbeat replaces the last one whole, and most say nothing about interfaces.
     let interfaces = take_interfaces(&mut hb.interfaces, now);

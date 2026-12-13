@@ -72,6 +72,26 @@ pub const CONFLICT_REFRESH_S: i64 = 60;
 /// How long a conflict refresh stays listed for the designated edge.
 pub const CONFLICT_REFRESH_KEEP_S: i64 = 10 * 60;
 
+/// An integrated edge without the controller hints that a read is due (a heartbeat's new
+/// `unifi_hint`: a new or moved device, a new address, a refusal a read may lift): the designated
+/// edge is asked for a read as for a newly reported conflict, within [`CONFLICT_RETRY_S`] of
+/// the last request, so hints from many edges ask for one read. Nothing here waits on the
+/// controller.
+pub async fn hint_refresh(state: &AppState) {
+    let at = state.clock.now();
+    match state
+        .db
+        .write(move |c| {
+            store::request_conflict_refresh(c, at, CONFLICT_RETRY_S).map_err(crate::error::CoreError::from)
+        })
+        .await
+    {
+        Ok(Some(edge)) => state.edges.publisher.trigger(Some(&edge)),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "asking for a UniFi refresh on a hint failed"),
+    }
+}
+
 /// An integrated edge's heartbeat: while it reports an assignment conflict, the designated edge
 /// is asked for a read (`requests.controller_refresh`), so a membership change that resolves it
 /// is seen soon. A conflict the edge didn't report before asks within [`CONFLICT_RETRY_S`], a

@@ -842,6 +842,36 @@ async fn inconsistent_reads_are_refused() {
     assert_eq!(status["sites"][0]["freshness"], "missing", "{status}");
 }
 
+/// An integrated edge's read hint (a heartbeat's new `unifi_hint`) makes core ask the designated
+/// edge for a read; a malformed hint asks nothing, and another hint moments later, from any
+/// edge, shares the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_hint_asks_the_designated_edge_for_one_refresh() {
+    let (c, e1, e2) = setup(json!({})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, false, "Emma")).await;
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_hint"] = json!("not an id!");
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(e1.manifest(None).await.2["requests"]["controller_refresh"].is_null());
+
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_hint"] = json!("0123456789abcdef");
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    until("a refresh request on the designated edge", || async {
+        e1.manifest(None).await.2["requests"]["controller_refresh"].is_string()
+    })
+    .await;
+    let asked = e1.manifest(None).await.2["requests"]["controller_refresh"].clone();
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_hint"] = json!("fedcba9876543210");
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
+    assert!(e2.manifest(None).await.2["requests"]["controller_refresh"].is_null());
+}
+
 /// An integrated edge that reports an assignment conflict makes core ask the designated edge for
 /// a read (`requests.controller_refresh`), so a membership change that resolves it is seen soon;
 /// a conflict on another edge moments later shares that request.

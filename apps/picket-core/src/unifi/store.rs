@@ -717,7 +717,7 @@ pub fn refresh_request(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::
 }
 
 /// Asks the designated edge for a read because an integrated edge reports an assignment
-/// conflict: a new refresh id, unless one was set less than `gap_s` ago (one for every edge, so
+/// conflict or hints that a read is due ([`super::hint_refresh`]): a new refresh id, unless one was set less than `gap_s` ago (one for every edge, so
 /// conflicts on many edges ask for one read). A time ahead of `now` (a clock set back) never
 /// holds one off. Returns the designated edge when a new id was set.
 pub fn request_conflict_refresh(
