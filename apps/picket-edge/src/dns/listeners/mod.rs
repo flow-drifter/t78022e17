@@ -558,16 +558,47 @@ fn bind(
     })
 }
 
-/// A wildcard IPv6 DNS bind serves both families. Other binds serve their own family only.
+/// IPv6 wildcard sockets are dual stack. An IPv4 wildcard covers IPv4 only.
+fn serves(bind: SocketAddr, target: SocketAddr) -> bool {
+    let ip = bind.ip().to_canonical();
+    let dest = target.ip().to_canonical();
+    bind.port() == target.port()
+        && (ip == dest || (picket_api::is_unspecified(ip) && (ip.is_ipv6() || dest.is_ipv4())))
+}
+
 fn serves_held(local: &[SocketAddr], held: &[SocketAddr]) -> bool {
-    local.iter().any(|a| {
-        held.iter().any(|t| {
-            let bind = a.ip().to_canonical();
-            let dest = t.ip().to_canonical();
-            a.port() == t.port()
-                && (bind == dest || (picket_api::is_unspecified(bind) && (bind.is_ipv6() || dest.is_ipv4())))
-        })
-    })
+    local.iter().any(|&a| held.iter().any(|&t| serves(a, t)))
+}
+
+/// Keeping the old TCP socket open would prevent this DNS listener from binding.
+fn overlaps(local: &[SocketAddr], desired: SocketAddr) -> bool {
+    local
+        .iter()
+        .any(|&old| serves(old, desired) || serves(desired, old))
+}
+
+#[test]
+fn dns_rebind_releases_only_conflicting_sockets() {
+    let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+    let v4 = at("192.0.2.1:53");
+    let v6 = at("[2001:db8::1]:53");
+    let any4 = at("0.0.0.0:53");
+    let any6 = at("[::]:53");
+    for (a, b) in [(v4, v4), (any4, v4), (any6, v4), (any6, v6), (any6, any4)] {
+        assert!(overlaps(&[a], b));
+        assert!(overlaps(&[b], a));
+    }
+    for (a, b) in [
+        (v4, v6),
+        (any4, v6),
+        (v4, at("192.0.2.2:53")),
+        (any6, at("0.0.0.0:5353")),
+    ] {
+        assert!(!overlaps(&[a], b));
+        assert!(!overlaps(&[b], a));
+    }
+    assert!(!serves_held(&[any4], &[v6]));
+    assert!(serves_held(&[any6], &[v4, v6]));
 }
 
 /// Writes the held targets and retained listeners to `state.json` when they changed.
@@ -632,11 +663,11 @@ async fn retain_redirects(
         .filter(|s| bound.get(&s.id).is_some_and(|b| b.spec.load().same_sockets(s)))
         .map(|s| Arc::clone(&s.id))
         .collect();
-    // A different address or protocol on the same port cannot serve an old DNS redirect.
+    // Release a conflicting DNS socket before rebinding. Disjoint addresses can stay live.
     let wanted = |local: &[SocketAddr]| {
         desired.iter().any(|s| {
             s.proto == ListenerProto::Dns
-                && s.bind.is_some_and(|a| local.contains(&a))
+                && s.bind.is_some_and(|a| overlaps(local, a))
                 && allowed(binds, &s.bind_text)
                 && !open_wildcard(s)
         })
