@@ -91,7 +91,7 @@ pub fn previous_dir(data_dir: &Path, op: &str) -> PathBuf {
     sub(data_dir, "previous", op)
 }
 
-/// Where a candidate that failed to start is moved by the rollback (kept for [`WINDOW`]).
+/// Where rollback moves a failed trial. Only archive restores keep it for [`WINDOW`].
 pub fn failed_dir(data_dir: &Path, op: &str) -> PathBuf {
     sub(data_dir, "failed", op)
 }
@@ -252,9 +252,9 @@ impl State {
         Ok(())
     }
 
-    /// Moves a final current operation into `recent`, which keeps the last [`RECENT`] and any
-    /// older one whose parked state is still kept: the history is also what [`expire`] keeps
-    /// directories by, so later refusals never shorten a parked instance's window.
+    /// Moves a final current operation into `recent`. Keep the last [`RECENT`] operations,
+    /// failure diagnostics for [`WINDOW`] and any operation whose parked state [`expire`]
+    /// still needs to preserve.
     pub fn settle(&mut self) {
         if let Some(op) = self.current.take_if(|o| o.phase.is_final()) {
             if op.phase == Phase::Failed
@@ -268,7 +268,7 @@ impl State {
         let mut n = 0;
         self.recent.retain(|o| {
             n += 1;
-            n <= RECENT || keeps_parked(o, now)
+            n <= RECENT || keep_beyond_recent(o, now)
         });
     }
 
@@ -474,8 +474,7 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     Ok(out)
 }
 
-/// `o`'s parked instance (`previous/`) or failed one (`failed/`) is still kept at `now`.
-fn keeps_parked(o: &Operation, now: jiff::Timestamp) -> bool {
+fn keep_beyond_recent(o: &Operation, now: jiff::Timestamp) -> bool {
     let until = |t: Option<&str>| t.and_then(crate::util::parse_ts);
     until(o.previous_kept_until.as_deref()).is_some_and(|u| u > now)
         || (o.phase == Phase::Failed
@@ -499,8 +498,8 @@ pub fn write_op(data_dir: &Path, op: &Operation) -> Result<()> {
     write_state(data_dir, &st)
 }
 
-/// Removes parked and failed states past [`WINDOW`], and anything under `recovery/` no
-/// operation names (an upload or candidate a stop left behind). Best effort.
+/// Best-effort cleanup after the restored files and journal are durable.
+/// A failed upgrade only needs its diagnostic and retry block from here on.
 fn expire(data_dir: &Path, st: &State) {
     let now = host_now();
     let current = st.current.as_ref().map(|o| o.id.as_str());
@@ -516,6 +515,7 @@ fn expire(data_dir: &Path, st: &State) {
     let keep_failed = |id: &str| {
         st.recent.iter().any(|o| {
             o.id == id
+                && o.upgrade_to.is_none()
                 && o.finished_at
                     .as_deref()
                     .and_then(crate::util::parse_ts)
