@@ -278,19 +278,20 @@ impl Run<'_> {
             );
         }
 
+        let fail = |failed_stage, reason: String| {
+            log(&format!("{failed_stage}: {reason}"));
+            self.finish(
+                &pending_file,
+                Outcome::Failed,
+                Some(failed_stage),
+                request_id.clone(),
+                version.clone(),
+            )
+        };
         let manifest =
             match release::authenticate(&pending, &self.settings.release_keys, &self.sys.host_arch()) {
                 Ok(manifest) => manifest,
-                Err(e) => {
-                    log(&format!("verify: {e}"));
-                    return self.finish(
-                        &pending_file,
-                        Outcome::Failed,
-                        Some(stage::VERIFY),
-                        request_id,
-                        version,
-                    );
-                }
+                Err(e) => return fail(stage::VERIFY, e.to_string()),
             };
         let (created_version_dir, _sender) = match release::stage(
             &self.bin,
@@ -301,30 +302,7 @@ impl Run<'_> {
             &self.result_id,
         ) {
             Ok(staged) => staged,
-            Err(e) => {
-                log(&format!("stage: {e}"));
-                return self.finish(
-                    &pending_file,
-                    Outcome::Failed,
-                    Some(stage::STAGE),
-                    request_id,
-                    version,
-                );
-            }
-        };
-        let fail_before_snapshot = |e: String| {
-            log(&format!("units: {e}"));
-            if created_version_dir {
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                let _ = self.bin.remove(&version);
-            }
-            self.finish(
-                &pending_file,
-                Outcome::Failed,
-                Some(stage::UNITS),
-                request_id.clone(),
-                version.clone(),
-            )
+            Err(e) => return fail(stage::STAGE, e.to_string()),
         };
 
         // Units: the only new-release code run as root before readiness.
@@ -340,7 +318,12 @@ impl Run<'_> {
             .and_then(|raw| units::parse_units_output(&raw).map_err(|e| format!("{version}'s `units`: {e}")))
         {
             Ok(u) => u,
-            Err(e) => return fail_before_snapshot(e),
+            Err(e) => {
+                if created_version_dir && let Err(err) = self.bin.remove(&version) {
+                    log(&format!("can't delete bin/{version}: {err}"));
+                }
+                return fail(stage::UNITS, e);
+            }
         };
 
         // Snapshot.
@@ -348,15 +331,10 @@ impl Run<'_> {
             match self.take_snapshot(&new_units, &pending, created_version_dir, current.clone()) {
                 Ok(s) => s,
                 Err(e) => {
-                    #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                    let _ = self.bin.remove(snapshot::TEMP_NAME);
-                    return fail_before_snapshot(format!("snapshot: {e}"));
+                    self.discard_unapplied_snapshot(created_version_dir, &version);
+                    return fail(stage::STAGE, format!("snapshot: {e}"));
                 }
             };
-        if let Err(e) = self.sys.checkpoint("snapshot-written") {
-            return self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file);
-        }
-
         // Retire, write, enable, switch, restart.
         if let Err(e) = self.apply(&snap, &new_units, &masked, &version) {
             return self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file);
@@ -460,11 +438,19 @@ impl Run<'_> {
         let mut recorded = BTreeMap::new();
         for (name, entry) in &installed {
             let en = self.sd.is_enabled(name)?;
-            let active = self.sd.is_active(name)? == "active";
+            let state = self.sd.is_active(name)?;
+            // Disabled and inactive units still report a state. An empty
+            // response cannot tell rollback how to restore this unit.
+            if en.is_empty() || state.is_empty() {
+                crate::bail!("systemctl did not report the installed state of {name}");
+            }
             if entry.is_mask() || en.starts_with("masked") {
                 masked.insert(name.clone());
             }
-            recorded.insert(name.clone(), snapshot::snap_unit(entry, en == "enabled", active));
+            recorded.insert(
+                name.clone(),
+                snapshot::snap_unit(entry, en == "enabled", state == "active"),
+            );
         }
         for name in new_units.keys().filter(|n| !installed.contains_key(*n)) {
             // A runtime mask (/run/systemd/system) has no file here.
@@ -484,6 +470,7 @@ impl Run<'_> {
             units: recorded,
         };
         snapshot::write(&self.bin, self.sys, &manifest, &installed).context("can't write the snapshot")?;
+        self.sys.checkpoint("snapshot-written")?;
         Ok((
             Snapshot {
                 manifest,
@@ -491,6 +478,20 @@ impl Run<'_> {
             },
             masked,
         ))
+    }
+
+    /// No units or links have changed. A failed directory sync can leave the
+    /// snapshot under its final name. Keep the previous release in place.
+    fn discard_unapplied_snapshot(&self, created_version_dir: bool, version: &str) {
+        if let Err(e) = self.bin.remove(snapshot::TEMP_NAME) {
+            log(&format!("can't remove temporary snapshot: {e}"));
+        }
+        if let Err(e) = snapshot::delete(&self.bin, self.sys) {
+            log(&format!("can't remove unused snapshot: {e}"));
+        }
+        if created_version_dir && let Err(e) = release::restage(&self.bin, version) {
+            log(&format!("can't return bin/{version} to staging: {e}"));
+        }
     }
 
     /// Step 3 after the snapshot: retire, write, enable, switch, restart.
@@ -924,12 +925,10 @@ impl Run<'_> {
         }
     }
 
-    /// Writes `bin/update-result.json` (`root:picket`, 0640), retrying a failure with backoff at
-    /// most 3 times, as a rollback step. A result that still can't be written means the run
-    /// hasn't recorded its end, so it keeps `pending.json` (edge.md §14, Interrupted update: a run
-    /// deletes it only when it ends) and the run exits non-zero. The next run then finds the
-    /// update installed and records `ok`, or, after a rollback, tries the update again as after
-    /// a power cut at that point; either way the edge gets an outcome once the write works.
+    /// Writes `bin/update-result.json` (`root:picket`, 0640), retrying with backoff.
+    /// If the write still fails, keep `pending.json` and exit non-zero. On the
+    /// next run a snapshot without a matching result triggers rollback before
+    /// the updater tries the pending request again.
     fn write_result(
         &self,
         outcome: Outcome,

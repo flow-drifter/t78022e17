@@ -111,8 +111,10 @@ fn receive(stream: &mut UnixStream, out: &mut File, mut remaining: u64, deadline
 pub(crate) fn restage(bin: &Dir, version: &str) -> io::Result<()> {
     if bin.lstat(version)?.is_some() {
         let dir = bin.subdir(version)?;
-        dir.file().set_permissions(Permissions::from_mode(0o700))?;
+        // If the rename fails, a later handoff can still reuse the published
+        // directory with its installed permissions.
         bin.rename(version, INCOMING)?;
+        dir.file().set_permissions(Permissions::from_mode(0o700))?;
         bin.sync()?;
     }
     Ok(())

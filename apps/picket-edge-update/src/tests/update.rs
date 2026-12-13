@@ -342,6 +342,86 @@ fn a_staging_fault_is_not_a_verification_failure_and_the_release_installs_later(
 }
 
 #[test]
+fn a_snapshot_write_failure_retries_the_same_request_without_retransferring_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    for point in ["snapshot-before-rename", "snapshot-written"] {
+        let w = installed();
+        let before = unit_texts(&w);
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        w.sys.st.borrow_mut().fail_checkpoint.insert(point.into());
+        let r = failed(&w, stage::STAGE);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+        assert_eq!(r.version, "1.5.0");
+        assert_unchanged(&w, &before);
+        assert!(!w.exists("/data/picket/bin/.units-prev.tmp"));
+        assert!(!w.exists("/data/picket/bin/.update-handoff.json"));
+        let staged = std::fs::File::open(w.real("/data/picket/bin/.incoming/picket-edge")).unwrap();
+
+        // The source approves this handoff again but has no payload bytes to send.
+        w.sys.st.borrow_mut().fail_checkpoint.clear();
+        for file in w.sys.st.borrow_mut().payloads.values_mut().next().unwrap() {
+            file.clear();
+        }
+        w.pending("1.5.0", Some("req"), false);
+        let r = result(w.update());
+        assert_eq!(r.outcome, Outcome::Ok);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        let installed = w.real("/data/picket/bin/1.5.0/picket-edge");
+        assert_eq!(
+            staged.metadata().unwrap().ino(),
+            installed.metadata().unwrap().ino()
+        );
+        assert!(!w.exists("/data/picket/bin/.incoming"));
+    }
+}
+
+#[test]
+fn missing_systemd_state_for_an_installed_unit_defers_the_switch() {
+    for query in ["is-enabled", "is-active"] {
+        let w = installed();
+        let before = unit_texts(&w);
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        w.sys.fail(&format!("systemctl {query} {EDGE}"), 1);
+        failed(&w, stage::STAGE);
+        assert_unchanged(&w, &before);
+        w.pending("1.5.0", Some("req"), false);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+    }
+}
+
+#[test]
+fn a_capture_failure_leaves_a_retained_downgrade_in_place() {
+    let w = installed();
+    w.release("1.5.0", None);
+    w.pending("1.5.0", None, false);
+    assert_eq!(result(w.update()).outcome, Outcome::Ok);
+    w.sys.clear_calls();
+    let before = unit_texts(&w);
+    w.release("1.4.0", None);
+    w.pending("1.4.0", Some("rollback"), true);
+    // The installed unit exceeds the snapshot reader's size bound.
+    let oversized = w.real("/etc/systemd/system/picket-extra.service");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(1024 * 1024 + 1)
+        .unwrap();
+    failed(&w, stage::STAGE);
+    assert_eq!(w.current().as_deref(), Some("1.5.0"));
+    assert_eq!(w.version_dirs(), ["1.4.0", "1.5.0"]);
+    assert_eq!(unit_texts(&w), before);
+    assert!(mutating(&w.sys.calls()).is_empty());
+    assert!(!w.snapshot_exists());
+    std::fs::remove_file(oversized).unwrap();
+    w.pending("1.4.0", Some("rollback"), true);
+    assert_eq!(result(w.update()).outcome, Outcome::Ok);
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+}
+
+#[test]
 fn invalid_pending_is_handled_once() {
     let cases: Vec<(&str, Setup)> = vec![
         (
