@@ -15,11 +15,16 @@
 //!   none, or a config without a site, drops it at once.
 //! - **Use:** only for the site of the active config, while the clock is synchronised, no
 //!   earlier than the read the lease rests on ([`MAX_SKEW_S`] aside) and before the lease's
-//!   `expires_at`. Time only moves forward for a lease: the latest synchronised time it was
-//!   judged at is kept ([`Assignments::usable`]) and stored in `state.json` when the lease ends
-//!   and every [`FLOOR_EVERY`], so a clock set back, here or across a restart, never revives a
-//!   lease that ended. A restart never renews a lease: the stored one keeps its end, and a
-//!   manifest's older lease for the same assignment doesn't replace a newer one.
+//!   `expires_at`. Time only moves forward for a lease ([`Assignments::usable`]): the latest
+//!   synchronised time a lease was judged at, carried forward by the boot clock
+//!   (`CLOCK_BOOTTIME`, which counts suspend), bounds the time it is judged by, so a clock set
+//!   back or a wake from suspend with a wrong clock never stretches it. That bound is stored in
+//!   `state.json` with the boot's id when a lease is taken, when it ends and every
+//!   [`FLOOR_EVERY`]: a restart within the same boot continues it exactly; after a reboot
+//!   nothing says how long the edge ran past the stored bound, so it counts as the whole
+//!   [`FLOOR_EVERY`] (and a check) later, ending a lease early rather than late. A restart
+//!   never renews a lease: the stored one keeps its end, and a manifest's older lease for the
+//!   same assignment doesn't replace a newer one.
 //!   `unifi_assignment` says why integrated access is refused: `missing`, `expired` or
 //!   `unverifiable`.
 //! - **Applied:** `have.assignment` names the assignment only while it grants under the active
@@ -51,12 +56,13 @@ use crate::state::State;
 /// Most bytes of one assignment.
 pub const MAX_ASSIGNMENT: u64 = 16 << 20;
 /// How often the lease is checked against the clock.
-pub const CHECK_EVERY: Duration = Duration::from_secs(15);
+pub const CHECK_EVERY: Duration = Duration::from_secs(CHECK_EVERY_S.unsigned_abs());
+const CHECK_EVERY_S: i64 = 15;
 /// How far a synchronised clock may be behind the read a lease rests on (the read's time is the
 /// reading edge's): further, and the lease is refused as unverifiable.
 pub const MAX_SKEW_S: i64 = 60;
-/// How often, at most, the time a lease was last judged at is stored while it grants: a restart
-/// with a clock set back extends a lease by no more than this.
+/// How often, at most, the time a lease was last judged at is stored while it grants: after a
+/// reboot the edge counts it as having run this long (and a check) past what was stored.
 pub const FLOOR_EVERY: i64 = 15 * 60;
 
 /// Why integrated access is refused (`unifi_assignment`'s key).
@@ -77,22 +83,82 @@ pub struct Held {
     pub config: Option<String>,
 }
 
+/// The wall clock and the boot clock read together, Unix and boot-clock seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Now {
+    pub wall: i64,
+    /// `CLOCK_BOOTTIME`: monotonic, counting suspend, never set.
+    pub boot: i64,
+}
+
+impl Now {
+    pub fn read() -> Self {
+        let boot = rustix::time::clock_gettime(rustix::time::ClockId::Boottime).tv_sec;
+        Self {
+            wall: jiff::Timestamp::now().as_second(),
+            boot,
+        }
+    }
+}
+
+/// The time leases are judged by, as `state.json` keeps it: no earlier than `at` (Unix seconds)
+/// when the boot clock of boot `boot_id` read `boot_s`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ClockFloor {
+    pub at: i64,
+    pub boot_id: Option<String>,
+    pub boot_s: i64,
+}
+
 /// The assignment held now.
-#[derive(Default)]
 pub struct Assignments {
     held: ArcSwapOption<Held>,
     /// Wakes the lease check.
     pub changed: Notify,
-    /// The latest synchronised time (Unix seconds) a lease was judged at, here or by an earlier
-    /// run: a lease ends by it, whatever the clock says later.
-    floor: AtomicI64,
+    /// The latest synchronised time a lease was judged at (here or by an earlier run) less the
+    /// boot clock then: at boot-clock reading `b` it is at least `b + base`, whatever the wall
+    /// clock says. `i64::MIN` until a time is known.
+    base: AtomicI64,
+    /// This boot's id, stored with the floor.
+    boot_id: Option<String>,
+}
+
+impl Default for Assignments {
+    fn default() -> Self {
+        Self {
+            held: ArcSwapOption::empty(),
+            changed: Notify::new(),
+            base: AtomicI64::new(i64::MIN),
+            boot_id: None,
+        }
+    }
 }
 
 impl Assignments {
     /// From what the last run stored (verified), or none.
     pub fn load(layout: &DataLayout, state: &State) -> Arc<Self> {
-        let s = Arc::new(Self::default());
-        s.floor.store(state.unifi_clock_floor.unwrap_or(0), Relaxed);
+        Self::load_at(layout, state, crate::sysinfo::boot_id(), Now::read().boot)
+    }
+
+    /// [`Self::load`] in boot `boot_id`, its boot clock reading `boot`.
+    fn load_at(layout: &DataLayout, state: &State, boot_id: Option<String>, boot: i64) -> Arc<Self> {
+        let base = match &state.unifi_clock_floor {
+            None => i64::MIN,
+            Some(f) if f.boot_id.is_some() && f.boot_id == boot_id => f.at.saturating_sub(f.boot_s),
+            // Another boot (or one unknown): the edge may have judged leases for up to
+            // FLOOR_EVERY and a check past what it stored before it stopped.
+            Some(f) => {
+                f.at.saturating_add(FLOOR_EVERY)
+                    .saturating_add(CHECK_EVERY_S)
+                    .saturating_sub(boot)
+            }
+        };
+        let s = Arc::new(Self {
+            base: AtomicI64::new(base),
+            boot_id,
+            ..Self::default()
+        });
         if let Some(lease) = state.unifi_assignment.as_ref().filter(|l| lease_ok(l))
             && let Some(bytes) = load_file(layout, &lease.id)
         {
@@ -116,15 +182,15 @@ impl Assignments {
     }
 
     /// The assignment if it may grant access now: one for `site` (the active config's), the
-    /// clock synchronised (`synced`), `now` (Unix seconds) not before its read and, by the
-    /// latest synchronised time seen, before its lease ends. Otherwise why not ([`refusal`]).
+    /// clock synchronised (`synced`), `now` not before its read and, by the time leases are
+    /// judged by ([`Self::time`]), before its lease ends. Otherwise why not ([`refusal`]).
     /// On the query path: nothing allocated, no lock.
-    pub fn usable(&self, site: Option<&str>, synced: bool, now: i64) -> Result<Arc<Held>, &'static str> {
+    pub fn usable(&self, site: Option<&str>, synced: bool, now: Now) -> Result<Arc<Held>, &'static str> {
         let h = self.held().ok_or(refusal::MISSING)?;
         if site != Some(h.assignment.site.as_str()) {
             return Err(refusal::MISSING);
         }
-        if !synced || now.saturating_add(MAX_SKEW_S) < h.lease.observed_at {
+        if !synced || now.wall.saturating_add(MAX_SKEW_S) < h.lease.observed_at {
             return Err(refusal::UNVERIFIABLE);
         }
         if self.observe(now) >= h.lease.expires_at {
@@ -133,21 +199,36 @@ impl Assignments {
         Ok(h)
     }
 
-    /// Notes synchronised time `now`: the latest one seen, never less than what was stored.
-    fn observe(&self, now: i64) -> i64 {
-        let f = self.floor.load(Relaxed);
-        if now > f {
-            // Once a second or so: a store, not a write per query.
-            self.floor.fetch_max(now, Relaxed);
-            now
-        } else {
-            f
+    /// Notes synchronised time `now`, returning [`Self::time`].
+    fn observe(&self, now: Now) -> i64 {
+        let b = now.wall.saturating_sub(now.boot);
+        // Moves only when the wall clock is stepped forward: a load, not a write per query.
+        if b > self.base.load(Relaxed) {
+            self.base.fetch_max(b, Relaxed);
         }
+        self.time(now)
     }
 
-    /// The latest synchronised time a lease was judged at.
-    pub fn floor(&self) -> i64 {
-        self.floor.load(Relaxed)
+    /// The time leases are judged by at `now`: the wall clock's, but never before the latest
+    /// synchronised time a lease was judged at carried forward by the boot clock.
+    pub fn time(&self, now: Now) -> i64 {
+        now.wall.max(self.floor(now).unwrap_or(i64::MIN))
+    }
+
+    /// The latest synchronised time a lease was judged at, carried forward by the boot clock to
+    /// `now`: none until one is known.
+    pub fn floor(&self, now: Now) -> Option<i64> {
+        let b = self.base.load(Relaxed);
+        (b != i64::MIN).then(|| b.saturating_add(now.boot))
+    }
+
+    /// [`Self::floor`] as `state.json` keeps it.
+    pub fn floor_mark(&self, now: Now) -> Option<ClockFloor> {
+        Some(ClockFloor {
+            at: self.floor(now)?,
+            boot_id: self.boot_id.clone(),
+            boot_s: now.boot,
+        })
     }
 
     fn store(&self, h: Option<Held>) {
@@ -263,11 +344,11 @@ pub async fn converge(
         }
         if h.lease != *lease {
             let l = lease.clone();
-            let floor = edge.assignment.floor();
+            let floor = edge.assignment.floor_mark(Now::read());
             edge.state
                 .update_async(move |s| {
                     s.unifi_assignment = Some(l);
-                    s.unifi_clock_floor = Some(floor);
+                    keep_floor(s, floor);
                 })
                 .await?;
         }
@@ -305,6 +386,15 @@ pub async fn converge(
     }
 }
 
+/// Stores `floor` unless what is stored is later.
+fn keep_floor(s: &mut State, floor: Option<ClockFloor>) {
+    if let Some(f) = floor
+        && s.unifi_clock_floor.as_ref().is_none_or(|o| o.at <= f.at)
+    {
+        s.unifi_clock_floor = Some(f);
+    }
+}
+
 /// Fetches and verifies assignment `lease.id` for `site`, then stores it with its lease: what a
 /// restart applies from then on.
 async fn stage(edge: &Edge, client: &CoreClient, lease: &AssignmentLease, site: &str) -> Result<Assignment> {
@@ -325,11 +415,11 @@ async fn stage(edge: &Edge, client: &CoreClient, lease: &AssignmentLease, site: 
     })
     .await??;
     let l = lease.clone();
-    let floor = edge.assignment.floor();
+    let floor = edge.assignment.floor_mark(Now::read());
     edge.state
         .update_async(move |s| {
             s.unifi_assignment = Some(l);
-            s.unifi_clock_floor = Some(floor);
+            keep_floor(s, floor);
         })
         .await?;
     let layout = edge.layout.clone();
@@ -357,7 +447,7 @@ pub async fn converge_and_recheck(
 /// The assignment granting now (its id), as [`have`] without the profile check.
 fn in_use(edge: &Edge) -> Option<String> {
     edge.assignment
-        .usable(active_site(edge).as_deref(), edge.clock.synced(), now())
+        .usable(active_site(edge).as_deref(), edge.clock.synced(), Now::read())
         .ok()
         .map(|h| h.lease.id.clone())
 }
@@ -381,7 +471,7 @@ pub fn check(edge: &Edge) -> bool {
     let site = active_site(edge);
     let state = site
         .as_deref()
-        .map(|s| edge.assignment.usable(Some(s), edge.clock.synced(), now()));
+        .map(|s| edge.assignment.usable(Some(s), edge.clock.synced(), Now::read()));
     let why = state.as_ref().and_then(|r| r.as_ref().err().copied());
     // Conflicts the assignment in use no longer has (or all, with none in use) clear.
     crate::dns::assigned::sweep_conflicts(
@@ -419,7 +509,7 @@ pub fn have(edge: &Edge) -> Option<String> {
     let rt = active.dns.as_ref()?;
     let h = edge
         .assignment
-        .usable(Some(site), edge.clock.synced(), now())
+        .usable(Some(site), edge.clock.synced(), Now::read())
         .ok()?;
     let a = &h.assignment;
     let served = a
@@ -432,10 +522,6 @@ pub fn have(edge: &Edge) -> Option<String> {
     served.then(|| h.lease.id.clone())
 }
 
-fn now() -> i64 {
-    jiff::Timestamp::now().as_second()
-}
-
 /// Keeps `unifi_assignment` current: on every change, clock change, when the lease ends and
 /// every [`CHECK_EVERY`]. An assignment that stops granting while held (its lease ended, the
 /// clock can't be trusted, its site is no longer the active one) has its temporary allows
@@ -444,7 +530,12 @@ fn now() -> i64 {
 pub async fn run(edge: Arc<Edge>) -> Result<()> {
     let mut clock = edge.clock.subscribe();
     let mut seen: Option<(String, bool)> = None;
-    let mut stored = edge.state.get().unifi_clock_floor.unwrap_or(0);
+    let mut stored = edge
+        .state
+        .get()
+        .unifi_clock_floor
+        .as_ref()
+        .map_or(i64::MIN, |f| f.at);
     loop {
         let grants = check(&edge);
         let held = edge.assignment.held();
@@ -455,24 +546,22 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
             edge.bypass.recheck_all(&edge).await;
         }
         seen = now_seen;
-        let floor = edge.assignment.floor();
-        let ended = held.as_ref().is_some_and(|h| floor >= h.lease.expires_at);
-        if held.is_some() && floor > stored && (ended || floor - stored >= FLOOR_EVERY) {
-            match edge
-                .state
-                .update_async(move |s| {
-                    s.unifi_clock_floor = Some(floor.max(s.unifi_clock_floor.unwrap_or(0)))
-                })
-                .await
-            {
-                Ok(()) => stored = floor,
-                Err(e) => tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e)),
+        let now = Now::read();
+        if let Some(mark) = edge.assignment.floor_mark(now) {
+            let floor = mark.at;
+            let ended = held.as_ref().is_some_and(|h| floor >= h.lease.expires_at);
+            if held.is_some() && floor > stored && (ended || floor.saturating_sub(stored) >= FLOOR_EVERY) {
+                match edge.state.update_async(move |s| keep_floor(s, Some(mark))).await {
+                    Ok(()) => stored = floor,
+                    Err(e) => tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e)),
+                }
             }
         }
         // Wake when the lease ends, not up to a check later.
+        let judged = edge.assignment.time(now);
         let wait = held
             .filter(|_| grants)
-            .and_then(|h| u64::try_from(h.lease.expires_at.saturating_sub(now())).ok())
+            .and_then(|h| u64::try_from(h.lease.expires_at.saturating_sub(judged)).ok())
             .map_or(CHECK_EVERY, |s| CHECK_EVERY.min(Duration::from_secs(s)));
         tokio::select! {
             () = edge.assignment.changed.notified() => {}
@@ -509,59 +598,162 @@ mod tests {
         })
     }
 
+    /// A wall clock and a boot clock that agree.
+    fn at(t: i64) -> Now {
+        Now { wall: t, boot: t }
+    }
+
     #[test]
     fn an_assignment_grants_only_while_its_lease_holds_on_a_synced_clock() {
         let a = Assignments::default();
         let s1 = Some("s1");
-        assert_eq!(a.usable(s1, true, 100).unwrap_err(), refusal::MISSING);
+        assert_eq!(a.usable(s1, true, at(100)).unwrap_err(), refusal::MISSING);
         a.store(held(&"a".repeat(64), "s1", 0, 1000));
-        assert!(a.usable(s1, true, 999).is_ok());
-        assert_eq!(a.usable(s1, false, 999).unwrap_err(), refusal::UNVERIFIABLE);
+        assert!(a.usable(s1, true, at(999)).is_ok());
+        assert_eq!(a.usable(s1, false, at(999)).unwrap_err(), refusal::UNVERIFIABLE);
         // Only for the active config's site.
-        assert_eq!(a.usable(Some("s2"), true, 999).unwrap_err(), refusal::MISSING);
-        assert_eq!(a.usable(None, true, 999).unwrap_err(), refusal::MISSING);
-        assert_eq!(a.usable(s1, true, 1000).unwrap_err(), refusal::EXPIRED);
+        assert_eq!(a.usable(Some("s2"), true, at(999)).unwrap_err(), refusal::MISSING);
+        assert_eq!(a.usable(None, true, at(999)).unwrap_err(), refusal::MISSING);
+        assert_eq!(a.usable(s1, true, at(1000)).unwrap_err(), refusal::EXPIRED);
     }
 
-    /// A lease ends by the latest synchronised time seen: a clock set back, before or after a
-    /// restart, doesn't revive it, and a clock behind the read the lease rests on can't grant.
+    /// A lease ends by the latest synchronised time it was judged at, carried forward by the boot
+    /// clock: a wall clock set back, or one that wakes from suspend behind, doesn't stretch it,
+    /// and a clock behind the read the lease rests on can't grant.
     #[test]
     fn time_only_moves_forward_for_a_lease() {
-        let a = Assignments::default();
         let s1 = Some("s1");
+        let a = Assignments::default();
         a.store(held(&"a".repeat(64), "s1", 500, 1000));
-        assert!(a.usable(s1, true, 900).is_ok());
-        assert_eq!(a.usable(s1, true, 1000).unwrap_err(), refusal::EXPIRED);
+        assert!(a.usable(s1, true, Now { wall: 900, boot: 10 }).is_ok());
+        assert_eq!(a.floor(Now { wall: 0, boot: 10 }), Some(900));
+        // Set back 100 s, 50 s later: judged at 950, not 850.
+        assert!(a.usable(s1, true, Now { wall: 850, boot: 60 }).is_ok());
+        assert_eq!(a.time(Now { wall: 850, boot: 60 }), 950);
         assert_eq!(
-            a.usable(s1, true, 900).unwrap_err(),
+            a.usable(s1, true, Now { wall: 860, boot: 110 }).unwrap_err(),
             refusal::EXPIRED,
-            "a clock set back doesn't revive it"
+            "its end comes by the boot clock"
         );
-        assert_eq!(a.floor(), 1000);
-        // Before its read (past the skew allowed): unverifiable.
+        // A suspend the wall clock wakes from behind: the boot clock counted it.
         let b = Assignments::default();
         b.store(held(&"a".repeat(64), "s1", 500, 1000));
-        assert!(b.usable(s1, true, 500 - MAX_SKEW_S).is_ok());
+        assert!(b.usable(s1, true, Now { wall: 900, boot: 10 }).is_ok());
         assert_eq!(
-            b.usable(s1, true, 499 - MAX_SKEW_S).unwrap_err(),
+            b.usable(s1, true, Now { wall: 901, boot: 310 }).unwrap_err(),
+            refusal::EXPIRED
+        );
+        // Once ended, a clock set back doesn't revive it.
+        assert_eq!(
+            b.usable(s1, true, Now { wall: 600, boot: 311 }).unwrap_err(),
+            refusal::EXPIRED
+        );
+        // Before its read (past the skew allowed): unverifiable.
+        let c = Assignments::default();
+        c.store(held(&"a".repeat(64), "s1", 500, 1000));
+        assert!(c.usable(s1, true, at(500 - MAX_SKEW_S)).is_ok());
+        assert_eq!(
+            c.usable(s1, true, at(499 - MAX_SKEW_S)).unwrap_err(),
             refusal::UNVERIFIABLE
         );
         // An unsynchronised clock moves nothing.
-        assert_eq!(b.usable(s1, false, 5000).unwrap_err(), refusal::UNVERIFIABLE);
-        assert!(b.usable(s1, true, 600).is_ok());
-        // After a restart, from what was stored.
+        let d = Assignments::default();
+        d.store(held(&"a".repeat(64), "s1", 500, 1000));
+        assert_eq!(
+            d.usable(s1, false, Now { wall: 5000, boot: 0 }).unwrap_err(),
+            refusal::UNVERIFIABLE
+        );
+        assert!(d.usable(s1, true, Now { wall: 600, boot: 0 }).is_ok());
+        // A later lease from a later read grants again.
+        b.store(held(&"a".repeat(64), "s1", 1300, 2000));
+        assert!(
+            b.usable(
+                s1,
+                true,
+                Now {
+                    wall: 1301,
+                    boot: 312
+                }
+            )
+            .is_ok()
+        );
+    }
+
+    /// Across a restart in the same boot the stored time continues exactly by the boot clock;
+    /// after a reboot (or a boot unknown) it counts as the most the edge could have run past it
+    /// unstored, so a lease ends early, never late.
+    #[test]
+    fn a_restart_never_stretches_a_lease() {
+        let s1 = Some("s1");
         let tmp = tempfile::tempdir().unwrap();
         let layout = DataLayout::new(tmp.path());
+        let a = Assignments::load_at(&layout, &State::default(), Some("b1".into()), 0);
+        a.store(held(&"a".repeat(64), "s1", 500, 1100));
+        assert!(
+            a.usable(
+                s1,
+                true,
+                Now {
+                    wall: 1000,
+                    boot: 100
+                }
+            )
+            .is_ok()
+        );
+        let mark = a.floor_mark(Now { wall: 0, boot: 100 }).unwrap();
+        assert_eq!(
+            mark,
+            ClockFloor {
+                at: 1000,
+                boot_id: Some("b1".into()),
+                boot_s: 100
+            }
+        );
         let state = State {
-            unifi_clock_floor: Some(1000),
+            unifi_clock_floor: Some(mark),
             ..Default::default()
         };
-        let c = Assignments::load(&layout, &state);
-        c.store(held(&"a".repeat(64), "s1", 500, 1000));
-        assert_eq!(c.usable(s1, true, 900).unwrap_err(), refusal::EXPIRED);
-        // A later lease from a later read grants again.
-        c.store(held(&"a".repeat(64), "s1", 990, 2000));
-        assert!(c.usable(s1, true, 1001).is_ok());
+        // The same boot, 60 s on, the wall clock set back: judged at 1060.
+        let same = Assignments::load_at(&layout, &state, Some("b1".into()), 160);
+        same.store(held(&"a".repeat(64), "s1", 500, 1100));
+        assert!(same.usable(s1, true, Now { wall: 700, boot: 160 }).is_ok());
+        assert_eq!(same.time(Now { wall: 700, boot: 160 }), 1060);
+        assert_eq!(
+            same.usable(s1, true, Now { wall: 700, boot: 200 }).unwrap_err(),
+            refusal::EXPIRED
+        );
+        // Another boot: at least FLOOR_EVERY and a check past what was stored.
+        for boot_id in [Some("b2".to_string()), None] {
+            let other = Assignments::load_at(&layout, &state, boot_id, 5);
+            let judged = 1000 + FLOOR_EVERY + CHECK_EVERY_S;
+            assert_eq!(other.time(Now { wall: 900, boot: 5 }), judged);
+            other.store(held(&"a".repeat(64), "s1", 500, judged));
+            assert_eq!(
+                other.usable(s1, true, Now { wall: 1001, boot: 5 }).unwrap_err(),
+                refusal::EXPIRED
+            );
+            other.store(held(&"a".repeat(64), "s1", 500, judged + 1));
+            assert!(other.usable(s1, true, Now { wall: 1001, boot: 5 }).is_ok());
+        }
+        // A stored mark isn't replaced by an earlier one.
+        let mut s = state.clone();
+        keep_floor(
+            &mut s,
+            Some(ClockFloor {
+                at: 999,
+                boot_id: None,
+                boot_s: 0,
+            }),
+        );
+        assert_eq!(s.unifi_clock_floor.unwrap().at, 1000);
+    }
+
+    /// The boot clock runs.
+    #[test]
+    fn the_boot_clock_reads() {
+        let a = Now::read();
+        assert!(a.boot > 0);
+        assert!(Now::read().boot >= a.boot);
     }
 
     #[test]
