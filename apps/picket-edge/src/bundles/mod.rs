@@ -2826,6 +2826,13 @@ impl BundleManager {
                 reason,
             };
         }
+        if let Err(reason) = crate::gateway::loops::check(edge, &t.config.policy) {
+            return Activation::Failed {
+                at: Box::new(Component::config()),
+                stage: "resolver loop".into(),
+                reason,
+            };
+        }
         if t.from_disk && edge.active().config.is_some() {
             return Activation::Retry {
                 at: Box::new(Component::config()),
