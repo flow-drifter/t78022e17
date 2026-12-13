@@ -32,7 +32,10 @@ enum Auth {
 
 #[derive(Clone)]
 pub struct Core {
+    /// The administration port: the UI API and `/healthz`.
     pub base: String,
+    /// The metrics port's base URL (`/metrics`).
+    metrics_base: String,
     password: String,
     http: reqwest::Client,
     auth: Arc<Mutex<Option<Auth>>>,
@@ -41,7 +44,7 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new(web_port: u16, password: &str) -> Result<Self> {
+    pub fn new(web_port: u16, metrics_port: u16, password: &str) -> Result<Self> {
         let http = crate::tls::http_client_builder()
             // Core's managed certificate is from its own LAN CA; the harness talks to it on
             // loopback only.
@@ -50,6 +53,7 @@ impl Core {
             .build()?;
         Ok(Self {
             base: format!("https://127.0.0.1:{web_port}"),
+            metrics_base: format!("https://127.0.0.1:{metrics_port}"),
             password: password.to_string(),
             http,
             auth: Arc::default(),
@@ -57,6 +61,7 @@ impl Core {
         })
     }
 
+    /// Every request, `/metrics` included, to plain HTTP on `web_port`.
     #[cfg(test)]
     pub fn new_http_for_test(web_port: u16) -> Result<Self> {
         let http = crate::tls::http_client_builder()
@@ -64,6 +69,7 @@ impl Core {
             .build()?;
         Ok(Self {
             base: format!("http://127.0.0.1:{web_port}"),
+            metrics_base: format!("http://127.0.0.1:{web_port}"),
             password: "test".to_string(),
             http,
             auth: Arc::default(),
@@ -212,11 +218,6 @@ impl Core {
         Ok(())
     }
 
-    pub async fn put_settings(&self, patch: Value) -> Result<()> {
-        self.send(Method::PUT, "/settings", &patch).await?;
-        Ok(())
-    }
-
     /// A manual feed in `format` (`plain` names match their subdomains too).
     pub async fn manual_feed(&self, id: &str, format: &str, category: &str) -> Result<()> {
         let mut body = json!({"id": id, "name": id, "format": format, "category": category});
@@ -318,7 +319,11 @@ impl Core {
     }
 
     pub async fn metrics_body(&self) -> Result<String> {
-        let r = self.http.get(format!("{}/metrics", self.base)).send().await?;
+        let r = self
+            .http
+            .get(format!("{}/metrics", self.metrics_base))
+            .send()
+            .await?;
         let st = r.status();
         let body = r.text().await?;
         if !st.is_success() {
@@ -535,16 +540,16 @@ mod tests {
         }
     }
 
-    fn two_free_ports() -> Result<(u16, u16)> {
-        let web = TcpListener::bind("127.0.0.1:0").context("binding loopback port for web")?;
-        let edge = TcpListener::bind("127.0.0.1:0").context("binding loopback port for edge")?;
-        let web_port = web.local_addr().context("reading web loopback address")?.port();
-        let edge_port = edge.local_addr().context("reading edge loopback address")?.port();
-        ensure!(
-            web_port != edge_port,
-            "allocated identical loopback ports ({web_port})"
-        );
-        Ok((web_port, edge_port))
+    /// Free loopback ports for core's administration, edge and downloads ports.
+    fn three_free_ports() -> Result<(u16, u16, u16)> {
+        // Held together, so the system gives three different ports.
+        let held = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").context("binding a loopback port"))
+            .collect::<Result<Vec<_>>>()?;
+        let port = |i: usize| -> Result<u16> {
+            Ok(held[i].local_addr().context("reading a loopback address")?.port())
+        };
+        Ok((port(0)?, port(1)?, port(2)?))
     }
 
     async fn stop_child(child: &mut Child, wait: Duration) {
@@ -720,7 +725,7 @@ mod tests {
         let tmp = TempDir::new("picket-workload-smoke")?;
         let core_dir = tmp.path().join("core");
         let log_path = tmp.path().join("core.log");
-        let (web_port, edge_port) = two_free_ports()?;
+        let (web_port, edge_port, downloads_port) = three_free_ports()?;
 
         let init_out = Command::new(&core_bin)
             .args(["init", "--data-dir"])
@@ -730,6 +735,8 @@ mod tests {
                 &web_port.to_string(),
                 "--edge-port",
                 &edge_port.to_string(),
+                "--downloads-port",
+                &downloads_port.to_string(),
             ])
             .stdin(Stdio::null())
             .output()
@@ -753,7 +760,8 @@ mod tests {
             .trim()
             .to_string();
 
-        let api = Core::new(web_port, &password)?;
+        // The smoke test reads no metrics: the export stays off.
+        let api = Core::new(web_port, web_port, &password)?;
         let stderr_file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

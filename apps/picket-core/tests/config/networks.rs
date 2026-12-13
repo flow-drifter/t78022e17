@@ -1,11 +1,10 @@
 //! Networks (decision record 0220, "Networks"): named sets of address ranges and MAC addresses
-//! that profiles, edges and settings refer to.
+//! that profiles and edges refer to.
 //!
 //! - CRUD at `/networks`, with the built-in networks listed read-only beside the admin's.
 //! - A network still named can't be deleted; "Used by" names who names it.
 //! - An edge's config gets a profile's admitted sources and its firewall lists expanded: the
 //!   networks' entries and the client entries' names, as the edge always read them.
-//! - The web port's allow lists follow the networks they name, an edit included.
 //! - An expansion past what its consumer takes is refused against the consumer.
 
 use crate::common;
@@ -173,14 +172,6 @@ async fn networks_are_listed_created_edited_and_deleted() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
-    let (st, out) = send(
-        &c,
-        Method::PUT,
-        "/settings",
-        json!({"lists": {"allow_networks": [{"network": "home"}, {"network": "this-machine"}]}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
     let (_, refs) = get(&c, "/references?kind=network&id=home").await;
     let used: Vec<(String, String, String)> = refs["used_by"]
         .as_array()
@@ -198,21 +189,10 @@ async fn networks_are_listed_created_edited_and_deleted() {
         used.contains(&("profile".into(), "admitted_sources".into(), "admits".into())),
         "{refs}"
     );
-    assert!(
-        used.contains(&(
-            "settings".into(),
-            "lists.allow_networks".into(),
-            "allow_list".into()
-        )),
-        "{refs}"
-    );
     let (st, out) = delete(&c, "/networks/home").await;
     assert_eq!(st, StatusCode::CONFLICT, "{out}");
     let msg = out["error"]["message"].as_str().unwrap();
-    assert!(
-        msg.contains("\"kids\"") && msg.contains("lists.allow_networks"),
-        "{msg}"
-    );
+    assert!(msg.contains("\"kids\""), "{msg}");
     let (st, out) = send(
         &c,
         Method::PUT,
@@ -227,14 +207,6 @@ async fn networks_are_listed_created_edited_and_deleted() {
         json!([{"network": "everyone"}]),
         "the default: {kids}"
     );
-    let (st, _) = send(
-        &c,
-        Method::PUT,
-        "/settings",
-        json!({"lists": {"allow_networks": null}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
     let (st, out) = delete(&c, "/networks/home").await;
     assert_eq!(st, StatusCode::OK, "{out}");
     assert_eq!(get(&c, "/networks/home").await.0, StatusCode::NOT_FOUND);
@@ -258,15 +230,6 @@ async fn networks_are_listed_created_edited_and_deleted() {
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{code}: {out}");
         assert!(codes(&out).contains(&code.to_string()), "{code}: {out}");
     }
-    let (st, out) = send(
-        &c,
-        Method::PUT,
-        "/settings",
-        json!({"web": {"allow_networks": [{"network": "nowhere"}]}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
-    assert!(codes(&out).contains(&"unknown_network".to_string()), "{out}");
     c.stop.cancel();
 }
 
@@ -403,96 +366,6 @@ async fn an_edge_gets_networks_and_clients_expanded() {
             .contains("firewall.exempt_sources"),
         "{out}"
     );
-    c.stop.cancel();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_allow_list_follows_its_network() {
-    let c = core().await;
-    let metrics = || async {
-        reqwest::get(format!("{}/metrics", c.base("http")))
-            .await
-            .unwrap()
-            .status()
-    };
-    assert_eq!(metrics().await, StatusCode::NOT_FOUND, "off by default");
-    put_entity(
-        &c,
-        "networks",
-        "monitoring",
-        json!({"id": "monitoring", "name": "Monitoring", "entries": ["192.0.2.20"]}),
-    )
-    .await;
-    let (st, out) = send(
-        &c,
-        Method::PUT,
-        "/settings",
-        json!({"metrics": {"allow_networks": [{"network": "monitoring"}]}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
-    assert_eq!(
-        metrics().await,
-        StatusCode::FORBIDDEN,
-        "127.0.0.1 isn't in the network"
-    );
-    // Editing the network changes who may read, with no settings change.
-    put_entity(
-        &c,
-        "networks",
-        "monitoring",
-        json!({"id": "monitoring", "name": "Monitoring", "entries": ["192.0.2.20", "127.0.0.1", "::1"]}),
-    )
-    .await;
-    assert_eq!(metrics().await, StatusCode::OK);
-    put_entity(
-        &c,
-        "networks",
-        "monitoring",
-        json!({"id": "monitoring", "name": "Monitoring", "entries": ["192.0.2.20"]}),
-    )
-    .await;
-    assert_eq!(metrics().await, StatusCode::FORBIDDEN);
-    // A network of MACs only gives the web port no address: the export is off again.
-    put_entity(
-        &c,
-        "networks",
-        "monitoring",
-        json!({"id": "monitoring", "name": "Monitoring", "entries": ["aa:bb:cc:dd:ee:ff"]}),
-    )
-    .await;
-    assert_eq!(metrics().await, StatusCode::NOT_FOUND);
-    let (_, issues) = get(&c, "/config/issues").await;
-    assert!(issues.to_string().contains("macs_ignored"), "{issues}");
-    // The built-in network for this machine.
-    let (st, _) = send(
-        &c,
-        Method::PUT,
-        "/settings",
-        json!({"metrics": {"allow_networks": [{"network": "this-machine"}]}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(metrics().await, StatusCode::OK);
-    // The page itself: everyone by default, and only the networks named once set.
-    let (_, s) = get(&c, "/settings").await;
-    assert_eq!(
-        s["settings"]["web"]["allow_networks"],
-        json!([{"network": "everyone"}]),
-        "{s}"
-    );
-    let (st, out) = send(
-        &c,
-        Method::PUT,
-        "/settings",
-        json!({"lists": {"allow_networks": [{"network": "private"}]}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
-    let r = reqwest::get(format!("{}/lanca/root.crt", c.base("http")))
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::FORBIDDEN, "127.0.0.1 isn't private");
     c.stop.cancel();
 }
 

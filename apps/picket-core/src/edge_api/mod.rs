@@ -482,15 +482,12 @@ async fn admit(
     }
 }
 
-/// Starts the edge port. Returns its bound address. With `any_port`, it binds port 0 instead
-/// (tests). Called inside the runtime (it spawns the server).
+/// Starts the edge port on `edge_api.bind`, or on every address. Returns its bound address. With
+/// `any_port`, it binds port 0 instead (tests). Called inside the runtime (it spawns the server).
 pub fn start(state: SharedState, any_port: bool) -> Result<(SocketAddr, JoinHandle<()>)> {
-    let port = if any_port {
-        0
-    } else {
-        state.settings().edge_api.port
-    };
-    let listener: TcpListener = crate::web::bind(None, port)?;
+    let s = state.settings();
+    let port = if any_port { 0 } else { s.edge_api.port };
+    let listener: TcpListener = crate::web::bind(s.edge_api.bind, port)?;
     let addr = listener.local_addr()?;
     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config(&state)?);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));

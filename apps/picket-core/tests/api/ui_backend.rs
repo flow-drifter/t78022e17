@@ -735,15 +735,16 @@ async fn stored_settings_restart_marks_and_staleness() {
     assert!(stored.contains(&"feeds.max_per_provider"), "{stored:?}");
     assert!(stored.contains(&"web.tls"), "set at start: {stored:?}");
     assert!(
-        !stored.contains(&"web.allow_networks"),
+        !stored.contains(&"web.bind"),
         "a default is not stored: {stored:?}"
     );
     let (st, doc) = get(&c, "/openapi.json").await;
     assert_eq!(st, StatusCode::OK);
     let web = &doc["components"]["schemas"]["WebSettings"]["properties"];
     assert_eq!(web["port"]["x-picket"]["applies"], "restart", "{web}");
+    assert_eq!(web["bind"]["x-picket"]["applies"], "restart", "{web}");
     assert!(
-        web["allow_networks"].get("x-picket").is_none(),
+        web["session_idle"].get("x-picket").is_none(),
         "applies at once: {web}"
     );
     let (st, chart) = get(&c, "/metrics?series=queries,core_rss&window=1h").await;
@@ -796,28 +797,15 @@ async fn references_and_impact_preview() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
-    let (st, out) = send(
-        &c,
-        Method::PUT,
-        "/settings",
-        json!({"metrics": {"allow_networks": [{"network": "home"}]}}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{out}");
     let (_, r) = get(&c, "/references?kind=network&id=home").await;
-    for (kind, field, role) in [
-        ("profile", "admitted_sources", "admits"),
-        ("settings", "metrics.allow_networks", "allow_list"),
-    ] {
-        assert!(
-            r["used_by"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|u| u["kind"] == kind && u["field"] == field && u["role"] == role),
-            "{r}"
-        );
-    }
+    assert!(
+        r["used_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["kind"] == "profile" && u["field"] == "admitted_sources" && u["role"] == "admits"),
+        "{r}"
+    );
 
     let (st, r) = get(&c, "/references?kind=bundle&id=b").await;
     assert_eq!(st, StatusCode::OK, "{r}");

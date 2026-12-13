@@ -357,6 +357,59 @@ fn identity_probe_and_two_instances_side_by_side() {
     assert_eq!(probe(free_port(), &out_a.fingerprint), Some(4));
 }
 
+/// `reset-listeners` recovers an instance whose edge port holds a default HTTP port: the edge
+/// port stays, the HTTP port it holds moves to the next free one, a bind address that can't be
+/// bound goes, and it prints the ports it set.
+#[test]
+fn reset_listeners_keeps_the_edge_port() {
+    for (edge, web, downloads) in [(8443, 8445, 8444), (8444, 8443, 8445)] {
+        let d = tempfile::tempdir().unwrap();
+        instance::init(&InitOptions {
+            data_dir: d.path().to_path_buf(),
+            web_port: Some(18443),
+            downloads_port: Some(18444),
+            metrics_port: Some(18445),
+            edge_port: Some(edge),
+            ..Default::default()
+        })
+        .unwrap();
+        let db = d.path().join("core.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                r#"INSERT OR REPLACE INTO settings(key, value_json) VALUES
+                   ('edge_api.bind', '"0.0.0.0"'), ('web.bind', '"192.0.2.1"'),
+                   ('downloads.http_port', '8080'), ('web.tls', '"off"')"#,
+            )
+            .unwrap();
+        let dir = d.path().display().to_string();
+        let o = run_bin(&["reset-listeners", "--data-dir", &dir]);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        let out = stdout(&o);
+        for want in [
+            format!("administration on port {web}"),
+            format!("downloads on port {downloads}"),
+            format!("edge API on port {edge}"),
+        ] {
+            assert!(out.contains(&want), "{want}: {out}");
+        }
+        let s = picket_core::settings::load(&rusqlite::Connection::open(&db).unwrap()).unwrap();
+        assert_eq!(
+            (s.web.port, s.downloads.port, s.edge_api.port),
+            (web, downloads, edge)
+        );
+        assert_eq!((s.web.bind, s.edge_api.bind), (None, None));
+        assert_eq!(s.downloads.http_port, None);
+        assert!(!s.metrics.enabled);
+        assert_eq!(s.web.tls, picket_core::settings::WebTls::Managed);
+        assert!(
+            picket_core::settings::validate(&s).is_empty(),
+            "{:?}",
+            picket_core::settings::validate(&s)
+        );
+    }
+}
+
 #[test]
 fn passwd_sets_a_new_password_offline() {
     let (d, out, _, _) = init_dir();

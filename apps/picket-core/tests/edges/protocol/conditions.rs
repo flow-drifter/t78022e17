@@ -6,10 +6,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn heartbeat_metrics_take_deltas_within_a_boot_and_restart_from_zero() {
-    let c = common::start_core(Some(
-        json!({"web": {"tls": "off"}, "metrics": {"allow_networks": [{"network": "this-machine"}]}}),
-    ))
-    .await;
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}, "metrics": {"enabled": true}}))).await;
     // Several heartbeats in a row: store each (core stores one per 20 s otherwise).
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     let a = FakeEdge::registered(&c, "edge-a").await;
@@ -122,7 +119,7 @@ async fn heartbeat_metrics_take_deltas_within_a_boot_and_restart_from_zero() {
 
     // The Prometheus export carries the last heartbeat, labelled `edge`.
     let text = common::client()
-        .get(format!("{}/metrics", c.base("http")))
+        .get(c.metrics_url("http").unwrap())
         .send()
         .await
         .unwrap()

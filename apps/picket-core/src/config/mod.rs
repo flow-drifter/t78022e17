@@ -899,10 +899,7 @@ mod tests {
             !c.refs().loaded,
             "unread: core's resolver and the cross-check stop"
         );
-        assert!(
-            c.refs().dnssec.is_none(),
-            "and the DNSSEC audit asks nobody"
-        );
+        assert!(c.refs().dnssec.is_none(), "and the DNSSEC audit asks nobody");
         let generation = *c.subscribe().borrow();
         rename("saved_groups", "upstream_groups").await.unwrap();
         for _ in 0..50 {
