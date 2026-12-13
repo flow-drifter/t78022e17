@@ -48,6 +48,8 @@ pub fn have(edge: &Edge) -> Have {
         }),
         secrets: edge.secrets.have(),
         secrets_key: edge.secrets.report(),
+        // The UniFi assignment slice (#729) delivers it; this edge applies none yet.
+        assignment: None,
     }
 }
 
