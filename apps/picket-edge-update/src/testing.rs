@@ -679,7 +679,7 @@ impl System for FakeSystem {
             let mut index = [0];
             while edge.read_exact(&mut index).is_ok() {
                 if index[0] == u8::MAX {
-                    edge.write_all(&[0; 32])?;
+                    edge.write_all(&[0; 40])?;
                     edge.read_exact(&mut index)?;
                     break;
                 }

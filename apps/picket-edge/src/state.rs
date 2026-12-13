@@ -33,7 +33,7 @@ pub struct State {
     /// `secrets/<id>.json` envelopes, the one whose values are in use first, at most
     /// [`crate::secrets::KEEP_ENVELOPES`] (decision record 0131).
     pub secrets: Vec<String>,
-    /// The running version once a listener binds or a first-enrolment trial is ready.
+    /// The running version once a listener binds or an update trial is ready.
     pub ready_version: Option<String>,
     /// Starts since the last core session (api.md §3 `starts`).
     pub starts: u32,
@@ -269,7 +269,7 @@ impl StateStore {
         })
     }
 
-    /// An unconfigured trial can signal readiness without a DNS listener.
+    /// A trial with no previously working listener can signal admin readiness.
     pub fn mark_ready(&self, version: &str) -> Result<()> {
         let v = version.to_owned();
         self.update(move |s| s.ready_version = Some(v))

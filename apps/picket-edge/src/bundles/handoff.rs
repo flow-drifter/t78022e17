@@ -41,7 +41,10 @@ impl BundleManager {
         }
         let source = Arc::clone(edge);
         let digest = tokio::task::spawn_blocking(move || policy(&source, true)).await??;
+        let listeners = crate::dns::listeners::bound_mask(edge)
+            .context("listeners have not reconciled the active policy")?;
         stream.write_all(&digest).await?;
+        stream.write_u64_le(listeners).await?;
         ensure!(
             stream.read_u8().await? == u8::MAX,
             "updater refused offline handoff"
@@ -199,6 +202,7 @@ pub(crate) struct Trial {
     result: PathBuf,
     id: String,
     policy: [u8; 32],
+    pub(crate) bound_listeners: u64,
     version: String,
 }
 
@@ -220,6 +224,7 @@ impl Trial {
             result: result.to_owned(),
             id: handoff.result_id,
             policy: handoff.policy,
+            bound_listeners: handoff.bound_listeners,
             version: handoff.version,
         };
         Ok((!trial.confirmed()?).then_some(trial))
@@ -255,7 +260,7 @@ impl Trial {
             policy(edge, false)? == self.policy,
             "offline filtering changed during update"
         );
-        if self.policy == EMPTY {
+        if self.bound_listeners == 0 {
             ensure!(
                 admin_bound && edge.fw.incompatible().is_none(),
                 "admin service unavailable"

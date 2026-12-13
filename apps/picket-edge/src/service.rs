@@ -662,13 +662,13 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     // A trial must prove the offline policy before even the first bind.
     // No follower, garbage collection or core fetch can repair it for the test.
     if trial.is_none() {
-        crate::dns::spawn(&edge, client.clone());
+        crate::dns::spawn(&edge, client.clone(), 0);
     }
     convergence::start_from_disk(&edge).await;
     if let Some(t) = trial {
         match t.check(&edge, admin_bound) {
             Ok(()) => {
-                crate::dns::spawn(&edge, client.clone());
+                crate::dns::spawn(&edge, client.clone(), t.bound_listeners);
                 let e = Arc::clone(&edge);
                 sup.spawn("offline-handoff", Kind::Critical, move || {
                     let edge = Arc::clone(&e);

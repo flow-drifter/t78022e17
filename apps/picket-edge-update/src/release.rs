@@ -29,6 +29,8 @@ pub struct Handoff {
     pub version: String,
     pub result_id: String,
     pub policy: [u8; 32],
+    /// One bit per listener in the policy's configuration order.
+    pub bound_listeners: u64,
 }
 const STALL: Duration = Duration::from_secs(30);
 // Leave time for a competing installer to acquire bin/.lock.
@@ -149,10 +151,13 @@ pub fn stage(
     stream.write_all(&[u8::MAX])?;
     let mut policy = [0; 32];
     stream.read_exact(&mut policy)?;
+    let mut listeners = [0; 8];
+    stream.read_exact(&mut listeners)?;
     let handoff = Handoff {
         version: version.to_owned(),
         result_id: result_id.to_owned(),
         policy,
+        bound_listeners: u64::from_le_bytes(listeners),
     };
     if !installed {
         if existed {

@@ -14,8 +14,8 @@
 //! - **Not an open resolver** (edge.md §16): a listener binds to a LAN address, or to a wildcard
 //!   (`[::]`, `0.0.0.0`) restricted by `interfaces`. A wildcard bind without `interfaces` isn't
 //!   opened and holds `listener_failed` with the reason until the config changes.
-//! - Once listeners are bound, `ready_version` is set (the updater's readiness signal, edge.md §14)
-//!   and the watchdog switches to the internal test query (edge.md §16). That query is a loopback
+//! - The first bind starts the watchdog's internal test query. An update waits for every
+//!   previously working listener before publishing `ready_version`. The query is a loopback
 //!   datagram to the first `dns` listener's UDP socket ([`ListenerManager::self_test_target`]),
 //!   which its receive loop recognises by its source ([`ListenerManager::is_self_test`]) and lets
 //!   through whatever `interfaces` lists. Every receive and accept loop also stamps a liveness
@@ -472,8 +472,30 @@ fn bind(
     })
 }
 
-/// One reconcile pass; returns true when something is still to retry.
-pub async fn reconcile(edge: &Arc<Edge>) -> bool {
+/// The config hash fixes the order of up to 64 listeners. An activation wakes
+/// reconciliation asynchronously, so don't report the previous config's binds.
+pub(crate) fn bound_mask(edge: &Edge) -> Option<u64> {
+    const { assert!(super::runtime::bounds::MAX_LISTENERS <= u64::BITS as usize) };
+    let active = edge.active();
+    let wanted = active.config.as_ref().map_or(&[][..], |c| c.listeners.as_slice());
+    let status = edge.dns.listeners.status();
+    if wanted.len() != status.len() || wanted.len() > super::runtime::bounds::MAX_LISTENERS {
+        return None;
+    }
+    let mut mask = 0;
+    for (i, (listener, actual)) in wanted.iter().zip(status.iter()).enumerate() {
+        if listener.id != actual.id || listener.proto != actual.proto || listener.bind != actual.bind {
+            return None;
+        }
+        if actual.state == ListenerState::Bound {
+            mask |= 1u64 << i;
+        }
+    }
+    Some(mask)
+}
+
+/// One reconcile pass. Returns true when something is still to retry.
+pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
     let mgr = &edge.dns.listeners;
     let active = edge.active();
     let desired: Vec<Arc<ListenerSpec>> = active
@@ -620,15 +642,7 @@ pub async fn reconcile(edge: &Arc<Edge>) -> bool {
         if !edge.watchdog.in_pipeline_mode() {
             edge.watchdog.use_pipeline();
         }
-        // Never ready with a helper speaking another protocol (#69): the edge is stopping.
-        if edge.fw.incompatible().is_none()
-            && !mgr.ready_marked.swap(true, Relaxed)
-            && let Err(e) = edge
-                .state
-                .update_async(|s| s.ready_version = Some(picket_api::release_version().to_owned()))
-                .await
-        {
-            mgr.ready_marked.store(false, Relaxed);
+        if let Err(e) = publish_readiness(edge, required_listeners).await {
             tracing::warn!("writing ready_version: {}", crate::diag::cap_chain(&e));
             retry = true;
         }
@@ -638,11 +652,31 @@ pub async fn reconcile(edge: &Arc<Edge>) -> bool {
     retry
 }
 
+async fn publish_readiness(edge: &Edge, required: u64) -> anyhow::Result<()> {
+    // An incompatible helper stops the edge, even if DNS is already bound.
+    if edge.fw.incompatible().is_some()
+        || (required != 0 && bound_mask(edge).is_none_or(|mask| mask & required != required))
+    {
+        return Ok(());
+    }
+    let marked = &edge.dns.listeners.ready_marked;
+    if !marked.swap(true, Relaxed)
+        && let Err(e) = edge
+            .state
+            .update_async(|s| s.ready_version = Some(picket_api::release_version().to_owned()))
+            .await
+    {
+        marked.store(false, Relaxed);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// The listener task: reconciles at each activation, and retries failed binds.
-pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
+pub async fn run(edge: Arc<Edge>, required_listeners: u64) -> anyhow::Result<()> {
     let every = edge.dns.tuning.rebind_every;
     loop {
-        let retry = reconcile(&edge).await;
+        let retry = reconcile(&edge, required_listeners).await;
         let wait = if retry { every } else { Duration::from_secs(3600) };
         tokio::select! {
             _ = edge.dns.listeners.wake.notified() => {}

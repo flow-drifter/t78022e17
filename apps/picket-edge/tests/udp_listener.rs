@@ -175,7 +175,7 @@ fn bench(workers: usize, log: &str, upstream: Option<SocketAddr>, inline_run: u3
                 ),
             )],
         );
-        picket_edge::dns::listeners::reconcile(&edge).await;
+        picket_edge::dns::listeners::reconcile(&edge, 0).await;
         let dns = *edge
             .dns
             .listeners

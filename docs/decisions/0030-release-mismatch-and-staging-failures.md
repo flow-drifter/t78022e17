@@ -123,9 +123,10 @@ the same release again.
 ## 3. Offline readiness (#684)
 
 A candidate must load the policy that was working at handoff before binding DNS.
-Only a source without an active or stored policy can authorize readiness without
-a DNS listener. The updater accepts a report only for the target version and its
-current run ID. Each candidate start clears the previous readiness report before
+The candidate must restore every previously bound listener. When the source
+had no bound listeners, the candidate must have a working admin socket, even
+if the edge already has a policy. The updater accepts a report only for the target
+version and its current run ID. Each candidate start clears the previous readiness report before
 loading the policy. The updater checks that systemd reports the edge active
 and the report still matches. The candidate waits for success before replacing
 stored state or reclaiming policy files. If the updater cannot record success,

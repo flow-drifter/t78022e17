@@ -374,12 +374,12 @@ impl Dns {
 }
 
 /// Starts the data path's tasks under the supervisor.
-pub fn spawn(edge: &Arc<Edge>, core: Option<Arc<CoreClient>>) {
+pub fn spawn(edge: &Arc<Edge>, core: Option<Arc<CoreClient>>, required_listeners: u64) {
     let sup = Arc::clone(&edge.supervisor);
     {
         let e = Arc::clone(edge);
         sup.spawn("dns-listeners", Kind::Background, move || {
-            listeners::run(Arc::clone(&e))
+            listeners::run(Arc::clone(&e), required_listeners)
         });
     }
     {

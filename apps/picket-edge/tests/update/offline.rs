@@ -16,7 +16,7 @@ use std::fs;
 
 const RUN: &str = "aaaaaaaaaaaaaaaa";
 
-fn trial(d: &Dirs, policy: [u8; 32]) {
+fn trial(d: &Dirs, baseline: [u8; 40]) {
     fs::create_dir_all(d.data.join(NAME)).unwrap();
     let link = d.data.join("current");
     if fs::symlink_metadata(&link).is_err() {
@@ -25,7 +25,8 @@ fn trial(d: &Dirs, policy: [u8; 32]) {
     let handoff = Handoff {
         version: picket_api::release_version().to_owned(),
         result_id: RUN.into(),
-        policy,
+        policy: baseline[..32].try_into().unwrap(),
+        bound_listeners: u64::from_le_bytes(baseline[32..].try_into().unwrap()),
     };
     fs::write(d.data.join(HANDOFF), serde_json::to_vec(&handoff).unwrap()).unwrap();
 }
@@ -77,7 +78,7 @@ async fn restart_with(d: &Dirs, missing: Option<&'static str>, settings: Tuning)
     .unwrap()
 }
 
-async fn offline_handoff(d: &Dirs, up: &FakeUpstream) -> [u8; 32] {
+async fn offline_handoff(d: &Dirs, up: &FakeUpstream) -> [u8; 40] {
     let core = MockCore::start().await;
     let source = serving(d, &core, up, false).await;
     answers(&source).await;
@@ -335,14 +336,16 @@ async fn offline_switch_preserves_allow_and_block_filters_through_rollback() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn only_a_genuinely_empty_edge_can_confirm_without_a_listener() {
+async fn a_trial_without_stored_policy_still_requires_an_empty_handoff() {
     let d = dirs();
     write_edge_json(&d.config, None, json!({}));
-    trial(&d, [1; 32]);
+    let mut missing = [0; 40];
+    missing[0] = 1;
+    trial(&d, missing);
     let lost = restart(&d, None).await;
     assert!(!d.data.join(READY_FILE).exists());
     lost.shutdown().await;
-    trial(&d, [0; 32]);
+    trial(&d, [0; 40]);
     let empty = restart(&d, None).await;
     assert!(empty.edge.dns.listeners.status().is_empty());
     assert!(empty.socket.exists());
@@ -352,4 +355,96 @@ async fn only_a_genuinely_empty_edge_can_confirm_without_a_listener() {
     confirm(&d);
     assert!(wait_until(T, || d.data.join("state.json").exists()).await);
     empty.shutdown().await;
+}
+
+async fn listener_handoff(d: &Dirs, listeners: Value, binds: &[&str]) {
+    let core = MockCore::start().await;
+    let (rel, sig) = release("9.9.9");
+    serve(&core, "9.9.9", &rel, &sig);
+    let mut cfg = config(json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3}));
+    cfg["listeners"] = listeners;
+    let id = core.set_config(&cfg);
+    updater(d);
+    write_edge_json(
+        &d.config,
+        Some(&core),
+        json!({
+            "updates_enabled":true, "release_keys":[rel.pk], "allowed_binds":binds
+        }),
+    );
+    let source = restart(d, None).await;
+    assert!(
+        wait_until(T, || {
+            source.edge.active().object_id.as_ref() == Some(&id)
+                && source.edge.dns.listeners.status().len() == cfg["listeners"].as_array().unwrap().len()
+        })
+        .await
+    );
+    for bind in binds {
+        assert!(
+            source
+                .edge
+                .dns
+                .listeners
+                .status()
+                .iter()
+                .any(|s| s.bind == *bind && s.local.is_some())
+        );
+    }
+    let reply = picket_edge::release::update_command(&source.edge, true)
+        .await
+        .unwrap();
+    assert_eq!(reply["handed_off"], true);
+    source.shutdown().await;
+    trial(d, fs::read(d.data.join("complete")).unwrap().try_into().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listener_trial_accepts_enrolled_policy_before_listener_assignment() {
+    let d = dirs();
+    listener_handoff(&d, json!([]), &[]).await;
+    let candidate = restart(&d, None).await;
+    assert!(candidate.edge.active().config_hash.is_some());
+    assert!(candidate.socket.exists());
+    assert!(d.data.join(READY_FILE).exists());
+    candidate.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listener_trial_requires_each_working_bind_and_allows_existing_failures() {
+    // Change only the local bind permissions, keeping the stored policy identical.
+    let lan = "127.0.0.1:0";
+    let iot = "127.0.0.2:0";
+    let listeners = json!([
+        {"id":"lan", "proto":"dns", "bind":lan},
+        {"id":"iot", "proto":"dns", "bind":iot}
+    ]);
+    for (before, after, ready) in [
+        (vec![lan, iot], vec![lan], false),
+        (vec![iot], vec![lan], false),
+        (vec![iot], vec![iot], true),
+        (vec![iot], vec![lan, iot], true),
+    ] {
+        let d = dirs();
+        listener_handoff(&d, listeners.clone(), &before).await;
+        write_edge_json(&d.config, None, json!({"allowed_binds":after}));
+        let candidate = restart(&d, None).await;
+        assert!(
+            wait_until(T, || {
+                let status = candidate.edge.dns.listeners.status();
+                status.len() == 2
+                    && status
+                        .iter()
+                        .all(|s| s.local.is_some() == after.contains(&s.bind.as_str()))
+            })
+            .await
+        );
+        let timeout = if ready { T } else { Duration::from_millis(500) };
+        assert_eq!(
+            wait_until(timeout, || d.data.join(READY_FILE).exists()).await,
+            ready,
+            "{before:?} to {after:?}"
+        );
+        candidate.shutdown().await;
+    }
 }
