@@ -299,6 +299,9 @@ async fn stale_restart_selection_defers_handoff_until_repaired() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_selection_rejects_stale_verdict_set_references() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use picket_bundle::verdict::VerdictKind;
     use picket_edge::release::update_command;
 
     let d = dirs();
@@ -328,7 +331,13 @@ async fn restart_selection_rejects_stale_verdict_set_references() {
     );
     let root = edge.layout.bundles_dir();
     let mut stale = Record::load(&root).unwrap();
-    stale.configs[0].verdict_sets.insert("vp".into(), "0".repeat(64));
+    let (set, blobs) = crate::bundlekit::verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("listed.example", VerdictKind::Block)],
+    );
+    let head = set.to_blob();
+    stale.configs[0].verdict_sets.insert("vp".into(), head.id.clone());
     stale.save(&root).unwrap();
     let error = update_command(edge, true).await.unwrap_err();
     assert!(format!("{error:#}").contains("filter references"), "{error:#}");
@@ -343,6 +352,32 @@ async fn restart_selection_rejects_stale_verdict_set_references() {
     assert!(wait_until(T, || fallback.edge.convergence.load().release.is_some()).await);
     assert_eq!(fallback.edge.state.get().configs[0].hash, newer);
     assert_eq!(fallback.edge.active().config_hash.as_ref(), Some(&older));
+    assert_eq!(
+        update_command(&fallback.edge, true).await.unwrap()["handed_off"],
+        true
+    );
+    // The test updater closes the stream before switching. Start a fresh attempt.
+    fs::remove_file(d.data.join("releases/pending.json")).unwrap();
+    fs::remove_file(d.data.join("complete")).unwrap();
+
+    // Restoring the files makes the newer config viable again, but only
+    // while the edge can read them.
+    let provider = fallback.edge.layout.verdicts_dir().join("vp");
+    fs::create_dir_all(provider.join("heads")).unwrap();
+    fs::create_dir_all(provider.join("blobs")).unwrap();
+    fs::write(provider.join(format!("heads/{}.json", head.id)), head.bytes).unwrap();
+    for (id, bytes) in blobs {
+        fs::write(provider.join("blobs").join(id), bytes).unwrap();
+    }
+    let error = update_command(&fallback.edge, true).await.unwrap_err();
+    assert!(format!("{error:#}").contains("configuration"), "{error:#}");
+    fs::remove_file(d.data.join("releases/pending.json")).unwrap();
+    let pages = provider.join("blobs").join(&set.base);
+    fs::set_permissions(&pages, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&pages).is_ok() {
+        // A privileged runner bypasses permissions. Leave a truncated file instead.
+        fs::write(&pages, []).unwrap();
+    }
     assert_eq!(
         update_command(&fallback.edge, true).await.unwrap()["handed_off"],
         true

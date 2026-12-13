@@ -181,18 +181,33 @@ fn stored(path: &Path) -> bool {
 }
 
 fn stored_set(root: &Path, name: &str, id: &str) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+
     let bytes = read_nofollow_bounded(&store::head_path(root, name, id), store::MAX_HEAD)?;
     ensure!(picket_api::ids::object_id(&bytes) == id, "wrong verdict head");
     let head = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
     ensure!(head.provider == name, "wrong verdict provider");
-    for blob in [&head.base, &head.manifest.base_idx.blake3]
+    let files = [&head.manifest.base_pages, &head.manifest.base_idx]
         .into_iter()
-        .chain(head.deltas.iter().map(|d| &d.blake3))
-    {
-        ensure!(
-            stored(&store::blob_path(root, Tree::Verdicts, name, blob)),
-            "missing verdict file {blob}"
+        .map(|f| (&f.blake3, f.size))
+        .chain(head.deltas.iter().map(|d| (&d.blake3, d.size)));
+    // A regular file can still be inaccessible. Probe it on the opened
+    // descriptor without hashing large page files during the handoff.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    for (blob, size) in files {
+        let path = store::blob_path(root, Tree::Verdicts, name, blob);
+        let mut file = std::fs::File::from(
+            open(&path, flags, Mode::empty()).with_context(|| format!("opening verdict file {blob}"))?,
         );
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() == size,
+            "invalid verdict file {blob}"
+        );
+        if size > 0 {
+            file.read_exact(&mut [0])?;
+        }
     }
     Ok(())
 }
