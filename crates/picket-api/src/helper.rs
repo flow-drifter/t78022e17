@@ -278,6 +278,49 @@ pub struct Conditions {
     /// Picket's jump. Not a condition the edge raises:
     /// `FwClient::ip_blocked` uses it.
     pub local_dst: Vec<LocalDst>,
+    /// Per `enforce` or `monitor` interface and family: the block its jump sits above and
+    /// whether destination enforcement is active there. Report only: the edge forwards the
+    /// unavailable ones as `fw_layout_unknown` details.
+    pub fw_networks: Vec<FwNetwork>,
+    /// Per redirect interface and family: how its port-53 traffic is intercepted.
+    pub dns_coverage: Vec<DnsCoverage>,
+}
+
+/// One network's destination enforcement in one family.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FwNetwork {
+    pub interface: String,
+    /// `ipv4` or `ipv6`.
+    pub family: String,
+    pub mode: FwMode,
+    /// `active`: the jump is in place directly above a verified block (the network's own
+    /// Object Manager block, or its zone's Block All or default deny). `no_block`: nothing
+    /// refuses the network's traffic, UniFi decides. `partial`: the last policy denies only some
+    /// connection states. `unavailable`: no jump, or not in place (`reason`).
+    pub state: String,
+    /// The chain holding the block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
+    /// The block: its comment, or its rule text when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    /// Administrator denies below the block that the network's accepts re-check first.
+    pub guards: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// How one network's port-53 traffic is intercepted in one family.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsCoverage {
+    pub interface: String,
+    /// `ipv4` or `ipv6`.
+    pub family: String,
+    /// `redirect`: every query is proven to reach the listener; `reject`: every IPv6 query is
+    /// proven to meet Picket's reject; `missing`: neither (a family whose read failed included).
+    pub coverage: String,
 }
 
 /// UniFi's own networks for one interface and family: the members of the
