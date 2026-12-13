@@ -1204,13 +1204,12 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
     }
 }
 
-/// An edge-scoped device key as a record may carry one: `mac:`, `client:` or `addr:` and a
-/// value, at most 160 bytes without control characters, the value not starting or ending with
-/// whitespace (a client's name may hold spaces inside).
+/// An edge-scoped device key as a record may carry one: `mac:` or `addr:` and a value, at most
+/// 160 bytes without control characters or surrounding whitespace.
 pub fn valid_device_key(k: &str) -> bool {
     k.len() <= 160
         && !k.chars().any(char::is_control)
-        && ["mac:", "client:", "addr:"]
+        && ["mac:", "addr:"]
             .iter()
             .any(|p| k.strip_prefix(p).is_some_and(|v| !v.is_empty() && v.trim() == v))
 }

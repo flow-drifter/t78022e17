@@ -183,7 +183,7 @@ pub fn source_key(edge: &Edge, ip: IpAddr) -> DeviceKey {
     let ip = ip.to_canonical();
     match edge.active().dns.as_ref() {
         Some(rt) if crate::dns::assigned::integrated(rt) => crate::dns::assigned::identity(edge, ip, None).2,
-        Some(rt) => rt.clients.key(&rt.device(ip, edge.neighbours.mac_of(&ip))),
+        Some(rt) => rt.device(ip, edge.neighbours.mac_of(&ip)).key(),
         None => DeviceKey::Addr(ip),
     }
 }
