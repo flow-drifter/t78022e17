@@ -31,7 +31,7 @@ def thumbnail(data):
     if len(data) > LIMIT:
         raise ValueError("image larger than 256 KiB")
     with Image.open(io.BytesIO(data), formats=("JPEG", "PNG")) as source:
-        if max(source.size) > 1024 or source.is_animated:
+        if max(source.size) > 1024 or getattr(source, "n_frames", 1) != 1:
             raise ValueError("expected a still image up to 1024 pixels per side")
         source.thumbnail((129, 129))
         clean = source.convert("RGBA")
