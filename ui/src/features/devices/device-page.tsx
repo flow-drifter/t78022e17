@@ -24,7 +24,7 @@ import type { components } from "@/api/schema";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Activity } from "./activity";
-import { useDeviceLabel } from "./devices-page";
+import { useDeviceLabel, useIntegratedEdges } from "./devices-page";
 import { DeviceMacs, MacBadges, deviceLabel, normalizeMac } from "./mac";
 import { impactLine, protectionOf, type Protection } from "./protection";
 
@@ -150,7 +150,7 @@ function useProtection(key: string) {
  * record says it (a listener endpoint), and as "changed since" otherwise; a record that does not
  * say how is "not recorded", never guessed.
  */
-function Observed({ answer, p }: { answer: ProtectionAnswer; p: Protection }) {
+function Observed({ answer, p }: { answer: ProtectionAnswer; p?: Protection }) {
   if (answer.observed.length === 0) return <Explain>No logged query from this device is retained in the last {formatSeconds((Date.parse(answer.range.to) - Date.parse(answer.range.from)) / 1000)}, so there is nothing to compare the configuration with.</Explain>;
   return (
     <div data-slot="observed" className="space-y-1">
@@ -158,7 +158,7 @@ function Observed({ answer, p }: { answer: ProtectionAnswer; p: Protection }) {
       <ul className="space-y-1 text-body">
         {answer.observed.map((o, i) => {
           const way = o.selected ?? "not_recorded";
-          const differs = (o.profile ?? null) !== p.profileId;
+          const differs = p && (o.profile ?? null) !== p.profileId;
           return (
             <li key={i} className={differs ? "rounded-md border border-attention/50 bg-attention-surface p-2" : undefined}>
               <SafeText mono>{o.profile ?? "no profile"}</SafeText>: {formatNumber(o.queries)} {o.queries === 1 ? "query" : "queries"}, last {formatRelative(o.last_seen)}, on <SafeText>{o.edge}</SafeText> through <SafeText mono>{o.listener}</SafeText>. How: {label(PROFILE_REASON, way).toLowerCase()}.
@@ -294,13 +294,15 @@ export function DevicePage() {
   const profiles = useEntities("profiles");
   const settings = useSettings();
   const seen = read.data;
+  const integrated = useIntegratedEdges();
+  const edge = seen?.edge && integrated.has(seen.edge) ? seen.edge : undefined;
   const prot = useProtection(deviceKey);
   // A device that is not in the retained log is still a subject: its key is all that is known.
   const device: SeenDevice = seen ?? { key: deviceKey, addresses: [], macs: [], queries: 0, blocked: 0, mac: normalizeMac(deviceKey), configured: prot.data?.configured ?? { reason: "none" } };
-  const ready = clients.data !== undefined && profiles.data !== undefined && settings.data !== undefined && seen !== undefined;
-  const failed = clients.error ?? profiles.error ?? settings.error ?? read.error ?? prot.error;
+  const ready = integrated.ready && clients.data !== undefined && profiles.data !== undefined && settings.data !== undefined && seen !== undefined;
+  const failed = clients.error ?? profiles.error ?? settings.error ?? read.error ?? prot.error ?? integrated.error;
   // `/protection` reads the last day only: the device itself also knows an address from before it.
-  const p = ready && prot.data ? protectionOf((seen ?? prot.data).configured, seen?.client ?? null, clients.data, profiles.data) : null;
+  const p = ready && !edge && prot.data ? protectionOf((seen ?? prot.data).configured, seen?.client ?? null, clients.data, profiles.data) : null;
   const name = deviceLabel(device);
   return (
     <div className="space-y-4">
@@ -332,8 +334,15 @@ export function DevicePage() {
         />
       )}
       <Panel title="Protection" description="Which profile this device's queries get, and why.">
-        {failed ? (
-          <RefetchError error={failed} onRetry={() => void Promise.all([clients.refetch(), profiles.refetch(), settings.refetch(), read.refetch(), prot.refetch()])} />
+        {edge ? (
+          <div className="space-y-3">
+            <p>UniFi manages this edge. Check <Link className="underline" to="/networks" search={{ edge }}>Networks</Link>,{" "}
+              <Link className="underline" to="/client-devices" search={{ edge }}>Client Devices</Link> or{" "}
+              <Link className="underline" to="/unifi-devices" search={{ edge }}>UniFi Devices</Link> for current assignments.</p>
+            {prot.error ? <RefetchError error={prot.error} onRetry={() => void prot.refetch()} /> : prot.data && <Observed answer={prot.data} />}
+          </div>
+        ) : failed ? (
+          <RefetchError error={failed} onRetry={() => void Promise.all([clients.refetch(), profiles.refetch(), settings.refetch(), read.refetch(), prot.refetch(), integrated.refetch()])} />
         ) : !p ? (
           <LoadingState rows={3} />
         ) : (
@@ -357,13 +366,13 @@ export function DevicePage() {
             items={[
               ["MAC addresses", <DeviceMacs device={seen} />],
               ["Source addresses", seen.addresses.length ? <SafeText mono>{seen.addresses.join(", ")}</SafeText> : "—"],
-              ["Client entry", p?.entry ? <ClientLink name={p.entry.name ?? ""} /> : "None"],
+              ["Client entry", edge ? "Managed in UniFi" : p?.entry ? <ClientLink name={p.entry.name ?? ""} /> : "None"],
               ["Seen by", seen.edge ? <SafeText>{seen.edge}</SafeText> : "—"],
             ]}
           />
         </Panel>
       )}
-      <QueryPreview key={device.key} device={device.key} edge={device.edge ?? ""} />
+      {integrated.ready && !edge && <QueryPreview key={device.key} device={device.key} edge={device.edge ?? ""} />}
       <section aria-label="Activity" className="space-y-3">
         <h2 className="text-section font-semibold">Activity</h2>
         <Activity subject={{ device: deviceKey }} what="The device's activity" />
