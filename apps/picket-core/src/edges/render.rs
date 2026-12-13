@@ -109,6 +109,9 @@ pub struct EdgeState {
     pub unifi_controller: Option<picket_api::unifi::ControllerConfig>,
     /// The UniFi assignment issued to the edge now, whose lease is `requests.assignment`.
     pub unifi_issued: Option<std::sync::Arc<crate::unifi::Issued>>,
+    /// The edge's network policies that wait for an operator's confirmation
+    /// (`crate::unifi::nat::suspended`): the edge gets them with every field off.
+    pub unifi_suspended: BTreeSet<String>,
 }
 
 impl EdgeState {
@@ -628,6 +631,17 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     cfg.unifi = s.unifi.clone();
     // Never from the edge's settings: only the designated edge gets the controller (#729).
     cfg.unifi.controller = state.unifi_controller.clone();
+    for p in cfg
+        .unifi
+        .networks
+        .iter_mut()
+        .filter(|p| state.unifi_suspended.contains(&p.network))
+    {
+        *p = picket_api::unifi_nat::NetworkPolicy {
+            network: std::mem::take(&mut p.network),
+            ..Default::default()
+        };
+    }
     cfg.logging = s.logging;
     cfg.logging.retention_h = log_retention_h(settings);
     cfg.limits = s.limits;

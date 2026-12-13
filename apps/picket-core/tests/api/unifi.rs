@@ -974,7 +974,7 @@ async fn network_policies_are_listed_changed_and_followed() {
     let (mut ws2, _) = e2.session(hello("b2")).await;
     let report = |generation: &str, target: &str, dns: &str| {
         let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
-        hb["unifi_networks"] = json!([{"network": "lan", "generation": generation, "redirect": "manage",
+        hb["unifi_networks"] = json!([{"network": "lan", "generation": generation, "redirect": "manage", "destination": "off",
             "interface": "br0", "families": [{"family": "ipv4", "dns": dns, "target": target,
             "destination": "off"}]}]);
         json!({"type": "heartbeat", "data": hb})
@@ -995,7 +995,7 @@ async fn network_policies_are_listed_changed_and_followed() {
 
     // The helper goes away: e2 says so, and the target stays (the redirect fails closed).
     let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
-    hb["unifi_networks"] = json!([{"network": "lan", "generation": g, "redirect": "manage",
+    hb["unifi_networks"] = json!([{"network": "lan", "generation": g, "redirect": "manage", "destination": "off",
         "families": [{"family": "ipv4", "dns": "unavailable",
         "dns_reason": "the firewall helper is unreachable", "destination": "off"}]}]);
     send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
@@ -1209,4 +1209,267 @@ async fn redirected_families_are_bounded_across_edges() {
         .await
         .unwrap();
     set(&e4, 1, Ipv6Dns::Redirect).await.unwrap();
+}
+
+/// `PUT unifi/network-policies` as a test sends it.
+fn policy_put(edge: &str, generation: &str, policy: Value) -> Value {
+    json!({"edge": edge, "site": "s1", "generation": generation, "policy": policy})
+}
+
+async fn put_policy(c: &common::Core, edge: &str, generation: &str, policy: Value) -> Value {
+    let (st, v) = send_ui(
+        c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(policy_put(edge, generation, policy)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+/// A new controller generation (here the API key's secret reference changing) suspends every
+/// network policy, DNS and destination alike, until an operator confirms it again through the
+/// network policies API: the edge gets it off, no NAT intent is sent (even once a fresh read
+/// shows the same networks and the edge proves a target), and Picket's rule stays listed, not
+/// removed. Neither an unrelated save of the edge nor its settings saved directly confirm
+/// anything; a `PUT` of the policy under the new generation does, for that network alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_controller_suspends_network_policies_until_confirmed() {
+    let (c, e1, e2) = setup(json!({"writes": true})).await;
+    let id2 = e2.id.clone();
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let mut r = read("r1", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c).await;
+    let manage = json!({"network": "lan", "redirect": "manage", "ipv6": "reject", "destination": "off"});
+    let check = json!({"network": "iot", "redirect": "check", "ipv6": "reject", "destination": "monitor"});
+    let v = put_policy(&c, &id2, &g, manage.clone()).await;
+    assert!(v["suspended"].is_null(), "{v}");
+    put_policy(&c, &id2, &g, check.clone()).await;
+    until("both intents", || async { nat_requests(&e1).await.0.len() == 2 }).await;
+    // The designated edge reports the rule it made for the LAN.
+    let key = picket_api::unifi_nat::nat_key(&id2, "s1", "lan", picket_api::unifi_nat::Family::Ipv4);
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({"controller_nat_rules": {"0123456789abcdef": {"marker": "0123456789abcdef",
+        "key": key, "generation": g, "edge": id2, "site": "s1", "network": "lan", "family": "ipv4",
+        "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "state": "owned", "at": Timestamp::now().as_second()}}});
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    until("the rule listed", || async {
+        nat_requests(&e1).await.1.len() == 1
+    })
+    .await;
+
+    // The key's secret reference changes: a new generation, and a fresh read of the same ids.
+    let (st, _) = send_ui(
+        &c,
+        Method::PUT,
+        "/secrets/unifi_key2",
+        Some(json!({"value": "k-456"})),
+    )
+    .await;
+    assert!(st.is_success(), "{st}");
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/controller",
+        Some(json!({"edge": e1.id, "url": "https://192.168.1.1", "api_key_secret": "unifi_key2", "writes": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let g2 = generation(&c).await;
+    assert_ne!(g2, g);
+    let mut r = read("r2", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let suspended = |rows: &[Value], n: &str| row(rows, &id2, n)["suspended"].as_str().map(str::to_owned);
+    until("both policies suspended", || async {
+        let rows = policies(&c, &format!("?edge={id2}")).await;
+        ["lan", "iot"]
+            .iter()
+            .all(|n| suspended(&rows, n).is_some_and(|s| s.contains("another controller")))
+            && rows.iter().all(|r| r["generation"] == g2.as_str())
+    })
+    .await;
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert_eq!(
+        row(&rows, &id2, "lan")["policy"]["redirect"],
+        "manage",
+        "kept as set"
+    );
+    let all_off = |cfg: &Value| {
+        let n = cfg["unifi"]["networks"].as_array().cloned().unwrap_or_default();
+        n.len() == 2
+            && n.iter()
+                .all(|p| p["redirect"] == "off" && p["destination"] == "off")
+    };
+    until("the edge gets them off", || async {
+        all_off(&e2.config(None).await.2)
+    })
+    .await;
+    let unchanged = || async {
+        let (intents, rules) = nat_requests(&e1).await;
+        intents.is_empty() && rules.len() == 1 && rules[0]["remove"] != true
+    };
+    until("no intent, the rule kept", unchanged).await;
+    // The edge proves a target under the new generation: still nothing is sent.
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_networks"] = json!([{"network": "lan", "generation": g2, "redirect": "manage",
+        "destination": "off", "interface": "br0", "families": [{"family": "ipv4", "dns": "redirect",
+        "target": "192.168.1.1:53", "destination": "off"}]}]);
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    // An unrelated save of the edge, then its settings saved directly with a policy changed.
+    let mut def = c.state.config.model().await.unwrap().edges[&id2].clone();
+    for d in [def.clone(), {
+        def.settings.unifi.networks[0].ipv6 = picket_api::unifi_nat::Ipv6Dns::Redirect;
+        def.clone()
+    }] {
+        c.state
+            .config
+            .apply(
+                EntityKind::Edge,
+                Op::Update(id2.clone(), serde_json::to_value(&d).unwrap()),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(unchanged().await, "{:?}", nat_requests(&e1).await);
+    assert!(all_off(&e2.config(None).await.2));
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert!(suspended(&rows, "lan").is_some() && suspended(&rows, "iot").is_some());
+
+    // Confirmed again through the API, under the new generation: the LAN alone applies.
+    let v = put_policy(&c, &id2, &g2, manage).await;
+    assert!(v["suspended"].is_null(), "{v}");
+    until("the LAN's intent under the new generation", || async {
+        let (i, r) = nat_requests(&e1).await;
+        i.len() == 1
+            && i[0]["key"] == key.as_str()
+            && i[0]["generation"] == g2.as_str()
+            && r[0]["remove"] != true
+    })
+    .await;
+    until("the edge gets the LAN's policy", || async {
+        let cfg = e2.config(None).await.2;
+        let n = cfg["unifi"]["networks"].as_array().cloned().unwrap_or_default();
+        n.iter()
+            .any(|p| p["network"] == "lan" && p["redirect"] == "manage")
+            && n.iter()
+                .any(|p| p["network"] == "iot" && p["redirect"] == "off" && p["destination"] == "off")
+    })
+    .await;
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert!(suspended(&rows, "lan").is_none());
+    assert!(suspended(&rows, "iot").is_some());
+    // Sending a policy unchanged confirms it all the same.
+    let v = put_policy(&c, &id2, &g2, check).await;
+    assert!(v["suspended"].is_null(), "{v}");
+    until("both intents again", || async {
+        nat_requests(&e1).await.0.len() == 2
+    })
+    .await;
+}
+
+/// A policy can always be turned off: of a network gone from the read (success, not 404), one
+/// disabled in UniFi, or one now routed. A report the edge made under an earlier policy is never
+/// shown as the status of the current one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_is_turned_off_whatever_became_of_its_network() {
+    let (c, e1, e2) = setup(json!({"writes": true})).await;
+    let id2 = e2.id.clone();
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let vpn = json!({"id": "vpn", "name": "VPN", "purpose": "corporate", "subnets": ["192.168.30.1/24"], "enabled": true});
+    let mut r = read("r1", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    r["sites"][0]["networks"]
+        .as_array_mut()
+        .unwrap()
+        .push(vpn.clone());
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c).await;
+    for n in ["lan", "iot", "vpn"] {
+        put_policy(&c, &id2, &g, json!({"network": n, "redirect": "check"})).await;
+    }
+    // The edge reports the LAN under check; once the policy changes, that report is no status.
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_networks"] = json!([{"network": "lan", "generation": g, "redirect": "check",
+        "destination": "off", "interface": "br0", "families": [{"family": "ipv4", "dns": "redirect", "destination": "off"}]}]);
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    until("the LAN's status", || async {
+        row(&policies(&c, &format!("?edge={id2}")).await, &id2, "lan")["status"]["families"][0]["dns"]
+            == "redirect"
+    })
+    .await;
+    let v = put_policy(
+        &c,
+        &id2,
+        &g,
+        json!({"network": "lan", "redirect": "check", "destination": "monitor"}),
+    )
+    .await;
+    assert!(
+        v["status"].is_null() && v["status_at"].is_null(),
+        "an older policy's report: {v}"
+    );
+
+    // The next read: the LAN disabled, IoT gone, the VPN routed.
+    let mut r = read("r2", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    let nets = r["sites"][0]["networks"].as_array_mut().unwrap();
+    nets[0]["enabled"] = json!(false);
+    nets.remove(1);
+    let mut vpn = vpn;
+    vpn["purpose"] = json!("site-vpn");
+    nets.push(vpn);
+    post_read(&c, &e1, &r).await;
+    until("the new read's rows", || async {
+        let rows = policies(&c, &format!("?edge={id2}")).await;
+        row(&rows, &id2, "iot")["name"].is_null()
+    })
+    .await;
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    for n in ["lan", "iot", "vpn"] {
+        let r = row(&rows, &id2, n);
+        assert_eq!(r["editable"], true, "{r}");
+        assert!(r["reason"].as_str().unwrap().contains("turned off"), "{r}");
+    }
+    // Nothing but off is taken for them.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(policy_put(
+            &id2,
+            &g,
+            json!({"network": "lan", "redirect": "check"}),
+        )),
+    )
+    .await;
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("network_disabled")),
+        "{v}"
+    );
+    for n in ["iot", "lan", "vpn"] {
+        let v = put_policy(&c, &id2, &g, json!({"network": n})).await;
+        assert_eq!(
+            (v["network"].as_str(), v["policy"]["redirect"].as_str()),
+            (Some(n), Some("off")),
+            "{v}"
+        );
+    }
+    assert!(
+        c.state.config.model().await.unwrap().edges[&id2]
+            .settings
+            .unifi
+            .networks
+            .is_empty()
+    );
 }

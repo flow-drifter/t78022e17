@@ -209,6 +209,8 @@ pub struct Inputs {
     pub nat_targets: nat::Targets,
     /// Every NAT rule Picket created that isn't gone ([`nat::load_rules`]).
     pub nat_rules: Vec<nat::RuleRow>,
+    /// The network policies operators confirmed ([`nat::suspended`]).
+    pub approvals: nat::Approvals,
 }
 
 /// An assignment issued to an edge.
@@ -559,6 +561,7 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
         bindings: rows.bindings,
         nat_targets: rows.nat_targets,
         nat_rules: rows.nat_rules,
+        approvals: rows.approvals,
     })
 }
 

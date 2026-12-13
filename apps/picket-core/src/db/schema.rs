@@ -121,9 +121,13 @@ pub struct Schema {
 /// Version 40: UniFi network DNS redirection (#729): what integrated edges report of each
 /// network and family (`unifi_network_status`), the designated edge's port-53 NAT results
 /// (`unifi_nat_results`) and every NAT rule Picket created (`unifi_nat_rules`).
+/// Version 41: a UniFi network policy applies only as an operator confirmed it for the edge's
+/// site under the controller generation in force (`unifi_network_approvals`), and each network
+/// status row names the policy the edge reported it under (`unifi_network_status.redirect`,
+/// `ipv6`, `destination`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 40,
+    version: 41,
     sql: CORE_SQL,
 };
 
@@ -2285,7 +2289,30 @@ CREATE TABLE unifi_network_status (
     target TEXT,
     target_at TEXT,
     reported_at TEXT NOT NULL,
+    -- The policy the edge applied when it reported this (`unifi_nat::RedirectMode`, `Ipv6Dns`,
+    -- `FwMode` as text): a report of another policy is never shown as the current one's.
+    redirect TEXT NOT NULL,
+    ipv6 TEXT NOT NULL,
+    destination TEXT NOT NULL,
     PRIMARY KEY (edge_id, network_id, family)
+) STRICT, WITHOUT ROWID;
+
+-- Per integrated edge and network, the policy an operator confirmed through
+-- `PUT unifi/network-policies` (#729), for the site and under the controller generation it was
+-- confirmed for. The policy in the edge's settings applies only while it equals this one and the
+-- edge's site and the generation in force are these; otherwise it is suspended (the edge gets it
+-- off, and core asks the designated edge for nothing and removes none of its rules) until it is
+-- confirmed again. Only that request writes it: no other save of the edge confirms anything.
+CREATE TABLE unifi_network_approvals (
+    edge_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    redirect TEXT NOT NULL,
+    ipv6 TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (edge_id, network_id)
 ) STRICT, WITHOUT ROWID;
 
 -- The designated edge's result for each port-53 NAT intent (`applied.controller_nat`), by the
@@ -2671,6 +2698,7 @@ mod tests {
         "unifi_membership",
         "unifi_nat_results",
         "unifi_nat_rules",
+        "unifi_network_approvals",
         "unifi_network_status",
         "unifi_reads",
         "unifi_sites",

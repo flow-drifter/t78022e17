@@ -1775,7 +1775,9 @@ pub struct NetworkPolicyBody {
     pub site: String,
     /// The controller generation, as the row named it.
     pub generation: String,
-    /// The policy; `network` names the network. Every field off removes it.
+    /// The policy; `network` names the network. Every field off removes it. Any other policy is
+    /// confirmed by this request for the site under the generation: only so does it apply
+    /// (sending a suspended policy again confirms it again).
     pub policy: picket_api::unifi_nat::NetworkPolicy,
 }
 
@@ -1948,7 +1950,10 @@ async fn put_network_policy(
         b.policy.clone(),
         b.generation.clone(),
     );
-    s.config
+    let (approved_edge, approved_site, approved) = (edge.clone(), site.clone(), policy.clone());
+    let now = crate::util::ts(&s.clock.now());
+    let designated = s
+        .config
         .apply_reading(
             crate::config::EntityKind::Edge,
             actor,
@@ -1975,16 +1980,43 @@ async fn put_network_policy(
                         "the controller changed meanwhile: read it again".into(),
                     ));
                 }
-                Ok(())
+                // The one place a policy is confirmed: for this site, under this generation.
+                super::nat::approve(tx, &approved_edge, &approved_site, &generation, &approved, &now)?;
+                super::nat::designated(tx).map_err(CoreError::from)
             },
         )
-        .await?;
-    policy_rows(&s, Some(&b.edge))
+        .await
+        .map(|(_, d)| d)?;
+    // A confirmation of a policy already saved changes no config: render the edge and the
+    // designated edge either way.
+    s.edges.publisher.trigger(Some(&b.edge));
+    if let Some(d) = designated.filter(|d| *d != b.edge) {
+        s.edges.publisher.trigger(Some(&d));
+    }
+    let row = policy_rows(&s, Some(&b.edge))
         .await?
         .into_iter()
-        .find(|r| r.site == b.site && r.network == b.policy.network)
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found("the network's row is gone"))
+        .find(|r| r.site == b.site && r.network == b.policy.network);
+    // A policy turned off for a network gone from the read, with nothing left to clean up, has
+    // no row any more: it is gone, as asked.
+    Ok(Json(row.unwrap_or_else(|| super::nat::PolicyRow {
+        edge: b.edge.clone(),
+        site: b.site.clone(),
+        network: b.policy.network.clone(),
+        name: None,
+        policy: picket_api::unifi_nat::NetworkPolicy {
+            network: b.policy.network.clone(),
+            ..Default::default()
+        },
+        suspended: None,
+        status: None,
+        status_at: None,
+        nat: Vec::new(),
+        generation: Some(b.generation.clone()),
+        editable: false,
+        can_manage: false,
+        reason: Some("the network isn't in the site's latest read".into()),
+    })))
 }
 
 async fn dismiss_cleanup(
@@ -2188,7 +2220,7 @@ pub fn routes() -> Routes {
             Op::put(
                 "/unifi/network-policies",
                 "putUnifiNetworkPolicy",
-                "Change one network's policy on one integrated edge, as read from GET unifi/network-policies (its site and controller generation): checked against the site's latest read and the controller, then saved as an edge change with the usual config checks. Every field off removes the policy",
+                "Change one network's policy on one integrated edge, as read from GET unifi/network-policies (its site and controller generation): checked against the site's latest read and the controller, then saved as an edge change with the usual config checks. Every field off removes the policy. Any other policy is confirmed by this request for the site under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation or site, stays suspended (the row's suspended says why) until it is sent here again",
                 T,
             )
             .body::<NetworkPolicyBody>()

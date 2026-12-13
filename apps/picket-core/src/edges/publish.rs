@@ -797,6 +797,7 @@ impl Publisher {
             lanca_root: Some(shared.lanca_root.clone()),
             unifi_controller,
             unifi_issued,
+            unifi_suspended: crate::unifi::nat::suspended_networks(&shared.unifi, def),
         })
     }
 

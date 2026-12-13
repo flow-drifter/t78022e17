@@ -30,6 +30,7 @@ pub struct InputRows {
     pub bindings: Vec<Binding>,
     pub nat_targets: super::nat::Targets,
     pub nat_rules: Vec<super::nat::RuleRow>,
+    pub approvals: super::nat::Approvals,
 }
 
 /// Everything a render pass reads, from one snapshot of the database.
@@ -41,6 +42,7 @@ pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
         bindings: bindings(&tx, None)?,
         nat_targets: super::nat::load_targets(&tx)?,
         nat_rules: super::nat::load_rules(&tx)?,
+        approvals: super::nat::load_approvals(&tx)?,
     };
     tx.commit()?;
     Ok(out)
