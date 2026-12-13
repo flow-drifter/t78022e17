@@ -57,7 +57,7 @@ function useNames(edge?: string): Names {
 function Connection({ device: d, names }: { device: Device; names: Names }) {
   const loc = d.uplink;
   const host = (mac?: string | null) => mac && (names.hosts.get(inventoryKey(d.site, mac)) || mac);
-  const attachment = [host(loc?.switch_mac), loc?.port != null && `Port ${loc.port}`, host(loc?.ap_mac), loc?.essid].filter(Boolean);
+  const attachment = [host(loc?.switch_mac), loc?.port != null && `Port ${loc.port}`, loc?.port_name, host(loc?.ap_mac), loc?.essid].filter(Boolean);
   const net = "tags" in d ? null : d.network_id;
   return (
     <>
@@ -92,7 +92,9 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
     if (!query) return devices.data ?? [];
     return devices.data?.filter((d) => [
       d.name, d.mac, ...d.ips ?? [], "tags" in d ? d.model : d.hostname,
-      d.uplink?.essid, d.policy.ordinary.profile, ...d.policy.named.profiles,
+      d.uplink?.essid, d.uplink?.port_name, d.uplink?.switch_mac, d.uplink?.ap_mac,
+      d.uplink?.port != null ? `Port ${d.uplink.port}` : null,
+      d.policy.ordinary.profile, ...d.policy.named.profiles,
     ].some((field) => field?.toLowerCase().includes(query))) ?? [];
   }, [devices.data, q]);
   const current = devices.data?.find((d) => keyOf(d) === record);
@@ -135,7 +137,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
         if (typeof input === "string") change(edge, undefined, input.trim());
       }}>
         <Input key={q ?? ""} name="q" type="search" className="max-w-sm" aria-label="Find a device" maxLength={128}
-          defaultValue={q} placeholder="Name, MAC, IP or profile" autoComplete="off" spellCheck={false} />
+          defaultValue={q} placeholder="Name, MAC, IP, port or profile" autoComplete="off" spellCheck={false} />
         <Button variant="outline" type="submit">Search</Button>
         {q && <Button variant="ghost" type="button" onClick={() => change(edge, undefined, "")}>Clear search</Button>}
       </form>

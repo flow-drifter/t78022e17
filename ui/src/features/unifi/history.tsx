@@ -9,7 +9,8 @@ const gaps = new Map([
   ["unsupported", "The controller did not provide port history."],
   ["backfill_bound", "This query predates the history available for recovery."],
   ["not_observed", "No observation covers the query time."],
-  ["no_site", "The site could not be established for this query."],
+  ["no_assignment", "The query did not record an assignment. Its site cannot be verified."],
+  ["assignment_unknown", "The recorded assignment is no longer available to identify the site."],
   ["no_identity", "No device could be identified reliably."],
   ["address_reused", "More than one device used the source address."],
   ["clock_ambiguous", "The clocks cannot establish whether the move happened before this query."],
@@ -22,7 +23,7 @@ export function DeviceHistory({ context: c, alert = false }: { context: DeviceCo
   const reason = c.refusal ?? c.selected;
   const notes = [...(c.gap ? [c.gap] : []), ...c.flags];
   const text = (value?: string | null) => <SafeText>{value || "Unknown"}</SafeText>;
-  const attachment = [c.switch_mac, c.port != null && `Port ${c.port}`].filter(Boolean).join(" · ");
+  const attachment = [c.switch_mac, c.port != null && `Port ${c.port}`, c.port_name].filter(Boolean).join(" · ");
   return (
     <Panel title={alert ? "Device at the first matching query" : "Device location at query time"}
       description={alert ? "Saved with the alert. Later matches may involve another location." : "Location comes from observations available for this query time."}>
@@ -37,6 +38,8 @@ export function DeviceHistory({ context: c, alert = false }: { context: DeviceCo
           ["Location", text(c.location)],
           ["Overall confidence", text(c.confidence)],
           ["Location observed", c.located_at ? formatTime(c.located_at) : "Unknown"],
+          [c.device ? "Device tag IDs" : "Membership IDs", c.membership_at ? text(c.membership.join(", ") || "None") : "Unknown"],
+          ["Membership observed", c.membership_at ? formatTime(c.membership_at) : "Unknown"],
         ]} />
         {!!notes.length && <ul className="list-disc space-y-1 pl-5 text-small">
           {notes.map((note) => <li key={note}>{text(gaps.get(note) ?? note.replaceAll("_", " "))}</li>)}
@@ -47,7 +50,7 @@ export function DeviceHistory({ context: c, alert = false }: { context: DeviceCo
           <h3 className="font-medium">Reported parents, nearest first</h3>
           <ol className="list-decimal pl-5">
             {c.parents.map((hop) => <li key={hop.mac}>
-              {hop.name && <>{text(hop.name)} · </>}{text(hop.mac)}{hop.port != null && ` · Port ${hop.port}`}
+              {hop.name && <>{text(hop.name)} · </>}{text(hop.mac)}{hop.port != null && ` · Port ${hop.port}`}{hop.port_name && <> · {text(hop.port_name)}</>}
             </li>)}
           </ol>
         </div>}

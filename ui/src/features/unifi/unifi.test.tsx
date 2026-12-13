@@ -20,7 +20,7 @@ const group = { site: scope.site, kind: "client_group", id: "group-a", name: "Pu
 const client = {
   site: scope.site, mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
   network_id: network.id, active: true, wired: true, last_seen: Date.parse(seen) / 1000,
-  uplink: { switch_mac: "02:00:00:00:00:02", port: 3 },
+  uplink: { switch_mac: "02:00:00:00:00:02", port: 3, port_name: "Lab bench" },
   groups: ["unmapped"], oui: null, effective: [{ ...refused, assignment: "r2", edge: scope.edge, ctags: [] }],
 };
 function inventory(writes: boolean, extra: Route[] = []) {
@@ -49,7 +49,7 @@ describe("UniFi assignments", () => {
     const open = await screen.findByRole("button", { name: client.name }, T);
     expect(calls.find((c) => c.path === "/unifi/clients")?.query.get("edge")).toBe("north");
     expect(screen.getByText("Awaiting activation")).toBeVisible();
-    expect(screen.getByText("02:00:00:00:00:02 · Port 3")).toBeVisible();
+    expect(screen.getByText("02:00:00:00:00:02 · Port 3 · Lab bench")).toBeVisible();
     expect(screen.getByText("No network profile")).toBeVisible();
     await user.click(open);
     const sheet = within(await screen.findByRole("dialog"));
