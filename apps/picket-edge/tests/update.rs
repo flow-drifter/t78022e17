@@ -98,7 +98,7 @@ fn updater(d: &Dirs) {
             }
             assert!(wait_until(T, || !hold.exists()).await);
             stream.write_u8(u8::MAX).await.unwrap();
-            let mut policy = [0; 32];
+            let mut policy = [0; 40];
             if stream.read_exact(&mut policy).await.is_err() {
                 continue;
             }
@@ -238,7 +238,7 @@ async fn auto_and_requested_updates_work_before_the_first_policy() {
         );
         let r = start(&d, &core, &rel.pk).await;
         let complete = d.data.join("complete");
-        assert!(wait_until(T, || std::fs::read(&complete).is_ok_and(|p| p == [0; 32])).await);
+        assert!(wait_until(T, || std::fs::read(&complete).is_ok_and(|p| p == [0; 40])).await);
         assert!(r.edge.active().object_id.is_none());
         assert_eq!(r.edge.convergence.load().fetched.as_ref(), Some(&id));
         assert_eq!(

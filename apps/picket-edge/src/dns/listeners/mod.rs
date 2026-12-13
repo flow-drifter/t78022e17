@@ -14,8 +14,8 @@
 //! - **Not an open resolver** (edge.md §16): a listener binds to a LAN address, or to a wildcard
 //!   (`[::]`, `0.0.0.0`) restricted by `interfaces`. A wildcard bind without `interfaces` isn't
 //!   opened and holds `listener_failed` with the reason until the config changes.
-//! - Once listeners are bound, `ready_version` is set (the updater's readiness signal, edge.md §14)
-//!   and the watchdog switches to the internal test query (edge.md §16). That query is a loopback
+//! - The first bind starts the watchdog's internal test query. An update waits for every
+//!   previously working listener before publishing `ready_version`. The query is a loopback
 //!   datagram to the first `dns` listener's UDP socket ([`ListenerManager::self_test_target`]),
 //!   which its receive loop recognises by its source ([`ListenerManager::is_self_test`]) and lets
 //!   through whatever `interfaces` lists. Every receive and accept loop also stamps a liveness
@@ -472,8 +472,36 @@ fn bind(
     })
 }
 
-/// One reconcile pass; returns true when something is still to retry.
-pub async fn reconcile(edge: &Arc<Edge>) -> bool {
+/// Use the same bounded list as reconciliation, in config order. Activation
+/// wakes it asynchronously, so don't report the previous config's binds.
+pub(crate) async fn bound_mask(edge: &Edge) -> Option<u64> {
+    const { assert!(super::runtime::bounds::MAX_LISTENERS <= u64::BITS as usize) };
+    // A retry can open a socket without changing the listener spec. Wait
+    // for that pass to publish its results before sampling the baseline.
+    let _bound = edge.dns.listeners.bound.lock().await;
+    let active = edge.active();
+    let wanted = active.dns.as_ref().map_or(&[][..], |rt| rt.listeners.as_slice());
+    let status = edge.dns.listeners.status();
+    if wanted.len() != status.len() {
+        return None;
+    }
+    let mut mask = 0;
+    for (i, (listener, actual)) in wanted.iter().zip(status.iter()).enumerate() {
+        if listener.id.as_ref() != actual.id
+            || listener.proto != actual.proto
+            || listener.bind_text != actual.bind
+        {
+            return None;
+        }
+        if actual.state == ListenerState::Bound {
+            mask |= 1u64 << i;
+        }
+    }
+    Some(mask)
+}
+
+/// One reconcile pass. Returns true when something is still to retry.
+pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
     let mgr = &edge.dns.listeners;
     let active = edge.active();
     let desired: Vec<Arc<ListenerSpec>> = active
@@ -604,7 +632,6 @@ pub async fn reconcile(edge: &Arc<Edge>) -> bool {
         .iter()
         .filter(|s| s.proto == ListenerProto::Dns)
         .find_map(|s| bound.get(&s.id).and_then(|b| b.local.first().copied()));
-    drop(bound);
     mgr.lives.store(Arc::new(lives));
     mgr.primary_udp.store(Arc::new(primary));
     let all = !status.is_empty()
@@ -614,14 +641,15 @@ pub async fn reconcile(edge: &Arc<Edge>) -> bool {
         && n_bound > 0;
     mgr.all_bound.store(all, Relaxed);
     mgr.status.store(Arc::new(status));
+    drop(bound);
     if n_bound > 0 {
         // The watchdog follows the pipeline from the moment anything is bound, before
         // `ready_version` says so (anything seeing it ready sees the pipeline watched).
         if !edge.watchdog.in_pipeline_mode() {
             edge.watchdog.use_pipeline();
         }
-        // Never ready with a helper speaking another protocol (#69): the edge is stopping.
         if edge.fw.incompatible().is_none()
+            && can_confirm_dns(edge, required_listeners).await
             && !mgr.ready_marked.swap(true, Relaxed)
             && let Err(e) = edge
                 .state
@@ -638,11 +666,20 @@ pub async fn reconcile(edge: &Arc<Edge>) -> bool {
     retry
 }
 
+async fn can_confirm_dns(edge: &Edge, required: u64) -> bool {
+    // When no listener worked at handoff, only the admin socket can confirm.
+    !edge.bundles.in_trial()
+        || (required != 0
+            && bound_mask(edge)
+                .await
+                .is_some_and(|mask| mask & required == required))
+}
+
 /// The listener task: reconciles at each activation, and retries failed binds.
-pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
+pub async fn run(edge: Arc<Edge>, required_listeners: u64) -> anyhow::Result<()> {
     let every = edge.dns.tuning.rebind_every;
     loop {
-        let retry = reconcile(&edge).await;
+        let retry = reconcile(&edge, required_listeners).await;
         let wait = if retry { every } else { Duration::from_secs(3600) };
         tokio::select! {
             _ = edge.dns.listeners.wake.notified() => {}

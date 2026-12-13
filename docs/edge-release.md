@@ -98,8 +98,11 @@ grants access to the admin socket.
 5. The edge sends 32 bytes of BLAKE3 over the JSON tuple of config hash,
    sorted bundle names with full head IDs and cold-part presence, and sorted
    verdict set names with full head IDs. All zeros indicate an edge with no
-   active or stored policy. The updater publishes the version directory by
-   rename and saves the fingerprint, version and run ID in
+   active or stored policy. The edge follows the digest with an eight-byte
+   little-endian mask of bound listeners. Bit zero names the first listener in
+   the stored config. If the listener status still describes a different config,
+   the edge defers the handoff. The updater publishes the version directory by
+   rename and saves the fingerprint, listener mask, version and run ID in
    `bin/.update-handoff.json`. A second `0xff` acknowledges durable handoff.
    The source holds activation steady until restart or socket closure.
 6. The updater runs the unit generator, saves the old units and link, switches
@@ -121,9 +124,14 @@ fingerprint using the objects it actually loaded. A mismatch leaves DNS
 closed and the updater rolls back locally. Ordinary starts retain the
 existing degraded startup rules.
 
-Once a listener binds, the candidate writes its version and the run ID to
-`data_dir/.update-ready.json`. An edge awaiting its first policy can instead
-report ready with a bound admin socket and no known helper incompatibility.
+The candidate must bind every listener that was bound at handoff. A listener
+that was already unavailable may remain down or recover. If none were bound,
+including when an enrolled edge has no assigned listeners, the candidate
+needs a bound admin socket to confirm the update. A recovered DNS port can
+serve the verified policy while the admin socket retries. The admin task
+accepts commands during the offline policy load and the readiness write.
+All candidates must reproduce the policy and have no known helper
+incompatibility before writing the version and run ID to `data_dir/.update-ready.json`.
 The updater requires this run's report within 120 seconds. It checks that
 systemd reports the service active, then reads the report again. This excludes
 a dead process's report during the restart delay.

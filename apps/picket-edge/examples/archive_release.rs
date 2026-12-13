@@ -61,6 +61,7 @@ fn fixtures(out: &Path) -> Result<()> {
         version: VERSION.into(),
         result_id: result_id.clone(),
         policy: [0; 32],
+        bound_listeners: 0,
     };
     fs::write(out.join("handoff.json"), serde_json::to_vec(&handoff)?)?;
     let rollback = snapshot::Manifest {
