@@ -158,6 +158,8 @@ pub struct Edge {
     pub controller: Arc<crate::controller::Controller>,
     /// The UniFi assignment an integrated edge holds, with its lease (#729).
     pub assignment: Arc<crate::assignment::Assignments>,
+    /// Which local DNS queries are the gateway's own (#729).
+    pub origins: Arc<crate::gateway::origin::Origins>,
     pub admin: Arc<AdminRegistry>,
     pub hooks: Hooks,
     /// The DNS data path (edge.md §4–§10).

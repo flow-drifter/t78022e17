@@ -200,7 +200,7 @@ async fn serve_conn<S>(
                 if !interface_ok(&edge, &spec.load(), local) {
                     return Ok::<_, Infallible>(status(StatusCode::FORBIDDEN, ""));
                 }
-                Ok::<_, Infallible>(handle(&edge, req, peer, &spec).await)
+                Ok::<_, Infallible>(handle(&edge, req, peer, local, &spec).await)
             }
         })
     };
@@ -344,6 +344,7 @@ async fn handle(
     edge: &Arc<Edge>,
     req: Request<Incoming>,
     peer: SocketAddr,
+    local: SocketAddr,
     spec: &SharedSpec,
 ) -> Response<ReplyBody> {
     let path = req.uri().path().to_owned();
@@ -422,6 +423,7 @@ async fn handle(
             msg: &msg,
             client: peer,
             ingress: crate::dns::assigned::peer_ingress(&peer),
+            local: Some(local),
             listener: &sp.id,
             udp_payload: sp.limits.udp_payload,
             proto: Proto::Doh,

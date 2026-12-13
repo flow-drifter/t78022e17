@@ -196,10 +196,13 @@ pub enum Refusal {
     /// The source's link-layer address is the gateway's: a resolver there may be forwarding any
     /// LAN client's query, and nothing verifies that the gateway itself asked.
     GatewayUnverified,
+    /// The query came from a local process that also serves DNS here: a resolver forwarding
+    /// another client's query without that client's identity.
+    SharedResolver,
 }
 
 impl Refusal {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::NetworkUnassigned,
         Self::GroupConflict,
         Self::TagConflict,
@@ -212,6 +215,7 @@ impl Refusal {
         Self::AssignmentMissing,
         Self::NamedNotPermitted,
         Self::GatewayUnverified,
+        Self::SharedResolver,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -228,6 +232,7 @@ impl Refusal {
             Self::AssignmentMissing => "assignment_missing",
             Self::NamedNotPermitted => "named_not_permitted",
             Self::GatewayUnverified => "gateway_unverified",
+            Self::SharedResolver => "shared_resolver",
         }
     }
 

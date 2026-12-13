@@ -357,6 +357,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     // The UniFi assignment the last run stored applies from the start, under its own lease.
     let assignment = crate::assignment::Assignments::load(&layout, &state.get());
     let local_core_url = local.core_url.as_ref().map(|u| u.text.clone());
+    let origins = Arc::new(crate::gateway::origin::Origins::new(local.gateway_origin.clone()));
     let edge = Arc::new(Edge {
         boot,
         started,
@@ -382,6 +383,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         bypass,
         controller: crate::controller::Controller::new(),
         assignment,
+        origins,
         admin: admin_reg,
         hooks,
         dns,
