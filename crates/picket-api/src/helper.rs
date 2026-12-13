@@ -321,6 +321,10 @@ pub struct DnsCoverage {
     /// `redirect`: every query is proven to reach the listener; `reject`: every IPv6 query is
     /// proven to meet Picket's reject; `missing`: neither (a family whose read failed included).
     pub coverage: String,
+    /// Why coverage can't be checked at all (a table or the gateway's addresses can't be read),
+    /// when that is why it is `missing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// UniFi's own networks for one interface and family: the members of the

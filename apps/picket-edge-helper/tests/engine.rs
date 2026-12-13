@@ -1073,8 +1073,76 @@ fn nat_read_failure_is_pending_but_not_a_rules_problem() {
         "{:?}",
         rep.pending
     );
-    // The last known redirect state holds rather than flapping.
-    assert!(rep.conditions.redirect_missing.is_empty());
+    // Nothing read in this pass proves a redirect: each family is reported missing, with why,
+    // never with its last result.
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    for d in &rep.conditions.dns_coverage {
+        assert_eq!(d.coverage, "missing", "{d:?}");
+        let why = format!("the {} nat table can't be read (exec_timeout)", d.family);
+        assert_eq!(d.reason.as_deref(), Some(why.as_str()), "{d:?}");
+    }
+    // Only IPv6 failing: IPv4 is proven again, IPv6 stays unverified.
+    g.b.st().save_fail = vec![(Family::V6, TableName::Nat)];
+    let rep = g.e.pass(Mode::Reassert);
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv6"]);
+    assert!(
+        rep.conditions
+            .dns_coverage
+            .iter()
+            .all(|d| (d.family == "ipv4") == (d.coverage == "redirect")
+                && (d.family == "ipv4") == d.reason.is_none()),
+        "{:?}",
+        rep.conditions.dns_coverage
+    );
+    // A new listener while the nat table can't be read is never taken as verified.
+    g.b.st().save_fail = vec![(Family::V4, TableName::Nat), (Family::V6, TableName::Nat)];
+    let mut moved = r.clone();
+    moved.redirect.as_mut().unwrap().port = 5353;
+    assert_eq!(g.apply(&moved).conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    // Recovery: readable again, the redirect (to the old port) is proven for the old listener.
+    g.b.st().save_fail.clear();
+    assert!(g.apply(&r).conditions.redirect_missing.is_empty());
+    assert!(
+        g.apply(&r)
+            .conditions
+            .dns_coverage
+            .iter()
+            .all(|d| d.coverage == "redirect" && d.reason.is_none())
+    );
+}
+
+#[test]
+fn gateway_addresses_that_cant_be_read_for_long_prove_no_redirect() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
+    let mut r = lan();
+    r.redirect = Some(redirect(true));
+    assert!(g.apply(&r).conditions.redirect_missing.is_empty());
+    // The address reads fail: the last ones still serve for a while…
+    g.b.st().addr_fail = true;
+    g.b.advance(Duration::from_secs(120));
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.conditions.redirect_missing.is_empty(), "{:?}", rep.conditions);
+    assert!(
+        rep.pending.contains(&"addresses:exec_timeout".to_string()),
+        "{:?}",
+        rep.pending
+    );
+    // …but past three minutes the gateway may have been renumbered: nothing is proven.
+    g.b.advance(Duration::from_secs(70));
+    let rep = g.e.pass(Mode::Reassert);
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    for d in &rep.conditions.dns_coverage {
+        assert_eq!(
+            d.reason.as_deref(),
+            Some("the gateway's addresses can't be read (the last read is 190 s old)"),
+            "{d:?}"
+        );
+    }
+    g.b.st().addr_fail = false;
+    g.b.advance(Duration::from_secs(10));
+    assert!(g.e.pass(Mode::Reassert).conditions.redirect_missing.is_empty());
 }
 
 // ---- persistence, restarts and the redirect check's addresses ------------------------------------

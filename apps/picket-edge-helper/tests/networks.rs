@@ -24,7 +24,7 @@ use picket_edge_helper::engine::Mode;
 use picket_edge_helper::ipset::{Elem, SetFamily, SetType};
 use picket_edge_helper::iptables::model::{Spec, Table};
 use picket_edge_helper::iptables::plan::chain_rules;
-use picket_edge_helper::iptables::{Family, TableName};
+use picket_edge_helper::iptables::{ExecError, Family, TableName};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 const FWD: &str = "PICKET-FWD";
@@ -530,4 +530,418 @@ fn a_network_is_not_active_while_its_guards_are_missing() {
     let p = plan(&Table::parse(&text.replace(&guard, "")).unwrap(), &want);
     assert!(p.findings.iter().all(|f| f.state() == "unavailable"));
     assert!(p.restore.is_some_and(|r| r.contains(&guard[3..])));
+}
+
+// ---- family-scoped failures -----------------------------------------------------------------
+
+fn coverage<'a>(c: &'a Conditions, iface: &str, f: Family) -> &'a picket_api::helper::DnsCoverage {
+    c.dns_coverage
+        .iter()
+        .find(|d| d.interface == iface && d.family == f.label())
+        .unwrap_or_else(|| panic!("{iface} {f:?} not in {:#?}", c.dns_coverage))
+}
+
+fn assert_states(c: &Conditions, f: Family, state: &str, reason: Option<&str>) {
+    for iface in ["br0", "br10"] {
+        let n = net(c, iface, f);
+        assert_eq!(n.state, state, "{n:?}");
+        assert_eq!(n.reason.as_deref(), reason, "{n:?}");
+    }
+}
+
+/// Both networks enforce, with the IPv6 DNS reject on both (a redirect without IPv6), and an
+/// Object Manager rule below IPv6's Block All only (an IPv6-only `shadowed_rules`).
+fn with_reject() -> (Env, picket_api::helper::ApplyRequest) {
+    let g = gateway("", "", [true, true]);
+    let six = format!(
+        "{}-A {WAN} -d 2001:db8:ee::/48 -m comment --comment \"GEN_BLK_FP lab\" -j DROP\n",
+        table(&V6, "")
+    );
+    g.b.set_table(Family::V6, TableName::Filter, &six);
+    let mut r = both_enforce();
+    r.redirect = Some(redirect(false));
+    (g, r)
+}
+
+#[test]
+fn a_failed_filter_read_invalidates_only_that_family_until_a_read_succeeds() {
+    let (mut g, req) = with_reject();
+    let healthy = |c: &Conditions| {
+        assert_states(c, Family::V4, "active", None);
+        assert_states(c, Family::V6, "active", None);
+        assert!(c.fw_layout_unknown.is_empty(), "{c:?}");
+        assert_eq!(c.unifi_conflict, vec!["shadowed_rules".to_string()]);
+        for iface in ["br0", "br10"] {
+            let d = coverage(c, iface, Family::V6);
+            assert_eq!(
+                (d.coverage.as_str(), d.reason.as_deref()),
+                ("reject", None),
+                "{d:?}"
+            );
+        }
+        assert!(c.local_dst.iter().any(|l| l.family == "ipv6"), "{c:?}");
+    };
+    healthy(&g.apply(&req).conditions);
+
+    // The IPv6 filter table can't be read: nothing learned from it earlier is reported (its
+    // places, guards, shadowed rules, local networks, the DNS reject), only why.
+    g.b.st().save_fail = vec![(Family::V6, TableName::Filter)];
+    let rep = g.e.pass(Mode::Reassert);
+    let why = "the ipv6 filter table can't be read (exec_timeout)";
+    assert!(!rep.rules_ok);
+    let c = &rep.conditions;
+    assert_states(c, Family::V4, "active", None);
+    assert_states(c, Family::V6, "unavailable", Some(why));
+    for iface in ["br0", "br10"] {
+        let n = net(c, iface, Family::V6);
+        assert_eq!(
+            (n.block.as_deref(), n.guards, n.chain.as_deref()),
+            (None, 0, None),
+            "{n:?}"
+        );
+        let d = coverage(c, iface, Family::V6);
+        assert_eq!(
+            (d.coverage.as_str(), d.reason.as_deref()),
+            ("missing", Some(why)),
+            "{d:?}"
+        );
+    }
+    assert_eq!(c.fw_layout_unknown, vec!["br0".to_string(), "br10".to_string()]);
+    assert_eq!(
+        c.redirect_missing,
+        vec!["ipv4", "ipv6"],
+        "IPv4 has no nat redirect here"
+    );
+    assert!(c.unifi_conflict.is_empty(), "{:?}", c.unifi_conflict);
+    assert!(!c.local_dst.iter().any(|l| l.family == "ipv6"), "{c:?}");
+    assert!(c.local_dst.iter().any(|l| l.family == "ipv4"), "{c:?}");
+    // The same on every pass while it lasts.
+    assert_eq!(&g.e.pass(Mode::Reassert).conditions, c);
+
+    // Readable again: everything is proven afresh.
+    g.b.st().save_fail.clear();
+    healthy(&g.e.pass(Mode::Reassert).conditions);
+}
+
+#[test]
+fn a_change_that_cant_be_verified_leaves_its_family_unavailable_until_read_back() {
+    let mut g = gateway("", "", [true, true]);
+    let r = g.apply(&both_enforce());
+    for f in [Family::V4, Family::V6] {
+        assert_states(&r.conditions, f, "active", None);
+    }
+
+    // UniFi rewrites IPv4 (Picket's jumps gone) and the repair's restore fails: it may have
+    // been applied in part, so IPv4 reports nothing it read before it.
+    g.b.set_table(Family::V4, TableName::Filter, &table(&V4, ""));
+    g.b.push_restore_error(ExecError::Timeout);
+    let rep = g.e.pass(Mode::Reassert);
+    let why = "a change to the ipv4 filter table failed (exec_timeout) and may have been applied in part";
+    assert_states(&rep.conditions, Family::V4, "unavailable", Some(why));
+    assert_states(&rep.conditions, Family::V6, "active", None);
+    assert!(!rep.rules_ok);
+    // The next pass repairs it and reads it back.
+    let rep = g.e.pass(Mode::Reassert);
+    assert_states(&rep.conditions, Family::V4, "active", None);
+    assert!(rep.rules_ok, "{:?}", rep.pending);
+
+    // UniFi rewrites IPv6; the repair is written but can't be read back.
+    g.b.set_table(Family::V6, TableName::Filter, &table(&V6, ""));
+    g.b.st().fail_reads_after_restore = vec![Family::V6];
+    let rep = g.e.pass(Mode::Reassert);
+    let why = "the ipv6 filter table can't be read back after a change (exec_timeout)";
+    assert_states(&rep.conditions, Family::V6, "unavailable", Some(why));
+    assert_states(&rep.conditions, Family::V4, "active", None);
+    assert_eq!(
+        rep.conditions.fw_layout_unknown,
+        vec!["br0".to_string(), "br10".to_string()]
+    );
+    g.b.st().save_fail.clear();
+    let rep = g.e.pass(Mode::Reassert);
+    for f in [Family::V4, Family::V6] {
+        assert_states(&rep.conditions, f, "active", None);
+    }
+    assert!(rep.conditions.fw_layout_unknown.is_empty());
+}
+
+// ---- what a guard can and can't re-check ----------------------------------------------------
+
+fn policy(id: u32, m: &str, target: &str) -> String {
+    format!("-A {WAN} {m}-m comment --comment \"FIREWALL_POLICY {id} Custom\" -j {target}\n")
+}
+
+/// br0 gets no accepting jump and reports why; br10, whose block is above none of it, is active.
+fn assert_br0_withheld(g: &Env, r: &picket_api::helper::ApplyResponse, needle: &str) {
+    for x in [&V4, &V6] {
+        let n = net(&r.conditions, "br0", x.f);
+        assert_eq!(n.state, "unavailable", "{n:?}");
+        assert!(
+            n.reason.as_deref().is_some_and(|w| w.contains(needle)),
+            "{needle}: {n:?}"
+        );
+        let rules = g.chain(x.f, WAN);
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.contains("-i br0") && r.contains("-j PICKET")),
+            "{rules:#?}"
+        );
+        assert!(!g.chain(x.f, FWD).iter().any(|r| r.contains("-i br0")));
+        assert_eq!(net(&r.conditions, "br10", x.f).state, "active");
+    }
+    assert!(r.conditions.fw_layout_unknown.contains(&"br0".to_string()));
+}
+
+#[test]
+fn a_deny_a_copy_cant_reproduce_withholds_the_networks_grants() {
+    let deny = |x: &Fam, m: &str| {
+        policy(
+            20005,
+            &format!("-d {} {m}", x.denied_net),
+            "REJECT --reject-with icmp-port-unreachable",
+        )
+    };
+    type Between<'a> = &'a dyn Fn(&Fam) -> String;
+    let cases: [(Between<'_>, &str); 5] = [
+        // A MARK below the block, then a deny on the mark: in PICKET-FWD, above the MARK, a copy
+        // would never match.
+        (
+            &|x| {
+                format!(
+                    "-A {WAN} -j MARK --set-xmark 0x1/0xffffffff\n{}",
+                    deny(x, "-m mark --mark 0x1 ")
+                )
+            },
+            "target MARK",
+        ),
+        (
+            &|_| format!("-A {WAN} -m connmark --mark 0x2 -j CONNMARK --set-xmark 0x2/0xffffffff\n"),
+            "target CONNMARK",
+        ),
+        // A copy keeps its own random draws, rate or address history.
+        (
+            &|x| deny(x, "-m statistic --mode random --probability 0.50000000000 "),
+            "the statistic match",
+        ),
+        (&|x| deny(x, "-m limit --limit 5/sec "), "the limit match"),
+        (
+            &|x| deny(x, "-m recent --rcheck --seconds 60 --name x --rsource "),
+            "the recent match",
+        ),
+    ];
+    for (between, needle) in cases {
+        let mut g = gateway(&between(&V4), &between(&V6), [true, true]);
+        let r = g.apply(&both_enforce());
+        assert_br0_withheld(&g, &r, needle);
+        // Monitor accepts nothing: it still counts what would miss.
+        let r = g.apply(&req(&[("br0", FwMode::Monitor), ("br10", FwMode::Enforce)]));
+        for f in [Family::V4, Family::V6] {
+            assert_eq!(net(&r.conditions, "br0", f).state, "active", "{needle}");
+        }
+    }
+}
+
+#[test]
+fn established_and_related_denies_below_the_block_are_re_checked() {
+    // PICKET-FWD accepts established and related packets first: a deny of those below the
+    // block gets a guard above that accept. One of only INVALID packets needs none.
+    let b = |x: &Fam| {
+        format!(
+            "{}{}",
+            policy(
+                20006,
+                &format!("-d {} -m conntrack --ctstate RELATED,ESTABLISHED ", x.denied_net),
+                "REJECT --reject-with icmp-port-unreachable"
+            ),
+            policy(20007, "-m conntrack --ctstate INVALID ", "DROP")
+        )
+    };
+    let mut g = gateway(&b(&V4), &b(&V6), [true, true]);
+    let r = g.apply(&both_enforce());
+    for x in [&V4, &V6] {
+        assert_eq!(net(&r.conditions, "br0", x.f).state, "active");
+        let fwd = g.chain(x.f, FWD);
+        let guard = format!(
+            "-d {} -i br0 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
+            x.denied_net
+        );
+        let accept = "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT";
+        assert!(pos(&fwd, &guard) < pos(&fwd, accept), "{fwd:#?}");
+        assert!(!fwd.iter().any(|r| r.contains("INVALID")), "{fwd:#?}");
+        assert_eq!(net(&r.conditions, "br0", x.f).guards, 3);
+    }
+    let n = g.restores();
+    g.e.pass(Mode::Reassert);
+    assert_eq!(g.restores(), n, "the guards read back as written");
+}
+
+#[test]
+fn only_a_unifi_policy_is_taken_for_a_networks_block() {
+    // An untagged deny of everything from br10, above br10's own block: it may be a script's
+    // quarantine rather than the network's block, so br10 has no place in either mode.
+    let quarantine = format!("-A {WAN} -i br10 -m comment --comment \"quarantine\" -j DROP\n");
+    let mut g = gateway(&quarantine, &quarantine, [true, true]);
+    for mode in [FwMode::Enforce, FwMode::Monitor] {
+        let r = g.apply(&req(&[("br0", FwMode::Enforce), ("br10", mode)]));
+        assert_eq!(r.conditions.fw_layout_unknown, vec!["br10".to_string()]);
+        for x in [&V4, &V6] {
+            let n = net(&r.conditions, "br10", x.f);
+            assert_eq!(n.state, "unavailable");
+            assert!(
+                n.reason
+                    .as_deref()
+                    .is_some_and(|w| w.contains("not a UniFi policy")),
+                "{n:?}"
+            );
+            assert!(!g.chain(x.f, WAN).iter().any(|r| r.contains("-i br10 -j PICKET")));
+            assert_eq!(net(&r.conditions, "br0", x.f).state, "active");
+        }
+    }
+
+    // The same deny of all of br0's traffic below br0's block: an accept above it would skip
+    // it, and no guard short of refusing every grant re-checks it.
+    let quarantine = format!("-A {WAN} -i br0 -m comment --comment \"quarantine\" -j DROP\n");
+    let mut g = gateway(&quarantine, &quarantine, [true, true]);
+    let r = g.apply(&both_enforce());
+    assert_br0_withheld(&g, &r, "not a UniFi policy");
+
+    // A second UniFi policy blocking all of br0 is a block Picket stands in for, like the Block
+    // All: no guard, and br0 stays active.
+    let again = |x: &Fam| {
+        format!(
+            "-A {WAN} -m set --match-set {} src -m comment --comment \"FIREWALL_POLICY 20009 Block Home again\" -j REJECT --reject-with icmp-port-unreachable\n",
+            x.set
+        )
+    };
+    let mut g = gateway(&again(&V4), &again(&V6), [true, true]);
+    let r = g.apply(&both_enforce());
+    for x in [&V4, &V6] {
+        let n = net(&r.conditions, "br0", x.f);
+        assert_eq!((n.state.as_str(), n.guards), ("active", 2), "{n:?}");
+    }
+    // So is a deny of everything, a policy or not (UniFi's own default deny, say).
+    let default = format!("-A {WAN} -m comment --comment \"UBIOS default block\" -j DROP\n");
+    let mut g = gateway(&default, &default, [true, true]);
+    let r = g.apply(&both_enforce());
+    for x in [&V4, &V6] {
+        let n = net(&r.conditions, "br0", x.f);
+        assert_eq!((n.state.as_str(), n.guards), ("active", 2), "{n:?}");
+    }
+}
+
+#[test]
+fn several_source_sets_each_verified() {
+    // br10's block names a set of its own; br0's block another. Unread, br10's set leaves br10
+    // without a place (its block can't be told), while br0 re-checks that deny as it stands.
+    let lab = |x: &Fam| {
+        format!(
+            "-A {WAN} -m set --match-set {}_lab src -m comment --comment \"FIREWALL_POLICY 20008 Block lab\" -j REJECT --reject-with icmp-port-unreachable\n",
+            x.set
+        )
+    };
+    let mut g = gateway(&lab(&V4), &lab(&V6), [true, true]);
+    let lab_set = |x: &Fam| format!("{}_lab", x.set);
+    for x in [&V4, &V6] {
+        let (a, p) = x.br10_net.split_once('/').unwrap();
+        g.b.put_set(
+            &lab_set(x),
+            SetType::HashNet,
+            x.set_family,
+            &[(Elem::net(a.parse().unwrap(), p.parse().unwrap()), false)],
+        );
+        g.b.st().list_fail.push(lab_set(x));
+    }
+    let r = g.apply(&both_enforce());
+    for x in [&V4, &V6] {
+        let n = net(&r.conditions, "br10", x.f);
+        assert_eq!(n.state, "unavailable", "{n:?}");
+        assert!(n.reason.as_deref().is_some_and(|w| w.contains("_lab")), "{n:?}");
+        assert_eq!(net(&r.conditions, "br0", x.f).state, "active");
+        assert!(
+            g.chain(x.f, FWD)
+                .contains(&format!("-i br0 -m set --match-set {}_lab src -j RETURN", x.set))
+        );
+    }
+    // Readable, holding br10's subnet: it is br10's block.
+    g.b.st().list_fail.clear();
+    let r = g.apply(&both_enforce());
+    for x in [&V4, &V6] {
+        let n = net(&r.conditions, "br10", x.f);
+        assert_eq!(n.state, "active", "{n:?}");
+        assert_eq!(n.block.as_deref(), Some("FIREWALL_POLICY 20008 Block lab"));
+        let rules = g.chain(x.f, WAN);
+        assert_eq!(
+            pos(
+                &rules,
+                &format!("-i br10 -m set --match-set {}_lab src -j PICKET-FWD", x.set)
+            ) + 1,
+            pos(&rules, "20008 Block lab"),
+            "{rules:#?}"
+        );
+        // br0's grants still re-check it, and never reach the denied range.
+        assert_eq!(
+            verdict(&g, x, &[x.denied_host], "br0", x.br0_client, x.denied_host, 443),
+            Verdict::Refuse
+        );
+    }
+}
+
+/// Inserts `line` into family `f`'s filter table directly below the rule containing `after`, as
+/// an administrator's `iptables -I` would, leaving Picket's rules where they are.
+fn insert_below(g: &Env, f: Family, after: &str, line: &str) {
+    let text = g.b.table(f, TableName::Filter).render("filter", false);
+    let mut out = String::new();
+    for l in text.lines() {
+        out.push_str(l);
+        out.push('\n');
+        if l.contains(after) && l.contains("-j REJECT") {
+            out.push_str(line);
+        }
+    }
+    assert_ne!(out, text);
+    g.b.set_table(f, TableName::Filter, &out);
+}
+
+#[test]
+fn rule_edits_between_passes_are_caught_up_at_the_next_pass_in_both_families() {
+    let mut g = gateway("", "", [true, true]);
+    g.apply(&both_enforce());
+    // A new deny below br0's block: until the next pass the guard is missing and br0 reports
+    // nothing active; the pass adds the guard and the deny holds against a grant.
+    for x in [&V4, &V6] {
+        insert_below(
+            &g,
+            x.f,
+            "20001 Block Home",
+            &policy(
+                20010,
+                &format!("-d {} ", host(x.other_host)),
+                "REJECT --reject-with icmp-port-unreachable",
+            ),
+        );
+    }
+    let rep = g.e.pass(Mode::Reassert);
+    for x in [&V4, &V6] {
+        let n = net(&rep.conditions, "br0", x.f);
+        assert_eq!((n.state.as_str(), n.guards), ("active", 3), "{n:?}");
+        assert_eq!(
+            verdict(&g, x, &[x.other_host], "br0", x.br0_client, x.other_host, 443),
+            Verdict::Refuse
+        );
+    }
+    // A rule no guard can re-check: the pass removes br0's jumps from both families.
+    for x in [&V4, &V6] {
+        insert_below(
+            &g,
+            x.f,
+            "20001 Block Home",
+            &format!("-A {WAN} -j MARK --set-xmark 0x1/0xffffffff\n"),
+        );
+    }
+    let rep = g.e.pass(Mode::Reassert);
+    for x in [&V4, &V6] {
+        assert_eq!(net(&rep.conditions, "br0", x.f).state, "unavailable");
+        assert!(!g.chain(x.f, WAN).iter().any(|r| r.contains("-i br0")));
+        assert_eq!(net(&rep.conditions, "br10", x.f).state, "active");
+    }
 }

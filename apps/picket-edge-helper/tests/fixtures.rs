@@ -40,6 +40,18 @@ fn assert_jumps_above(rules: &[String], anchor: &str) {
     assert_eq!(js, [a - 2, a - 1], "{rules:#?}");
 }
 
+/// Nothing refuses the networks' traffic: the monitor network's jump sits directly above
+/// `anchor`, and the enforce network gets no accepting jump (there is no block it could stand in
+/// for).
+fn assert_only_monitor_above(rules: &[String], anchor: &str) {
+    assert_eq!(
+        pos(rules, "-i br10 -j PICKET-MON") + 1,
+        pos(rules, anchor),
+        "{rules:#?}"
+    );
+    assert!(!rules.iter().any(|r| r.contains("PICKET-FWD")), "{rules:#?}");
+}
+
 /// The conditions without `local_dst`, which only reports UniFi's local networks (here: no set,
 /// so unavailable) and is no finding about the layout.
 /// The conditions the edge raises, without the per-network reports.
@@ -57,7 +69,7 @@ fn default_allow() {
     let mut g = unifi("filter-default-allow.rules");
     let r = g.apply(&lan());
     let rules = g.chain(Family::V4, WAN);
-    assert_jumps_above(&rules, "UBIOS default Internal-External allow");
+    assert_only_monitor_above(&rules, "UBIOS default Internal-External allow");
     // Only the enforce interface reports its catch-all.
     assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
     assert!(r.conditions.fw_layout_unknown.is_empty());
@@ -111,9 +123,11 @@ fn earlier_broad_deny_is_a_shadowed_rules_conflict() {
     let mut g = unifi("filter-earlier-broad-deny.rules");
     let r = g.apply(&lan());
     assert_eq!(r.conditions.unifi_conflict, vec!["shadowed_rules".to_string()]);
-    // The broad deny stays above Picket; the catch-all is UniFi's default.
+    // The broad deny stays above Picket; the catch-all is UniFi's default, so only the monitor
+    // network has a jump.
     let rules = g.chain(Family::V4, WAN);
-    assert!(pos(&rules, "Block everything") < pos(&rules, "PICKET-FWD"));
+    assert!(pos(&rules, "Block everything") < pos(&rules, "PICKET-MON"));
+    assert!(!rules.iter().any(|r| r.contains("PICKET-FWD")), "{rules:#?}");
     assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
 }
 
@@ -129,7 +143,8 @@ fn a_deny_dnat_new_connections_pass_is_no_shadowed_rules_conflict() {
         r.conditions.unifi_conflict
     );
     let rules = g.chain(Family::V4, WAN);
-    assert!(pos(&rules, "Block all but port forwards") < pos(&rules, "PICKET-FWD"));
+    assert!(pos(&rules, "Block all but port forwards") < pos(&rules, "PICKET-MON"));
+    assert!(!rules.iter().any(|r| r.contains("PICKET-FWD")), "{rules:#?}");
     assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
 }
 
@@ -364,9 +379,9 @@ fn allow_policy_below_the_block_all_leaves_it_above_picket() {
     let mut g = unifi("filter-allow-below-block-all.rules");
     let r = g.apply(&lan());
     let rules = g.chain(Family::V4, WAN);
-    assert_jumps_above(&rules, "UBIOS default Internal-External allow");
-    assert!(pos(&rules, "30000 Block All\" -j REJECT") < pos(&rules, "PICKET-FWD"));
-    assert!(pos(&rules, "Allow HTTPS") < pos(&rules, "PICKET-FWD"));
+    assert_only_monitor_above(&rules, "UBIOS default Internal-External allow");
+    assert!(pos(&rules, "30000 Block All\" -j REJECT") < pos(&rules, "PICKET-MON"));
+    assert!(pos(&rules, "Allow HTTPS") < pos(&rules, "PICKET-MON"));
     assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
     assert_eq!(r.conditions.unifi_conflict, vec!["shadowed_rules".to_string()]);
     assert!(r.conditions.fw_layout_unknown.is_empty());
@@ -418,11 +433,19 @@ fn debian_without_final_rule_reports_policy() {
         "-P FORWARD ACCEPT\n-A FORWARD -i eth0 -o eth1 -j ACCEPT\n",
     );
     let r = g.apply(&req(&[("eth1", FwMode::Enforce)]));
-    assert_eq!(
-        g.chain(Family::V4, "FORWARD").last().unwrap(),
-        "-i eth1 -j PICKET-FWD"
+    // The chain policy accepts: nothing for an accepting jump to stand in for.
+    assert!(
+        !g.chain(Family::V4, "FORWARD")
+            .iter()
+            .any(|r| r.contains("PICKET"))
     );
     assert_eq!(r.conditions.fw_catch_all, vec![found("eth1", "allow")]);
+    // Monitor still counts what would miss, last in the chain.
+    g.apply(&req(&[("eth1", FwMode::Monitor)]));
+    assert_eq!(
+        g.chain(Family::V4, "FORWARD").last().unwrap(),
+        "-i eth1 -j PICKET-MON"
+    );
 }
 
 #[test]
@@ -592,10 +615,11 @@ fn ids_default_allow_and_the_hotspot_zone() {
         r.conditions.fw_catch_all,
         vec![found("br0", "allow"), found("br20", "allow")]
     );
-    assert_jumps_above(&g.chain(Family::V4, WAN), "UBIOS_DEFAULT_LAN_WAN");
+    assert_only_monitor_above(&g.chain(Family::V4, WAN), "UBIOS_DEFAULT_LAN_WAN");
     // The Guest zone has its own zone→External chain.
+    g.apply(&req(&[("br20", FwMode::Monitor)]));
     let hs = g.chain(Family::V4, "UBIOS_HOTSPOT_WAN_USER");
-    assert_eq!(hs[hs.len() - 2], "-i br20 -j PICKET-FWD", "{hs:#?}");
+    assert_eq!(hs[hs.len() - 2], "-i br20 -j PICKET-MON", "{hs:#?}");
     // The WAN zone has no zone→External chain, and an interface UniFi doesn't know has no zone.
     let r = g.apply(&req(&[("eth4", FwMode::Monitor), ("br99", FwMode::Monitor)]));
     assert_eq!(
@@ -873,14 +897,22 @@ fn ucgf_6019_default_allow_silent_drop_and_allow_below_block_all() {
     assert!(r.conditions.fw_layout_unknown.is_empty());
     assert!(r.conditions.unifi_conflict.is_empty());
     for f in [Family::V4, Family::V6] {
+        for chain in ["UBIOS_LAN_WAN_USER", "UBIOS_DMZ_WAN_USER"] {
+            let rules = g.chain(f, chain);
+            assert!(!rules.iter().any(|r| r.contains("PICKET")), "{rules:#?}");
+        }
+    }
+    // Monitor counts what would miss, directly above the default and its NFLOG rule.
+    g.apply(&req(&[("br0", FwMode::Monitor), ("br99", FwMode::Monitor)]));
+    for f in [Family::V4, Family::V6] {
         for (iface, chain) in [("br0", "UBIOS_LAN_WAN_USER"), ("br99", "UBIOS_DMZ_WAN_USER")] {
             let rules = g.chain(f, chain);
             assert_eq!(
-                pos(&rules, &format!("-i {iface} -j PICKET-FWD")) + 1,
+                pos(&rules, &format!("-i {iface} -j PICKET-MON")) + 1,
                 pos(&rules, ";PREDEF_FW_RULE;ACCEPT"),
                 "{f:?} {chain}: {rules:#?}"
             );
-            assert!(pos(&rules, "--ctstate INVALID") < pos(&rules, "PICKET-FWD"));
+            assert!(pos(&rules, "--ctstate INVALID") < pos(&rules, "PICKET-MON"));
         }
     }
 
@@ -912,18 +944,20 @@ fn ucgf_6019_default_allow_silent_drop_and_allow_below_block_all() {
     assert!(r.rules_ok, "{r:?}");
     assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
     assert_eq!(r.conditions.unifi_conflict, vec!["shadowed_rules".to_string()]);
+    let r = g.apply(&req(&[("br0", FwMode::Monitor)]));
+    assert!(r.rules_ok, "{r:?}");
     for f in [Family::V4, Family::V6] {
         let rules = g.chain(f, "UBIOS_LAN_WAN_USER");
         assert!(
-            pos(&rules, "-j REJECT") < pos(&rules, "PICKET-FWD"),
+            pos(&rules, "-j REJECT") < pos(&rules, "PICKET-MON"),
             "{f:?}: {rules:#?}"
         );
         assert!(
-            pos(&rules, "--dport 443") < pos(&rules, "PICKET-FWD"),
+            pos(&rules, "--dport 443") < pos(&rules, "PICKET-MON"),
             "{f:?}: {rules:#?}"
         );
         assert_eq!(
-            pos(&rules, "-i br0 -j PICKET-FWD") + 1,
+            pos(&rules, "-i br0 -j PICKET-MON") + 1,
             pos(&rules, ";PREDEF_FW_RULE;ACCEPT"),
             "{f:?}: {rules:#?}"
         );
