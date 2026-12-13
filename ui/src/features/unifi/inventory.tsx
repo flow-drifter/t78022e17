@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { MonitorSmartphoneIcon, RouterIcon, WifiIcon, NetworkIcon } from "lucide-react";
 import { client, unwrap } from "@/api/http";
-import type { ClientRow, UnifiDeviceRow } from "@/api/schema";
+import type { ClientView, DeviceView, EffectiveView } from "@/api/schema";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { DetailSheet } from "@/components/patterns/detail-sheet";
 import { Empty, Facts } from "@/components/patterns/page";
@@ -14,9 +14,14 @@ import { TimeAgo } from "@/components/patterns/time";
 import { DnsAccess, EdgeName, InventoryHeader, useScope } from "./shared";
 import { MembershipEditor } from "./memberships";
 
-type Device = ClientRow | UnifiDeviceRow;
-const nameOf = (d: Device) => "display_name" in d ? d.display_name : d.name;
+type Report = ClientView | DeviceView;
+type Device = Report & { edge: string; mac: string; policy: EffectiveView };
+const nameOf = (d: Device) => d.name || (!("tags" in d) && d.hostname) || d.mac;
 const keyOf = (d: Device) => inventoryKey(d.edge, d.site, d.mac);
+const lastSeen = (d: Device) => {
+  const time = new Date((d.last_seen ?? 0) * 1000);
+  return d.last_seen && Number.isFinite(time.getTime()) ? <TimeAgo value={time.toISOString()} /> : "Unknown";
+};
 
 export function ClientsPage() {
   return <Inventory infrastructure={false} />;
@@ -27,16 +32,14 @@ export function InfrastructurePage() {
 }
 
 function Connection({ device: d }: { device: Device }) {
-  if ("adoption" in d) return <SafeText>{[d.is_gateway ? "Gateway" : d.model, d.adoption].join(" · ")}</SafeText>;
-  const loc = d.location;
-  const attachment = d.wired
-    ? [loc.switch_name ?? loc.switch_mac, loc.port != null && `Port ${loc.port}`, loc.port_label].filter(Boolean)
-    : [loc.ap_name ?? loc.ap_mac, loc.essid].filter(Boolean);
+  const loc = d.uplink;
+  const attachment = [loc?.switch_mac, loc?.port != null && `Port ${loc.port}`, loc?.ap_mac, loc?.essid].filter(Boolean);
   return (
     <>
+      {"tags" in d
+        ? <div><SafeText>{[d.is_gateway && "Gateway", d.model, d.adoption ?? "Adoption unknown"].filter(Boolean).join(" · ")}</SafeText></div>
+        : <div className="text-caption text-muted-foreground"><SafeText>{d.network_id ?? "Unknown network"}</SafeText></div>}
       <SafeText>{attachment.join(" · ") || "Location unknown"}</SafeText>
-      <div className="text-caption text-muted-foreground"><SafeText>{[d.network_name, loc.state].filter(Boolean).join(" · ")}</SafeText></div>
-      {loc.parent_mac && <div>Parent <SafeText mono>{loc.parent_mac}</SafeText></div>}
     </>
   );
 }
@@ -46,33 +49,40 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const title = infrastructure ? "UniFi Devices" : "Client Devices";
   const devices = useQuery({
     queryKey: ["unifi", infrastructure ? "devices" : "clients", edge],
-    queryFn: ({ signal }): Promise<Device[]> => {
+    queryFn: ({ signal }): Promise<Report[]> => {
       const options = { signal, params: { query: { edge } } };
       return infrastructure ? unwrap(client.GET("/api/ui/v1/unifi/devices", options)) : unwrap(client.GET("/api/ui/v1/unifi/clients", options));
     },
+    select: (reports): Device[] => reports.flatMap((report) => {
+      const mac = report.mac;
+      if (!mac) return [];
+      return report.effective.map((policy) => ({ ...report, mac, policy, edge: policy.edge }));
+    }),
   });
   const current = devices.data?.find((d) => keyOf(d) === record);
   const columns: Column<Device>[] = [
     { id: "device", header: "Device", priority: "primary", sort: (a, b) => nameOf(a).localeCompare(nameOf(b)), cell: (d) => {
-      const Icon = "is_gateway" in d ? d.is_gateway ? RouterIcon : NetworkIcon : d.wired ? MonitorSmartphoneIcon : WifiIcon;
+      const connected = "tags" in d ? d.connected : d.active;
+      const Icon = "tags" in d ? d.is_gateway ? RouterIcon : NetworkIcon : d.wired ? MonitorSmartphoneIcon : WifiIcon;
       return (
         <div className="flex items-start gap-2">
           <Icon aria-hidden className="mt-1 size-4 shrink-0 text-muted-foreground" />
           <div>
             <button type="button" className="text-left font-medium underline underline-offset-2" onClick={() => change(edge, keyOf(d))}><SafeText>{nameOf(d)}</SafeText></button>
             <div className="text-caption"><EdgeName edge={d.edge} /></div>
-            <StatusText tone={d.connected ? "ok" : "neutral"}>{d.connected ? "Connected" : "Offline"}</StatusText>
+            <StatusText tone={connected ? "ok" : "neutral"}>{connected == null ? "Unknown" : connected ? "Connected" : "Offline"}</StatusText>
           </div>
         </div>
       );
     } },
-    { id: "access", header: "Ordinary DNS", priority: "status", cell: (d) => <DnsAccess policy={d.effective} /> },
+    { id: "access", header: "Ordinary DNS", priority: "status", cell: (d) => <DnsAccess policy={d.policy} /> },
     { id: "connection", header: infrastructure ? "Adoption" : "Connection", priority: "detail", cell: (d) => <Connection device={d} /> },
-    { id: "seen", header: "Last seen", priority: "detail", from: "lg", cell: (d) => <TimeAgo value={d.last_seen} /> },
+    { id: "seen", header: "Last seen", priority: "detail", from: "lg", cell: (d) => lastSeen(d) },
   ];
   return (
     <div className="space-y-4">
       <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points require a single mapped tag profile." : "Review client group assignments and the network profile each device can use."} />
+      <p className="text-small">Access reflects the reported site and network. The edge verifies source and ingress for each request.</p>
       {!infrastructure && <Link className="text-small underline" to="/devices">Logged activity and standalone clients</Link>}
       <QueryView query={devices} what={title} rows={5}>
         {(rows) => <CollectionTable label={title} columns={columns} rows={rows} rowKey={keyOf} rowLabel={nameOf}
@@ -85,11 +95,13 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
               ["Edge", <EdgeName edge={current.edge} />],
               ["Site", <SafeText>{current.site}</SafeText>],
               ["MAC address", <SafeText mono>{current.mac}</SafeText>],
-              ["Addresses", <SafeText mono>{current.ips.join(", ") || "Unknown"}</SafeText>],
-              ["hostname" in current ? "Hostname" : "Model", <SafeText>{"hostname" in current ? current.hostname ?? "Unknown" : current.model}</SafeText>],
+              ["Addresses", <SafeText mono>{current.ips?.join(", ") || "Unknown"}</SafeText>],
+              ["tags" in current ? "Model" : "Hostname", <SafeText>{"tags" in current ? current.model : current.hostname ?? "Unknown"}</SafeText>],
               ["Connection", <Connection device={current} />],
-              ["Last seen", <TimeAgo value={current.last_seen} />],
-              ["DNS access", <DnsAccess policy={current.effective} />],
+              ["Last seen", lastSeen(current)],
+              ["Offered assignment", <SafeText mono>{current.policy.assignment}</SafeText>],
+              ["Policy tags ($ctag)", <SafeText>{current.policy.ctags.join(", ") || "None"}</SafeText>],
+              ["DNS access", <DnsAccess policy={current.policy} />],
             ]} />
             <MembershipEditor key={keyOf(current)} device={current} />
           </div>

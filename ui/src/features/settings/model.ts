@@ -232,7 +232,7 @@ export function valueWords(key: string, value: unknown): string | undefined {
   if (c.kind === "int") return `${Number(value).toLocaleString("en-US")} ${c.unit}`;
   if (c.kind === "port") return typeof value === "number" || typeof value === "string" ? String(value) : "";
   if (c.kind === "optional-port") return value === null ? "no port" : typeof value === "number" || typeof value === "string" ? String(value) : "";
-  if (c.kind === "bind") return value == null ? "all addresses" : String(value);
+  if (c.kind === "bind") return value == null ? "all addresses" : typeof value === "string" ? value : "";
   if (c.kind === "addresses" || c.kind === "names") return Array.isArray(value) && value.length > 0 ? value.join(", ") : "none";
   if (c.kind === "path") return value === null ? "none" : typeof value === "string" ? value : "";
   if (typeof value === "boolean") return value ? "on" : "off";

@@ -1016,6 +1016,156 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_unifi_assignment",
+  "title": "Edge refuses UniFi-assigned access",
+  "description": "An integrated edge has no UniFi assignment it can apply: none yet, its lease expired (no complete controller read of its site within the maximum age), or its clock isn't synchronised so the lease can't be checked. It refuses integrated access until one applies; it never falls back to broader permissions.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "unifi_assignment",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_unifi_controller",
+  "title": "UniFi controller request failed",
+  "description": "The designated edge's request to the UniFi controller failed: unreachable, an untrusted certificate, a key without permission, or an endpoint this release can't read. The detail names the error. The last complete snapshot stays in force until it expires.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 60,
+   "effective_s": 60,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "unifi_controller",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_unifi_assignment_conflict",
+  "title": "UniFi assignment conflict",
+  "description": "A client's mapped UniFi groups give several profiles, none of them its network's, or a UniFi device's tags give several profiles. The edge refuses its ordinary DNS until the memberships are fixed.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "unifi_assignment_conflict",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "unifi_read_failed",
+  "title": "UniFi controller read failed",
+  "description": "The designated edge sent a controller read that failed or was incomplete (a list over its bound, a permission or endpoint error). Core keeps the last complete snapshot; the detail names the error.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by each failed or incomplete read the designated edge sends."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved by the next complete read."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "unifi_snapshot_stale",
+  "title": "UniFi reconciliation stopped",
+  "description": "No complete controller read of a site an integrated edge serves arrived within three refresh periods. Its snapshot is still in force until it reaches the maximum age.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by core's check every 15 seconds."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when a complete read of the site arrives."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "unifi_snapshot_expired",
+  "title": "UniFi snapshot expired",
+  "description": "A site's last complete controller read is older than the maximum age (or there is none): its integrated edges' assignments have expired and they refuse integrated access.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by core's check every 15 seconds."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when a complete read of the site arrives."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_proxy_unreachable",
   "title": "Edge can't reach a proxy",
   "description": "An edge can't connect to a proxy its upstream groups or lookup providers route through, so they fail there; nothing connects directly instead. A wrong reachable_from on the proxy shows here.",

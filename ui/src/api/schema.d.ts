@@ -203,6 +203,12 @@ export type AddedUrl = {
 export type AddressFrom = 'request' | 'device_key' | 'last_seen' | 'unknown';
 
 /**
+ * Whether a UniFi device is adopted, as the controller says. A vendor guess never makes one
+ * adopted.
+ */
+export type Adoption = 'adopted' | 'pending' | 'unknown';
+
+/**
  * Who and what a change reaches.
  */
 export type Affected = {
@@ -439,7 +445,7 @@ export type AlertsSettings = {
      * (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
      * Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
      * `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-     * `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
+     * `edge_helper_unreachable`, `edge_proxy_unreachable` and `edge_unifi_controller` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
      * `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
      * `feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
      * `lookup_provider_down` 15 min; any other kind at once.
@@ -593,6 +599,11 @@ export type ArchiveRefusal = 'compressed_too_large' | 'expanded_too_large' | 'me
  */
 export type Area = 'traffic' | 'lists' | 'health';
 
+/**
+ * Where an integrated edge's assignment stands.
+ */
+export type AssignmentState = 'active' | 'pending' | 'expired' | 'missing';
+
 export type AsyncLookup = {
     end_us?: number | null;
     outcome: string;
@@ -684,6 +695,97 @@ export type BackupInfo = {
     files: number;
     fingerprint: string;
     instance_id: string;
+};
+
+/**
+ * `POST unifi/bindings`; also an `upsert` of `POST unifi/preview`.
+ */
+export type BindingBody = {
+    /**
+     * Networks only: an additional profile its clients may name, beside the network's own.
+     */
+    additional?: boolean;
+    /**
+     * Groups and tags only: the `$ctag` value its members carry, 1 to 64 of `a-z0-9_-`.
+     */
+    ctag?: string | null;
+    /**
+     * The integrated edge that owns it; the object is of its site.
+     */
+    edge: string;
+    /**
+     * In a preview: the binding this one replaces. Not taken by `POST bindings`.
+     */
+    id?: string | null;
+    kind: BindingKind;
+    /**
+     * The object's controller id (from `GET unifi/networks` or `groups`).
+     */
+    object: string;
+    profile: string;
+};
+
+/**
+ * What a binding maps.
+ */
+export type BindingKind = 'network' | 'client_group' | 'device_tag';
+
+/**
+ * Why a binding doesn't apply now, or `None` when it does.
+ */
+export type BindingState = 'active' | 'site_mismatch' | 'no_snapshot' | 'object_missing' | 'profile_missing' | 'needs_network_profile';
+
+/**
+ * `PUT unifi/bindings/{id}`.
+ */
+export type BindingUpdate = {
+    ctag?: string | null;
+    profile: string;
+};
+
+/**
+ * A binding with where it stands.
+ */
+export type BindingView = {
+    /**
+     * An additional profile a network's clients may name (networks only).
+     */
+    additional: boolean;
+    created_at: string;
+    /**
+     * The `$ctag` value its clients or devices carry (groups and tags only).
+     */
+    ctag?: string | null;
+    /**
+     * The edge that owns it.
+     */
+    edge: string;
+    id: string;
+    kind: BindingKind;
+    /**
+     * The name says `Picket:Profile:<another profile>`: misleading, never acted on.
+     */
+    misleading_name: boolean;
+    /**
+     * The object's name in the site's snapshot now.
+     */
+    name?: string | null;
+    /**
+     * Its name when it was bound.
+     */
+    name_at_bind: string;
+    /**
+     * The object's controller id.
+     */
+    object: string;
+    profile: string;
+    /**
+     * The name differs from the one it had when bound (the binding holds).
+     */
+    renamed: boolean;
+    site: string;
+    state: BindingState;
+    updated_at: string;
 };
 
 export type BlockResponse = {
@@ -1138,6 +1240,40 @@ export type CacheSettings = {
     stale_ttl_s?: number;
 };
 
+/**
+ * What this controller and key support, found at the read (not assumed from a version).
+ */
+export type Capabilities = {
+    /**
+     * Devices report adoption state, so a pending device can be told from an adopted one.
+     */
+    adoption?: boolean;
+    /**
+     * Client groups (`network-members-groups`) read.
+     */
+    groups?: boolean;
+    /**
+     * The NAT rule endpoint is readable.
+     */
+    nat?: boolean;
+    /**
+     * The site port history timeline is readable.
+     */
+    port_history?: boolean;
+    /**
+     * The key's role on the sites read.
+     */
+    role?: Role2;
+    /**
+     * Device tags (`rest/tag`) read.
+     */
+    tags?: boolean;
+    /**
+     * Writes are enabled in Picket and the role permits them.
+     */
+    writes?: boolean;
+};
+
 export type Category = 'security' | 'privacy' | 'mixed';
 
 /**
@@ -1324,6 +1460,43 @@ export type ClientOrder = {
     names: Array<string>;
 };
 
+/**
+ * A client of a site.
+ */
+export type ClientView = {
+    /**
+     * In the active list at the read.
+     */
+    active?: boolean;
+    /**
+     * What it gets on each edge serving the site, on the network the controller places it in.
+     */
+    effective: Array<EffectiveView>;
+    /**
+     * Ids of the client groups it is a member of (all of them, mapped or not).
+     */
+    groups?: Array<string>;
+    hostname?: string | null;
+    ips?: Array<string>;
+    /**
+     * Unix seconds.
+     */
+    last_seen?: number | null;
+    /**
+     * Lowercase `aa:bb:cc:dd:ee:ff`.
+     */
+    mac?: string;
+    /**
+     * The alias an operator gave it.
+     */
+    name?: string | null;
+    network_id?: string | null;
+    oui?: string | null;
+    site: string;
+    uplink?: Uplink;
+    wired?: boolean;
+};
+
 export type ColdShardVersion = string | [
     string,
     string
@@ -1424,6 +1597,87 @@ export type Configured = {
      * or `unknown_address` (preview needs the source address).
      */
     reason: string;
+};
+
+/**
+ * `PUT unifi/controller`.
+ */
+export type ControllerBody = {
+    /**
+     * The name of the secret holding the API key (set with `PUT secrets/{name}`; never returned).
+     */
+    api_key_secret: string;
+    /**
+     * The designated edge: the only one that talks to the controller.
+     */
+    edge: string;
+    /**
+     * How long after its read an assignment may grant access, 900 to 604800 seconds (default
+     * 86400), and at least twice `refresh_s`.
+     */
+    max_age_s?: number | null;
+    /**
+     * The SHA-256 of the controller's leaf certificate (DER), 64 lowercase hex digits: explicit
+     * trust in a self-signed console certificate.
+     */
+    pin_sha256?: string | null;
+    /**
+     * Seconds between periodic reads, 60 to 3600 (default 300).
+     */
+    refresh_s?: number | null;
+    /**
+     * A trust store (id) the controller's certificate chains to, for a private CA.
+     */
+    trust_store?: string | null;
+    /**
+     * `https://<host>[:port]` of the UniFi OS console.
+     */
+    url: string;
+    /**
+     * Picket may write to the controller (renames, memberships, groups it creates). Default false.
+     */
+    writes?: boolean;
+};
+
+/**
+ * Why a controller read or write failed.
+ */
+export type ControllerError = {
+    /**
+     * `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403),
+     * `not_found`, `incompatible` (an endpoint answered something this release can't read),
+     * `truncated` (a list over its bound), `no_secret` (the API key isn't available),
+     * `writes_disabled`, `read_only`, `invalid`, `mismatch` (a write's read-back differs),
+     * `http_<status>`.
+     */
+    code?: string;
+    /**
+     * Short text, never a secret.
+     */
+    detail?: string;
+};
+
+/**
+ * The controller.
+ */
+export type ControllerView = {
+    api_key_secret: string;
+    /**
+     * The secret has a value.
+     */
+    api_key_set: boolean;
+    edge: string;
+    max_age_s: number;
+    pin_sha256?: string | null;
+    refresh_s: number;
+    /**
+     * The sites the designated edge reads: every integrated edge's (`unifi.site`).
+     */
+    sites: Array<string>;
+    trust_store?: string | null;
+    updated_at: string;
+    url: string;
+    writes: boolean;
 };
 
 /**
@@ -1723,6 +1977,34 @@ export type DeviceList = {
      * Devices the filters match in all (before paging).
      */
     total: number;
+};
+
+/**
+ * A UniFi device (gateways included).
+ */
+export type DeviceView = {
+    adoption?: Adoption;
+    connected?: boolean;
+    effective: Array<EffectiveView>;
+    ips?: Array<string>;
+    is_gateway?: boolean;
+    last_seen?: number | null;
+    mac?: string;
+    model?: string;
+    name?: string;
+    site: string;
+    /**
+     * The device tags it carries (ids).
+     */
+    tags: Array<string>;
+    /**
+     * The controller's type: `ugw`, `udm`, `usw`, `uap`, …
+     */
+    type?: string;
+    /**
+     * The device's uplink, for topology.
+     */
+    uplink?: Uplink;
 };
 
 /**
@@ -2306,6 +2588,24 @@ export type EdgeInterfaceNames = {
 };
 
 /**
+ * One edge's part of a preview.
+ */
+export type EdgePreview = {
+    after?: string | null;
+    /**
+     * The assignment issued now, and the one the change would issue.
+     */
+    before?: string | null;
+    changes: Array<PreviewChange>;
+    edge: string;
+    site: string;
+    /**
+     * More than 500 changes: the rest are left out.
+     */
+    truncated: boolean;
+};
+
+/**
  * Which of an edge's processes wrote a line.
  */
 export type EdgeProcess = 'edge' | 'helper' | 'updater';
@@ -2353,6 +2653,31 @@ export type EdgeRollout = {
  * Every edge (`"all"`), or the listed edge ids.
  */
 export type EdgeSet = AllEdges | Array<string>;
+
+/**
+ * An integrated edge.
+ */
+export type EdgeStatus = {
+    /**
+     * The assignment the edge last reported applying, and since when.
+     */
+    applied?: string | null;
+    applied_at?: string | null;
+    /**
+     * The assignment issued now (its id).
+     */
+    assignment?: string | null;
+    /**
+     * The designated edge.
+     */
+    designated: boolean;
+    edge: string;
+    lease_expires_at?: string | null;
+    lease_observed_at?: string | null;
+    name: string;
+    site: string;
+    state: AssignmentState;
+};
 
 /**
  * An `edge_status` event's data: an edge's session or live state changed.
@@ -2581,6 +2906,23 @@ export type EffectiveScope = {
      * answered from cached verdicts only.
      */
     qtypes: Array<string>;
+};
+
+/**
+ * What a client or device gets on one edge, as the controller locates it.
+ */
+export type EffectiveView = {
+    /**
+     * The assignment it was worked out from.
+     */
+    assignment: string;
+    /**
+     * Its `$ctag` values.
+     */
+    ctags: Array<string>;
+    edge: string;
+    named: NamedView;
+    ordinary: OrdinaryView;
 };
 
 /**
@@ -3592,6 +3934,11 @@ export type ForwardZoneDefPage = {
     next_cursor: string | null;
 };
 
+/**
+ * How old a site's snapshot is.
+ */
+export type Freshness = 'fresh' | 'stale' | 'expired' | 'missing';
+
 export type FwGranularity = 'per_device' | 'global';
 
 export type FwInterface = {
@@ -3651,6 +3998,11 @@ export type GrantPreview = {
 export type GrantState = 'requested' | 'made' | 'refused' | 'expired' | 'revoked';
 
 /**
+ * Client group or device tag.
+ */
+export type GroupKind = 'client_group' | 'device_tag';
+
+/**
  * A shared upstream group by id.
  */
 export type GroupRef = {
@@ -3661,6 +4013,18 @@ export type GroupRef = {
 };
 
 export type GroupStrategy = 'fastest' | 'failover';
+
+/**
+ * A client group or a device tag.
+ */
+export type GroupView = {
+    bindings: Array<BindingView>;
+    id: string;
+    kind: GroupKind;
+    members: Array<string>;
+    name: string;
+    site: string;
+};
 
 export type HeavyQueue = {
     running?: QueueJob | null;
@@ -5328,6 +5692,18 @@ export type NamedVersion = {
 };
 
 /**
+ * The profiles a named DoH or DoT request may use.
+ */
+export type NamedView = {
+    profiles: Array<string>;
+    refusal?: string | null;
+    /**
+     * Why they are permitted (`named_network`, `named_group`, `named_tag`).
+     */
+    selected?: string | null;
+};
+
+/**
  * A named set of address ranges and MAC addresses that profiles, edges and settings refer to
  * by id. The built-in ones (`everyone`, `private`, `this-machine`) come from code: they are
  * listed with `system: true` and can't be edited or deleted.
@@ -5372,6 +5748,29 @@ export type NetworkRef = {
      * A network's id, built in or the admin's.
      */
     network: string;
+};
+
+/**
+ * A network of a site.
+ */
+export type NetworkView = {
+    /**
+     * Its bindings, on every edge serving the site.
+     */
+    bindings: Array<BindingView>;
+    enabled?: boolean;
+    id?: string;
+    name?: string;
+    /**
+     * `corporate`, `guest`, `vlan-only`, `remote-user-vpn`, `site-vpn`, `wan`, …
+     */
+    purpose?: string;
+    site: string;
+    /**
+     * The network's gateway address with its prefix (`192.168.1.1/24`), IPv4 then IPv6.
+     */
+    subnets?: Array<string>;
+    vlan?: number | null;
 };
 
 /**
@@ -5477,6 +5876,23 @@ export type Operation = {
      * Set only for an automatic release change. The old marker stays in the snapshot.
      */
     upgrade_to?: string | null;
+};
+
+/**
+ * Ordinary DNS (and unnamed encrypted DNS): the profile and why, or why it is refused.
+ */
+export type OrdinaryView = {
+    profile?: string | null;
+    /**
+     * Why it is refused (`network_unassigned`, `group_conflict`, `tag_conflict`,
+     * `device_untagged`, `pending_adoption`, `adoption_unknown`, `unknown_network`, …).
+     */
+    refusal?: string | null;
+    /**
+     * How it was chosen (`network_profile`, `group_profile`, `groups_include_network`,
+     * `device_tag`, `routed_network`).
+     */
+    selected?: string | null;
 };
 
 /**
@@ -5917,6 +6333,37 @@ export type PreviewBody = {
     sample_answer?: Array<SampleRecord> | null;
 };
 
+/**
+ * `POST unifi/preview`: binding changes to try, never saved.
+ */
+export type PreviewBody2 = {
+    /**
+     * Ids of bindings to remove.
+     */
+    delete?: Array<string>;
+    /**
+     * Bindings to add, or (with `id`) to put in place of an existing one.
+     */
+    upsert?: Array<BindingBody>;
+};
+
+/**
+ * What a network, client or device would get differently.
+ */
+export type PreviewChange = {
+    after: PreviewOutcome2;
+    before: PreviewOutcome2;
+    /**
+     * The network's id, or the client's or device's MAC.
+     */
+    id: string;
+    /**
+     * `network`, `client` or `device`.
+     */
+    kind: string;
+    name?: string | null;
+};
+
 export type PreviewConfirmation = 'confirmed' | 'unconfirmed';
 
 export type PreviewKind = 'serving' | 'proposed' | 'historical_bundle';
@@ -5931,6 +6378,11 @@ export type PreviewMatch = {
 };
 
 export type PreviewOutcome = 'answer' | 'block_response' | 'servfail' | 'refused' | 'unknown';
+
+export type PreviewOutcome2 = {
+    named: NamedView;
+    ordinary: OrdinaryView;
+};
 
 /**
  * A historical bundle head replaces that bundle in the serving configuration. This does not
@@ -6045,6 +6497,17 @@ export type PreviewSource = {
 };
 
 export type PreviewStage = 'query' | 'cname' | 'answer_ip' | 'provider_scope';
+
+export type PreviewView = {
+    /**
+     * The bindings as they would be (`state` included).
+     */
+    bindings: Array<BindingView>;
+    /**
+     * Each edge whose bindings would change.
+     */
+    edges: Array<EdgePreview>;
+};
 
 /**
  * What a failed build leaves of the bundle's earlier builds (`bundle_build_failed`'s
@@ -6195,6 +6658,19 @@ export type ProfileSelection = {
      * doesn't say (an older edge).
      */
     reason?: string | null;
+};
+
+/**
+ * What a profile serves through UniFi: editing it changes every edge listed.
+ */
+export type ProfileUsage = {
+    bindings: Array<BindingView>;
+    /**
+     * The edges whose bindings map to it.
+     */
+    edges: Array<string>;
+    name?: string | null;
+    profile: string;
 };
 
 /**
@@ -6801,6 +7277,30 @@ export type Reached = {
 };
 
 /**
+ * A controller read.
+ */
+export type ReadView = {
+    capabilities: Capabilities;
+    /**
+     * Every list of every site was read in full.
+     */
+    complete: boolean;
+    /**
+     * The edge that sent it.
+     */
+    edge: string;
+    error?: ControllerError | null;
+    /**
+     * When it completed (never later than `received_at`).
+     */
+    observed_at: string;
+    read_id: string;
+    received_at: string;
+    started_at: string;
+    version?: string | null;
+};
+
+/**
  * Why an item isn't `applied`.
  */
 export type Reason = 'offline' | 'activating' | 'waiting_for_download' | 'over_budget' | 'retrying' | 'rejected' | 'behind_failure' | 'storage_unavailable' | 'not_loaded' | 'unknown' | 'reverting';
@@ -7340,6 +7840,11 @@ export type RewriteValue = {
 export type Role = 'decisive' | 'also_matched' | {
     overridden: OverriddenBy;
 };
+
+/**
+ * The role the controller grants the API key, read from the site list.
+ */
+export type Role2 = 'admin' | 'readonly' | 'unknown';
 
 /**
  * An edge's rollout: every version core names for it.
@@ -7913,7 +8418,7 @@ export type SettingsPatch = {
          * (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
          * Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
          * `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-         * `edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
+         * `edge_helper_unreachable`, `edge_proxy_unreachable` and `edge_unifi_controller` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
          * `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
          * `feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
          * `lookup_provider_down` 15 min; any other kind at once.
@@ -8256,6 +8761,30 @@ export type SinceRecord = {
 };
 
 /**
+ * A site an integrated edge serves, or a snapshot core keeps.
+ */
+export type SiteStatus = {
+    age_s?: number | null;
+    desc?: string | null;
+    /**
+     * The integrated edges serving it.
+     */
+    edges: Array<string>;
+    /**
+     * When assignments resting on it stop granting access.
+     */
+    expires_at?: string | null;
+    freshness: Freshness;
+    id: string;
+    name?: string | null;
+    observed_at?: string | null;
+    /**
+     * The read its snapshot is.
+     */
+    read_id?: string | null;
+};
+
+/**
  * Counts of the selected files without a feed, by reason.
  */
 export type SkippedCounts = {
@@ -8431,6 +8960,21 @@ export type StatusSummary = {
      */
     offline_since?: string | null;
     online: boolean;
+};
+
+/**
+ * `GET unifi/status`.
+ */
+export type StatusView = {
+    controller?: ControllerView | null;
+    edges: Array<EdgeStatus>;
+    last_complete_read?: ReadView | null;
+    last_read?: ReadView | null;
+    sites: Array<SiteStatus>;
+    /**
+     * Writes are enabled and the last read found the key's role permits them.
+     */
+    writes_enabled: boolean;
 };
 
 /**
@@ -8883,6 +9427,12 @@ export type UnavailableView = {
 
 export type UnifiConfig = {
     redirect?: Redirect | null;
+    /**
+     * The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile
+     * choice follows the site's assignment (networks, client groups, device tags), and the
+     * default profile, client entries and `admitted_sources` don't apply. Unset: standalone.
+     */
+    site?: string | null;
 };
 
 /**
@@ -8940,6 +9490,16 @@ export type UpdateRecord = {
      */
     stage?: string | null;
     version?: string;
+};
+
+/**
+ * Where a client was attached at the read, as the controller reported it.
+ */
+export type Uplink = {
+    ap_mac?: string | null;
+    essid?: string | null;
+    port?: number | null;
+    switch_mac?: string | null;
 };
 
 /**
@@ -9298,6 +9858,85 @@ export type WouldBlockView = {
     status?: string | null;
 };
 
+/**
+ * Whether an edge of the write's site applies an assignment from a read that shows it.
+ */
+export type WriteActivation = {
+    active: boolean;
+    edge: string;
+};
+
+/**
+ * `POST unifi/writes`.
+ */
+export type WriteBody = {
+    op: WriteOp;
+    /**
+     * The site's id.
+     */
+    site: string;
+};
+
+/**
+ * One write.
+ */
+export type WriteOp = {
+    rename_client: {
+        mac: string;
+        name: string;
+    };
+} | {
+    set_client_groups: {
+        add?: Array<string>;
+        mac: string;
+        remove?: Array<string>;
+    };
+} | {
+    set_device_tags: {
+        add?: Array<string>;
+        mac: string;
+        remove?: Array<string>;
+    };
+} | {
+    create_group: {
+        kind: GroupKind;
+        name: string;
+    };
+};
+
+export type WriteView = {
+    /**
+     * Controller acceptance isn't edge activation: each edge of the site, and whether it
+     * applies the change.
+     */
+    activation: Array<WriteActivation>;
+    /**
+     * The id of a group or tag it created.
+     */
+    created?: string | null;
+    /**
+     * The designated edge it was sent to.
+     */
+    edge: string;
+    error?: ControllerError | null;
+    id: string;
+    op: WriteOp;
+    reported_at?: string | null;
+    requested_at: string;
+    site: string;
+    state: WriteViewState;
+    verified_at?: string | null;
+    /**
+     * The complete read that showed it, and when that read completed.
+     */
+    verified_read?: string | null;
+};
+
+/**
+ * How far a write got.
+ */
+export type WriteViewState = 'failed' | 'requested' | 'accepted' | 'verified' | 'expired';
+
 export type ZoneFallback = 'none' | 'default';
 
 /**
@@ -9469,7 +10108,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_proxy_unreachable' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'edge_proxy_unreachable' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -17665,6 +18304,613 @@ export type PutTrustStoresResponses = {
 
 export type PutTrustStoresResponse = PutTrustStoresResponses[keyof PutTrustStoresResponses];
 
+export type ListUnifiBindingsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        edge?: string;
+    };
+    url: '/api/ui/v1/unifi/bindings';
+};
+
+export type ListUnifiBindingsErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListUnifiBindingsError = ListUnifiBindingsErrors[keyof ListUnifiBindingsErrors];
+
+export type ListUnifiBindingsResponses = {
+    /**
+     * Success
+     */
+    200: Array<BindingView>;
+};
+
+export type ListUnifiBindingsResponse = ListUnifiBindingsResponses[keyof ListUnifiBindingsResponses];
+
+export type CreateUnifiBindingData = {
+    body: BindingBody;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/bindings';
+};
+
+export type CreateUnifiBindingErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `not_integrated` (the edge has no unifi.site), `no_snapshot`, `object_missing`, `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `too_many_bindings`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `invalid`: an unknown edge or profile, `additional` on a group or tag, a `ctag` on a network or out of format. Nothing changed.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type CreateUnifiBindingError = CreateUnifiBindingErrors[keyof CreateUnifiBindingErrors];
+
+export type CreateUnifiBindingResponses = {
+    /**
+     * Success
+     */
+    201: BindingView;
+};
+
+export type CreateUnifiBindingResponse = CreateUnifiBindingResponses[keyof CreateUnifiBindingResponses];
+
+export type DeleteUnifiBindingData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/unifi/bindings/{id}';
+};
+
+export type DeleteUnifiBindingErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `has_additional`: a network's own profile while it has additional ones. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type DeleteUnifiBindingError = DeleteUnifiBindingErrors[keyof DeleteUnifiBindingErrors];
+
+export type DeleteUnifiBindingResponses = {
+    /**
+     * Success
+     */
+    204: void;
+};
+
+export type DeleteUnifiBindingResponse = DeleteUnifiBindingResponses[keyof DeleteUnifiBindingResponses];
+
+export type UpdateUnifiBindingData = {
+    body: BindingUpdate;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/unifi/bindings/{id}';
+};
+
+export type UpdateUnifiBindingErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `binding_exists`: the object already maps to that profile. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `invalid`: an unknown profile or a ctag out of format.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type UpdateUnifiBindingError = UpdateUnifiBindingErrors[keyof UpdateUnifiBindingErrors];
+
+export type UpdateUnifiBindingResponses = {
+    /**
+     * Success
+     */
+    200: BindingView;
+};
+
+export type UpdateUnifiBindingResponse = UpdateUnifiBindingResponses[keyof UpdateUnifiBindingResponses];
+
+export type ListUnifiClientsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        edge?: string;
+    };
+    url: '/api/ui/v1/unifi/clients';
+};
+
+export type ListUnifiClientsErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListUnifiClientsError = ListUnifiClientsErrors[keyof ListUnifiClientsErrors];
+
+export type ListUnifiClientsResponses = {
+    /**
+     * Success
+     */
+    200: Array<ClientView>;
+};
+
+export type ListUnifiClientsResponse = ListUnifiClientsResponses[keyof ListUnifiClientsResponses];
+
+export type DeleteUnifiControllerData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/controller';
+};
+
+export type DeleteUnifiControllerErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type DeleteUnifiControllerError = DeleteUnifiControllerErrors[keyof DeleteUnifiControllerErrors];
+
+export type DeleteUnifiControllerResponses = {
+    /**
+     * Success
+     */
+    204: void;
+};
+
+export type DeleteUnifiControllerResponse = DeleteUnifiControllerResponses[keyof DeleteUnifiControllerResponses];
+
+export type GetUnifiControllerData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/controller';
+};
+
+export type GetUnifiControllerErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetUnifiControllerError = GetUnifiControllerErrors[keyof GetUnifiControllerErrors];
+
+export type GetUnifiControllerResponses = {
+    /**
+     * Success
+     */
+    200: ControllerView;
+};
+
+export type GetUnifiControllerResponse = GetUnifiControllerResponses[keyof GetUnifiControllerResponses];
+
+export type PutUnifiControllerData = {
+    body: ControllerBody;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/controller';
+};
+
+export type PutUnifiControllerErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `invalid`: an unknown edge, secret or trust store, a URL that isn't https://<host>[:port], or a period out of range. Nothing changed.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type PutUnifiControllerError = PutUnifiControllerErrors[keyof PutUnifiControllerErrors];
+
+export type PutUnifiControllerResponses = {
+    /**
+     * Success
+     */
+    200: ControllerView;
+};
+
+export type PutUnifiControllerResponse = PutUnifiControllerResponses[keyof PutUnifiControllerResponses];
+
+export type ListUnifiDevicesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        edge?: string;
+    };
+    url: '/api/ui/v1/unifi/devices';
+};
+
+export type ListUnifiDevicesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListUnifiDevicesError = ListUnifiDevicesErrors[keyof ListUnifiDevicesErrors];
+
+export type ListUnifiDevicesResponses = {
+    /**
+     * Success
+     */
+    200: Array<DeviceView>;
+};
+
+export type ListUnifiDevicesResponse = ListUnifiDevicesResponses[keyof ListUnifiDevicesResponses];
+
+export type ListUnifiGroupsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        edge?: string;
+    };
+    url: '/api/ui/v1/unifi/groups';
+};
+
+export type ListUnifiGroupsErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListUnifiGroupsError = ListUnifiGroupsErrors[keyof ListUnifiGroupsErrors];
+
+export type ListUnifiGroupsResponses = {
+    /**
+     * Success
+     */
+    200: Array<GroupView>;
+};
+
+export type ListUnifiGroupsResponse = ListUnifiGroupsResponses[keyof ListUnifiGroupsResponses];
+
+export type ListUnifiNetworksData = {
+    body?: never;
+    path?: never;
+    query?: {
+        edge?: string;
+    };
+    url: '/api/ui/v1/unifi/networks';
+};
+
+export type ListUnifiNetworksErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListUnifiNetworksError = ListUnifiNetworksErrors[keyof ListUnifiNetworksErrors];
+
+export type ListUnifiNetworksResponses = {
+    /**
+     * Success
+     */
+    200: Array<NetworkView>;
+};
+
+export type ListUnifiNetworksResponse = ListUnifiNetworksResponses[keyof ListUnifiNetworksResponses];
+
+export type PreviewUnifiBindingsData = {
+    body: PreviewBody2;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/preview';
+};
+
+export type PreviewUnifiBindingsErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * As `POST unifi/bindings`, for the first upsert refused. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `invalid`: an unknown binding id, or as `POST unifi/bindings`; the message names the upsert.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type PreviewUnifiBindingsError = PreviewUnifiBindingsErrors[keyof PreviewUnifiBindingsErrors];
+
+export type PreviewUnifiBindingsResponses = {
+    /**
+     * Success
+     */
+    200: PreviewView;
+};
+
+export type PreviewUnifiBindingsResponse = PreviewUnifiBindingsResponses[keyof PreviewUnifiBindingsResponses];
+
+export type GetUnifiProfileUsageData = {
+    body?: never;
+    path?: never;
+    query?: {
+        profile?: string;
+    };
+    url: '/api/ui/v1/unifi/profile-usage';
+};
+
+export type GetUnifiProfileUsageErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetUnifiProfileUsageError = GetUnifiProfileUsageErrors[keyof GetUnifiProfileUsageErrors];
+
+export type GetUnifiProfileUsageResponses = {
+    /**
+     * Success
+     */
+    200: Array<ProfileUsage>;
+};
+
+export type GetUnifiProfileUsageResponse = GetUnifiProfileUsageResponses[keyof GetUnifiProfileUsageResponses];
+
+export type GetUnifiStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/status';
+};
+
+export type GetUnifiStatusErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetUnifiStatusError = GetUnifiStatusErrors[keyof GetUnifiStatusErrors];
+
+export type GetUnifiStatusResponses = {
+    /**
+     * Success
+     */
+    200: StatusView;
+};
+
+export type GetUnifiStatusResponse = GetUnifiStatusResponses[keyof GetUnifiStatusResponses];
+
+export type ListUnifiWritesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        site?: string;
+    };
+    url: '/api/ui/v1/unifi/writes';
+};
+
+export type ListUnifiWritesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListUnifiWritesError = ListUnifiWritesErrors[keyof ListUnifiWritesErrors];
+
+export type ListUnifiWritesResponses = {
+    /**
+     * Success
+     */
+    200: Array<WriteView>;
+};
+
+export type ListUnifiWritesResponse = ListUnifiWritesResponses[keyof ListUnifiWritesResponses];
+
+export type CreateUnifiWriteData = {
+    body: WriteBody;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/unifi/writes';
+};
+
+export type CreateUnifiWriteErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `writes_disabled`, `read_only` (no complete read found a key that may write), `no_snapshot`, `exists` (a group or tag of that name: bind it explicitly), `too_many_writes`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `invalid`: an unknown site, client, device, group, tag or profile, or a malformed op. Nothing changed.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type CreateUnifiWriteError = CreateUnifiWriteErrors[keyof CreateUnifiWriteErrors];
+
+export type CreateUnifiWriteResponses = {
+    /**
+     * Success
+     */
+    202: WriteView;
+};
+
+export type CreateUnifiWriteResponse = CreateUnifiWriteResponses[keyof CreateUnifiWriteResponses];
+
 export type ResolveUpstreamDraftData = {
     body: UpstreamDraft;
     headers: {
@@ -18296,6 +19542,7 @@ export interface components {
     AddUrl: AddUrl;
     AddedUrl: AddedUrl;
     AddressFrom: AddressFrom;
+    Adoption: Adoption;
     Affected: Affected;
     Alert: Alert;
     AlertCounts: AlertCounts;
@@ -18319,12 +19566,18 @@ export interface components {
     ApproveEdge: ApproveEdge;
     ArchiveRefusal: ArchiveRefusal;
     Area: Area;
+    AssignmentState: AssignmentState;
     AsyncLookup: AsyncLookup;
     AsyncWaterfall: AsyncWaterfall;
     Attention: Attention;
     AttributionView: AttributionView;
     BackupFile: BackupFile;
     BackupInfo: BackupInfo;
+    BindingBody: BindingBody;
+    BindingKind: BindingKind;
+    BindingState: BindingState;
+    BindingUpdate: BindingUpdate;
+    BindingView: BindingView;
     BlockResponse: BlockResponse;
     BlockResponseType: BlockResponseType;
     Boundary: Boundary;
@@ -18348,6 +19601,7 @@ export interface components {
     BundleVersion: BundleVersion;
     BundleVersionEvent: BundleVersionEvent;
     CacheSettings: CacheSettings;
+    Capabilities: Capabilities;
     Category: Category;
     CertificateSummary: CertificateSummary;
     ChangeEffects: ChangeEffects;
@@ -18359,11 +19613,15 @@ export interface components {
     ClientDef: ClientDef;
     ClientDefPage: ClientDefPage;
     ClientOrder: ClientOrder;
+    ClientView: ClientView;
     ColdShardVersion: ColdShardVersion;
     ConfigChange: ConfigChange;
     ConfigChangePage: ConfigChangePage;
     ConfigPreview: ConfigPreview;
     Configured: Configured;
+    ControllerBody: ControllerBody;
+    ControllerError: ControllerError;
+    ControllerView: ControllerView;
     Coverage: Coverage;
     Crosscheck: Crosscheck;
     CrosscheckQueueItem: CrosscheckQueueItem;
@@ -18380,6 +19638,7 @@ export interface components {
     DeviceChange: DeviceChange;
     DeviceCount: DeviceCount;
     DeviceList: DeviceList;
+    DeviceView: DeviceView;
     DevicesChanged: DevicesChanged;
     DevicesSeen: DevicesSeen;
     DiagDestination: DiagDestination;
@@ -18413,9 +19672,11 @@ export interface components {
     EdgeFirewall: EdgeFirewall;
     EdgeInterfaceCheck: EdgeInterfaceCheck;
     EdgeInterfaceNames: EdgeInterfaceNames;
+    EdgePreview: EdgePreview;
     EdgeProcess: EdgeProcess;
     EdgeRollout: EdgeRollout;
     EdgeSet: EdgeSet;
+    EdgeStatus: EdgeStatus;
     EdgeStatusEvent: EdgeStatusEvent;
     EdgeStatusView: EdgeStatusView;
     EdgeUpdateRequest: EdgeUpdateRequest;
@@ -18423,6 +19684,7 @@ export interface components {
     EdgeViewPage: EdgeViewPage;
     EdgesSettings: EdgesSettings;
     EffectiveScope: EffectiveScope;
+    EffectiveView: EffectiveView;
     Effects: Effects;
     Empty: Empty;
     EntityKind: EntityKind;
@@ -18471,6 +19733,7 @@ export interface components {
     FormatOptions: FormatOptions;
     ForwardZoneDef: ForwardZoneDef;
     ForwardZoneDefPage: ForwardZoneDefPage;
+    Freshness: Freshness;
     FwGranularity: FwGranularity;
     FwInterface: FwInterface;
     FwMode: FwMode;
@@ -18479,8 +19742,10 @@ export interface components {
     GrantBody: GrantBody;
     GrantPreview: GrantPreview;
     GrantState: GrantState;
+    GroupKind: GroupKind;
     GroupRef: GroupRef;
     GroupStrategy: GroupStrategy;
+    GroupView: GroupView;
     HeavyQueue: HeavyQueue;
     HelloInfo: HelloInfo;
     HistoryEntry: HistoryEntry;
@@ -18572,14 +19837,17 @@ export interface components {
     ModuleInfoList: ModuleInfoList;
     NamedState: NamedState;
     NamedVersion: NamedVersion;
+    NamedView: NamedView;
     NetworkDef: NetworkDef;
     NetworkDefPage: NetworkDefPage;
     NetworkRef: NetworkRef;
+    NetworkView: NetworkView;
     Next: Next;
     NotLoadedPart: NotLoadedPart;
     Observed: Observed;
     OnFull: OnFull;
     Operation: Operation;
+    OrdinaryView: OrdinaryView;
     Outcome: Outcome;
     OverriddenBy: OverriddenBy;
     Page: Page;
@@ -18605,10 +19873,13 @@ export interface components {
     PresetViewList: PresetViewList;
     Preview: Preview;
     PreviewBody: PreviewBody;
+    PreviewBody2: PreviewBody2;
+    PreviewChange: PreviewChange;
     PreviewConfirmation: PreviewConfirmation;
     PreviewKind: PreviewKind;
     PreviewMatch: PreviewMatch;
     PreviewOutcome: PreviewOutcome;
+    PreviewOutcome2: PreviewOutcome2;
     PreviewPolicy: PreviewPolicy;
     PreviewPolicyName: PreviewPolicyName;
     PreviewProvider: PreviewProvider;
@@ -18616,6 +19887,7 @@ export interface components {
     PreviewResult: PreviewResult;
     PreviewSource: PreviewSource;
     PreviewStage: PreviewStage;
+    PreviewView: PreviewView;
     Previous: Previous;
     PrivateReverse: PrivateReverse;
     ProblemCode: ProblemCode;
@@ -18625,6 +19897,7 @@ export interface components {
     ProfileFirewall: ProfileFirewall;
     ProfileLookupScopes: ProfileLookupScopes;
     ProfileSelection: ProfileSelection;
+    ProfileUsage: ProfileUsage;
     Protection: Protection;
     Provenance: Provenance;
     ProviderCheckView: ProviderCheckView;
@@ -18654,6 +19927,7 @@ export interface components {
     Reach: Reach;
     ReachableFrom: ReachableFrom;
     Reached: Reached;
+    ReadView: ReadView;
     Reason: Reason;
     RebuildSummary: RebuildSummary;
     Recheck: Recheck;
@@ -18693,6 +19967,7 @@ export interface components {
     RewriteAnswer: RewriteAnswer;
     RewriteValue: RewriteValue;
     Role: Role;
+    Role2: Role2;
     Rollout: Rollout;
     RolloutItem: RolloutItem;
     RulePolicy: RulePolicy;
@@ -18727,6 +20002,7 @@ export interface components {
     SimResult: SimResult;
     SimResultList: SimResultList;
     SinceRecord: SinceRecord;
+    SiteStatus: SiteStatus;
     SkippedCounts: SkippedCounts;
     SkippedFile: SkippedFile;
     SkippedPage: SkippedPage;
@@ -18739,6 +20015,7 @@ export interface components {
     SqsSubscription: SqsSubscription;
     StateSpan: StateSpan;
     StatusSummary: StatusSummary;
+    StatusView: StatusView;
     StoreCoverage: StoreCoverage;
     Summary: Summary;
     TempAllowEvent: TempAllowEvent;
@@ -18766,6 +20043,7 @@ export interface components {
     UpdateBucket: UpdateBucket;
     UpdateGates: UpdateGates;
     UpdateRecord: UpdateRecord;
+    Uplink: Uplink;
     UpstreamDef: UpstreamDef;
     UpstreamDefPage: UpstreamDefPage;
     UpstreamDraft: UpstreamDraft;
@@ -18786,6 +20064,11 @@ export interface components {
     WebTls: WebTls;
     WireExample: WireExample;
     WouldBlockView: WouldBlockView;
+    WriteActivation: WriteActivation;
+    WriteBody: WriteBody;
+    WriteOp: WriteOp;
+    WriteView: WriteView;
+    WriteViewState: WriteViewState;
     ZoneFallback: ZoneFallback;
   };
 }
@@ -18987,6 +20270,22 @@ export interface operations {
   deleteTrustStores: { method: "DELETE"; data: DeleteTrustStoresData; response: DeleteTrustStoresResponse };
   getTrustStores: { method: "GET"; data: GetTrustStoresData; response: GetTrustStoresResponse };
   putTrustStores: { method: "PUT"; data: PutTrustStoresData; response: PutTrustStoresResponse };
+  listUnifiBindings: { method: "GET"; data: ListUnifiBindingsData; response: ListUnifiBindingsResponse };
+  createUnifiBinding: { method: "POST"; data: CreateUnifiBindingData; response: CreateUnifiBindingResponse };
+  deleteUnifiBinding: { method: "DELETE"; data: DeleteUnifiBindingData; response: DeleteUnifiBindingResponse };
+  updateUnifiBinding: { method: "PUT"; data: UpdateUnifiBindingData; response: UpdateUnifiBindingResponse };
+  listUnifiClients: { method: "GET"; data: ListUnifiClientsData; response: ListUnifiClientsResponse };
+  deleteUnifiController: { method: "DELETE"; data: DeleteUnifiControllerData; response: DeleteUnifiControllerResponse };
+  getUnifiController: { method: "GET"; data: GetUnifiControllerData; response: GetUnifiControllerResponse };
+  putUnifiController: { method: "PUT"; data: PutUnifiControllerData; response: PutUnifiControllerResponse };
+  listUnifiDevices: { method: "GET"; data: ListUnifiDevicesData; response: ListUnifiDevicesResponse };
+  listUnifiGroups: { method: "GET"; data: ListUnifiGroupsData; response: ListUnifiGroupsResponse };
+  listUnifiNetworks: { method: "GET"; data: ListUnifiNetworksData; response: ListUnifiNetworksResponse };
+  previewUnifiBindings: { method: "POST"; data: PreviewUnifiBindingsData; response: PreviewUnifiBindingsResponse };
+  getUnifiProfileUsage: { method: "GET"; data: GetUnifiProfileUsageData; response: GetUnifiProfileUsageResponse };
+  getUnifiStatus: { method: "GET"; data: GetUnifiStatusData; response: GetUnifiStatusResponse };
+  listUnifiWrites: { method: "GET"; data: ListUnifiWritesData; response: ListUnifiWritesResponse };
+  createUnifiWrite: { method: "POST"; data: CreateUnifiWriteData; response: CreateUnifiWriteResponse };
   resolveUpstreamDraft: { method: "POST"; data: ResolveUpstreamDraftData; response: ResolveUpstreamDraftResponse };
   resolveUpstreamGroupDraft: { method: "POST"; data: ResolveUpstreamGroupDraftData; response: ResolveUpstreamGroupDraftResponse };
   listUpstreamGroupPresets: { method: "GET"; data: ListUpstreamGroupPresetsData; response: ListUpstreamGroupPresetsResponse };

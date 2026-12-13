@@ -2,7 +2,7 @@ import { assignmentReason } from "./reasons";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
-import type { Effective } from "@/api/schema";
+import type { EffectiveView } from "@/api/schema";
 import { PageHeader, Panel } from "@/components/patterns/page";
 import { EdgeSelector } from "@/components/patterns/scope";
 import { StatusText } from "@/components/patterns/status";
@@ -35,6 +35,7 @@ export function InventoryHeader({ title, description }: { title: string; descrip
   const { edge, change } = useScope();
   const status = useControllerStatus();
   const controller = status.data?.controller;
+  const error = status.data?.last_read?.error;
   return (
     <>
       <PageHeader title={title} description={description} actions={
@@ -46,32 +47,37 @@ export function InventoryHeader({ title, description }: { title: string; descrip
       {status.error && <p role="alert">Cannot verify controller status. {errorMessage(status.error)}</p>}
       {status.data && !controller && <p>No controller configured. Connect a controller to read UniFi inventory.</p>}
       {controller && (
-        <Panel title="Policy delivery" description={controller.capabilities.writes ? "Controller writes enabled" : "Read-only access"}>
-          {controller.error && <p role="alert"><SafeText>{controller.error.detail}</SafeText></p>}
-          {status.data?.edges.filter((e) => e.site && (!edge || edge === e.edge)).map((e) => (
+        <Panel title="Policy delivery" description={status.data?.writes_enabled ? "Controller writes enabled" : "Read-only access"}>
+          {error && <p role="alert"><SafeText>{error.detail ?? error.code}</SafeText></p>}
+          {status.data?.edges.filter((e) => e.site && (!edge || edge === e.edge)).map((e) => {
+            const site = status.data.sites.find((s) => s.id === e.site);
+            return (
             <div key={e.edge} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-small">
               <EdgeName edge={e.edge} />
-              <StatusText tone={e.freshness === "current" ? "ok" : "attention"}>{e.freshness}</StatusText>
-              {e.observed_at && <span>Observed <TimeAgo value={e.observed_at} /></span>}
-              {e.expires_at && <span>Expiry {formatTime(e.expires_at)}</span>}
-              <span>Offered <SafeText mono>{e.issued ?? "—"}</SafeText></span>
+              <StatusText tone={site?.freshness === "fresh" ? "ok" : "attention"}>{site?.freshness ?? "missing"}</StatusText>
+              {site?.observed_at && <span>Observed <TimeAgo value={site.observed_at} /></span>}
+              {e.lease_expires_at && <span>Expiry {formatTime(e.lease_expires_at)}</span>}
+              <span>Offered <SafeText mono>{e.assignment ?? "—"}</SafeText></span>
               <span>Applied <SafeText mono>{e.applied ?? "—"}</SafeText></span>
-              {e.issued && e.issued !== e.applied && <StatusText tone="attention">Awaiting activation</StatusText>}
+              <StatusText tone={e.state === "active" ? "ok" : "attention"}>{e.state === "pending" ? "Awaiting activation" : e.state}</StatusText>
             </div>
-          ))}
+          ); })}
         </Panel>
       )}
     </>
   );
 }
 
-export function DnsAccess({ policy }: { policy: Effective }) {
-  const reason = policy.refusal ?? policy.reason;
+export function DnsAccess({ policy }: { policy: Pick<EffectiveView, "ordinary" | "named"> }) {
+  const { ordinary, named } = policy;
+  const reason = ordinary.refusal ?? ordinary.selected;
+  const namedReason = named.refusal ?? named.selected;
   return (
     <div className="space-y-0.5">
-      <StatusText tone={policy.ordinary ? "ok" : "attention"}><SafeText>{policy.ordinary ?? "Refused"}</SafeText></StatusText>
-      <div className="text-small"><SafeText>{assignmentReason(reason)}</SafeText></div>
-      <div className="text-caption text-muted-foreground">Named DoH / DoT · <SafeText>{policy.named.join(", ") || "None"}</SafeText></div>
+      <StatusText tone={ordinary.profile ? "ok" : "attention"}><SafeText>{ordinary.profile ?? "Refused"}</SafeText></StatusText>
+      <div className="text-small"><SafeText>{reason && assignmentReason(reason)}</SafeText></div>
+      <div className="text-caption text-muted-foreground">Named DoH / DoT · <SafeText>{named.profiles.join(", ") || "None"}</SafeText>
+        {namedReason && namedReason !== reason && <> · <SafeText>{assignmentReason(namedReason)}</SafeText></>}</div>
     </div>
   );
 }

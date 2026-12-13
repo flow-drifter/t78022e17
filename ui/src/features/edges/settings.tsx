@@ -690,7 +690,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
                 <Input {...control} value={v["unifi.site"] ?? ""} list={`${control.id}-sites`} autoComplete="off" spellCheck={false}
                   placeholder="Standalone" className="max-w-md font-mono" onChange={(event) => form.set("unifi.site", event.target.value.trim() || null)} />
                 <datalist id={`${control.id}-sites`}>
-                  {controller.data?.sites.map((s) => <option key={s.site} value={s.site} label={s.name} />)}
+                  {controller.data?.sites.map((s) => <option key={s.id} value={s.id} label={s.desc ?? s.name ?? s.id} />)}
                 </datalist>
               </>
             )}

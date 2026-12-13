@@ -3,7 +3,7 @@ import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import { useEntities } from "@/api/queries";
-import type { GroupRow, NetworkRow, ProfileBinding } from "@/api/schema";
+import type { BindingBody, NetworkView, GroupView } from "@/api/schema";
 import { errorMessage } from "@/api/errors";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { DetailSheet } from "@/components/patterns/detail-sheet";
@@ -12,11 +12,14 @@ import { Empty, Panel } from "@/components/patterns/page";
 import { IdSelect } from "@/components/patterns/select";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
+import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { DnsAccess, EdgeName, InventoryHeader, useControllerStatus, useScope } from "./shared";
 import { ControllerWrite, useGroups } from "./memberships";
 
-type Row = NetworkRow | GroupRow;
+type Row = (NetworkView | GroupView) & { edge: string; id: string; name: string };
+const primary = (row: Row) => row.bindings.find((b) => !b.additional);
+const additional = (row: Row) => row.bindings.filter((b) => b.additional);
 const keyOf = (row: Row) => inventoryKey(row.edge, row.site, "kind" in row ? row.kind : "network", row.id);
 const kindLabel = (r: Row) => "kind" in r ? r.kind === "device_tag" ? "Device tag" : "Client group" : "Network";
 
@@ -27,34 +30,58 @@ export function SiteNetworksPage() {
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/networks", { signal, params: { query: { edge } } })),
   });
   const groups = useGroups(edge);
-  const current = [...(networks.data ?? []), ...(groups.data ?? [])].find((row) => keyOf(row) === record);
+  const status = useControllerStatus();
+  const assignments = useQuery({
+    queryKey: ["unifi", "bindings", edge],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/bindings", { signal, params: { query: { edge } } })),
+  });
+  const inactive = assignments.data?.filter((b) => b.state !== "active");
+  const byEdge = (objects: (NetworkView | GroupView)[]): Row[] => objects.flatMap((obj) => {
+    const id = obj.id;
+    if (!id) return [];
+    return (status.data?.edges ?? []).filter((e) => e.site === obj.site && (!edge || edge === e.edge))
+      .map((e) => ({ ...obj, edge: e.edge, id, name: obj.name || id, bindings: obj.bindings.filter((b) => b.edge === e.edge) }));
+  });
+  const networkRows = byEdge(networks.data ?? []);
+  const groupRows = byEdge(groups.data ?? []);
+  const current = [...networkRows, ...groupRows].find((row) => keyOf(row) === record);
   const columns: Column<Row>[] = [
     { id: "name", header: "Name", priority: "primary", sort: (a, b) => a.name.localeCompare(b.name), cell: (row) => (
       <div>
         <button type="button" className="font-medium underline underline-offset-2" onClick={() => change(edge, keyOf(row))}><SafeText>{row.name}</SafeText></button>
         <div className="text-caption"><EdgeName edge={row.edge} /> · <SafeText>{row.site}</SafeText></div>
-        {row.warnings.map((w) => <div key={w.code} className="text-small text-attention-foreground"><SafeText>{w.detail}</SafeText></div>)}
+        {row.bindings.map((b) => <div key={b.id} className="text-small">
+          {b.renamed && <>Renamed from <SafeText>{b.name_at_bind}</SafeText>. </>}
+          {b.misleading_name && <span className="text-attention-foreground">Name conflicts with the bound profile.</span>}
+        </div>)}
       </div>
     ) },
-    { id: "profile", header: "DNS profile", priority: "status", cell: (r) => <SafeText>{r.profile ?? ("kind" in r ? "Unmapped" : "Blocked")}</SafeText> },
-    { id: "type", header: "Scope", priority: "detail", cell: (r) => "kind" in r ? `${kindLabel(r)} · ${r.members} members` : <SafeText>{[r.vlan != null && `VLAN ${r.vlan}`, ...r.subnets].filter(Boolean).join(" · ")}</SafeText> },
+    { id: "profile", header: "DNS profile", priority: "status", cell: (r) => <SafeText>{primary(r)?.profile ?? ("kind" in r ? "Unmapped" : "Blocked")}</SafeText> },
+    { id: "type", header: "Scope", priority: "detail", cell: (r) => "kind" in r ? `${kindLabel(r)} · ${r.members.length} members` : <SafeText>{[r.vlan != null && `VLAN ${r.vlan}`, ...(r.subnets ?? [])].filter(Boolean).join(" · ")}</SafeText> },
   ];
   return (
     <div className="space-y-4">
       <InventoryHeader title="Networks" description="Networks start blocked. An explicit group can still grant access. Infrastructure uses device tags." />
       <Panel title="Network defaults">
         <QueryView query={networks} what="Networks">
-          {(rows) => <CollectionTable<Row> label="Network defaults" rows={rows} rowKey={keyOf} rowLabel={(r) => r.name}
-            columns={[...columns, { id: "extra", header: "Additional DoH / DoT", priority: "detail", cell: (r) => "additional_profiles" in r && <SafeText>{r.additional_profiles.join(", ") || "None"}</SafeText> }]}
+          {() => <CollectionTable<Row> label="Network defaults" rows={networkRows} rowKey={keyOf} rowLabel={(r) => r.name}
+            columns={[...columns, { id: "extra", header: "Additional DoH / DoT", priority: "detail", cell: (r) => <SafeText>{additional(r).map((b) => b.profile).join(", ") || "None"}</SafeText> }]}
             empty={<Empty title="No networks reported" />} />}
         </QueryView>
       </Panel>
       <Panel title="Client groups and device tags" description="Choose an existing object to associate its stable ID with a shared profile.">
         <CreateGroup edge={edge} />
         <QueryView query={groups} what="Groups and tags">
-          {(rows) => <CollectionTable<Row> label="Groups and tags" rows={rows} rowKey={keyOf} rowLabel={(r) => r.name} columns={columns} empty={<Empty title="No groups or tags reported" />} />}
+          {() => <CollectionTable<Row> label="Groups and tags" rows={groupRows} rowKey={keyOf} rowLabel={(r) => r.name} columns={columns} empty={<Empty title="No groups or tags reported" />} />}
         </QueryView>
       </Panel>
+      {assignments.error && <p role="alert">{errorMessage(assignments.error)}</p>}
+      {!!inactive?.length && <Panel title="Inactive assignments" description="A replacement with the same name does not inherit an assignment.">
+        {inactive.map((b) => <div key={b.id} className="space-y-2">
+          <EdgeName edge={b.edge} /> · <SafeText>{b.site}</SafeText> · <SafeText>{b.name_at_bind}</SafeText> → <SafeText>{b.profile}</SafeText> · {b.state.replaceAll("_", " ")}
+          <ChangeBinding change={{ remove: b.id }} />
+        </div>)}
+      </Panel>}
       <DetailSheet open={!!current} title={current?.name ?? "Assignment"} onClose={() => change(edge)}>
         {current && <BindingEditor key={keyOf(current)} row={current} close={() => change(edge)} />}
       </DetailSheet>
@@ -64,72 +91,91 @@ export function SiteNetworksPage() {
 
 function BindingEditor({ row, close }: { row: Row; close: () => void }) {
   const profiles = useEntities("profiles");
-  const qc = useQueryClient();
-  const [profile, setProfile] = React.useState(row.profile);
-  const [additional, setAdditional] = React.useState("additional_profiles" in row ? row.additional_profiles : []);
+  const main = primary(row);
+  const extras = additional(row);
+  const [profile, setProfile] = React.useState<string | null>(main?.profile ?? null);
+  const [tag, setTag] = React.useState(main?.ctag ?? "");
+  const [extra, setExtra] = React.useState<string | null>(null);
   const kind = "kind" in row ? row.kind : "network";
-  const draft: ProfileBinding = {
-    id: row.binding_id ?? "", edge: row.edge, site: row.site, kind, object: row.id, profile, additional_profiles: additional,
-  };
-  const remove = kind !== "network" && !profile;
-  const preview = useMutation({
-    mutationFn: () => unwrap(client.POST("/api/ui/v1/unifi/preview", { body: remove ? { delete: [draft.id] } : { upsert: [draft] } })),
-  });
-  const save = useMutation({
-    mutationFn: async () => {
-      const params = { path: { id: draft.id } };
-      if (remove) await unwrap(client.DELETE("/api/ui/v1/unifi/bindings/{id}", { params }));
-      else if (draft.id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params, body: draft }));
-      else await unwrap(client.POST("/api/ui/v1/unifi/bindings", { body: draft }));
-    },
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: ["unifi"] });
-      close();
-    },
-  });
-  const busy = save.isPending || preview.isPending;
+  const base = { edge: row.edge, kind, object: row.id } as const;
+  const options = (profiles.data ?? []).filter((p) => !extras.some((b) => b.profile === p.id))
+    .map((p) => ({ value: p.id ?? "", label: p.name || p.id }));
+  const change = profile ? { upsert: { ...base, profile, ctag: tag || null, id: main?.id } } : main && { remove: main.id };
+  const changed = profile !== (main?.profile ?? null) || tag !== (main?.ctag ?? "");
   return (
     <div className="space-y-4">
       <p>{kindLabel(row)} · <EdgeName edge={row.edge} /> · <SafeText>{row.site}</SafeText></p>
       <p className="text-small">Object ID <SafeText mono>{row.id}</SafeText></p>
       <Field label="DNS profile">
-        {(control) => <IdSelect {...control} nullable noneLabel={kind === "network" ? "Blocked" : "Unmapped"} disabled={busy}
-          value={profile} options={(profiles.data ?? []).map((p) => ({ value: p.id!, label: p.name || p.id }))}
-          onChange={(value) => { setProfile(value); setAdditional(value ? additional.filter((id) => id !== value) : []); preview.reset(); }} />}
+        {(control) => <IdSelect {...control} nullable={!extras.length} noneLabel={kind === "network" ? "Blocked" : "Unmapped"}
+          value={profile} options={options} onChange={setProfile} />}
       </Field>
-      {kind === "network" && profile && (
-        <fieldset disabled={busy} className="space-y-2">
-          <legend className="font-medium">Additional named DoH / DoT profiles</legend>
-          {profiles.data?.filter((p) => p.id !== profile).map((p) => (
-            <label className="flex gap-2" key={p.id}>
-              <input type="checkbox" checked={additional.includes(p.id!)} onChange={(e) => {
-                setAdditional(e.target.checked ? [...additional, p.id!] : additional.filter((id) => id !== p.id));
-                preview.reset();
-              }} />
-              <SafeText>{p.name || p.id}</SafeText>
-            </label>
-          ))}
-        </fieldset>
-      )}
-      {(profiles.error || preview.error || save.error) && <p role="alert">{errorMessage(profiles.error ?? preview.error ?? save.error)}</p>}
-      <Button variant="outline" disabled={busy || !profiles.data || (remove && !draft.id)} onClick={() => preview.mutate()}>Preview assignment</Button>
-      {preview.data && (
-        <div className="space-y-3" aria-live="polite">
-          <p>Edges affected · <SafeText>{preview.data.edges.join(", ") || "None"}</SafeText></p>
-          {preview.data.errors.map((e) => <p key={e.code} role="alert"><SafeText>{e.detail}</SafeText></p>)}
-          {preview.data.changes.length === 0 && <p>No known devices change access.</p>}
-          {preview.data.changes.map((c) => (
-            <div className="rounded-md border p-3" key={inventoryKey(c.edge, c.subject, c.mac)}>
-              <SafeText>{c.name}</SafeText> · <EdgeName edge={c.edge} />
-              <div className="grid grid-cols-2 gap-3">
-                <div>Before<DnsAccess policy={c.before} /></div>
-                <div>After<DnsAccess policy={c.after} /></div>
-              </div>
+      {kind !== "network" && profile && <Field label="Policy tag ($ctag)" help="Use a stable rule tag independent of the display name.">
+        {(c) => <Input {...c} maxLength={64} value={tag} onChange={(e) => setTag(e.target.value)} />}
+      </Field>}
+      {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
+      {changed && change && <ChangeBinding key={JSON.stringify(change)} change={change} close={close} />}
+      {kind === "network" && main && !changed && <>
+        <h3 className="font-medium">Additional named DoH / DoT profiles</h3>
+        {!!extras.length && <p className="text-small">Remove these before blocking the network.</p>}
+        {extras.map((b) => <div key={b.id}>
+          <SafeText>{b.profile}</SafeText>
+          <ChangeBinding change={{ remove: b.id }} close={close} />
+        </div>)}
+        <Field label="Add a named profile">
+          {(c) => <IdSelect {...c} nullable value={extra} options={options.filter((p) => p.value !== profile)} onChange={setExtra} />}
+        </Field>
+        {extra && <ChangeBinding key={extra} change={{ upsert: { ...base, profile: extra, additional: true } }} close={close} />}
+      </>}
+    </div>
+  );
+}
+
+type Change = { remove: string } | { upsert: BindingBody };
+
+function ChangeBinding({ change, close }: { change: Change; close?: () => void }) {
+  const qc = useQueryClient();
+  const remove = "remove" in change;
+  const preview = useMutation({
+    mutationFn: () => unwrap(client.POST("/api/ui/v1/unifi/preview", {
+      body: remove ? { delete: [change.remove] } : { upsert: [change.upsert] },
+    })),
+  });
+  const save = useMutation({
+    mutationFn: async () => {
+      if (remove) {
+        await unwrap(client.DELETE("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id: change.remove } } }));
+      } else {
+        const { id, profile, ctag } = change.upsert;
+        if (id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id } }, body: { profile, ctag } }));
+        else await unwrap(client.POST("/api/ui/v1/unifi/bindings", { body: change.upsert }));
+      }
+    },
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["unifi"] });
+      close?.();
+    },
+  });
+  const busy = save.isPending || preview.isPending;
+  return (
+    <div className="space-y-3">
+      {(preview.error || save.error) && <p role="alert">{errorMessage(preview.error ?? save.error)}</p>}
+      <Button variant="outline" disabled={busy} onClick={() => preview.mutate()}>{remove ? "Preview removal" : "Preview assignment"}</Button>
+      {preview.data && <div aria-live="polite" className="space-y-3">
+        {preview.data.edges.map((e) => <div key={e.edge}>
+          <EdgeName edge={e.edge} />
+          {!e.changes.length && <p>No known devices change access.</p>}
+          {e.changes.map((c) => <div className="rounded-md border p-3" key={inventoryKey(c.kind, c.id)}>
+            <SafeText>{c.name || c.id}</SafeText>
+            <div className="grid grid-cols-2 gap-3">
+              <div>Before<DnsAccess policy={c.before} /></div>
+              <div>After<DnsAccess policy={c.after} /></div>
             </div>
-          ))}
-          <Button disabled={busy || !!preview.data.errors.length} onClick={() => save.mutate()}>{remove ? "Remove assignment" : "Save assignment"}</Button>
-        </div>
-      )}
+          </div>)}
+          {e.truncated && <p role="alert">Only the first changes are shown.</p>}
+        </div>)}
+        <Button disabled={busy} onClick={() => save.mutate()}>{remove ? "Remove assignment" : "Save assignment"}</Button>
+      </div>}
     </div>
   );
 }
@@ -140,23 +186,23 @@ function CreateGroup({ edge }: { edge?: string }) {
   const [site, setSite] = React.useState<string | null>(null);
   const [profile, setProfile] = React.useState<string | null>(null);
   const [kind, setKind] = React.useState<"client_group" | "device_tag">("client_group");
-  if (!status.data?.controller?.capabilities.writes || status.error) return null;
-  const sites = status.data.sites.filter((s) => status.data.edges.some((e) => (!edge || e.edge === edge) && e.site === s.site));
-  const current = sites.find((s) => s.site === site)?.site ?? null;
+  if (!status.data?.writes_enabled || status.error) return null;
+  const sites = status.data.sites.filter((s) => status.data.edges.some((e) => (!edge || e.edge === edge) && e.site === s.id));
+  const current = sites.find((s) => s.id === site)?.id ?? null;
   return (
     <details className="space-y-3 pb-4">
       <summary className="cursor-pointer font-medium">Create a group or tag in UniFi</summary>
       <p className="text-small">The new object belongs to the site. After UniFi verifies it, select it below to assign a profile on each edge.</p>
       <Field label="Site">{(control) => <IdSelect {...control} value={current} onChange={setSite}
-        options={sites.map((s) => ({ value: s.site, label: s.name + " (" + s.site + ")" }))} />}</Field>
+        options={sites.map((s) => ({ value: s.id, label: (s.desc ?? s.name ?? s.id) + " (" + s.id + ")" }))} />}</Field>
       <Field label="Object type">{(control) => <IdSelect {...control} value={kind}
         options={[{ value: "client_group", label: "Client group" }, { value: "device_tag", label: "Device tag" }]}
         onChange={(value) => setKind(value === "device_tag" ? "device_tag" : "client_group")} />}</Field>
       <Field label="Profile key">{(control) => <IdSelect {...control} value={profile} onChange={setProfile}
-        options={(profiles.data ?? []).map((p) => ({ value: p.id!, label: p.id }))} />}</Field>
+        options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.id }))} />}</Field>
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
       {profile && current && <ControllerWrite label={"Create Picket:Profile:" + profile} disabled={profiles.isError}
-        body={{ site: current, op: { create_group: { kind, profile } } }} />}
+        body={{ site: current, op: { create_group: { kind, name: "Picket:Profile:" + profile } } }} />}
     </details>
   );
 }

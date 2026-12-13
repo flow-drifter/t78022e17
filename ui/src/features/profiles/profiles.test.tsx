@@ -16,12 +16,17 @@ import { DEFAULT, KIDS, T, VALIDATOR, core, impact, puts, tab } from "./testing"
 afterEach(() => clearFollows());
 
 
+const activeBinding = {
+  profile: "kids", additional: false, state: "active", renamed: false, misleading_name: false,
+  created_at: "2026-03-10T12:00:00Z", updated_at: "2026-03-10T12:00:00Z",
+};
+
 describe("the profiles collection", () => {
   it("lists each profile with who gets it, what it blocks with and what is on trial", async () => {
     core(undefined, [{ path: "/unifi/profile-usage", body: [
-      { profile: "kids", bindings: [
-        { edge: "north", site: "campus", kind: "network", object: "n1", name: "Classroom" },
-        { edge: "south", site: "annex", kind: "client_group", object: "g2", name: "Tablets" },
+      { profile: "kids", edges: ["north", "south"], bindings: [
+        { ...activeBinding, id: "b-north", name_at_bind: "Classroom", edge: "north", site: "campus", kind: "network", object: "n1", name: "Classroom" },
+        { ...activeBinding, id: "b-south", name_at_bind: "Tablets", edge: "south", site: "annex", kind: "client_group", object: "g2", name: "Tablets" },
       ] },
     ] }]);
     renderApp("/profiles");
@@ -42,9 +47,9 @@ describe("the profiles collection", () => {
 describe("shared assignments", () => {
   it("lists every edge affected by an edit and links the binding by site and stable object ID", async () => {
     core(undefined, [{ path: "/unifi/profile-usage", body: [
-      { profile: "kids", bindings: [
-        { edge: "east", site: "campus", kind: "network", object: "room-a", name: "Classes" },
-        { edge: "west", site: "annex", kind: "network", object: "room-b", name: "Classes" },
+      { profile: "kids", edges: ["east", "west"], bindings: [
+        { ...activeBinding, id: "b-east", name_at_bind: "Classes", edge: "east", site: "campus", kind: "network", object: "room-a", name: "Classes" },
+        { ...activeBinding, id: "b-west", name_at_bind: "Classes", edge: "west", site: "annex", kind: "network", object: "room-b", name: "Classes" },
       ] },
     ] }]);
     renderApp("/profiles/kids");
