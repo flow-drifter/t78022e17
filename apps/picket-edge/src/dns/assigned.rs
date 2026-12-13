@@ -464,10 +464,13 @@ pub fn resolve(
         tags: Tags::None,
     };
     let site = rt.config.unifi.site.as_deref();
-    let held = match edge
-        .assignment
-        .usable(site, edge.clock.synced(), crate::assignment::Now::read())
-    {
+    let active = edge.active();
+    let held = match edge.assignment.usable(
+        site,
+        active.config_version.as_deref(),
+        edge.clock.synced(),
+        crate::assignment::Now::read(),
+    ) {
         Ok(h) => h,
         Err(why) => {
             let expired = why == refusal::EXPIRED;

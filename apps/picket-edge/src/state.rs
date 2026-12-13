@@ -62,6 +62,10 @@ pub struct State {
     /// [`crate::assignment`]): a start without core applies it until the lease ends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unifi_assignment: Option<picket_api::unifi::AssignmentLease>,
+    /// The configs that lease may grant under ([`crate::assignment::Paired`]): none, and it
+    /// grants under none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_assignment_paired: Option<crate::assignment::Paired>,
     /// The latest synchronised time a UniFi assignment lease was judged at, with the boot clock
     /// then ([`crate::assignment::Assignments::usable`]): no lease grants again at or past its
     /// end by this, whatever the clock says after a restart.

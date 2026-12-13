@@ -9,14 +9,20 @@
 //!   fetch. A manifest naming another assignment replaces the held one once the new one is
 //!   fetched, verified and stored ([`converge`]). Meanwhile the held one, its lease still
 //!   holding, grants as it would have had the manifest come a fetch later, and only for the
-//!   site and config it was confirmed under: a changed config (or a held one loaded at start)
-//!   stops it at once. Its lease leaves `state.json` before the fetch and a failed fetch stops
-//!   it, so neither a restart nor an error brings back what core superseded. A manifest with
-//!   none, or a config without a site, drops it at once.
-//! - **Use:** only for the site of the active config, while the clock is synchronised, no
-//!   earlier than the read the lease rests on ([`MAX_SKEW_S`] aside) and before the lease's
-//!   `expires_at`. Time only moves forward for a lease ([`Assignments::usable`]): the latest
-//!   synchronised time a lease was judged at, carried forward by the boot clock
+//!   site and config it was paired with. Its lease leaves `state.json` before the fetch and a
+//!   failed fetch stops it, so neither a restart nor an error brings back what core superseded.
+//!   A manifest with none, or a config without a site, drops it at once.
+//! - **Pairing:** a lease grants only under a config a manifest named with it ([`Paired`]),
+//!   stored with the lease. An assignment whose config doesn't run yet (downloading, held back
+//!   or failed) is fetched only once that config runs, so it never grants under another; the
+//!   one held keeps granting under the config it was paired with until then, and stops once
+//!   that newer config fails to activate. The same assignment named with a newer config also
+//!   grants under that one as soon as it runs.
+//! - **Use:** only for the active config's site, while that config is one it is paired with
+//!   and the clock is synchronised, no earlier than the read the lease rests on
+//!   ([`MAX_SKEW_S`] aside) and before the lease's `expires_at`. Time only moves forward for
+//!   a lease ([`Assignments::usable`]): the latest synchronised time a lease was judged at,
+//!   carried forward by the boot clock
 //!   (`CLOCK_BOOTTIME`, which counts suspend), bounds the time it is judged by, so a clock set
 //!   back or a wake from suspend with a wrong clock never stretches it. That bound is stored in
 //!   `state.json` with the boot's id when a lease is taken, when it ends and every
@@ -77,10 +83,44 @@ pub mod refusal {
 pub struct Held {
     pub lease: AssignmentLease,
     pub assignment: Arc<Assignment>,
-    /// The active config's id (`config_version`) when the manifest last named this assignment:
-    /// `None` for one loaded at start. A replacement is fetched with this one still granting
-    /// only under that config.
+    /// The configs it may grant under.
+    pub paired: Paired,
+}
+
+/// The configs (by id, `config_version`) a held lease may grant under: the one a manifest
+/// paired it with that ran when it was paired (`config`), and the one the latest manifest pairs
+/// it with while that one doesn't run yet (`next`). Stored with the lease, so a restart grants
+/// under the same configs and no other.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Paired {
     pub config: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+impl Paired {
+    /// Paired with `config` alone.
+    pub fn with(config: &str) -> Self {
+        Self {
+            config: Some(config.to_owned()),
+            next: None,
+        }
+    }
+
+    /// Whether a lease paired so may grant under the config `active`.
+    pub fn grants_under(&self, active: Option<&str>) -> bool {
+        active.is_some() && (self.config.as_deref() == active || self.next.as_deref() == active)
+    }
+}
+
+/// What a manifest offers: an assignment's lease, the config it names it with, and whether that
+/// config failed to activate.
+#[derive(Clone, Copy, Debug)]
+pub struct Offer<'a> {
+    pub lease: &'a AssignmentLease,
+    pub config: &'a str,
+    pub failed: bool,
 }
 
 /// The wall clock and the boot clock read together, Unix and boot-clock seconds.
@@ -166,7 +206,7 @@ impl Assignments {
                 Ok(a) => s.held.store(Some(Arc::new(Held {
                     lease: lease.clone(),
                     assignment: Arc::new(a),
-                    config: None,
+                    paired: state.unifi_assignment_paired.clone().unwrap_or_default(),
                 }))),
                 Err(e) => tracing::warn!(
                     "the stored UniFi assignment doesn't parse: {}",
@@ -181,13 +221,19 @@ impl Assignments {
         self.held.load_full()
     }
 
-    /// The assignment if it may grant access now: one for `site` (the active config's), the
-    /// clock synchronised (`synced`), `now` not before its read and, by the time leases are
-    /// judged by ([`Self::time`]), before its lease ends. Otherwise why not ([`refusal`]).
-    /// On the query path: nothing allocated, no lock.
-    pub fn usable(&self, site: Option<&str>, synced: bool, now: Now) -> Result<Arc<Held>, &'static str> {
+    /// The assignment if it may grant access now: one for `site` paired with `config` (the
+    /// active config's site and id), the clock synchronised (`synced`), `now` not before its
+    /// read and, by the time leases are judged by ([`Self::time`]), before its lease ends.
+    /// Otherwise why not ([`refusal`]). On the query path: nothing allocated, no lock.
+    pub fn usable(
+        &self,
+        site: Option<&str>,
+        config: Option<&str>,
+        synced: bool,
+        now: Now,
+    ) -> Result<Arc<Held>, &'static str> {
         let h = self.held().ok_or(refusal::MISSING)?;
-        if site != Some(h.assignment.site.as_str()) {
+        if site != Some(h.assignment.site.as_str()) || !h.paired.grants_under(config) {
             return Err(refusal::MISSING);
         }
         if !synced || now.wall.saturating_add(MAX_SKEW_S) < h.lease.observed_at {
@@ -300,38 +346,48 @@ async fn drop_held(edge: &Edge) -> Result<()> {
         return Ok(());
     }
     edge.assignment.store(None);
-    edge.state.update_async(|s| s.unifi_assignment = None).await?;
+    edge.state
+        .update_async(|s| {
+            s.unifi_assignment = None;
+            s.unifi_assignment_paired = None;
+        })
+        .await?;
     let layout = edge.layout.clone();
     tokio::task::spawn_blocking(move || prune(&layout, None)).await?;
     Ok(())
 }
 
-/// Brings the held assignment to what the manifest names. `site`: the edge's site when it is
+/// Brings the held assignment to what the manifest offers. `site`: the edge's site when it is
 /// integrated. Called on every convergence round; does nothing when they agree already.
 ///
-/// Another assignment is fetched, verified and stored before it replaces the held one in a
-/// single swap, so queries see one or the other, never neither. Meanwhile the held one keeps
-/// granting only if its lease still holds for `site` under the config it was last confirmed
-/// with: one paired with an earlier config (a config that changed with the assignment may be
-/// incompatible with it) stops at once. Its lease is taken out of `state.json` before the
-/// fetch, so a restart meanwhile doesn't bring the superseded one back; a fetch that fails
-/// stops it too.
+/// The same assignment is paired with the offer's config: alone once that config runs, and
+/// besides the one it ran under while it doesn't yet.
+///
+/// Another assignment is fetched only once its config runs, so it never grants under another
+/// config. It is fetched, verified and stored before it replaces the held one in a single swap,
+/// so queries see one or the other, never neither. Meanwhile the held one keeps granting only
+/// if its lease still holds for `site` under a config it was paired with, and not once the
+/// offer's config failed to activate. Its lease is taken out of `state.json` before the fetch,
+/// so a restart meanwhile doesn't bring the superseded one back; a fetch that fails stops it
+/// too.
 pub async fn converge(
     edge: &Edge,
     client: &CoreClient,
-    lease: Option<&AssignmentLease>,
+    offer: Option<Offer<'_>>,
     site: Option<&str>,
 ) -> Result<()> {
-    let (Some(site), Some(lease)) = (site, lease) else {
+    let (Some(site), Some(offer)) = (site, offer) else {
         return drop_held(edge).await;
     };
+    let lease = offer.lease;
     if !lease_ok(lease) {
         drop_held(edge).await?;
         return Err(anyhow!(
             "the manifest's assignment lease isn't one the edge can hold"
         ));
     }
-    let config = edge.active().config_version.clone();
+    let active = edge.active().config_version.clone();
+    let runs = active.as_deref() == Some(offer.config);
     let held = edge.assignment.held();
     if let Some(h) = &held
         && h.lease.id == lease.id
@@ -342,38 +398,59 @@ pub async fn converge(
         if lease.observed_at < h.lease.observed_at {
             return Err(anyhow!("the manifest's lease is older than the one held"));
         }
-        if h.lease != *lease {
-            let l = lease.clone();
+        let paired = if runs {
+            Paired::with(offer.config)
+        } else {
+            Paired {
+                config: h.paired.config.clone(),
+                next: Some(offer.config.to_owned()),
+            }
+        };
+        if h.lease != *lease || h.paired != paired {
+            let (l, p) = (lease.clone(), paired.clone());
             let floor = edge.assignment.floor_mark(Now::read());
             edge.state
                 .update_async(move |s| {
                     s.unifi_assignment = Some(l);
+                    s.unifi_assignment_paired = Some(p);
                     keep_floor(s, floor);
                 })
                 .await?;
-        }
-        if h.lease != *lease || h.config != config {
             edge.assignment.store(Some(Held {
                 lease: lease.clone(),
                 assignment: Arc::clone(&h.assignment),
-                config,
+                paired,
             }));
         }
         return Ok(());
     }
-    // Another assignment. The held one bridges the fetch only for this site and config.
-    if held.is_some_and(|h| h.assignment.site != site || h.config != config) {
+    // Another assignment, for a config that doesn't run: fetched once it does. The held one
+    // grants meanwhile only under the config it was paired with, and stops once the offer's
+    // config failed to activate.
+    if !runs {
+        if offer.failed {
+            drop_held(edge).await?;
+        }
+        return Ok(());
+    }
+    // The held one bridges the fetch only for this site and a config it was paired with.
+    if held.is_some_and(|h| h.assignment.site != site || !h.paired.grants_under(active.as_deref())) {
         edge.assignment.store(None);
     }
     if edge.state.get().unifi_assignment.is_some() {
-        edge.state.update_async(|s| s.unifi_assignment = None).await?;
+        edge.state
+            .update_async(|s| {
+                s.unifi_assignment = None;
+                s.unifi_assignment_paired = None;
+            })
+            .await?;
     }
-    match stage(edge, client, lease, site).await {
+    match stage(edge, client, lease, site, offer.config).await {
         Ok(a) => {
             edge.assignment.store(Some(Held {
                 lease: lease.clone(),
                 assignment: Arc::new(a),
-                config,
+                paired: Paired::with(offer.config),
             }));
             Ok(())
         }
@@ -397,7 +474,13 @@ fn keep_floor(s: &mut State, floor: Option<ClockFloor>) {
 
 /// Fetches and verifies assignment `lease.id` for `site`, then stores it with its lease: what a
 /// restart applies from then on.
-async fn stage(edge: &Edge, client: &CoreClient, lease: &AssignmentLease, site: &str) -> Result<Assignment> {
+async fn stage(
+    edge: &Edge,
+    client: &CoreClient,
+    lease: &AssignmentLease,
+    site: &str,
+    config: &str,
+) -> Result<Assignment> {
     let key = keys::assignment(&edge.identity.fp_path(), &lease.id);
     let bytes = match client.get_object(&key, None, MAX_ASSIGNMENT).await {
         Ok(ObjectReply::Body { bytes, .. }) => bytes,
@@ -415,10 +498,12 @@ async fn stage(edge: &Edge, client: &CoreClient, lease: &AssignmentLease, site: 
     })
     .await??;
     let l = lease.clone();
+    let p = Paired::with(config);
     let floor = edge.assignment.floor_mark(Now::read());
     edge.state
         .update_async(move |s| {
             s.unifi_assignment = Some(l);
+            s.unifi_assignment_paired = Some(p);
             keep_floor(s, floor);
         })
         .await?;
@@ -433,11 +518,11 @@ async fn stage(edge: &Edge, client: &CoreClient, lease: &AssignmentLease, site: 
 pub async fn converge_and_recheck(
     edge: &Edge,
     client: &CoreClient,
-    lease: Option<&AssignmentLease>,
+    offer: Option<Offer<'_>>,
     site: Option<&str>,
 ) -> Result<()> {
     let before = in_use(edge);
-    let r = converge(edge, client, lease, site).await;
+    let r = converge(edge, client, offer, site).await;
     if in_use(edge) != before {
         edge.bypass.recheck_all(edge).await;
     }
@@ -446,8 +531,14 @@ pub async fn converge_and_recheck(
 
 /// The assignment granting now (its id), as [`have`] without the profile check.
 fn in_use(edge: &Edge) -> Option<String> {
+    let active = edge.active();
     edge.assignment
-        .usable(active_site(edge).as_deref(), edge.clock.synced(), Now::read())
+        .usable(
+            active_site(edge).as_deref(),
+            active.config_version.as_deref(),
+            edge.clock.synced(),
+            Now::read(),
+        )
         .ok()
         .map(|h| h.lease.id.clone())
 }
@@ -469,9 +560,11 @@ pub fn integrated(edge: &Edge) -> bool {
 pub fn check(edge: &Edge) -> bool {
     let keys = [refusal::MISSING, refusal::EXPIRED, refusal::UNVERIFIABLE];
     let site = active_site(edge);
-    let state = site
-        .as_deref()
-        .map(|s| edge.assignment.usable(Some(s), edge.clock.synced(), Now::read()));
+    let config = edge.active().config_version.clone();
+    let state = site.as_deref().map(|s| {
+        edge.assignment
+            .usable(Some(s), config.as_deref(), edge.clock.synced(), Now::read())
+    });
     let why = state.as_ref().and_then(|r| r.as_ref().err().copied());
     // Conflicts the assignment in use no longer has (or all, with none in use) clear.
     crate::dns::assigned::sweep_conflicts(
@@ -509,7 +602,12 @@ pub fn have(edge: &Edge) -> Option<String> {
     let rt = active.dns.as_ref()?;
     let h = edge
         .assignment
-        .usable(Some(site), edge.clock.synced(), Now::read())
+        .usable(
+            Some(site),
+            active.config_version.as_deref(),
+            edge.clock.synced(),
+            Now::read(),
+        )
         .ok()?;
     let a = &h.assignment;
     let served = a
@@ -575,6 +673,8 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
 mod tests {
     use super::*;
 
+    const C1: &str = "c1";
+
     fn lease(id: &str, expires_at: i64) -> AssignmentLease {
         AssignmentLease {
             id: id.into(),
@@ -594,7 +694,7 @@ mod tests {
                 site: site.into(),
                 ..Default::default()
             }),
-            config: None,
+            paired: Paired::with(C1),
         })
     }
 
@@ -607,14 +707,29 @@ mod tests {
     fn an_assignment_grants_only_while_its_lease_holds_on_a_synced_clock() {
         let a = Assignments::default();
         let s1 = Some("s1");
-        assert_eq!(a.usable(s1, true, at(100)).unwrap_err(), refusal::MISSING);
+        assert_eq!(
+            a.usable(s1, Some(C1), true, at(100)).unwrap_err(),
+            refusal::MISSING
+        );
         a.store(held(&"a".repeat(64), "s1", 0, 1000));
-        assert!(a.usable(s1, true, at(999)).is_ok());
-        assert_eq!(a.usable(s1, false, at(999)).unwrap_err(), refusal::UNVERIFIABLE);
+        assert!(a.usable(s1, Some(C1), true, at(999)).is_ok());
+        assert_eq!(
+            a.usable(s1, Some(C1), false, at(999)).unwrap_err(),
+            refusal::UNVERIFIABLE
+        );
         // Only for the active config's site.
-        assert_eq!(a.usable(Some("s2"), true, at(999)).unwrap_err(), refusal::MISSING);
-        assert_eq!(a.usable(None, true, at(999)).unwrap_err(), refusal::MISSING);
-        assert_eq!(a.usable(s1, true, at(1000)).unwrap_err(), refusal::EXPIRED);
+        assert_eq!(
+            a.usable(Some("s2"), Some(C1), true, at(999)).unwrap_err(),
+            refusal::MISSING
+        );
+        assert_eq!(
+            a.usable(None, Some(C1), true, at(999)).unwrap_err(),
+            refusal::MISSING
+        );
+        assert_eq!(
+            a.usable(s1, Some(C1), true, at(1000)).unwrap_err(),
+            refusal::EXPIRED
+        );
     }
 
     /// A lease ends by the latest synchronised time it was judged at, carried forward by the boot
@@ -625,50 +740,55 @@ mod tests {
         let s1 = Some("s1");
         let a = Assignments::default();
         a.store(held(&"a".repeat(64), "s1", 500, 1000));
-        assert!(a.usable(s1, true, Now { wall: 900, boot: 10 }).is_ok());
+        assert!(a.usable(s1, Some(C1), true, Now { wall: 900, boot: 10 }).is_ok());
         assert_eq!(a.floor(Now { wall: 0, boot: 10 }), Some(900));
         // Set back 100 s, 50 s later: judged at 950, not 850.
-        assert!(a.usable(s1, true, Now { wall: 850, boot: 60 }).is_ok());
+        assert!(a.usable(s1, Some(C1), true, Now { wall: 850, boot: 60 }).is_ok());
         assert_eq!(a.time(Now { wall: 850, boot: 60 }), 950);
         assert_eq!(
-            a.usable(s1, true, Now { wall: 860, boot: 110 }).unwrap_err(),
+            a.usable(s1, Some(C1), true, Now { wall: 860, boot: 110 })
+                .unwrap_err(),
             refusal::EXPIRED,
             "its end comes by the boot clock"
         );
         // A suspend the wall clock wakes from behind: the boot clock counted it.
         let b = Assignments::default();
         b.store(held(&"a".repeat(64), "s1", 500, 1000));
-        assert!(b.usable(s1, true, Now { wall: 900, boot: 10 }).is_ok());
+        assert!(b.usable(s1, Some(C1), true, Now { wall: 900, boot: 10 }).is_ok());
         assert_eq!(
-            b.usable(s1, true, Now { wall: 901, boot: 310 }).unwrap_err(),
+            b.usable(s1, Some(C1), true, Now { wall: 901, boot: 310 })
+                .unwrap_err(),
             refusal::EXPIRED
         );
         // Once ended, a clock set back doesn't revive it.
         assert_eq!(
-            b.usable(s1, true, Now { wall: 600, boot: 311 }).unwrap_err(),
+            b.usable(s1, Some(C1), true, Now { wall: 600, boot: 311 })
+                .unwrap_err(),
             refusal::EXPIRED
         );
         // Before its read (past the skew allowed): unverifiable.
         let c = Assignments::default();
         c.store(held(&"a".repeat(64), "s1", 500, 1000));
-        assert!(c.usable(s1, true, at(500 - MAX_SKEW_S)).is_ok());
+        assert!(c.usable(s1, Some(C1), true, at(500 - MAX_SKEW_S)).is_ok());
         assert_eq!(
-            c.usable(s1, true, at(499 - MAX_SKEW_S)).unwrap_err(),
+            c.usable(s1, Some(C1), true, at(499 - MAX_SKEW_S)).unwrap_err(),
             refusal::UNVERIFIABLE
         );
         // An unsynchronised clock moves nothing.
         let d = Assignments::default();
         d.store(held(&"a".repeat(64), "s1", 500, 1000));
         assert_eq!(
-            d.usable(s1, false, Now { wall: 5000, boot: 0 }).unwrap_err(),
+            d.usable(s1, Some(C1), false, Now { wall: 5000, boot: 0 })
+                .unwrap_err(),
             refusal::UNVERIFIABLE
         );
-        assert!(d.usable(s1, true, Now { wall: 600, boot: 0 }).is_ok());
+        assert!(d.usable(s1, Some(C1), true, Now { wall: 600, boot: 0 }).is_ok());
         // A later lease from a later read grants again.
         b.store(held(&"a".repeat(64), "s1", 1300, 2000));
         assert!(
             b.usable(
                 s1,
+                Some(C1),
                 true,
                 Now {
                     wall: 1301,
@@ -692,6 +812,7 @@ mod tests {
         assert!(
             a.usable(
                 s1,
+                Some(C1),
                 true,
                 Now {
                     wall: 1000,
@@ -716,10 +837,14 @@ mod tests {
         // The same boot, 60 s on, the wall clock set back: judged at 1060.
         let same = Assignments::load_at(&layout, &state, Some("b1".into()), 160);
         same.store(held(&"a".repeat(64), "s1", 500, 1100));
-        assert!(same.usable(s1, true, Now { wall: 700, boot: 160 }).is_ok());
+        assert!(
+            same.usable(s1, Some(C1), true, Now { wall: 700, boot: 160 })
+                .is_ok()
+        );
         assert_eq!(same.time(Now { wall: 700, boot: 160 }), 1060);
         assert_eq!(
-            same.usable(s1, true, Now { wall: 700, boot: 200 }).unwrap_err(),
+            same.usable(s1, Some(C1), true, Now { wall: 700, boot: 200 })
+                .unwrap_err(),
             refusal::EXPIRED
         );
         // Another boot: at least FLOOR_EVERY and a check past what was stored.
@@ -729,11 +854,17 @@ mod tests {
             assert_eq!(other.time(Now { wall: 900, boot: 5 }), judged);
             other.store(held(&"a".repeat(64), "s1", 500, judged));
             assert_eq!(
-                other.usable(s1, true, Now { wall: 1001, boot: 5 }).unwrap_err(),
+                other
+                    .usable(s1, Some(C1), true, Now { wall: 1001, boot: 5 })
+                    .unwrap_err(),
                 refusal::EXPIRED
             );
             other.store(held(&"a".repeat(64), "s1", 500, judged + 1));
-            assert!(other.usable(s1, true, Now { wall: 1001, boot: 5 }).is_ok());
+            assert!(
+                other
+                    .usable(s1, Some(C1), true, Now { wall: 1001, boot: 5 })
+                    .is_ok()
+            );
         }
         // A stored mark isn't replaced by an earlier one.
         let mut s = state.clone();
@@ -746,6 +877,29 @@ mod tests {
             }),
         );
         assert_eq!(s.unifi_clock_floor.unwrap().at, 1000);
+    }
+
+    /// A lease grants under the config it was paired with, and under the one a later manifest
+    /// pairs it with before that one runs; never under another, or under no config.
+    #[test]
+    fn a_lease_grants_only_under_a_paired_config() {
+        let a = Assignments::default();
+        let s1 = Some("s1");
+        a.store(held(&"a".repeat(64), "s1", 0, 1000));
+        assert!(a.usable(s1, Some(C1), true, at(10)).is_ok());
+        assert_eq!(
+            a.usable(s1, Some("c2"), true, at(10)).unwrap_err(),
+            refusal::MISSING
+        );
+        assert_eq!(a.usable(s1, None, true, at(10)).unwrap_err(), refusal::MISSING);
+        let both = Paired {
+            config: Some(C1.into()),
+            next: Some("c2".into()),
+        };
+        assert!(both.grants_under(Some(C1)) && both.grants_under(Some("c2")));
+        assert!(!both.grants_under(Some("c3")) && !both.grants_under(None));
+        assert!(!Paired::default().grants_under(None));
+        assert!(!Paired::default().grants_under(Some(C1)));
     }
 
     /// The boot clock runs.
@@ -793,11 +947,30 @@ mod tests {
         std::fs::write(dir(&layout).join(format!("{id}.json")), &bytes).unwrap();
         let state = State {
             unifi_assignment: Some(lease(&id, 5000)),
+            unifi_assignment_paired: Some(Paired::with(C1)),
             ..Default::default()
         };
-        let held = Assignments::load(&layout, &state).held().unwrap();
+        let loaded = Assignments::load(&layout, &state);
+        let held = loaded.held().unwrap();
         assert_eq!(held.lease.expires_at, 5000, "a restart never renews the lease");
         assert_eq!(held.assignment.site, "s1");
+        assert_eq!(held.paired, Paired::with(C1), "and grants under the same configs");
+        assert!(loaded.usable(Some("s1"), Some(C1), true, at(2000)).is_ok());
+        assert_eq!(
+            loaded.usable(Some("s1"), Some("c2"), true, at(2000)).unwrap_err(),
+            refusal::MISSING
+        );
+        let unpaired = State {
+            unifi_assignment_paired: None,
+            ..state.clone()
+        };
+        assert_eq!(
+            Assignments::load(&layout, &unpaired)
+                .usable(Some("s1"), Some(C1), true, at(2000))
+                .unwrap_err(),
+            refusal::MISSING,
+            "a lease stored without its pairing grants under no config"
+        );
         std::fs::write(dir(&layout).join(format!("{id}.json")), b"{}").unwrap();
         assert!(
             Assignments::load(&layout, &state).held().is_none(),

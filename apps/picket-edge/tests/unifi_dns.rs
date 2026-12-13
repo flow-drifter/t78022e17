@@ -1193,3 +1193,175 @@ async fn temporary_allows_keep_the_device_and_its_link() {
     assert!(held(&own));
     env.r.shutdown().await;
 }
+
+/// An assignment grants only under a config a manifest paired it with. The same assignment
+/// named with a new config keeps granting without a gap while that config activates. Another
+/// assignment named with a config that can't be fetched is never fetched or paired with the
+/// config that runs: the held one bridges only until that activation fails, then nothing
+/// grants, and a restart meanwhile brings nothing back. Once the config runs, the new
+/// assignment grants under it, and a restart grants it under that config only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_grants_only_under_the_config_it_was_paired_with() {
+    use Heard::*;
+    use picket_edge::assignment::Paired;
+    let env = Arc::new(start().await);
+    let edge = Arc::clone(env.edge());
+    let first = env.assign(&assignment(), 3600).await;
+    let x = env.core.config_id();
+    assert_eq!(edge.assignment.held().unwrap().paired, Paired::with(&x));
+
+    // The same assignment with a new config: asked without pause, never refused.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asker = {
+        let (env, stop) = (Arc::clone(&env), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut heard: HashMap<Heard, u32> = HashMap::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let h = env
+                    .ask("192.168.10.5", Some(LAN), Proto::Udp, None, "ok.example")
+                    .await;
+                *heard.entry(h).or_default() += 1;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            heard
+        })
+    };
+    let mut cfg = config(&env.up, None);
+    cfg["logging"]["spool_after_s"] = 2.into();
+    let (same, _, m) = env.publish(&assignment(), 3600, cfg, None);
+    assert_eq!(same, first);
+    let y = env.core.config_id();
+    assert_ne!(x, y);
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
+            && edge
+                .assignment
+                .held()
+                .is_some_and(|h| h.paired == Paired::with(&y)))
+        .await,
+        "the new config runs with the same assignment, paired with it"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let heard = asker.await.unwrap();
+    assert_eq!(heard.get(&Refused), None, "{heard:?}");
+    assert!(heard.get(&Answered).copied().unwrap_or(0) > 10, "{heard:?}");
+
+    // Another assignment with a config the edge can't fetch.
+    let mut cfg = config(&env.up, None);
+    cfg["logging"]["spool_after_s"] = 3.into();
+    let mut next = assignment();
+    next.clients.push(client(60, &["adults"], &[]));
+    let bytes = serde_json::to_vec(&next).unwrap();
+    let next_id = picket_api::ids::object_id(&bytes);
+    let fp = edge.identity.fp_path();
+    let key = format!("assignments/{fp}/{next_id}.json");
+    env.core.with(|s| {
+        s.objects.insert(key.clone(), bytes);
+    });
+    let now = jiff::Timestamp::now().as_second();
+    cfg["assignment"] = json!({"id": next_id, "observed_at": now - 10, "expires_at": now + 3600});
+    let m = env.core.set_config(&cfg);
+    let z = env.core.config_id();
+    let z_bytes = env.core.with(|s| s.by_id.remove(&z)).expect("the config");
+    env.core.changed(&m);
+    assert!(
+        wait_until(T, || edge.assignment.held().is_none()).await,
+        "the held one stops once the new config fails to activate"
+    );
+    assert_eq!(edge.active().config_version.as_deref(), Some(y.as_str()));
+    assert_eq!(
+        env.core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0)),
+        0,
+        "an assignment for a config that doesn't run isn't fetched"
+    );
+    assert_eq!(ask_lan(&env, "failed.example").await, Refused);
+    assert_eq!(
+        env.record("q", "failed.example").await["refusal"],
+        "assignment_missing"
+    );
+
+    // A restart while that config still can't be fetched brings nothing back.
+    let env = Arc::into_inner(env).expect("the tasks are done");
+    let Env { core, up, _d: d, r } = env;
+    drop(edge);
+    r.shutdown().await;
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(r.edge.assignment.held().is_none(), "nothing held after a restart");
+    let env = Env { core, up, _d: d, r };
+    let edge = Arc::clone(env.edge());
+    assert!(wait_until(T, || edge.dns.interfaces.available()).await);
+    on_lan(&edge);
+    assert_eq!(ask_lan(&env, "restarted.example").await, Refused);
+
+    // The config comes: it runs, then its assignment is fetched and grants under it alone.
+    env.core.with(|s| s.by_id.insert(z.clone(), z_bytes));
+    assert!(
+        wait_until(T, || edge.active().config_version.as_deref() == Some(z.as_str())
+            && edge.assignment.held().is_some_and(
+                |h| h.lease.id == next_id && h.paired == Paired::with(&z)
+            ))
+        .await,
+        "the new assignment, paired with the new config"
+    );
+    env.bundles();
+    assert_eq!(ask_lan(&env, "ok.example").await, Answered);
+    assert_eq!(
+        edge.state.get().unifi_assignment_paired,
+        Some(Paired::with(&z)),
+        "stored with its pairing"
+    );
+
+    // A restart grants it under that config only: the pairing comes back from state.json.
+    let Env { core, up, _d: d, r } = env;
+    drop(edge);
+    r.shutdown().await;
+    core.with(|s| s.forbid_config = true);
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let held = r.edge.assignment.held().expect("held after a restart");
+    assert_eq!(held.lease.id, next_id);
+    assert_eq!(held.paired, Paired::with(&z));
+    let env = Env { core, up, _d: d, r };
+    let edge = Arc::clone(env.edge());
+    assert!(wait_until(T, || edge.active().config_version.as_deref() == Some(z.as_str())).await);
+    assert!(wait_until(T, || edge.dns.interfaces.available()).await);
+    on_lan(&edge);
+    env.bundles();
+    assert_eq!(ask_lan(&env, "after-restart.example").await, Answered);
+    env.r.shutdown().await;
+}
+
+async fn ask_lan(env: &Env, name: &str) -> Heard {
+    env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, name).await
+}
+
+/// Client 1 at 192.168.10.5 on the LAN link.
+fn on_lan(edge: &Edge) {
+    edge.neighbours.apply_on(&[(
+        Change::Upsert {
+            ip: "192.168.10.5".parse().unwrap(),
+            mac: mac(1),
+        },
+        LAN,
+    )]);
+}
