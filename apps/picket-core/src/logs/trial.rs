@@ -339,7 +339,7 @@ pub fn check_bundles(
     // The record's client context, from its published config when core still has it.
     let cfg = replay::parse_versions(&r.versions_json)
         .and_then(|v| env.caches.config(env.c, &r.edge, &v.config).ok().flatten());
-    let client = ClientCtx::of(cfg.as_deref(), &r.client_ip, r.device.as_deref());
+    let client = ClientCtx::of(env.c, cfg.as_deref(), r)?;
     for bundle in bundles {
         if let Some(wb) = stored.iter().find(|wb| wb.bundle == *bundle) {
             out.would_blocks.push(wb.clone());
@@ -373,6 +373,11 @@ pub fn check_bundles(
             };
             let cands = replay::candidates(env.c, env.caches, &at, key)?;
             partial |= cands.partial;
+            // A rule that turns on who the client was, which the record doesn't keep: unchecked.
+            if client.undetermined(&cands) {
+                partial = true;
+                continue;
+            }
             let res = client.eval(&cands, v, value_qtype(*stage, v, qtype));
             // A host-IP mapping on the query name rewrites the answer (api.md §5 `rewrite`); on a
             // response value the edge's response check blocks on it, as on a hosts block line

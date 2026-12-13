@@ -713,8 +713,12 @@ impl<'a> StepMatch<'a> {
             return Ok(false);
         }
         // The entry's conditions for this record: `$client`, `$ctag`, `$dnstype` (rules.md §4).
-        let client = ClientCtx::of(Some(&cfg), &r.client_ip, r.device.as_deref());
+        let client = ClientCtx::of(env.c, Some(&cfg), r)?;
         let cands = self.eval_of(entry);
+        // A rule that turns on who the client was, which the record doesn't keep, isn't counted.
+        if client.undetermined(&cands) {
+            return Ok(false);
+        }
         let res = client.eval(&cands, value, value_qtype(stage, value, r.qtype_num()));
         Ok(matches!(res.outcome, Outcome::Block))
     }

@@ -790,14 +790,17 @@ pub fn context(
     rec: &LogRecord,
     versions_json: &str,
 ) -> Result<RecordContext> {
-    let client = rec
-        .device
-        .as_deref()
-        .filter(|d| model.clients.iter().any(|c| c.name == *d))
-        .map(str::to_string);
     let mut policy = Policy::default();
+    // An integrated edge chose by its UniFi assignment: no client entry names the device there.
+    let mut integrated = rec.assignment.is_some()
+        || rec.refusal.is_some()
+        || rec.mac.is_some()
+        || rec.network.is_some()
+        || !rec.ctags.is_empty();
     if let Some(v) = super::replay::parse_versions(versions_json) {
-        policy.edge_config = super::replay::load_config(core, &rec.edge, &v.config)?.map(|c| c.id);
+        let cfg = super::replay::load_config(core, &rec.edge, &v.config)?;
+        integrated |= cfg.as_ref().is_some_and(|c| c.unifi.site.is_some());
+        policy.edge_config = cfg.map(|c| c.id);
         policy.edge_config_recorded = Some(v.config.clone());
         for (bundle, bv) in &v.bundles {
             let (short, partial) = match bv {
@@ -827,6 +830,11 @@ pub fn context(
             );
         }
     }
+    let client = rec
+        .device
+        .as_deref()
+        .filter(|d| !integrated && model.clients.iter().any(|c| c.name == *d))
+        .map(str::to_string);
     let mut since = SinceRecord::default();
     let oldest: Option<String> = core.query_row("SELECT min(at) FROM config_changes", [], |r| r.get(0))?;
     since.complete = oldest.as_deref().is_some_and(|o| o <= rec.ts.as_str());

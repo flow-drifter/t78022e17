@@ -182,6 +182,12 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         cfg["unifi"]["controller"]["api_key"] == "${secret:unifi_key}"
     })
     .await;
+    // e2's integrated config is published too before its publication is read.
+    until("e2's integrated config published", || async {
+        let (_, _, cfg) = e2.config(None).await;
+        cfg["unifi"]["site"] == "s1" && c.state.edges.publisher.current(&e2.id).is_some()
+    })
+    .await;
     let (_, _, cfg1) = e1.config(None).await;
     assert!(!cfg1.to_string().contains("k-123"), "no secret value in a config");
     assert_eq!(cfg1["unifi"]["controller"]["sites"], json!(["s1"]));
@@ -253,8 +259,18 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         (StatusCode::CONFLICT, &json!("object_missing"))
     );
 
-    let l1 = lease(&e1, None).await;
-    let l2 = lease(&e2, None).await;
+    // Each edge's lease once its assignment holds its bindings: a lease issued before them may
+    // still be in its manifest.
+    let (l1, _) = assigned(&e1, |a| {
+        a["networks"][0]["profile"] == "home" && a["clients"][0]["ctags"] == json!(["school"])
+    })
+    .await;
+    let (l2, _) = assigned(&e2, |a| {
+        a["networks"]
+            .as_array()
+            .is_some_and(|n| n.iter().any(|n| n["id"] == "lan" && n["profile"] == "home"))
+    })
+    .await;
     let max_age = 86_400;
     assert_eq!(
         l1["expires_at"].as_i64().unwrap() - l1["observed_at"].as_i64().unwrap(),
