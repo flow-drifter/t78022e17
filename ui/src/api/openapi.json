@@ -13717,6 +13717,11 @@
             "default": "",
             "type": "string"
           },
+          "ipv6_pd": {
+            "default": false,
+            "description": "The LAN receives a delegated IPv6 prefix. The serving edge must verify it on the link.",
+            "type": "boolean"
+          },
           "name": {
             "default": "",
             "type": "string"

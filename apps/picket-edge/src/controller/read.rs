@@ -423,6 +423,7 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
             purpose: clean(&n.purpose),
             vlan: n.vlan.filter(|_| n.vlan_enabled != Some(false)),
             subnets,
+            ipv6_pd: n.ipv6_interface_type.as_deref() == Some("pd"),
             enabled: n.enabled.unwrap_or(true),
         });
     }
@@ -817,6 +818,28 @@ async fn read_sites(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_delegated_network_does_not_trust_a_saved_static_prefix() {
+        let (site, _) = assemble(SiteLists {
+            site: WSite {
+                id: "site".into(),
+                name: "default".into(),
+                ..Default::default()
+            },
+            networks: vec![WNetwork {
+                id: "lan".into(),
+                ip_subnet: Some("192.0.2.1/24".into()),
+                ipv6_interface_type: Some("pd".into()),
+                ipv6_subnet: Some("2001:db8:1::1/64".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(site.networks[0].ipv6_pd);
+        assert_eq!(site.networks[0].subnets, ["192.0.2.1/24"]);
+    }
+
     #[test]
     fn artwork_hints_do_not_affect_memberships() {
         let mut client = ClientInfo::default();

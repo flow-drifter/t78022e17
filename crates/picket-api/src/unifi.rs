@@ -225,6 +225,8 @@ pub struct Network {
     pub vlan: Option<u16>,
     /// The network's gateway address with its prefix (`192.168.1.1/24`), IPv4 then IPv6.
     pub subnets: Vec<String>,
+    /// The LAN receives a delegated IPv6 prefix. The serving edge must verify it on the link.
+    pub ipv6_pd: bool,
     pub enabled: bool,
 }
 
@@ -369,6 +371,8 @@ pub struct NetworkAssignment {
     pub id: String,
     /// The gateway address and prefix of each subnet (`192.168.1.1/24`).
     pub subnets: Vec<String>,
+    /// The LAN receives a delegated IPv6 prefix. The serving edge must verify it on the link.
+    pub ipv6_pd: bool,
     /// Remote-user VPN or site-to-site: its clients arrive routed.
     pub routed: bool,
     pub profile: Option<String>,
@@ -1289,6 +1293,7 @@ mod tests {
         let net = |id: &str, subnet: &str, profile: Option<&str>, additional: &[&str]| NetworkAssignment {
             id: id.into(),
             subnets: vec![subnet.into()],
+            ipv6_pd: false,
             routed: id != "lan" && id != "iot",
             profile: profile.map(Into::into),
             additional: additional.iter().map(|s| (*s).into()).collect(),

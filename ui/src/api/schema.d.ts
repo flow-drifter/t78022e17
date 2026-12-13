@@ -6253,6 +6253,10 @@ export type NetworkView = {
      */
     generation: string;
     id?: string;
+    /**
+     * The LAN receives a delegated IPv6 prefix. The serving edge must verify it on the link.
+     */
+    ipv6_pd?: boolean;
     name?: string;
     /**
      * `corporate`, `guest`, `vlan-only`, `remote-user-vpn`, `site-vpn`, `wan`, …

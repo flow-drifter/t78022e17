@@ -447,6 +447,7 @@ pub fn build(
             NetworkAssignment {
                 id: n.id.clone(),
                 subnets: n.subnets.clone(),
+                ipv6_pd: n.ipv6_pd,
                 routed: routed(&n.purpose),
                 profile,
                 additional,

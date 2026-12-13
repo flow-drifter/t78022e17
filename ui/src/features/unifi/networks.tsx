@@ -63,7 +63,7 @@ export function SiteNetworksPage() {
       </div>
     ) },
     { id: "profile", header: "DNS profile", priority: "status", cell: (r) => <SafeText>{offered(r)?.profile ?? ("kind" in r ? "Unmapped" : "Blocked")}</SafeText> },
-    { id: "type", header: "Scope", priority: "detail", cell: (r) => "kind" in r ? `${kindLabel(r)} · ${r.members.length} members` : <SafeText>{[r.vlan != null && `VLAN ${r.vlan}`, ...(r.subnets ?? [])].filter(Boolean).join(" · ")}</SafeText> },
+    { id: "type", header: "Scope", priority: "detail", cell: (r) => "kind" in r ? `${kindLabel(r)} · ${r.members.length} members` : <SafeText>{[r.vlan != null && `VLAN ${r.vlan}`, ...(r.subnets ?? []), r.ipv6_pd && "Delegated IPv6"].filter(Boolean).join(" · ")}</SafeText> },
   ];
   return (
     <div className="space-y-4">

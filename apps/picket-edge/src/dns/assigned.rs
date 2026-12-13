@@ -85,6 +85,28 @@ fn subnet(s: &str) -> Option<(IpAddr, IpNet)> {
 }
 
 impl Compiled {
+    /// A delegated prefix can change between controller reads. Use only a connected
+    /// global IPv6 subnet on a link already identified by one LAN's gateway.
+    fn on_links(a: &Assignment, table: &Table) -> Self {
+        let mut compiled = Self::build(a, |ip| table.addrs.get(&ip).copied());
+        for &(net, link) in &table.nets {
+            let IpNet::V6(v6) = net else { continue };
+            // Global unicast (2000::/3) on a SLAAC LAN.
+            if v6.prefix_len() != 64 || !(0x2000..=0x3fff).contains(&v6.network().segments()[0]) {
+                continue;
+            }
+            let Some(nets) = compiled.links.get_mut(&link) else {
+                continue;
+            };
+            let Some(&(_, id)) = nets.first() else { continue };
+            let n = &a.networks[usize::from(id)];
+            if n.ipv6_pd && !n.routed && nets.iter().all(|(_, i)| *i == id) {
+                nets.push((net.trunc(), id));
+            }
+        }
+        compiled
+    }
+
     /// Compiles `a`; `local(ip)` is the link a local address is configured on.
     pub fn build(a: &Assignment, local: impl Fn(IpAddr) -> Option<u32>) -> Self {
         let mut c = Compiled::default();
@@ -384,7 +406,7 @@ impl Cache {
         {
             return Arc::clone(&e.compiled);
         }
-        let compiled = Arc::new(Compiled::build(a, |ip| t.addrs.get(&ip).copied()));
+        let compiled = Arc::new(Compiled::on_links(a, t));
         self.0.store(Some(Arc::new(Entry {
             assignment: Arc::clone(a),
             table: Arc::clone(t),
@@ -792,6 +814,7 @@ mod tests {
             id: id.into(),
             subnets: subnets.iter().map(|s| s.to_string()).collect(),
             routed,
+            ipv6_pd: false,
             profile: profile.map(Into::into),
             additional: additional.iter().map(|s| s.to_string()).collect(),
         }
@@ -1124,6 +1147,41 @@ mod tests {
             .push(net("s2s-b", &["10.50.0.1/16"], Some("other"), &[], true));
         let s = identify(ip("10.50.3.4"), None, &nb, &t, false);
         assert_eq!(sel(&b, s, None), Err(Refusal::UnknownNetwork));
+    }
+
+    #[test]
+    fn delegated_ipv6_follows_only_the_fresh_unambiguous_lan() {
+        let mut a = assignment();
+        a.networks[0].subnets.truncate(1);
+        let mut t = table();
+        let client = on(LAN, "2001:db8:1::5", Some(mac(1)));
+        t.nets.push(("2001:db8:1::/64".parse().unwrap(), LAN));
+        let pick = |a: &Assignment, t: &Table, s: &Source| {
+            select(&Compiled::on_links(a, t), a, s, None)
+                .result
+                .map(|p| p.selected)
+        };
+        assert_eq!(pick(&a, &t, &client), Err(Refusal::UnknownNetwork));
+        a.networks[0].ipv6_pd = true;
+        assert_eq!(pick(&a, &t, &client), Ok(Selected::GroupProfile));
+        assert_eq!(
+            pick(&a, &t, &Source { mac: None, ..client }),
+            Err(Refusal::UnresolvedIdentity)
+        );
+        assert_eq!(
+            pick(
+                &a,
+                &t,
+                &Source {
+                    link: Some(IOT),
+                    ..client
+                }
+            ),
+            Err(Refusal::UnknownNetwork)
+        );
+        assert_eq!(pick(&a, &table(), &client), Err(Refusal::UnknownNetwork));
+        a.networks[1].subnets = a.networks[0].subnets.clone();
+        assert_eq!(pick(&a, &t, &client), Err(Refusal::UnknownNetwork));
     }
 
     #[test]

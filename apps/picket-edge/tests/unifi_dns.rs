@@ -109,6 +109,7 @@ fn net(id: &str, subnet: &str, profile: Option<&str>, additional: &[&str]) -> Ne
     NetworkAssignment {
         id: id.into(),
         subnets: vec![subnet.into()],
+        ipv6_pd: false,
         routed: false,
         profile: profile.map(Into::into),
         additional: additional.iter().map(|s| s.to_string()).collect(),

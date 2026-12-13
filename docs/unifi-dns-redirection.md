@@ -61,6 +61,15 @@ interface read. A network with no such interface, with addresses on several inte
 sharing an interface with another configured network gets nothing applied. Its status says why.
 A routed (VPN) network has no local ingress to redirect.
 
+For a LAN using IPv6 prefix delegation, a controller read can omit the
+current prefix. For queries that reach the edge, it uses a connected global
+IPv6 /64 from the fresh interface table only when the LAN gateway uniquely
+identifies the link. The source still needs a neighbour binding on that link.
+Renumbering takes effect on the next interface read. This does not establish a
+fixed gateway address for a managed IPv6 redirect. Use **Reject** for IPv6
+DNS interception when the controller cannot verify a target. A requested
+redirect without a verified address reports incomplete coverage.
+
 ## Status
 
 Each family reports DNS interception (`redirect`, `reject`, `missing` or `unavailable`) and
