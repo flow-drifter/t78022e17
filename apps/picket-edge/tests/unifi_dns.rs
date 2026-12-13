@@ -28,6 +28,7 @@ use picket_edge::service::{self, Options, Running, Tuning};
 use picket_rules::matcher::BundlePurpose;
 
 use crate::dnsh::*;
+use crate::helperkit;
 use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
 
 const T: Duration = Duration::from_secs(10);
@@ -46,6 +47,7 @@ fn mac_text(n: u8) -> String {
 fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
     |m: &Msg, _q: &[u8]| match m.qtype {
         1 => Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 300)])),
+        28 => Act::Answer(Ans::records(vec![aaaa(&m.qname, "2001:db8::34", 300)])),
         _ => Act::Answer(Ans::records(vec![])),
     }
 }
@@ -298,8 +300,24 @@ impl Env {
         named: Option<&str>,
         name: &str,
     ) -> Heard {
+        self.ask_typed(client, local, ingress, proto, named, name, 1)
+            .await
+    }
+
+    /// [`Self::ask_at`] for `qtype`.
+    #[expect(clippy::too_many_arguments, reason = "a test query's whole description")]
+    async fn ask_typed(
+        &self,
+        client: SocketAddr,
+        local: Option<SocketAddr>,
+        ingress: Option<u32>,
+        proto: Proto,
+        named: Option<&str>,
+        name: &str,
+        qtype: u16,
+    ) -> Heard {
         self.edge().dns.interfaces.set(table());
-        let msg = Q::new(name, 1).bytes();
+        let msg = Q::new(name, qtype).bytes();
         let out = pipeline::serve(
             self.edge(),
             Inbound {
@@ -428,18 +446,27 @@ async fn start() -> Env {
 
 /// [`start`] with `extra` in `edge.json`.
 async fn start_with(extra: Value) -> Env {
+    start_at(extra, None).await
+}
+
+/// [`start_with`], its helper at `helper` when given.
+async fn start_at(extra: Value, helper: Option<&std::path::Path>) -> Env {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), extra);
     let id = core.set_config(&config(&up, None));
+    let mut t = tuning(&d);
+    if let Some(h) = helper {
+        t.firewall.socket = h.to_path_buf();
+    }
     let r = service::start(
         Options {
             config: Some(d.config.clone()),
             data_dir: Some(d.data.clone()),
             runtime_dir: d.run.clone(),
         },
-        tuning(&d),
+        t,
         |_| {},
     )
     .await
@@ -1618,5 +1645,194 @@ async fn a_config_that_loops_back_to_the_edge_never_activates() {
             .await,
         Answered
     );
+    env.r.shutdown().await;
+}
+
+/// Whether the watchdog's endpoints answer, as the test says.
+struct Management(Arc<std::sync::atomic::AtomicBool>);
+
+impl picket_edge_helper::gateway::watchdog::Prober for Management {
+    fn reachable(&self, _: SocketAddr) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The gateway's destination access end to end, the helper in process on its in-memory backend
+/// with synthetic UniFi tables (no gateway's recorded rules): Enforce goes in above the
+/// gateway's block in both families once management answers; a LAN client's answers never
+/// become grants; the gateway's own answers do, in both families, over UDP and TCP from IPv4 and
+/// IPv6 loopback; an unproven local query gets nothing; and losing management takes the rules
+/// out again and holds them out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gateways_own_answers_are_its_only_grants() {
+    use Heard::*;
+    use picket_edge_helper::iptables::{Family, TableName};
+    let h = helperkit::start();
+    let block = helperkit::fx("filter-gateway-output-block-all.rules");
+    h.b.set_table(Family::V4, TableName::Filter, &block);
+    h.b.set_table(
+        Family::V6,
+        TableName::Filter,
+        &block
+            .replace("198.51.100.7/32", "2001:db8::7/128")
+            .replace("icmp-port-unreachable", "icmp6-port-unreachable"),
+    );
+    for f in Family::BOTH {
+        h.b.st().uplinks.insert(f, vec!["eth4".into()]);
+    }
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let (b, shared, up) = (Arc::clone(&h.b), Arc::clone(&h.shared), Arc::clone(&up));
+        std::thread::spawn(move || {
+            picket_edge_helper::gateway::run(b, shared, Box::new(Management(up)));
+        });
+    }
+    let me = rustix::process::geteuid().as_raw();
+    let env = start_at(
+        json!({"gateway_origin": {"trusted": [{"uid": me}], "resolver_ports": [1]}}),
+        Some(&h.path),
+    )
+    .await;
+    let edge = Arc::clone(env.edge());
+    let mut cfg = config(&env.up, None);
+    cfg["unifi"]["gateway"] = json!({"mode": "enforce"});
+    let (id, _, m) = env.publish(&assignment(), 3600, cfg.clone(), None);
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
+            && edge.assignment.held().is_some_and(|x| x.lease.id == id))
+        .await
+    );
+    env.bundles();
+    let long = Duration::from_secs(20);
+    assert!(
+        wait_until(long, || edge
+            .gateway
+            .status()
+            .is_some_and(|s| s.state == "enforcing"))
+        .await,
+        "{:#?}",
+        edge.gateway.status()
+    );
+    let chain = h.b.rules(Family::V4, "UBIOS_LOCAL_WAN_USER");
+    assert!(chain.iter().any(|r| r == "-j PICKET-GW"), "{chain:#?}");
+    let gw = h.b.rules(Family::V4, "PICKET-GW");
+    let core = env.core.url();
+    let core_ip = core
+        .trim_start_matches("https://")
+        .rsplit_once(':')
+        .unwrap()
+        .0
+        .to_owned();
+    assert!(
+        gw.iter()
+            .any(|r| r.contains(&format!("{core_ip}/32")) && r.contains("picket protect core")),
+        "{gw:#?}"
+    );
+
+    // A LAN client's answers are never the gateway's.
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "client.example")
+            .await,
+        Answered
+    );
+    assert!(h.members("picket-gw4").is_empty() && h.members("picket-gw6").is_empty());
+    // Unproven local: refused, nothing granted.
+    assert_eq!(
+        env.ask("127.0.0.1", None, Proto::Udp, None, "unproven.example")
+            .await,
+        Refused
+    );
+    assert!(h.members("picket-gw4").is_empty());
+
+    // The gateway's own: granted in both families, by either transport.
+    for (i, (host, proto)) in [("127.0.0.1", Proto::Udp), ("::1", Proto::Tcp)]
+        .into_iter()
+        .enumerate()
+    {
+        let (_s, peer, ours) = Sender::open(host, proto);
+        for qtype in [1, 28] {
+            let name = format!("own{i}-{qtype}.example");
+            assert_eq!(
+                env.ask_typed(peer, Some(ours), None, proto, None, &name, qtype)
+                    .await,
+                Answered
+            );
+        }
+    }
+    assert!(
+        h.has("picket-gw4", None, "93.184.216.34"),
+        "{:?}",
+        h.members("picket-gw4")
+    );
+    assert!(
+        h.has("picket-gw6", None, "2001:db8::34"),
+        "{:?}",
+        h.members("picket-gw6")
+    );
+    assert!(
+        h.members("picket-gw4")
+            .iter()
+            .all(|(_, _, t)| t.is_some_and(|t| t >= 30))
+    );
+    // No client set holds them.
+    for set in ["picket4", "picket6", "picket-g4", "picket-g6"] {
+        assert!(h.members(set).is_empty(), "{set}");
+    }
+
+    // Management goes: three missed checks, then the rules come out and stay out.
+    up.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut rolled = false;
+    for _ in 0..10 {
+        h.b.advance(Duration::from_secs(5));
+        if wait_until(Duration::from_secs(3), || {
+            h.shared.gateway.status().state == "rolled_back"
+        })
+        .await
+        {
+            rolled = true;
+            break;
+        }
+    }
+    assert!(rolled, "{:#?}", h.shared.gateway.status());
+    assert!(
+        !h.b.rules(Family::V4, "UBIOS_LOCAL_WAN_USER")
+            .iter()
+            .any(|r| r.contains("PICKET-GW"))
+    );
+    assert!(
+        !h.b.rules(Family::V6, "UBIOS_LOCAL_WAN_USER")
+            .iter()
+            .any(|r| r.contains("PICKET-GW"))
+    );
+    assert!(
+        wait_until(long, || edge
+            .conditions
+            .is_set("gateway_destination", Some("rolled_back")))
+        .await,
+        "the edge reports the rollback"
+    );
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.b.advance(Duration::from_secs(5));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        h.shared.gateway.status().state,
+        "rolled_back",
+        "held until the setting changes"
+    );
+
+    // The setting changes: armed again.
+    cfg["unifi"]["gateway"] = json!({"mode": "enforce", "management": ["192.0.2.99:22"]});
+    let (_, _, m) = env.publish(&assignment(), 3600, cfg, None);
+    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await);
+    assert!(
+        wait_until(long, || edge
+            .gateway
+            .status()
+            .is_some_and(|s| s.state == "enforcing"))
+        .await,
+        "{:#?}",
+        edge.gateway.status()
+    );
+    assert!(!edge.conditions.is_set("gateway_destination", Some("rolled_back")));
     env.r.shutdown().await;
 }

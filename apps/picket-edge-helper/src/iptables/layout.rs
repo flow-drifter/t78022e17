@@ -86,7 +86,7 @@ pub fn is_ours(r: &Rule) -> bool {
     r.target_name().is_some_and(|t| OUR_CHAINS.contains(&t))
 }
 
-fn is_log(s: &Spec) -> bool {
+pub(crate) fn is_log(s: &Spec) -> bool {
     matches!(s.target_name(), Some("NFLOG" | "LOG"))
 }
 
@@ -124,7 +124,7 @@ fn unifi_numeric_comment(s: &Spec) -> Option<u64> {
 /// UniFi 6.0.19+ user Firewall Policy comment range: `(0xFF << 32) | index` with `index` in
 /// `10_000..30_000`. Predefined rules use `30_000+` (e.g. `INVALID` at `30_001`) and `0x7FFF_FFFF`
 /// for defaults, so they never match here.
-fn is_unifi_user_policy_comment(s: &Spec) -> bool {
+pub(crate) fn is_unifi_user_policy_comment(s: &Spec) -> bool {
     unifi_numeric_comment(s)
         .is_some_and(|num| (num >> 32) == 0xFF && (10_000..30_000).contains(&(num & 0xFFFF_FFFF)))
 }
@@ -185,7 +185,7 @@ fn unifi_commentless_log_kind(log: &Spec, action: &Spec, action_num: u64) -> Opt
 ///   UniFi's own `DESCR` and/or flow-report (`FIREWALL_POLICY` / `PREDEF_FW_RULE`) `NFLOG` rules
 ///   matching `specs[i]`'s target and rule index (live UCG-Fiber 6.0.19). Unrelated commentless
 ///   audit logs never match and stay above Picket's jumps.
-fn log_for(specs: &[&Spec], i: usize) -> std::ops::Range<usize> {
+pub(crate) fn log_for(specs: &[&Spec], i: usize) -> std::ops::Range<usize> {
     if i == 0 || !is_log(specs[i - 1]) {
         return i..i;
     }
@@ -232,7 +232,7 @@ fn log_for(specs: &[&Spec], i: usize) -> std::ops::Range<usize> {
 /// Is `specs[i]` explicitly tagged as a Firewall Policy (either on the rule itself or on its
 /// preceding `NFLOG` run)? The action rule must carry a comment so a commentless admin rule
 /// directly below a commentless `FIREWALL_POLICY` `NFLOG` never inherits the policy tag.
-fn is_tagged_policy(specs: &[&Spec], i: usize) -> bool {
+pub(crate) fn is_tagged_policy(specs: &[&Spec], i: usize) -> bool {
     if tagged(specs[i]) {
         return true;
     }

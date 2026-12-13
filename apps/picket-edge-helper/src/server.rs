@@ -502,6 +502,17 @@ impl<B: Backend> Server<B> {
                     Err(_) => err_frame(id, error_code::INTERNAL, "dump failed"),
                 }
             }
+            Request::Gateway(r) => {
+                self.shared.gateway.set(*r);
+                frame(kind::GATEWAY, id, &self.shared.gateway.status())
+            }
+            Request::GatewayGrant(g) => {
+                let b = self.b.clone();
+                match tokio::task::spawn_blocking(move || crate::gateway::grant(&*b, &g.entries)).await {
+                    Ok(r) => frame(kind::GATEWAY_GRANT, id, &r),
+                    Err(_) => err_frame(id, error_code::INTERNAL, "the grant failed"),
+                }
+            }
             Request::Status => {
                 let s = self.shared.snapshot();
                 let (rejects, mon_rejects) = self
@@ -556,6 +567,8 @@ pub enum Request {
     Delete(DeleteRequest),
     Dump(DumpRequest),
     Status,
+    Gateway(Box<picket_api::gateway::GatewayRequest>),
+    GatewayGrant(picket_api::gateway::GatewayGrants),
 }
 
 fn invalid(id: Option<u64>, m: impl Into<String>) -> (Option<u64>, HelperError) {
@@ -600,6 +613,18 @@ pub fn parse_request(f: &[u8]) -> Result<(Option<u64>, Request), (Option<u64>, H
         }
         kind::DUMP => Request::Dump(parse!(DumpRequest)),
         kind::STATUS => Request::Status,
+        kind::GATEWAY => {
+            let r = parse!(picket_api::gateway::GatewayRequest);
+            crate::gateway::validate(&r).map_err(|e| invalid(id, e))?;
+            Request::Gateway(Box::new(r))
+        }
+        kind::GATEWAY_GRANT => {
+            let r = parse!(picket_api::gateway::GatewayGrants);
+            if r.entries.len() > picket_api::gateway::MAX_GRANTS {
+                return Err(invalid(id, "too many entries"));
+            }
+            Request::GatewayGrant(r)
+        }
         other => {
             let name: String = other.chars().take(32).collect();
             return Err((
