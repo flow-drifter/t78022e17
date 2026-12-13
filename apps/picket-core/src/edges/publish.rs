@@ -838,13 +838,8 @@ impl Publisher {
                     continue;
                 }
             };
-            // Stored before any manifest names it, so the edge can always fetch it (#729).
-            if let Some(i) = &es.unifi_issued
-                && let Err(e) = crate::unifi::keep_issued(state, edge, i).await
-            {
+            if let Err(e) = store_assignment(state, edge, &mut es).await {
                 tracing::warn!(edge, error = %e, "storing the UniFi assignment failed");
-                es.requests.assignment = None;
-                es.unifi_issued = None;
                 failed = Some(e);
             }
             if let Some(decision) = unsupported_edge(&es, def) {
@@ -1933,6 +1928,17 @@ async fn over_budget_alerts(
         })
         .await?;
     state.alerts.announce(ch);
+    Ok(())
+}
+
+/// Publish a lease only if its assignment is available for download.
+async fn store_assignment(state: &AppState, edge: &str, es: &mut EdgeState) -> CoreResult<()> {
+    let Some(i) = &es.unifi_issued else { return Ok(()) };
+    if let Err(e) = crate::unifi::keep_issued(state, edge, i).await {
+        es.requests.assignment = None;
+        es.unifi_issued = None;
+        return Err(e);
+    }
     Ok(())
 }
 

@@ -623,12 +623,7 @@ pub fn resolve_arrived(
                     }
                 }
                 Refusal::GroupConflict | Refusal::TagConflict => {
-                    let mac = if s.local && s.origin == Verdict::Gateway {
-                        gateway(a).and_then(|d| parse_mac(&d.mac))
-                    } else {
-                        s.mac
-                    };
-                    if let Some(m) = mac {
+                    if let Some(m) = out.device.mac {
                         raise_conflict(edge, &c, &held, sel.network, r, &m);
                     }
                 }

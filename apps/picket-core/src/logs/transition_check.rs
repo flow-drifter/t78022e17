@@ -3119,6 +3119,19 @@ fn window_hour_bounds(w: &WindowRow) -> (Option<Timestamp>, Option<Timestamp>) {
     (lo, hi)
 }
 
+fn restore_transition_identity(r: &mut Rec, transition: bool) {
+    if transition && r.assignment.is_some() {
+        // The edge sends the verified identity once, in the key. Never look it
+        // up by address or use current membership for this historical check.
+        r.mac = r
+            .device_key
+            .as_deref()
+            .and_then(|k| k.strip_prefix("mac:"))
+            .filter(|m| picket_api::unifi::is_mac(m))
+            .map(str::to_owned);
+    }
+}
+
 /// Loads up to `limit` unevaluated query records tagged with `(w.edge_id, w.attempt_id)` across
 /// at most `max_partitions` retained hourly partitions bounded by `w`'s time window (plus any hour
 /// already in `w.cursor`), reusing `cache`'s bounded LRU of opened partitions.
@@ -3188,16 +3201,7 @@ fn load_window_page(
                     has_more = true;
                     break 'hours;
                 }
-                if transition && r.assignment.is_some() {
-                    // The edge sends the verified identity once, in the key. Never look it
-                    // up by address or use current membership for this historical check.
-                    r.mac = r
-                        .device_key
-                        .as_deref()
-                        .and_then(|k| k.strip_prefix("mac:"))
-                        .filter(|m| picket_api::unifi::is_mac(m))
-                        .map(str::to_owned);
-                }
+                restore_transition_identity(&mut r, transition);
                 out.push((key.clone(), r));
             }
         }
