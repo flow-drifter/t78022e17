@@ -1,3 +1,4 @@
+import { inventoryKey } from "./search";
 import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { MonitorSmartphoneIcon, RouterIcon, WifiIcon, NetworkIcon } from "lucide-react";
@@ -15,7 +16,7 @@ import { MembershipEditor } from "./memberships";
 
 type Device = ClientRow | UnifiDeviceRow;
 const nameOf = (d: Device) => "display_name" in d ? d.display_name : d.name;
-const keyOf = (d: Device) => JSON.stringify([d.edge, d.site, d.mac]);
+const keyOf = (d: Device) => inventoryKey(d.edge, d.site, d.mac);
 
 export function ClientsPage() {
   return <Inventory infrastructure={false} />;

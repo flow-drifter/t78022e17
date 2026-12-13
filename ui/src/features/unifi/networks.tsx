@@ -1,3 +1,4 @@
+import { inventoryKey } from "./search";
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
@@ -16,7 +17,7 @@ import { DnsAccess, EdgeName, InventoryHeader, useControllerStatus, useScope } f
 import { ControllerWrite, useGroups } from "./memberships";
 
 type Row = NetworkRow | GroupRow;
-const keyOf = (row: Row) => JSON.stringify([row.edge, row.site, "kind" in row ? row.kind : "network", row.id]);
+const keyOf = (row: Row) => inventoryKey(row.edge, row.site, "kind" in row ? row.kind : "network", row.id);
 const kindLabel = (r: Row) => "kind" in r ? r.kind === "device_tag" ? "Device tag" : "Client group" : "Network";
 
 export function SiteNetworksPage() {
@@ -118,7 +119,7 @@ function BindingEditor({ row, close }: { row: Row; close: () => void }) {
           {preview.data.errors.map((e) => <p key={e.code} role="alert"><SafeText>{e.detail}</SafeText></p>)}
           {preview.data.changes.length === 0 && <p>No known devices change access.</p>}
           {preview.data.changes.map((c) => (
-            <div className="rounded-md border p-3" key={JSON.stringify([c.edge, c.mac])}>
+            <div className="rounded-md border p-3" key={inventoryKey(c.edge, c.subject, c.mac)}>
               <SafeText>{c.name}</SafeText> · <EdgeName edge={c.edge} />
               <div className="grid grid-cols-2 gap-3">
                 <div>Before<DnsAccess policy={c.before} /></div>

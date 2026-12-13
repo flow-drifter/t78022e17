@@ -5,6 +5,8 @@ import type { ProfileDef } from "@/api/types";
 import { formatNumber } from "@/lib/format";
 import { deviceLabel } from "@/features/devices/mac";
 import { QueryPreviewTrigger } from "@/features/preview/query-preview";
+import { useProfileUsage } from "@/features/unifi/usage";
+import { SafeText } from "@/components/patterns/text";
 import { useReach } from "./data";
 import { bodyOf, changeLines, type ProfileValues, type Reach } from "./model";
 
@@ -16,7 +18,7 @@ export function endpointLine(e: { devices: number; complete: boolean } | null | 
   if (!e) return ENDPOINT_CAVEAT;
   const atLeast = e.complete ? "" : "at least ";
   if (e.devices === 0) return "No device chose it by its DoH URL or DoT name in the last 24 hours of logged queries.";
-  return `${atLeast}${count(e.devices, "device")} chose it by its DoH URL or DoT name in the last 24 hours of logged queries; ${e.devices === 1 ? "it gets" : "they get"} it whatever the client list says.`.replace(/^./, (c) => c.toUpperCase());
+  return `${atLeast}${count(e.devices, "device")} chose it by its DoH URL or DoT name in the last 24 hours of logged queries.`.replace(/^./, (c) => c.toUpperCase());
 }
 
 const count = (n: number, one: string, many = `${one}s`) => `${formatNumber(n)} ${n === 1 ? one : many}`;
@@ -62,13 +64,15 @@ export function ProfileImpact({
   creating: boolean;
 }) {
   const { reach, failed } = useReach(profileId);
+  const usage = useProfileUsage();
+  const bindings = usage.data?.find((row) => row.profile === profileId)?.bindings;
   if (creating) {
     const newId = draft.id.trim();
     return (
       <ImpactNote
         title="What creating this profile does"
         lines={[
-          "It reaches no device until a client entry assigns it, it is made the default profile, or a device uses its DoH URL or DoT name.",
+          "Assign the new profile in Networks to grant access on a connected site.",
           draft.trial_bundles.length > 0 && "Its trials start counting once devices get it and their queries are logged.",
           "Edges learn the profile once they apply the change; an offline edge follows when it reconnects.",
         ]}
@@ -89,7 +93,13 @@ export function ProfileImpact({
   return (
     <ImpactNote
       title="What saving changes"
-      lines={[...changes, ...who, "Edges use it once they apply the change; an offline edge follows when it reconnects."]}
+      lines={[
+        ...changes,
+        usage.isError && "Assignments could not be verified.",
+        !!bindings?.length && <>Shared assignments affected · <SafeText>{bindings.map((b) => [b.edge, b.site, b.name || b.object].join(" / ")).join(", ")}</SafeText></>,
+        ...who.map((line) => "Standalone edges · " + line),
+        "Edges use the change once they apply it. Offline edges follow when they reconnect.",
+      ]}
       action={
         <QueryPreviewTrigger
           profile={profileId}
