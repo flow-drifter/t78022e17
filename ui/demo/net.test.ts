@@ -51,14 +51,6 @@ describe("the demo's draft views", () => {
 });
 
 describe("the demo's refusals and seeds (CodeRabbit)", () => {
-  it("takes IPv6 ranges only as addresses with a prefix of 0 to 128", () => {
-    const request = demo();
-    const create = (id: string, entry: string) => request("POST", "/networks", { id, name: id, entries: [entry] }).status;
-    expect(create("a", "2001:db8::/64")).toBe(201);
-    expect(create("b", "2001:db8::/129")).toBe(422);
-    expect(create("c", ":")).toBe(422);
-  });
-
   it("renames the seeded trust store with its own certificates", () => {
     const request = demo();
     const store = request("GET", "/trust-stores/home-ca").body as { id: string; pem: string; certificates: unknown[] };

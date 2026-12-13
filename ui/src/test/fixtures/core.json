@@ -2559,14 +2559,6 @@
   "items": [],
   "next_cursor": null
  },
- "/networks": {
-  "items": [
-   {"entries": ["0.0.0.0/0", "::/0"], "id": "everyone", "name": "Everyone", "system": true},
-   {"entries": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10"], "id": "private", "name": "Private networks", "system": true},
-   {"entries": ["127.0.0.0/8", "::1/128"], "id": "this-machine", "name": "This machine", "system": true}
-  ],
-  "next_cursor": null
- },
  "/profiles": {
   "items": [
    {
@@ -2579,7 +2571,7 @@
     "allow": [
      "allow-common"
     ],
-    "admitted_sources": [{"network": "everyone"}],
+    "admitted_sources": ["0.0.0.0/0", "::/0"],
     "block": [
      "block-common"
     ],
@@ -2632,7 +2624,7 @@
   "allow": [
    "allow-common"
   ],
-  "admitted_sources": [{"network": "everyone"}],
+  "admitted_sources": ["0.0.0.0/0", "::/0"],
   "block": [
    "block-common"
   ],

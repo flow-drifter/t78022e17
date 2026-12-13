@@ -322,11 +322,11 @@ Trust stores (#11) do too (`features/trust-stores/usage.ts`): the upstreams, fee
 providers and HTTPS proxies whose `trust_store` names the store; core's references list the same
 (role `trust`), refuse the delete while any does (409, naming them), and the page names them first.
 
-Networks (decision record 0220, "Networks") work out "used by" the same way
-(`features/networks/model.ts` `networkUsers`): the profiles that admit a network, the edges whose
-firewall lists name it, and Settings' allow lists. Core's references carry the same roles
-(`admits`, `always_reachable`, `firewall_exempt`, `allow_list`) and core refuses (`409`) to delete
-a network any of them names, so the page names them first instead of offering the delete.
+For UniFi assignments, `GET /unifi/profile-usage` lists the edges and bindings that
+use a shared profile. `POST /unifi/preview` reports affected clients and infrastructure
+before saving. Membership changes apply to the whole site. `GET /unifi/writes`
+reports verification and per-edge activation separately. The UI uses Core’s decisions
+for ordinary DNS and named profiles. A retained query carries its own decision.
 
 The Lists pages work out "used by" the same way (`features/lists/delete.tsx`,
 `features/bundles/delivery.tsx`): the bundles a feed is in, the profiles that block with, allow

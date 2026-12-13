@@ -2,7 +2,7 @@
 // review the UI without a core: three edges (one offline), profiles and clients, devices, a day of
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
-import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, NetworkDef, ProfileDef, SeenDevice } from "../src/api/types";
+import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
 import { placeholderBuilds, type DemoBuild } from "./extension";
 import { initInvestigate } from "./investigate";
 
@@ -67,8 +67,6 @@ export interface DemoState {
   fixtures: Fixtures;
   edges: DemoEdge[];
   profiles: ProfileDef[];
-  /** The household's own networks; the built-in ones are core's (demo/networks.ts). */
-  networks: NetworkDef[];
   clients: ClientDef[];
   bundles: DemoBundle[];
   feeds: FeedDef[];
@@ -268,16 +266,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       trial_bundles: [],
       temporary_allows: { ...(profileT.temporary_allows ?? {}), self_service: true } as ProfileDef["temporary_allows"],
     }),
-    profile(profileT, { id: "guests", name: "Guests", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems", admitted_sources: [{ network: "guest-wifi" }] }),
-  ];
-
-  const net = (id: string, name: string, entries: string[]): NetworkDef => ({ id, name, entries, system: false });
-  const networks = [
-    net("home-lan", "Home LAN", ["192.168.1.0/24", "fd00:1::/64"]),
-    net("guest-wifi", "Guest Wi-Fi", ["192.168.50.0/24"]),
-    net("iot", "IoT devices", ["192.168.40.0/24", "a4:83:e7:01:02:03", "d2:5f:11:aa:bb:cc", "3c:22:fb:99:88:77"]),
-    net("monitoring", "Monitoring hosts", ["192.168.1.20", "192.168.1.21"]),
-    net("nas-printers", "NAS and printers", ["192.168.1.5", "192.168.1.10"]),
+    profile(profileT, { id: "guests", name: "Guests", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems", admitted_sources: ["192.168.50.0/24"] }),
   ];
 
   const clients: ClientDef[] = [
@@ -441,7 +430,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, edges, profiles, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   initInvestigate(state, now);
   return state;

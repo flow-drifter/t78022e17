@@ -2,16 +2,13 @@
 // (apps/picket-edge/src/dns/profiles.rs `Chooser::choose`): the client entry that lists the
 // device's MAC, if its profile admits the device; then the entries whose source ranges hold the
 // address, the most specific range first; then the default profile. A profile that does not
-// exist, or does not admit the device (`admitted_sources`, its networks' entries and client
-// entries as core expands them for the edge), is passed over at each step.
+// exist, or does not admit the device (`admitted_sources`), is passed over at each step.
 //
-// A record holds the source address and the name the edge logged for the device: the name of the
-// client entry that named it (the MAC entry before a range entry), else its MAC, else nothing. It
-// does not hold the MAC of a device an entry named. So the MAC entry is found by that name.
+// A retained device key follows the observed MAC or address through a client rename.
+// A display name alone can leave the current choice ambiguous.
 import { normalizeMac } from "@/components/patterns/inputs";
-import type { ClientDef, NetworkDef, ProfileDef, SourceRef } from "@/api/types";
+import type { ClientDef, ProfileDef } from "@/api/types";
 import { inRange } from "@/features/devices/protection";
-import { EVERYONE, expandSources } from "@/features/networks/model";
 
 export type PassedOver = { entry: string; why: "no_profile" | "profile_missing" | "not_admitted"; profile?: string };
 
@@ -42,39 +39,34 @@ function holding(entry: Pick<ClientDef, "source_ips">, address: string): string 
   return ranges.length ? ranges.reduce((best, r) => (prefixLength(r) > prefixLength(best) ? r : best)) : null;
 }
 
-const DEFAULT_SOURCES: SourceRef[] = [{ network: EVERYONE }];
+const DEFAULT_SOURCES = ["0.0.0.0/0", "::/0"];
 
 export function chooseProfile(
-  source: { /** The record's `device`: a client entry's name, a MAC, or nothing. */ device: string | null | undefined; /** The record's source address. */ address: string },
+  source: { deviceKey?: string | null; /** The record's `device`: a client entry's name, a MAC, or nothing. */ device: string | null | undefined; /** The record's source address. */ address: string },
   clients: ClientDef[],
   profiles: ProfileDef[],
   defaultProfile: string | null | undefined,
-  /** The networks a profile's admitted sources name: they are expanded as core expands them for the edge. */
-  networks: NetworkDef[],
 ): ProfileChoice {
   const { address } = source;
-  const loggedMac = source.device ? normalizeMac(source.device) : null;
-  const named = source.device && !loggedMac ? clients.find((c) => c.name === source.device) : undefined;
+  const identity = source.deviceKey ? (source.deviceKey.startsWith("mac:") ? source.deviceKey.slice(4) : null) : source.device;
+  const loggedMac = identity ? normalizeMac(identity) : null;
+  const named = !source.deviceKey && source.device && !loggedMac ? clients.find((c) => c.name === source.device) : undefined;
   // The entry that lists the device's MAC: by the MAC the edge logged, or the entry the edge named
   // the device by when that entry lists MACs and none of its ranges holds the address.
   const macEntry = loggedMac ? clients.find((c) => (c.macs ?? []).some((m) => normalizeMac(m) === loggedMac)) : named && (named.macs ?? []).length > 0 && holding(named, address) === null ? named : undefined;
   // The device's MAC: known when the edge logged it, or when the entry that named it lists one.
   const macs = loggedMac ? [loggedMac] : (macEntry?.macs ?? []).map((m) => normalizeMac(m)).filter((m): m is string => !!m);
 
-  /** Whether a profile admits the device: an address range, a MAC, or a client entry's MACs and ranges. */
+  /** Whether a profile admits the device: an address range or a MAC. */
   const admits = (p: ProfileDef): boolean | "depends_on_mac" => {
     let depends = false;
-    for (const s of expandSources(p.admitted_sources ?? DEFAULT_SOURCES, networks, clients)) {
+    for (const s of p.admitted_sources ?? DEFAULT_SOURCES) {
       if (inRange(address, s)) return true;
       const mac = normalizeMac(s);
-      const admitted = mac ? [mac] : (clients.find((c) => c.name === s)?.macs ?? []).map((m) => normalizeMac(m)).filter((m): m is string => !!m);
-      if (!mac) {
-        const member = clients.find((c) => c.name === s);
-        if (member && holding(member, address) !== null) return true;
+      if (mac && macs.includes(mac)) {
+        if (macs.length === 1) return true;
+        depends = true;
       }
-      const hits = macs.filter((m) => admitted.includes(m)).length;
-      if (hits > 0 && hits === macs.length) return true;
-      if (hits > 0) depends = true;
     }
     return depends ? "depends_on_mac" : false;
   };
