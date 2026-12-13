@@ -516,6 +516,50 @@ fn gets(core: &MockCore, key: &str) -> u32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_local_install_rechecks_a_corrected_signature() {
+    use picket_edge::release::update_command;
+
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (rel, trusted) = release("9.9.9");
+    let (other, untrusted) = release("9.9.9");
+    assert_eq!(rel.manifest, other.manifest);
+    serve(&core, "9.9.9", &rel, &untrusted);
+    let mut offer = json!({"auto_update": false, "version": "9.9.9", "blake3": rel.blake3});
+    let id = core.set_config(&config(offer.clone()));
+    let r = start(&d, &core, &rel.pk).await;
+    let edge = &r.edge;
+    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(&id)).await);
+    let manifest = manifest_key("9.9.9");
+    let signature = format!("{manifest}.minisig");
+    for attempt in 1..=2 {
+        let err = update_command(edge, true).await.unwrap_err();
+        assert!(err.to_string().contains("no trusted signature"), "{err}");
+        assert_eq!(gets(&core, &signature), attempt);
+        assert!(pending(&d).is_none());
+    }
+
+    // Change only the detached signature. Neither automatic path may retry it.
+    core.with(|s| s.objects.insert(signature.clone(), trusted.clone()));
+    offer["auto_update"] = json!(true);
+    offer["install_now"] = json!({"id": REQ, "version": "9.9.9", "blake3": rel.blake3});
+    let id = core.set_config(&config(offer));
+    core.changed(&id);
+    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(&id)).await);
+    assert_eq!(gets(&core, &manifest), 2);
+    assert!(pending(&d).is_none());
+
+    let result = update_command(edge, true).await.unwrap();
+    assert_eq!(result["handed_off"], true, "{result}");
+    assert_eq!(gets(&core, &manifest), 3);
+    assert_eq!(gets(&core, &signature), 3);
+    let p = pending(&d).unwrap();
+    assert!(p["request_id"].is_null());
+    assert_eq!(p["minisig"].as_str().unwrap().as_bytes(), trusted);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_auto_update_download_backs_off() {
     let core = MockCore::start().await;
     let d = dirs();
@@ -868,6 +912,11 @@ async fn a_staging_failure_does_not_block_the_release() {
         assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await);
         let v = picket_edge::release::update_command(&edge, false).await.unwrap();
         assert_eq!(v["installable"], handed_over, "{stage}: {v}");
+        if !handed_over {
+            let retry = picket_edge::release::update_command(&edge, true).await.unwrap();
+            assert_eq!(retry["installable"], false, "{retry}");
+            assert_eq!(gets(&core, &manifest_key("9.9.9")), 0);
+        }
         // The operator asks for it again.
         let id = core.set_config(&config(
             json!({"auto_update": false, "version": "9.9.9", "blake3": rel.blake3,
