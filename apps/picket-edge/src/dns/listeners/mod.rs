@@ -565,7 +565,7 @@ fn serves_held(local: &[SocketAddr], held: &[SocketAddr]) -> bool {
             let bind = a.ip().to_canonical();
             let dest = t.ip().to_canonical();
             a.port() == t.port()
-                && (bind == dest || (bind.is_unspecified() && (bind.is_ipv6() || dest.is_ipv4())))
+                && (bind == dest || (picket_api::is_unspecified(bind) && (bind.is_ipv6() || dest.is_ipv4())))
         })
     })
 }
