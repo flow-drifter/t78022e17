@@ -634,7 +634,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             None
         }
     };
-    let admin_bound = listener.is_some();
+    let (bound, admin_bound) = watch::channel(false);
     let listener = Arc::new(tokio::sync::Mutex::new(listener));
     let runtime_dir = opts.runtime_dir.clone();
     {
@@ -645,6 +645,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             let l = Arc::clone(&listener);
             let sock = sock.clone();
             let rd = runtime_dir.clone();
+            let bound = bound.clone();
             async move {
                 let taken = l.lock().await.take();
                 let listener = match taken {
@@ -654,7 +655,10 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                         admin::bind(&sock, service)?
                     }
                 };
-                admin::serve(e, listener).await
+                bound.send_replace(true);
+                let result = admin::serve(e, listener).await;
+                bound.send_replace(false);
+                result
             }
         });
     }
@@ -666,16 +670,22 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     }
     convergence::start_from_disk(&edge).await;
     if let Some(t) = trial {
-        match t.check(&edge, admin_bound) {
+        match t.check(&edge) {
             Ok(()) => {
-                crate::dns::spawn(&edge, client.clone(), t.bound_listeners);
                 let e = Arc::clone(&edge);
                 sup.spawn("offline-handoff", Kind::Critical, move || {
                     let edge = Arc::clone(&e);
                     let trial = t.clone();
                     let client = client.clone();
                     let result = tuning.update_result.clone();
+                    let mut admin_bound = admin_bound.clone();
                     async move {
+                        if trial.bound_listeners == 0 {
+                            // The supervisor retries failed binds until the updater's deadline.
+                            admin_bound.wait_for(|bound| *bound).await?;
+                            crate::dns::listeners::publish_readiness(&edge, 0).await?;
+                        }
+                        crate::dns::spawn(&edge, client.clone(), trial.bound_listeners);
                         trial.wait(&edge).await?;
                         edge.core.store(client.clone());
                         spawn_followers(&edge, result, tuning.import_every);

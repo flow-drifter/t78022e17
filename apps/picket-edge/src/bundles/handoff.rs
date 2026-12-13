@@ -42,6 +42,7 @@ impl BundleManager {
         let source = Arc::clone(edge);
         let digest = tokio::task::spawn_blocking(move || policy(&source, true)).await??;
         let listeners = crate::dns::listeners::bound_mask(edge)
+            .await
             .context("listeners have not reconciled the active policy")?;
         stream.write_all(&digest).await?;
         stream.write_u64_le(listeners).await?;
@@ -251,7 +252,7 @@ impl Trial {
         }))
     }
 
-    pub(crate) fn check(&self, edge: &Edge, admin_bound: bool) -> Result<()> {
+    pub(crate) fn check(&self, edge: &Edge) -> Result<()> {
         ensure!(
             self.version == picket_api::release_version(),
             "wrong candidate version"
@@ -260,13 +261,6 @@ impl Trial {
             policy(edge, false)? == self.policy,
             "offline filtering changed during update"
         );
-        if self.bound_listeners == 0 {
-            ensure!(
-                admin_bound && edge.fw.incompatible().is_none(),
-                "admin service unavailable"
-            );
-            edge.state.mark_ready(picket_api::release_version())?;
-        }
         Ok(())
     }
 

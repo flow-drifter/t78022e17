@@ -349,6 +349,7 @@ async fn a_trial_without_stored_policy_still_requires_an_empty_handoff() {
     let empty = restart(&d, None).await;
     assert!(empty.edge.dns.listeners.status().is_empty());
     assert!(empty.socket.exists());
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
     let report: Value = serde_json::from_slice(&fs::read(d.data.join(READY_FILE)).unwrap()).unwrap();
     assert_eq!(report["result_id"], RUN);
     assert_eq!(report["ready_version"], picket_api::release_version());
@@ -411,8 +412,68 @@ async fn listener_trial_accepts_enrolled_policy_before_listener_assignment() {
     let candidate = restart(&d, None).await;
     assert!(candidate.edge.active().config_hash.is_some());
     assert!(candidate.socket.exists());
-    assert!(d.data.join(READY_FILE).exists());
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
     candidate.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listener_trial_waits_for_the_admin_socket_to_recover() {
+    let d = dirs();
+    listener_handoff(&d, json!([]), &[]).await;
+    let socket = d.run.join(picket_edge::paths::ADMIN_SOCKET);
+    // A regular file at the socket path makes the first bind fail.
+    fs::write(&socket, b"occupied").unwrap();
+    let mut settings = tuning(&d);
+    settings.supervisor.min = Duration::from_millis(50);
+    let candidate = restart_with(&d, None, settings).await;
+    assert!(!d.data.join(READY_FILE).exists());
+    fs::remove_file(&socket).unwrap();
+    assert!(wait_until(T, || picket_edge::admin::edge_answers(&socket)).await);
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    candidate.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listener_trial_includes_a_bind_recovered_during_download() {
+    let d = dirs();
+    let core = MockCore::start().await;
+    let (rel, sig) = release("9.9.9");
+    serve(&core, "9.9.9", &rel, &sig);
+    let mut cfg = config(json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3}));
+    // The retry needs both protocols on the same port.
+    let (busy, address) = loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.3:0").unwrap();
+        let addr = tcp.local_addr().unwrap();
+        if let Ok(udp) = std::net::UdpSocket::bind(addr) {
+            break ((tcp, udp), addr.to_string());
+        }
+    };
+    cfg["listeners"] = json!([{"id":"lan","proto":"dns","bind":address}]);
+    core.set_config(&cfg);
+    updater(&d);
+    write_edge_json(
+        &d.config,
+        Some(&core),
+        json!({"updates_enabled":true, "release_keys":[rel.pk], "allowed_binds":[address]}),
+    );
+    let mut settings = tuning(&d);
+    settings.dns.rebind_every = Duration::from_millis(50);
+    let source = restart_with(&d, None, settings).await;
+    let listeners = &source.edge.dns.listeners;
+    assert!(wait_until(T, || !listeners.status().is_empty()).await);
+    assert!(listeners.local_addrs("lan").is_empty());
+    let hold = d.data.join("hold-ack");
+    fs::write(&hold, b"").unwrap();
+    let edge = Arc::clone(&source.edge);
+    let update = tokio::spawn(async move { picket_edge::release::update_command(&edge, true).await });
+    assert!(wait_until(T, || pending(&d).is_some()).await);
+    drop(busy);
+    assert!(wait_until(T, || listeners.all_bound()).await);
+    fs::remove_file(hold).unwrap();
+    assert_eq!(update.await.unwrap().unwrap()["handed_off"], true);
+    let baseline = fs::read(d.data.join("complete")).unwrap();
+    assert_eq!(baseline[32..], 1u64.to_le_bytes());
+    source.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -474,8 +474,11 @@ fn bind(
 
 /// Use the same bounded list as reconciliation, in config order. Activation
 /// wakes it asynchronously, so don't report the previous config's binds.
-pub(crate) fn bound_mask(edge: &Edge) -> Option<u64> {
+pub(crate) async fn bound_mask(edge: &Edge) -> Option<u64> {
     const { assert!(super::runtime::bounds::MAX_LISTENERS <= u64::BITS as usize) };
+    // A retry can open a socket without changing the listener spec. Wait
+    // for that pass to publish its results before sampling the baseline.
+    let _bound = edge.dns.listeners.bound.lock().await;
     let active = edge.active();
     let wanted = active.dns.as_ref().map_or(&[][..], |rt| rt.listeners.as_slice());
     let status = edge.dns.listeners.status();
@@ -629,7 +632,6 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         .iter()
         .filter(|s| s.proto == ListenerProto::Dns)
         .find_map(|s| bound.get(&s.id).and_then(|b| b.local.first().copied()));
-    drop(bound);
     mgr.lives.store(Arc::new(lives));
     mgr.primary_udp.store(Arc::new(primary));
     let all = !status.is_empty()
@@ -639,6 +641,7 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         && n_bound > 0;
     mgr.all_bound.store(all, Relaxed);
     mgr.status.store(Arc::new(status));
+    drop(bound);
     if n_bound > 0 {
         // The watchdog follows the pipeline from the moment anything is bound, before
         // `ready_version` says so (anything seeing it ready sees the pipeline watched).
@@ -655,10 +658,13 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
     retry
 }
 
-async fn publish_readiness(edge: &Edge, required: u64) -> anyhow::Result<()> {
+pub(crate) async fn publish_readiness(edge: &Edge, required: u64) -> anyhow::Result<()> {
     // An incompatible helper stops the edge, even if DNS is already bound.
     if edge.fw.incompatible().is_some()
-        || (required != 0 && bound_mask(edge).is_none_or(|mask| mask & required != required))
+        || (required != 0
+            && bound_mask(edge)
+                .await
+                .is_none_or(|mask| mask & required != required))
     {
         return Ok(());
     }
