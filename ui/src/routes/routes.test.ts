@@ -82,6 +82,7 @@ describe("the sidebar", () => {
     expect(groups[0]).toMatchObject({ id: "overview", label: null });
     expect(groups[0]!.items.map((i) => i.to)).toEqual(["/"]);
     for (const g of groups) expect(g.items.map((i) => i.order)).toEqual([...g.items.map((i) => i.order)].sort((a, b) => a - b));
+    expect(groups.find((g) => g.id === "protect")!.items.map((i) => i.label)).toEqual(["Client Devices", "UniFi Devices", "Networks", "Profiles"]);
     expect(groups.find((g) => g.id === "investigate")!.items.map((i) => i.label).slice(0, 2)).toEqual(["Queries", "Alerts"]);
   });
 
@@ -97,10 +98,10 @@ describe("the sidebar", () => {
   it("marks the item a page belongs to: its own, one beneath it, or one it owns", () => {
     expect(navItemFor("/")).toBe("/");
     expect(navItemFor("/queries")).toBe("/queries");
-    expect(navItemFor("/devices/02:aa:bb:cc:dd:01")).toBe("/devices");
+    expect(navItemFor("/devices/02:aa:bb:cc:dd:01")).toBe("/client-devices");
     // A client entry and its create page are reached from Devices.
-    expect(navItemFor("/clients/tablet")).toBe("/devices");
-    expect(navItemFor("/new/client")).toBe("/devices");
+    expect(navItemFor("/clients/tablet")).toBe("/client-devices");
+    expect(navItemFor("/new/client")).toBe("/client-devices");
     expect(navItemFor("/new/profile")).toBe("/profiles");
     // A profile's devices are a page of the profile.
     expect(navItemFor("/profiles/p1/devices")).toBe("/profiles");

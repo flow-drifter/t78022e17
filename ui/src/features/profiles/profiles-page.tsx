@@ -1,3 +1,6 @@
+import { EdgeSelector } from "@/components/patterns/scope";
+import { useScope } from "@/features/unifi/shared";
+import { useProfileUsage } from "@/features/unifi/usage";
 // Profiles (DESIGN §5, §11 area 2): which protection exists, who gets each, and what each does.
 import { Link } from "@tanstack/react-router";
 import { CopyIcon, PlusIcon } from "lucide-react";
@@ -7,13 +10,11 @@ import { QueryView } from "@/components/patterns/states";
 import { ModeBadge, StatusBadge, StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
-import { useEntities, useSettings } from "@/api/queries";
-import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
+import { useEntities } from "@/api/queries";
+import type { ProfileDef } from "@/api/types";
 import { QUERY_LOG, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { useSeenDevices } from "@/features/devices/devices-page";
 import { ConfigRollout } from "@/features/rollout/rollout";
-import { reachOf, reachWords } from "./model";
 
 /** The key a change to the profile list as a whole (a deleted profile) is followed under. */
 export const PROFILES_FOLLOW = "profiles:list";
@@ -31,7 +32,7 @@ function BundleIds({ ids, none }: { ids: string[]; none: React.ReactNode }) {
   );
 }
 
-function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultProfile: string | null } | null): Column<ProfileDef>[] {
+function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: string): Column<ProfileDef>[] {
   return [
     {
       id: "profile",
@@ -44,7 +45,6 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
             <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} className="font-medium underline underline-offset-2">
               <SafeText>{p.name || p.id}</SafeText>
             </Link>
-            {known?.defaultProfile === p.id && <StatusBadge tone="info">Default profile</StatusBadge>}
             {p.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
@@ -53,9 +53,14 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
     },
     {
       id: "reach",
-      header: "Who gets it",
+      header: "Assigned to",
       priority: "status",
-      cell: (p) => (known ? reachWords(reachOf(p.id ?? "", known.clients, known.devices, known.defaultProfile)) : <span className="text-muted-foreground">Not known yet</span>),
+      cell: (p) => {
+        if (!usage) return <span className="text-muted-foreground">Unknown</span>;
+        const rows = usage.find((u) => u.profile === p.id)?.bindings.filter((b) => !edge || edge === b.edge);
+        if (!rows?.length) return "Unassigned";
+        return <SafeText>{rows.map((b) => [b.edge, b.name || b.object].join(" · ")).join(", ")}</SafeText>;
+      },
     },
     {
       id: "blocks",
@@ -108,10 +113,8 @@ function columns(known: { clients: ClientDef[]; devices: SeenDevice[]; defaultPr
 
 export function ProfilesPage() {
   const profiles = useEntities("profiles");
-  const clients = useEntities("clients");
-  const devices = useSeenDevices();
-  const settings = useSettings();
-  const known = clients.data && devices.data && settings.data ? { clients: clients.data, devices: devices.data.items, defaultProfile: settings.data.settings.default_profile ?? null } : null;
+  const { edge, change } = useScope();
+  const usage = useProfileUsage();
   const create = (
     <Button asChild>
       <Link to="/new/profile">
@@ -123,8 +126,8 @@ export function ProfilesPage() {
     <div className="space-y-4">
       <PageHeader
         title="Profiles"
-        description="A profile is the protection a set of devices gets: the bundles it blocks and allows with, the lookups it asks, and how it answers. A device gets a profile through an endpoint that names it, a client entry, or the default."
-        actions={create}
+        description="Profiles are shared across edges. Filter assignments by edge to see where each profile is used. Edits affect every edge that uses the profile."
+        actions={<><EdgeSelector value={edge ?? "all"} onChange={(value) => change(value === "all" ? undefined : value)} />{create}</>}
       />
       <ConfigRollout followKey={PROFILES_FOLLOW} title="The profile list's way to the edges" />
       <Panel>
@@ -132,22 +135,20 @@ export function ProfilesPage() {
           {(list) => (
             <CollectionTable
               label="Profiles"
-              columns={columns(known)}
+              columns={columns(usage.data, edge)}
               rows={list}
               rowKey={(p) => p.id ?? ""}
               rowLabel={(p) => p.name || p.id || ""}
               empty={
                 <Empty title="No profiles yet." action={create}>
-                  Without a profile no query is answered. Create one, then make it the default or assign it to a client.
+                  Create a profile and assign it to a network, client group or device tag.
                 </Empty>
               }
             />
           )}
         </QueryView>
       </Panel>
-      {(clients.error || devices.error || settings.error) && !known && (
-        <p className="text-small text-muted-foreground">Who gets each profile could not be read: the client list, the seen devices or the settings did not load.</p>
-      )}
+      {usage.error && <p role="alert">Profile assignments could not be verified.</p>}
     </div>
   );
 }

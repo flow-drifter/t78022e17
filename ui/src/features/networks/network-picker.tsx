@@ -227,7 +227,7 @@ export function NetworkPicker({
       {macs.length > 0 && (
         <p className="text-small text-attention-foreground">
           {macs.map((n) => n.name).join(", ")} {macs.length === 1 ? "holds" : "hold"} MAC addresses, which don&apos;t apply here: only {macs.length === 1 ? "its" : "their"} address ranges do.{" "}
-          <Link to="/networks" className="underline underline-offset-2">
+          <Link to="/network-lists" className="underline underline-offset-2">
             Networks
           </Link>
         </p>

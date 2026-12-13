@@ -1,3 +1,4 @@
+import { ProfileAssignments } from "@/features/unifi/usage";
 import { QueryPreview } from "@/features/preview/query-preview";
 // One profile (DESIGN §3 object page): Overview, Protection, Settings and History. Protection and
 // Settings edit one draft, held above the tabs, so a tab switch keeps it; while it holds unsaved
@@ -227,6 +228,7 @@ export function ProfilePage() {
           </Button>
         }
       />
+      {p && <ProfileAssignments profile={profileId} />}
       {/* The profile and where its settings come from are read together: a refresh that fails says so once, and Retry reads both. */}
       <QueryView query={{ data: profile.data, isPending: profile.isPending, error: profile.error ?? (profile.data === undefined ? null : resolved.error), refetch: () => Promise.all([profile.refetch(), resolved.refetch()]) }} what="The profile" rows={8}>
         {(saved) => (

@@ -10,7 +10,7 @@ import { T, entityStore, page, type EntityStore, type Rec } from "@/test/helpers
 import { mockApi, mutations } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
-import type { EdgeView, NetworkDef, ProfileDef, Settings } from "@/api/types";
+import type { NetworkDef, ProfileDef } from "@/api/types";
 import { clientSummary, entrySummary, expandSources, isEveryone, networkUsers, networksWithMacs, normalizeEntry, orderNetworks } from "./model";
 
 afterEach(() => clearFollows());
@@ -76,23 +76,17 @@ describe("networks (unit)", () => {
     expect(networksWithMacs([{ network: "iot" }, { network: "home-lan" }], nets).map((n) => n.id)).toEqual(["iot"]);
   });
 
-  it("names what uses a network: profiles, edges' firewalls and Settings' allow lists", () => {
+  it("names the standalone profile that uses a network list", () => {
     const profiles = [{ id: "kids", name: "Kids", admitted_sources: [{ network: "iot" }] }] as ProfileDef[];
-    const edges = [{ id: "e1", name: "Home gateway", firewall: { interfaces: [], always_reachable: [], exempt_sources: [{ network: "iot" }], ack_wait_ms: 20 } }] as unknown as EdgeView[];
-    const settings = { metrics: { allow_networks: [{ network: "iot" }] } } as Settings;
-    expect(networkUsers("iot", profiles, edges, settings).map((u) => [u.kind, u.label, u.effect])).toEqual([
-      ["Profile", "Kids", "admits it"],
-      ["Edge", "Home gateway", "its firewall does not check its devices"],
-      ["Setting", "Who may read the metrics export", "allows it"],
-    ]);
-    expect(networkUsers("home-lan", profiles, edges, settings)).toEqual([]);
+    expect(networkUsers("iot", profiles).map((u) => [u.kind, u.label, u.effect])).toEqual([["Profile", "Kids", "admits it"]]);
+    expect(networkUsers("home-lan", profiles)).toEqual([]);
   });
 });
 
 describe("the Networks page", () => {
   it("lists every network with its entries in brief and what uses it, the built-in ones marked", async () => {
     core();
-    renderApp("/networks");
+    renderApp("/network-lists");
     const table = await screen.findByRole("table", { name: "Networks" }, T);
     const row = (name: string) => within(table).getByRole("link", { name }).closest("tr") as HTMLElement;
     expect(within(row("Everyone")).getByText("Built in")).toBeInTheDocument();
@@ -103,8 +97,7 @@ describe("the Networks page", () => {
     // Home LAN is admitted by Kids; the default profile admits Everyone.
     await waitFor(() => expect(within(row("Home LAN")).getByRole("link", { name: /Kids/ })).toHaveAttribute("href", "/profiles/kids"), T);
     expect(within(row("Everyone")).getByRole("link", { name: /Default/ })).toHaveAttribute("href", "/profiles/default");
-    // The web port's lists name Everyone by default.
-    expect(within(row("Everyone")).getByRole("link", { name: /who may open this page/ })).toBeInTheDocument();
+    expect(within(row("Everyone")).queryByRole("link", { name: /who may open this page/ })).not.toBeInTheDocument();
     expect(within(row("IoT devices")).getByText("Not used")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "New network" })).toHaveAttribute("href", "/new/network");
   });
@@ -238,13 +231,10 @@ describe("the network picker", () => {
     expect(within(within(field).getByRole("list", { name: "Chosen" })).getByText("Guest Wi-Fi")).toBeInTheDocument();
   });
 
-  it("an empty metrics allow list reads that the export is off", async () => {
+  it("keeps the metrics listener off by default and removes web address selectors", async () => {
     core();
     renderApp("/settings?tab=web");
-    const other = await screen.findByRole("button", { name: /^Other services/, expanded: false }, T);
-    await userEvent.setup().click(other);
-    const field = (label: string) => screen.getByRole("button", { name: `Add to ${label}` }).closest("[data-slot=field]") as HTMLElement;
-    expect(within(field("Who may read the metrics export")).getByText("Nobody: the export is off")).toBeInTheDocument();
-    expect(within(field("Who may open this page")).getByText("Everyone")).toBeInTheDocument();
+    expect(await screen.findByRole("switch", { name: "Enable metrics export" }, T)).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: /Add to Who may/ })).not.toBeInTheDocument();
   });
 });
