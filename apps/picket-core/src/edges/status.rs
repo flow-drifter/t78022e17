@@ -2462,6 +2462,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 24);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 25);
     }
 }
