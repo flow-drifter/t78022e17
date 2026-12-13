@@ -105,13 +105,15 @@ async fn a_replacement_can_fetch_policy_before_its_first_hello() {
     h["edge_version"] = json!("0.0.0");
     let (_ws, _) = old.session(h).await;
     let publisher = &c.state.edges.publisher;
-    publisher.render(&c.state, None).await.unwrap();
+    common::settled(&c).await;
     assert_eq!(old.manifest(None).await.2["config"], Value::Null);
 
     let new = FakeEdge::new(&c, "edge-a");
     replace_key(&c, &old.id, &new.fingerprint).await;
     // The previous withdrawal may still be cached while the key change is queued.
-    let (status, _, policy) = new.manifest(None).await;
+    let (first, other) = tokio::join!(new.manifest(None), new.manifest(None));
+    assert_eq!(first, other);
+    let (status, _, policy) = first;
     assert_eq!(status, 200);
     assert!(policy["config"].is_string(), "{policy}");
     assert!(policy["release"].is_null());
@@ -157,6 +159,8 @@ async fn a_replacement_cannot_inherit_an_install_waiting_for_the_writer() {
     let (c, _dir, _) = super::super::release::core_with_releases(&[picket_api::VERSION]).await;
     let old = FakeEdge::registered(&c, "edge-a").await;
     let (_ws, _) = old.session(hello("original")).await;
+    // Drain the hello's publication before counting submissions to the writer.
+    common::settled(&c).await;
     let key = FakeEdge::new(&c, "edge-a").fingerprint;
     let id = old.id.clone();
     // Queue the key change first. The install can still read the old key
@@ -177,7 +181,11 @@ async fn a_replacement_cannot_inherit_an_install_waiting_for_the_writer() {
     };
     let (changed, result, (), ()) = tokio::join!(biased; change, install, release, held);
     assert_eq!(changed.unwrap(), 1);
-    assert!(matches!(result, Err(picket_core::error::CoreError::Conflict(_))));
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, picket_core::error::CoreError::Conflict(message) if message.contains("edge key changed")),
+        "{err}"
+    );
     let request: Option<String> = q1(
         &c,
         "SELECT request_id FROM edge_requests WHERE edge_id = ?1 AND kind = 'install_now'",

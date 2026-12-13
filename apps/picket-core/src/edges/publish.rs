@@ -776,6 +776,10 @@ impl Publisher {
     /// failures loading shared inputs or committing the publication still fail the whole pass.
     pub async fn render(&self, state: &SharedState, only: Option<BTreeSet<String>>) -> CoreResult<()> {
         let _serial = self.render_lock.lock().await;
+        self.render_locked(state, only).await
+    }
+
+    async fn render_locked(&self, state: &SharedState, only: Option<BTreeSet<String>>) -> CoreResult<()> {
         let (model, revision) = state.config.model_at_revision().await?;
         let shared = SharedInputs::load(state, &model).await?;
         let mut failed = None;
@@ -1129,8 +1133,13 @@ impl Publisher {
         let (policy, decision) = match self.served_for(edge, fingerprint) {
             Some(pair) => pair,
             None => {
-                self.render(state, Some(BTreeSet::from([edge.to_string()])))
-                    .await?;
+                // A concurrent fetch or the publisher may have refreshed the
+                // registration while this request waited for the render lock.
+                let _serial = self.render_lock.lock().await;
+                if self.served_for(edge, fingerprint).is_none() {
+                    self.render_locked(state, Some(BTreeSet::from([edge.to_string()])))
+                        .await?;
+                }
                 self.served_for(edge, fingerprint)
                     .ok_or_else(|| CoreError::Forbidden("edge registration changed".into()))?
             }
