@@ -14,6 +14,7 @@ import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS, PROFILE_REASON } from "@/lib/
 import { escapeControl } from "@/lib/text";
 import { ProfileSummary } from "@/features/devices/device-page";
 import { CopyValue } from "./copy";
+import { useProfileUsage } from "@/features/unifi/usage";
 import { useReach } from "./data";
 import { useEndpointDevices } from "./data";
 import { endpointLine } from "./impact";
@@ -33,7 +34,8 @@ function Attention({ profile }: { profile: ProfileDef }) {
   const v = valuesOf(profile);
   const mine = (issues.data ?? []).filter((i) => i.entity === "profile" && i.id === id);
   const blocksNothing = v.block.length === 0 && v.lookup_providers.every((a) => a.timing !== "before_answer");
-  const unused = reach !== null && !reach.isDefault && reach.entries.length === 0;
+  const usage = useProfileUsage();
+  const unused = usage.isSuccess && !usage.data.some((row) => row.profile === id && row.bindings.length) && reach !== null && !reach.isDefault && reach.entries.length === 0;
   return (
     <>
       {mine.map((i) => {
@@ -65,12 +67,12 @@ function Attention({ profile }: { profile: ProfileDef }) {
         <AttentionCallout
           item={{
             tone: "info",
-            title: "No device gets this profile by the client list or the default",
-            effect: "No client entry assigns it and it is not the default profile. Unless a device uses its DoH URL or DoT name, it affects no one.",
+            title: "No assignments use this profile",
+            effect: "Assign the profile to a network, client group or device tag before clients can use it.",
             action: {
-              label: "Assign it to a new client",
+              label: "Assign it in Networks",
               link: (c, cls) => (
-                <Link to="/new/client" search={{ profile: id }} className={cls}>
+                <Link to="/networks" className={cls}>
                   {c}
                 </Link>
               ),
@@ -93,7 +95,7 @@ function WhoGetsIt({ profile }: { profile: ProfileDef }) {
   return (
     <Panel
       title="Who gets this profile"
-      description="A device gets a profile in one of three ways. An endpoint that names the profile comes first, then the first client entry that names the device, then the default profile."
+      description="UniFi assignments determine access on connected sites. The client list and default shown here apply only to standalone edges."
       actions={
         <Button asChild variant="outline" size="sm">
           <Link to="/new/client" search={{ profile: id }}>
@@ -174,7 +176,7 @@ function WhoGetsIt({ profile }: { profile: ProfileDef }) {
                     </li>
                   ))}
                 </ul>
-                <p className="text-small text-muted-foreground">A device set up with one of these gets this profile whatever the client list says. {endpointLine(endpoint)}</p>
+                <p className="text-small text-muted-foreground">The edge checks whether the device may use this named profile. {endpointLine(endpoint)}</p>
               </div>
             ),
           ],

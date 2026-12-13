@@ -1,3 +1,4 @@
+import { inventoryKey } from "./search";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { client, unwrap } from "@/api/http";
@@ -26,9 +27,9 @@ export function ProfileAssignments({ profile }: { profile: string }) {
             description="Editing this shared profile affects every assignment below. Change an assignment in Networks to limit its scope.">
             <ul className="space-y-1">
               {bindings.map((b) => (
-                <li key={JSON.stringify([b.edge, b.site, b.kind, b.object])}>
+                <li key={inventoryKey(b.edge, b.site, b.kind, b.object)}>
                   <EdgeName edge={b.edge} /> · <SafeText>{b.site}</SafeText> · <SafeText>{b.kind.replaceAll("_", " ")}</SafeText>{" "}
-                  <Link className="underline underline-offset-2" to="/networks" search={{ edge: b.edge, record: JSON.stringify([b.edge, b.site, b.kind, b.object]) }}>
+                  <Link className="underline underline-offset-2" to="/networks" search={{ edge: b.edge, record: inventoryKey(b.edge, b.site, b.kind, b.object) }}>
                     <SafeText>{b.name || b.object}</SafeText>
                   </Link>
                 </li>

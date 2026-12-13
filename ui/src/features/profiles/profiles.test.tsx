@@ -39,6 +39,28 @@ describe("the profiles collection", () => {
   });
 });
 
+describe("shared assignments", () => {
+  it("lists every edge affected by an edit and links the binding by site and stable object ID", async () => {
+    core(undefined, [{ path: "/unifi/profile-usage", body: [
+      { profile: "kids", bindings: [
+        { edge: "east", site: "campus", kind: "network", object: "room-a", name: "Classes" },
+        { edge: "west", site: "annex", kind: "network", object: "room-b", name: "Classes" },
+      ] },
+    ] }]);
+    renderApp("/profiles/kids");
+    const summary = (await screen.findByRole("heading", { name: "Used on 2 edges" }, T)).closest("section")!;
+    const links = within(summary).getAllByRole("link", { name: "Classes" });
+    expect(links.map((link) => {
+      const url = new URL(link.getAttribute("href")!, location.href);
+      return [url.pathname, url.searchParams.get("edge"), url.searchParams.get("record")];
+    })).toEqual([
+      ["/networks", "east", "east/campus/network/room-a"],
+      ["/networks", "west", "west/annex/network/room-b"],
+    ]);
+    expect(screen.queryByText("No assignments use this profile")).toBeNull();
+  });
+});
+
 describe("creating a profile", () => {
   it("derives the id from the name until the id is typed, creates it and opens it", async () => {
     const user = userEvent.setup();
@@ -59,7 +81,7 @@ describe("creating a profile", () => {
     await user.type(id, "tablets");
     await user.type(name, "!");
     expect(id).toHaveValue("tablets");
-    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("It reaches no device until a client entry assigns it");
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("Assign the new profile in Networks");
     await user.click(screen.getByRole("button", { name: "Create profile" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/profiles/tablets"), T);
     const post = mutations(calls).find((c) => c.path === "/profiles")!;
@@ -238,7 +260,7 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(tab(/^Overview/)).toHaveAttribute("aria-selected", "true");
     const entries = await screen.findByRole("list", { name: "Client entries that assign this profile" }, T);
     expect(within(entries).getByRole("link", { name: "tablet" })).toHaveAttribute("href", "/clients/tablet");
-    // The addresses that select the profile, whatever the client list says.
+    // Addresses clients can use to request the named profile.
     const addresses = await screen.findByRole("list", { name: "Addresses that select this profile" }, T);
     expect(addresses).toHaveTextContent("https://dns.home.arpa/dns-query/kids");
     expect(within(addresses).getByRole("button", { name: "Copy the DoH URL of DoH LAN" })).toBeInTheDocument();
@@ -255,8 +277,8 @@ describe("a profile's page: one draft across its tabs", () => {
     core([DEFAULT, VALIDATOR, { ...KIDS, id: "spare", name: "Spare", block: [], trial_bundles: [] }]);
     renderApp("/profiles/spare");
     expect(await screen.findByText("This profile blocks nothing", undefined, T)).toBeInTheDocument();
-    expect(await screen.findByText("No device gets this profile by the client list or the default", undefined, T)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Assign it to a new client" })).toHaveAttribute("href", "/new/client?profile=spare");
+    expect(await screen.findByText("No assignments use this profile", undefined, T)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Assign it in Networks" })).toHaveAttribute("href", "/networks");
     expect(screen.getAllByRole("link", { name: "Open Protection" })[0]).toHaveAttribute("href", "/profiles/spare?tab=protection");
   });
 
