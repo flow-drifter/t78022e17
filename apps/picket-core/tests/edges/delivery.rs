@@ -890,6 +890,84 @@ async fn update_survives_an_incompatible_cached_policy_and_a_sealing_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_policy_delivers_revocations_until_acknowledged() {
+    use picket_core::edges::{publish::HeldReason, requests};
+
+    let (c, _dir, _) = super::release::core_with_releases(&["0.0.1", picket_api::VERSION]).await;
+    require_http_lookup(&c).await;
+    let edge = FakeEdge::registered(&c, "held").await;
+    let id = edge.id.clone();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO edge_grants(edge_id, grant_id, record_id, client, target, subdomains,
+                requested_at, expires_at, state) VALUES (?1, 'g-123456789abc', 'record', '192.0.2.1',
+                'ads.example', 0, '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 'requested')",
+                [id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let publisher = &c.state.edges.publisher;
+    let (ws, _) = edge
+        .session(hello_with_key("ok", &KeyPair::generate().unwrap()))
+        .await;
+    common::settled(&c).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let (_, tag, mut expected) = edge.manifest(None).await;
+    assert!(expected["secrets"]["id"].is_string());
+    assert_eq!(expected["requests"]["granted_allows"][0]["id"], "g-123456789abc");
+    drop(ws);
+
+    let mut h = hello("unsealable");
+    h["have"]["secrets_key"] = json!({"id":envelope::key_id(&[0;32]),"public":"A".repeat(43)});
+    let (mut ws, _) = edge.session(h).await;
+    publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(
+        publisher.served(&edge.id).1.held.unwrap().reason,
+        HeldReason::CannotSeal
+    );
+    assert_eq!(edge.manifest(tag.as_deref()).await.0, 304);
+
+    // Only the revoke list changes. The edge still needs every original policy object.
+    let first = requests::revoke_allow(&c.state, &edge.id, "a-19").await.unwrap();
+    publisher.render(&c.state, None).await.unwrap();
+    let (status, revoked, body) = edge.manifest(tag.as_deref()).await;
+    assert_eq!(status, 200);
+    assert_ne!(revoked, tag);
+    expected["requests"]["revoked_allows"] = json!({"id":first,"allows":["a-19"]});
+    assert_eq!(body, expected);
+
+    // The offer changes too. Revoking the pending grant must remove it from the same response.
+    let both = requests::revoke_allow(&c.state, &edge.id, "g-123456789abc")
+        .await
+        .unwrap();
+    offer(&c, "0.0.1").await;
+    let (status, changed, body) = edge.manifest(revoked.as_deref()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["release"]["version"], "0.0.1");
+    expected["release"] = body["release"].clone();
+    expected["requests"]
+        .as_object_mut()
+        .unwrap()
+        .remove("granted_allows");
+    expected["requests"]["revoked_allows"] = json!({"id":both,"allows":["a-19","g-123456789abc"]});
+    assert_eq!(body, expected);
+
+    let mut hb = heartbeat("unsealable", Timestamp::now(), 3000, 0);
+    hb["applied"] = json!({"revoked_allows": both});
+    send(&mut ws, json!({"type":"heartbeat","data":hb})).await;
+    expected["requests"]["revoked_allows"] = Value::Null;
+    assert!(eventually(|| async { edge.manifest(changed.as_deref()).await.2 == expected }).await);
+    assert_eq!(
+        publisher.served(&edge.id).1.held.unwrap().reason,
+        HeldReason::CannotSeal
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn update_before_first_policy_while_verdict_directories_exceed_budget() {
     use picket_core::edges::publish::HeldReason;
 

@@ -164,16 +164,8 @@ impl Published {
     }
 
     /// A replacement edge may need to fetch the previous policy from scratch.
-    /// Keep its exact targets and sealed envelope when only the update changes.
-    fn with_update(
-        &self,
-        release: Option<ReleaseOffer>,
-        install: Option<InstallNow>,
-        decision: Decision,
-    ) -> Option<Candidate> {
-        let mut manifest = self.manifest.clone();
-        manifest.release = release;
-        manifest.requests.install_now = install;
+    /// Keep its exact targets and sealed envelope when updating the manifest.
+    fn with_manifest(&self, manifest: Manifest, decision: Decision) -> Option<Candidate> {
         let (manifest_bytes, manifest_id) = manifest_bytes(&manifest).ok()?;
         picket_api::edge_limits::check_object(&manifest_bytes).ok()?;
         Some(Candidate {
@@ -600,19 +592,33 @@ impl Publisher {
         let edge = &def.id;
         let (release, install, obsolete) = super::render::release_channel(def, es);
         retire.extend(obsolete.map(|r| (edge.clone(), r)));
-        let current = current.filter(|p| p.compatible(es.lookup_modules.as_deref()));
-        if current.is_none_or(|p| p.manifest.release != release || p.manifest.requests.install_now != install)
-        {
-            if let Some(p) = current
-                && let Some(c) = p.with_update(release.clone(), install.clone(), decision.clone())
-            {
-                return Some(c);
+        let revokes = es
+            .requests
+            .revoked_allows
+            .as_ref()
+            .filter(|r| !r.allows.is_empty());
+        let mut current = current.filter(|p| p.compatible(es.lookup_modules.as_deref()));
+        if let Some(p) = current {
+            let mut manifest = p.manifest.clone();
+            manifest.release.clone_from(&release);
+            manifest.requests.install_now.clone_from(&install);
+            manifest.requests.revoked_allows = revokes.cloned();
+            // The edge applies revocations before grants. Never reissue a withdrawn
+            // grant alongside its revoke, or introduce a new grant under old policy.
+            manifest
+                .requests
+                .granted_allows
+                .retain(|g| es.requests.granted_allows.contains(g));
+            if manifest != p.manifest {
+                if let Some(c) = p.with_manifest(manifest, decision.clone()) {
+                    return Some(c);
+                }
+                // The new requests no longer fit alongside the cached policy.
+                current = None;
             }
-            decision.update = Some(UpdateOnly::new(
-                release,
-                install.as_ref(),
-                es.requests.revoked_allows.as_ref(),
-            ));
+        }
+        if current.is_none() {
+            decision.update = Some(UpdateOnly::new(release, install.as_ref(), revokes));
         }
         if let Ok(mut cur) = self.current.lock() {
             let old = cur.decisions.get(edge).and_then(|d| d.update.as_ref());
