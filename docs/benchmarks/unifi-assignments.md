@@ -152,3 +152,39 @@ eight refusals on its first eight queries. A directly connected client
 with a known MAC using the same rule received eight successful replies.
 The range correctly chose a profile but also shared a rate limit between
 routed sources whose MACs the edge could not see.
+
+## Packet checks in isolated namespaces
+
+At `0afa57ca`, the debug helper ran with iptables-nft in a private network
+namespace. Two dual-stack networks shared a zone chain with separate
+source-scoped blocks. One destination had an earlier administrator
+exception. A second had a later administrator deny. A third was subject to
+the network block alone. After warming neighbour discovery, a client on
+each network sent one echo request per destination and family at each step.
+
+| Step | First network could reach | Second network could reach |
+| --- | --- | --- |
+| Enforce, empty sets | Exception | Exception |
+| Grant second and third destinations on both networks | Exception and third | Exception and third |
+| First network in Monitor | Exception | Exception and third |
+| First network Off, second in Monitor | Exception | Exception |
+| Enforce on both | Exception and third | Exception and third |
+| Disable helper rules locally | Exception | Exception |
+| Enable helper rules locally | Exception and third | Exception and third |
+
+All 84 outcomes matched. The grants came through the helper’s normal
+socket. This checks packet ordering for these particular blocks and
+modes. The separate opt-in Rust kernel test still expected empty
+per-network status at this revision.
+
+In a second namespace experiment, two running edges received assignments
+through Core from a simulated HTTPS controller. Rules installed directly
+in the namespace redirected port 53 to a running listener. All eight
+combinations of gateway or off-network destination, TCP or UDP and IPv4
+or IPv6 returned the expected DNS answer. Moving the target to the other
+edge’s port made the old target fail both coverage checks. All eight
+queries succeeded again at the new target. Removing the IPv6 rules left
+IPv4 coverage intact and all four IPv4 cases passed. Removing IPv4 left
+both families uncovered. There were zero controller requests during these
+20 queries. Provisioning through a real controller and automatic listener
+retirement were outside this experiment.
