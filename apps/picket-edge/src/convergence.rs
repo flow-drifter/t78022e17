@@ -133,6 +133,9 @@ pub struct Fetched {
     pub config: Option<Result<Arc<Desired>, String>>,
     /// The config's bytes as core served them (what `config/<id>.json` stores).
     pub canonical: Arc<Vec<u8>>,
+    /// The UniFi assignment it leases (#729; `None` when it names none or the reference
+    /// doesn't parse: an integrated edge then holds none).
+    pub assignment: Option<picket_api::unifi::AssignmentLease>,
 }
 
 /// Verifies `bytes` as the object `id` (when known) with `etag`, bounded and shape-checked.
@@ -224,6 +227,11 @@ impl Fetched {
         };
         let requests = requests_of(value);
         let targets = targets_of(value);
+        let assignment = value.get("assignment").and_then(|a| {
+            Option::<picket_api::unifi::AssignmentLease>::deserialize(a)
+                .ok()
+                .flatten()
+        });
         Ok(Self {
             id,
             requests: Arc::new(requests),
@@ -232,6 +240,7 @@ impl Fetched {
             targets,
             config: None,
             canonical: Arc::new(Vec::new()),
+            assignment,
         })
     }
 
@@ -371,6 +380,8 @@ pub struct Requests {
     /// The lookup providers the config runs, once it is at hand (`applied.flush_lookups` keeps
     /// their ids).
     pub lookup_providers: Vec<String>,
+    /// The designated edge's controller writes and refresh request (#729).
+    pub controller: crate::controller::ControllerRequests,
 }
 
 pub fn requests_of(v: &serde_json::Value) -> Requests {
@@ -427,12 +438,31 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
             o.install_now = install_now.filter(|i| i.version == o.version && i.blake3 == o.blake3);
             o
         });
+    // Controller writes one by one, like grants: a malformed one costs only itself.
+    let controller = crate::controller::ControllerRequests {
+        writes: r
+            .and_then(|f| f.get("controller_writes"))
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .take(picket_api::unifi::MAX_CONTROLLER_WRITES)
+                    .filter_map(|w| picket_api::unifi::ControllerWrite::deserialize(w).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        refresh: r
+            .and_then(|f| f.get("controller_refresh"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| picket_api::unifi::is_object_id(id))
+            .map(str::to_owned),
+    };
     Requests {
         flush: Flush { dns, lookups },
         revoked_allows,
         granted_allows,
         release,
         lookup_providers: Vec::new(),
+        controller,
     }
 }
 
@@ -927,6 +957,7 @@ impl Convergence {
         }
         let Some(f) = self.latest.clone() else { return };
         self.apply_secrets(&f).await;
+        self.apply_unifi(&f).await;
         if self.retry_at.is_none_or(|t| Instant::now() >= t) {
             // Targets the edge didn't live through are held back before their config is even
             // fetched or parsed (#56).
@@ -1272,6 +1303,28 @@ impl Convergence {
         Ok(())
     }
 
+    /// The UniFi side of a policy manifest (#729), apart from activation: the controller
+    /// requests go to the controller worker, and an integrated edge brings its assignment to the
+    /// one the manifest leases. The site is the config's at hand, else the one running.
+    async fn apply_unifi(&self, f: &Fetched) {
+        self.edge.controller.set_requests(f.requests.controller.clone());
+        let site = match &f.config {
+            Some(Ok(c)) => c.policy.unifi.site.clone(),
+            _ => self
+                .edge
+                .active()
+                .config
+                .as_ref()
+                .and_then(|c| c.policy.unifi.site.clone()),
+        };
+        if let Err(e) =
+            crate::assignment::converge(&self.edge, &self.client, f.assignment.as_ref(), site.as_deref())
+                .await
+        {
+            tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
+        }
+    }
+
     fn current_requests(&self) -> Option<Arc<Requests>> {
         let Some(f) = &self.latest else {
             return self.held_revocations.clone();
@@ -1346,8 +1399,13 @@ impl Convergence {
         if applied != state.applied {
             edge.state
                 .update_async(move |s| {
-                    // A transfer or result import can finish during a flush or grant.
+                    // A transfer or result import can finish during a flush or grant, and the
+                    // controller worker records its own results (#729).
                     applied.install_now.clone_from(&s.applied.install_now);
+                    applied.controller_writes.clone_from(&s.applied.controller_writes);
+                    applied
+                        .controller_refresh
+                        .clone_from(&s.applied.controller_refresh);
                     s.set_applied(applied);
                 })
                 .await?;

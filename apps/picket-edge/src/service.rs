@@ -90,6 +90,8 @@ pub struct Tuning {
     pub storage: crate::storage::StorageTuning,
     /// The check for UniFi features that fight Picket (edge-unifi.md §7).
     pub unifi: crate::unifi::UnifiTuning,
+    /// The designated edge's controller worker's pacing (#729).
+    pub controller: crate::controller::Timing,
     /// Send this process's diagnostics to the SSD while it passes ([`crate::diag_log`]): the
     /// service sets it; tests leave it off, the destination being process-wide.
     pub diag_on_ssd: bool,
@@ -118,6 +120,7 @@ impl Default for Tuning {
             firewall: Default::default(),
             storage: Default::default(),
             unifi: Default::default(),
+            controller: Default::default(),
             diag_on_ssd: false,
         }
     }
@@ -351,6 +354,8 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let log_control = Arc::new(LogControl::default());
 
     let core_ready = local.core_url.is_some() && local.core_key.is_some();
+    // The UniFi assignment the last run stored applies from the start, under its own lease.
+    let assignment = crate::assignment::Assignments::load(&layout, &state.get());
     let local_core_url = local.core_url.as_ref().map(|u| u.text.clone());
     let edge = Arc::new(Edge {
         boot,
@@ -375,6 +380,8 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         bundles,
         fw,
         bypass,
+        controller: crate::controller::Controller::new(),
+        assignment,
         admin: admin_reg,
         hooks,
         dns,
@@ -560,6 +567,22 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             let t = tuning.unifi.clone();
             sup.spawn("unifi-check", Kind::Background, move || {
                 crate::unifi::run(Arc::clone(&c), t.clone())
+            });
+        }
+        // The UniFi assignment's lease, and the designated edge's controller worker (#729).
+        let e = Arc::clone(&edge);
+        sup.spawn("unifi-assignment", Kind::Background, move || {
+            crate::assignment::run(Arc::clone(&e))
+        });
+        let e = Arc::clone(&edge);
+        let t = tuning.controller;
+        sup.spawn("unifi-controller", Kind::Background, move || {
+            crate::controller::run(Arc::clone(&e), t)
+        });
+        if let Some(w) = edge.local.unifi_webhook.clone() {
+            let c = Arc::clone(&edge.controller);
+            sup.spawn("unifi-webhook", Kind::Background, move || {
+                crate::controller::webhook::run(Arc::clone(&c), w.clone())
             });
         }
         let e = Arc::clone(&edge);

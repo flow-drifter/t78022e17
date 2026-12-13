@@ -1,0 +1,926 @@
+//! The designated edge's UniFi controller worker and an integrated edge's assignment (#729),
+//! against an in-process controller fixture that answers as UniFi Network does: the legacy
+//! `{"meta", "data"}` lists, the v2 client groups with `CLIENTS` members, clients' alias and
+//! `network_members_group_ids`, offline known clients. Nothing here reaches a real controller.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+use picket_api::unifi::{ControllerConfig, ControllerWrite, GroupKind, Role, WriteOp, WriteState};
+use picket_edge::controller::client::{ControllerClient, code};
+use picket_edge::controller::{read, write};
+use picket_edge::service::{self, Options, Running, Tuning};
+
+use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
+
+const T: Duration = Duration::from_secs(10);
+const KEY: &str = "fixture-api-key";
+
+// ---------------------------------------------------------------------------------------------
+// The controller fixture
+
+/// A site's lists, as the controller holds them.
+#[derive(Clone, Default)]
+struct Site {
+    id: String,
+    name: String,
+    role: String,
+    networks: Vec<Value>,
+    sta: Vec<Value>,
+    users: Vec<Value>,
+    devices: Vec<Value>,
+    groups: Vec<Value>,
+    /// `None`: no `rest/tag` (404).
+    tags: Option<Vec<Value>>,
+}
+
+#[derive(Default)]
+struct State {
+    sites: Vec<Site>,
+    /// Path suffix → status answered instead.
+    fail: BTreeMap<String, u16>,
+    /// Every request: method and path.
+    requests: Vec<(Method, String)>,
+    /// Requests without the right API key.
+    unauthorised: usize,
+    next_id: u32,
+}
+
+struct Fixture {
+    addr: SocketAddr,
+    /// The CA that signed its certificate (PEM), and the leaf's SHA-256 (hex).
+    ca_pem: String,
+    leaf_sha256: String,
+    state: Arc<Mutex<State>>,
+    inflight: Arc<AtomicUsize>,
+    max_inflight: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn legacy(data: &[Value]) -> Value {
+    json!({"meta": {"rc": "ok"}, "data": data})
+}
+
+fn reply(status: u16, v: &Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(v).unwrap())))
+        .unwrap()
+}
+
+impl Fixture {
+    async fn start(sites: Vec<Site>, delay: Duration) -> Self {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let mut leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        leaf.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
+        let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_der = leaf_cert.der().to_vec();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .unwrap();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(State {
+            sites,
+            ..Default::default()
+        }));
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let max_inflight = Arc::new(AtomicUsize::new(0));
+        let (st, inf, max) = (
+            Arc::clone(&state),
+            Arc::clone(&inflight),
+            Arc::clone(&max_inflight),
+        );
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let (st, inf, max) = (Arc::clone(&st), Arc::clone(&inf), Arc::clone(&max));
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc = service_fn(move |req| {
+                        let (st, inf, max) = (Arc::clone(&st), Arc::clone(&inf), Arc::clone(&max));
+                        async move {
+                            let n = inf.fetch_add(1, SeqCst) + 1;
+                            max.fetch_max(n, SeqCst);
+                            tokio::time::sleep(delay).await;
+                            let r = handle(req, &st).await;
+                            inf.fetch_sub(1, SeqCst);
+                            Ok::<_, std::convert::Infallible>(r)
+                        }
+                    });
+                    #[expect(clippy::let_underscore_must_use, reason = "the client may hang up")]
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+        Self {
+            addr,
+            ca_pem: ca_cert.pem(),
+            leaf_sha256: hex(&picket_edge::controller::client::sha256(&leaf_der)),
+            state,
+            inflight,
+            max_inflight,
+            task,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("https://{}", self.addr)
+    }
+
+    fn config(&self, sites: &[&str], writes: bool) -> ControllerConfig {
+        ControllerConfig {
+            url: self.url(),
+            api_key: "${secret:unifi_key}".into(),
+            pin_sha256: Some(self.leaf_sha256.clone()),
+            writes,
+            refresh_s: 300,
+            sites: sites.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        f(&mut self.state.lock().unwrap())
+    }
+
+    fn writes_seen(&self) -> Vec<(Method, String)> {
+        self.with(|s| {
+            s.requests
+                .iter()
+                .filter(|(m, _)| *m != Method::GET)
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn reads_of(&self, suffix: &str) -> usize {
+        self.with(|s| {
+            s.requests
+                .iter()
+                .filter(|(m, p)| *m == Method::GET && p.ends_with(suffix))
+                .count()
+        })
+    }
+}
+
+async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let authorised = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) == Some(KEY);
+    let body: Value = req
+        .into_body()
+        .collect()
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
+        .unwrap_or(Value::Null);
+    let mut s = st.lock().unwrap();
+    s.requests.push((method.clone(), path.clone()));
+    if !authorised {
+        s.unauthorised += 1;
+        return reply(401, &json!({}));
+    }
+    if let Some((_, code)) = s.fail.iter().find(|(k, _)| path.ends_with(k.as_str())) {
+        return reply(*code, &json!({}));
+    }
+    if path == "/proxy/network/api/self/sites" {
+        let data: Vec<Value> = s
+            .sites
+            .iter()
+            .map(|x| json!({"_id": x.id, "name": x.name, "desc": format!("Site {}", x.name), "role": x.role}))
+            .collect();
+        return reply(200, &legacy(&data));
+    }
+    let next_id = {
+        s.next_id += 1;
+        format!("new{}", s.next_id)
+    };
+    let legacy_prefix = "/proxy/network/api/s/";
+    let v2_prefix = "/proxy/network/v2/api/site/";
+    let (site_name, rest, v2) = if let Some(r) = path.strip_prefix(legacy_prefix) {
+        let (n, r) = r.split_once('/').unwrap_or((r, ""));
+        (n.to_owned(), r.to_owned(), false)
+    } else if let Some(r) = path.strip_prefix(v2_prefix) {
+        let (n, r) = r.split_once('/').unwrap_or((r, ""));
+        (n.to_owned(), r.to_owned(), true)
+    } else {
+        return reply(404, &json!({}));
+    };
+    let Some(site) = s.sites.iter_mut().find(|x| x.name == site_name) else {
+        return reply(
+            400,
+            &json!({"meta": {"rc": "error", "msg": "api.err.NoSiteContext"}}),
+        );
+    };
+    match (method.clone(), v2, rest.as_str()) {
+        (Method::GET, false, "stat/sysinfo") => reply(200, &legacy(&[json!({"version": "11.1.61"})])),
+        (Method::GET, false, "rest/networkconf") => reply(200, &legacy(&site.networks)),
+        (Method::GET, false, "stat/sta") => reply(200, &legacy(&site.sta)),
+        (Method::GET, false, "rest/user") => reply(200, &legacy(&site.users)),
+        (Method::GET, false, "stat/device") => reply(200, &legacy(&site.devices)),
+        (Method::GET, false, "rest/tag") => match &site.tags {
+            Some(t) => reply(200, &legacy(t)),
+            None => reply(404, &json!({})),
+        },
+        (Method::POST, false, "rest/tag") => match &mut site.tags {
+            Some(t) => {
+                let mut o = body.clone();
+                o["_id"] = next_id.into();
+                t.push(o.clone());
+                reply(200, &legacy(&[o]))
+            }
+            None => reply(404, &json!({})),
+        },
+        (Method::PUT, false, r) if r.starts_with("rest/tag/") => {
+            let id = r.trim_start_matches("rest/tag/");
+            match site.tags.iter_mut().flatten().find(|t| t["_id"] == id) {
+                Some(t) => {
+                    *t = body.clone();
+                    reply(200, &legacy(&[body]))
+                }
+                None => reply(404, &json!({})),
+            }
+        }
+        (Method::PUT, false, r) if r.starts_with("rest/user/") => {
+            let id = r.trim_start_matches("rest/user/");
+            match site.users.iter_mut().find(|u| u["_id"] == id) {
+                Some(u) => {
+                    u["name"] = body["name"].clone();
+                    let mac = u["mac"].clone();
+                    for c in site.sta.iter_mut().filter(|c| c["mac"] == mac) {
+                        c["name"] = body["name"].clone();
+                    }
+                    reply(200, &legacy(std::slice::from_ref(u)))
+                }
+                None => reply(404, &json!({})),
+            }
+        }
+        (Method::GET, true, "network-members-groups") => reply(200, &Value::Array(site.groups.clone())),
+        (Method::POST, true, "network-members-group") => {
+            let mut o = body.clone();
+            o["id"] = next_id.into();
+            site.groups.push(o.clone());
+            reply(200, &o)
+        }
+        (Method::PUT, true, r) if r.starts_with("network-members-group/") => {
+            let id = r.trim_start_matches("network-members-group/");
+            match site.groups.iter_mut().find(|g| g["id"] == id) {
+                Some(g) => {
+                    *g = body.clone();
+                    reply(200, &body)
+                }
+                None => reply(404, &json!({})),
+            }
+        }
+        _ => reply(404, &json!({})),
+    }
+}
+
+/// A synthetic site in the Network 11.1.61 format with two networks, an active client in two groups with an
+/// alias, an offline known client in one, a gateway and a switch.
+fn site(id: &str, name: &str, role: &str) -> Site {
+    Site {
+        id: id.into(),
+        name: name.into(),
+        role: role.into(),
+        networks: vec![
+            json!({"_id": format!("{id}n1"), "name": "Default", "purpose": "corporate", "ip_subnet": "192.168.1.1/24", "enabled": true}),
+            json!({"_id": format!("{id}n2"), "name": "Kids", "purpose": "corporate", "vlan": "20", "vlan_enabled": true, "ip_subnet": "192.168.20.1/24"}),
+        ],
+        sta: vec![json!({
+            "mac": "AA:BB:CC:00:00:01", "ip": "192.168.20.10", "network_id": format!("{id}n2"),
+            "is_wired": false, "ap_mac": "f0:00:00:00:00:02", "essid": "home", "last_seen": 1_800_000_000,
+            "name": "Tablet", "hostname": "tablet", "network_members_group_ids": ["g1", "g2"]
+        })],
+        users: vec![
+            json!({"_id": "u1", "mac": "aa:bb:cc:00:00:01", "name": "Tablet", "network_members_group_ids": ["g1", "g2"]}),
+            json!({"_id": "u2", "mac": "aa:bb:cc:00:00:02", "name": "Laptop", "last_seen": 1_700_000_000, "network_members_group_ids": ["g1"]}),
+        ],
+        devices: vec![
+            json!({"mac": "f0:00:00:00:00:01", "name": "Gateway", "model": "TEST-GW", "type": "udm", "adopted": true, "state": 1, "ip": "192.168.1.1"}),
+            json!({"mac": "f0:00:00:00:00:02", "name": "AP", "model": "U7", "type": "uap", "adopted": true, "state": 1,
+                   "uplink": {"uplink_mac": "f0:00:00:00:00:01", "uplink_remote_port": 4}}),
+        ],
+        groups: vec![
+            json!({"id": "g1", "name": "Picket:Profile:kids", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"]}),
+            json!({"id": "g2", "name": "Streaming", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:01"]}),
+        ],
+        tags: None,
+    }
+}
+
+fn client(cfg: &ControllerConfig) -> ControllerClient {
+    ControllerClient::new(cfg, KEY).unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reads
+
+/// Every site's lists in one inventory, one request at a time across the sites; membership,
+/// aliases, offline clients and adoption as the controller reports them.
+#[tokio::test]
+async fn reads_every_site_one_request_at_a_time() {
+    let f = Fixture::start(
+        vec![site("s1", "default", "admin"), site("s2", "branch", "admin")],
+        Duration::from_millis(15),
+    )
+    .await;
+    let cfg = f.config(&["s1", "s2"], true);
+    let inv = read::read(&client(&cfg), &cfg, "r1".into()).await;
+    assert!(inv.complete, "{:?}", inv.error);
+    assert_eq!(f.max_inflight.load(SeqCst), 1, "never two requests at once");
+    assert_eq!(f.inflight.load(SeqCst), 0);
+    assert_eq!(inv.version.as_deref(), Some("11.1.61"));
+    assert_eq!(
+        inv.sites.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["s1", "s2"]
+    );
+    let caps = &inv.capabilities;
+    assert!(caps.groups && !caps.tags && caps.adoption && !caps.port_history && !caps.nat);
+    assert_eq!(caps.role, Role::Admin);
+    assert!(caps.writes);
+    let s = &inv.sites[0];
+    assert_eq!(s.networks[1].vlan, Some(20));
+    assert_eq!(s.networks[1].subnets, ["192.168.20.1/24"]);
+    let tablet = s.clients.iter().find(|c| c.mac == "aa:bb:cc:00:00:01").unwrap();
+    assert!(tablet.active);
+    assert_eq!(tablet.name.as_deref(), Some("Tablet"));
+    assert_eq!(tablet.groups, ["g1", "g2"], "multiple groups");
+    assert_eq!(tablet.uplink.essid.as_deref(), Some("home"));
+    let laptop = s.clients.iter().find(|c| c.mac == "aa:bb:cc:00:00:02").unwrap();
+    assert!(!laptop.active, "an offline client stays");
+    assert_eq!(laptop.groups, ["g1"]);
+    assert!(
+        s.devices
+            .iter()
+            .any(|d| d.is_gateway && d.mac == "f0:00:00:00:00:01")
+    );
+    assert_eq!(f.with(|s| s.unauthorised), 0);
+    // A rename keeps the client and its memberships (ids are stable).
+    f.with(|st| st.sites[0].users[1]["name"] = "Work laptop".into());
+    let inv = read::read(&client(&cfg), &cfg, "r2".into()).await;
+    let laptop = inv.sites[0]
+        .clients
+        .iter()
+        .find(|c| c.mac == "aa:bb:cc:00:00:02")
+        .unwrap();
+    assert_eq!(
+        (laptop.name.as_deref(), laptop.groups.as_slice()),
+        (Some("Work laptop"), &["g1".to_owned()][..])
+    );
+}
+
+/// A list that fails part-way leaves the read incomplete with the reason; a role short of admin
+/// leaves writes off; an unknown site is `not_found`.
+#[tokio::test]
+async fn partial_reads_are_never_complete() {
+    let f = Fixture::start(
+        vec![site("s1", "default", "admin"), site("s2", "branch", "readonly")],
+        Duration::ZERO,
+    )
+    .await;
+    let cfg = f.config(&["s1", "s2"], true);
+    f.with(|s| s.fail.insert("/branch/stat/device".into(), 500));
+    let inv = read::read(&client(&cfg), &cfg, "r1".into()).await;
+    assert!(!inv.complete);
+    assert_eq!(inv.error.as_ref().unwrap().code, "http_500");
+    assert_eq!(inv.sites.len(), 1, "what it had read, never sent as complete");
+    f.with(|s| s.fail.clear());
+    let inv = read::read(&client(&cfg), &cfg, "r2".into()).await;
+    assert!(inv.complete);
+    assert_eq!(inv.capabilities.role, Role::ReadOnly);
+    assert!(!inv.capabilities.writes, "a read-only key never writes");
+    let cfg = f.config(&["s1", "s9"], true);
+    let inv = read::read(&client(&cfg), &cfg, "r3".into()).await;
+    assert_eq!(inv.error.unwrap().code, code::NOT_FOUND);
+    // A wrong key: unauthorized.
+    let bad = ControllerClient::new(&cfg, "wrong").unwrap();
+    let inv = read::read(&bad, &cfg, "r4".into()).await;
+    assert_eq!(inv.error.unwrap().code, code::UNAUTHORIZED);
+}
+
+/// Trust is the config's: the pinned leaf or the private CA; otherwise nothing is sent.
+#[tokio::test]
+async fn controller_tls_is_verified_before_the_key_is_sent() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let mut cfg = f.config(&["s1"], false);
+    assert!(
+        read::read(&client(&cfg), &cfg, "r1".into()).await.complete,
+        "pinned leaf"
+    );
+    cfg.pin_sha256 = Some("0".repeat(64));
+    let before = f.with(|s| s.requests.len());
+    let inv = read::read(&client(&cfg), &cfg, "r2".into()).await;
+    assert_eq!(inv.error.unwrap().code, code::TLS_UNTRUSTED);
+    cfg.pin_sha256 = None;
+    let inv = read::read(&client(&cfg), &cfg, "r3".into()).await;
+    assert_eq!(
+        inv.error.unwrap().code,
+        code::TLS_UNTRUSTED,
+        "the Mozilla roots don't vouch for it"
+    );
+    assert_eq!(
+        f.with(|s| s.requests.len()),
+        before,
+        "no request on an untrusted connection"
+    );
+    cfg.trust_store = Some(f.ca_pem.clone());
+    assert!(
+        read::read(&client(&cfg), &cfg, "r4".into()).await.complete,
+        "private CA"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writes
+
+fn w(id: &str, op: WriteOp) -> ControllerWrite {
+    ControllerWrite {
+        id: id.into(),
+        site: "s1".into(),
+        op,
+    }
+}
+
+/// Deltas keep other members and groups; renames and creations are read back.
+#[tokio::test]
+async fn writes_change_only_what_they_name_and_are_read_back() {
+    let mut s = site("s1", "default", "admin");
+    s.tags = Some(vec![
+        json!({"_id": "t1", "name": "Picket:Profile:iot", "member_table": ["f0:00:00:00:00:02"]}),
+    ]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let cfg = f.config(&["s1"], true);
+    let c = client(&cfg);
+    let done = write::apply(
+        &c,
+        "default",
+        &w(
+            "w1",
+            WriteOp::SetClientGroups {
+                mac: "aa:bb:cc:00:00:02".into(),
+                add: vec!["g2".into()],
+                remove: vec!["g1".into()],
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(done.verified);
+    let groups = f.with(|s| s.sites[0].groups.clone());
+    assert_eq!(
+        groups[0]["members"],
+        json!(["aa:bb:cc:00:00:01"]),
+        "only that MAC left g1"
+    );
+    assert_eq!(
+        groups[1]["members"],
+        json!(["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"])
+    );
+    assert_eq!(groups[1]["name"], "Streaming", "the rest of the group as it was");
+
+    let done = write::apply(
+        &c,
+        "default",
+        &w(
+            "w2",
+            WriteOp::RenameClient {
+                mac: "aa:bb:cc:00:00:02".into(),
+                name: "Homework".into(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(done.verified);
+
+    let done = write::apply(
+        &c,
+        "default",
+        &w(
+            "w3",
+            WriteOp::SetDeviceTags {
+                mac: "f0:00:00:00:00:01".into(),
+                add: vec!["t1".into()],
+                remove: vec![],
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(done.verified);
+    assert_eq!(
+        f.with(|s| s.sites[0].tags.as_ref().unwrap()[0]["member_table"].clone()),
+        json!(["f0:00:00:00:00:02", "f0:00:00:00:00:01"])
+    );
+
+    let create = w(
+        "w4",
+        WriteOp::CreateGroup {
+            kind: GroupKind::ClientGroup,
+            name: "Picket:Profile:guests".into(),
+        },
+    );
+    let done = write::apply(&c, "default", &create).await.unwrap();
+    assert!(done.verified && done.created.is_some());
+    // The same name again: nothing is made, nothing bound by name.
+    let before = f.writes_seen().len();
+    let e = write::apply(&c, "default", &create).await.unwrap_err();
+    assert_eq!(e.code, code::INVALID);
+    assert_eq!(f.writes_seen().len(), before);
+
+    // A group that isn't there: nothing is written.
+    let e = write::apply(
+        &c,
+        "default",
+        &w(
+            "w5",
+            WriteOp::SetClientGroups {
+                mac: "aa:bb:cc:00:00:02".into(),
+                add: vec!["gone".into()],
+                remove: vec![],
+            },
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, code::NOT_FOUND);
+    assert_eq!(f.writes_seen().len(), before);
+
+    // A later read confirms what a write did.
+    let inv = read::read(&c, &cfg, "r1".into()).await;
+    assert!(write::confirms(
+        &create.op,
+        &inv.sites[0],
+        done.created.as_deref()
+    ));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The worker and the assignment, end to end with the mock core
+
+fn tuning(d: &Dirs) -> Tuning {
+    let mut t = Tuning {
+        platform: Some(picket_edge::paths::HostPlatform::Debian),
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        update_result: Some(d.result.clone()),
+        service: Some(false),
+        firmware_file: d.data.join("no-such-version-file"),
+        import_every: Duration::from_millis(200),
+        neighbours: Some(picket_edge::neighbours::Neighbours::new()),
+        ..Default::default()
+    };
+    t.session.heartbeat = Duration::from_millis(200);
+    t.session.backoff_min = Duration::from_millis(50);
+    t.session.backoff_max = Duration::from_millis(200);
+    t.convergence.retry_min = Duration::from_millis(50);
+    t.convergence.retry_max = Duration::from_millis(200);
+    t.shipper.tick = Duration::from_millis(50);
+    t.supervisor.min = Duration::from_millis(20);
+    t.unifi.dnsfilter = vec![];
+    t.unifi.dnsmasq = vec![];
+    t.controller.tick = Duration::from_millis(50);
+    t.controller.coalesce = Duration::from_millis(50);
+    t.controller.min_gap = Duration::from_millis(300);
+    t.controller.retry = Duration::from_millis(300);
+    t
+}
+
+async fn start(d: &Dirs, t: Tuning) -> Running {
+    service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        t,
+        |_| {},
+    )
+    .await
+    .unwrap()
+}
+
+fn doc(extra: Value) -> Value {
+    let mut v = json!({
+        "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+        "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+        "default_profile": "default",
+        "profiles": {"default": {}},
+        "logging": {"spool_after_s": 1, "batch_max": 1000},
+    });
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v
+}
+
+/// Starts an edge whose config makes it the designated edge for `f`, with the key sealed in its
+/// envelope. Returns once its first complete read reached core.
+async fn designated(core: &MockCore, d: &Dirs, f: &Fixture, writes: bool, t: Tuning) -> (Running, String) {
+    write_edge_json(&d.config, Some(core), json!({}));
+    core.set_config(&doc(json!({})));
+    let r = start(d, t).await;
+    assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+    let env = core.seal_secrets(&core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
+    let controller = serde_json::to_value(f.config(&["s1"], writes)).unwrap();
+    let m = core.set_config(&doc(
+        json!({"secrets": {"id": env}, "unifi": {"controller": controller}}),
+    ));
+    core.changed(&m);
+    assert!(
+        wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))).await,
+        "a complete read reaches core: {:?} {:?}",
+        core.with(|s| s.inventories.last().map(|i| i.error.clone())),
+        r.edge.conditions.snapshot()
+    );
+    (r, env)
+}
+
+/// The designated edge reads at start, sends complete inventories, makes core's writes once
+/// each with their read-back, answers a refresh request, and reads again soon after the
+/// neighbour table shows a MAC it didn't know (coalesced).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_designated_edge_reads_writes_and_refreshes() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, env) = designated(&core, &d, &f, true, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    assert_eq!(f.with(|s| s.unauthorised), 0);
+    let inv = core
+        .with(|s| s.inventories.iter().rev().find(|i| i.complete).cloned())
+        .unwrap();
+    assert_eq!(inv.sites[0].clients.len(), 2);
+
+    // Writes, and a refresh.
+    let writes = json!([
+        {"id": "w1", "site": "s1", "op": {"set_client_groups": {"mac": "aa:bb:cc:00:00:02", "add": ["g2"]}}},
+        {"id": "w2", "site": "s1", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "Kids tablet"}}},
+        {"id": "w3", "site": "s9", "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "x"}}}
+    ]);
+    let controller = serde_json::to_value(f.config(&["s1"], true)).unwrap();
+    let m = core.set_config(&doc(json!({
+        "secrets": {"id": env}, "unifi": {"controller": controller.clone()},
+        "controller_writes": writes, "controller_refresh": "0123456789abcdef"
+    })));
+    core.changed(&m);
+    let state_of = |id: &str| {
+        edge.state
+            .get()
+            .applied
+            .controller_writes
+            .get(id)
+            .map(|r| r.state)
+    };
+    assert!(
+        wait_until(T, || state_of("w1") == Some(WriteState::Verified)
+            && state_of("w2") == Some(WriteState::Verified)
+            && state_of("w3") == Some(WriteState::Failed))
+        .await,
+        "{:?}",
+        edge.state.get().applied.controller_writes
+    );
+    assert!(
+        wait_until(T, || edge.state.get().applied.controller_refresh.as_deref()
+            == Some("0123456789abcdef"))
+        .await
+    );
+    let puts = f.writes_seen().len();
+    assert_eq!(puts, 2, "one put per write: {:?}", f.writes_seen());
+    assert!(
+        wait_until(T, || core.with(|s| s.heartbeats.last().is_some_and(|h| h
+            .applied
+            .controller_writes
+            .len()
+            == 3)))
+        .await,
+        "reported to core"
+    );
+    // Each once: later rounds don't write again.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(f.writes_seen().len(), puts);
+    // A manifest without them drops their results.
+    let m = core.set_config(&doc(
+        json!({"secrets": {"id": env}, "unifi": {"controller": controller}}),
+    ));
+    core.changed(&m);
+    assert!(wait_until(T, || edge.state.get().applied.controller_writes.is_empty()).await);
+
+    // A MAC the last read didn't know: one coalesced read soon, then one retry, no more.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let reads = f.reads_of("/stat/sta");
+    let mac = picket_edge::neighbours::parse_mac("aa:bb:cc:00:00:99").unwrap();
+    edge.neighbours.apply(&[
+        picket_edge::neighbours::Change::Upsert {
+            ip: "192.168.1.50".parse().unwrap(),
+            mac,
+        },
+        picket_edge::neighbours::Change::Upsert {
+            ip: "192.168.1.51".parse().unwrap(),
+            mac,
+        },
+    ]);
+    assert!(
+        wait_until(T, || f.reads_of("/stat/sta") >= reads + 2).await,
+        "a read and one retry"
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        f.reads_of("/stat/sta"),
+        reads + 2,
+        "the gains coalesce, and the retry happens once"
+    );
+    r.shutdown().await;
+}
+
+/// A read-only key, or writes off in Picket: every write fails with nothing sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_only_keys_and_disabled_writes_never_write() {
+    for (role, writes, want) in [
+        ("readonly", true, code::READ_ONLY),
+        ("admin", false, code::WRITES_DISABLED),
+    ] {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = Fixture::start(vec![site("s1", "default", role)], Duration::ZERO).await;
+        let (r, env) = designated(&core, &d, &f, writes, tuning(&d)).await;
+        let controller = serde_json::to_value(f.config(&["s1"], writes)).unwrap();
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env}, "unifi": {"controller": controller},
+            "controller_writes": [
+                {"id": "w1", "site": "s1", "op": {"set_client_groups": {"mac": "aa:bb:cc:00:00:02", "add": ["g2"]}}},
+                {"id": "w2", "site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:x"}}}
+            ]
+        })));
+        core.changed(&m);
+        let edge = Arc::clone(&r.edge);
+        assert!(
+            wait_until(T, || {
+                let a = edge.state.get().applied.controller_writes.clone();
+                ["w1", "w2"].iter().all(|id| {
+                    a.get(*id).is_some_and(|r| {
+                        r.state == WriteState::Failed && r.error.as_ref().unwrap().code == want
+                    })
+                })
+            })
+            .await,
+            "{role}: {:?}",
+            edge.state.get().applied.controller_writes
+        );
+        assert!(f.writes_seen().is_empty(), "{role}: {:?}", f.writes_seen());
+        r.shutdown().await;
+    }
+}
+
+/// A controller that fails holds `unifi_controller` (keyed by the error) and still tells core
+/// with an incomplete read; the next complete read clears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_reads_hold_a_condition_and_are_retried() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, _) = designated(&core, &d, &f, false, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    f.with(|s| s.fail.insert("/stat/sta".into(), 503));
+    edge.controller.hint();
+    let held = |k: &str| edge.conditions.is_set("unifi_controller", Some(k));
+    assert!(
+        wait_until(T, || held("http_503")).await,
+        "{:?}",
+        edge.conditions.snapshot()
+    );
+    assert!(
+        wait_until(T, || core
+            .with(|s| s.inventories.last().is_some_and(|i| !i.complete)))
+        .await
+    );
+    f.with(|s| s.fail.clear());
+    assert!(wait_until(T, || !held("http_503")).await, "a retry clears it");
+    assert!(core.with(|s| s.inventories.last().is_some_and(|i| i.complete)));
+    r.shutdown().await;
+}
+
+/// An integrated edge fetches the leased assignment, verifies, stores and reports it; a
+/// restart applies the stored one under the same lease; an expired lease grants nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_assignment_is_verified_stored_and_leased() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&doc(json!({})));
+    let r = start(&d, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let a = picket_api::unifi::Assignment {
+        site: "s1".into(),
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&a).unwrap();
+    let id = picket_api::ids::object_id(&bytes);
+    let fp = edge.identity.fp_path();
+    core.with(|s| {
+        s.objects
+            .insert(format!("assignments/{fp}/{id}.json"), bytes.clone())
+    });
+    let now = jiff::Timestamp::now().as_second();
+    let lease = json!({"id": id, "observed_at": now - 10, "expires_at": now + 3600});
+    let m = core.set_config(&doc(json!({"unifi": {"site": "s1"}, "assignment": lease})));
+    core.changed(&m);
+    assert!(
+        wait_until(T, || core.with(|s| s.heartbeats.last().is_some_and(|h| h
+            .have
+            .assignment
+            .as_deref()
+            == Some(id.as_str()))))
+        .await,
+        "reported in use"
+    );
+    assert_eq!(
+        edge.state.get().unifi_assignment.as_ref().unwrap().expires_at,
+        now + 3600
+    );
+    assert!(d.data.join(format!("assignments/{id}.json")).exists());
+    assert!(!edge.conditions.is_set("unifi_assignment", Some("missing")));
+
+    // An assignment that isn't the one named is refused, and the old one stops granting.
+    let other = picket_api::unifi::Assignment {
+        site: "s1".into(),
+        adoption_known: true,
+        ..Default::default()
+    };
+    let other_id = picket_api::ids::object_id(&serde_json::to_vec(&other).unwrap());
+    core.with(|s| {
+        s.objects
+            .insert(format!("assignments/{fp}/{other_id}.json"), b"{}".to_vec())
+    });
+    let m = core.set_config(&doc(json!({"unifi": {"site": "s1"},
+        "assignment": {"id": other_id, "observed_at": now - 5, "expires_at": now + 3600}})));
+    core.changed(&m);
+    assert!(wait_until(T, || edge.conditions.is_set("unifi_assignment", Some("missing"))).await);
+    assert!(edge.assignment.held().is_none());
+
+    // Back to the first, then a lease that has ended.
+    let m = core.set_config(&doc(json!({"unifi": {"site": "s1"},
+        "assignment": {"id": id, "observed_at": now - 7200, "expires_at": now - 1}})));
+    core.changed(&m);
+    assert!(wait_until(T, || edge.conditions.is_set("unifi_assignment", Some("expired"))).await);
+    assert!(picket_edge::assignment::have(&edge).is_none());
+    r.shutdown().await;
+
+    // A restart without core: the stored assignment under its stored (ended) lease, never renewed.
+    drop(core);
+    let r = start(&d, tuning(&d)).await;
+    let held = r
+        .edge
+        .assignment
+        .held()
+        .expect("stored assignment applies at start");
+    assert_eq!(held.lease.expires_at, now - 1);
+    assert!(picket_edge::assignment::have(&r.edge).is_none());
+    r.shutdown().await;
+}
