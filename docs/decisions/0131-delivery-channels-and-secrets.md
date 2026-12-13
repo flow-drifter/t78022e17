@@ -76,14 +76,16 @@ that policy.
 
 A missing lookup module, an oversized object or a sealing failure can block a new policy.
 If the edge supports the previous policy's modules and the manifest still fits, core pairs
-that policy and its sealed envelope with the current release and install request. An edge
-that lost its local copy can fetch the policy again by id.
+that policy and its sealed envelope with the current release, install request and pending
+temporary allow revocations. A change to the revoke list alone changes the ETag. Core
+keeps only grants that are still pending and defers new grants until the hold clears.
+An edge that lost its local copy can fetch the policy again by id.
 
 When the previous policy cannot be served, or a first policy is held back, core can send
 a release-only response at the same authenticated URL. It contains
-`config: null`, `release` (null withdraws an offer) and `requests.install_now`. It has its
-own content ETag and uses the same change notifications. Core rebuilds it at startup from
-the registered release, edge report and persisted requests.
+`config: null`, `release` (null withdraws an offer), `requests.install_now` and any pending
+`requests.revoked_allows`. It has its own content ETag and uses the same change notifications.
+Core rebuilds it at startup from the registered release, edge report and persisted requests.
 
 The edge handles the offer before policy activation. Automatic updates, explicit requests
 and the local CLI use that same offer. A release-only response leaves DNS and secrets alone.
