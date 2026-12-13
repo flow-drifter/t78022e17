@@ -91,6 +91,12 @@ pub struct Manifest {
     /// (`requests.install_now`), never part of the offer.
     pub release: Option<ReleaseOffer>,
     pub requests: Requests,
+    /// The UniFi assignment an integrated edge applies (#729), fetched by id from
+    /// `assignments/<fp>/<id>.json`, with the lease that bounds how long it may grant access.
+    /// `None`: no complete controller read for the edge's site yet (or the edge isn't
+    /// integrated); an integrated edge then refuses integrated access.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<crate::unifi::AssignmentLease>,
 }
 
 /// The secrets envelope a manifest names.
@@ -124,6 +130,14 @@ pub struct Requests {
     /// expires or it is revoked. Left out when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub granted_allows: Vec<GrantedAllow>,
+    /// Controller writes for the designated edge to make (#729), at most
+    /// [`crate::unifi::MAX_CONTROLLER_WRITES`]; each reported in `applied.controller_writes`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controller_writes: Vec<crate::unifi::ControllerWrite>,
+    /// Read the controller now (the designated edge): an id the edge reports in
+    /// `applied.controller_refresh` once the read it started has been sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_refresh: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -942,6 +956,15 @@ impl Default for FirewallConfig {
 #[serde(default)]
 pub struct UnifiConfig {
     pub redirect: Option<Redirect>,
+    /// The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile
+    /// choice follows the site's assignment (networks, client groups, device tags), and the
+    /// default profile, client entries and `admitted_sources` don't apply. Unset: standalone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// The controller, on the designated edge only: core renders it into no other edge's config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub controller: Option<crate::unifi::ControllerConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

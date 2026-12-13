@@ -180,6 +180,9 @@ pub struct Have {
     /// so core takes it as the approved edge's own; `None` while the edge has no usable key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets_key: Option<EdgeSecretsKey>,
+    /// The UniFi assignment the edge applies now (#729), by id; `None` while it applies none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
 }
 
 /// An edge's secrets key, public half (decision record 0131).
@@ -666,6 +669,16 @@ pub mod condition_kind {
     /// SSD, once the spool holds none of the class's records on `data_dir` (checked each minute),
     /// or while the SSD doesn't pass (`ssd_unavailable` says so).
     pub const SPOOL_OFF_SSD: &str = "spool_off_ssd";
+    /// An integrated edge can't grant integrated access (#729): key `missing` (no assignment
+    /// yet), `expired` (its lease ended) or `unverifiable` (the clock isn't synchronised, so the
+    /// lease can't be checked). Detail `{"assignment": id?, "expires_at": s?}`.
+    pub const UNIFI_ASSIGNMENT: &str = "unifi_assignment";
+    /// The designated edge's controller read or write failed (#729): key the error code
+    /// (`unauthorized`, `tls_untrusted`, …); detail `{"detail": …}`.
+    pub const UNIFI_CONTROLLER: &str = "unifi_controller";
+    /// A client's assignment conflicts (#729): key `group:<mac>` (groups map to several
+    /// profiles, none the network's) or `tag:<mac>` (a device's tags do).
+    pub const UNIFI_ASSIGNMENT_CONFLICT: &str = "unifi_assignment_conflict";
 }
 
 /// Activation attempts on the same targets the edge may not live through before it refuses
@@ -685,6 +698,13 @@ pub struct Applied {
     /// `bypass_off`, `unknown_device`, `invalid`). Only grants the object still carries.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub grants: BTreeMap<String, String>,
+    /// Each controller write of the manifest the edge acted on (#729), by write id. Only writes
+    /// the manifest still carries.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub controller_writes: BTreeMap<String, crate::unifi::WriteResult>,
+    /// The last `controller_refresh` request whose read was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_refresh: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

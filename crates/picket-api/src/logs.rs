@@ -85,7 +85,9 @@ pub enum Proto {
     Doh,
 }
 
-/// How the edge chose the record's profile (edge.md §5 "Profile choice"; UI need A-4).
+/// How the edge chose the record's profile (UI need A-4). The first four are a standalone edge's
+/// ways; the rest an integrated edge's (#729), each naming what in the applied UniFi assignment
+/// decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Selected {
@@ -97,6 +99,24 @@ pub enum Selected {
     ClientRange,
     /// The default profile.
     Default,
+    /// The network's profile: a client without mapped groups.
+    NetworkProfile,
+    /// The one profile the client's mapped groups give.
+    GroupProfile,
+    /// The client's mapped groups give several profiles, the network's among them.
+    GroupsIncludeNetwork,
+    /// The sole profile an adopted UniFi device's tags give.
+    DeviceTag,
+    /// A routed (or VPN) client without a device match: the one network whose subnets hold the
+    /// address.
+    RoutedNetwork,
+    /// Named in the DoH path or DoT name, permitted by the network (its profile or an
+    /// additional one).
+    NamedNetwork,
+    /// Named, permitted by the client's mapped groups.
+    NamedGroup,
+    /// Named, the device's sole tag profile.
+    NamedTag,
 }
 
 fn selected_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Selected>, D::Error> {
@@ -107,24 +127,115 @@ fn selected_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Selec
 }
 
 impl Selected {
+    pub const ALL: [Self; 12] = [
+        Self::ListenerEndpoint,
+        Self::ClientMac,
+        Self::ClientRange,
+        Self::Default,
+        Self::NetworkProfile,
+        Self::GroupProfile,
+        Self::GroupsIncludeNetwork,
+        Self::DeviceTag,
+        Self::RoutedNetwork,
+        Self::NamedNetwork,
+        Self::NamedGroup,
+        Self::NamedTag,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ListenerEndpoint => "listener_endpoint",
             Self::ClientMac => "client_mac",
             Self::ClientRange => "client_range",
             Self::Default => "default",
+            Self::NetworkProfile => "network_profile",
+            Self::GroupProfile => "group_profile",
+            Self::GroupsIncludeNetwork => "groups_include_network",
+            Self::DeviceTag => "device_tag",
+            Self::RoutedNetwork => "routed_network",
+            Self::NamedNetwork => "named_network",
+            Self::NamedGroup => "named_group",
+            Self::NamedTag => "named_tag",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "listener_endpoint" => Self::ListenerEndpoint,
-            "client_mac" => Self::ClientMac,
-            "client_range" => Self::ClientRange,
-            "default" => Self::Default,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|v| v.as_str() == s)
     }
+}
+
+/// Why an integrated edge refused to choose a profile (#729). On the `q` record of a refused
+/// query; the reply is REFUSED (EDE 18), or HTTP 403 for a named DoH request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    /// The client's network has no profile (UniFi networks start blocked).
+    NetworkUnassigned,
+    /// The client's mapped groups give several profiles, none the network's.
+    GroupConflict,
+    /// An adopted device's tags give several profiles.
+    TagConflict,
+    /// An adopted device whose tags give no profile.
+    DeviceUntagged,
+    /// A device the controller lists as pending adoption.
+    PendingAdoption,
+    /// A UniFi device whose adoption the controller doesn't report.
+    AdoptionUnknown,
+    /// The ingress network isn't one network of the assignment (or a routed address no one
+    /// network holds).
+    UnknownNetwork,
+    /// The source has no verified local identity yet (no neighbour entry on the ingress link, an
+    /// address on two links, a loopback source).
+    UnresolvedIdentity,
+    /// The assignment's lease ended.
+    AssignmentExpired,
+    /// No assignment, or a lease that can't be checked (unsynchronised clock).
+    AssignmentMissing,
+    /// The profile named in the DoH path or DoT name isn't one the client may use.
+    NamedNotPermitted,
+}
+
+impl Refusal {
+    pub const ALL: [Self; 11] = [
+        Self::NetworkUnassigned,
+        Self::GroupConflict,
+        Self::TagConflict,
+        Self::DeviceUntagged,
+        Self::PendingAdoption,
+        Self::AdoptionUnknown,
+        Self::UnknownNetwork,
+        Self::UnresolvedIdentity,
+        Self::AssignmentExpired,
+        Self::AssignmentMissing,
+        Self::NamedNotPermitted,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NetworkUnassigned => "network_unassigned",
+            Self::GroupConflict => "group_conflict",
+            Self::TagConflict => "tag_conflict",
+            Self::DeviceUntagged => "device_untagged",
+            Self::PendingAdoption => "pending_adoption",
+            Self::AdoptionUnknown => "adoption_unknown",
+            Self::UnknownNetwork => "unknown_network",
+            Self::UnresolvedIdentity => "unresolved_identity",
+            Self::AssignmentExpired => "assignment_expired",
+            Self::AssignmentMissing => "assignment_missing",
+            Self::NamedNotPermitted => "named_not_permitted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+}
+
+fn refusal_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Refusal>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Refusal::parse(&s),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -646,6 +757,24 @@ pub struct QueryRecord {
         deserialize_with = "selected_token"
     )]
     pub selected: Option<Selected>,
+    /// The link-layer address the edge saw for the source on its ingress link (integrated edges,
+    /// #729): kept even when `device` names a client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    /// The UniFi network the query arrived from (its id), as the applied assignment maps the
+    /// ingress link or routed address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The UniFi assignment (its id) the choice was made under: replay reads that exact one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
+    /// Why an integrated edge refused to choose a profile; `None` otherwise.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "refusal_token"
+    )]
+    pub refusal: Option<Refusal>,
     /// Log-text name (`names` module).
     #[serde(default)]
     pub qname: String,
@@ -1299,12 +1428,7 @@ mod tests {
         };
         assert_eq!(q.selected, None);
         assert!(!serde_json::to_string(&q).unwrap().contains("selected"));
-        for s in [
-            Selected::ListenerEndpoint,
-            Selected::ClientMac,
-            Selected::ClientRange,
-            Selected::Default,
-        ] {
+        for s in Selected::ALL {
             let with = line.replace(
                 r#""profile":"kids","#,
                 &format!(r#""profile":"kids","selected":"{}","#, s.as_str()),

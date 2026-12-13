@@ -34,6 +34,7 @@ pub mod names;
 pub mod roots;
 pub mod session;
 pub mod time;
+pub mod unifi;
 pub mod update;
 
 pub use duration::DurationStr;
