@@ -3995,6 +3995,7 @@ pub(crate) mod tests {
             bypass: Arc::clone(&bypass),
             controller: crate::controller::Controller::new(),
             assignment: Default::default(),
+            origins: Default::default(),
             admin: crate::admin::AdminRegistry::new(),
             hooks,
             dns,

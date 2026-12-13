@@ -68,6 +68,10 @@ pub struct Inbound<'a> {
     /// source's network and MAC on that link. `None` for any other stream, whose link is its
     /// route back's ([`super::assigned`]).
     pub ingress: Option<u32>,
+    /// The address the query arrived at (the listener's port, and for UDP the datagram's
+    /// destination): with the transport and `client`, how a local sender's socket is found
+    /// ([`super::assigned::Arrival`]). `None` where unknown: a local sender is then unproven.
+    pub local: Option<SocketAddr>,
     pub listener: &'a str,
     pub udp_payload: u16,
     pub proto: Proto,
@@ -650,8 +654,18 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     let dns = &edge.dns;
     let src = inb.client.ip().to_canonical();
     // An integrated edge's choice follows the applied UniFi assignment (#729).
-    let resolved = super::assigned::integrated(&rt)
-        .then(|| super::assigned::resolve(edge, &rt, src, inb.ingress, inb.named_profile));
+    let resolved = super::assigned::integrated(&rt).then(|| {
+        let arrival = inb.local.map(|ours| super::assigned::Arrival {
+            transport: if inb.proto == Proto::Udp {
+                crate::gateway::sockdiag::Transport::Udp
+            } else {
+                crate::gateway::sockdiag::Transport::Tcp
+            },
+            peer: inb.client,
+            ours,
+        });
+        super::assigned::resolve_arrived(edge, &rt, src, inb.ingress, inb.named_profile, arrival)
+    });
     let (device, dkey) = match &resolved {
         Some(r) => (r.device.clone(), r.key.clone()),
         None => {
@@ -2260,6 +2274,7 @@ async fn in_process_self_test(edge: &Edge, query: &[u8]) -> bool {
             msg: query,
             client: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             ingress: None,
+            local: None,
             listener: "internal",
             udp_payload: picket_wire::EDGE_UDP_PAYLOAD,
             proto: Proto::Udp,

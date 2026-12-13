@@ -444,6 +444,7 @@ pub async fn serve_stream<S>(
                         msg: &msg,
                         client: peer,
                         ingress: crate::dns::assigned::peer_ingress(&peer),
+                        local: Some(local),
                         listener: &sp.id,
                         udp_payload: sp.limits.udp_payload,
                         proto,

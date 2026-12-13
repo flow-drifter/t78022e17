@@ -137,6 +137,8 @@ struct Shared {
     edge: Arc<Edge>,
     sock: UdpSocket,
     state: UdpSocketState,
+    /// The socket's own address (its port with a datagram's destination is where it arrived).
+    local: Option<SocketAddr>,
 }
 
 /// Starts one socket's receive loop.
@@ -149,7 +151,13 @@ pub fn spawn(
 ) -> Result<tokio::task::JoinHandle<()>> {
     let sock = UdpSocket::from_std(sock)?;
     let state = UdpSocketState::new((&sock).into())?;
-    let shared = Arc::new(Shared { edge, sock, state });
+    let local = sock.local_addr().ok();
+    let shared = Arc::new(Shared {
+        edge,
+        sock,
+        state,
+        local,
+    });
     Ok(tokio::spawn(recv_loop(shared, spec, shutdown, live)))
 }
 
@@ -199,6 +207,9 @@ async fn query(d: Datagram) -> Spent {
             msg: &msg,
             client,
             ingress,
+            local: shared
+                .local
+                .map(|l| SocketAddr::new(dst_ip.unwrap_or(l.ip()), l.port())),
             listener: &spec.id,
             udp_payload: spec.limits.udp_payload,
             proto: Proto::Udp,

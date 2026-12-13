@@ -89,6 +89,9 @@ pub struct LocalConfig {
     /// The designated edge's UniFi webhook listener (#729), off unless set:
     /// `{"listen": "ip:port", "token": "<32–128 of A-Za-z0-9_->"}`.
     pub unifi_webhook: Option<crate::controller::webhook::WebhookConfig>,
+    /// Which local processes' DNS queries are the gateway's own (#729,
+    /// [`crate::gateway::origin`]): none by default.
+    pub gateway_origin: crate::gateway::origin::OriginConfig,
 }
 
 impl Default for LocalConfig {
@@ -102,6 +105,7 @@ impl Default for LocalConfig {
             release_keys: default_release_keys(),
             data_dir: None,
             unifi_webhook: None,
+            gateway_origin: Default::default(),
         }
     }
 }
@@ -205,6 +209,7 @@ struct Raw {
     release_keys: Option<Vec<String>>,
     data_dir: Option<PathBuf>,
     unifi_webhook: Option<RawWebhook>,
+    gateway_origin: Option<crate::gateway::origin::OriginConfig>,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +299,10 @@ pub fn parse(text: &[u8]) -> Result<LocalConfig> {
             listen,
             token: w.token,
         });
+    }
+    if let Some(g) = raw.gateway_origin {
+        g.validate().map_err(|e| anyhow!("edge.json: {e}"))?;
+        c.gateway_origin = g;
     }
     Ok(c)
 }
