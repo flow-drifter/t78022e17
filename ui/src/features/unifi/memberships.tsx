@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import type { ClientView, DeviceView, WriteBody, WriteView } from "@/api/schema";
 import { errorMessage } from "@/api/errors";
+import { Panel } from "@/components/patterns/page";
+import { TimeAgo } from "@/components/patterns/time";
 import { Field } from "@/components/patterns/field";
 import { QueryView } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
@@ -25,6 +27,44 @@ const WRITE_STATES = {
 function pendingWrite(write: WriteView) {
   return write.state === "requested" || write.state === "accepted"
     || (write.state === "verified" && write.activation.some((e) => !e.active));
+}
+
+function WriteStatus({ write }: { write: WriteView }) {
+  return (
+    <div role="status">
+      {WRITE_STATES[write.state]} <SafeText>{write.error?.detail ?? write.error?.code}</SafeText>
+      {write.state === "verified" && write.activation.map((e) => (
+        <div key={e.edge}><SafeText>{e.edge}</SafeText> · {e.active ? "Active on the edge" : "Awaiting edge activation"}</div>
+      ))}
+    </div>
+  );
+}
+
+function operation(op: WriteBody["op"]) {
+  if ("create_group" in op) return "Create " + op.create_group.name;
+  if ("rename_client" in op) return "Rename " + op.rename_client.mac;
+  if ("set_client_groups" in op) return "Update groups for " + op.set_client_groups.mac;
+  return "Update tags for " + op.set_device_tags.mac;
+}
+
+export function RecentWrites() {
+  const writes = useQuery({
+    queryKey: ["unifi", "writes"],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/writes", { signal })),
+    refetchInterval: (q) => q.state.data?.some(pendingWrite) ? 5_000 : 30_000,
+  });
+  if (writes.error) return <p role="alert">Cannot read recent changes. {errorMessage(writes.error)}</p>;
+  if (!writes.data?.length) return null;
+  return (
+    <Panel title="Recent UniFi changes" description="A verified controller change may still be waiting for an edge to apply it.">
+      <ul className="divide-y">
+        {writes.data.map((w) => <li key={w.id} className="space-y-1 py-2">
+          <SafeText>{w.site}</SafeText> · <SafeText>{operation(w.op)}</SafeText> · <TimeAgo value={w.requested_at} />
+          <WriteStatus write={w} />
+        </li>)}
+      </ul>
+    </Panel>
+  );
 }
 
 export function ControllerWrite({ body, label, disabled }: { body: WriteBody; label: string; disabled: boolean }) {
@@ -51,9 +91,7 @@ export function ControllerWrite({ body, label, disabled }: { body: WriteBody; la
     <div className="space-y-2">
       <Button disabled={disabled || pending || write.isPending} onClick={() => write.mutate()}>{label}</Button>
       {(write.error || result.error) && <p role="alert">{errorMessage(write.error ?? result.error)}</p>}
-      {status && <p role="status">{WRITE_STATES[status.state]} <SafeText>{status.error?.detail ?? status.error?.code}</SafeText>
-        {status.activation.map((e) => <span className="block" key={e.edge}><SafeText>{e.edge}</SafeText> · {e.active ? "Active on the edge" : "Awaiting edge activation"}</span>)}
-      </p>}
+      {status && <WriteStatus write={status} />}
     </div>
   );
 }
@@ -64,6 +102,8 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
   const groups = useGroups(d.edge);
   const status = useControllerStatus();
   const writable = status.data?.writes_enabled && !status.error;
+  const capabilities = status.data?.last_complete_read?.capabilities;
+  const canEditMemberships = writable && (clientDevice ? capabilities?.groups : capabilities?.tags);
   const [alias, setAlias] = React.useState(d.name ?? "");
   const [edits, setEdits] = React.useState<Record<string, boolean>>({});
   const kind = clientDevice ? "client_group" : "device_tag";
@@ -88,8 +128,9 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
       )}
       <QueryView query={groups} what="Memberships">
         {() => (
-          <fieldset className="space-y-2" disabled={!writable || groups.isError}>
+          <fieldset className="space-y-2" disabled={!canEditMemberships || groups.isError}>
             <legend className="font-medium">{clientDevice ? "Mapped client groups" : "Mapped device tags"}</legend>
+            {writable && !canEditMemberships && <p className="text-small">The controller did not report this capability.</p>}
             {mapped.length === 0 && <p className="text-small">Associate a profile under Networks first.</p>}
             {mapped.map((g) => (
               <label key={g.id} className="flex items-center gap-2">

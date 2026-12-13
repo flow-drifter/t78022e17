@@ -19,19 +19,22 @@ export function ProfileAssignments({ profile }: { profile: string }) {
   return (
     <QueryView query={usage} what="Profile assignments">
       {(data) => {
-        const bindings = data.find((p) => p.profile === profile)?.bindings;
-        if (!bindings?.length) return null;
-        const count = new Set(bindings.map((b) => b.edge)).size;
+        const usage = data.find((p) => p.profile === profile);
+        if (!usage?.bindings.length) return null;
+        const bindings = usage.bindings;
+        const count = usage.edges.length;
         return (
           <Panel title={`Used on ${count} ${count === 1 ? "edge" : "edges"}`}
             description="Editing this shared profile affects every assignment below. Change an assignment in Networks to limit its scope.">
             <ul className="space-y-1">
               {bindings.map((b) => (
-                <li key={inventoryKey(b.edge, b.site, b.kind, b.object)}>
+                <li key={b.id}>
                   <EdgeName edge={b.edge} /> · <SafeText>{b.site}</SafeText> · <SafeText>{b.kind.replaceAll("_", " ")}</SafeText>{" "}
                   <Link className="underline underline-offset-2" to="/networks" search={{ edge: b.edge, record: inventoryKey(b.edge, b.site, b.kind, b.object) }}>
                     <SafeText>{b.name || b.object}</SafeText>
                   </Link>
+                  {b.additional && " · Named DNS only"}
+                  {b.state !== "active" && <> · <SafeText>{b.state.replaceAll("_", " ")}</SafeText></>}
                 </li>
               ))}
             </ul>

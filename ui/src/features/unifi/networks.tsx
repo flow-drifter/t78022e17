@@ -187,6 +187,8 @@ function CreateGroup({ edge }: { edge?: string }) {
   const [profile, setProfile] = React.useState<string | null>(null);
   const [kind, setKind] = React.useState<"client_group" | "device_tag">("client_group");
   if (!status.data?.writes_enabled || status.error) return null;
+  const caps = status.data.last_complete_read?.capabilities;
+  const supported = kind === "client_group" ? caps?.groups : caps?.tags;
   const sites = status.data.sites.filter((s) => status.data.edges.some((e) => (!edge || e.edge === edge) && e.site === s.id));
   const current = sites.find((s) => s.id === site)?.id ?? null;
   return (
@@ -201,7 +203,8 @@ function CreateGroup({ edge }: { edge?: string }) {
       <Field label="Profile key">{(control) => <IdSelect {...control} value={profile} onChange={setProfile}
         options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.id }))} />}</Field>
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
-      {profile && current && <ControllerWrite label={"Create Picket:Profile:" + profile} disabled={profiles.isError}
+      {!supported && <p>The controller did not report support for this object type.</p>}
+      {profile && current && <ControllerWrite label={"Create Picket:Profile:" + profile} disabled={profiles.isError || !supported}
         body={{ site: current, op: { create_group: { kind, name: "Picket:Profile:" + profile } } }} />}
     </details>
   );
