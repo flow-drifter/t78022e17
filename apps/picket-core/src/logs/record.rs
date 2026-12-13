@@ -64,6 +64,14 @@ pub struct Rec {
     pub publication_id: Option<i64>,
     /// True when a response-stage temporary allow decided an item of this query (#153 §4).
     pub temp_allowed: bool,
+    /// An integrated edge's evidence (#729; `None` in partitions before log schema 8).
+    pub mac: Option<String>,
+    pub network: Option<String>,
+    pub assignment: Option<String>,
+    pub refusal: Option<String>,
+    pub device_key: Option<String>,
+    /// Space-separated `$ctag` values.
+    pub ctags: Option<String>,
     /// The referenced answer's wire, when the partition holds it.
     pub answer_wire: Option<Vec<u8>>,
 }
@@ -114,6 +122,12 @@ const COLUMNS: &[(&str, &str)] = &[
     ("attempt_id", "NULL"),
     ("publication_id", "NULL"),
     ("temp_allowed", "0"),
+    ("mac", "NULL"),
+    ("network", "NULL"),
+    ("assignment", "NULL"),
+    ("refusal", "NULL"),
+    ("device_key", "NULL"),
+    ("ctags", "NULL"),
 ];
 
 /// The SELECT that reads records from `events e` (with its version set and answer); append a
@@ -228,9 +242,15 @@ pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Rec> {
         attempt_id: r.get(42)?,
         publication_id: r.get(43)?,
         temp_allowed: r.get::<_, Option<i64>>(44)?.unwrap_or(0) != 0,
-        versions_json: r.get::<_, Option<String>>(45)?.unwrap_or_default(),
-        versions_blake3: r.get::<_, Option<String>>(46)?.unwrap_or_default(),
-        answer_wire: r.get(47)?,
+        mac: r.get(45)?,
+        network: r.get(46)?,
+        assignment: r.get(47)?,
+        refusal: r.get(48)?,
+        device_key: r.get(49)?,
+        ctags: r.get(50)?,
+        versions_json: r.get::<_, Option<String>>(51)?.unwrap_or_default(),
+        versions_blake3: r.get::<_, Option<String>>(52)?.unwrap_or_default(),
+        answer_wire: r.get(53)?,
     })
 }
 

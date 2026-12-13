@@ -68,8 +68,8 @@ pub struct EvidenceRule {
     /// Records whose query name is this name or under it (the registrable domain, or the full
     /// name for a name with none). The root, `.`, means its own records only.
     pub domain: String,
-    /// Only this device (`category_blocked` keys on (device, domain)): the record's `device`,
-    /// else its client address.
+    /// Only this device (`category_blocked` keys on (device, domain)): an integrated edge's
+    /// record's `<edge>/<device_key>`, else its `device`, else its client address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
     /// Only records of these profiles (empty: any).
@@ -108,6 +108,16 @@ pub fn device_of(r: &Rec) -> String {
     r.device.clone().unwrap_or_else(|| r.client_ip.clone())
 }
 
+/// A record's device for alert grouping and evidence rules: an integrated edge's stable key on
+/// its edge (`<edge>/<device_key>`), so distinct devices behind one shared name, group or port
+/// stay apart and one device keeps its alerts across renames; else [`device_of`].
+pub fn group_of(r: &Rec) -> String {
+    match &r.device_key {
+        Some(k) => format!("{}/{k}", r.edge),
+        None => device_of(r),
+    }
+}
+
 /// The text form of an address, as rules and the answered tables hold it.
 fn ip_text(ip: &std::net::IpAddr) -> String {
     picket_rules::ip::canonical_ip(*ip).to_string()
@@ -130,7 +140,7 @@ impl EvidenceRule {
 
     /// The device, profile and decision filters.
     fn filters(&self, r: &Rec) -> bool {
-        self.device.as_ref().is_none_or(|d| *d == device_of(r))
+        self.device.as_ref().is_none_or(|d| *d == group_of(r))
             && (self.profiles.is_empty() || r.profile.as_ref().is_some_and(|p| self.profiles.contains(p)))
             && (self.decisions.is_empty() || self.decisions.contains(&r.decision))
     }

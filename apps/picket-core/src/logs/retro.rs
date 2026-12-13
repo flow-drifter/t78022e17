@@ -63,7 +63,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::analysis::{FailPoint, feed_category, raise_security};
+use super::analysis::{FailPoint, feed_category};
 use super::attribution::{Env, value_qtype};
 use super::evidence::EvidenceRule;
 use super::partition::{Partition, hour_key};
@@ -1189,6 +1189,15 @@ fn apply_hits_in(
     for (key, g) in &tally.groups {
         let domain = crate::psl::grouping_key(&g.bad_name);
         let device = super::evidence::device_of(&g.rec);
+        let mut details = json!({
+            "source": "feed", "feed": g.run.feed, "category": g.cat, "domain": domain,
+            "name": g.rec.qname, "value": g.value, "rule": g.entry.raw, "line": g.entry.line,
+            "run": g.run.id, "added_at": crate::util::ts(&g.run.at), "answered_at": g.rec.ts,
+            "profile": g.rec.profile, "device": device, "source_addr": g.rec.client_ip,
+            "edge": g.rec.edge, "record": super::record::record_id(&g.rec.ts, &g.rec.edge, &g.rec.boot, g.rec.seq),
+            "matches": g.n,
+        });
+        super::analysis::record_details(&g.rec, &mut details);
         let spec = RaiseSpec::new(
             "category_answered",
             alerts_mod::category_answered_severity(g.cat == "security"),
@@ -1199,14 +1208,7 @@ fn apply_hits_in(
                 crate::util::sanitize_for_message(&domain, 256),
                 crate::util::sanitize_for_message(&g.run.feed, 128)
             ),
-            json!({
-                "source": "feed", "feed": g.run.feed, "category": g.cat, "domain": domain,
-                "name": g.rec.qname, "value": g.value, "rule": g.entry.raw, "line": g.entry.line,
-                "run": g.run.id, "added_at": crate::util::ts(&g.run.at), "answered_at": g.rec.ts,
-                "profile": g.rec.profile, "device": device, "source_addr": g.rec.client_ip,
-                "edge": g.rec.edge, "record": super::record::record_id(&g.rec.ts, &g.rec.edge, &g.rec.boot, g.rec.seq),
-                "matches": g.n,
-            }),
+            details,
         )
         .feed(&g.run.feed)
         .seen_on_edge(&g.rec.edge)
@@ -1228,7 +1230,17 @@ fn apply_hits_in(
                 if an.poisoned_in("retro_effects", &g.rec.qname) {
                     anyhow::bail!("a poisoned alert key (test)");
                 }
-                raise_security(alerts, tx, &spec, rule, &mut one_ch, &mut one_new)?;
+                let now = alerts.now_ts();
+                super::analysis::raise_record_security(
+                    alerts,
+                    tx,
+                    &spec,
+                    rule,
+                    &g.rec,
+                    &now,
+                    &mut one_ch,
+                    &mut one_new,
+                )?;
                 Ok(())
             },
         )?;

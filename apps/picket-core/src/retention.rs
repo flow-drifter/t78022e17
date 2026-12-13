@@ -340,6 +340,39 @@ const RULES: &[Rule] = &[
         condition: "at < ?1",
         window: |s| s.crosscheck.dedupe_window.as_duration(),
     },
+    // UniFi topology (#729): rows older than the query-log window, except each MAC's last one
+    // before it (its state at the window's start), with their addresses, and the spans and gaps
+    // that ended before it. Alerts keep their own copy of a context.
+    Rule {
+        table: "unifi_topology",
+        phase: "Expire UniFi topology history",
+        key: "rowid",
+        condition: "at < ?1 AND EXISTS (SELECT 1 FROM unifi_topology n WHERE n.site_id = unifi_topology.site_id
+            AND n.mac = unifi_topology.mac AND n.at < ?1
+            AND (n.at_ms > unifi_topology.at_ms OR (n.at_ms = unifi_topology.at_ms AND n.id > unifi_topology.id)))",
+        window: |s| s.retention.query_logs.as_duration(),
+    },
+    Rule {
+        table: "unifi_topology_ips",
+        phase: "Expire UniFi topology history",
+        key: "(topology_id, ip)",
+        condition: "?1 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM unifi_topology t WHERE t.id = topology_id)",
+        window: |s| s.retention.query_logs.as_duration(),
+    },
+    Rule {
+        table: "unifi_topology_spans",
+        phase: "Expire UniFi topology history",
+        key: "rowid",
+        condition: "to_at < ?1",
+        window: |s| s.retention.query_logs.as_duration(),
+    },
+    Rule {
+        table: "unifi_topology_gaps",
+        phase: "Expire UniFi topology history",
+        key: "rowid",
+        condition: "to_at < ?1",
+        window: |s| s.retention.query_logs.as_duration(),
+    },
     // Unknown keys that stopped trying (Edges → Pending stays a list of live attempts).
     Rule {
         table: "edge_pending",
@@ -706,5 +739,78 @@ mod tests {
             "the first is a day old"
         );
         assert_eq!(r.build_work_peak(t0 + 2 * BUILD_WORK_WINDOW), 0);
+    }
+
+    /// Runs every rule on `table` to its end with `cutoff`, as a run does.
+    fn run_rules(c: &rusqlite::Connection, table: &str, cutoff: &str) {
+        for rule in RULES.iter().filter(|r| r.table == table) {
+            let sql = format!(
+                "DELETE FROM {t} WHERE {k} IN (SELECT {cols} FROM {t} WHERE {c} LIMIT {CHUNK})",
+                t = rule.table,
+                k = rule.key,
+                cols = rule.key.trim_start_matches('(').trim_end_matches(')'),
+                c = rule.condition
+            );
+            while c.execute(&sql, [cutoff]).unwrap() > 0 {}
+        }
+    }
+
+    /// UniFi topology past the query-log window goes, except each MAC's state at the window's
+    /// start; the addresses of deleted rows, and spans and gaps that ended before it, go too.
+    #[test]
+    fn topology_keeps_the_state_at_the_window_start() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let ins = |id: i64, mac: &str, at: &str, at_ms: i64| {
+            c.execute(
+                "INSERT INTO unifi_topology(id, site_id, event_key, at_ms, at, mac, kind, source, device, clock_ahead, received_at)
+                 VALUES (?1, 's1', ?2, ?3, ?4, ?5, 'observed', 'snapshot', 0, 0, ?4)",
+                rusqlite::params![id, format!("k{id}"), at_ms, at, mac],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO unifi_topology_ips(topology_id, ip) VALUES (?1, '10.0.0.1')",
+                [id],
+            )
+            .unwrap();
+        };
+        ins(1, "aa", "2026-12-01T00:00:00Z", 1);
+        ins(2, "aa", "2026-12-02T00:00:00Z", 2); // aa's state at the cutoff
+        ins(3, "aa", "2026-12-05T00:00:00Z", 3);
+        ins(4, "bb", "2026-12-01T00:00:00Z", 1); // bb's only row: its state
+        c.execute_batch(
+            "INSERT INTO unifi_topology_spans(site_id, kind, from_ms, to_ms, to_at) VALUES ('s1', 'history', 0, 1, '2026-12-01T00:00:00Z'), ('s1', 'history', 2, 3, '2026-12-05T00:00:00Z');
+             INSERT INTO unifi_topology_gaps(site_id, from_ms, to_ms, to_at, reason) VALUES ('s1', 0, 1, '2026-12-01T00:00:00Z', 'truncated');",
+        )
+        .unwrap();
+        let cutoff = "2026-12-03T00:00:00Z";
+        for t in [
+            "unifi_topology",
+            "unifi_topology_ips",
+            "unifi_topology_spans",
+            "unifi_topology_gaps",
+        ] {
+            run_rules(&c, t, cutoff);
+        }
+        let ids: Vec<i64> = c
+            .prepare("SELECT id FROM unifi_topology ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids, [2, 3, 4]);
+        let ips: i64 = c
+            .query_row("SELECT count(*) FROM unifi_topology_ips", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ips, 3);
+        let spans: i64 = c
+            .query_row("SELECT count(*) FROM unifi_topology_spans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(spans, 1);
+        let gaps: i64 = c
+            .query_row("SELECT count(*) FROM unifi_topology_gaps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gaps, 0);
     }
 }

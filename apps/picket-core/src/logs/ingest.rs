@@ -1179,8 +1179,44 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         attempt_id: q.attempt_id.clone(),
         publication_id: q.publication_id.and_then(|p| i64::try_from(p).ok()),
         temp_allowed: q.temp_allowed,
+        mac: q.mac.clone().filter(|m| picket_api::unifi::is_mac(m)),
+        network: q.network.clone().filter(|n| picket_api::unifi::is_object_id(n)),
+        assignment: q.assignment.clone().filter(|a| crate::unifi::api::is_hex64(a)),
+        refusal: q.refusal.map(|r| r.as_str().to_string()),
+        device_key: q.device_key.clone().filter(|k| valid_device_key(k)),
+        ctags: ctags_text(&q.ctags),
         transition_only,
     }
+}
+
+/// An edge-scoped device key as a record may carry one: `mac:`, `client:` or `addr:` and a
+/// value, at most 160 bytes without control characters or spaces.
+pub fn valid_device_key(k: &str) -> bool {
+    k.len() <= 160
+        && !k.chars().any(|c| c.is_control() || c.is_whitespace())
+        && ["mac:", "client:", "addr:"]
+            .iter()
+            .any(|p| k.strip_prefix(p).is_some_and(|v| !v.is_empty()))
+}
+
+/// Most `$ctag` values a record keeps.
+pub const MAX_RECORD_CTAGS: usize = 16;
+
+/// A record's `$ctag` values as stored: sorted, distinct, space-separated; values that aren't
+/// tags (lowercase letters, digits, `_` and `-`, at most 64 bytes) are left out.
+pub fn ctags_text(tags: &[String]) -> Option<String> {
+    let set: std::collections::BTreeSet<&str> = tags
+        .iter()
+        .map(String::as_str)
+        .filter(|t| {
+            !t.is_empty()
+                && t.len() <= 64
+                && t.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        })
+        .take(MAX_RECORD_CTAGS)
+        .collect();
+    (!set.is_empty()).then(|| set.into_iter().collect::<Vec<_>>().join(" "))
 }
 
 /// What storing the non-query records did.
