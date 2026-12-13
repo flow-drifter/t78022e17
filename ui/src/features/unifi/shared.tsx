@@ -51,7 +51,7 @@ export function InventoryHeader({ title, description }: { title: string; descrip
       } />
       {status.error && <p role="alert">Cannot verify controller status. {errorMessage(status.error)}</p>}
       {status.data && !controller && <p>No controller configured. Connect a controller to read UniFi inventory.</p>}
-      {controller && (
+      {controller && !status.isError && (
         <Panel title="Policy delivery" description={status.data?.writes_enabled ? "Controller writes enabled" : "Read-only access"}>
           {error && <p role="alert"><SafeText>{error.detail ?? error.code}</SafeText></p>}
           {status.data?.edges.filter((e) => e.site && (!edge || edge === e.edge)).map((e) => {

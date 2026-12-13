@@ -104,7 +104,7 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
       const owner = status.data?.edges.find((e) => e.edge === d.edge && e.site === d.site);
       return <>
         <DnsAccess policy={d.policy} />
-        {owner?.state !== "active" || owner.applied !== d.policy.assignment
+        {status.isError || owner?.state !== "active" || owner.applied !== d.policy.assignment
           ? <StatusText tone="attention">{owner?.state === "expired" ? "Expired" : "Activation unconfirmed"}</StatusText>
           : <StatusText tone="ok">Applied</StatusText>}
       </>;
