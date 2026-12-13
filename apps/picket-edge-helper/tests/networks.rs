@@ -559,7 +559,7 @@ fn with_reject() -> (Env, picket_api::helper::ApplyRequest) {
     );
     g.b.set_table(Family::V6, TableName::Filter, &six);
     let mut r = both_enforce();
-    r.redirect = Some(redirect(false));
+    r.redirect = vec![redirect(false)];
     (g, r)
 }
 
@@ -944,4 +944,37 @@ fn rule_edits_between_passes_are_caught_up_at_the_next_pass_in_both_families() {
         assert!(!g.chain(x.f, WAN).iter().any(|r| r.contains("-i br0")));
         assert_eq!(net(&rep.conditions, "br10", x.f).state, "active");
     }
+}
+
+/// The gateway's addresses can't be read for longer than they may be reused: a block scoped by
+/// source is no longer verified against them (the subnets may have changed), in either family,
+/// and no accepting jump stands on it; once a read succeeds the networks are active again.
+#[test]
+fn stale_addresses_never_verify_a_source_scoped_block() {
+    let mut g = gateway("", "", [true, true]);
+    let r = g.apply(&both_enforce());
+    assert_eq!(net(&r.conditions, "br0", Family::V4).state, "active");
+    g.b.st().addr_fail = true;
+    g.b.st().mono += std::time::Duration::from_secs(200);
+    g.e.pass(Mode::Reassert);
+    let c = g.shared.snapshot().conditions;
+    for f in [Family::V4, Family::V6] {
+        let n = net(&c, "br0", f);
+        assert_eq!(n.state, "unavailable", "{n:?}");
+        assert!(
+            n.reason.as_deref().is_some_and(|w| w.contains("addresses")),
+            "{n:?}"
+        );
+        assert!(
+            !g.chain(f, WAN)
+                .iter()
+                .any(|r| r.contains("-i br0") && r.contains(FWD)),
+            "no accepting jump on stale scopes"
+        );
+    }
+    g.b.st().addr_fail = false;
+    g.b.st().mono += std::time::Duration::from_secs(61);
+    g.e.pass(Mode::Reassert);
+    let c = g.shared.snapshot().conditions;
+    assert_eq!(net(&c, "br0", Family::V4).state, "active");
 }

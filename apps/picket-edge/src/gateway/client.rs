@@ -12,7 +12,8 @@
 //!
 //! The helper does the work and the watching: this loop only re-sends the request every
 //! [`EVERY`] (so a restarted helper gets it again) and reads back the status. With mode off it
-//! keeps quiet unless it asked for something else before, which it takes back.
+//! keeps quiet once the helper has taken an off, after the edge starts (the helper may still
+//! hold what an earlier run asked) or after any other mode.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -22,7 +23,8 @@ use std::time::Duration;
 use arc_swap::ArcSwapOption;
 use picket_api::edge_config::{EdgeConfig, UpstreamProtocol};
 use picket_api::gateway::{
-    GatewayGrant, GatewayGrants, GatewayMode, GatewayRequest, GatewayStatus, Protected, state,
+    GatewayGrant, GatewayGrants, GatewayMode, GatewayRequest, GatewayStatus, MAX_MANAGEMENT, MAX_PROTECTED,
+    Protected, state,
 };
 use picket_api::helper::{EnsureResponse, kind};
 use picket_api::session::condition_kind::GATEWAY_DESTINATION;
@@ -142,15 +144,17 @@ fn controller_addr(url: &str) -> Option<SocketAddr> {
     host.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 443))
 }
 
-/// What the edge asks of the helper under `cfg`, with Core at `core`.
-pub fn request(cfg: &EdgeConfig, core: Option<SocketAddr>) -> GatewayRequest {
+/// What the edge asks of the helper under `cfg`, with Core at `core`; an error when the
+/// protected destinations or management endpoints, the built-in ones included, are more than one
+/// request carries. Dropping any would lose a protection, so none is asked for.
+pub fn request(cfg: &EdgeConfig, core: Option<SocketAddr>) -> Result<GatewayRequest, String> {
     let g = &cfg.unifi.gateway;
     let mut r = GatewayRequest {
         mode: g.mode,
         ..Default::default()
     };
     if g.mode == GatewayMode::Off {
-        return r;
+        return Ok(r);
     }
     if let Some(c) = core {
         r.protect
@@ -197,16 +201,30 @@ pub fn request(cfg: &EdgeConfig, core: Option<SocketAddr>) -> GatewayRequest {
     r.protect.extend(g.protect.iter().cloned());
     r.management
         .extend(g.management.iter().filter_map(|m| m.parse::<SocketAddr>().ok()));
-    r.management.truncate(picket_api::gateway::MAX_MANAGEMENT);
-    r.protect.truncate(picket_api::gateway::MAX_PROTECTED);
-    r
+    if r.management.len() > MAX_MANAGEMENT {
+        return Err(format!(
+            "{} management endpoints, Core included, are more than the {MAX_MANAGEMENT} the helper takes",
+            r.management.len()
+        ));
+    }
+    if r.protect.len() > MAX_PROTECTED {
+        return Err(format!(
+            "{} protected destinations, Core, upstreams, proxies, the controller and time included, \
+             are more than the {MAX_PROTECTED} the helper takes",
+            r.protect.len()
+        ));
+    }
+    Ok(r)
 }
 
-/// [`request`] under the active config: none without one.
-pub fn request_for(edge: &Edge) -> Option<GatewayRequest> {
+/// The mode the active config asks for and [`request`] under it: none without a config.
+pub fn request_for(edge: &Edge) -> Option<(GatewayMode, Result<GatewayRequest, String>)> {
     let active = edge.active();
     let cfg = active.config.as_ref()?;
-    Some(request(&cfg.policy, edge.local.core_url.as_ref().map(|u| u.addr)))
+    Some((
+        cfg.policy.unifi.gateway.mode,
+        request(&cfg.policy, edge.local.core_url.as_ref().map(|u| u.addr)),
+    ))
 }
 
 /// Holds or clears `gateway_destination` for `status` (asked for `mode`): Enforce not in place,
@@ -241,15 +259,30 @@ fn report(edge: &Edge, mode: GatewayMode, status: Option<&GatewayStatus>, err: O
 /// Keeps the helper's gateway rules at what the active config asks for.
 pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
     let gw = Arc::clone(&edge.gateway);
-    let mut asked = false;
+    // Whether the helper may hold a mode other than off. At start the edge can't know: the
+    // helper may still hold what an earlier run asked.
+    let mut asked = true;
     loop {
-        if let Some(req) = request_for(&edge) {
-            let mode = req.mode;
-            if mode != GatewayMode::Off || asked {
+        if let Some((mode, want)) = request_for(&edge) {
+            // A request that can't carry every protection places nothing: off, and reported.
+            let (req, refused) = match want {
+                Ok(r) => (r, None),
+                Err(e) => (GatewayRequest::default(), Some(e)),
+            };
+            if req.mode != GatewayMode::Off || asked || refused.is_some() {
                 match gw.call::<_, GatewayStatus>(&edge, kind::GATEWAY, &req).await {
                     Ok(s) => {
-                        asked = mode != GatewayMode::Off;
-                        gw.mode.store(mode_byte(mode), Relaxed);
+                        asked = req.mode != GatewayMode::Off;
+                        gw.mode.store(mode_byte(req.mode), Relaxed);
+                        let s = match refused {
+                            Some(why) => GatewayStatus {
+                                mode,
+                                state: state::UNAVAILABLE.into(),
+                                reasons: vec![why],
+                                ..s
+                            },
+                            None => s,
+                        };
                         report(&edge, mode, Some(&s), None);
                         gw.status.store((mode != GatewayMode::Off).then(|| Arc::new(s)));
                     }
@@ -277,7 +310,11 @@ mod tests {
     #[test]
     fn enforce_protects_core_upstreams_time_and_what_the_setting_adds() {
         let mut cfg = EdgeConfig::default();
-        assert_eq!(request(&cfg, None), GatewayRequest::default(), "off asks nothing");
+        assert_eq!(
+            request(&cfg, None),
+            Ok(GatewayRequest::default()),
+            "off asks nothing"
+        );
         cfg.unifi.gateway = GatewayDestination {
             mode: GatewayMode::Enforce,
             protect: vec![protect("203.0.113.0/24", Some("tcp"), Some(443), "updates")],
@@ -313,7 +350,7 @@ mod tests {
             ..Default::default()
         });
         let core: SocketAddr = "192.0.2.10:8443".parse().unwrap();
-        let r = request(&cfg, Some(core));
+        let r = request(&cfg, Some(core)).unwrap();
         assert_eq!(r.mode, GatewayMode::Enforce);
         let has = |net: &str, proto: Option<&str>, port: u16| {
             r.protect
@@ -338,10 +375,44 @@ mod tests {
         });
         assert!(
             !request(&cfg, Some(core))
+                .unwrap()
                 .protect
                 .iter()
                 .any(|p| p.why == "controller")
         );
+    }
+
+    /// The setting's own lists at their limits leave no room for the built-in protections:
+    /// the request is refused whole, never cut short.
+    #[test]
+    fn a_request_too_long_for_the_helper_is_refused_whole() {
+        let core: SocketAddr = "192.0.2.10:8443".parse().unwrap();
+        let mut cfg = EdgeConfig::default();
+        cfg.unifi.gateway.mode = GatewayMode::Enforce;
+        cfg.unifi.gateway.protect = (0..MAX_PROTECTED)
+            .map(|i| {
+                protect(
+                    format!("203.0.113.{}", i % 256),
+                    Some("tcp"),
+                    Some(443),
+                    "updates",
+                )
+            })
+            .collect();
+        let e = request(&cfg, Some(core)).unwrap_err();
+        assert!(e.contains("protected destinations"), "{e}");
+        // Room for Core and time: taken whole.
+        cfg.unifi.gateway.protect.truncate(MAX_PROTECTED - 3);
+        let r = request(&cfg, Some(core)).unwrap();
+        assert_eq!(r.protect.len(), MAX_PROTECTED);
+        assert!(r.protect.iter().filter(|p| p.why == "updates").count() == MAX_PROTECTED - 3);
+        // Sixteen endpoints of the setting's own, and Core: one too many.
+        cfg.unifi.gateway.management = (0..MAX_MANAGEMENT)
+            .map(|i| format!("192.0.2.{}:22", 50 + i))
+            .collect();
+        let e = request(&cfg, Some(core)).unwrap_err();
+        assert!(e.contains("management endpoints"), "{e}");
+        assert_eq!(request(&cfg, None).unwrap().management.len(), MAX_MANAGEMENT);
     }
 
     #[test]

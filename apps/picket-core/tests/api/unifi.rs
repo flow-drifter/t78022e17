@@ -852,3 +852,377 @@ async fn an_assignment_conflict_on_any_edge_asks_for_one_refresh() {
     assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
     assert!(e2.manifest(None).await.2["requests"]["controller_refresh"].is_null());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Network policies: DNS redirection and destination access per network
+
+/// Puts `edge` on `platform`: network policies apply only on UniFi gateways.
+async fn set_platform(c: &common::Core, edge: &FakeEdge, platform: picket_api::edge_config::Platform) {
+    let mut def = c.state.config.model().await.unwrap().edges[&edge.id].clone();
+    def.platform = platform;
+    c.state
+        .config
+        .apply(
+            EntityKind::Edge,
+            Op::Update(edge.id.clone(), serde_json::to_value(&def).unwrap()),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+async fn policies(c: &common::Core, q: &str) -> Vec<Value> {
+    let (st, v) = get(c, &format!("/unifi/network-policies{q}")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v.as_array().unwrap().clone()
+}
+
+fn row<'a>(rows: &'a [Value], edge: &str, network: &str) -> &'a Value {
+    rows.iter()
+        .find(|r| r["edge"] == edge && r["network"] == network)
+        .unwrap_or_else(|| panic!("no row {edge}/{network}: {rows:?}"))
+}
+
+/// The designated edge's NAT requests now.
+async fn nat_requests(e: &FakeEdge) -> (Vec<Value>, Vec<Value>) {
+    let m = e.manifest(None).await.2;
+    let list = |k: &str| m["requests"][k].as_array().cloned().unwrap_or_default();
+    (list("controller_nat"), list("controller_nat_rules"))
+}
+
+/// The network-policies API end to end: every integrated network listed with what it can take;
+/// one policy changed on one edge through the edge's config checks, leaving the other edge's
+/// alone; the designated edge's intents following only reports of the generation in force that
+/// name the network's gateway address; NAT results and outstanding cleanup shown and
+/// dismissed as allowed; stale or wrong requests refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_policies_are_listed_changed_and_followed() {
+    let (c, e1, e2) = setup(json!({"writes": true})).await;
+    let (id1, id2) = (e1.id.clone(), e2.id.clone());
+    // Every heartbeat stored: this test sends several in a row.
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    set_platform(&c, &e1, picket_api::edge_config::Platform::Debian).await;
+    // Before any read: rows of no use yet.
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert!(rows.is_empty(), "no snapshot, no networks: {rows:?}");
+    let mut r = read("r1", Timestamp::now(), true, true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c).await;
+
+    let rows = policies(&c, "").await;
+    assert_eq!(rows.len(), 4, "lan and iot on both edges: {rows:?}");
+    let lan2 = row(&rows, &id2, "lan");
+    assert_eq!(lan2["site"], "s1");
+    assert_eq!(lan2["name"], "LAN");
+    assert_eq!(lan2["generation"], g.as_str());
+    assert_eq!(lan2["policy"]["redirect"], "off");
+    assert_eq!(
+        (lan2["editable"].as_bool(), lan2["can_manage"].as_bool()),
+        (Some(true), Some(true))
+    );
+    assert!(lan2["status"].is_null() && lan2["nat"].as_array().unwrap().is_empty());
+    assert_eq!(policies(&c, &format!("?edge={id1}")).await.len(), 2);
+    let (st, _) = get(&c, "/unifi/network-policies?edge=nope").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Stale or wrong requests change nothing.
+    let put = |edge: &str, site: &str, generation: &str, policy: Value| json!({"edge": edge, "site": site, "generation": generation, "policy": policy});
+    let manage = json!({"network": "lan", "redirect": "manage", "ipv6": "reject", "destination": "off"});
+    for (body, code) in [
+        (
+            put(&id2, "s1", "0000000000000000", manage.clone()),
+            "controller_changed",
+        ),
+        (put(&id2, "s9", &g, manage.clone()), "site_changed"),
+        (
+            put(&id2, "s1", &g, json!({"network": "gone", "redirect": "check"})),
+            "object_missing",
+        ),
+    ] {
+        let (st, v) = send_ui(&c, Method::PUT, "/unifi/network-policies", Some(body)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["code"], code, "{v}");
+    }
+    // e1 is a Debian edge: the edge's config checks refuse it.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id1, "s1", &g, manage.clone())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("networks_not_unifi"), "{v}");
+
+    // e2's LAN managed: only e2's config changes; the designated edge gets the intent.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id2, "s1", &g, manage.clone())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["policy"]["redirect"], "manage");
+    let m = c.state.config.model().await.unwrap();
+    assert_eq!(m.edges[&id2].settings.unifi.networks.len(), 1);
+    assert!(
+        m.edges[&id1].settings.unifi.networks.is_empty(),
+        "the other edge is untouched"
+    );
+    until("the intent in e1's manifest", || async {
+        nat_requests(&e1).await.0.len() == 1
+    })
+    .await;
+    let (intents, rules) = nat_requests(&e1).await;
+    let key = picket_api::unifi_nat::nat_key(&id2, "s1", "lan", picket_api::unifi_nat::Family::Ipv4);
+    assert_eq!(intents[0]["key"], key.as_str());
+    assert_eq!(intents[0]["generation"], g.as_str());
+    assert_eq!(intents[0]["edge"], id2.as_str());
+    assert!(intents[0]["target"].is_null(), "no proven listener yet");
+    assert!(rules.is_empty());
+    assert!(nat_requests(&e2).await.0.is_empty(), "only the designated edge");
+
+    // e2 reports its LAN: a target of another generation, then one that isn't the gateway
+    // address, are never used; the proven gateway listener is.
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let report = |generation: &str, target: &str, dns: &str| {
+        let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+        hb["unifi_networks"] = json!([{"network": "lan", "generation": generation, "redirect": "manage",
+            "interface": "br0", "families": [{"family": "ipv4", "dns": dns, "target": target,
+            "destination": "off"}]}]);
+        json!({"type": "heartbeat", "data": hb})
+    };
+    send(&mut ws2, report("0000000000000000", "192.168.1.1:53", "redirect")).await;
+    send(&mut ws2, report(&g, "192.168.1.9:53", "redirect")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(nat_requests(&e1).await.0[0]["target"].is_null());
+    send(&mut ws2, report(&g, "192.168.1.1:5353", "redirect")).await;
+    until("the proven target", || async {
+        nat_requests(&e1).await.0[0]["target"] == "192.168.1.1:5353"
+    })
+    .await;
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    let lan2 = row(&rows, &id2, "lan");
+    assert_eq!(lan2["status"]["families"][0]["dns"], "redirect", "{lan2}");
+    assert_eq!(lan2["status"]["interface"], "br0");
+
+    // The helper goes away: e2 says so, and the target stays (the redirect fails closed).
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["unifi_networks"] = json!([{"network": "lan", "generation": g, "redirect": "manage",
+        "families": [{"family": "ipv4", "dns": "unavailable",
+        "dns_reason": "the firewall helper is unreachable", "destination": "off"}]}]);
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    until("the helper's absence shown", || async {
+        row(&policies(&c, &format!("?edge={id2}")).await, &id2, "lan")["status"]["families"][0]["dns"]
+            == "unavailable"
+    })
+    .await;
+    assert_eq!(nat_requests(&e1).await.0[0]["target"], "192.168.1.1:5353");
+
+    // The designated edge reports the rule it made, and an older one it can't prove gone.
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    let now = Timestamp::now().as_second();
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({
+        "controller_nat": {key.clone(): {"state": "verified", "key": key, "generation": g, "family": "ipv4",
+            "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "marker": "0123456789abcdef", "at": now}},
+        "controller_nat_rules": {
+            "0123456789abcdef": {"marker": "0123456789abcdef", "key": key, "generation": g, "edge": id2,
+                "site": "s1", "network": "lan", "family": "ipv4", "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "owned", "at": now},
+            "fedcba9876543210": {"marker": "fedcba9876543210", "key": "k-old", "generation": "g-old", "edge": "e9",
+                "site": "s1", "network": "lan", "family": "ipv4", "rule_id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+                "state": "unproven", "error": {"code": "unproven", "detail": "not on this controller"}, "at": now}
+        }
+    });
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    until("both rules listed to the designated edge", || async {
+        nat_requests(&e1).await.1.len() == 2
+    })
+    .await;
+    let (_, rules) = nat_requests(&e1).await;
+    let flag = |m: &str| {
+        rules.iter().find(|r| r["marker"] == m).unwrap()["remove"]
+            .as_bool()
+            .unwrap_or(false)
+    };
+    assert!(!flag("0123456789abcdef"), "its intent wants it");
+    assert!(flag("fedcba9876543210"), "no intent wants it");
+    let rows = policies(&c, "").await;
+    let lan2 = row(&rows, &id2, "lan");
+    let nat = lan2["nat"].as_array().unwrap();
+    assert_eq!(nat.len(), 1, "{lan2}");
+    assert_eq!(nat[0]["state"], "verified");
+    let left = row(&rows, "e9", "lan");
+    assert_eq!(left["editable"], false);
+    assert_eq!(left["nat"][0]["state"], "cleanup_pending");
+    assert_eq!(left["nat"][0]["marker"], "fedcba9876543210");
+
+    // Dismissing: Picket's own rule is refused, the unproven one goes.
+    let (st, v) = send_ui(
+        &c,
+        Method::DELETE,
+        "/unifi/network-policies/cleanup/0123456789abcdef",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "still_owned");
+    let (st, _) = send_ui(
+        &c,
+        Method::DELETE,
+        "/unifi/network-policies/cleanup/fedcba9876543210",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    until("the dismissed rule gone", || async {
+        nat_requests(&e1).await.1.len() == 1
+    })
+    .await;
+    assert!(!policies(&c, "").await.iter().any(|r| r["edge"] == "e9"));
+
+    // Off: the intent goes and the rule is marked for removal, shown as cleanup until the
+    // designated edge reads it back as gone.
+    let off = json!({"network": "lan"});
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id2, "s1", &g, off)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(
+        c.state.config.model().await.unwrap().edges[&id2]
+            .settings
+            .unifi
+            .networks
+            .is_empty()
+    );
+    until("the removal asked for", || async {
+        let (i, r) = nat_requests(&e1).await;
+        i.is_empty() && r.len() == 1 && r[0]["remove"] == true
+    })
+    .await;
+    let lan2 = row(&policies(&c, &format!("?edge={id2}")).await, &id2, "lan").clone();
+    assert_eq!(lan2["nat"].as_array().unwrap().len(), 1, "{lan2}");
+    assert_eq!(lan2["nat"][0]["state"], "cleanup_pending");
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({"controller_nat_rules": {"0123456789abcdef": {"marker": "0123456789abcdef", "key": key,
+        "generation": g, "edge": id2, "site": "s1", "network": "lan", "family": "ipv4",
+        "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "state": "removed", "at": now}}});
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    until("the rule forgotten", || async {
+        nat_requests(&e1).await.1.is_empty()
+    })
+    .await;
+    assert!(
+        row(&policies(&c, &format!("?edge={id2}")).await, &id2, "lan")["nat"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // A stale report from another edge never brings it back.
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({"controller_nat_rules": {"0123456789abcdef": {"marker": "0123456789abcdef", "key": key,
+        "generation": g, "edge": id2, "site": "s1", "network": "lan", "family": "ipv4",
+        "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "state": "owned", "at": now}}});
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(nat_requests(&e1).await.1.is_empty());
+
+    // Writes off: manage is refused, check still taken.
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/controller",
+        Some(json!({"edge": id1, "url": "https://192.168.1.1", "api_key_secret": "unifi_key", "writes": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(generation(&c).await, g, "the same controller");
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert_eq!(row(&rows, &id2, "lan")["can_manage"], false);
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id2, "s1", &g, manage)),
+    )
+    .await;
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("writes_disabled")),
+        "{v}"
+    );
+    let check = json!({"network": "iot", "redirect": "check", "destination": "monitor"});
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(put(&id2, "s1", &g, check)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+/// All integrated edges together redirect at most as many network families as one manifest
+/// carries: past that, the change is refused, naming the total.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirected_families_are_bounded_across_edges() {
+    use picket_api::unifi_nat::{Ipv6Dns, MAX_NETWORK_POLICIES, NetworkPolicy, RedirectMode};
+    let (c, _e1, e2) = setup(json!({})).await;
+    let e3 = FakeEdge::registered(&c, "e3").await;
+    let e4 = FakeEdge::registered(&c, "e4").await;
+    for e in [&e2, &e3, &e4] {
+        integrate(&c, e, "s1").await;
+    }
+    let set = |id: &FakeEdge, n: usize, ipv6: Ipv6Dns| {
+        let id = id.id.clone();
+        let c = &c;
+        async move {
+            let mut def = c.state.config.model().await.unwrap().edges[&id].clone();
+            def.settings.unifi.networks = (0..n)
+                .map(|i| NetworkPolicy {
+                    network: format!("n{i}"),
+                    redirect: RedirectMode::Check,
+                    ipv6,
+                    ..Default::default()
+                })
+                .collect();
+            c.state
+                .config
+                .apply(
+                    EntityKind::Edge,
+                    Op::Update(id, serde_json::to_value(&def).unwrap()),
+                    Actor::cli(),
+                    None,
+                )
+                .await
+        }
+    };
+    // Each edge within its own bound; two of them, both families: the manifest's bound.
+    set(&e2, MAX_NETWORK_POLICIES, Ipv6Dns::Redirect).await.unwrap();
+    set(&e3, MAX_NETWORK_POLICIES, Ipv6Dns::Redirect).await.unwrap();
+    let total = 2 * 2 * MAX_NETWORK_POLICIES;
+    assert_eq!(total, picket_api::unifi_nat::MAX_NAT_INTENTS);
+    // One more family on a third edge is refused, and nothing changed.
+    let e = format!("{:?}", set(&e4, 1, Ipv6Dns::Reject).await.unwrap_err());
+    assert!(e.contains("too_many_redirects") && e.contains("257"), "{e}");
+    assert!(
+        c.state.config.model().await.unwrap().edges[&e4.id]
+            .settings
+            .unifi
+            .networks
+            .is_empty()
+    );
+    // Fewer elsewhere makes room.
+    set(&e3, MAX_NETWORK_POLICIES - 1, Ipv6Dns::Redirect)
+        .await
+        .unwrap();
+    set(&e4, 1, Ipv6Dns::Redirect).await.unwrap();
+}

@@ -157,6 +157,8 @@ fn inputs(bindings: Vec<Binding>) -> Inputs {
         )]
         .into(),
         bindings,
+        nat_targets: Default::default(),
+        nat_rules: Vec::new(),
     }
 }
 

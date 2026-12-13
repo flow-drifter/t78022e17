@@ -1546,26 +1546,17 @@ async fn only_a_proven_local_origin_gets_the_gateways_profile() {
         "gateway_unverified"
     );
 
-    // The same owner starts serving DNS: from then on its queries may be someone else's.
+    // The same owner starts serving DNS: from its very next query on, though the last read of
+    // bound sockets is only a moment old, its queries may be someone else's.
+    let (_s, peer, ours) = Sender::open("127.0.0.1", Proto::Udp);
+    assert_eq!(
+        env.ask_at(peer, Some(ours), None, Proto::Udp, None, "before.example")
+            .await,
+        Answered
+    );
     let _resolver = std::net::UdpSocket::bind(("127.0.0.1", resolver_port)).unwrap();
-    for (i, (host, proto)) in [("127.0.0.1", Proto::Udp), ("::1", Proto::Tcp)]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, (host, proto)) in cases.into_iter().enumerate() {
         let (_s, peer, ours) = Sender::open(host, proto);
-        // Bound sockets are read again at most every two seconds.
-        let deadline = std::time::Instant::now() + T;
-        for n in 0.. {
-            let name = format!("shared{n}-{i}.example");
-            if env.ask_at(peer, Some(ours), None, proto, None, &name).await == Refused {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{host} {proto:?}: refused once the owner serves DNS"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
         let name = format!("shared-{i}.example");
         assert_eq!(
             env.ask_at(peer, Some(ours), None, proto, None, &name).await,
@@ -1834,5 +1825,65 @@ async fn the_gateways_own_answers_are_its_only_grants() {
         edge.gateway.status()
     );
     assert!(!edge.conditions.is_set("gateway_destination", Some("rolled_back")));
+    env.r.shutdown().await;
+}
+
+/// An edge started with the gateway's mode off takes back the Enforce its helper still holds
+/// from the edge's earlier run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_edge_takes_back_an_enforce_its_helper_still_holds() {
+    use picket_api::gateway::{GatewayMode, GatewayRequest};
+    let h = helperkit::start();
+    h.shared.gateway.set(GatewayRequest {
+        mode: GatewayMode::Enforce,
+        management: vec!["192.0.2.10:8443".parse().unwrap()],
+        ..Default::default()
+    });
+    let env = start_at(json!({}), Some(&h.path)).await;
+    assert!(
+        wait_until(T, || h
+            .shared
+            .gateway
+            .request()
+            .is_some_and(|r| r == GatewayRequest::default()))
+        .await,
+        "{:?}",
+        h.shared.gateway.request()
+    );
+    assert!(env.edge().gateway.status().is_none());
+    assert!(!env.edge().gateway.granting());
+    env.r.shutdown().await;
+}
+
+/// Enforce whose protections, the built-in ones beside the setting's own, are more than one
+/// request carries: the helper is asked for off, not a request cut short, and the edge reports
+/// Enforce unavailable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enforce_with_more_protections_than_a_request_carries_places_nothing() {
+    use picket_api::gateway::{GatewayMode, MAX_PROTECTED};
+    let h = helperkit::start();
+    let env = start_at(json!({}), Some(&h.path)).await;
+    let edge = Arc::clone(env.edge());
+    let mut cfg = config(&env.up, None);
+    let protect: Vec<Value> = (0..MAX_PROTECTED)
+        .map(|i| json!({"net": format!("203.0.113.{}", i % 256), "proto": "tcp", "port": 443, "why": "updates"}))
+        .collect();
+    cfg["unifi"]["gateway"] = json!({"mode": "enforce", "protect": protect});
+    let (_, _, m) = env.publish(&assignment(), 3600, cfg, None);
+    assert!(wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await);
+    assert!(
+        wait_until(Duration::from_secs(20), || edge
+            .conditions
+            .is_set("gateway_destination", Some("unavailable")))
+        .await
+    );
+    let s = edge.gateway.status().expect("a status");
+    assert_eq!(s.state, "unavailable", "{s:#?}");
+    assert!(
+        s.reasons.iter().any(|r| r.contains("protected destinations")),
+        "{s:#?}"
+    );
+    assert_eq!(h.shared.gateway.request().map(|r| r.mode), Some(GatewayMode::Off));
+    assert!(!edge.gateway.granting());
     env.r.shutdown().await;
 }

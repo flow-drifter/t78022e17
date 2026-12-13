@@ -303,6 +303,9 @@ const NOT_METRICS: &[&str] = &[
     // The gateway's destination preflight (#729): shown in the edge's status
     // (`EdgeStatusView.gateway`), not a series.
     "gateway",
+    // UniFi network policies as applied (#729 §5): stored per network and family
+    // (`unifi_network_status`), not a series.
+    "unifi_networks",
 ];
 
 /// Heartbeat fields core records under a series name of its own (A-15): the host's values, the

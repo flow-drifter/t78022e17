@@ -48,6 +48,7 @@ pub mod logs;
 pub mod metrics;
 pub mod modules;
 pub mod neighbours;
+pub mod network_dns;
 pub mod oom;
 pub mod paths;
 pub mod release;

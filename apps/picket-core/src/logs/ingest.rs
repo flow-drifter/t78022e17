@@ -1362,6 +1362,7 @@ fn known_event(kind: &str) -> bool {
             | event_kind::TLS_VERSION_REFUSED
             | event_kind::TLS_REFUSALS_UNLOGGED
             | event_kind::HELPER_PROTOCOL_MISMATCH
+            | event_kind::UNIFI_REDIRECT_STOP
     )
 }
 

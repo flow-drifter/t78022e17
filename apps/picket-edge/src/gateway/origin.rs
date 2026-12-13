@@ -19,10 +19,11 @@
 //!    sides report one, cgroup; a missing cgroup on either side counts as the same owner.
 //!    Picket's own listeners count like any other, so trusting Picket's owner proves nothing.
 //!
-//! What the kernel says is read afresh at most every [`REFRESH`]; a query for an owner not yet
-//! known as a resolver may be judged on a read up to that old. A resolver that starts and
-//! forwards within that window would be judged by the previous read: keep resolvers out of the
-//! trusted owners (by cgroup) rather than relying on that read.
+//! The cgroups and the DNS-serving sockets are read at most every [`REFRESH`], and that read
+//! may refuse a query. Granting the gateway's rights needs more: the DNS-serving sockets are
+//! read again after the query arrived, so a resolver that started since the last read, and may
+//! be forwarding this very query, is already seen. Only the gateway's own local queries pay for
+//! that read; a client's query is never judged here.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -187,18 +188,22 @@ fn cgroup_ids(dir: &Path) -> Option<HashSet<u64>> {
     Some(ids)
 }
 
+/// The owners of DNS-serving sockets: TCP listeners and bound UDP sockets on a resolver port.
+fn resolvers(cfg: &OriginConfig) -> Result<Vec<Owner>, String> {
+    Ok(sockdiag::bound()
+        .map_err(|e| e.0)?
+        .into_iter()
+        .filter(|b| cfg.resolver_ports.contains(&b.local.port()))
+        .map(|b| b.owner)
+        .collect())
+}
+
 /// Reads what [`judge`] needs: the owners of DNS-serving sockets and the trusted cgroups.
 pub fn read(cfg: &OriginConfig) -> Snapshot {
     let mut snap = Snapshot::default();
-    match sockdiag::bound() {
-        Ok(all) => {
-            snap.resolvers = all
-                .into_iter()
-                .filter(|b| cfg.resolver_ports.contains(&b.local.port()))
-                .map(|b| b.owner)
-                .collect();
-        }
-        Err(e) => snap.unavailable = Some(e.0),
+    match resolvers(cfg) {
+        Ok(r) => snap.resolvers = r,
+        Err(e) => snap.unavailable = Some(e),
     }
     let root = cfg
         .trusted
@@ -274,7 +279,19 @@ impl Origins {
                 return Verdict::Unproven;
             }
         };
-        judge(&self.cfg, &self.snapshot(), &owner)
+        let v = judge(&self.cfg, &self.snapshot(), &owner);
+        if v != Verdict::Gateway {
+            return v;
+        }
+        // The read may predate a resolver this owner started since: the sockets as they are now.
+        match resolvers(&self.cfg) {
+            Ok(r) if r.iter().any(|x| same_owner(x, &owner)) => Verdict::Shared,
+            Ok(_) => Verdict::Gateway,
+            Err(e) => {
+                tracing::debug!("gateway origin: {e}");
+                Verdict::Unproven
+            }
+        }
     }
 }
 
@@ -408,5 +425,75 @@ mod tests {
             Origins::new(OriginConfig::default()).judge(Transport::Udp, peer, ours),
             Verdict::Unproven
         );
+    }
+
+    /// A UDP port free on loopback just now.
+    fn free_port() -> u16 {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// The real kernel: once the trusted owner binds a resolver port, its very next query is a
+    /// shared resolver's, over UDP and TCP and from either family, though the last read, a
+    /// moment old, showed no resolver.
+    #[test]
+    fn a_resolver_started_since_the_last_read_shares_at_once() {
+        let me = rustix::process::geteuid().as_raw();
+        for (bind_udp, host) in [(true, "127.0.0.1"), (false, "::1")] {
+            let (o, resolver) = loop {
+                let port = free_port();
+                let o = Origins::new(OriginConfig {
+                    trusted: vec![Trusted {
+                        uid: Some(me),
+                        cgroup: None,
+                    }],
+                    resolver_ports: vec![port],
+                });
+                // A sender before the resolver starts: the gateway's, and the read is taken.
+                let server = std::net::UdpSocket::bind((host, 0)).unwrap();
+                let client = std::net::UdpSocket::bind((host, 0)).unwrap();
+                let v = o.judge(
+                    Transport::Udp,
+                    client.local_addr().unwrap(),
+                    server.local_addr().unwrap(),
+                );
+                assert_eq!(v, Verdict::Gateway);
+                // The same owner starts serving DNS (another test may have taken the port:
+                // try another).
+                let r: Result<Box<dyn std::any::Any>, _> = if bind_udp {
+                    std::net::UdpSocket::bind(("127.0.0.1", port)).map(|s| Box::new(s) as _)
+                } else {
+                    std::net::TcpListener::bind(("127.0.0.1", port)).map(|s| Box::new(s) as _)
+                };
+                if let Ok(r) = r {
+                    break (o, r);
+                }
+            };
+            // Its next queries, by either transport: shared, within the read's lifetime.
+            let server = std::net::UdpSocket::bind((host, 0)).unwrap();
+            let client = std::net::UdpSocket::bind((host, 0)).unwrap();
+            assert_eq!(
+                o.judge(
+                    Transport::Udp,
+                    client.local_addr().unwrap(),
+                    server.local_addr().unwrap()
+                ),
+                Verdict::Shared,
+                "UDP from {host}"
+            );
+            let l = std::net::TcpListener::bind((host, 0)).unwrap();
+            let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (_accepted, peer) = l.accept().unwrap();
+            assert_eq!(peer, c.local_addr().unwrap());
+            assert_eq!(
+                o.judge(Transport::Tcp, peer, l.local_addr().unwrap()),
+                Verdict::Shared,
+                "TCP from {host}"
+            );
+            drop(resolver);
+        }
     }
 }

@@ -119,9 +119,12 @@ pub struct Schema {
 /// (`unifi_controller.refresh_id`).
 /// Version 40 retires Network Lists (#729): `networks` is gone, and a profile's
 /// `admitted_sources` hold address ranges, addresses and MACs rather than references.
+/// Version 41: UniFi network DNS redirection (#729): what integrated edges report of each
+/// network and family (`unifi_network_status`), the designated edge's port-53 NAT results
+/// (`unifi_nat_results`) and every NAT rule Picket created (`unifi_nat_rules`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 40,
+    version: 41,
     sql: CORE_SQL,
 };
 
@@ -2259,6 +2262,71 @@ CREATE TABLE unifi_edge_state (
     applied_at TEXT
 ) STRICT;
 
+-- Per integrated edge, network and family, what the edge last reported of its network policy
+-- (#729). generation: the controller generation of the assignment the edge resolved the network
+-- from. target: the listener a redirect must reach (`ip:port`), proven answering by the edge, kept
+-- from the last report that named one, so an edge's outage keeps its NAT intent's target (queries
+-- fail closed); core uses it only under the generation in force.
+CREATE TABLE unifi_network_status (
+    edge_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    interface TEXT,
+    ingress_reason TEXT,
+    dns_state TEXT NOT NULL,
+    dns_reason TEXT,
+    destination_state TEXT NOT NULL,
+    destination_reason TEXT,
+    target TEXT,
+    target_at TEXT,
+    reported_at TEXT NOT NULL,
+    PRIMARY KEY (edge_id, network_id, family)
+) STRICT, WITHOUT ROWID;
+
+-- The designated edge's result for each port-53 NAT intent (`applied.controller_nat`), by the
+-- intent's key (`unifi_nat::nat_key`), with the generation it was answered under. conflicts:
+-- administrators' rule ids, space-separated.
+CREATE TABLE unifi_nat_results (
+    intent_key TEXT PRIMARY KEY,
+    edge_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    family TEXT NOT NULL,
+    state TEXT NOT NULL,
+    rule_id TEXT,
+    marker TEXT,
+    matched TEXT,
+    conflicts TEXT NOT NULL,
+    drift INTEGER NOT NULL,
+    error_code TEXT,
+    error_detail TEXT,
+    checked_at INTEGER NOT NULL,
+    reported_at TEXT NOT NULL
+) STRICT;
+
+-- Every port-53 NAT rule Picket created (#729), by the random marker in its description, until
+-- the designated edge reads it back as gone (`state` removed) or a person dismisses one it can't
+-- prove gone. Listed to the designated edge whatever edge reported it, so a new designated edge
+-- or a lost `state.json` orphans none. owner_edge, site_id, network_id, family: the intent it was
+-- made for (intent_key). generation: the controller generation that last proved it Picket's.
+-- reported_by: the edge that last reported it.
+CREATE TABLE unifi_nat_rules (
+    marker TEXT PRIMARY KEY,
+    intent_key TEXT NOT NULL,
+    owner_edge TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    rule_id TEXT,
+    state TEXT NOT NULL,
+    error_code TEXT,
+    error_detail TEXT,
+    reported_by TEXT NOT NULL,
+    first_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT;
+
 -- Controller writes requested from the UI, listed in the designated edge's manifest while
 -- `requested` and younger than the write lifetime; then `accepted`, `verified` or `failed` as
 -- the edge reports, and `verified` once a complete read shows it. op_json: the `unifi::WriteOp`.
@@ -2596,6 +2664,9 @@ mod tests {
         "unifi_controller",
         "unifi_edge_state",
         "unifi_membership",
+        "unifi_nat_results",
+        "unifi_nat_rules",
+        "unifi_network_status",
         "unifi_reads",
         "unifi_sites",
         "unifi_topology",

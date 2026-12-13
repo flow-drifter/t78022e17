@@ -83,7 +83,7 @@ struct Redirect {
 pub(crate) struct Apply {
     #[serde(deserialize_with = "interfaces")]
     interfaces: Vec<Interface>,
-    redirect: Option<Redirect>,
+    redirect: Vec<Redirect>,
 }
 
 impl Apply {
@@ -99,12 +99,16 @@ impl Apply {
                     mode: i.mode,
                 })
                 .collect(),
-            redirect: self.redirect.map(|r| RedirectCheck {
-                interfaces: r.interfaces.into_iter().map(|Ifname(s)| s).collect(),
-                port: r.port,
-                addr: r.addr,
-                ipv6: r.ipv6,
-            }),
+            redirect: self
+                .redirect
+                .into_iter()
+                .map(|r| RedirectCheck {
+                    interfaces: r.interfaces.into_iter().map(|Ifname(s)| s).collect(),
+                    port: r.port,
+                    addr: r.addr,
+                    ipv6: r.ipv6,
+                })
+                .collect(),
         };
         Desired::from_request(&r)
     }

@@ -145,7 +145,7 @@ pub fn ifs(list: &[(&str, FwMode)]) -> Vec<InterfaceMode> {
 pub fn req(list: &[(&str, FwMode)]) -> ApplyRequest {
     ApplyRequest {
         interfaces: ifs(list),
-        redirect: None,
+        redirect: vec![],
     }
 }
 

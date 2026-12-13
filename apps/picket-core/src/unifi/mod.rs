@@ -33,6 +33,7 @@
 
 pub mod api;
 pub mod ingest;
+pub mod nat;
 pub mod store;
 pub mod topology;
 
@@ -204,6 +205,10 @@ pub struct Inputs {
     /// By site.
     pub snapshots: BTreeMap<String, Snapshot>,
     pub bindings: Vec<Binding>,
+    /// The listeners integrated edges reported for their redirects ([`nat::note_networks`]).
+    pub nat_targets: nat::Targets,
+    /// Every NAT rule Picket created that isn't gone ([`nat::load_rules`]).
+    pub nat_rules: Vec<nat::RuleRow>,
 }
 
 /// An assignment issued to an edge.
@@ -371,7 +376,7 @@ pub fn misleading_name(name: &str, profile: &str) -> bool {
 }
 
 /// Remote-user VPN and site-to-site networks: their clients arrive routed.
-fn routed(purpose: &str) -> bool {
+pub(crate) fn routed(purpose: &str) -> bool {
     matches!(purpose, "remote-user-vpn" | "site-vpn" | "vpn-client")
 }
 
@@ -552,6 +557,8 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
         controller: rows.controller,
         snapshots,
         bindings: rows.bindings,
+        nat_targets: rows.nat_targets,
+        nat_rules: rows.nat_rules,
     })
 }
 
