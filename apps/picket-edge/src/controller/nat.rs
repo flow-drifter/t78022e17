@@ -150,17 +150,22 @@ fn flag(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// Whether a port filter (`"53"`, `"53,853"`, `"1-1024"`; empty: any) holds port 53.
-fn holds_53(p: &str) -> bool {
-    let p = p.trim();
-    p.is_empty()
-        || p.split(',').any(|part| match part.split_once('-') {
-            Some((a, b)) => {
-                a.trim().parse::<u16>().is_ok_and(|a| a <= DNS_PORT)
-                    && b.trim().parse::<u16>().is_ok_and(|b| b >= DNS_PORT)
-            }
-            None => part.trim().parse::<u16>() == Ok(DNS_PORT),
-        })
+/// Whether a port list includes DNS. An unrecognised filter cannot rule out a conflict.
+fn holds_53(ports: &str) -> Option<bool> {
+    if ports.trim().is_empty() {
+        return Some(true);
+    }
+    let mut found = false;
+    for part in ports.split(',') {
+        let (lo, hi) = part.split_once('-').unwrap_or((part, part));
+        let lo = lo.trim().parse::<u16>().ok()?;
+        let hi = hi.trim().parse::<u16>().ok()?;
+        if lo == 0 || lo > hi {
+            return None;
+        }
+        found |= (lo..=hi).contains(&DNS_PORT);
+    }
+    Some(found)
 }
 
 /// The translated port, as a number or text.
@@ -209,7 +214,10 @@ impl Rule {
         let proto = s(&self.raw, "protocol").unwrap_or("all").to_ascii_lowercase();
         let proto_ok = proto.contains("tcp") || proto.contains("udp") || proto == "all";
         let dst = self.raw.get("destination_filter").cloned().unwrap_or(Value::Null);
-        let port_ok = flag(&dst, "invert_port") || holds_53(s(&dst, "port").unwrap_or(""));
+        // Missing or group-based filters give no proof that port 53 is excluded.
+        let port_ok = s(&dst, "port")
+            .and_then(holds_53)
+            .is_none_or(|includes| includes != flag(&dst, "invert_port"));
         ingress_ok && fam_ok && proto_ok && port_ok
     }
 
@@ -999,12 +1007,12 @@ mod tests {
 
     #[test]
     fn port_filters_and_ingress_decide_what_a_rule_touches() {
-        assert!(holds_53(""));
-        assert!(holds_53("53"));
-        assert!(holds_53("853,53"));
-        assert!(holds_53("1-1024"));
-        assert!(!holds_53("853"));
-        assert!(!holds_53("54-100"));
+        assert_eq!(holds_53(""), Some(true));
+        assert_eq!(holds_53("53"), Some(true));
+        assert_eq!(holds_53("853,53"), Some(true));
+        assert_eq!(holds_53("1-1024"), Some(true));
+        assert_eq!(holds_53("853"), Some(false));
+        assert_eq!(holds_53("54-100"), Some(false));
         let r = |mut v: Value| {
             v["_id"] = json!("cccccccccccccccccccccccc");
             rule(v)
@@ -1020,6 +1028,18 @@ mod tests {
             r(json!({"type": "DNAT", "destination_filter": {"port": "443", "invert_port": true}}))
                 .touches("n", Family::Ipv4)
         );
+        for invert in [true, false] {
+            assert!(
+                r(json!({"type": "DNAT", "destination_filter": {"port": "unknown", "invert_port": invert}}))
+                    .touches("n", Family::Ipv4)
+            );
+        }
+        for ports in ["", "53", "20-80", "80,53"] {
+            assert!(
+                !r(json!({"type": "DNAT", "destination_filter": {"port": ports, "invert_port": true}}))
+                    .touches("n", Family::Ipv4)
+            );
+        }
         assert!(!r(json!({"type": "DNAT", "in_interface": "m"})).touches("n", Family::Ipv4));
         assert!(!r(json!({"type": "DNAT", "is_predefined": true})).touches("n", Family::Ipv4));
     }

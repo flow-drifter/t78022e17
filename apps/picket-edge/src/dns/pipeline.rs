@@ -597,6 +597,18 @@ fn profile_refusal(named: bool, proto: Proto, to: &ReplyTo<'_>, rb: &ReplyBuf, t
     out
 }
 
+fn arrival_of(inb: &Inbound<'_>) -> Option<super::assigned::Arrival> {
+    inb.local.map(|ours| super::assigned::Arrival {
+        transport: if inb.proto == Proto::Udp {
+            crate::gateway::sockdiag::Transport::Udp
+        } else {
+            crate::gateway::sockdiag::Transport::Tcp
+        },
+        peer: inb.client,
+        ours,
+    })
+}
+
 /// Handles one query, writing its reply into `buf`.
 async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&mut Delivery>) -> Outbound {
     let start = Instant::now();
@@ -653,15 +665,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     let src = inb.client.ip().to_canonical();
     // An integrated edge's choice follows the applied UniFi assignment (#729).
     let resolved = super::assigned::integrated(&rt).then(|| {
-        let arrival = inb.local.map(|ours| super::assigned::Arrival {
-            transport: if inb.proto == Proto::Udp {
-                crate::gateway::sockdiag::Transport::Udp
-            } else {
-                crate::gateway::sockdiag::Transport::Tcp
-            },
-            peer: inb.client,
-            ours,
-        });
+        let arrival = arrival_of(&inb);
         super::assigned::resolve_arrived(edge, &rt, src, inb.ingress, inb.named_profile, arrival)
     });
     let (device, dkey) = match &resolved {

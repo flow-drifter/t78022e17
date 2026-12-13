@@ -335,90 +335,21 @@ pub fn status(
                 family: f,
                 ..Default::default()
             };
-            if p.redirect != RedirectMode::Off {
-                if let Some(why) = &blocked {
+            if let Some(why) = &blocked {
+                if p.redirect != RedirectMode::Off {
                     fs.dns = DnsState::Unavailable;
                     fs.dns_reason = Some(why.clone());
-                } else if let Some(l) = link {
-                    let redirected = p.redirected().contains(&f);
-                    match coverage(helper, &l.interface, f) {
-                        Some(d)
-                            if redirected
-                                && d.reason.is_none()
-                                && listener_target(cfg, &l.interface, f).is_none() =>
-                        {
-                            fs.dns = DnsState::Missing;
-                            fs.dns_reason = Some(format!(
-                                "no dns listener serves {} on the network's interface",
-                                f.as_str()
-                            ));
-                        }
-                        Some(d) => {
-                            fs.dns = match d.coverage.as_str() {
-                                "redirect" if redirected && redirect_proven(cfg, helper, &l.interface, f) => {
-                                    DnsState::Redirect
-                                }
-                                "redirect" => {
-                                    fs.dns_reason = Some(
-                                        "the redirect isn't proven to reach the current listener yet".into(),
-                                    );
-                                    DnsState::Missing
-                                }
-                                "reject" if !redirected => DnsState::Reject,
-                                _ => DnsState::Missing,
-                            };
-                            if fs.dns_reason.is_none() {
-                                fs.dns_reason.clone_from(&d.reason);
-                            }
-                        }
-                        None if listener_target(cfg, &l.interface, Family::Ipv4).is_none() => {
-                            fs.dns = DnsState::Missing;
-                            fs.dns_reason = Some("no dns listener serves the network's interface".into());
-                        }
-                        None => {
-                            fs.dns = DnsState::Missing;
-                            fs.dns_reason = Some("not checked yet".into());
-                        }
-                    }
-                    if redirected {
-                        let bound = target(cfg, listeners, l, f);
-                        fs.target = bound.filter(|t| proven.contains(t));
-                        if fs.target.is_none() && fs.dns_reason.is_none() && fs.dns != DnsState::Redirect {
-                            fs.dns_reason = Some(match (bound, f) {
-                                (Some(t), _) => format!("the listener at {t} hasn't answered a probe yet"),
-                                (None, Family::Ipv6) => {
-                                    "no bound listener or IPv6 gateway address to redirect to".into()
-                                }
-                                (None, Family::Ipv4) => "no bound listener to redirect to".into(),
-                            });
-                        }
-                    }
                 }
-            }
-            if p.destination != FwMode::Off {
-                if let Some(why) = &blocked {
+                if p.destination != FwMode::Off {
                     fs.destination = DestinationState::Unavailable;
                     fs.destination_reason = Some(why.clone());
-                } else if let Some(l) = link {
-                    match helper
-                        .fw_networks
-                        .iter()
-                        .find(|n| n.interface == l.interface && n.family == f.as_str())
-                    {
-                        Some(n) => {
-                            fs.destination = match n.state.as_str() {
-                                "active" => DestinationState::Active,
-                                "no_block" => DestinationState::NoBlock,
-                                "partial" => DestinationState::Partial,
-                                _ => DestinationState::Unavailable,
-                            };
-                            fs.destination_reason.clone_from(&n.reason);
-                        }
-                        None => {
-                            fs.destination = DestinationState::Unavailable;
-                            fs.destination_reason = Some("not checked yet".into());
-                        }
-                    }
+                }
+            } else if let Some(l) = link {
+                if p.redirect != RedirectMode::Off {
+                    dns_status(&mut fs, cfg, p, helper, l, listeners, proven);
+                }
+                if p.destination != FwMode::Off {
+                    destination_status(&mut fs, helper, l);
                 }
             }
             s.families.push(fs);
@@ -426,6 +357,87 @@ pub fn status(
         out.push(s);
     }
     out
+}
+
+fn dns_status(
+    fs: &mut FamilyStatus,
+    cfg: &EdgeConfig,
+    p: &NetworkPolicy,
+    helper: &HelperConditions,
+    l: &Link,
+    listeners: &[ListenerStatus],
+    proven: &BTreeSet<SocketAddr>,
+) {
+    let f = fs.family;
+    let redirected = p.redirected().contains(&f);
+    match coverage(helper, &l.interface, f) {
+        Some(d) if redirected && d.reason.is_none() && listener_target(cfg, &l.interface, f).is_none() => {
+            fs.dns = DnsState::Missing;
+            fs.dns_reason = Some(format!(
+                "no dns listener serves {} on the network's interface",
+                f.as_str()
+            ));
+        }
+        Some(d) => {
+            fs.dns = match d.coverage.as_str() {
+                "redirect" if redirected && redirect_proven(cfg, helper, &l.interface, f) => {
+                    DnsState::Redirect
+                }
+                "redirect" => {
+                    fs.dns_reason =
+                        Some("the redirect isn't proven to reach the current listener yet".into());
+                    DnsState::Missing
+                }
+                "reject" if !redirected => DnsState::Reject,
+                _ => DnsState::Missing,
+            };
+            if fs.dns_reason.is_none() {
+                fs.dns_reason.clone_from(&d.reason);
+            }
+        }
+        None if listener_target(cfg, &l.interface, Family::Ipv4).is_none() => {
+            fs.dns = DnsState::Missing;
+            fs.dns_reason = Some("no dns listener serves the network's interface".into());
+        }
+        None => {
+            fs.dns = DnsState::Missing;
+            fs.dns_reason = Some("not checked yet".into());
+        }
+    }
+    if redirected {
+        let bound = target(cfg, listeners, l, f);
+        fs.target = bound.filter(|t| proven.contains(t));
+        if fs.target.is_none() && fs.dns_reason.is_none() && fs.dns != DnsState::Redirect {
+            fs.dns_reason = Some(match (bound, f) {
+                (Some(t), _) => format!("the listener at {t} hasn't answered a probe yet"),
+                (None, Family::Ipv6) => "no bound listener or IPv6 gateway address to redirect to".into(),
+                (None, Family::Ipv4) => "no bound listener to redirect to".into(),
+            });
+        }
+    }
+}
+
+fn destination_status(fs: &mut FamilyStatus, helper: &HelperConditions, l: &Link) {
+    let f = fs.family;
+    match helper
+        .fw_networks
+        .iter()
+        .find(|n| n.interface == l.interface && n.family == f.as_str())
+    {
+        Some(n) => {
+            fs.destination = match n.state.as_str() {
+                "active" => DestinationState::Active,
+                "no_block" => DestinationState::NoBlock,
+                "partial" => DestinationState::Partial,
+                _ => DestinationState::Unavailable,
+            };
+            fs.destination_reason.clone_from(&n.reason);
+        }
+        None => {
+            fs.destination = DestinationState::Unavailable;
+            fs.destination_reason = Some("not checked yet".into());
+        }
+    }
 }
 
 /// The heartbeat's `unifi_networks`.

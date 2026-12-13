@@ -926,48 +926,7 @@ impl Worker {
             Vec::new()
         };
         if inv.complete {
-            self.known_macs = inv
-                .sites
-                .iter()
-                .flat_map(|s| {
-                    s.clients
-                        .iter()
-                        .map(|c| c.mac.clone())
-                        .chain(s.devices.iter().map(|d| d.mac.clone()))
-                })
-                .collect();
-            self.known_v4 = inv
-                .sites
-                .iter()
-                .flat_map(|s| &s.clients)
-                .map(|c| {
-                    let v4 = c
-                        .ips
-                        .iter()
-                        .filter_map(|a| match a {
-                            std::net::IpAddr::V4(v) => Some(*v),
-                            std::net::IpAddr::V6(_) => None,
-                        })
-                        .collect();
-                    (c.mac.clone(), v4)
-                })
-                .collect();
-            self.known_v6 = inv
-                .sites
-                .iter()
-                .flat_map(|s| &s.clients)
-                .map(|c| {
-                    let v6 = c
-                        .ips
-                        .iter()
-                        .filter_map(|a| match a {
-                            std::net::IpAddr::V6(v) => Some(*v),
-                            std::net::IpAddr::V4(_) => None,
-                        })
-                        .collect();
-                    (c.mac.clone(), v6)
-                })
-                .collect();
+            self.remember_devices(&inv);
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
             self.last_at = Some(Instant::now());
@@ -1025,6 +984,51 @@ impl Worker {
             self.next_read = Some(now + self.backoff);
             self.backoff = (self.backoff * 2).min(every);
         }
+    }
+
+    fn remember_devices(&mut self, inv: &Inventory) {
+        self.known_macs = inv
+            .sites
+            .iter()
+            .flat_map(|s| {
+                s.clients
+                    .iter()
+                    .map(|c| c.mac.clone())
+                    .chain(s.devices.iter().map(|d| d.mac.clone()))
+            })
+            .collect();
+        self.known_v4 = inv
+            .sites
+            .iter()
+            .flat_map(|s| &s.clients)
+            .map(|c| {
+                let v4 = c
+                    .ips
+                    .iter()
+                    .filter_map(|a| match a {
+                        std::net::IpAddr::V4(v) => Some(*v),
+                        std::net::IpAddr::V6(_) => None,
+                    })
+                    .collect();
+                (c.mac.clone(), v4)
+            })
+            .collect();
+        self.known_v6 = inv
+            .sites
+            .iter()
+            .flat_map(|s| &s.clients)
+            .map(|c| {
+                let v6 = c
+                    .ips
+                    .iter()
+                    .filter_map(|a| match a {
+                        std::net::IpAddr::V6(v) => Some(*v),
+                        std::net::IpAddr::V4(_) => None,
+                    })
+                    .collect();
+                (c.mac.clone(), v6)
+            })
+            .collect();
     }
 }
 

@@ -618,23 +618,13 @@ pub(crate) async fn bound_mask(edge: &Edge) -> Option<u64> {
     Some(mask)
 }
 
-/// One reconcile pass. Returns true when something is still to retry.
-pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
+async fn retain_redirects(
+    edge: &Arc<Edge>,
+    desired: &[Arc<ListenerSpec>],
+    bound: &mut HashMap<Arc<str>, Bound>,
+) {
     let mgr = &edge.dns.listeners;
-    let active = edge.active();
-    let desired: Vec<Arc<ListenerSpec>> = active
-        .dns
-        .as_ref()
-        .map(|rt| rt.listeners.clone())
-        .unwrap_or_default();
-    let lanca_root = active.config.as_ref().and_then(|c| c.lanca_root.clone());
-    let slots = edge.dns.certs.sync(&desired, lanca_root.as_deref());
     let binds = &edge.local.allowed_binds;
-    let mut bound = mgr.bound.lock().await;
-    let mut status = vec![];
-    let mut retry = false;
-    let mut want_ids: HashSet<Arc<str>> = HashSet::new();
-
     // Close what is gone or rebinds elsewhere first, so a moved listener can take its port.
     let keep: HashSet<Arc<str>> = desired
         .iter()
@@ -702,6 +692,26 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
     if retained_changed || restore {
         persist_retained(edge).await;
     }
+}
+
+/// One reconcile pass. Returns true when something is still to retry.
+pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
+    let mgr = &edge.dns.listeners;
+    let active = edge.active();
+    let desired: Vec<Arc<ListenerSpec>> = active
+        .dns
+        .as_ref()
+        .map(|rt| rt.listeners.clone())
+        .unwrap_or_default();
+    let lanca_root = active.config.as_ref().and_then(|c| c.lanca_root.clone());
+    let slots = edge.dns.certs.sync(&desired, lanca_root.as_deref());
+    let binds = &edge.local.allowed_binds;
+    let mut bound = mgr.bound.lock().await;
+    let mut status = vec![];
+    let mut retry = false;
+    let mut want_ids: HashSet<Arc<str>> = HashSet::new();
+
+    retain_redirects(edge, &desired, &mut bound).await;
 
     for spec in &desired {
         want_ids.insert(Arc::clone(&spec.id));

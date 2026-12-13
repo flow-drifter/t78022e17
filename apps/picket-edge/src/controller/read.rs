@@ -392,14 +392,7 @@ pub struct SiteLists {
     pub tags: Option<Vec<WTag>>,
 }
 
-/// Assembles one site: bounded, normalised, membership joined. Also says whether its devices
-/// report adoption.
-pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> {
-    bound("networks", l.networks.len(), MAX_SITE_NETWORKS)?;
-    bound("devices", l.devices.len(), MAX_SITE_DEVICES)?;
-    bound("groups", l.groups.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
-    bound("tags", l.tags.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
-
+fn site_networks(l: &SiteLists) -> Result<Vec<Network>, ControllerError> {
     let mut networks = Vec::with_capacity(l.networks.len());
     let mut network_ids = BTreeSet::new();
     for n in &l.networks {
@@ -429,6 +422,58 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     }
     networks.sort_by(|a, b| a.id.cmp(&b.id));
 
+    Ok(networks)
+}
+
+fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerError> {
+    let mut devices = Vec::with_capacity(l.devices.len());
+    let mut adoption_reported = !l.devices.is_empty();
+    let mut seen = BTreeSet::new();
+    for d in &l.devices {
+        let m = need_mac("device", &d.mac)?;
+        if !seen.insert(m.clone()) {
+            return Err(twice("devices"));
+        }
+        adoption_reported &= d.adopted.is_some();
+        devices.push(DeviceInfo {
+            artwork: icon_name(&d.icon_filename).map(|custom| picket_api::unifi::Artwork {
+                custom: Some(custom),
+                ..Default::default()
+            }),
+            icon: None,
+            mac: m,
+            name: clean(d.name.as_deref().unwrap_or("")),
+            model: clean(&d.model),
+            kind: clean(&d.kind),
+            adoption: match d.adopted {
+                Some(true) => Adoption::Adopted,
+                Some(false) => Adoption::Pending,
+                None => Adoption::Unknown,
+            },
+            connected: d.state == Some(1),
+            is_gateway: is_gateway(&d.kind),
+            last_seen: d.last_seen,
+            ips: addr(d.ip.as_deref()).into_iter().collect(),
+            uplink: Uplink {
+                switch_mac: d.uplink.as_ref().and_then(|u| mac(u.uplink_mac.as_deref()?)),
+                port: d.uplink.as_ref().and_then(|u| u.uplink_remote_port),
+                ..Default::default()
+            },
+        });
+    }
+    devices.sort_by(|a, b| a.mac.cmp(&b.mac));
+    Ok((devices, adoption_reported))
+}
+
+/// Assembles one site: bounded, normalised, membership joined. Also says whether its devices
+/// report adoption.
+pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> {
+    bound("networks", l.networks.len(), MAX_SITE_NETWORKS)?;
+    bound("devices", l.devices.len(), MAX_SITE_DEVICES)?;
+    bound("groups", l.groups.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
+    bound("tags", l.tags.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
+
+    let networks = site_networks(&l)?;
     // Groups and tags: only client groups (`CLIENTS`); members by MAC.
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for g in l.groups.iter().flatten().filter(|g| g.kind == CLIENTS) {
@@ -529,42 +574,7 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     }
     bound("clients", clients.len(), MAX_SITE_CLIENTS)?;
 
-    let mut devices = Vec::with_capacity(l.devices.len());
-    let mut adoption_reported = !l.devices.is_empty();
-    let mut seen = BTreeSet::new();
-    for d in &l.devices {
-        let m = need_mac("device", &d.mac)?;
-        if !seen.insert(m.clone()) {
-            return Err(twice("devices"));
-        }
-        adoption_reported &= d.adopted.is_some();
-        devices.push(DeviceInfo {
-            artwork: icon_name(&d.icon_filename).map(|custom| picket_api::unifi::Artwork {
-                custom: Some(custom),
-                ..Default::default()
-            }),
-            icon: None,
-            mac: m,
-            name: clean(d.name.as_deref().unwrap_or("")),
-            model: clean(&d.model),
-            kind: clean(&d.kind),
-            adoption: match d.adopted {
-                Some(true) => Adoption::Adopted,
-                Some(false) => Adoption::Pending,
-                None => Adoption::Unknown,
-            },
-            connected: d.state == Some(1),
-            is_gateway: is_gateway(&d.kind),
-            last_seen: d.last_seen,
-            ips: addr(d.ip.as_deref()).into_iter().collect(),
-            uplink: Uplink {
-                switch_mac: d.uplink.as_ref().and_then(|u| mac(u.uplink_mac.as_deref()?)),
-                port: d.uplink.as_ref().and_then(|u| u.uplink_remote_port),
-                ..Default::default()
-            },
-        });
-    }
-    devices.sort_by(|a, b| a.mac.cmp(&b.mac));
+    let (mut devices, adoption_reported) = site_devices(&l)?;
     // Each uplink names its switch port's label, as that switch's port table had it.
     let labels: BTreeMap<(String, u16), String> = l
         .devices

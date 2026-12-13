@@ -585,6 +585,14 @@ pub fn resolve_arrived(
     let a = &held.assignment;
     let sel = select(&c, a, &s, named);
     out.network = sel.network;
+    // Only a proven local sender can use the gateway's stable identity.
+    if s.local
+        && s.origin == Verdict::Gateway
+        && let Some(mac) = gateway(a).and_then(|d| parse_mac(&d.mac))
+    {
+        out.device.mac = Some(mac);
+        out.key = DeviceKey::Mac(mac);
+    }
     match sel.result {
         Ok(p) => {
             out.gateway = s.local && s.origin == Verdict::Gateway;
@@ -713,7 +721,15 @@ pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
         }
         let Some(key) = c.key.as_deref() else { continue };
         let still = usable.is_some_and(|a| match key.split_once(':') {
-            Some(("group", mac)) => a.client(mac).is_some_and(|x| x.profiles.len() > 1),
+            Some(("group", mac)) => {
+                let profile = c
+                    .detail
+                    .as_ref()
+                    .and_then(|v| v.get("network")?.as_str())
+                    .and_then(|id| a.network(id)?.profile.as_ref());
+                a.client(mac)
+                    .is_some_and(|x| x.profiles.len() > 1 && profile.is_none_or(|p| !x.profiles.contains(p)))
+            }
             Some(("tag", mac)) => a
                 .device(mac)
                 .is_some_and(|x| x.adoption == Adoption::Adopted && x.profiles.len() > 1),

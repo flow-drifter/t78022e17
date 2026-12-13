@@ -782,6 +782,16 @@ async fn the_assignment_matrix_decides_every_source() {
             .all(|r| r["qname"] != "quiet.example" && r["qname"] != "replay.example")
     );
 
+    // The groups stay mapped but now include the network's profile.
+    let mut resolved = assignment();
+    resolved.networks[0].profile = Some("kids".into());
+    env.assign(&resolved, 3600).await;
+    assert!(wait_until(T, || !edge.conditions.is_set(CONFLICT, Some(&key))).await);
+    assert_eq!(udp("192.168.10.7", LAN, "resolved.example").await, Answered);
+    env.assign(&assignment(), 3600).await;
+    assert_eq!(udp("192.168.10.7", LAN, "again.example").await, Refused);
+    assert!(edge.conditions.is_set(CONFLICT, Some(&key)));
+
     // An ended lease grants nothing, and nothing falls back.
     env.assign(&assignment(), -1).await;
     assert_eq!(udp("192.168.10.8", LAN, "expired.example").await, Refused);
@@ -1510,6 +1520,8 @@ async fn only_a_proven_local_origin_gets_the_gateways_profile() {
         );
         let r = env.record("q", &name).await;
         assert_eq!(r["profile"], "infra", "{host} {proto:?}: {r}");
+        assert_eq!(r["mac"], mac_text(15));
+        assert_eq!(r["device_key"], format!("mac:{}", mac_text(15)));
         assert!(r["refusal"].is_null(), "{r}");
         if proto != Proto::Udp {
             // Named: only the gateway's own profile.

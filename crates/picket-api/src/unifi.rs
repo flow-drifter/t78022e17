@@ -695,6 +695,10 @@ impl Topology {
                 return Err("gap: an interval with a reason".into());
             }
         }
+        self.check_events()
+    }
+
+    fn check_events(&self) -> Result<(), String> {
         if self.events.len() > MAX_TOPOLOGY_EVENTS {
             return Err(format!("events: over {MAX_TOPOLOGY_EVENTS}"));
         }
@@ -799,45 +803,46 @@ pub fn subnet_contains(s: &str, addr: IpAddr) -> bool {
     }
 }
 
+fn text(what: &str, s: &str) -> Result<(), String> {
+    if s.len() > MAX_TEXT || s.chars().any(char::is_control) {
+        return Err(format!(
+            "{what}: at most {MAX_TEXT} bytes without control characters"
+        ));
+    }
+    Ok(())
+}
+fn id(what: &str, s: &str) -> Result<(), String> {
+    if !is_object_id(s) {
+        return Err(format!("{what}: {s:?} is not a controller id"));
+    }
+    Ok(())
+}
+fn mac(what: &str, s: &str) -> Result<(), String> {
+    if !is_mac(s) {
+        return Err(format!("{what}: {s:?} is not a lowercase MAC"));
+    }
+    Ok(())
+}
+fn unique<'a>(what: &str, ids: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for i in ids {
+        if !seen.insert(i) {
+            return Err(format!("{what} {i:?} is listed twice"));
+        }
+    }
+    Ok(())
+}
+fn bound(what: &str, n: usize, max: usize) -> Result<(), String> {
+    if n > max {
+        return Err(format!("{what}: {n} entries, over {max}"));
+    }
+    Ok(())
+}
+
 impl Inventory {
     /// Checks the read against this release's bounds and formats: what the designated edge may
     /// send and core accepts. An error names the first problem.
     pub fn check(&self) -> Result<(), String> {
-        fn text(what: &str, s: &str) -> Result<(), String> {
-            if s.len() > MAX_TEXT || s.chars().any(char::is_control) {
-                return Err(format!(
-                    "{what}: at most {MAX_TEXT} bytes without control characters"
-                ));
-            }
-            Ok(())
-        }
-        fn id(what: &str, s: &str) -> Result<(), String> {
-            if !is_object_id(s) {
-                return Err(format!("{what}: {s:?} is not a controller id"));
-            }
-            Ok(())
-        }
-        fn mac(what: &str, s: &str) -> Result<(), String> {
-            if !is_mac(s) {
-                return Err(format!("{what}: {s:?} is not a lowercase MAC"));
-            }
-            Ok(())
-        }
-        fn unique<'a>(what: &str, ids: impl Iterator<Item = &'a str>) -> Result<(), String> {
-            let mut seen = std::collections::BTreeSet::new();
-            for i in ids {
-                if !seen.insert(i) {
-                    return Err(format!("{what} {i:?} is listed twice"));
-                }
-            }
-            Ok(())
-        }
-        fn bound(what: &str, n: usize, max: usize) -> Result<(), String> {
-            if n > max {
-                return Err(format!("{what}: {n} entries, over {max}"));
-            }
-            Ok(())
-        }
         id("read_id", &self.read_id)?;
         id("generation", &self.generation)?;
         if self.observed_at < self.started_at {
@@ -862,109 +867,121 @@ impl Inventory {
             if !sites.insert(s.id.as_str()) {
                 return Err(format!("site {:?} is listed twice", s.id));
             }
-            text("site.name", &s.name)?;
-            text("site.desc", &s.desc)?;
-            bound("networks", s.networks.len(), MAX_SITE_NETWORKS)?;
-            bound("clients", s.clients.len(), MAX_SITE_CLIENTS)?;
-            bound("devices", s.devices.len(), MAX_SITE_DEVICES)?;
-            bound("groups", s.groups.len(), MAX_SITE_GROUPS)?;
-            bound("tags", s.tags.len(), MAX_SITE_GROUPS)?;
-            // In a complete read, a list read without its capability must be empty: an absent
-            // list is never read as one without members. (An incomplete read's capabilities
-            // weren't all found; core keeps only its status.)
-            if self.complete
-                && !self.capabilities.groups
-                && (!s.groups.is_empty() || s.clients.iter().any(|c| !c.groups.is_empty()))
-            {
-                return Err("groups: listed without the groups capability".into());
-            }
-            if self.complete && !self.capabilities.tags && !s.tags.is_empty() {
-                return Err("tags: listed without the tags capability".into());
-            }
-            unique("network", s.networks.iter().map(|n| n.id.as_str()))?;
-            unique("client", s.clients.iter().map(|c| c.mac.as_str()))?;
-            unique("device", s.devices.iter().map(|d| d.mac.as_str()))?;
-            unique("group", s.groups.iter().map(|g| g.id.as_str()))?;
-            unique("tag", s.tags.iter().map(|g| g.id.as_str()))?;
-            for n in &s.networks {
-                id("network.id", &n.id)?;
-                text("network.name", &n.name)?;
-                text("network.purpose", &n.purpose)?;
-                bound("network.subnets", n.subnets.len(), MAX_SUBNETS)?;
-                if let Some(bad) = n.subnets.iter().find(|x| parse_subnet(x).is_none()) {
-                    return Err(format!(
-                        "network.subnets: {bad:?} is not an address with its prefix"
-                    ));
-                }
-            }
-            for c in &s.clients {
-                mac("client.mac", &c.mac)?;
-                for t in [
-                    &c.name,
-                    &c.hostname,
-                    &c.oui,
-                    &c.network_id,
-                    &c.uplink.essid,
-                    &c.uplink.port_name,
-                ] {
-                    text("client text", t.as_deref().unwrap_or(""))?;
-                }
-                bound("client.ips", c.ips.len(), MAX_ADDRESSES)?;
-                bound("client.groups", c.groups.len(), MAX_SITE_GROUPS)?;
-                for g in &c.groups {
-                    id("client.groups", g)?;
-                }
-                if let Some(n) = &c.network_id {
-                    id("client.network_id", n)?;
-                }
-            }
-            for d in &s.devices {
-                mac("device.mac", &d.mac)?;
-                text("device.name", &d.name)?;
-                text("device.model", &d.model)?;
-                text("device.type", &d.kind)?;
-                text("device.port_name", d.uplink.port_name.as_deref().unwrap_or(""))?;
-                bound("device.ips", d.ips.len(), MAX_ADDRESSES)?;
-            }
-            for g in s.groups.iter().chain(&s.tags) {
-                id("group.id", &g.id)?;
-                text("group.name", &g.name)?;
-                bound("group.members", g.members.len(), MAX_GROUP_MEMBERS)?;
-                if let Some(m) = g.members.iter().find(|m| !is_mac(m)) {
-                    return Err(format!("group.members: {m:?} is not a lowercase MAC"));
-                }
-                unique("group member", g.members.iter().map(String::as_str))?;
-            }
-            // A client's groups are exactly the groups that list it, and every member is a
-            // client: the two sides of a membership agree, so neither can grant what the other
-            // took away.
-            let mut by_member: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
-                std::collections::BTreeMap::new();
-            for g in &s.groups {
-                for m in &g.members {
-                    by_member.entry(m.as_str()).or_default().insert(g.id.as_str());
-                }
-            }
-            let empty = std::collections::BTreeSet::new();
-            for c in &s.clients {
-                let listed: std::collections::BTreeSet<&str> = c.groups.iter().map(String::as_str).collect();
-                if listed.len() != c.groups.len()
-                    || &listed != by_member.get(c.mac.as_str()).unwrap_or(&empty)
-                {
-                    return Err(format!(
-                        "client {:?}: its groups and the groups' members disagree",
-                        c.mac
-                    ));
-                }
-            }
-            let clients: std::collections::BTreeSet<&str> =
-                s.clients.iter().map(|c| c.mac.as_str()).collect();
-            if let Some(m) = by_member.keys().find(|m| !clients.contains(*m)) {
-                return Err(format!("group member {m:?} is not a client of the site"));
+            self.check_site(s)?;
+            check_members(s)?;
+            check_memberships(s)?;
+        }
+        Ok(())
+    }
+
+    fn check_site(&self, s: &SiteInventory) -> Result<(), String> {
+        text("site.name", &s.name)?;
+        text("site.desc", &s.desc)?;
+        bound("networks", s.networks.len(), MAX_SITE_NETWORKS)?;
+        bound("clients", s.clients.len(), MAX_SITE_CLIENTS)?;
+        bound("devices", s.devices.len(), MAX_SITE_DEVICES)?;
+        bound("groups", s.groups.len(), MAX_SITE_GROUPS)?;
+        bound("tags", s.tags.len(), MAX_SITE_GROUPS)?;
+        // In a complete read, a list read without its capability must be empty: an absent
+        // list is never read as one without members. (An incomplete read's capabilities
+        // weren't all found; core keeps only its status.)
+        if self.complete
+            && !self.capabilities.groups
+            && (!s.groups.is_empty() || s.clients.iter().any(|c| !c.groups.is_empty()))
+        {
+            return Err("groups: listed without the groups capability".into());
+        }
+        if self.complete && !self.capabilities.tags && !s.tags.is_empty() {
+            return Err("tags: listed without the tags capability".into());
+        }
+        unique("network", s.networks.iter().map(|n| n.id.as_str()))?;
+        unique("client", s.clients.iter().map(|c| c.mac.as_str()))?;
+        unique("device", s.devices.iter().map(|d| d.mac.as_str()))?;
+        unique("group", s.groups.iter().map(|g| g.id.as_str()))?;
+        unique("tag", s.tags.iter().map(|g| g.id.as_str()))?;
+        for n in &s.networks {
+            id("network.id", &n.id)?;
+            text("network.name", &n.name)?;
+            text("network.purpose", &n.purpose)?;
+            bound("network.subnets", n.subnets.len(), MAX_SUBNETS)?;
+            if let Some(bad) = n.subnets.iter().find(|x| parse_subnet(x).is_none()) {
+                return Err(format!(
+                    "network.subnets: {bad:?} is not an address with its prefix"
+                ));
             }
         }
         Ok(())
     }
+}
+
+fn check_members(s: &SiteInventory) -> Result<(), String> {
+    for c in &s.clients {
+        mac("client.mac", &c.mac)?;
+        for t in [
+            &c.name,
+            &c.hostname,
+            &c.oui,
+            &c.network_id,
+            &c.uplink.essid,
+            &c.uplink.port_name,
+        ] {
+            text("client text", t.as_deref().unwrap_or(""))?;
+        }
+        bound("client.ips", c.ips.len(), MAX_ADDRESSES)?;
+        bound("client.groups", c.groups.len(), MAX_SITE_GROUPS)?;
+        for g in &c.groups {
+            id("client.groups", g)?;
+        }
+        if let Some(n) = &c.network_id {
+            id("client.network_id", n)?;
+        }
+    }
+    for d in &s.devices {
+        mac("device.mac", &d.mac)?;
+        text("device.name", &d.name)?;
+        text("device.model", &d.model)?;
+        text("device.type", &d.kind)?;
+        text("device.port_name", d.uplink.port_name.as_deref().unwrap_or(""))?;
+        bound("device.ips", d.ips.len(), MAX_ADDRESSES)?;
+    }
+    for g in s.groups.iter().chain(&s.tags) {
+        id("group.id", &g.id)?;
+        text("group.name", &g.name)?;
+        bound("group.members", g.members.len(), MAX_GROUP_MEMBERS)?;
+        if let Some(m) = g.members.iter().find(|m| !is_mac(m)) {
+            return Err(format!("group.members: {m:?} is not a lowercase MAC"));
+        }
+        unique("group member", g.members.iter().map(String::as_str))?;
+    }
+    Ok(())
+}
+
+fn check_memberships(s: &SiteInventory) -> Result<(), String> {
+    // A client's groups are exactly the groups that list it, and every member is a
+    // client: the two sides of a membership agree, so neither can grant what the other
+    // took away.
+    let mut by_member: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for g in &s.groups {
+        for m in &g.members {
+            by_member.entry(m.as_str()).or_default().insert(g.id.as_str());
+        }
+    }
+    let empty = std::collections::BTreeSet::new();
+    for c in &s.clients {
+        let listed: std::collections::BTreeSet<&str> = c.groups.iter().map(String::as_str).collect();
+        if listed.len() != c.groups.len() || &listed != by_member.get(c.mac.as_str()).unwrap_or(&empty) {
+            return Err(format!(
+                "client {:?}: its groups and the groups' members disagree",
+                c.mac
+            ));
+        }
+    }
+    let clients: std::collections::BTreeSet<&str> = s.clients.iter().map(|c| c.mac.as_str()).collect();
+    if let Some(m) = by_member.keys().find(|m| !clients.contains(*m)) {
+        return Err(format!("group member {m:?} is not a client of the site"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------

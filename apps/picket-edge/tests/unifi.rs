@@ -390,46 +390,8 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
             }
             None => reply(404, &json!({})),
         },
-        (Method::GET, true, "nat") => match &site.nat {
-            Some(n) => reply(200, &Value::Array(n.clone())),
-            None => reply(404, &json!({})),
-        },
-        (Method::POST, true, "nat") => match &mut site.nat {
-            Some(n) => {
-                let mut o = body.clone();
-                o["_id"] = nat_id.into();
-                o["rule_index"] = n.len().into();
-                if rewrite {
-                    o["destination_filter"]["filter_type"] = "NONE".into();
-                }
-                n.push(o.clone());
-                if lose {
-                    reply(502, &json!({}))
-                } else {
-                    reply(200, &o)
-                }
-            }
-            None => reply(404, &json!({})),
-        },
-        (Method::PUT, true, r) if r.starts_with("nat/") => {
-            let id = r.trim_start_matches("nat/");
-            match site.nat.iter_mut().flatten().find(|x| x["_id"] == id) {
-                Some(x) => {
-                    *x = body.clone();
-                    reply(200, &body)
-                }
-                None => reply(404, &json!({})),
-            }
-        }
-        (Method::DELETE, true, r) if r.starts_with("nat/") => {
-            let id = r.trim_start_matches("nat/").to_owned();
-            match &mut site.nat {
-                Some(n) if n.iter().any(|x| x["_id"] == id.as_str()) => {
-                    n.retain(|x| x["_id"] != id.as_str());
-                    reply(200, &json!({}))
-                }
-                _ => reply(404, &json!({})),
-            }
+        (method, true, r) if r == "nat" || r.starts_with("nat/") => {
+            nat_reply(site, method, r, body, nat_id, rewrite, lose)
         }
         (Method::GET, true, "network-members-groups") => reply(200, &Value::Array(site.groups.clone())),
         (Method::POST, true, "network-members-group") => {
@@ -450,6 +412,61 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
                     reply(200, &body)
                 }
                 None => reply(404, &json!({})),
+            }
+        }
+        _ => reply(404, &json!({})),
+    }
+}
+
+fn nat_reply(
+    site: &mut Site,
+    method: Method,
+    path: &str,
+    body: Value,
+    nat_id: String,
+    rewrite: bool,
+    lose: bool,
+) -> Response<Full<Bytes>> {
+    match (method, path) {
+        (Method::GET, "nat") => match &site.nat {
+            Some(n) => reply(200, &Value::Array(n.clone())),
+            None => reply(404, &json!({})),
+        },
+        (Method::POST, "nat") => match &mut site.nat {
+            Some(n) => {
+                let mut o = body.clone();
+                o["_id"] = nat_id.into();
+                o["rule_index"] = n.len().into();
+                if rewrite {
+                    o["destination_filter"]["filter_type"] = "NONE".into();
+                }
+                n.push(o.clone());
+                if lose {
+                    reply(502, &json!({}))
+                } else {
+                    reply(200, &o)
+                }
+            }
+            None => reply(404, &json!({})),
+        },
+        (Method::PUT, r) if r.starts_with("nat/") => {
+            let id = r.trim_start_matches("nat/");
+            match site.nat.iter_mut().flatten().find(|x| x["_id"] == id) {
+                Some(x) => {
+                    *x = body.clone();
+                    reply(200, &body)
+                }
+                None => reply(404, &json!({})),
+            }
+        }
+        (Method::DELETE, r) if r.starts_with("nat/") => {
+            let id = r.trim_start_matches("nat/").to_owned();
+            match &mut site.nat {
+                Some(n) if n.iter().any(|x| x["_id"] == id.as_str()) => {
+                    n.retain(|x| x["_id"] != id.as_str());
+                    reply(200, &json!({}))
+                }
+                _ => reply(404, &json!({})),
             }
         }
         _ => reply(404, &json!({})),

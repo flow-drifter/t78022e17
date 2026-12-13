@@ -282,29 +282,31 @@ pub fn parse(text: &[u8]) -> Result<LocalConfig> {
         c.release_keys = keys.into_iter().map(|k| k.trim().to_owned()).collect();
     }
     c.data_dir = raw.data_dir;
-    if let Some(w) = raw.unifi_webhook {
-        let listen = w
-            .listen
-            .parse::<SocketAddr>()
-            .map_err(|_| anyhow!("edge.json: unifi_webhook.listen isn't ip:port"))?;
-        if !crate::controller::webhook::WebhookConfig::listen_ok(&listen) {
-            bail!(
-                "edge.json: unifi_webhook.listen must be a loopback address (front it with a local HTTPS proxy)"
-            );
-        }
-        if !crate::controller::webhook::WebhookConfig::token_ok(&w.token) {
-            bail!("edge.json: unifi_webhook.token must be 32–128 of A-Z, a-z, 0-9, - and _");
-        }
-        c.unifi_webhook = Some(crate::controller::webhook::WebhookConfig {
-            listen,
-            token: w.token,
-        });
-    }
+    c.unifi_webhook = raw.unifi_webhook.map(parse_webhook).transpose()?;
     if let Some(g) = raw.gateway_origin {
         g.validate().map_err(|e| anyhow!("edge.json: {e}"))?;
         c.gateway_origin = g;
     }
     Ok(c)
+}
+
+fn parse_webhook(w: RawWebhook) -> Result<crate::controller::webhook::WebhookConfig> {
+    let listen = w
+        .listen
+        .parse::<SocketAddr>()
+        .map_err(|_| anyhow!("edge.json: unifi_webhook.listen isn't ip:port"))?;
+    if !crate::controller::webhook::WebhookConfig::listen_ok(&listen) {
+        bail!(
+            "edge.json: unifi_webhook.listen must be a loopback address (front it with a local HTTPS proxy)"
+        );
+    }
+    if !crate::controller::webhook::WebhookConfig::token_ok(&w.token) {
+        bail!("edge.json: unifi_webhook.token must be 32–128 of A-Z, a-z, 0-9, - and _");
+    }
+    Ok(crate::controller::webhook::WebhookConfig {
+        listen,
+        token: w.token,
+    })
 }
 
 /// Loads `edge.json`. A missing file is an empty config (a first start before `setup`, or a
