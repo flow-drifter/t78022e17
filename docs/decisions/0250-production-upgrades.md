@@ -62,8 +62,9 @@ device. A supported hello resumes normal publication.
    shutdown up to ten seconds before exiting. The failed target exits 78 after rollback.
    Stop retrying and deploy the previous binary or a corrected release. A below-floor
    refusal also exits 78. Inspect the diagnostic to distinguish these cases.
-   The systemd unit stops on 78. The container entry point
-   reports the refusal and exits cleanly to stop on-failure restarts.
+   The systemd unit stops on 78. For `run` (the container default), the entry point
+   logs the refusal and exits 0 to stop Docker's on-failure restarts. Offline commands
+   such as `retry-upgrade` and `recover` return 78 to the caller on a configuration refusal.
 6. To retry the same release after fixing a transient problem, such as a busy port,
    stop core and run `picket-core retry-upgrade --data-dir DIR` with the failed release's
    binary as the service user. Start core normally. The command requires a completed

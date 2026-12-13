@@ -1,9 +1,7 @@
 #!/bin/sh
-# Entry point of the picket-core container (pipelines.md §10): runs picket-core with the
-# container's arguments (default: run --data-dir /var/lib/picket-core), forwards SIGTERM and
-# SIGINT to it, and exits 0 when core exits 78 (EX_CONFIG), so Docker's on-failure restart
-# policy leaves it stopped as RestartPreventExitStatus=78 does for the unit. Any other exit code
-# is passed on.
+# Forward SIGTERM and SIGINT to core. Only the service maps EX_CONFIG to
+# success so Docker's on-failure policy leaves it stopped. Offline commands
+# must report refusals to the caller.
 set -u
 
 if [ "$#" -eq 0 ]; then
@@ -24,7 +22,7 @@ while :; do
     kill -0 "$child" 2>/dev/null || break
 done
 
-if [ "$status" -eq 78 ]; then
+if [ "$1" = run ] && [ "$status" -eq 78 ]; then
     echo "picket-core-container: picket-core exited with 78 (EX_CONFIG). See the startup diagnostic above." \
          "Exiting 0 so the on-failure restart policy leaves the container stopped." >&2
     exit 0

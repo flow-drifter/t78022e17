@@ -25,17 +25,31 @@ case "$1" in
         [ "$(id -u):$(id -g)" = 7443:7443 ] || exit 1
         touch "$3/container-smoke"
         ;;
-    exit-code) exit "$2" ;;
+    retry-upgrade|recover) ;;
     *) exit 1 ;;
 esac
+exit "${PROBE_STATUS:-0}"
 EOF
 chmod 755 "$work/probe/usr/bin/picket-core"
 dpkg-deb --build --root-owner-group "$work/probe" "$work/context/picket-core.deb"
 docker build --tag "$image" "$work/context"
-docker run --rm --read-only "$image"
-# The entrypoint maps core's EX_CONFIG (78) to success and propagates other failures.
-docker run --rm "$image" exit-code 78
-status=0
-docker run --rm "$image" exit-code 42 || status=$?
-[ "$status" -eq 42 ]
+check_exit() {
+    child_status=$1
+    expected=$2
+    shift 2
+    actual=0
+    docker run --rm --read-only -e "PROBE_STATUS=$child_status" "$image" "$@" || actual=$?
+    if [ "$actual" -ne "$expected" ]; then
+        echo "Expected ${1:-default} to return $expected for core exit $child_status, got $actual" >&2
+        exit 1
+    fi
+}
+
+# Only service startup translates EX_CONFIG to stop automatic restarts.
+check_exit 0 0
+check_exit 78 0
+check_exit 42 42 run --data-dir /var/lib/picket-core
+check_exit 78 78 retry-upgrade
+check_exit 78 78 recover
+check_exit 42 42 recover
 scripts/check-image.sh "$image"
