@@ -57,6 +57,7 @@ pub struct State {
     pub fail: Vec<(String, u32)>,
     pub units_out: HashMap<String, Vec<u8>>,
     pub payloads: HashMap<[u8; 32], [Vec<u8>; 3]>,
+    pub sender: Option<std::thread::JoinHandle<io::Result<u8>>>,
     pub ready: Ready,
     pub data_dir: String,
     pub bin_dir: String,
@@ -119,6 +120,7 @@ impl FakeSystem {
                 fail: vec![],
                 units_out: HashMap::new(),
                 payloads: HashMap::new(),
+                sender: None,
                 ready: Ready::All,
                 data_dir: layout.default_data_dir.into(),
                 bin_dir: layout.bin_dir.into(),
@@ -670,28 +672,29 @@ impl System for FakeSystem {
         }
         let (updater, mut edge) = UnixStream::pair()?;
         let payloads = self.st.borrow().payloads.clone();
-        std::thread::spawn(move || -> io::Result<()> {
+        let sender = std::thread::spawn(move || -> io::Result<u8> {
             let mut id = [0; 32];
             edge.read_exact(&mut id)?;
             let files = payloads
                 .get(&id)
                 .ok_or_else(|| io::Error::other("unexpected manifest"))?;
             let mut index = [0];
-            while edge.read_exact(&mut index).is_ok() {
+            loop {
+                edge.read_exact(&mut index)?;
                 if index[0] == u8::MAX {
                     edge.write_all(&[0; 40])?;
                     edge.read_exact(&mut index)?;
-                    break;
+                    return Ok(index[0]);
                 }
                 let file = &files[usize::from(index[0])];
                 edge.write_all(file)?;
                 if file.is_empty() {
-                    break;
+                    return Err(io::ErrorKind::UnexpectedEof.into());
                 }
                 edge.write_all(&index)?;
             }
-            Ok(())
         });
+        self.st.borrow_mut().sender = Some(sender);
         Ok(updater)
     }
 

@@ -352,6 +352,8 @@ fn a_snapshot_write_failure_retries_the_same_request_without_retransferring_file
         w.pending("1.5.0", Some("req"), false);
         w.sys.st.borrow_mut().fail_checkpoint.insert(point.into());
         let r = failed(&w, stage::STAGE);
+        let receipt = || w.sys.st.borrow_mut().sender.take().unwrap().join().unwrap();
+        assert_eq!(receipt().unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         assert_eq!(r.request_id.as_deref(), Some("req"));
         assert_eq!(r.version, "1.5.0");
         assert_unchanged(&w, &before);
@@ -366,6 +368,7 @@ fn a_snapshot_write_failure_retries_the_same_request_without_retransferring_file
         }
         w.pending("1.5.0", Some("req"), false);
         let r = result(w.update());
+        assert_eq!(receipt().unwrap(), u8::MAX);
         assert_eq!(r.outcome, Outcome::Ok);
         assert_eq!(r.request_id.as_deref(), Some("req"));
         assert_eq!(w.current().as_deref(), Some("1.5.0"));

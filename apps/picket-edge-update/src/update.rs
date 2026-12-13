@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
@@ -293,7 +294,7 @@ impl Run<'_> {
                 Ok(manifest) => manifest,
                 Err(e) => return fail(stage::VERIFY, e.to_string()),
             };
-        let (created_version_dir, _sender) = match release::stage(
+        let (created_version_dir, mut sender) = match release::stage(
             &self.bin,
             self.sys,
             self.gid,
@@ -326,15 +327,23 @@ impl Run<'_> {
             }
         };
 
-        // Snapshot.
-        let (snap, masked) =
-            match self.take_snapshot(&new_units, &pending, created_version_dir, current.clone()) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.discard_unapplied_snapshot(created_version_dir, &version);
-                    return fail(stage::STAGE, format!("snapshot: {e}"));
-                }
-            };
+        // Closing without a receipt makes the edge back off on a snapshot
+        // fault. A disconnected source can change policy, so don't switch.
+        let staged = self
+            .take_snapshot(&new_units, &pending, created_version_dir, current.clone())
+            .and_then(|snapshot| {
+                sender
+                    .write_all(&[u8::MAX])
+                    .context("can't acknowledge handoff")?;
+                Ok(snapshot)
+            });
+        let (snap, masked) = match staged {
+            Ok(s) => s,
+            Err(e) => {
+                self.discard_unapplied_snapshot(created_version_dir, &version);
+                return fail(stage::STAGE, e.to_string());
+            }
+        };
         // Retire, write, enable, switch, restart.
         if let Err(e) = self.apply(&snap, &new_units, &masked, &version) {
             return self.roll_back_and_finish(&snap, stage::UNITS, &e.to_string(), &pending_file);

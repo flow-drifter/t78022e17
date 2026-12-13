@@ -103,10 +103,13 @@ grants access to the admin socket.
    the stored config. If the listener status still describes a different config,
    the edge defers the handoff. The updater publishes the version directory by
    rename and saves the fingerprint, listener mask, version and run ID in
-   `bin/.update-handoff.json`. A second `0xff` acknowledges durable handoff.
-   The source holds activation steady until restart or socket closure.
-6. The updater runs the unit generator, saves the old units and link, switches
-   `bin/current` atomically and restarts the helper and edge. A pending retry
+   `bin/.update-handoff.json`. The source holds activation steady until
+   restart or socket closure.
+6. The updater runs the unit generator and saves the old units and link.
+   Only then does it send a second `0xff` to acknowledge durable handoff.
+   If the snapshot or acknowledgement fails, the updater leaves the running
+   installation alone and the edge retries with backoff. On success the updater
+   switches `bin/current` atomically and restarts the helper and edge. A pending retry
    after interruption restores the old units and link if needed and rechecks
    all local files. The source may have changed policy since the socket closed.
    Each attempt needs a fresh run ID and a live handoff, even if all files are

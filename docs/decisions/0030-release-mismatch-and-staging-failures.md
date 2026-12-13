@@ -79,8 +79,10 @@ that answers DNS, and it was working. The edge passes the approved
 The [live transfer](../edge-release.md) starts when the edge writes `pending.json`.
 A pending file alone cannot retire an install request. The updater acknowledges
 handoff after verifying and syncing every executable, publishing the version
-directory and storing the source's offline policy fingerprint. This happens
-before generating units or restarting. The edge records the request
+directory, storing the source's offline policy fingerprint, generating the
+new units and saving the rollback snapshot. A snapshot fault closes the
+socket without a receipt, so the edge backs off even for an explicit core
+request. The edge records the request
 on acknowledgement or on a terminal updater result. A restart during download
 leaves the request eligible for another attempt. If activation is interrupted
 after handoff, socket closure lets the serving edge change policy. The updater

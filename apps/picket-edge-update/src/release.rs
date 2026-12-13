@@ -120,7 +120,8 @@ pub(crate) fn restage(bin: &Dir, version: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Keep the socket open until restart so the source holds activation steady.
+/// The caller acknowledges over the returned socket once it has saved the
+/// rollback snapshot, then keeps it open until restart to hold activation steady.
 pub fn stage(
     bin: &Dir,
     sys: &dyn System,
@@ -169,7 +170,6 @@ pub fn stage(
         bin.sync()?;
     }
     bin.write_atomic(sys, HANDOFF, &serde_json::to_vec(&handoff)?, 0o640, (0, gid))?;
-    stream.write_all(&[u8::MAX])?;
     Ok((!existed, stream))
 }
 
