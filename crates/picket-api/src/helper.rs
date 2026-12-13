@@ -32,10 +32,6 @@ pub mod sets {
     pub const PICKET6: &str = "picket6";
     pub const PICKET_G4: &str = "picket-g4";
     pub const PICKET_G6: &str = "picket-g6";
-    pub const STATIC4: &str = "picket-static4";
-    pub const STATIC6: &str = "picket-static6";
-    pub const EXEMPT4: &str = "picket-exempt4";
-    pub const EXEMPT6: &str = "picket-exempt6";
     pub const TIMED: [&str; 4] = [PICKET4, PICKET6, PICKET_G4, PICKET_G6];
     /// The gateway's own destinations (#729), filled only by `gateway_grant` and matched only
     /// on the gateway's own traffic.
@@ -121,9 +117,6 @@ pub struct InterfaceMode {
 #[serde(default)]
 pub struct ApplyRequest {
     pub interfaces: Vec<InterfaceMode>,
-    #[serde(rename = "static")]
-    pub always_reachable: Vec<String>,
-    pub exempt: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect: Option<RedirectCheck>,
 }
@@ -195,8 +188,7 @@ pub struct ApplyResponse {
     /// re-assert even if a step failed now. It is persisted in `rules.json` (while that write
     /// fails, `pending` holds `persist`, retried at every re-assert).
     pub ok: bool,
-    /// Every set, chain and jump is in place right now, with the static and exempt sets' contents
-    /// (false while `disable` is in force, while a protected interface has no place for its
+    /// Every set, chain and jump is in place right now (false while `disable` is in force, while a protected interface has no place for its
     /// jump, or while a step on those objects is pending). Rule presence only (edge-firewall.md
     /// §4 `status`): the steps that don't change Picket's kernel objects — `persist` (writing
     /// `rules.json`), and reading the nat tables and the gateway's addresses for the redirect
