@@ -19,8 +19,9 @@
 //! change, the other after) makes the read `inconsistent`, so a stale side never grants a
 //! membership the other removed. A list over its bound, or a legacy reply whose `meta.count`
 //! differs from its `data`, is `truncated`, and the read incomplete: a partial list is never sent
-//! as complete. Port history (`stat/event`) is read by [`super::topology`] after a complete read,
-//! and sets `port_history`; NAT rules aren't read by this release (`nat`: false).
+//! as complete. History (`stat/event` and the wired port timeline) is read by
+//! [`super::topology`] after a complete read; the timeline sets `port_history`. NAT rules aren't
+//! read by this release (`nat`: false).
 //!
 //! Text is cut to [`MAX_TEXT`] bytes and control characters dropped; MACs are lowercased. A
 //! reply without its `data`, an object id the API couldn't have issued, a MAC that isn't one, an

@@ -531,7 +531,8 @@ pub enum TopologySource {
     /// A complete controller read (its active clients and devices).
     #[default]
     Snapshot,
-    /// The controller's event history (port and wireless connects, roams, disconnects).
+    /// The controller's history: its event list (wireless connects, roams, disconnects) and
+    /// wired port timeline (keys `p:…`).
     History,
 }
 
@@ -554,8 +555,8 @@ impl TopologySource {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct TopologyEvent {
-    /// Unique within the site: `h:<controller event id>` for history, `s:<read id>:<mac>` for a
-    /// snapshot. Core keeps an event once by key, so an overlapping or repeated read adds nothing.
+    /// Unique within the site: `h:<controller event id>` for the event list, `p:<entry id>` (or
+    /// one built from the entry) for the port timeline, `s:<read id>:<mac>` for a snapshot. Core keeps an event once by key, so an overlapping or repeated read adds nothing.
     pub key: String,
     /// When, in Unix milliseconds: the controller's event time, or the read's `observed_at`.
     pub at_ms: i64,
@@ -585,9 +586,11 @@ pub struct TopologyEvent {
 pub struct TopologyGap {
     pub from_ms: i64,
     pub to_ms: i64,
-    /// `truncated` (more history than [`MAX_HISTORY_PAGES`] pages), `unsupported` (the controller
-    /// has no readable history), `failed` (the history read failed), `backfill_bound` (the edge
-    /// was away longer than [`TOPOLOGY_BACKFILL_MS`]).
+    /// `truncated` (more history than [`MAX_HISTORY_PAGES`] pages, or a port timeline window
+    /// still full at its narrowest), `unsupported` (the controller has no readable event list),
+    /// `ports_unsupported`, `ports_forbidden` or `ports_unrecognised` (its wired port timeline is
+    /// missing, refused or in a format this release can't read), `failed` (the history read
+    /// failed), `backfill_bound` (the edge was away longer than [`TOPOLOGY_BACKFILL_MS`]).
     pub reason: String,
 }
 

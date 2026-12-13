@@ -8,9 +8,11 @@
 //! - **Reads** ([`read`]): on start, after each core (re)connect, every `refresh_s` (5 minutes
 //!   by default), on core's `controller_refresh` request, on a webhook hint ([`webhook`]), and
 //!   shortly after the neighbour table shows a MAC the last read didn't know, or an IPv4 address
-//!   for a known MAC that the last read didn't give it (a move, or an address reused).
-//!   Hints are coalesced: a read starts no sooner than [`Timing::coalesce`] after the hint and
-//!   [`Timing::min_gap`] after the last read. A failed read is retried after about ten seconds,
+//!   for a known MAC that the last read didn't give it (a move, or an address reused); an IPv6
+//!   address the read didn't give a known MAC, or a DNS refusal a newer read may lift, asks at
+//!   most once a minute ([`hints::V6_EVERY`], [`hints::REFUSAL_EVERY`]). Hints are coalesced:
+//!   a read starts no sooner than [`Timing::coalesce`] after the hint and [`Timing::min_gap`]
+//!   after the last read. A failed read is retried after about ten seconds,
 //!   backing off to `refresh_s`; a MAC still unresolved after a read is retried once.
 //! - **Inventory** goes to core whole (`POST /v1/unifi/inventory`, gzip JSON) over the edge's
 //!   own session client, complete or not: core builds assignments only from complete reads, and
@@ -24,12 +26,18 @@
 //!   `state.json` before its request goes out: one the edge stopped during is reported
 //!   `interrupted`, never sent again.
 //! - **Topology** ([`topology`]): after a complete read, in the same pass, each site's
-//!   controller history since the end core acknowledged, and the read's moves, go to core as one
-//!   timestamped batch per site (`POST /v1/unifi/topology`), separately from the inventory.
+//!   controller history (its event list and wired port timeline, [`ports`]) since the end core
+//!   acknowledged, and the read's moves, go to core as one timestamped batch per site
+//!   (`POST /v1/unifi/topology`), separately from the inventory. `port_history` says whether
+//!   every site's port timeline could be read.
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
 //!   read.
+//! - **Other integrated edges** run the same worker without a controller: they hint core that a
+//!   read is due ([`hints`]), and core asks the designated edge.
 
 pub mod client;
+pub mod hints;
+pub mod ports;
 pub mod read;
 pub mod topology;
 pub mod webhook;
@@ -38,7 +46,7 @@ pub mod write;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -76,6 +84,10 @@ pub struct Controller {
     /// `applied.controller_writes`.
     requests_known: AtomicBool,
     hinted: AtomicBool,
+    /// The DNS path refused a source that a newer read may place ([`Self::note_unresolved`]).
+    unresolved: AtomicBool,
+    /// The read hint this edge's heartbeat carries (`unifi_hint`, [`hints`]).
+    hint: arc_swap::ArcSwapOption<String>,
     wake: Notify,
 }
 
@@ -101,6 +113,20 @@ impl Controller {
     pub fn hint(&self) {
         self.hinted.store(true, SeqCst);
         self.wake.notify_one();
+    }
+
+    /// The DNS path refused a source that a newer read may place: an unknown network, or a
+    /// device whose adoption is pending or unreported. Sets a flag the worker paces
+    /// ([`hints::REFUSAL_EVERY`]); no lock, no allocation, and one atomic read while it is set.
+    pub fn note_unresolved(&self) {
+        if !self.unresolved.load(Relaxed) && !self.unresolved.swap(true, Relaxed) {
+            self.wake.notify_one();
+        }
+    }
+
+    /// The read hint for the next heartbeat (`unifi_hint`).
+    pub fn hint_id(&self) -> Option<String> {
+        self.hint.load().as_deref().cloned()
     }
 }
 
@@ -192,6 +218,14 @@ pub struct Worker {
     known_macs: HashSet<String>,
     /// The IPv4 addresses the last complete read gave each client.
     known_v4: HashMap<String, BTreeSet<std::net::Ipv4Addr>>,
+    /// And its IPv6 addresses.
+    known_v6: HashMap<String, BTreeSet<std::net::Ipv6Addr>>,
+    /// When a read for a new IPv6 address was last set.
+    last_v6: Option<Instant>,
+    /// Pacing of DNS refusals here, and an undesignated edge's hints.
+    hints: hints::Hints,
+    /// The active config makes this edge the designated one.
+    designated: bool,
     /// MACs the neighbour table showed that the last read didn't know.
     pending_macs: BTreeSet<String>,
     retried_macs: HashSet<String>,
@@ -219,6 +253,10 @@ impl Worker {
             last_at: None,
             known_macs: HashSet::new(),
             known_v4: HashMap::new(),
+            known_v6: HashMap::new(),
+            last_v6: None,
+            hints: hints::Hints::default(),
+            designated: false,
             pending_macs: BTreeSet::new(),
             retried_macs: HashSet::new(),
             refresh: None,
@@ -233,9 +271,10 @@ impl Worker {
         self.recover_interrupted().await;
         loop {
             let now = Instant::now();
-            let wake = self
-                .next_read
-                .map_or(now + self.t.tick, |n| n.min(now + self.t.tick));
+            let wake = [self.next_read, self.hints.next(self.t.retry)]
+                .into_iter()
+                .flatten()
+                .fold(now + self.t.tick, Instant::min);
             tokio::select! {
                 () = tokio::time::sleep_until(wake) => {}
                 () = self.edge.controller.wake.notified() => {}
@@ -271,6 +310,22 @@ impl Worker {
     }
 
     fn on_neighbour(&mut self, ev: Result<NeighbourEvent, broadcast::error::RecvError>) {
+        if let Err(broadcast::error::RecvError::Closed) = ev {
+            self.neighbours = self.edge.neighbours.subscribe();
+            return;
+        }
+        if !self.designated {
+            match ev {
+                Ok(NeighbourEvent::Gained { mac, ip }) => self.undesignated_gain(mac, ip),
+                // Missed changes: hint once rather than guess which.
+                Err(_) if crate::assignment::integrated(&self.edge) => {
+                    self.hints
+                        .schedule(hints::Change::Mapping, Instant::now(), self.t.coalesce);
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.client.is_none() {
             return;
         }
@@ -278,17 +333,30 @@ impl Worker {
             Ok(NeighbourEvent::Gained { mac, ip }) => {
                 let m = format_mac(&mac);
                 // Unknown, or a known client at an IPv4 address the read didn't give it (it
-                // moved, or took another's). IPv6 addresses come and go too often to chase.
-                let changed = !self.known_macs.contains(&m)
-                    || match ip {
-                        std::net::IpAddr::V4(v4) => {
-                            self.known_v4.get(&m).is_some_and(|known| !known.contains(&v4))
-                        }
-                        std::net::IpAddr::V6(_) => false,
-                    };
-                if self.last.is_some() && changed && self.pending_macs.len() < MAX_PENDING_MACS {
+                // moved, or took another's). A new IPv6 address waits longer: temporary ones
+                // come and go.
+                let (changed, v6) = if self.known_macs.contains(&m) {
+                    match ip.to_canonical() {
+                        std::net::IpAddr::V4(v4) => (
+                            self.known_v4.get(&m).is_some_and(|known| !known.contains(&v4)),
+                            false,
+                        ),
+                        std::net::IpAddr::V6(v6) => (
+                            false,
+                            !is_link_local(v6)
+                                && self.known_v6.get(&m).is_none_or(|known| !known.contains(&v6)),
+                        ),
+                    }
+                } else {
+                    (true, false)
+                };
+                if self.last.is_some() && (changed || v6) && self.pending_macs.len() < MAX_PENDING_MACS {
                     self.pending_macs.insert(m);
-                    self.soon();
+                    if changed {
+                        self.soon();
+                    } else {
+                        self.soon_v6();
+                    }
                 }
             }
             Ok(NeighbourEvent::Lost { .. }) => {}
@@ -296,6 +364,70 @@ impl Worker {
             Err(broadcast::error::RecvError::Closed) => {
                 self.neighbours = self.edge.neighbours.subscribe();
             }
+        }
+    }
+
+    /// A neighbour gain on an integrated edge without the controller ([`hints`]): only an
+    /// address in one of the assignment's local networks counts.
+    fn undesignated_gain(&mut self, mac: crate::neighbours::Mac, ip: std::net::IpAddr) {
+        let Some(held) = self.edge.assignment.held() else {
+            return;
+        };
+        let ip = ip.to_canonical();
+        let scoped = held
+            .assignment
+            .networks
+            .iter()
+            .filter(|n| !n.routed)
+            .flat_map(|n| &n.subnets)
+            .any(|s| picket_api::unifi::subnet_contains(s, ip));
+        if !scoped {
+            return;
+        }
+        let links: Vec<u32> = self
+            .edge
+            .neighbours
+            .snapshot()
+            .links_of(&ip)
+            .iter()
+            .filter(|(_, m)| *m == mac)
+            .map(|(l, _)| *l)
+            .collect();
+        let c = self.hints.gained(mac, ip, &links);
+        self.hints.schedule(c, Instant::now(), self.t.coalesce);
+    }
+
+    /// A read for a new IPv6 address: as [`Self::soon`], but at most every [`hints::V6_EVERY`].
+    fn soon_v6(&mut self) {
+        let now = Instant::now();
+        let at = (now + self.t.coalesce)
+            .max(self.last_read.map_or(now, |l| l + self.t.min_gap))
+            .max(self.last_v6.map_or(now, |l| l + hints::V6_EVERY));
+        self.last_v6 = Some(at);
+        self.next_read = Some(self.next_read.map_or(at, |n| n.min(at)));
+    }
+
+    /// An undesignated edge's step ([`hints`]).
+    fn undesignated_step(&mut self) {
+        if !crate::assignment::integrated(&self.edge) {
+            self.hints.clear();
+            self.edge.controller.hint.store(None);
+            self.edge.controller.unresolved.store(false, Relaxed);
+            return;
+        }
+        let now = Instant::now();
+        if self.edge.controller.unresolved.swap(false, Relaxed) && self.hints.refusal(now) {
+            self.hints.schedule(hints::Change::Mapping, now, self.t.coalesce);
+        }
+        let held = self.edge.assignment.held();
+        let answered = |sent_s: i64| held.as_ref().is_some_and(|h| h.lease.observed_at >= sent_s);
+        if self
+            .hints
+            .fire(now, jiff::Timestamp::now().as_second(), answered, self.t.retry)
+        {
+            let id = format!("{:016x}", rand::random::<u64>());
+            self.edge.controller.hint.store(Some(Arc::new(id)));
+            self.edge.heartbeat_now.notify_one();
         }
     }
 
@@ -371,6 +503,11 @@ impl Worker {
     pub async fn step(&mut self) {
         let cfg = self.config();
         let designated = cfg.is_some();
+        self.designated = designated;
+        if designated && self.hints.next(self.t.retry).is_some() {
+            self.hints.clear();
+            self.edge.controller.hint.store(None);
+        }
         if let Err(e) = self.sync_client(cfg) {
             self.client = None;
             self.built = None;
@@ -379,7 +516,11 @@ impl Worker {
         }
         if !designated {
             self.set_condition(None);
+            self.undesignated_step();
             return;
+        }
+        if self.edge.controller.unresolved.swap(false, Relaxed) && self.hints.refusal(Instant::now()) {
+            self.soon();
         }
         // A core (re)connect: read again so core has a current inventory.
         let s = self.edge.session.load();
@@ -645,6 +786,22 @@ impl Worker {
                     (c.mac.clone(), v4)
                 })
                 .collect();
+            self.known_v6 = inv
+                .sites
+                .iter()
+                .flat_map(|s| &s.clients)
+                .map(|c| {
+                    let v6 = c
+                        .ips
+                        .iter()
+                        .filter_map(|a| match a {
+                            std::net::IpAddr::V6(v) => Some(*v),
+                            std::net::IpAddr::V4(_) => None,
+                        })
+                        .collect();
+                    (c.mac.clone(), v6)
+                })
+                .collect();
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
             self.last_at = Some(Instant::now());
@@ -706,16 +863,9 @@ impl Worker {
 }
 
 impl Worker {
-    /// Each site's topology batch from a complete read (module docs of [`topology`]), with the
-    /// places it acknowledges; and whether every site's controller has a readable history.
-    async fn topology_batches(
-        &self,
-        client: &ControllerClient,
-        inv: &Inventory,
-    ) -> (
-        Vec<(Topology, std::collections::BTreeMap<String, topology::Place>)>,
-        bool,
-    ) {
+    /// Each site's topology batch from a complete read (module docs of [`topology`]), with what
+    /// core's acknowledgement moves; and whether every site's port timeline could be read.
+    async fn topology_batches(&mut self, client: &ControllerClient, inv: &Inventory) -> (Vec<Batch>, bool) {
         let cursors = self.edge.state.get().unifi_topology_cursor.clone();
         let generation = inv.generation.as_str();
         let at_ms = inv.observed_at.as_millisecond();
@@ -723,18 +873,11 @@ impl Worker {
         let mut supported = !inv.sites.is_empty();
         let mut out = Vec::new();
         for site in &inv.sites {
-            let places = topology::places(site);
-            let snapshot = topology::snapshot_events(
-                self.topology.base(generation, &site.id),
-                &places,
-                &inv.read_id,
-                at_ms,
-            );
             let (since, gap) = topology::history_start(
                 crate::state::TopologyCursor::get(cursors.as_ref(), generation, &site.id),
                 now_ms,
             );
-            let history = match tokio::time::timeout(
+            let list = match tokio::time::timeout(
                 self.t.read_deadline,
                 topology::read_history(client, &site.name, since, now_ms),
             )
@@ -747,27 +890,56 @@ impl Worker {
                 }
                 Err(_) => None,
             };
-            supported &= history.as_ref().is_some_and(|h| h.supported);
+            let devices = site.devices.iter().map(|d| d.mac.clone()).collect();
+            let ports = tokio::time::timeout(
+                self.t.read_deadline,
+                ports::read_ports(client, &site.name, since, now_ms, &devices),
+            )
+            .await
+            .unwrap_or_else(|_| ports::Ports {
+                reached: since,
+                ..Default::default()
+            });
+            self.topology
+                .note_ports(generation, &site.id, &ports.events, now_ms);
+            let (history, cursor) = topology::combine(since, now_ms, list, ports);
+            supported &= history.supported;
+            let places = topology::places(site);
+            let held = topology::stale(&places, self.topology.ports(generation, &site.id), at_ms);
+            let snapshot = topology::snapshot_events(
+                self.topology.base(generation, &site.id),
+                &places,
+                &held,
+                &inv.read_id,
+                at_ms,
+            );
             let b = topology::batch(
                 format!("{:016x}", rand::random::<u64>()),
                 generation,
                 &site.id,
                 Some((&inv.read_id, at_ms, snapshot)),
-                history,
+                Some(history),
                 gap,
             );
-            out.push((b, places));
+            out.push(Batch {
+                topology: b,
+                places,
+                held,
+                cursor,
+            });
         }
         (out, supported)
     }
 
-    /// Sends each batch; one core acknowledged moves its site's snapshot base and history cursor.
-    async fn send_topology(
-        &mut self,
-        core: &crate::core_client::CoreClient,
-        batches: Vec<(Topology, std::collections::BTreeMap<String, topology::Place>)>,
-    ) {
-        for (b, places) in batches {
+    /// Sends each batch; one core acknowledged moves its site's snapshot base and cursor.
+    async fn send_topology(&mut self, core: &crate::core_client::CoreClient, batches: Vec<Batch>) {
+        for Batch {
+            topology: b,
+            places,
+            held,
+            cursor,
+        } in batches
+        {
             let body = match encode_json(&b) {
                 Ok(b) => b,
                 Err(e) => {
@@ -777,8 +949,8 @@ impl Worker {
             };
             match core.post_unifi_topology(body).await {
                 Ok(TopologyAck { batch_id, .. }) if batch_id == b.batch_id => {
-                    self.topology.acknowledged(&b.generation, &b.site, places);
-                    if let Some(to) = b.history_to_ms {
+                    self.topology.acknowledged(&b.generation, &b.site, places, held);
+                    if let Some(to) = cursor {
                         let (generation, site) = (b.generation.clone(), b.site.clone());
                         if let Err(e) = self
                             .edge
@@ -802,6 +974,20 @@ impl Worker {
             }
         }
     }
+}
+
+/// One site's topology batch, and what core's acknowledgement of it moves: the snapshot base
+/// (`places`, with the places `held` back as core keeps them) and the cursor.
+struct Batch {
+    topology: Topology,
+    places: std::collections::BTreeMap<String, topology::Place>,
+    held: std::collections::BTreeMap<String, Option<topology::Place>>,
+    cursor: Option<i64>,
+}
+
+/// `fe80::/10`: a link's own, never one a read lists.
+fn is_link_local(a: std::net::Ipv6Addr) -> bool {
+    a.segments()[0] & 0xffc0 == 0xfe80
 }
 
 /// Gzip JSON of `v`.

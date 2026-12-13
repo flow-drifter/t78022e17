@@ -371,6 +371,12 @@ pub struct Heartbeat {
     /// its mode is off and nothing is reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<crate::gateway::GatewayStatus>,
+    /// An integrated edge without the UniFi controller asks for a controller read (#729): a new
+    /// random id each time (at most 64 id characters; compared for equality only). It names no
+    /// device. Core asks the designated edge for a read when the id differs from the last
+    /// heartbeat's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_hint: Option<String>,
 }
 
 /// Where the edge's diagnostic lines go (heartbeat `diag_log`, #248): its own, and those

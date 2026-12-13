@@ -33,8 +33,9 @@
 //!   filtering.
 //!
 //! An unresolved identity asks the neighbour watch for a re-read (and an unknown link the
-//! interface reader), rate-limited there; the query itself is refused, never given broader
-//! permissions while it waits.
+//! interface reader), rate-limited there; an unknown network or adoption asks for a controller
+//! read ([`crate::controller::Controller::note_unresolved`]). The query itself is refused, never
+//! given broader permissions while it waits.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -606,6 +607,11 @@ pub fn resolve_arrived(
                     if let Some(m) = s.mac {
                         raise_conflict(edge, &c, &held, sel.network, r, &m);
                     }
+                }
+                // A newer controller read may place it (a new network, a finished adoption):
+                // a flag the controller worker paces.
+                Refusal::UnknownNetwork | Refusal::PendingAdoption | Refusal::AdoptionUnknown => {
+                    edge.controller.note_unresolved();
                 }
                 _ => {}
             }

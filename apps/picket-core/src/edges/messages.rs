@@ -566,6 +566,7 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         host: _,
         diag_log,
         gateway,
+        unifi_hint,
     } = hb;
     check_boot(boot)?;
     sanitize_metrics(metrics);
@@ -586,6 +587,12 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     }
     if let Some(g) = gateway {
         sanitize_gateway(g);
+    }
+    if unifi_hint
+        .as_deref()
+        .is_some_and(|h| !picket_api::unifi::is_object_id(h))
+    {
+        *unifi_hint = None;
     }
     if let Some(d) = diag_log {
         // A reason is a short code (`picket_api::session::DiagLog`); anything else isn't kept.

@@ -69,6 +69,10 @@ struct Site {
     tags: Option<Vec<Value>>,
     /// The event list (`stat/event`), newest first; `None`: none (404).
     events: Option<Vec<Value>>,
+    /// The wired port timeline (`v2 ports/history/timeline`), each entry with its `timestamp`;
+    /// a read gets those within its `start` and `end`. `None`: none (404). The reply format is
+    /// synthetic: no raw controller reply was kept (`controller::ports` module docs).
+    timeline: Option<Vec<Value>>,
 }
 
 #[derive(Default)]
@@ -78,6 +82,8 @@ struct State {
     fail: BTreeMap<String, u16>,
     /// Every request: method and path.
     requests: Vec<(Method, String)>,
+    /// Every request's path and query string.
+    queries: Vec<(String, String)>,
     /// Requests without the right API key.
     unauthorised: usize,
     next_id: u32,
@@ -226,6 +232,17 @@ impl Fixture {
         })
     }
 
+    /// The timeline requests made, by query string.
+    fn timeline_reads(&self) -> Vec<String> {
+        self.with(|s| {
+            s.queries
+                .iter()
+                .filter(|(p, _)| p.ends_with("ports/history/timeline"))
+                .map(|(_, q)| q.clone())
+                .collect()
+        })
+    }
+
     fn reads_of(&self, suffix: &str) -> usize {
         self.with(|s| {
             s.requests
@@ -250,6 +267,7 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
         .unwrap_or(Value::Null);
     let mut s = st.lock().unwrap();
     s.requests.push((method.clone(), path.clone()));
+    s.queries.push((path.clone(), query.clone()));
     if !authorised {
         s.unauthorised += 1;
         return reply(401, &json!({}));
@@ -343,6 +361,26 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
                 None => reply(404, &json!({})),
             }
         }
+        (Method::GET, true, "ports/history/timeline") => match &site.timeline {
+            Some(t) => {
+                let arg = |k: &str| {
+                    query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix(k)?.strip_prefix('='))
+                        .and_then(|v| v.parse::<i64>().ok())
+                };
+                let (Some(from), Some(to)) = (arg("start"), arg("end")) else {
+                    return reply(400, &json!({}));
+                };
+                let data: Vec<Value> = t
+                    .iter()
+                    .filter(|e| e["timestamp"].as_i64().is_some_and(|x| (from..=to).contains(&x)))
+                    .cloned()
+                    .collect();
+                reply(200, &json!({"data": data}))
+            }
+            None => reply(404, &json!({})),
+        },
         (Method::GET, true, "network-members-groups") => reply(200, &Value::Array(site.groups.clone())),
         (Method::POST, true, "network-members-group") => {
             let mut o = body.clone();
@@ -399,6 +437,7 @@ fn site(id: &str, name: &str, role: &str) -> Site {
         ],
         tags: None,
         events: None,
+        timeline: None,
     }
 }
 
@@ -926,16 +965,26 @@ async fn the_designated_edge_reads_writes_and_refreshes() {
         "the gains coalesce, and the retry happens once"
     );
 
-    // A known client at an IPv4 address the last read didn't give it (it moved, or took
-    // another's address): a read soon. Its IPv6 addresses aren't chased.
+    // A known client at an address the last read didn't give it (it moved, or took another's
+    // address): a read soon. IPv6 addresses are read at most once a minute.
     let reads = f.reads_of("/stat/sta");
     let tablet = picket_edge::neighbours::parse_mac("aa:bb:cc:00:00:01").unwrap();
     edge.neighbours.apply(&[picket_edge::neighbours::Change::Upsert {
         ip: "fd00::1234".parse().unwrap(),
         mac: tablet,
     }]);
+    assert!(
+        wait_until(T, || f.reads_of("/stat/sta") > reads).await,
+        "a new IPv6 address"
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let reads = f.reads_of("/stat/sta");
+    edge.neighbours.apply(&[picket_edge::neighbours::Change::Upsert {
+        ip: "fd00::1235".parse().unwrap(),
+        mac: tablet,
+    }]);
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(f.reads_of("/stat/sta"), reads, "an IPv6 address alone");
+    assert_eq!(f.reads_of("/stat/sta"), reads, "the next IPv6 address waits");
     edge.neighbours.apply(&[picket_edge::neighbours::Change::Upsert {
         ip: "192.168.1.77".parse().unwrap(),
         mac: tablet,
@@ -1112,6 +1161,10 @@ async fn topology_follows_each_complete_read_and_resumes() {
                "sw": "f0:00:00:00:00:01", "port": 5}),
         json!({"_id": "e0", "key": "EVT_AP_Upgraded", "time": now - 7_200_000}),
     ]);
+    s.timeline = Some(vec![
+        json!({"timestamp": now - 3_600_000, "client_mac": "aa:bb:cc:00:00:02",
+        "device_mac": "f0:00:00:00:00:01", "port_idx": 5, "event": "connected", "_id": "t1"}),
+    ]);
     core.with(|st| st.topology_fail = 1);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let (r, _env) = designated(&core, &d, &f, false, tuning(&d)).await;
@@ -1126,7 +1179,7 @@ async fn topology_follows_each_complete_read_and_resumes() {
             .inventories
             .iter()
             .any(|i| i.complete && i.capabilities.port_history)),
-        "the controller's history is readable"
+        "the port timeline is readable"
     );
 
     edge.controller.hint();
@@ -1150,7 +1203,11 @@ async fn topology_follows_each_complete_read_and_resumes() {
         .map(|e| e.key.as_str())
         .collect();
     history.sort_unstable();
-    assert_eq!(history, ["h:e1", "h:e2"], "connects and roams, not other events");
+    assert_eq!(
+        history,
+        ["h:e2", "p:t1"],
+        "roams, and wired moves from the port timeline rather than the event list"
+    );
     let from = first.history_from_ms.unwrap();
     assert!(
         from <= now - TOPOLOGY_BACKFILL_MS + 60_000,
@@ -1181,5 +1238,236 @@ async fn topology_follows_each_complete_read_and_resumes() {
         1,
         "one request at a time"
     );
+    r.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The wired port timeline and hints from other integrated edges
+
+fn port_entry(at: i64, mac: &str, port: u16, id: &str) -> Value {
+    json!({"timestamp": at, "client_mac": mac, "device_mac": "f0:00:00:00:00:01", "port_idx": port,
+           "event": "connected", "_id": id})
+}
+
+/// The timeline is read oldest first in windows that halve while a reply may be cut short, down
+/// to a minute (past which it is a `truncated` gap), within a request bound; a missing endpoint
+/// or a reply in an unknown format is a gap and claims nothing.
+#[tokio::test]
+async fn the_port_timeline_is_read_in_bounded_windows() {
+    use picket_edge::controller::ports::{self, MAX_REQUESTS, SPLIT_AT, Status};
+    let now = jiff::Timestamp::now().as_millisecond();
+    let since = now - 4 * 60_000;
+    let mut s = site("s1", "default", "admin");
+    // A full reply's worth of moves 30 s into the interval, and one more later.
+    let mut t: Vec<Value> = (0..SPLIT_AT)
+        .map(|i| {
+            port_entry(
+                since + 30_000,
+                "aa:bb:cc:00:00:05",
+                1 + (i % 40) as u16,
+                &format!("b{i}"),
+            )
+        })
+        .collect();
+    t.push(port_entry(since + 200_000, "aa:bb:cc:00:00:06", 3, "late"));
+    s.timeline = Some(t);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config(&["s1"], false));
+    let devices = std::collections::BTreeSet::new();
+    let p = ports::read_ports(&c, "default", since, now, &devices).await;
+    assert_eq!(p.status, Status::Readable);
+    assert_eq!(p.reached, now);
+    assert_eq!(
+        p.events.len(),
+        SPLIT_AT + 1,
+        "the minute held full is kept, as a gap"
+    );
+    assert_eq!(p.gaps.len(), 1);
+    assert_eq!(
+        (p.gaps[0].from_ms, p.gaps[0].to_ms, p.gaps[0].reason.as_str()),
+        (since, since + 60_000, "truncated")
+    );
+    let reads = f.timeline_reads();
+    assert_eq!(
+        reads.first().map(String::as_str),
+        Some(format!("start={since}&end={now}").as_str()),
+        "one request for the whole interval first"
+    );
+    assert_eq!(
+        reads.len(),
+        5,
+        "4 min → 2 → 1 min, and the other halves: {reads:?}"
+    );
+
+    // Busy everywhere: never more than the bound per read, and it reaches only as far as it read.
+    let mut s = site("s1", "default", "admin");
+    s.timeline = Some(
+        (0..SPLIT_AT * 4)
+            .map(|i| {
+                port_entry(
+                    since - 3_600_000 + i as i64 * 1_000,
+                    "aa:bb:cc:00:00:05",
+                    1,
+                    &format!("x{i}"),
+                )
+            })
+            .collect(),
+    );
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config(&["s1"], false));
+    let p = ports::read_ports(&c, "default", since - 3_600_000, now, &devices).await;
+    assert!(f.timeline_reads().len() <= MAX_REQUESTS);
+    assert_eq!(p.status, Status::Readable);
+    assert!(p.reached > since - 3_600_000 && p.reached <= now, "{}", p.reached);
+    assert!(p.events.iter().all(|e| e.at_ms <= p.reached));
+
+    // No timeline, and one in a format this release can't read.
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let c = client(&f.config(&["s1"], false));
+    let p = ports::read_ports(&c, "default", since, now, &devices).await;
+    assert_eq!(p.status, Status::Unavailable("ports_unsupported"));
+    assert_eq!((p.gaps[0].from_ms, p.gaps[0].to_ms), (since, now));
+    assert!(p.events.is_empty());
+    let mut s = site("s1", "default", "admin");
+    s.timeline = Some(vec![
+        port_entry(since + 1, "aa:bb:cc:00:00:05", 1, "ok"),
+        json!({"timestamp": since + 2, "port": {"idx": 2}, "clients": ["aa:bb:cc:00:00:05"]}),
+    ]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config(&["s1"], false));
+    let p = ports::read_ports(&c, "default", since, now, &devices).await;
+    assert_eq!(p.status, Status::Unavailable("ports_unrecognised"));
+    assert!(p.events.is_empty(), "nothing from a reply it can't read");
+}
+
+/// A cable move the timeline shows wins over a read that still shows the old port: the batch
+/// carries the port event, not the stale snapshot place, and claims the history it read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn port_events_win_over_a_stale_read() {
+    use picket_api::unifi::TopologySource;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut s = site("s1", "default", "admin");
+    s.sta.push(json!({
+        "mac": "aa:bb:cc:00:00:07", "ip": "192.168.1.70", "network_id": "s1n1", "is_wired": true,
+        "sw_mac": "f0:00:00:00:00:01", "sw_port": 3, "last_seen": 1_800_000_000, "hostname": "desk"
+    }));
+    s.events = Some(vec![
+        json!({"_id": "e1", "key": "EVT_LU_Connected", "time": now - 120_000,
+        "user": "aa:bb:cc:00:00:07", "sw": "f0:00:00:00:00:01", "port": 3}),
+    ]);
+    s.timeline = Some(vec![port_entry(now - 60_000, "aa:bb:cc:00:00:07", 8, "mv")]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let (r, _env) = designated(&core, &d, &f, false, tuning(&d)).await;
+    assert!(wait_until(T, || core.with(|st| !st.topologies.is_empty())).await);
+    let b = core.with(|st| st.topologies[0].clone());
+    assert!(b.check().is_ok());
+    let desk: Vec<_> = b.events.iter().filter(|e| e.mac == "aa:bb:cc:00:00:07").collect();
+    assert_eq!(desk.len(), 1, "{desk:?}");
+    assert_eq!(desk[0].key, "p:mv");
+    assert_eq!(desk[0].source, TopologySource::History);
+    assert_eq!(desk[0].uplink.port, Some(8));
+    assert!(b.history_from_ms.is_some() && b.history_to_ms.is_some());
+    assert!(
+        b.events.iter().any(|e| e.source == TopologySource::Snapshot),
+        "other places still go"
+    );
+    r.shutdown().await;
+}
+
+/// An integrated edge without the controller hints core when its neighbour table shows a new
+/// device, address or link on an assignment network, coalesced, with one retry while no read
+/// answers; nothing for an address outside them, nor while a DNS refusal was hinted recently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_integrated_edges_hint_a_read() {
+    use picket_edge::neighbours::Change;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&doc(json!({})));
+    let r = start(&d, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let a = picket_api::unifi::Assignment {
+        site: "s1".into(),
+        networks: vec![picket_api::unifi::NetworkAssignment {
+            id: "n1".into(),
+            subnets: vec!["192.168.20.1/24".into(), "2001:db8:20::1/64".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&a).unwrap();
+    let id = picket_api::ids::object_id(&bytes);
+    let fp = edge.identity.fp_path();
+    core.with(|s| {
+        s.objects
+            .insert(format!("assignments/{fp}/{id}.json"), bytes.clone())
+    });
+    let now = jiff::Timestamp::now().as_second();
+    let lease = json!({"id": id, "observed_at": now - 10, "expires_at": now + 3600});
+    let m = core.set_config(&doc(json!({"unifi": {"site": "s1"}, "assignment": lease})));
+    core.changed(&m);
+    assert!(wait_until(T, || edge.assignment.held().is_some()).await);
+    let hints = || -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for h in core.with(|s| s.heartbeats.clone()) {
+            if let Some(x) = h.unifi_hint
+                && v.last() != Some(&x)
+            {
+                v.push(x);
+            }
+        }
+        v
+    };
+    let mac = [0xaa, 0xbb, 0xcc, 0, 0, 0x20];
+    let up = |ip: &str, mac, link| {
+        edge.neighbours.apply_on(&[(
+            Change::Upsert {
+                ip: ip.parse().unwrap(),
+                mac,
+            },
+            link,
+        )]);
+    };
+
+    up("10.9.9.9", mac, 2);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(hints().is_empty(), "outside the assignment's networks");
+
+    up("192.168.20.30", mac, 2);
+    up("192.168.20.31", mac, 2);
+    assert!(wait_until(T, || !hints().is_empty()).await, "a new device");
+    // No read answers it (the lease rests on an older one): once more, then no more.
+    assert!(wait_until(T, || hints().len() == 2).await, "the retry");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(hints().len(), 2, "one retry");
+    for h in hints() {
+        assert!(picket_api::unifi::is_object_id(&h), "{h}");
+    }
+
+    // A new IPv6 address alone hints at most once a minute; the device on another link doesn't
+    // wait.
+    up("2001:db8:20::5", mac, 2);
+    assert!(
+        wait_until(T, || hints().len() == 4).await,
+        "an IPv6 address, and its retry"
+    );
+    up("2001:db8:20::6", mac, 2);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(hints().len(), 4, "the next IPv6 address alone waits");
+    up("2001:db8:20::7", mac, 3);
+    assert!(wait_until(T, || hints().len() >= 5).await, "a move between links");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let n = hints().len();
+
+    // A DNS refusal a read may lift: one hint, then paced.
+    edge.controller.note_unresolved();
+    assert!(wait_until(T, || hints().len() > n).await, "a refusal");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let n = hints().len();
+    edge.controller.note_unresolved();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(hints().len(), n, "paced");
     r.shutdown().await;
 }
