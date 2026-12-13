@@ -89,6 +89,15 @@ enum Miss {
     Internal,
 }
 
+impl From<crate::error::CoreError> for Miss {
+    fn from(error: crate::error::CoreError) -> Self {
+        match error {
+            crate::error::CoreError::Forbidden(_) => Miss::Forbidden,
+            _ => Miss::Internal,
+        }
+    }
+}
+
 /// Which blobs a key may serve.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Serve {
@@ -181,9 +190,8 @@ async fn resolve(
             let (bytes, etag, last_modified, receipt) = state
                 .edges
                 .publisher
-                .delivery(state, &peer.edge_id)
-                .await
-                .map_err(|_| Miss::Internal)?;
+                .delivery(state, &peer.edge_id, &peer.fingerprint)
+                .await?;
             headers.insert(picket_api::session::RELEASE_RECEIPT, HeaderValue::from(receipt));
             Ok(Object {
                 source: Source::Memory(bytes),

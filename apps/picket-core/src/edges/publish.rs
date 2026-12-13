@@ -330,6 +330,8 @@ impl UpdateOnly {
 /// The publisher's last decision for one edge, from its latest render of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decision {
+    /// The registration used to decide the offer and any policy hold.
+    fingerprint: String,
     /// Set while core keeps serving the edge an older config.
     pub held: Option<Held>,
     /// Bundles its budgets keep on an older version or out (bundles.md §2 Budget).
@@ -371,7 +373,7 @@ impl Decision {
     /// The budgets' decision for an edge. While it holds, an edge core serves keeps its config
     /// and targets, and its secrets, release offer and requests still go out (decision record
     /// 0131); an edge core serves nothing yet waits for its first manifest.
-    fn of_budget(has_current: bool, r: &crate::compiler::budget::Resolved) -> Self {
+    fn of_budget(fingerprint: &str, has_current: bool, r: &crate::compiler::budget::Resolved) -> Self {
         let still = if has_current {
             " Secrets and requests still go out."
         } else {
@@ -413,6 +415,7 @@ impl Decision {
             })
             .collect();
         Decision {
+            fingerprint: fingerprint.to_owned(),
             held,
             kept,
             update: None,
@@ -578,6 +581,17 @@ impl Publisher {
         }
     }
 
+    /// A key replacement can precede the debounced render that clears the
+    /// previous device's withdrawal or architecture-specific offer.
+    pub(super) fn served_for(
+        &self,
+        edge: &str,
+        fingerprint: &str,
+    ) -> Option<(Option<Arc<Published>>, Decision)> {
+        let (policy, decision) = self.served(edge);
+        (decision.fingerprint == fingerprint).then_some((policy, decision))
+    }
+
     /// Pair the update with the last usable policy when possible. Otherwise
     /// publish just the update and leave the stored policy intact.
     fn hold(
@@ -740,10 +754,7 @@ impl Publisher {
     ) -> CoreResult<EdgeState> {
         let edge = &def.id;
         let live = state.edges.hub.live(edge);
-        let hello = live
-            .hello
-            .as_ref()
-            .filter(|_| live.hello_key.as_ref() == Some(&def.key));
+        let hello = live.hello_for(&def.key);
         let bundle_heads = shared.bundle_heads.clone();
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
@@ -794,6 +805,7 @@ impl Publisher {
                 .and_then(crate::instance::unsupported_release)
             {
                 let decision = Decision {
+                    fingerprint: def.key.clone(),
                     held: Some(Held {
                         reason: HeldReason::UnsupportedRelease,
                         message: format!(
@@ -836,7 +848,7 @@ impl Publisher {
             }
             rebase_sets.extend(resolved.rebase_sets.iter().cloned());
             es.bundle_heads = resolved.heads.clone();
-            let decision = Decision::of_budget(current.is_some(), &resolved);
+            let decision = Decision::of_budget(&def.key, current.is_some(), &resolved);
             budgets.push((edge.clone(), resolved));
             let rendered = match (&decision.held, current.as_ref()) {
                 // Over its budgets (a bundle new to the edge, or the verdict directories): its
@@ -1112,18 +1124,21 @@ impl Publisher {
         &self,
         state: &SharedState,
         edge: &str,
+        fingerprint: &str,
     ) -> CoreResult<(Bytes, String, Option<String>, i64)> {
-        let (mut policy, mut decision) = self.served(edge);
-        if policy.is_none() && decision.update.is_none() {
-            self.render(state, Some(BTreeSet::from([edge.to_string()])))
-                .await?;
-            (policy, decision) = self.served(edge);
-        }
+        let (policy, decision) = match self.served_for(edge, fingerprint) {
+            Some(pair) => pair,
+            None => {
+                self.render(state, Some(BTreeSet::from([edge.to_string()])))
+                    .await?;
+                self.served_for(edge, fingerprint)
+                    .ok_or_else(|| CoreError::Forbidden("edge registration changed".into()))?
+            }
+        };
         // A new hello can arrive before the publisher has replaced its previous offer.
         let live = state.edges.hub.live(edge);
         let update = if live
-            .hello
-            .as_ref()
+            .hello_for(fingerprint)
             .is_some_and(|h| crate::instance::unsupported_release(&h.edge_version).is_some())
         {
             // A policy hold must still let the administrator end temporary allows.
@@ -1941,7 +1956,7 @@ mod tests {
             ..Default::default()
         };
         for has_current in [false, true] {
-            let held = Decision::of_budget(has_current, &resolved).held.unwrap();
+            let held = Decision::of_budget("key", has_current, &resolved).held.unwrap();
             assert_eq!(held.reason, HeldReason::OverBudget);
             assert!(
                 held.message.contains("9 MiB") && held.message.contains("budget of 8 MiB"),

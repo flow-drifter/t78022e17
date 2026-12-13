@@ -140,7 +140,7 @@ pub async fn flush(state: &AppState, edge: &str, provider: Option<String>) -> Co
     Ok(id)
 }
 
-/// **Update** (core.md §5): sets `release.install_now` to a new id with the offered release's
+/// **Update** sets `release.install_now` to a new id with the offered release's
 /// version and BLAKE3 for the edge's architecture. Refused while core offers no release, or the
 /// edge's architecture isn't known yet (it reports it in `hello`); an unknown edge is
 /// `NotFound` first.
@@ -152,46 +152,39 @@ pub async fn flush(state: &AppState, edge: &str, provider: Option<String>) -> Co
 /// update request.
 pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreResult<String> {
     // An unknown edge is 404 before any release or architecture check (#344).
-    let edge_s = edge.to_string();
-    if !state
-        .db
-        .read(move |c| Ok::<_, CoreError>(edge_exists(c, &edge_s)?))
-        .await?
-    {
-        return Err(CoreError::NotFound(format!("no edge {edge:?}")));
-    }
+    let key = install_key(super::row_key_read(&state.db, edge).await?, edge)?;
     let offer = state
         .edges
         .releases
         .offer()
         .ok_or_else(|| CoreError::Conflict("core offers no edge release (see release_invalid)".into()))?;
     let live = state.edges.hub.live(edge);
-    let arch = live.hello.as_ref().map(|h| h.arch.clone()).ok_or_else(|| {
+    let hello = live.hello_for(&key).ok_or_else(|| {
         CoreError::Conflict("the edge hasn't connected yet, so its architecture is unknown".into())
     })?;
-    let running = live.hello.as_ref().map(|h| h.edge_version.clone());
-    if let Some(why) = running.as_deref().and_then(crate::instance::unsupported_release) {
+    let running = &hello.edge_version;
+    if let Some(why) = crate::instance::unsupported_release(running) {
         return Err(CoreError::Conflict(format!(
             "edge {why}. Reinstall a supported release on the device."
         )));
     }
-    let newer = crate::edges::render::release_relation(running.as_deref(), &offer.version)
+    let newer = crate::edges::render::release_relation(Some(running), &offer.version)
         == crate::edges::render::ReleaseRelation::EdgeNewer;
     if newer && !downgrade {
         return Err(CoreError::ConflictCode(
             "would_downgrade",
             format!(
-                "the edge runs {}, newer than the release core offers ({}); installing the older release \
-             is a downgrade and must be asked for as one (downgrade: true)",
-                running.as_deref().unwrap_or_default(),
+                "the edge runs {running}, newer than the release core offers ({}). Installing the older release \
+                 is a downgrade and must be asked for as one (downgrade: true)",
                 offer.version
             ),
         ));
     }
-    let downgrade_from = running.filter(|_| newer);
+    let downgrade_from = newer.then(|| running.clone());
+    let arch = &hello.arch;
     let blake3 = offer
         .manifests
-        .get(&arch)
+        .get(arch)
         .cloned()
         .ok_or_else(|| CoreError::Conflict(format!("core has no {arch} release to offer")))?;
     let edge_s = edge.to_string();
@@ -201,8 +194,8 @@ pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreR
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            if !edge_exists(&tx, &edge_s)? {
-                return Err(CoreError::NotFound(format!("no edge {edge_s:?}")));
+            if install_key(super::row_key(&tx, &edge_s)?, &edge_s)? != key {
+                return Err(CoreError::Conflict("the edge key changed before the install request was saved".into()));
             }
             let id = upsert(&tx, &edge_s, kind::INSTALL_NOW, "", Some(&version), Some(&blake3), &clock.now_ts())?;
             tx.execute(
@@ -215,6 +208,16 @@ pub async fn install_now(state: &AppState, edge: &str, downgrade: bool) -> CoreR
         .await?;
     state.edges.publisher.trigger(Some(edge));
     Ok(id)
+}
+
+fn install_key(row: super::RowKey, edge: &str) -> CoreResult<String> {
+    match row {
+        super::RowKey::Key(key) => Ok(key),
+        super::RowKey::NoRow => Err(CoreError::NotFound(format!("no edge {edge:?}"))),
+        super::RowKey::Undecodable => Err(CoreError::Unavailable(
+            "cannot read the registered edge key".into(),
+        )),
+    }
 }
 
 /// The pending revokes, bounded when admitted by [`revoke_allow`].

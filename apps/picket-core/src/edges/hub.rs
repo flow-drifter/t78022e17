@@ -214,6 +214,16 @@ pub struct EdgeLive {
     pub cert_roots: Option<std::collections::BTreeMap<String, String>>,
 }
 
+impl EdgeLive {
+    /// Replacing a device keeps its edge ID. Its predecessor's hello can
+    /// remain in the hub until the new device opens its first session.
+    pub(super) fn hello_for(&self, fingerprint: &str) -> Option<&HelloInfo> {
+        self.hello
+            .as_ref()
+            .filter(|_| self.hello_key.as_deref() == Some(fingerprint))
+    }
+}
+
 struct Slot {
     id: u64,
     /// The key the session's connection presented.
