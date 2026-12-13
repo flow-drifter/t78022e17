@@ -958,6 +958,9 @@ impl Convergence {
         let Some(f) = self.latest.clone() else { return };
         self.apply_secrets(&f).await;
         self.edge.controller.set_requests(f.requests.controller.clone());
+        // Before the attempt too: the assignment in use is paired with the config at hand, so it
+        // keeps granting the moment that config runs.
+        self.apply_assignment(&f).await;
         self.converge_config(&f).await;
         // After the activation attempt: the assignment is checked against the config that runs
         // now, whatever became of the one at hand.
@@ -1314,9 +1317,11 @@ impl Convergence {
     }
 
     /// An integrated edge brings its assignment to the one the manifest leases (#729), for the
-    /// site of the config that runs: an assignment for a config not active yet (one held back,
-    /// still downloading or failed) is fetched once that config runs, and the one held stops
-    /// granting meanwhile ([`crate::assignment`]).
+    /// site of the config that runs, paired with the config the manifest names: an assignment
+    /// for a config not active yet (one held back, still downloading or failed) is fetched once
+    /// that config runs and never grants under another; the one held keeps granting only under
+    /// the config it was paired with, and stops once the manifest's config fails to activate
+    /// ([`crate::assignment`]).
     async fn apply_assignment(&self, f: &Fetched) {
         let active = crate::assignment::active_site(&self.edge);
         // The manifest's config names another site than the one running: its lease is for that
@@ -1325,13 +1330,19 @@ impl Convergence {
             Some(Ok(c)) if c.policy.unifi.site != active => None,
             _ => active,
         };
-        if let Err(e) = crate::assignment::converge_and_recheck(
-            &self.edge,
-            &self.client,
-            f.assignment.as_ref(),
-            site.as_deref(),
-        )
-        .await
+        let failed = matches!(f.config, Some(Err(_)))
+            || (self.status.target.as_deref() == Some(f.id.as_str())
+                && matches!(
+                    self.status.state,
+                    ActivationState::Retrying | ActivationState::Blocked | ActivationState::Reverting
+                ));
+        let offer = f.assignment.as_ref().map(|lease| crate::assignment::Offer {
+            lease,
+            config: &f.hash,
+            failed,
+        });
+        if let Err(e) =
+            crate::assignment::converge_and_recheck(&self.edge, &self.client, offer, site.as_deref()).await
         {
             tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
         }

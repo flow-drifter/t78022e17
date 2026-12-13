@@ -648,7 +648,9 @@ fn integrated_choice_allocates_nothing_after_decoding() {
     std::fs::write(
         data.join("state.json"),
         serde_json::to_vec(&serde_json::json!({"unifi_assignment":
-            {"id": id, "observed_at": now - 10, "expires_at": now + 3600}}))
+            {"id": id, "observed_at": now - 10, "expires_at": now + 3600},
+            // Paired with the config activated below.
+            "unifi_assignment_paired": {"config": format!("{:064x}", 77)}}))
         .unwrap(),
     )
     .unwrap();
