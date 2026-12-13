@@ -124,6 +124,9 @@ argon2 = "0.6"
 # DNS
 domain = { version = "0.13", default-features = false, features = ["std"] }
 hickory-proto = { version = "0.26", features = ["dnssec-aws-lc-rs"] }
+# hickory-proto 0.26 always turns on once_cell's `critical-section` feature, which links only with
+# a critical-section implementation unless once_cell's `std` feature is on too. See picket-wire.
+once_cell = { version = "1.21", default-features = false, features = ["std"] }
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "dnssec-aws-lc-rs", "tls-aws-lc-rs", "https-aws-lc-rs"] }
 hickory-net = { version = "0.26", features = ["dnssec-aws-lc-rs", "tls-aws-lc-rs", "https-aws-lc-rs"] }
 

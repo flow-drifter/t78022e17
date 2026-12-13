@@ -2436,6 +2436,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "hickory-proto",
+ "once_cell",
  "picket-api",
  "rand 0.10.5",
  "smallvec",
