@@ -2836,6 +2836,12 @@ export type EdgeStatusView = {
     edge: string;
     events: Array<EventView>;
     /**
+     * The UniFi gateway's destination access as the edge's helper last found it (#729): mode,
+     * state, each family's verified block or why it has none, the uplinks, the reasons and
+     * the management watchdog. Null while the mode is off.
+     */
+    gateway?: GatewayStatus | null;
+    /**
      * What the edge last reported it keeps.
      */
     have: unknown;
@@ -4088,6 +4094,99 @@ export type FwMode = 'enforce' | 'monitor' | 'off';
  * Why lines older than a page's are missing.
  */
 export type Gap = 'dropped' | 'restarted';
+
+/**
+ * `EdgeConfig.unifi.gateway`: the gateway's destination access, set under UniFi Devices.
+ */
+export type GatewayDestination = {
+    /**
+     * Further `ip:port` endpoints whose loss counts as a loss of management (beside Core).
+     */
+    management?: Array<string>;
+    mode?: GatewayMode;
+    /**
+     * Further destinations the gateway must keep reaching under Enforce: firmware updates,
+     * remote management. Core, the upstreams, the controller, proxies and time are protected
+     * without being listed.
+     */
+    protect?: Array<Protected>;
+};
+
+/**
+ * One family's place for the gateway's rules.
+ */
+export type GatewayFamily = {
+    /**
+     * The block's comment, or its rule text.
+     */
+    block?: string | null;
+    chain?: string | null;
+    /**
+     * `ipv4` or `ipv6`.
+     */
+    family?: string;
+    /**
+     * Connections Picket's rules counted as granted by no answer since the helper started.
+     */
+    misses?: number;
+    reason?: string | null;
+    /**
+     * `verified`: a UniFi-managed gateway-to-external block covers every uplink, and Picket's
+     * jump sits directly above it; `no_block`: no such block, UniFi decides; `unavailable`:
+     * see `reason`; `off`: nothing placed.
+     */
+    state?: string;
+};
+
+/**
+ * The gateway's destination mode.
+ */
+export type GatewayMode = 'off' | 'monitor' | 'enforce';
+
+/**
+ * The gateway's destination access as the helper finds it: the preflight.
+ */
+export type GatewayStatus = {
+    families?: Array<GatewayFamily>;
+    mode?: GatewayMode;
+    /**
+     * Why the mode isn't fully in place, or what to know before relying on it.
+     */
+    reasons?: Array<string>;
+    /**
+     * `off`, `monitoring`, `enforcing`, `unavailable` (the mode asked for isn't fully in place:
+     * see `reasons`) or `rolled_back` (the watchdog lost management and took Picket's rules
+     * out until the setting changes).
+     */
+    state?: string;
+    /**
+     * The interfaces carrying the gateway's default routes now.
+     */
+    uplinks?: Array<string>;
+    watchdog?: GatewayWatchdog;
+};
+
+/**
+ * The watchdog's view.
+ */
+export type GatewayWatchdog = {
+    /**
+     * Management endpoints checked.
+     */
+    endpoints?: Array<string>;
+    /**
+     * Consecutive checks with none reachable.
+     */
+    failures?: number;
+    /**
+     * Unix ms of the last check with one reachable.
+     */
+    last_ok_ms?: number | null;
+    /**
+     * Unix ms of the rollback, while rolled back.
+     */
+    rolled_back_ms?: number | null;
+};
 
 /**
  * The answer to `POST edges/{id}/allows`.
@@ -6915,6 +7014,21 @@ export type ProfileUsage = {
 };
 
 /**
+ * A destination the gateway keeps reaching under Enforce whatever DNS grants: `net` an address
+ * or CIDR, optionally only `proto` (`tcp`, `udp`) to `port`.
+ */
+export type Protected = {
+    net?: string;
+    port?: number | null;
+    proto?: string | null;
+    /**
+     * Why it is protected (`core`, `upstream`, `time`, `proxy`, `controller`, or the
+     * administrator's label): shown in the rule's comment and the status.
+     */
+    why?: string;
+};
+
+/**
  * `GET /devices/{key}/protection`.
  */
 export type Protection = {
@@ -9671,6 +9785,10 @@ export type UnavailableView = {
 };
 
 export type UnifiConfig = {
+    /**
+     * The gateway's own destination access (#729): `off` unless set.
+     */
+    gateway?: GatewayDestination;
     redirect?: Redirect | null;
     /**
      * The UniFi site (`_id`) this edge serves (#729). Set, the edge is integrated: its profile
@@ -10360,7 +10478,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'edge_proxy_unreachable' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_rejected' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'edge_gateway_destination' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'edge_proxy_unreachable' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -19992,6 +20110,11 @@ export interface components {
     FwInterface: FwInterface;
     FwMode: FwMode;
     Gap: Gap;
+    GatewayDestination: GatewayDestination;
+    GatewayFamily: GatewayFamily;
+    GatewayMode: GatewayMode;
+    GatewayStatus: GatewayStatus;
+    GatewayWatchdog: GatewayWatchdog;
     GrantAnswer: GrantAnswer;
     GrantBody: GrantBody;
     GrantPreview: GrantPreview;
@@ -20156,6 +20279,7 @@ export interface components {
     ProfileLookupScopes: ProfileLookupScopes;
     ProfileSelection: ProfileSelection;
     ProfileUsage: ProfileUsage;
+    Protected: Protected;
     Protection: Protection;
     Provenance: Provenance;
     ProviderCheckView: ProviderCheckView;

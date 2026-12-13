@@ -5692,6 +5692,17 @@
             },
             "type": "array"
           },
+          "gateway": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GatewayStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The UniFi gateway's destination access as the edge's helper last found it (#729): mode,\nstate, each family's verified block or why it has none, the uplinks, the reasons and\nthe management watchdog. Null while the mode is off."
+          },
           "have": {
             "description": "What the edge last reported it keeps."
           },
@@ -8083,6 +8094,163 @@
             "type": "string"
           }
         ]
+      },
+      "GatewayDestination": {
+        "description": "`EdgeConfig.unifi.gateway`: the gateway's destination access, set under UniFi Devices.",
+        "properties": {
+          "management": {
+            "description": "Further `ip:port` endpoints whose loss counts as a loss of management (beside Core).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/GatewayMode",
+            "default": "off"
+          },
+          "protect": {
+            "description": "Further destinations the gateway must keep reaching under Enforce: firmware updates,\nremote management. Core, the upstreams, the controller, proxies and time are protected\nwithout being listed.",
+            "items": {
+              "$ref": "#/components/schemas/Protected"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "GatewayFamily": {
+        "description": "One family's place for the gateway's rules.",
+        "properties": {
+          "block": {
+            "description": "The block's comment, or its rule text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "family": {
+            "default": "",
+            "description": "`ipv4` or `ipv6`.",
+            "type": "string"
+          },
+          "misses": {
+            "default": 0,
+            "description": "Connections Picket's rules counted as granted by no answer since the helper started.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "default": "",
+            "description": "`verified`: a UniFi-managed gateway-to-external block covers every uplink, and Picket's\njump sits directly above it; `no_block`: no such block, UniFi decides; `unavailable`:\nsee `reason`; `off`: nothing placed.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "GatewayMode": {
+        "description": "The gateway's destination mode.",
+        "enum": [
+          "off",
+          "monitor",
+          "enforce"
+        ],
+        "type": "string"
+      },
+      "GatewayStatus": {
+        "description": "The gateway's destination access as the helper finds it: the preflight.",
+        "properties": {
+          "families": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GatewayFamily"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/GatewayMode",
+            "default": "off"
+          },
+          "reasons": {
+            "default": [],
+            "description": "Why the mode isn't fully in place, or what to know before relying on it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "default": "",
+            "description": "`off`, `monitoring`, `enforcing`, `unavailable` (the mode asked for isn't fully in place:\nsee `reasons`) or `rolled_back` (the watchdog lost management and took Picket's rules\nout until the setting changes).",
+            "type": "string"
+          },
+          "uplinks": {
+            "default": [],
+            "description": "The interfaces carrying the gateway's default routes now.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "watchdog": {
+            "$ref": "#/components/schemas/GatewayWatchdog",
+            "default": {
+              "endpoints": [],
+              "failures": 0
+            }
+          }
+        },
+        "type": "object"
+      },
+      "GatewayWatchdog": {
+        "description": "The watchdog's view.",
+        "properties": {
+          "endpoints": {
+            "default": [],
+            "description": "Management endpoints checked.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "failures": {
+            "default": 0,
+            "description": "Consecutive checks with none reachable.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_ok_ms": {
+            "description": "Unix ms of the last check with one reachable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rolled_back_ms": {
+            "description": "Unix ms of the rollback, while rolled back.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "GrantAnswer": {
         "description": "The answer to `POST edges/{id}/allows`.",
@@ -15400,6 +15568,35 @@
         ],
         "type": "object"
       },
+      "Protected": {
+        "description": "A destination the gateway keeps reaching under Enforce whatever DNS grants: `net` an address\nor CIDR, optionally only `proto` (`tcp`, `udp`) to `port`.",
+        "properties": {
+          "net": {
+            "default": "",
+            "type": "string"
+          },
+          "port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proto": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "why": {
+            "description": "Why it is protected (`core`, `upstream`, `time`, `proxy`, `controller`, or the\nadministrator's label): shown in the rule's comment and the status.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Protection": {
         "description": "`GET /devices/{key}/protection`.",
         "properties": {
@@ -21741,6 +21938,10 @@
       },
       "UnifiConfig": {
         "properties": {
+          "gateway": {
+            "$ref": "#/components/schemas/GatewayDestination",
+            "description": "The gateway's own destination access (#729): `off` unless set."
+          },
           "redirect": {
             "anyOf": [
               {
@@ -23268,6 +23469,7 @@
                 "edge_unifi_assignment",
                 "edge_unifi_controller",
                 "edge_unifi_assignment_conflict",
+                "edge_gateway_destination",
                 "unifi_read_failed",
                 "unifi_snapshot_stale",
                 "unifi_snapshot_expired",

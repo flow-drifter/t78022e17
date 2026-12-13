@@ -72,6 +72,7 @@ type EdgeValues = Record<NumberField, string> & {
   overlay_budget_mib: string;
   "firewall.interfaces": { name: string; mode: FwMode }[];
   "unifi.site": string | null;
+  gateway?: NonNullable<EdgeDef["unifi"]>["gateway"];
   redirect: boolean;
   "unifi.redirect.interfaces": string[];
   redirect_ipv6: boolean;
@@ -170,6 +171,7 @@ function valuesOf(e: EdgeView, overrides: readonly string[] = [], stored?: unkno
     "firewall.interfaces": (e.firewall?.interfaces ?? []).map((i) => ({ name: i.name ?? "", mode: i.mode ?? "monitor" })),
     "firewall.ack_wait_ms": num("firewall.ack_wait_ms", e.firewall?.ack_wait_ms),
     "unifi.site": e.unifi?.site ?? null,
+    gateway: e.unifi?.gateway,
     redirect: !!e.unifi?.redirect,
     "unifi.redirect.interfaces": e.unifi?.redirect?.interfaces ?? [],
     redirect_ipv6: e.unifi?.redirect?.ipv6 ?? true,
@@ -235,6 +237,7 @@ function bodyOf(v: EdgeValues): EdgeDef {
     // The redirect check exists on UniFi only; on another platform it is not sent.
     unifi: {
       ...(v["unifi.site"] ? { site: v["unifi.site"] } : {}),
+      ...(v.gateway ? { gateway: v.gateway } : {}),
       redirect: v.platform === "unifi" && v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null,
     },
   };
@@ -548,7 +551,13 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
     // elsewhere, one that only sets a value equal to its default included, is asked about instead
     // of written over.
     source: snapshot,
-    validate: (v) => validateEdge(v, id, listeners.data),
+    validate: (v) => {
+      const errors = validateEdge(v, id, listeners.data);
+      if (v.gateway && (v.platform !== edge.platform || v["unifi.site"] !== (edge.unifi?.site ?? null))) {
+        errors["unifi.site"] = "Clear gateway destination settings before switching the site or platform.";
+      }
+      return errors;
+    },
     paths: PATHS,
     save: async (v, { overwrite, base }) => {
       const key = edgeFollowKey(id);
@@ -695,6 +704,10 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             )}
           </Field>
           {controller.error && <p role="alert">The controller’s site list is unavailable. Check the site ID before saving.</p>}
+          {v.gateway && <div className="space-y-2 text-small">
+            <p>Gateway destination mode · {v.gateway.mode ?? "off"}. Clearing these settings turns it off and removes the additional protected destinations and management checks when saved. UniFi blocks remain in place.</p>
+            <Button type="button" variant="outline" onClick={() => form.set("gateway", undefined)}>Clear gateway settings</Button>
+          </div>}
           {edge.unifi?.site && v["unifi.site"] !== edge.unifi.site && (
             <p role="status" className="text-small text-attention-foreground">
               {v["unifi.site"] ? "Assignments stay with the original site. Check access on the new site before switching." : "Clearing the site switches this edge to its standalone assignments."}
