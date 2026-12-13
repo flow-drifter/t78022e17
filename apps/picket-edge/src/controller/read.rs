@@ -693,6 +693,7 @@ async fn read_sites(
     let mut groups_cap = true;
     let mut tags_cap = true;
     let mut adoption = true;
+    let mut nat_cap = true;
     for want in &cfg.sites {
         let Some(site) = listed.iter().find(|s| s.id == *want) else {
             return Err(ControllerError::new(
@@ -726,6 +727,19 @@ async fn read_sites(
         };
         groups_cap &= groups.is_some();
         tags_cap &= tags.is_some();
+        // The NAT rule list, as the redirect work reads it: the capability is what the
+        // controller answers, never assumed. A failure here costs only the capability.
+        nat_cap &=
+            match optional::<serde_json::Value>(client, &super::nat::nat_path(&name, None), MAX_META_BYTES)
+                .await
+            {
+                Ok(Some(v)) => v.is_array() || v.get("data").is_some_and(serde_json::Value::is_array),
+                Ok(None) => false,
+                Err(e) => {
+                    tracing::debug!(code = %e.code, "reading the NAT rule list for its capability");
+                    false
+                }
+            };
         let (s, reported) = assemble(SiteLists {
             site: WSite {
                 id: site.id.clone(),
@@ -749,7 +763,7 @@ async fn read_sites(
         tags: tags_cap && !cfg.sites.is_empty(),
         adoption: adoption && !cfg.sites.is_empty(),
         port_history: false,
-        nat: false,
+        nat: nat_cap && !cfg.sites.is_empty(),
         role,
         writes: cfg.writes && role == Role::Admin,
     };

@@ -456,27 +456,42 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
             .filter(|id| picket_api::unifi::is_object_id(id))
             .map(str::to_owned),
         nat: Vec::new(),
-        nat_complete: true,
+        nat_rules: Vec::new(),
     };
-    // NAT intents are desired state: one that doesn't parse keeps every owned rule (none is
-    // decommissioned on its account).
+    // NAT intents and rules are desired state; one that doesn't parse is left out. Nothing is
+    // removed for its absence: core asks for each removal by marker.
     let mut controller = controller;
-    if let Some(a) = r
-        .and_then(|f| f.get("controller_nat"))
-        .and_then(serde_json::Value::as_array)
+    let list = |k: &str| {
+        r.and_then(|f| f.get(k))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let ids_ok = |site: &str, network: &str| {
+        picket_api::unifi::is_object_id(site) && picket_api::unifi::is_object_id(network)
+    };
+    for i in list("controller_nat")
+        .iter()
+        .take(picket_api::unifi_nat::MAX_NAT_INTENTS)
     {
-        controller.nat_complete = a.len() <= picket_api::unifi_nat::MAX_NAT_INTENTS;
-        for i in a.iter().take(picket_api::unifi_nat::MAX_NAT_INTENTS) {
-            match picket_api::unifi_nat::NatIntent::deserialize(i) {
-                Ok(n)
-                    if picket_api::unifi::is_object_id(&n.key)
-                        && picket_api::unifi::is_object_id(&n.site)
-                        && picket_api::unifi::is_object_id(&n.network) =>
-                {
-                    controller.nat.push(n);
-                }
-                _ => controller.nat_complete = false,
-            }
+        if let Ok(n) = picket_api::unifi_nat::NatIntent::deserialize(i)
+            && picket_api::unifi::is_object_id(&n.key)
+            && !n.generation.is_empty()
+            && ids_ok(&n.site, &n.network)
+        {
+            controller.nat.push(n);
+        }
+    }
+    for i in list("controller_nat_rules")
+        .iter()
+        .take(picket_api::unifi_nat::MAX_NAT_RULES)
+    {
+        if let Ok(n) = picket_api::unifi_nat::NatRule::deserialize(i)
+            && picket_api::unifi_nat::is_marker(&n.marker)
+            && ids_ok(&n.site, &n.network)
+            && n.rule_id.as_deref().is_none_or(picket_api::unifi::is_object_id)
+        {
+            controller.nat_rules.push(n);
         }
     }
     Requests {

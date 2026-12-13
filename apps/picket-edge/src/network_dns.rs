@@ -1,4 +1,4 @@
-//! UniFi network DNS redirection and destination access on an integrated edge (#729 §5).
+//! UniFi network DNS redirection and destination access on an integrated edge (#729).
 //!
 //! An integrated edge's config lists network policies by controller network id
 //! ([`picket_api::unifi_nat::NetworkPolicy`]); a non-empty list replaces `firewall.interfaces`
@@ -19,9 +19,16 @@
 //! - **Status** ([`status`]): per network and family, what the helper proved on its last pass
 //!   (never a remembered result), and the listener a redirect must reach. A missing helper, an
 //!   unresolved interface and a failed read are reported as such, never as protection.
+//! - **Targets** ([`step`]): a listener is a redirect's target only once it answers there: the
+//!   internal test query over UDP and a TCP connection, at the network's gateway address and
+//!   the listener's port ([`crate::dns::pipeline::probe_listener`]). Core moves a managed
+//!   redirect to a new listener only once the edge reports it, so a redirect never points at a
+//!   listener that doesn't work yet.
 //! - **Listener replacement** ([`run`]): a redirect's proven port is held
 //!   ([`crate::dns::listeners::ListenerManager::hold_ports`]), so a `dns` listener a new config
 //!   moves keeps serving its old port until the helper proves every redirect reaches the new one.
+//!   The held ports and the listeners kept on them are in `state.json`: a restart binds them
+//!   again. While the helper can't be asked, nothing is proven and the held ports stay held.
 //! - **Planned stop** ([`warn_stop`]): a clean stop with managed redirects in place warns that
 //!   those networks' DNS fails until the edge returns. The redirects stay, so queries fail
 //!   closed; `picket-edge-helper dns-bypass on` restores DNS locally without core or the
@@ -230,6 +237,7 @@ pub fn status(
     helper: &HelperConditions,
     connected: bool,
     listeners: &[ListenerStatus],
+    proven: &BTreeSet<SocketAddr>,
 ) -> Vec<NetworkStatus> {
     let mut out = Vec::new();
     for p in cfg.unifi.networks.iter().filter(|_| cfg.unifi.site.is_some()) {
@@ -297,13 +305,15 @@ pub fn status(
                         }
                     }
                     if p.redirected().contains(&f) {
-                        fs.target = target(cfg, listeners, l, f);
+                        let bound = target(cfg, listeners, l, f);
+                        fs.target = bound.filter(|t| proven.contains(t));
                         if fs.target.is_none() && fs.dns_reason.is_none() && fs.dns != DnsState::Redirect {
-                            fs.dns_reason = Some(match f {
-                                Family::Ipv6 => {
+                            fs.dns_reason = Some(match (bound, f) {
+                                (Some(t), _) => format!("the listener at {t} hasn't answered a probe yet"),
+                                (None, Family::Ipv6) => {
                                     "no bound listener or IPv6 gateway address to redirect to".into()
                                 }
-                                Family::Ipv4 => "no bound listener to redirect to".into(),
+                                (None, Family::Ipv4) => "no bound listener to redirect to".into(),
                             });
                         }
                     }
@@ -349,13 +359,36 @@ pub fn report(edge: &Edge) -> Vec<NetworkStatus> {
         return Vec::new();
     };
     let st = edge.fw.state.load();
-    status(
+    let generation = edge
+        .assignment
+        .held()
+        .map(|h| h.assignment.generation.clone())
+        .unwrap_or_default();
+    let mut out = status(
         &cfg.policy,
         &edge.fw.ingress(),
         &st.conditions,
         st.connected && edge.fw.needed(),
         &edge.dns.listeners.status(),
-    )
+        &edge.dns.listeners.proven_targets(),
+    );
+    for n in &mut out {
+        n.generation.clone_from(&generation);
+    }
+    out
+}
+
+/// The targets redirects would reach now: each resolved network's bound `dns` listener, per
+/// redirected family ([`target`]).
+pub fn candidates(cfg: &EdgeConfig, ing: &Ingress, listeners: &[ListenerStatus]) -> BTreeSet<SocketAddr> {
+    let mut out = BTreeSet::new();
+    for p in policies(cfg).filter(|p| p.redirect != RedirectMode::Off) {
+        let Ok(l) = ing.link(&p.network) else { continue };
+        for f in p.redirected() {
+            out.extend(target(cfg, listeners, l, *f));
+        }
+    }
+    out
 }
 
 /// The redirect ports the helper proved on its last report: a port whose every redirect
@@ -384,7 +417,8 @@ const EVERY: Duration = Duration::from_secs(10);
 /// held until a replacement is proven.
 pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
     let mut inventory = edge.dns.interfaces.subscribe_complete_inventory();
-    let mut held: BTreeSet<u16> = BTreeSet::new();
+    // What the edge held when it stopped: kept until a replacement is proven.
+    let mut held: BTreeSet<u16> = edge.state.get().dns_held_ports.iter().copied().collect();
     loop {
         tokio::select! {
             // Not `assignment.changed`: that wakes one waiter, the assignment's own task.
@@ -413,6 +447,17 @@ pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<u16>) {
             edge.fw.set_ingress(ing);
         }
     }
+    // Targets: a listener a redirect would reach counts once it answers there.
+    let wanted = candidates(cfg, &edge.fw.ingress(), &edge.dns.listeners.status());
+    let mut proven = BTreeSet::new();
+    for t in wanted {
+        if crate::dns::pipeline::probe_listener(edge, t).await {
+            proven.insert(t);
+        } else {
+            tracing::debug!(target = %t, "the listener doesn't answer there yet");
+        }
+    }
+    edge.dns.listeners.set_proven_targets(proven);
     // Listener replacement: hold the ports proven now; with none proven, keep holding the last.
     let wants_redirect = policies(cfg).any(|p| p.redirect != RedirectMode::Off);
     if !wants_redirect && held.is_empty() {
@@ -433,6 +478,7 @@ pub async fn step(edge: &Arc<Edge>, held: &mut BTreeSet<u16>) {
     if edge.dns.listeners.release_unheld().await > 0 {
         tracing::info!(ports = ?held, "the redirect reaches the replacement listener: the old one is closed");
     }
+    crate::dns::listeners::persist_retained(edge).await;
 }
 
 /// A clean stop: warns when networks' DNS is redirected to this edge by rules Picket manages,
@@ -614,7 +660,17 @@ mod tests {
         );
         c.unifi.site = None;
         assert_eq!(policies(&c).count(), 0);
-        assert!(status(&c, &Ingress::default(), &HelperConditions::default(), true, &[]).is_empty());
+        assert!(
+            status(
+                &c,
+                &Ingress::default(),
+                &HelperConditions::default(),
+                true,
+                &[],
+                &BTreeSet::new()
+            )
+            .is_empty()
+        );
     }
 
     fn bound(bind: &str, local: &str) -> ListenerStatus {
@@ -685,7 +741,13 @@ mod tests {
             ..Default::default()
         };
         let l = [bound("0.0.0.0:5353", "0.0.0.0:5353")];
-        let s = status(&c, &ing, &helper, true, &l);
+        let target: SocketAddr = "192.168.10.1:5353".parse().unwrap();
+        assert_eq!(candidates(&c, &ing, &l), BTreeSet::from([target]));
+        // Bound, but no probe answered there yet: no target, and why.
+        let s = status(&c, &ing, &helper, true, &l, &BTreeSet::new());
+        assert_eq!(s[0].families[0].target, None);
+        assert_eq!(s[0].families[0].dns, DnsState::Redirect);
+        let s = status(&c, &ing, &helper, true, &l, &BTreeSet::from([target]));
         let f4 = &s[0].families[0];
         assert_eq!(
             (f4.dns, f4.destination),
@@ -706,13 +768,13 @@ mod tests {
         );
 
         // No helper: nothing proven, whatever its last report said.
-        let s = status(&c, &ing, &helper, false, &l);
+        let s = status(&c, &ing, &helper, false, &l, &BTreeSet::from([target]));
         assert!(s[0].families.iter().all(|f| f.dns == DnsState::Unavailable
             && f.destination == DestinationState::Unavailable
             && f.dns_reason.as_deref() == Some("the firewall helper is unreachable")));
 
         // A listener that isn't bound is no target.
-        let s = status(&c, &ing, &helper, true, &[]);
+        let s = status(&c, &ing, &helper, true, &[], &BTreeSet::from([target]));
         assert_eq!(s[0].families[0].target, None);
     }
 }

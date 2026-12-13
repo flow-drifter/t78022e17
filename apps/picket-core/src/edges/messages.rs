@@ -301,6 +301,7 @@ fn sanitize_applied(a: &mut Applied) {
         controller_writes,
         controller_refresh,
         controller_nat,
+        controller_nat_rules,
     } = a;
     let id = |o: &mut Option<String>| {
         if o.as_deref().is_some_and(|i| !picket_api::ids::is_id64(i)) {
@@ -353,19 +354,28 @@ fn sanitize_applied(a: &mut Applied) {
     if controller_refresh.as_deref().is_some_and(|r| r.len() > 64) {
         *controller_refresh = None;
     }
-    // NAT results (#729 §5): keys as core makes them, controller ids, bounded text.
+    // NAT results and rules (#729): keys and markers as core and the edge make them, controller
+    // ids, bounded text.
+    let id_ok = |o: &Option<String>| o.as_deref().is_none_or(picket_api::unifi::is_object_id);
     let mut nat = BTreeMap::new();
     for (k, mut v) in std::mem::take(controller_nat) {
         if nat.len() >= picket_api::unifi_nat::MAX_NAT_INTENTS || !picket_api::unifi::is_object_id(&k) {
             continue;
         }
-        let id_ok = |o: &Option<String>| o.as_deref().is_none_or(picket_api::unifi::is_object_id);
         if !id_ok(&v.rule_id) {
             v.rule_id = None;
         }
         if !id_ok(&v.matched) {
             v.matched = None;
         }
+        if v.marker
+            .as_deref()
+            .is_some_and(|m| !picket_api::unifi_nat::is_marker(m))
+        {
+            v.marker = None;
+        }
+        cut(&mut v.key, 64);
+        cut(&mut v.generation, 64);
         v.conflicts.retain(|c| picket_api::unifi::is_object_id(c));
         v.conflicts.truncate(16);
         if let Some(e) = &mut v.error {
@@ -375,15 +385,34 @@ fn sanitize_applied(a: &mut Applied) {
         nat.insert(k, v);
     }
     *controller_nat = nat;
+    let mut rules = BTreeMap::new();
+    for (k, mut v) in std::mem::take(controller_nat_rules) {
+        if rules.len() >= picket_api::unifi_nat::MAX_NAT_RULES
+            || !picket_api::unifi_nat::is_marker(&k)
+            || !id_ok(&v.rule_id)
+            || ![&v.key, &v.edge, &v.site, &v.network, &v.generation]
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 64)
+        {
+            continue;
+        }
+        if let Some(e) = &mut v.error {
+            cut(&mut e.code, 64);
+            cut(&mut e.detail, 512);
+        }
+        rules.insert(k, v);
+    }
+    *controller_nat_rules = rules;
 }
 
-/// `unifi_networks` (#729 §5): at most one entry per policy an edge may carry, ids as the
+/// `unifi_networks` (#729): at most one entry per policy an edge may carry, ids as the
 /// controller makes them, two families each, bounded text.
 fn sanitize_networks(list: &mut Vec<picket_api::unifi_nat::NetworkStatus>) {
     let mut seen = std::collections::BTreeSet::new();
     list.retain(|n| picket_api::unifi::is_object_id(&n.network) && seen.insert(n.network.clone()));
     list.truncate(picket_api::unifi_nat::MAX_NETWORK_POLICIES);
     for n in list.iter_mut() {
+        cut(&mut n.generation, 64);
         if let Some(i) = &mut n.interface {
             cut(i, 32);
         }

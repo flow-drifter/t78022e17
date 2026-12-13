@@ -5393,6 +5393,74 @@ async fn records_carry_the_device_key_the_edge_counts_by() {
     env.shutdown().await;
 }
 
+/// A listener kept on a held port survives a restart: `state.json` keeps the held ports and the
+/// listeners kept on them, and the edge binds them again at start, so a port-53 redirect that
+/// still reaches the old port keeps getting answers until it reaches the replacement. While no
+/// helper can prove the replacement reached, the old port stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retained_listener_is_bound_again_after_a_restart() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    // A port free now on a loopback address no other test binds: the one the old listener
+    // served when the edge stopped.
+    let old = {
+        let b: [u8; 3] = rand::random();
+        let ip = std::net::Ipv4Addr::new(127, b[0].max(1), b[1], b[2].max(2));
+        let u = std::net::UdpSocket::bind((ip, 0)).unwrap();
+        u.local_addr().unwrap()
+    };
+    let core = MockCore::start().await;
+    let d = dirs();
+    std::fs::create_dir_all(&d.data).unwrap();
+    std::fs::write(
+        d.data.join("state.json"),
+        serde_json::to_vec(&json!({
+            "dns_held_ports": [old.port()],
+            "dns_retained": [{"id": "old-dns", "bind": "127.0.0.1:0", "local": [old.to_string()], "interfaces": []}],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    // An integrated config whose network checks its redirect, with the replacement listener.
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}]);
+    cfg["unifi"] = json!({"site": "s1", "networks": [{"network": "n1", "redirect": "check"}]});
+    core.set_config(&cfg);
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.state.get().ready_version.is_some()).await,
+        "the config went live"
+    );
+    assert_eq!(
+        edge.dns.listeners.retained().await,
+        vec![("old-dns".to_owned(), vec![old])],
+        "bound again on its port"
+    );
+    assert!(
+        udp(old, &Q::new("x.example", 1).bytes()).await.is_some(),
+        "the old port answers"
+    );
+    let new = edge.dns.listeners.local_addrs("lan-dns")[0];
+    assert_ne!(new.port(), old.port());
+    // No helper proves the redirect reaches the replacement: the old port stays held.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(edge.dns.listeners.held_ports(), vec![old.port()]);
+    assert_eq!(edge.state.get().dns_held_ports, vec![old.port()]);
+    assert!(udp(old, &Q::new("x.example", 1).bytes()).await.is_some());
+    r.shutdown().await;
+}
+
 /// A `dns` listener a config moves off a port a proven redirect still reaches keeps answering
 /// there until the redirect reaches its replacement (#729 §5); then it closes. A port no
 /// redirect holds closes with its config as before.

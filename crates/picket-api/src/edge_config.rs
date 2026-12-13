@@ -144,12 +144,16 @@ pub struct Requests {
     /// `applied.controller_refresh` once the read it started has been sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_refresh: Option<String>,
-    /// The designated edge's NAT work (#729 §5), at most [`crate::unifi_nat::MAX_NAT_INTENTS`]:
-    /// the port-53 redirect of every integrated edge's network that checks or manages one. Each
-    /// reported in `applied.controller_nat`; a rule Picket owns under a key no longer listed is
-    /// removed. Unlike `controller_writes`, the list is desired state, not one-shot commands.
+    /// The designated edge's NAT work (#729), at most [`crate::unifi_nat::MAX_NAT_INTENTS`]:
+    /// the port-53 redirect of every integrated edge's network that checks or manages one, each
+    /// reported in `applied.controller_nat`. Desired state, not one-shot commands; a missing
+    /// intent removes nothing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub controller_nat: Vec<crate::unifi_nat::NatIntent>,
+    /// Every NAT rule Picket created that core knows of, at most
+    /// [`crate::unifi_nat::MAX_NAT_RULES`], with those no intent wants marked `remove`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub controller_nat_rules: Vec<crate::unifi_nat::NatRule>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -969,7 +973,7 @@ impl Default for FirewallConfig {
 pub struct UnifiConfig {
     /// The port-53 redirect check by interface name, for an edge without `networks`.
     pub redirect: Option<Redirect>,
-    /// An integrated edge's UniFi networks (#729 §5), by controller id: DNS redirection, IPv6
+    /// An integrated edge's UniFi networks (#729), by controller id: DNS redirection, IPv6
     /// DNS and destination access per network, each off unless set. With `site` set, a
     /// non-empty list replaces `redirect` and `firewall.interfaces` (core refuses both at once).
     #[serde(skip_serializing_if = "Vec::is_empty")]

@@ -938,7 +938,7 @@ fn edge_rules(m: &Model, o: &mut Out) {
                 "a UniFi site id: 1 to 64 of A-Z, a-z, 0-9, _ and -".into(),
             );
         }
-        // UniFi networks (#729 §5): by controller id, each once, on an integrated UniFi edge.
+        // UniFi networks (#729): by controller id, each once, on an integrated UniFi edge.
         if !s.unifi.networks.is_empty() {
             if s.unifi.site.is_none() {
                 o.err(
@@ -1176,6 +1176,31 @@ fn edge_rules(m: &Model, o: &mut Out) {
         if total > u64::from(s.verdict_budget_mib) {
             o.warn(e, id, Some("verdict_budget_mib"), "verdict_budget",
                 format!("this edge's sync lookup providers take {total} MiB of RAM tier, above its verdict_budget_mib ({})", s.verdict_budget_mib));
+        }
+    }
+    // Every integrated edge's redirected networks share the designated edge's manifest: one NAT
+    // intent per redirected family, all edges together. Over the bound, the edges that redirect
+    // are named, as a change to any of them brings the total back.
+    let total = crate::unifi::nat::intent_count(m);
+    if total > picket_api::unifi_nat::MAX_NAT_INTENTS {
+        for (id, _) in m.edges.iter().filter(|(_, d)| {
+            d.settings.unifi.site.is_some()
+                && d.settings
+                    .unifi
+                    .networks
+                    .iter()
+                    .any(|p| p.redirect != picket_api::unifi_nat::RedirectMode::Off)
+        }) {
+            o.err(
+                e,
+                id,
+                Some("unifi.networks"),
+                "too_many_redirects",
+                format!(
+                    "all integrated edges together redirect {total} network families; the designated edge manages at most {}",
+                    picket_api::unifi_nat::MAX_NAT_INTENTS
+                ),
+            );
         }
     }
 }
