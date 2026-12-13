@@ -1461,7 +1461,7 @@ async fn other_integrated_edges_hint_a_read() {
     up("2001:db8:20::6", mac, 2);
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(hints().len(), 4, "the next IPv6 address alone waits");
-    up("2001:db8:20::7", mac, 3);
+    up("2001:db8:20::6", mac, 3); // Same MAC and IP, new link.
     assert!(wait_until(T, || hints().len() >= 5).await, "a move between links");
     tokio::time::sleep(Duration::from_millis(1000)).await;
     let n = hints().len();

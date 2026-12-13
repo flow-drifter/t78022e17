@@ -3114,7 +3114,10 @@ impl Bypass {
         use tokio::sync::broadcast::error::RecvError;
 
         match r {
-            Ok(crate::neighbours::NeighbourEvent::Gained { mac, ip }) => {
+            Ok(
+                crate::neighbours::NeighbourEvent::Gained { mac, ip }
+                | crate::neighbours::NeighbourEvent::LinkChanged { mac, ip },
+            ) => {
                 let text = crate::neighbours::format_mac(&mac);
                 if edge.allows.list().iter().any(|a| a.device == text) {
                     self.recheck_device(edge, &text).await;

@@ -6,9 +6,7 @@
 //! - **What hints.** The neighbour table shows, for an address in one of the assignment's
 //!   local networks (its subnets; not link-local or routed ones), a MAC this edge hasn't seen,
 //!   a new IPv4 address for one it has, or one on another link (a move between scoped
-//!   interfaces). The neighbour watch announces only an address changing owner, so a device
-//!   that keeps its address while moving to another link (overlapping subnets) hints nothing
-//!   until it gains another address. A new IPv6 address hints too, but at most every [`V6_EVERY`]: temporary
+//!   interfaces). A new IPv6 address hints too, but at most every [`V6_EVERY`]: temporary
 //!   addresses come and go. The DNS path's refusals that a newer read may lift (an unknown
 //!   network, an adoption pending or unreported) hint at most every [`REFUSAL_EVERY`]; the
 //!   query path only sets a flag ([`super::Controller::note_unresolved`]).

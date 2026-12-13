@@ -316,7 +316,8 @@ impl Worker {
         }
         if !self.designated {
             match ev {
-                Ok(NeighbourEvent::Gained { mac, ip }) => self.undesignated_gain(mac, ip),
+                Ok(NeighbourEvent::Gained { mac, ip }) => self.undesignated_gain(mac, ip, false),
+                Ok(NeighbourEvent::LinkChanged { mac, ip }) => self.undesignated_gain(mac, ip, true),
                 // Missed changes: hint once rather than guess which.
                 Err(_) if crate::assignment::integrated(&self.edge) => {
                     self.hints
@@ -359,6 +360,7 @@ impl Worker {
                     }
                 }
             }
+            Ok(NeighbourEvent::LinkChanged { .. }) => self.soon(),
             Ok(NeighbourEvent::Lost { .. }) => {}
             Err(broadcast::error::RecvError::Lagged(_)) => self.soon(),
             Err(broadcast::error::RecvError::Closed) => {
@@ -369,7 +371,7 @@ impl Worker {
 
     /// A neighbour gain on an integrated edge without the controller ([`hints`]): only an
     /// address in one of the assignment's local networks counts.
-    fn undesignated_gain(&mut self, mac: crate::neighbours::Mac, ip: std::net::IpAddr) {
+    fn undesignated_gain(&mut self, mac: crate::neighbours::Mac, ip: std::net::IpAddr, moved: bool) {
         let Some(held) = self.edge.assignment.held() else {
             return;
         };
@@ -394,7 +396,11 @@ impl Worker {
             .map(|(l, _)| *l)
             .collect();
         let c = self.hints.gained(mac, ip, &links);
-        self.hints.schedule(c, Instant::now(), self.t.coalesce);
+        self.hints.schedule(
+            if moved { hints::Change::Mapping } else { c },
+            Instant::now(),
+            self.t.coalesce,
+        );
     }
 
     /// A read for a new IPv6 address: as [`Self::soon`], but at most every [`hints::V6_EVERY`].

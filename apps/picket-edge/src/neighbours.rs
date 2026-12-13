@@ -97,8 +97,19 @@ pub enum Change {
 /// What subscribers hear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NeighbourEvent {
-    Gained { mac: Mac, ip: IpAddr },
-    Lost { mac: Mac, ip: IpAddr },
+    /// The same MAC and address appeared on a new link.
+    LinkChanged {
+        mac: Mac,
+        ip: IpAddr,
+    },
+    Gained {
+        mac: Mac,
+        ip: IpAddr,
+    },
+    Lost {
+        mac: Mac,
+        ip: IpAddr,
+    },
 }
 
 pub struct Neighbours {
@@ -134,7 +145,7 @@ impl Departed {
                 NeighbourEvent::Gained { ip, .. } => {
                     self.by_ip.remove(&ip);
                 }
-                NeighbourEvent::Lost { .. } => {}
+                NeighbourEvent::Lost { .. } | NeighbourEvent::LinkChanged { .. } => {}
             }
         }
         if self.by_ip.len() > MAX_ADDRESSES {
@@ -277,6 +288,12 @@ impl Neighbours {
         for (ip, mac) in &next.by_ip {
             if cur.by_ip.get(ip) != Some(mac) {
                 events.push(NeighbourEvent::Gained { mac: *mac, ip: *ip });
+            } else if next
+                .links_of(ip)
+                .iter()
+                .any(|(link, m)| m == mac && cur.mac_on(*link, ip) != Some(*m))
+            {
+                events.push(NeighbourEvent::LinkChanged { mac: *mac, ip: *ip });
             }
         }
         for (ip, mac) in &cur.by_ip {
@@ -462,10 +479,15 @@ fn apply_one(map: &mut NeighbourMap, c: Change, link: Option<u32>, events: &mut 
             if map.by_ip.len() >= MAX_ADDRESSES && !map.by_ip.contains_key(&ip) {
                 return;
             }
-            if let Some(l) = link {
+            let linked = link.is_some_and(|l| {
+                let changed = map.mac_on(l, &ip) != Some(mac);
                 set_link(map, ip, l, mac);
-            }
+                changed && map.mac_on(l, &ip) == Some(mac)
+            });
             if map.by_ip.get(&ip) == Some(&mac) {
+                if linked {
+                    events.push(NeighbourEvent::LinkChanged { mac, ip });
+                }
                 return;
             }
             if let Some(old) = map.by_ip.insert(ip, mac) {
@@ -572,6 +594,23 @@ mod tests {
                 .push(NeighbourAttribute::LinkLayerAddress(mac.to_vec()));
         }
         m
+    }
+
+    #[test]
+    fn a_new_link_with_the_same_address_and_mac_is_announced_once() {
+        let n = Neighbours::new();
+        let ip = "192.0.2.1".parse().unwrap();
+        let mac = [2, 0, 0, 0, 0, 1];
+        n.replace_on(&[(ip, mac, 1)]);
+        let mut rx = n.subscribe();
+        n.apply_on(&[(Change::Upsert { ip, mac }, 2)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
+        n.apply_on(&[(Change::Upsert { ip, mac }, 2)]);
+        n.replace_on(&[(ip, mac, 2)]);
+        assert!(rx.try_recv().is_err());
+        n.replace_on(&[(ip, mac, 1)]);
+        assert_eq!(rx.try_recv().unwrap(), NeighbourEvent::LinkChanged { mac, ip });
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
