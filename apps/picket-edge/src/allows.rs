@@ -49,8 +49,8 @@ pub struct AllowsFile {
 pub struct StoredAllow {
     pub allow_id: String,
     pub kind: AllowKind,
-    /// The device (edge.md §5): its MAC; for an address with no MAC, the client whose
-    /// `source_ips` hold it, else the address itself.
+    /// The device: its MAC, else its address (never a client entry: a range can hold many
+    /// devices).
     pub device: String,
     /// The device's name in logs (client name, else MAC), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

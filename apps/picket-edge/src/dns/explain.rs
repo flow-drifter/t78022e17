@@ -74,7 +74,7 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
         Some(r) => (r.device.clone(), r.key.clone()),
         None => {
             let d = rt.device(src, edge.neighbours.mac_of(&src));
-            let k = rt.clients.key(&d);
+            let k = d.key();
             (d, k)
         }
     };

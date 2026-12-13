@@ -113,7 +113,7 @@ pub fn admit_early(
     let key = if super::assigned::integrated(rt) {
         super::assigned::identity(edge, src, super::assigned::peer_ingress(&client)).2
     } else {
-        rt.clients.key(&rt.device(src, edge.neighbours.mac_of(&src)))
+        rt.device(src, edge.neighbours.mac_of(&src)).key()
     };
     edge.dns
         .limiter
@@ -476,12 +476,10 @@ impl<'a> QLog<'a> {
 }
 
 /// A record's `device_key`: the key the edge holds the device's limits and temporary allows by,
-/// as `mac:<mac>`, `client:<name>` or `addr:<address>`, so core groups alerts by the same
-/// device the edge counts.
+/// as `mac:<mac>` or `addr:<address>`, so core groups alerts by the same device the edge counts.
 fn record_key(k: &DeviceKey) -> String {
     let prefix = match k {
         DeviceKey::Mac(_) => "mac:",
-        DeviceKey::Client(_) => "client:",
         DeviceKey::Addr(_) => "addr:",
     };
     // One allocation: the text is written on the stack first.
@@ -670,7 +668,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         Some(r) => (r.device.clone(), r.key.clone()),
         None => {
             let d = rt.device(src, edge.neighbours.mac_of(&src));
-            let k = rt.clients.key(&d);
+            let k = d.key();
             (d, k)
         }
     };

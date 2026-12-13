@@ -468,7 +468,8 @@ pub fn reverse_ip(labels: &[&[u8]]) -> Option<IpAddr> {
     None
 }
 
-/// The device's addresses: every address its MAC holds, plus the source address.
+/// The device's addresses: every address its MAC holds, plus the source address, without one
+/// another device holds too ([`held_by_other`]).
 fn device_addrs(neighbours: &Neighbours, key: &DeviceKey, src: IpAddr) -> Vec<IpAddr> {
     let mut v = match key {
         DeviceKey::Mac(m) => neighbours.addresses_of(m),
@@ -478,7 +479,23 @@ fn device_addrs(neighbours: &Neighbours, key: &DeviceKey, src: IpAddr) -> Vec<Ip
     if !v.contains(&s) {
         v.push(s);
     }
+    let snap = neighbours.snapshot();
+    v.retain(|ip| !held_by_other(&snap, key, *ip));
     v
+}
+
+/// Whether a device other than `key` holds `ip`: a neighbour entry for another MAC, on any link.
+/// An IP allow's firewall pair matches the source address on every link, so it must not name an
+/// address another device has, such as the same address on an overlapping network or one reused
+/// since. A device known by its address alone (routed, no MAC seen) has none once a MAC holds it.
+fn held_by_other(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, ip: IpAddr) -> bool {
+    let mine = match key {
+        DeviceKey::Mac(m) => Some(*m),
+        DeviceKey::Addr(_) => None,
+    };
+    let ip = ip.to_canonical();
+    snap.links_of(&ip).iter().any(|&(_, m)| Some(m) != mine)
+        || snap.by_ip.get(&ip).is_some_and(|m| Some(*m) != mine)
 }
 
 /// The device `src` is under `rt`: on an integrated edge (#729) only its MAC verified on its
@@ -666,10 +683,20 @@ fn evaluate_allow_policy(
         Some(m) => snap
             .by_mac
             .get(&m)
-            .map(|s| s.iter().copied().collect())
+            .map(|s| {
+                s.iter()
+                    .copied()
+                    .filter(|ip| !held_by_other(snap, key, *ip))
+                    .collect()
+            })
             .unwrap_or_default(),
         None => src.into_iter().collect(),
     };
+    // A device known by its address alone keeps nothing once another device holds the address:
+    // its allows never pass to the next device there.
+    if mac.is_none() && src.is_some_and(|ip| held_by_other(snap, key, ip)) {
+        return (current, None);
+    }
     let listed: Vec<Scoped> = a
         .addresses
         .iter()
@@ -905,7 +932,7 @@ impl Bypass {
         // A link-local peer is only itself on the link it came in on.
         let ingress = crate::dns::assigned::peer_ingress(&peer);
         let device = source_device(edge, &rt, src, ingress);
-        let key = rt.clients.key(&device);
+        let key = device.key();
         match *req.method() {
             Method::GET => {
                 let now = Timestamp::now();
@@ -1258,7 +1285,7 @@ impl Bypass {
         };
         let rt = &*active_rt;
         let device = source_device(edge, rt, src, ingress);
-        if rt.clients.key(&device) != *key {
+        if device.key() != *key {
             return Err(Refusal::new(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -1521,6 +1548,15 @@ impl Bypass {
                                     StatusCode::CONFLICT,
                                     "not_blocked",
                                     "not a unicast address of another host",
+                                    Some(i),
+                                ));
+                            }
+                            // The pair would match the source address on every link.
+                            if !addrs.contains(&src.to_canonical()) {
+                                return Err(Refusal::new(
+                                    StatusCode::FORBIDDEN,
+                                    "forbidden",
+                                    "another device holds this address too",
                                     Some(i),
                                 ));
                             }
@@ -1895,7 +1931,7 @@ impl Bypass {
                 }
             };
             let device = source_device(edge, &rt, src, None);
-            let key = rt.clients.key(&device);
+            let key = device.key();
             let name = rt.clients.log_name(&device);
             if g.device.as_ref().is_some_and(|d| name.as_ref() != Some(d)) {
                 out.push(refuse("unknown_device"));
@@ -2192,14 +2228,15 @@ impl Bypass {
         self.recheck_with_source_hook(edge, scope, |_, _| {}).await;
     }
 
-    fn device_key_and_mac(device: &str) -> (DeviceKey, Option<crate::neighbours::Mac>) {
-        if let Some(m) = crate::neighbours::parse_mac(device) {
-            return (DeviceKey::Mac(m), Some(m));
-        }
-        match device.parse::<IpAddr>() {
-            Ok(ip) => (DeviceKey::Addr(ip), None),
-            Err(_) => (DeviceKey::Client(device.into()), None),
-        }
+    /// A stored allow's device: its key and MAC. `None` for a text naming neither a MAC nor an
+    /// address: no device holds such an allow.
+    fn device_key_and_mac(device: &str) -> Option<(DeviceKey, Option<crate::neighbours::Mac>)> {
+        let key = DeviceKey::parse(device)?;
+        let mac = match key {
+            DeviceKey::Mac(m) => Some(m),
+            DeviceKey::Addr(_) => None,
+        };
+        Some((key, mac))
     }
 
     fn ensure_clock_synced_or_mark_skipped(&self, edge: &Edge) -> bool {
@@ -2639,9 +2676,10 @@ impl Bypass {
         let Some(pos) = changes.iter().position(|(n, _)| n.allow_id == p.allow_id) else {
             return;
         };
-        let (key, mac) = Self::device_key_and_mac(&changes[pos].0.device);
         let src = changes[pos].0.source_addr.parse::<IpAddr>().ok();
-        let (_, lim) = evaluate_allow_policy(edge, live_rt, &changes[pos].0, &key, mac, src, snap);
+        let lim = Self::device_key_and_mac(&changes[pos].0.device).and_then(|(key, mac)| {
+            evaluate_allow_policy(edge, live_rt, &changes[pos].0, &key, mac, src, snap).1
+        });
         let Some(lim) = lim else {
             Self::drop_invalidated_provisional(edge, p, changes, granted);
             if let Some(cur_pos) = changes.iter().position(|(n, _)| n.allow_id == p.allow_id) {
@@ -2802,7 +2840,10 @@ impl Bypass {
         if a.expires_at <= now {
             return true;
         }
-        let (key, mac) = Self::device_key_and_mac(&a.device);
+        let Some((key, mac)) = Self::device_key_and_mac(&a.device) else {
+            acc.revoke.push(a);
+            return true;
+        };
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
         let held = edge.assignment.held();
@@ -2934,7 +2975,7 @@ impl Bypass {
             self.record_deferred_expansion(edge);
             return false;
         };
-        let (key, _) = Self::device_key_and_mac(&a.device);
+        let key = DeviceKey::Mac(mac);
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
         let held = edge.assignment.held();
@@ -3073,10 +3114,15 @@ impl Bypass {
         use tokio::sync::broadcast::error::RecvError;
 
         match r {
-            Ok(crate::neighbours::NeighbourEvent::Gained { mac, .. }) => {
+            Ok(crate::neighbours::NeighbourEvent::Gained { mac, ip }) => {
                 let text = crate::neighbours::format_mac(&mac);
                 if edge.allows.list().iter().any(|a| a.device == text) {
                     self.recheck_device(edge, &text).await;
+                }
+                // A device known by its address alone loses its allows to the device there now.
+                let addr = ip.to_canonical().to_string();
+                if edge.allows.list().iter().any(|a| a.device == addr) {
+                    self.recheck_device(edge, &addr).await;
                 }
                 false
             }
@@ -4083,6 +4129,82 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
+    }
+
+    /// An address another device holds on another link (overlapping networks) gets no IP
+    /// allow: its firewall pair would match that device too.
+    #[tokio::test]
+    async fn an_address_another_device_holds_on_another_link_gets_no_ip_allow() {
+        let cfg = test_bypass_cfg(true, false);
+        let (_dir, edge, bypass, rt) = build_offline_test_edge(&cfg);
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:02").unwrap();
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace_on(&[(src, mac2, 3), (src, mac1, 2)]);
+        let entry = AllowEntry {
+            allow_id: None,
+            block_id: None,
+            ip: Some("93.184.216.34".into()),
+            subdomains: None,
+            expires_at: Timestamp::now().as_second() + 600,
+        };
+        let err = apply_change(
+            &bypass,
+            &edge,
+            &rt,
+            &DeviceKey::Mac(mac1),
+            src,
+            vec![entry.clone()],
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.status, err.code, err.index),
+            (StatusCode::FORBIDDEN, "forbidden", Some(0))
+        );
+        assert!(edge.allows.list().is_empty());
+        // Alone on its link, the same device gets past that check (nothing to lift here).
+        edge.neighbours.replace_on(&[(src, mac1, 2)]);
+        let err = apply_change(
+            &bypass,
+            &edge,
+            &rt,
+            &DeviceKey::Mac(mac1),
+            src,
+            vec![entry],
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
+    }
+
+    /// A device known by its address alone (a routed source without a MAC) keeps its allows only
+    /// while no MAC holds the address: they never pass to the device there next.
+    #[tokio::test]
+    async fn an_address_only_allow_ends_when_a_device_takes_the_address() {
+        let cfg = test_bypass_cfg(true, false);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        let src = "10.20.1.5";
+        let mut a = crate::allows::tests::allow("a1", AllowKind::Dns, 600);
+        a.device = src.into();
+        a.device_name = Some("Branch".into());
+        a.source_addr = src.into();
+        a.profile = Some("lan".into());
+        edge.allows.upsert(a).unwrap();
+        bypass.recheck_device(&edge, src).await;
+        assert_eq!(
+            edge.allows.list().len(),
+            1,
+            "kept while the address is nobody else's"
+        );
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:03").unwrap();
+        edge.neighbours.replace(&[(src.parse().unwrap(), mac)]);
+        bypass.recheck_device(&edge, src).await;
+        assert!(edge.allows.list().is_empty(), "{:?}", edge.allows.list());
     }
 
     #[tokio::test]

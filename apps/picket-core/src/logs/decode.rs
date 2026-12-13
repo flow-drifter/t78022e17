@@ -1006,7 +1006,7 @@ mod tests {
     #[test]
     fn transition_records_store_no_device_evidence() {
         let c = ctx();
-        let evidence = r#""mac":"aa:00:00:00:00:01","network":"n1","device_key":"client:Shared lab","ctags":["kid"],"answers""#;
+        let evidence = r#""mac":"aa:00:00:00:00:01","network":"n1","device_key":"addr:192.0.2.7","ctags":["kid"],"answers""#;
         let kept = Q.replace(r#""answers""#, evidence);
         let Record::Query(q) = decode_record(kept.as_bytes(), &c).unwrap() else {
             panic!()
@@ -1014,7 +1014,7 @@ mod tests {
         let row = crate::logs::ingest::event_row("e1", q);
         assert_eq!(row.mac.as_deref(), Some("aa:00:00:00:00:01"));
         assert_eq!(row.network.as_deref(), Some("n1"));
-        assert_eq!(row.device_key.as_deref(), Some("client:Shared lab"));
+        assert_eq!(row.device_key.as_deref(), Some("addr:192.0.2.7"));
         assert_eq!(row.ctags.as_deref(), Some("kid"));
         let line = kept
             .replace(r#""t":"q""#, r#""t":"transition""#)
