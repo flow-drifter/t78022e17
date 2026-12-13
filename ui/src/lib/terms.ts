@@ -512,7 +512,7 @@ export const PROFILE_REASON = {
   client_range: { label: "A client assigns it by address", help: "A client entry whose source range holds the device's address assigns this profile." },
   not_recorded: { label: "Not recorded", help: "The record does not say how the profile was chosen: the edge's release or the log partition is older." },
   default: { label: "It is the default profile", help: "No endpoint or client entry assigns a profile, so the default applies." },
-  unknown_address: { label: "Depends on the source address", help: "Supply the device's source address to determine which profile admits it." },
+  unknown_address: { label: "Source identity unverified", help: "The preview needs more information to select a profile. A UniFi assignment also depends on the network and device the edge observes." },
   none: { label: "No profile applies", help: "No client assigns one and no default profile is set." },
 } satisfies Terms;
 

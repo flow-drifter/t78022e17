@@ -62,8 +62,23 @@ describe("offline query preview", () => {
     mount();
     const { user, dialog } = await open();
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
-    expect(await within(dialog).findByText(/Depends on the source address/)).toBeVisible();
+    expect(await within(dialog).findByText(/Source identity unverified/)).toBeVisible();
     expect(within(dialog).queryByText(/No profile admits|No profile applies/)).toBeNull();
+  });
+
+  it("shows the ingress limitation even when the source address is known", async () => {
+    const before = {
+      ...result(), selection: { profile: null, reason: "unknown_address", client: null },
+      response: { source: "unknown_admission" }, stages: [], providers: [], grants: [], winning_rule: null,
+      unknowns: ["The edge verifies the network and MAC on ingress before applying its UniFi assignment."],
+    };
+    mockApi([edgeRoute, { method: "POST", path: "/preview", body: { name: "example.org", qtype: "A", source, before } }]);
+    mount();
+    const { user, dialog } = await open();
+    await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
+    expect(await within(dialog).findByText(/Source identity unverified/)).toBeVisible();
+    expect(within(dialog).getByText(/verifies the network and MAC on ingress/)).toBeVisible();
+    expect(within(dialog).queryByText(/No profile admits|No profile applies|Depends on the source address/)).toBeNull();
   });
 
   it("compares the pending profile draft and reports a missing historical version", async () => {
