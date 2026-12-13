@@ -146,9 +146,11 @@ Until the updater records success, the candidate holds state changes in memory
 and defers config updates, bundle record replacement and garbage collection.
 A failed start leaves the prior policy and files available for rollback, without
 copying the bundle store. If the updater cannot switch back to the previous
-release or restart its edge, it keeps `pending.json` and exits unsuccessfully.
-Systemd retries recovery from the snapshot, and the path unit sees the request
-again after a reboot. If recovery keeps failing, an operator must repair the
+release or restart either required service (helper or edge), it keeps
+`pending.json` and exits unsuccessfully. Masked services are skipped.
+Systemd retries recovery from the snapshot without replacing the rollback
+result, and the path unit sees the request again after a reboot.
+If recovery keeps failing, an operator must repair the
 local installation. A running trial can still serve its verified offline policy
 but cannot change that policy until confirmed. Success retains the previous
 version in place for a later verified downgrade. Both releases must support

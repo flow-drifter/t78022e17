@@ -729,12 +729,41 @@ fn kept_snapshot_is_recovered_then_the_update_starts_over() {
     w.sys.fail("systemctl reenable picket-edge.service", 4);
     w.release("1.5.0", None);
     w.pending("1.5.0", Some("req-1"), false);
-    failed(&w, stage::ROLLBACK);
+    let first = failed(&w, stage::ROLLBACK);
     w.sys.st.borrow_mut().ready = Ready::All;
+    w.pending("1.5.0", Some("req-2"), false);
+    let waiting = std::fs::read(w.pending_path()).unwrap();
+    w.sys.fail("systemctl reenable picket-edge.service", 4);
+    let recovery = crate::update::run(&crate::update::Env {
+        root: &w.root,
+        sys: &w.sys,
+        platform: w.layout.platform,
+        data_dir: None,
+    });
+    assert!(recovery.is_err());
+    assert_eq!(w.result(), Some(first));
+    assert_eq!(std::fs::read(w.pending_path()).unwrap(), waiting);
+
+    // Recovery restarts the edge that was going to send the next release.
     w.sys.clear_calls();
+    let payloads = std::mem::take(&mut w.sys.st.borrow_mut().payloads);
+    let lost = failed(&w, stage::STAGE);
+    assert_eq!(lost.request_id.as_deref(), Some("req-2"));
+    assert!(!w.snapshot_exists());
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    assert!(
+        w.sys
+            .calls()
+            .iter()
+            .any(|c| c == "systemctl restart picket-edge.service")
+    );
+    assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
+
+    w.sys.st.borrow_mut().payloads = payloads;
     w.pending("1.5.0", Some("req-2"), false);
     let r = result(w.update());
     assert_eq!(r.outcome, Outcome::Ok, "{r:?}");
+    assert_eq!(r.request_id.as_deref(), Some("req-2"));
     let calls = w.sys.calls();
     let recovered = calls
         .iter()
@@ -1106,6 +1135,26 @@ fn an_update_waits_for_the_lock_and_proceeds_once_the_holder_exits() {
     let waited = w.sys.st.borrow().clock - start;
     assert!(!waited.is_zero() && waited < crate::lock::LOCK_WAIT, "{waited:?}");
     assert_eq!(w.current().as_deref(), Some("1.5.0"));
+}
+
+#[test]
+fn rollback_skips_a_masked_helper() {
+    for runtime in [false, true] {
+        let w = installed();
+        if runtime {
+            w.sys.st.borrow_mut().runtime_masked.insert(HELPER.into());
+        } else {
+            let path = w.real(format!("/etc/systemd/system/{HELPER}"));
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("/dev/null", path).unwrap();
+        }
+        w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        failed(&w, stage::READINESS);
+        assert!(!w.snapshot_exists());
+        assert!(!mutating(&w.sys.calls()).iter().any(|c| c.ends_with(HELPER)));
+    }
 }
 
 #[test]

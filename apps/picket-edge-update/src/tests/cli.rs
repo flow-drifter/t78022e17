@@ -261,24 +261,83 @@ fn a_failed_request_removal_preserves_the_automatic_trial_result() {
 }
 
 #[test]
-fn a_failed_edge_restart_keeps_the_boot_trigger_until_recovery() {
+fn failed_recovery_reports_the_interrupted_run_once() {
     let w = World::new(Platform::Unifi);
     w.install("1.4.0", false).unwrap();
     w.release("1.5.0", None);
-    w.pending("1.5.0", None, false);
-    w.sys.fail("systemctl restart picket-edge.service", 9); // switch, then two sets of four rollback attempts
+    w.pending("1.5.0", Some("req-1"), false);
+    w.update_crashing("switched", 1);
+    assert!(w.result().is_none());
+    let snapshot: crate::snapshot::Manifest =
+        serde_json::from_slice(&std::fs::read(w.real("/data/picket/bin/.units-prev/snapshot.json")).unwrap())
+            .unwrap();
+
+    // Another transfer is waiting when recovery fails twice.
+    w.release("1.6.0", None);
+    w.pending("1.6.0", Some("req-2"), false);
+    let trigger = std::fs::read(w.pending_path()).unwrap();
+    w.sys.fail("systemctl reenable picket-edge.service", 8);
+    let args = ["--platform", "unifi", "--data-dir", "/data/picket/var"];
+    assert_eq!(run(&w, None, &args).0, 1);
+    let failed = w.result().expect("report failed recovery to the edge");
+    assert_eq!(failed.result_id, snapshot.result_id);
+    assert_eq!(failed.request_id.as_deref(), Some("req-1"));
+    assert_eq!(failed.version, "1.5.0");
+    assert_eq!(failed.outcome, Outcome::Failed);
+    assert_eq!(failed.stage.as_deref(), Some(crate::api::stage::ROLLBACK));
+    assert_eq!(run(&w, None, &args).0, 1);
+    assert_eq!(w.result(), Some(failed));
+    assert_eq!(std::fs::read(w.pending_path()).unwrap(), trigger);
+    assert!(w.snapshot_exists());
+
+    assert_eq!(run(&w, None, &args).0, 0);
+    assert_eq!(w.result().unwrap().request_id.as_deref(), Some("req-2"));
+    assert_eq!(w.current().as_deref(), Some("1.6.0"));
+    assert!(!w.pending_path().exists() && !w.snapshot_exists());
+}
+
+#[test]
+fn a_failed_edge_restart_keeps_the_boot_trigger_until_recovery() {
+    check_restart_recovery(units::EDGE, "systemctl restart picket-edge.service");
+}
+
+#[test]
+fn a_failed_helper_restart_keeps_the_boot_trigger_until_recovery() {
+    check_restart_recovery(units::HELPER, "systemctl reenable picket-edge.service");
+}
+
+fn check_restart_recovery(unit: &str, next_failure: &str) {
+    let w = World::new(Platform::Unifi);
+    w.install("1.4.0", false).unwrap();
+    w.release("1.5.0", None);
+    w.pending("1.5.0", (unit == units::HELPER).then_some("req-1"), false);
+    let trigger = std::fs::read(w.pending_path()).unwrap();
+    w.sys.clear_calls();
+    w.sys.fail(&format!("systemctl restart {unit}"), 5); // switch, then four rollback attempts
     let args = ["--platform", "unifi", "--data-dir", "/data/picket/var"];
     w.sys.set_active(UPDATE_SERVICE, "activating");
     assert_eq!(run(&w, None, &args).0, 1);
     assert!(w.snapshot_exists());
-    assert!(w.pending_path().exists());
+    assert_eq!(std::fs::read(w.pending_path()).unwrap(), trigger);
     let failed = w.result().unwrap();
     assert_eq!(failed.stage.as_deref(), Some(crate::api::stage::ROLLBACK));
+    if unit == units::HELPER {
+        assert_eq!(failed.request_id.as_deref(), Some("req-1"));
+        assert!(
+            w.sys
+                .calls()
+                .iter()
+                .any(|c| c == "systemctl restart picket-edge.service")
+        );
+        assert_eq!(w.sys.state(units::EDGE), "active");
+    }
 
     // Repeated failures must leave the original result and trigger intact.
+    w.sys.fail(next_failure, 4);
     assert_eq!(run(&w, None, &args).0, 1);
     assert_eq!(w.result().as_ref(), Some(&failed));
-    assert!(w.pending_path().exists());
+    assert!(w.snapshot_exists());
+    assert_eq!(std::fs::read(w.pending_path()).unwrap(), trigger);
 
     // A reboot cancels the scheduled service retry. The path unit must
     // still find pending.json without waiting for another offer.
@@ -292,6 +351,11 @@ fn a_failed_edge_restart_keeps_the_boot_trigger_until_recovery() {
     assert_eq!(w.current().as_deref(), Some("1.4.0"));
     assert_eq!(w.result(), Some(failed));
     let calls = w.sys.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "systemctl restart picket-edge-helper.service")
+    );
     assert!(calls.iter().any(|c| c == "systemctl restart picket-edge.service"));
     assert!(!calls.iter().any(|c| c.starts_with("units ")));
 }
