@@ -182,9 +182,6 @@ fn deleting_a_provider_feed_excludes_its_file_and_leaves_its_bundles() {
 #[test]
 fn delete_refusals_take_precedence_in_order() {
     let mut m = Model::default();
-    // A built-in network: forbidden, whether or not the model holds it.
-    let e = check_delete::<network::Network>(&m, "private").unwrap_err();
-    assert!(matches!(e, CoreError::Forbidden(_)), "{e}");
     // A system object, then a missing one.
     let e = check_delete::<bundle::Bundle>(&m, "allow-common").unwrap_err();
     assert!(matches!(e, CoreError::Forbidden(_)), "{e}");

@@ -190,7 +190,6 @@ fn changed(before: &Model, after: &Model) -> BTreeSet<(EntityKind, String)> {
         keys(&before.trust_stores),
         keys(&after.trust_stores),
     );
-    ids(K::Network, keys(&before.networks), keys(&after.networks));
     ids(K::Profile, keys(&before.profiles), keys(&after.profiles));
     ids(K::Upstream, keys(&before.upstreams), keys(&after.upstreams));
     ids(
@@ -383,12 +382,9 @@ pub async fn impact(
             complete,
         })
     };
-    let selects = changed.iter().any(|(k, _)| {
-        matches!(
-            k,
-            EntityKind::Client | EntityKind::Profile | EntityKind::Network | EntityKind::Settings
-        )
-    });
+    let selects = changed
+        .iter()
+        .any(|(k, _)| matches!(k, EntityKind::Client | EntityKind::Profile | EntityKind::Settings));
     let devices_changed = if selects {
         let store = s.logs.writer().store().clone();
         let (b, a) = (before.clone(), after.clone());

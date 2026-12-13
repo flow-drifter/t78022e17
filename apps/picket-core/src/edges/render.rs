@@ -411,13 +411,16 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         .get(edge_id)
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
     let settings = &model.settings;
+    // An integrated edge's UniFi assignment chooses profiles (#729): it gets every profile, but
+    // no default profile, client entries or admitted sources, which only a standalone edge reads.
+    let integrated = edge.settings.unifi.site.is_some();
     let mut cfg = EdgeConfig {
         edge: EdgeInfo {
             id: edge.id.clone(),
             name: edge.name.clone(),
             platform: edge.platform,
         },
-        default_profile: settings.default_profile.clone(),
+        default_profile: settings.default_profile.clone().filter(|_| !integrated),
         lanca_root: state.lanca_root.clone(),
         ..EdgeConfig::default()
     };
@@ -448,7 +451,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     }
 
     // Clients in list order.
-    for c in &model.clients {
+    for c in model.clients.iter().filter(|_| !integrated) {
         cfg.clients.push(picket_api::edge_config::Client {
             name: c.name.clone(),
             macs: c.macs.clone(),
@@ -465,8 +468,9 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     let mut sync: BTreeSet<String> = BTreeSet::new();
     for (id, p) in &model.profiles {
         let mut ep = p.edge.clone();
-        // The networks' ranges and MACs and the client entries' names (decision record 0220).
-        ep.admitted_sources = crate::config::networks::admitted_sources(model, p);
+        if integrated {
+            ep.admitted_sources.clear();
+        }
         zones.extend(ep.forward_zones.iter().cloned());
         bundles.extend(ep.allow.iter().cloned());
         bundles.extend(ep.block.iter().cloned());
@@ -1625,6 +1629,32 @@ mod tests {
         assert_eq!(r2.config.memory.overlay_budget_mib, 4);
         assert!(r2.manifest.release.is_none());
         assert!(render(&model(), "nope", &s2).is_err());
+    }
+
+    /// An integrated edge (#729) gets every profile it may be assigned, but none of what only a
+    /// standalone edge reads: no default profile, client entries or admitted sources.
+    #[test]
+    fn an_integrated_edge_gets_profiles_without_standalone_admission() {
+        let mut m = model();
+        for p in m.profiles.values_mut() {
+            p.edge.admitted_sources = vec!["192.168.1.0/24".into(), "aa:bb:cc:dd:ee:01".into()];
+        }
+        let standalone = render(&m, "e-01", &state()).unwrap().config;
+        assert!(standalone.default_profile.is_some() && !standalone.clients.is_empty());
+        m.edges.get_mut("e-01").unwrap().settings.unifi.site = Some("site-1".into());
+        let c = render(&m, "e-01", &state()).unwrap().config;
+        assert_eq!(c.default_profile, None);
+        assert!(c.clients.is_empty());
+        assert_eq!(
+            c.profiles.keys().collect::<Vec<_>>(),
+            standalone.profiles.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            c.profiles.values().all(|p| p.admitted_sources.is_empty()),
+            "{:?}",
+            c.profiles
+        );
+        assert_eq!(c.unifi.site.as_deref(), Some("site-1"));
     }
 
     /// #186 (decision record 0042): the checks of a profile whose `query_log` keeps no record of some

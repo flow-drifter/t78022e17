@@ -26,7 +26,6 @@ mod feed_provider;
 mod forward_zone;
 mod listener;
 mod lookup_provider;
-mod network;
 mod profile;
 mod proxy;
 mod sqs_queue;
@@ -353,10 +352,6 @@ macro_rules! by_kind {
             }
             EntityKind::TrustStore => {
                 type $h = trust_store::TrustStore;
-                $body
-            }
-            EntityKind::Network => {
-                type $h = network::Network;
                 $body
             }
             EntityKind::ForwardZone => {
