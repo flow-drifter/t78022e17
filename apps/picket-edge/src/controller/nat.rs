@@ -11,12 +11,16 @@
 //! normalises it into anything else is reported `accepted` (with `mismatch`), never `verified`.
 //!
 //! - **Authority.** Only intents of the controller generation the config is in are acted on (the
-//!   manifest can run ahead of the config, or behind it).
+//!   manifest can run ahead of the config, or behind it). Writes need Picket's switch on in both
+//!   the config and core's grant ([`super::may_write`]), checked again right before each write
+//!   request: a pass that loses its grant stops before its next one.
 //! - **Ownership** is proven on every pass, never assumed: a rule is Picket's only while it is
 //!   listed under the id Picket recorded *and* its description carries the random marker Picket
 //!   put there when it created it ([`NatRule`]). A rule is never adopted by its name or by a
 //!   marker alone, except to find the id of a create the edge stopped during (its marker
-//!   recorded before the create went out, and exactly one rule carrying it). A recorded rule
+//!   recorded before the create went out, and exactly one rule carrying it). The id a create's
+//!   reply gives is recorded at once, and from then on is the only way to the rule: a copy
+//!   carrying its marker is an administrator's. A recorded rule
 //!   listed without its marker was changed outside Picket: it is released, an administrator's
 //!   rule from then on. One not listed is gone under the generation that last proved it; under
 //!   another generation it can't be told gone from on another controller, and stays for a
@@ -60,6 +64,15 @@ use super::read::{MAX_META_BYTES, Meta, NETWORK};
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn save(&self, local: &BTreeMap<String, NatRule>) -> Result<(), String>;
+    /// Whether the edge may still write to the controller, asked right before each write
+    /// request ([`super::may_write`]).
+    fn may_write(&self) -> Result<(), ControllerError>;
+}
+
+/// The pass's gates before a write: [`Context::write_gate`], then the store's grant.
+fn gate(ctx: &Context, store: &dyn Store) -> Option<(NatState, ControllerError)> {
+    ctx.write_gate()
+        .or_else(|| store.may_write().err().map(|e| (NatState::WritesDisabled, e)))
 }
 
 /// What a pass may do.
@@ -334,13 +347,15 @@ fn parse_list(p: &str, v: Value) -> Result<Vec<Rule>, ControllerError> {
     Ok(out)
 }
 
-/// Sends one write; any 2xx is acceptance.
+/// Sends one write, once the store allows it ([`Store::may_write`]); any 2xx is acceptance.
 async fn send(
     client: &ControllerClient,
+    store: &dyn Store,
     method: Method,
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, ControllerError> {
+    store.may_write()?;
     let r = client.call(method, path, body, MAX_SMALL).await?;
     if r.status.is_success() && r.body.is_empty() {
         return Ok(Value::Null);
@@ -523,7 +538,7 @@ pub async fn reconcile(
             .map(|(m, _)| m.clone())
             .collect();
         for m in gone {
-            remove(client, ctx, &name, &m, &mut rules, &mut out).await;
+            remove(client, ctx, &name, &m, &mut rules, &mut out, store).await;
         }
     }
     // What core hasn't acknowledged stays on disk; a rule read back as gone or released goes.
@@ -621,6 +636,7 @@ async fn remove(
     marker: &str,
     rules: &mut Vec<Rule>,
     out: &mut Outcome,
+    store: &dyn Store,
 ) {
     let Some(id) = out.rules.get(marker).and_then(|r| r.rule_id.clone()) else {
         return;
@@ -631,11 +647,11 @@ async fn remove(
             r.error = e;
         }
     };
-    if let Some((_, e)) = ctx.write_gate() {
+    if let Some((_, e)) = gate(ctx, store) {
         set(out, RuleState::Owned, Some(e));
         return;
     }
-    match send(client, Method::DELETE, &nat_path(name, Some(&id)), None).await {
+    match send(client, store, Method::DELETE, &nat_path(name, Some(&id)), None).await {
         Ok(_) => {}
         Err(e) if e.code == code::NOT_FOUND => {}
         Err(e) => {
@@ -788,7 +804,7 @@ async fn one(
     }
     // A write is needed: Picket's own rule changed or gone, a new target, or no rule yet.
     res.drift = own.is_some();
-    if let Some((state, e)) = ctx.write_gate() {
+    if let Some((state, e)) = gate(ctx, store) {
         res.state = state;
         res.error = Some(e);
         return res;
@@ -798,6 +814,7 @@ async fn one(
             let id = r.id.clone();
             let w = send(
                 client,
+                store,
                 Method::PUT,
                 &nat_path(name, Some(&id)),
                 Some(&r.updated(intent, target)),
@@ -835,6 +852,7 @@ async fn one(
             res.marker = Some(marker.clone());
             let w = send(
                 client,
+                store,
                 Method::POST,
                 &nat_path(name, None),
                 Some(&desired_body(intent, target, &marker)),
@@ -855,11 +873,32 @@ async fn one(
         Err(e) => {
             // A create whose answer was lost keeps its marker: the next pass finds the rule by
             // it, or creates anew.
-            res.state = NatState::Failed;
+            res.state = if e.code == code::WRITES_DISABLED {
+                NatState::WritesDisabled
+            } else {
+                NatState::Failed
+            };
             res.error = Some(e);
             return res;
         }
     };
+    // The id a create's reply gave is the rule's from now on, saved before anything else can
+    // fail: never again found by its marker, which a copy can carry too.
+    let id = Some(id).filter(|i| picket_api::unifi::is_object_id(i));
+    if let Some(i) = &id
+        && let Some(rec) = out.rules.get_mut(&marker)
+        && rec.rule_id.is_none()
+    {
+        rec.rule_id = Some(i.clone());
+        let mut local = out.local.clone();
+        if let Some(l) = local.get_mut(&marker) {
+            l.rule_id = Some(i.clone());
+            if let Err(e) = store.save(&local).await {
+                tracing::warn!("saving a NAT rule's id: {e}");
+            }
+            out.local = local;
+        }
+    }
     // Read back: only a listed rule with the wanted meaning, and Picket's marker, counts.
     let after = match list(client, name).await {
         Ok(Some(a)) => a,
@@ -878,12 +917,13 @@ async fn one(
         }
     };
     let t = tag(&marker);
-    let made = after
-        .iter()
-        .find(|r| !id.is_empty() && r.id == id)
-        .or_else(|| by_marker(&after, &marker))
-        .filter(|r| r.description().contains(&t))
-        .cloned();
+    let made = match &id {
+        Some(id) => after.iter().find(|r| r.id == *id),
+        // A reply without the id: the marker finds the one rule carrying it.
+        None => by_marker(&after, &marker),
+    }
+    .filter(|r| r.description().contains(&t))
+    .cloned();
     if let Some(m) = &made
         && let Some(rec) = out.rules.get_mut(&marker)
     {

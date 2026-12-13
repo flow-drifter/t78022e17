@@ -253,7 +253,8 @@ pub struct WGroup {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
-    pub members: Vec<String>,
+    /// `None`: missing (or null), never taken as no members.
+    pub members: Option<Vec<String>>,
 }
 
 /// The group type that holds clients.
@@ -266,7 +267,8 @@ pub struct WTag {
     #[serde(rename = "_id")]
     pub id: String,
     pub name: String,
-    pub member_table: Vec<String>,
+    /// `None`: missing (or null), never taken as no members.
+    pub member_table: Option<Vec<String>>,
 }
 
 /// A number the API sends as a number or a string; anything else (or out of range) is absent.
@@ -312,6 +314,11 @@ fn need_mac(what: &str, s: &str) -> Result<String, ControllerError> {
             format!("{what}: a MAC this release can't read"),
         )
     })
+}
+
+/// A group or tag without its member list: never read as one without members.
+fn no_members(what: &str) -> ControllerError {
+    ControllerError::new(code::INCOMPATIBLE, format!("{what}: no member list"))
 }
 
 fn twice(what: &str) -> ControllerError {
@@ -470,9 +477,10 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for g in l.groups.iter().flatten().filter(|g| g.kind == CLIENTS) {
         let id = object_id("group", &g.id)?;
-        bound("group members", g.members.len(), MAX_GROUP_MEMBERS)?;
+        let listed = g.members.as_deref().ok_or_else(|| no_members("group"))?;
+        bound("group members", listed.len(), MAX_GROUP_MEMBERS)?;
         let mut members = BTreeSet::new();
-        for m in &g.members {
+        for m in listed {
             if !members.insert(need_mac("group member", m)?) {
                 return Err(twice("group members"));
             }
@@ -492,9 +500,10 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
     let mut tags = Vec::new();
     let mut tag_ids = BTreeSet::new();
     for t in l.tags.iter().flatten() {
-        bound("tag members", t.member_table.len(), MAX_GROUP_MEMBERS)?;
+        let listed = t.member_table.as_deref().ok_or_else(|| no_members("tag"))?;
+        bound("tag members", listed.len(), MAX_GROUP_MEMBERS)?;
         let mut members = BTreeSet::new();
-        for m in &t.member_table {
+        for m in listed {
             if !members.insert(need_mac("tag member", m)?) {
                 return Err(twice("tag members"));
             }
@@ -913,17 +922,17 @@ mod tests {
                     id: "g1".into(),
                     name: "Picket:Profile:kids".into(),
                     kind: CLIENTS.into(),
-                    members: vec![
+                    members: Some(vec![
                         "aa:bb:cc:dd:ee:01".into(),
                         "aa:bb:cc:dd:ee:02".into(),
                         "aa:bb:cc:dd:ee:03".into(),
-                    ],
+                    ]),
                 },
                 WGroup {
                     id: "g2".into(),
                     name: "ports".into(),
                     kind: "PORTS".into(),
-                    members: vec![],
+                    members: None,
                 },
             ]),
             ..Default::default()
@@ -963,8 +972,22 @@ mod tests {
         let mut stale = lists();
         stale.groups.as_mut().unwrap()[0]
             .members
+            .as_mut()
+            .unwrap()
             .retain(|m| m != "aa:bb:cc:dd:ee:01");
         assert_eq!(assemble(stale).unwrap_err().code, code::INCONSISTENT);
+        // A client group, or a tag, without its member list is refused, never read as empty:
+        // that would read as every member removed.
+        let mut missing = lists();
+        missing.groups.as_mut().unwrap()[0].members = None;
+        assert_eq!(assemble(missing).unwrap_err().code, code::INCOMPATIBLE);
+        let mut missing = lists();
+        missing.tags = Some(vec![WTag {
+            id: "t1".into(),
+            name: "iot".into(),
+            member_table: None,
+        }]);
+        assert_eq!(assemble(missing).unwrap_err().code, code::INCOMPATIBLE);
         // A device or client whose MAC isn't one, or listed twice, is refused, never skipped.
         let mut bad = lists();
         bad.devices.push(WDevice {

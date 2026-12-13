@@ -290,6 +290,8 @@ pub fn controller_config(c: &Controller, model: &Model) -> ControllerConfig {
         generation: c.generation.clone(),
         url: c.url.clone(),
         api_key: format!("{}{}}}", picket_lookup::secrets::SECRET_PREFIX, c.api_key_secret),
+        // Set at render, from the secret's revision then (`edges::render`).
+        api_key_revision: String::new(),
         trust_store: store.map(|s| s.pem.clone()),
         mozilla_roots: store.is_some_and(|s| s.mozilla_roots),
         pin_sha256: c.pin_sha256.clone(),
@@ -601,6 +603,19 @@ pub fn edge_inputs(
         .filter(|c| c.edge == def.id)
         .map(|c| controller_config(c, model));
     (issued, controller)
+}
+
+/// The designated edge `def`'s right to write to the controller in force
+/// (`requests.controller_authority`); `None` for any other edge.
+pub fn authority(inputs: &Inputs, def: &EdgeDef) -> Option<picket_api::unifi::ControllerAuthority> {
+    inputs
+        .controller
+        .as_ref()
+        .filter(|c| c.edge == def.id)
+        .map(|c| picket_api::unifi::ControllerAuthority {
+            generation: c.generation.clone(),
+            writes: c.writes,
+        })
 }
 
 /// Keeps `issued` as `edge`'s current assignment (`unifi_assignments`, `unifi_edge_state`), before

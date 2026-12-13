@@ -455,6 +455,10 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
             .and_then(serde_json::Value::as_str)
             .filter(|id| picket_api::unifi::is_object_id(id))
             .map(str::to_owned),
+        // Missing or malformed: no right to write.
+        authority: r
+            .and_then(|f| f.get("controller_authority"))
+            .and_then(|a| picket_api::unifi::ControllerAuthority::deserialize(a).ok()),
         nat: Vec::new(),
         nat_rules: Vec::new(),
     };
