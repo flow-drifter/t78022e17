@@ -75,3 +75,31 @@ These observations fall within the proposed limits for collection. The
 timing samples exclude a simultaneous refresh and do not measure profile
 selection on an integrated edge or the cost of fetching port history and
 images. Repeat the comparison after integrating those paths.
+
+## Integrated DNS over virtual Ethernet
+
+At `3d487523`, two simulated sites and three edge processes shared a Core
+instance. Two edges received assignments. The third served as a standalone
+control. A client in another Linux network namespace used the same virtual
+Ethernet link to reach the standalone and integrated listeners. After 500
+warm-up queries per listener, three 30-second samples per listener alternated
+in pairs at 500 UDP queries/s.
+
+| Debug build, with concurrent tests | Standalone | Integrated |
+| --- | ---: | ---: |
+| DNS p99, median in µs | 223 | 290 |
+| DNS p99, range in µs | 208–252 | 226–292 |
+| Median CPU, Core / edge in cores | 0.0499 / 0.0539 | 0.0539 / 0.0676 |
+| Highest sample-end RSS, Core / edge in MiB | 116.0 / 49.5 | 116.0 / 51.6 |
+| Replies / requests | 45,000 / 45,000 | 45,000 / 45,000 |
+| Controller calls during the samples | 0 | 0 |
+
+The 67 µs difference exceeds the 50 µs budget in this debug run. The
+sample-end RSS observations cannot establish a peak memory bound.
+
+A separate functional check used UDP and TCP over IPv4 and IPv6, two
+networks and two edges. The same 16 decisions held across a cold restart
+with the simulated controller unreachable and the last assignment still
+valid. After deliberate controller removal reached both edges, all 16
+queries were refused. On a restricted network, changing the neighbour
+binding to another MAC at the same address lost the original group grant.
