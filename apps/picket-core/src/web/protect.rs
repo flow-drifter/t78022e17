@@ -45,8 +45,10 @@ pub struct PeerAddr(pub SocketAddr);
 /// Which port and auth rule a path falls under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathClass {
-    /// `/lists/*`, the LAN CA root, extension downloads: the downloads ports, no session.
+    /// Lists and LAN CA bootstrap on both download listeners.
     Lists,
+    /// Extension packages require the main downloads listener.
+    Extension,
     /// `/metrics`: the metrics port, no session.
     Metrics,
     /// `/healthz`: the administration port, no session.
@@ -63,7 +65,8 @@ impl PathClass {
     pub fn served_on(self, listener: Listener) -> bool {
         match listener {
             Listener::Admin => matches!(self, Self::Health | Self::Api | Self::Ui),
-            Listener::Downloads | Listener::DownloadsHttp => self == Self::Lists,
+            Listener::Downloads => matches!(self, Self::Lists | Self::Extension),
+            Listener::DownloadsHttp => self == Self::Lists,
             Listener::Metrics => self == Self::Metrics,
         }
     }
@@ -81,12 +84,10 @@ pub fn classify(path: &str) -> PathClass {
         PathClass::Metrics
     } else if path == "/healthz" {
         PathClass::Health
-    } else if path.starts_with("/lists/")
-        || path == "/lists"
-        || path.starts_with("/lanca/")
-        || path.starts_with("/browser-extension/")
-    {
+    } else if path.starts_with("/lists/") || path == "/lists" || path.starts_with("/lanca/") {
         PathClass::Lists
+    } else if path.starts_with("/browser-extension/") {
+        PathClass::Extension
     } else if path == API || path.strip_prefix(API).is_some_and(|rest| rest.starts_with('/')) {
         PathClass::Api
     } else {
@@ -347,14 +348,10 @@ mod tests {
         ] {
             assert_eq!(on(p), [Admin], "{p}");
         }
-        for p in [
-            "/lists/block.txt",
-            "/lanca/ca.crt",
-            "/lanca/ca.pem",
-            "/browser-extension/x.zip",
-        ] {
+        for p in ["/lists/block.txt", "/lanca/ca.crt", "/lanca/ca.pem"] {
             assert_eq!(on(p), [Downloads, DownloadsHttp], "{p}");
         }
+        assert_eq!(on("/browser-extension/x.zip"), [Downloads]);
         assert_eq!(on("/metrics"), [Metrics]);
     }
 

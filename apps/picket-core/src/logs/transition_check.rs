@@ -4411,34 +4411,7 @@ fn profile_admits(profile: &Profile, ip: IpAddr, mac: Option<&str>) -> Admit {
     }
 }
 
-/// Chooses the profile and matching client entry in `cfg` for `r` (edge.md §5 "Profile choice").
-/// Returns `ProfileChoice::Indeterminate` whenever profile selection or admission depends on a
-/// device MAC that the log record does not carry (the edge logs a known client's name instead of
-/// its raw MAC).
-fn choose_profile<'a>(
-    cfg: &'a PublishedConfig,
-    r: &Rec,
-    client_ip: IpAddr,
-    served_integrated: bool,
-) -> ProfileChoice<'a> {
-    // An integrated edge chooses from its UniFi assignment, never from client entries, the
-    // default profile or `admitted_sources`. The record keeps the choice the assignment it was
-    // served under made; a revision that serves that profile serves it the same, and one that
-    // doesn't refuses it. A revision of the other kind chooses in a way the record can't replay.
-    if served_integrated != cfg.unifi.site.is_some() {
-        return ProfileChoice::Indeterminate("integration_changed");
-    }
-    if served_integrated {
-        if r.refusal.is_some() {
-            return ProfileChoice::Refused;
-        }
-        return match r.profile.as_deref().and_then(|p| cfg.profiles.get_key_value(p)) {
-            Some((k, p)) => ProfileChoice::Chosen(k.as_str(), p, None),
-            None => ProfileChoice::Refused,
-        };
-    }
-    let dev_mac = r.device.as_deref().filter(|d| is_mac(&d.to_ascii_lowercase()));
-
+fn matching_ranges(cfg: &PublishedConfig, client_ip: IpAddr) -> Vec<(u8, usize, &Client)> {
     // First-client-per-prefix mapping matching `Clients::build` + `Clients::range_clients` in
     // `apps/picket-edge/src/dns/profiles.rs`: each normalized CIDR belongs solely to the first
     // client that lists it, and `range_matches` iterates every matching prefix in that map,
@@ -4469,6 +4442,38 @@ fn choose_profile<'a>(
         .collect();
     range_matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
+    range_matches
+}
+
+/// Chooses the profile and matching client entry in `cfg` for `r`.
+/// Returns `ProfileChoice::Indeterminate` whenever profile selection or admission depends on a
+/// device MAC that the log record does not carry (the edge logs a known client's name instead of
+/// its raw MAC).
+fn choose_profile<'a>(
+    cfg: &'a PublishedConfig,
+    r: &Rec,
+    client_ip: IpAddr,
+    served_integrated: bool,
+) -> ProfileChoice<'a> {
+    // An integrated edge chooses from its UniFi assignment, never from client entries, the
+    // default profile or `admitted_sources`. The record keeps the choice the assignment it was
+    // served under made; a revision that serves that profile serves it the same, and one that
+    // doesn't refuses it. A revision of the other kind chooses in a way the record can't replay.
+    if served_integrated != cfg.unifi.site.is_some() {
+        return ProfileChoice::Indeterminate("integration_changed");
+    }
+    if served_integrated {
+        if r.refusal.is_some() {
+            return ProfileChoice::Refused;
+        }
+        return match r.profile.as_deref().and_then(|p| cfg.profiles.get_key_value(p)) {
+            Some((k, p)) => ProfileChoice::Chosen(k.as_str(), p, None),
+            None => ProfileChoice::Refused,
+        };
+    }
+    let dev_mac = r.device.as_deref().filter(|d| is_mac(&d.to_ascii_lowercase()));
+
+    let range_matches = matching_ranges(cfg, client_ip);
     let mac_client = dev_mac.and_then(|m| {
         cfg.clients
             .iter()

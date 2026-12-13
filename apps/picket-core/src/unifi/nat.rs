@@ -401,6 +401,14 @@ pub struct RuleRow {
 const DISMISSED: &str = "dismissed";
 
 impl RuleRow {
+    fn proven_now(&self, generation: Option<&str>) -> bool {
+        generation == Some(self.generation.as_str())
+            && matches!(
+                self.rule_state(),
+                RuleState::Owned | RuleState::Creating | RuleState::Unknown
+            )
+    }
+
     /// Not a tombstone (read back as gone, or dismissed).
     pub fn live(&self) -> bool {
         self.state != text(&RuleState::Removed) && self.state != DISMISSED
@@ -563,12 +571,7 @@ pub fn dismiss(
         return Ok(Err(DismissError::NotFound));
     };
     let generation = super::store::generation(tx)?;
-    let proven_now = generation.as_deref() == Some(r.generation.as_str())
-        && matches!(
-            r.rule_state(),
-            RuleState::Owned | RuleState::Creating | RuleState::Unknown
-        );
-    if proven_now {
+    if r.proven_now(generation.as_deref()) {
         return Ok(Err(DismissError::StillOwned));
     }
     tx.execute(
@@ -820,7 +823,7 @@ fn secs(ts: &str) -> i64 {
 }
 
 /// A rule's `cleanup_pending` result.
-fn cleanup(r: &RuleRow, wanted: bool) -> NatResult {
+fn cleanup(r: &RuleRow, wanted: bool, generation: Option<&str>) -> NatResult {
     let state = r.rule_state();
     let (code, default) = match state {
         RuleState::Unproven => (
@@ -830,6 +833,10 @@ fn cleanup(r: &RuleRow, wanted: bool) -> NatResult {
         RuleState::Released => (
             "released",
             "changed outside Picket: Picket no longer changes or removes it",
+        ),
+        _ if !r.proven_now(generation) => (
+            "unproven",
+            "ownership has not been verified on the current controller",
         ),
         _ if wanted => (
             "duplicate",
@@ -847,11 +854,13 @@ fn cleanup(r: &RuleRow, wanted: bool) -> NatResult {
         family: r.family,
         rule_id: r.rule_id.clone(),
         marker: Some(r.marker.clone()),
-        error: Some(
+        error: Some(if r.proven_now(generation) {
             r.error
                 .clone()
-                .unwrap_or_else(|| ControllerError::new(code, default)),
-        ),
+                .unwrap_or_else(|| ControllerError::new(code, default))
+        } else {
+            ControllerError::new(code, default)
+        }),
         at: secs(&r.updated_at),
         ..Default::default()
     }
@@ -1046,7 +1055,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                     .iter()
                     .filter(|r| r.owner_edge == e.id && r.site == site && r.network == id)
                     .filter(|r| outstanding(r, &keys, &primary))
-                    .map(|r| cleanup(r, keys.contains(&r.key))),
+                    .map(|r| cleanup(r, keys.contains(&r.key), generation.as_deref())),
             );
             seen.insert((e.id.clone(), site.to_owned(), id.clone()));
             out.push(PolicyRow {
@@ -1079,7 +1088,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
     {
         left.entry((r.owner_edge.clone(), r.site.clone(), r.network.clone()))
             .or_default()
-            .push(cleanup(r, keys.contains(&r.key)));
+            .push(cleanup(r, keys.contains(&r.key), generation.as_deref()));
     }
     for ((e, site, network), nat) in left {
         let name = inputs
@@ -1517,6 +1526,15 @@ mod tests {
             Err(DismissError::NotFound)
         ));
         for m in ["2222222222222222", "3333333333333333", "4444444444444444"] {
+            let mut item = super::rule(&tx, m).unwrap().unwrap();
+            item.error = Some(ControllerError::new("timeout", "read failed"));
+            for generation in [None, Some("g1")] {
+                let shown = cleanup(&item, false, generation);
+                assert!(matches!(
+                    shown.error.unwrap().code.as_str(),
+                    "unproven" | "released"
+                ));
+            }
             assert!(dismiss(&tx, m, "t").unwrap().is_ok(), "{m}");
         }
         assert!(matches!(

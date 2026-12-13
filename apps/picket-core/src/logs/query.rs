@@ -831,6 +831,24 @@ pub fn context(
         .as_deref()
         .filter(|d| !integrated && model.clients.iter().any(|c| c.name == *d))
         .map(str::to_string);
+    let since = changes_since(core, model, rec, &policy)?;
+    Ok(RecordContext {
+        profile_selection: ProfileSelection {
+            reason: rec.selected.clone(),
+            listener: rec.listener.clone(),
+            client,
+        },
+        policy,
+        since,
+    })
+}
+
+fn changes_since(
+    core: &Connection,
+    model: &crate::config::Model,
+    rec: &LogRecord,
+    policy: &Policy,
+) -> Result<SinceRecord> {
     let mut since = SinceRecord::default();
     let oldest: Option<String> = core.query_row("SELECT min(at) FROM config_changes", [], |r| r.get(0))?;
     since.complete = oldest.as_deref().is_some_and(|o| o <= rec.ts.as_str());
@@ -868,15 +886,7 @@ pub fn context(
             }
         }
     }
-    Ok(RecordContext {
-        profile_selection: ProfileSelection {
-            reason: rec.selected.clone(),
-            listener: rec.listener.clone(),
-            client,
-        },
-        policy,
-        since,
-    })
+    Ok(since)
 }
 
 /// The records of a message in presentation format (decoded with `domain`; bounded).

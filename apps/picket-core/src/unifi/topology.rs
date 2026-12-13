@@ -335,7 +335,7 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
             .collect();
         if let Some(prev) = state_at(c, scope, &e.mac, e.at_ms)?
             && prev.same_place(&new)
-            && (ips.is_empty() || ips_of(c, prev.id)? == ips)
+            && (e.source == TopologySource::History || ips_of(c, prev.id)? == ips)
             && !e.clock_ahead
         {
             ack.duplicates += 1;
@@ -666,10 +666,14 @@ fn mac_for_addr(
             "SELECT DISTINCT t.mac FROM unifi_topology_ips i JOIN unifi_topology t ON t.id = i.topology_id
              WHERE i.ip = ?1 AND t.generation = ?2 AND t.site_id = ?3 AND t.at_ms <= ?4 LIMIT ?5",
         )?
-        .query_map(params![ip, s.generation, s.site, at_ms, MAX_CANDIDATES], |r| {
-            r.get(0)
-        })?
+        .query_map(
+            params![ip, s.generation, s.site, at_ms, MAX_CANDIDATES + 1],
+            |r| r.get(0),
+        )?
         .collect::<rusqlite::Result<_>>()?;
+    if i64::try_from(candidates.len()).unwrap_or(i64::MAX) > MAX_CANDIDATES {
+        return Ok(Err(()));
+    }
     let mut found = Vec::new();
     for m in candidates {
         // Its last snapshot at the time, and nothing after it saying it left.
@@ -828,37 +832,7 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
     if ctx.network.is_none() {
         ctx.network = at.network.clone();
     }
-    // Others on the port then.
-    if let (Some(sw), Some(port)) = (&at.switch_mac, at.port) {
-        let candidates: Vec<String> = c
-            .prepare_cached(
-                "SELECT DISTINCT mac FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND switch_mac = ?3
-                 AND port = ?4 AND at_ms <= ?5 AND mac != ?6 ORDER BY mac LIMIT ?7",
-            )?
-            .query_map(params![generation, site, sw, port, f.at_ms, mac, MAX_CANDIDATES], |r| {
-                r.get(0)
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        if i64::try_from(candidates.len()).unwrap_or(i64::MAX) >= MAX_CANDIDATES {
-            flags.insert("neighbours_truncated");
-        }
-        for m in candidates {
-            let Some(s) = state_at(c, sc, &m, f.at_ms)? else {
-                continue;
-            };
-            if s.connected() && s.switch_mac.as_deref() == Some(sw.as_str()) && s.port == Some(port) {
-                if ctx.neighbours.len() >= MAX_NEIGHBOURS {
-                    flags.insert("neighbours_truncated");
-                    break;
-                }
-                ctx.neighbours.push(Neighbour {
-                    mac: m,
-                    name: s.name,
-                    device: s.device,
-                });
-            }
-        }
-    }
+    port_neighbours(c, sc, &at, f.at_ms, &mut ctx, &mut flags)?;
     // Uplinks.
     let mut seen = BTreeSet::from([mac.clone()]);
     // The hop above a row: its switch and port (with the port's label), or its access point.
@@ -893,6 +867,49 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
     ctx.flags = flags.into_iter().map(str::to_owned).collect();
     ctx.confidence = confidence(ctx.identity, ctx.location);
     Ok(ctx)
+}
+
+fn port_neighbours(
+    c: &Connection,
+    sc: Scope<'_>,
+    at: &Row,
+    at_ms: i64,
+    ctx: &mut DeviceContext,
+    flags: &mut BTreeSet<&'static str>,
+) -> rusqlite::Result<()> {
+    let mac = &at.mac;
+    // Others on the port then.
+    if let (Some(sw), Some(port)) = (&at.switch_mac, at.port) {
+        let candidates: Vec<String> = c
+            .prepare_cached(
+                "SELECT DISTINCT mac FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND switch_mac = ?3
+                 AND port = ?4 AND at_ms <= ?5 AND mac != ?6 ORDER BY mac LIMIT ?7",
+            )?
+            .query_map(params![sc.generation, sc.site, sw, port, at_ms, mac, MAX_CANDIDATES], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if i64::try_from(candidates.len()).unwrap_or(i64::MAX) >= MAX_CANDIDATES {
+            flags.insert("neighbours_truncated");
+        }
+        for m in candidates {
+            let Some(s) = state_at(c, sc, &m, at_ms)? else {
+                continue;
+            };
+            if s.connected() && s.switch_mac.as_deref() == Some(sw.as_str()) && s.port == Some(port) {
+                if ctx.neighbours.len() >= MAX_NEIGHBOURS {
+                    flags.insert("neighbours_truncated");
+                    break;
+                }
+                ctx.neighbours.push(Neighbour {
+                    mac: m,
+                    name: s.name,
+                    device: s.device,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The label of `r`'s switch port at `at_ms`: its own, else the one the latest snapshot at or
@@ -1031,7 +1048,8 @@ fn location_str(l: Location) -> &'static str {
 
 /// Stores `ctx` as alert `alert_id`'s context, replacing any.
 fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqlite::Result<()> {
-    let enrich = (ctx.location != Location::Observed && ctx.site.is_some()).then_some(f.at_ms + ENRICH_MS);
+    let enrich =
+        (ctx.confidence != Confidence::Observed && ctx.site.is_some()).then_some(f.at_ms + ENRICH_MS);
     c.prepare_cached(
         "INSERT OR REPLACE INTO alert_device_context(alert_id, edge_id, site_id, at, at_ms, record_id, source_addr,
             mac, device_key, network_id, assignment_id, profile_id, selected, refusal, ctags, identity, location,
@@ -1215,12 +1233,12 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
          WHERE generation = ?1 AND site_id = ?2 AND enrich_until_ms < ?3",
     )?
     .execute(params![generation, site, now_ms])?;
-    let rows: Vec<(i64, Facts, String)> = c
+    let rows: Vec<(i64, Facts, i64)> = c
         .prepare_cached(
             "SELECT alert_id, edge_id, at, at_ms, record_id, source_addr, mac, device_key, network_id,
-                assignment_id, profile_id, selected, refusal, ctags, identity
+                assignment_id, profile_id, selected, refusal, ctags, enrich_attempts
              FROM alert_device_context WHERE generation = ?1 AND site_id = ?2 AND enrich_until_ms IS NOT NULL
-             ORDER BY at_ms LIMIT ?3",
+             ORDER BY enrich_attempts, at_ms, alert_id LIMIT ?3",
         )?
         .query_map(params![generation, site, ENRICH_BATCH], |r| {
             Ok((
@@ -1246,22 +1264,24 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut n = 0;
-    for (id, mut f, identity) in rows {
+    for (id, mut f, attempts) in rows {
         let Some(old) = load(c, id)? else { continue };
         // The tags were resolved at capture: still incomplete when it said so.
         f.ctags_complete = !old.flags.iter().any(|x| x == "ctags_truncated");
-        // The stored MAC is the record's, or the one inferred at capture, which stays inferred:
-        // enrichment fills where, not who.
-        f.mac.clone_from(&old.mac);
-        let mut new = context_at(c, &f, &now)?;
-        if identity != "observed" && new.identity == Identity::Observed {
-            new.identity = Identity::Inferred;
-            new.confidence = confidence(new.identity, new.location);
+        // Only the record's own MAC is evidence. Late snapshots can invalidate an inference.
+        if old.identity != Identity::Observed {
+            f.mac = None;
         }
-        if (new.location, new.identity) > (old.location, old.identity) {
+        let new = context_at(c, &f, &now)?;
+        let contradicted = old.identity == Identity::Inferred
+            && (new.flags.iter().any(|x| x == "address_reused") || new.mac != old.mac);
+        if contradicted || (new.location, new.identity) > (old.location, old.identity) {
             save(c, id, &f, &new)?;
             n += 1;
         }
+        // Give every waiting alert a turn before retrying the same batch.
+        c.prepare_cached("UPDATE alert_device_context SET enrich_attempts = ?2 WHERE alert_id = ?1 AND enrich_until_ms IS NOT NULL")?
+            .execute(params![id, attempts + 1])?;
     }
     Ok(n)
 }

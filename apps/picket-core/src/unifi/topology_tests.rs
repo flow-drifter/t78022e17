@@ -1,8 +1,15 @@
 //! Event-time topology: a controlled clock replays a site's moves over the query window and
 //! checks each record's context at its own time.
 
-use super::*;
-use picket_api::unifi::{TopologyGap, Uplink};
+use super::{
+    Confidence, DeviceContext, ENRICH_BATCH, ENRICH_MS, Facts, Identity, Location, MAX_CANDIDATES,
+    capture_in, context_at, enrich_in, load, store_batch, store_membership, ts_ms,
+};
+use crate::logs::record::Rec;
+use picket_api::unifi::{
+    MAX_NEIGHBOURS, Topology, TopologyAck, TopologyEvent, TopologyGap, TopologyKind, TopologySource, Uplink,
+};
+use rusqlite::{Connection, params};
 
 const H: i64 = 3_600_000;
 /// The window's start: everything below is at `T0 + n * H`.
@@ -879,4 +886,86 @@ fn cut_ctags_come_from_the_exact_assignment_or_are_flagged() {
     let ctx = load(&c, d).unwrap().unwrap();
     assert!(flagged(&ctx), "{:?}", ctx.flags);
     assert_eq!(ctx.ctags, tags(16));
+}
+
+#[test]
+fn enrichment_rotates_past_unresolved_alerts() {
+    let c = db();
+    for i in 0..ENRICH_BATCH {
+        let id = alert(&c, &format!("other-{i}"));
+        capture_in(&c, id, &rec(T0 + H, Some(PHONE), "192.0.2.1"), &ts(T0 + H)).unwrap();
+    }
+    let id = alert(&c, "late");
+    capture_in(
+        &c,
+        id,
+        &rec(T0 + 2 * H, Some(LAPTOP), "192.0.2.2"),
+        &ts(T0 + 2 * H),
+    )
+    .unwrap();
+    store(
+        &c,
+        &history(
+            "batch",
+            T0,
+            T0 + 3 * H,
+            vec![connected("h:1", T0 + H, LAPTOP, port(SW1, 3))],
+        ),
+    );
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap(), 0);
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap(), 1);
+    assert_eq!(load(&c, id).unwrap().unwrap().port, Some(3));
+}
+
+#[test]
+fn late_address_reuse_invalidates_an_inference_and_empty_snapshots_clear_ips() {
+    let c = db();
+    let ip = "192.0.2.10";
+    let r = rec(T0 + H, None, ip);
+    store(
+        &c,
+        &snapshot("s1", T0, vec![observed("s:1", T0, LAPTOP, port(SW1, 3), &[ip])]),
+    );
+    let id = alert(&c, "late");
+    capture_in(&c, id, &r, &ts(T0 + H)).unwrap();
+    assert_eq!(load(&c, id).unwrap().unwrap().identity, Identity::Inferred);
+    store(
+        &c,
+        &snapshot(
+            "s2",
+            T0 + 1000,
+            vec![observed("s:2", T0 + 1000, PHONE, port(SW1, 4), &[ip])],
+        ),
+    );
+    enrich_in(&c, GEN, SITE, T0 + 2 * H).unwrap();
+    let ctx = load(&c, id).unwrap().unwrap();
+    assert!(ctx.mac.is_none() && ctx.flags.iter().any(|f| f == "address_reused"));
+    store(
+        &c,
+        &snapshot(
+            "s3",
+            T0 + 2 * H,
+            vec![observed("s:3", T0 + 2 * H, PHONE, port(SW1, 4), &[])],
+        ),
+    );
+    assert_eq!(at(&c, &rec(T0 + 3 * H, None, ip)).mac.as_deref(), Some(LAPTOP));
+}
+
+#[test]
+fn a_truncated_candidate_lookup_cannot_establish_unique_identity() {
+    let c = db();
+    let ip = "192.0.2.10";
+    let events = (0..=MAX_CANDIDATES)
+        .map(|i| {
+            let mac = format!("02:00:00:00:{:02x}:{:02x}", i / 256, i % 256);
+            let mut e = observed(&format!("s:{i}"), T0, &mac, port(SW1, 1), &[ip]);
+            if i != 0 {
+                e.network = Some("n2".into());
+            }
+            e
+        })
+        .collect();
+    store(&c, &snapshot("s1", T0, events));
+    let ctx = at(&c, &rec(T0 + H, None, ip));
+    assert!(ctx.mac.is_none() && ctx.flags.iter().any(|f| f == "address_reused"));
 }

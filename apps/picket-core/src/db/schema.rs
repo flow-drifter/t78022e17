@@ -129,7 +129,7 @@ pub struct Schema {
 /// `ipv6`, `destination`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 43,
+    version: 44,
     sql: CORE_SQL,
 };
 
@@ -2503,13 +2503,14 @@ CREATE TABLE alert_device_context (
     gap_reason TEXT,
     flags TEXT NOT NULL,
     enrich_until_ms INTEGER,
+    enrich_attempts INTEGER NOT NULL DEFAULT 0,
     resolved_at TEXT NOT NULL,
     -- The device's client groups (or tags) at the time, space-separated, and the read's time.
     membership TEXT NOT NULL DEFAULT '',
     membership_at_ms INTEGER,
     icon TEXT
 ) STRICT;
-CREATE INDEX alert_device_context_enrich ON alert_device_context(generation, site_id, enrich_until_ms) WHERE enrich_until_ms IS NOT NULL;
+CREATE INDEX alert_device_context_enrich ON alert_device_context(generation, site_id, enrich_attempts, at_ms) WHERE enrich_until_ms IS NOT NULL;
 
 -- The devices that shared the alert device's port at its time, at most unifi::MAX_NEIGHBOURS.
 CREATE TABLE alert_device_neighbours (

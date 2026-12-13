@@ -166,6 +166,10 @@ pub async fn inventory(
     }
 }
 
+fn lost_capability(had: &picket_api::unifi::Capabilities, now: &picket_api::unifi::Capabilities) -> bool {
+    (had.groups && !now.groups) || (had.tags && !now.tags) || (had.adoption && !now.adoption)
+}
+
 /// Stores a checked read (module docs).
 pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<InventoryAck, CoreError> {
     let model = state.config.model_of(crate::config::EntityKind::Edge).await?;
@@ -208,12 +212,9 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                     if !newer {
                         continue;
                     }
-                    if let Some(had) = super::store::site_capabilities(&tx, &s.id)? {
-                        let caps = &inv.capabilities;
-                        if (had.groups && !caps.groups) || (had.tags && !caps.tags) || (had.adoption && !caps.adoption) {
-                            lost.push(s.id.clone());
-                            continue;
-                        }
+                    if super::store::site_capabilities(&tx, &s.id)?.is_some_and(|had| lost_capability(&had, &inv.capabilities)) {
+                        lost.push(s.id.clone());
+                        continue;
                     }
                     super::store::put_site(&tx, s, &inv.read_id, &observed_s, controller.max_age_s)?;
                     super::topology::store_membership(

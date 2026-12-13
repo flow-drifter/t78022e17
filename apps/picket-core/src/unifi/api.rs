@@ -1570,6 +1570,48 @@ fn write_view(
     }
 }
 
+fn check_membership(
+    b: &WriteBody,
+    inputs: &Inputs,
+    add: &[String],
+    remove: &[String],
+    list: &[wire::Group],
+    kind: BindingKind,
+) -> CoreResult<()> {
+    let what = "op";
+    let generation = inputs.controller.as_ref().map(|c| c.generation.as_str());
+    let mapped = |kind: BindingKind, id: &str| {
+        inputs.bindings.iter().any(|x| {
+            x.site == b.site && x.kind == kind && x.object == id && Some(x.generation.as_str()) == generation
+        })
+    };
+    if add.is_empty() && remove.is_empty() {
+        return Err(CoreError::Invalid(format!("{what}: add or remove at least one")));
+    }
+    if add.len() + remove.len() > MAX_WRITE_GROUPS {
+        return Err(CoreError::Invalid(format!(
+            "{what}: at most {MAX_WRITE_GROUPS} at once"
+        )));
+    }
+    for g in add.iter().chain(remove) {
+        if !list.iter().any(|x| &x.id == g) {
+            return Err(CoreError::Invalid(format!("{what}: site has no {g:?}")));
+        }
+        if !mapped(kind, g) {
+            return Err(CoreError::ConflictCode(
+                "not_mapped",
+                format!("{g:?} is bound to no profile: Picket edits only the memberships it maps"),
+            ));
+        }
+    }
+    if add.iter().any(|g| remove.contains(g)) {
+        return Err(CoreError::Invalid(format!(
+            "{what}: one id both added and removed"
+        )));
+    }
+    Ok(())
+}
+
 /// Checks a write against the snapshot of its site, the read's capabilities, the bindings of the
 /// controller in force and the model. A membership write names an existing client or device and
 /// only groups or tags bound to a profile on the site: Picket edits the memberships it maps, and
@@ -1590,44 +1632,6 @@ pub fn check_write(
             format!("the last complete read found no {what} on this controller"),
         ))
     };
-    let generation = inputs.controller.as_ref().map(|c| c.generation.as_str());
-    let mapped = |kind: BindingKind, id: &str| {
-        inputs.bindings.iter().any(|x| {
-            x.site == b.site && x.kind == kind && x.object == id && Some(x.generation.as_str()) == generation
-        })
-    };
-    let membership = |add: &[String],
-                      remove: &[String],
-                      list: &[wire::Group],
-                      kind: BindingKind,
-                      what: &str|
-     -> CoreResult<()> {
-        if add.is_empty() && remove.is_empty() {
-            return Err(CoreError::Invalid(format!("{what}: add or remove at least one")));
-        }
-        if add.len() + remove.len() > MAX_WRITE_GROUPS {
-            return Err(CoreError::Invalid(format!(
-                "{what}: at most {MAX_WRITE_GROUPS} at once"
-            )));
-        }
-        for g in add.iter().chain(remove) {
-            if !list.iter().any(|x| &x.id == g) {
-                return Err(CoreError::Invalid(format!("{what}: site has no {g:?}")));
-            }
-            if !mapped(kind, g) {
-                return Err(CoreError::ConflictCode(
-                    "not_mapped",
-                    format!("{g:?} is bound to no profile: Picket edits only the memberships it maps"),
-                ));
-            }
-        }
-        if add.iter().any(|g| remove.contains(g)) {
-            return Err(CoreError::Invalid(format!(
-                "{what}: one id both added and removed"
-            )));
-        }
-        Ok(())
-    };
     match &b.op {
         WriteOp::RenameClient { mac, name } => {
             if !inv.clients.iter().any(|c| &c.mac == mac) {
@@ -1647,7 +1651,7 @@ pub fn check_write(
             if !inv.clients.iter().any(|c| &c.mac == mac) {
                 return bad(format!("op.mac: site has no client {mac:?}"));
             }
-            membership(add, remove, &inv.groups, BindingKind::ClientGroup, "op")?;
+            check_membership(b, inputs, add, remove, &inv.groups, BindingKind::ClientGroup)?;
         }
         WriteOp::SetDeviceTags { mac, add, remove } => {
             if !caps.tags {
@@ -1656,7 +1660,7 @@ pub fn check_write(
             if !inv.devices.iter().any(|d| &d.mac == mac) {
                 return bad(format!("op.mac: site has no device {mac:?}"));
             }
-            membership(add, remove, &inv.tags, BindingKind::DeviceTag, "op")?;
+            check_membership(b, inputs, add, remove, &inv.tags, BindingKind::DeviceTag)?;
         }
         WriteOp::CreateGroup { kind, name } => {
             let Some(p) = name.strip_prefix(wire::PROFILE_OBJECT_PREFIX) else {

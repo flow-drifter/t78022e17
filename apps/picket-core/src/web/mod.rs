@@ -700,6 +700,8 @@ pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
         Some(_) => {}
     }
     let tls = tls.map(|(c, _)| c);
+    #[expect(clippy::let_underscore_must_use, reason = "OnceLock: one start per state")]
+    let _ = state.services.set(services);
     serve(admin, tls.clone(), router(state.clone()), shutdown());
     serve(
         downloads,
@@ -713,8 +715,6 @@ pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
     if let Some(l) = metrics {
         serve(l, tls, metrics_router(state.clone()), shutdown());
     }
-    #[expect(clippy::let_underscore_must_use, reason = "OnceLock: one start per state")]
-    let _ = state.services.set(services);
     Ok(services)
 }
 

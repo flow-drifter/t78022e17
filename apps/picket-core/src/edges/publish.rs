@@ -825,10 +825,11 @@ impl Publisher {
         let mut compact: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
         // Verdict sets whose new base the overlay budgets ask for (bundles.md §5).
         let mut rebase_sets: BTreeSet<String> = BTreeSet::new();
-        for (edge, def) in &model.edges {
-            if only.as_ref().is_some_and(|o| !o.contains(edge)) {
-                continue;
-            }
+        for (edge, def) in model
+            .edges
+            .iter()
+            .filter(|(edge, _)| only.as_ref().is_none_or(|o| o.contains(*edge)))
+        {
             let mut es = match self.edge_state(state, def, &shared).await {
                 Ok(es) => es,
                 Err(e) => {

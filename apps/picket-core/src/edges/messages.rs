@@ -354,7 +354,14 @@ fn sanitize_applied(a: &mut Applied) {
     if controller_refresh.as_deref().is_some_and(|r| r.len() > 64) {
         *controller_refresh = None;
     }
-    // NAT results and rules (#729): keys and markers as core and the edge make them, controller
+    sanitize_nat(controller_nat, controller_nat_rules);
+}
+
+fn sanitize_nat(
+    controller_nat: &mut BTreeMap<String, picket_api::unifi_nat::NatResult>,
+    controller_nat_rules: &mut BTreeMap<String, picket_api::unifi_nat::NatRule>,
+) {
+    // Bound NAT results and rules to the expected keys and markers, controller
     // ids, bounded text.
     let id_ok = |o: &Option<String>| o.as_deref().is_none_or(picket_api::unifi::is_object_id);
     let mut nat = BTreeMap::new();
