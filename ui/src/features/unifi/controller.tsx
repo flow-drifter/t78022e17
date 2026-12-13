@@ -17,6 +17,7 @@ import { Switch } from "@/components/ui/switch";
 import { SecretField } from "@/features/secrets/secret-fields";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
 import { TimeAgo } from "@/components/patterns/time";
+import { RecentWrites } from "./memberships";
 import { useControllerStatus } from "./shared";
 
 export function ControllerPage() {
@@ -43,6 +44,7 @@ export function ControllerPage() {
           </Panel>
         )}
       </QueryView>
+      {controller && <RecentWrites />}
     </div>
   );
 }

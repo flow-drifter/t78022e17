@@ -148,3 +148,34 @@ describe("UniFi configuration", () => {
     expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({ upsert: [{ id: "b1", ctag: "campus", object: group.id }] });
   });
 });
+
+describe("Site-specific device details", () => {
+  it("keeps a gateway separate from the client list and shows a refused adoption state", async () => {
+    const user = userEvent.setup();
+    inventory(false, [{ path: "/unifi/devices", body: [{
+      site: scope.site, name: "Gateway A", model: "Test model", mac: client.uplink.switch_mac, type: "udm", connected: true,
+      adoption: "pending", tags: [], is_gateway: true, ips: ["192.0.2.1"], last_seen: client.last_seen,
+      effective: [{ edge: scope.edge, assignment: "r2", ctags: [], ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } }],
+    }] }]);
+    renderApp("/unifi-devices?edge=north");
+    expect(await screen.findByText("Gateway · Test model · pending", {}, T)).toBeVisible();
+    expect(screen.getByText("Pending adoption")).toBeVisible();
+    expect(screen.getByText("Activation unconfirmed")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Gateway A" }));
+    const sheet = within(await screen.findByRole("dialog"));
+    expect(sheet.getByText(client.uplink.switch_mac)).toBeVisible();
+    expect(sheet.queryByLabelText("Client alias")).toBeNull();
+  });
+
+  it("reports activation for each edge after reopening the controller page", async () => {
+    inventory(true, [{ path: "/unifi/writes", body: [{
+      ...scope, id: "write1", state: "verified", requested_at: seen, verified_at: seen,
+      op: { rename_client: { mac: client.mac, name: "New name" } },
+      activation: [{ edge: "north", active: true }, { edge: "south", active: false }],
+    }] }]);
+    renderApp("/networks/controller");
+    expect(await screen.findByText("Controller verified", {}, T)).toBeVisible();
+    expect(screen.getByText(/Active on the edge/)).toHaveTextContent("north");
+    expect(screen.getByText(/Awaiting edge activation/)).toHaveTextContent("south");
+  });
+});

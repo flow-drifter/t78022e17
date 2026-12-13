@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { inventoryKey } from "./search";
 import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
@@ -11,7 +12,7 @@ import { QueryView } from "@/components/patterns/states";
 import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
-import { DnsAccess, EdgeName, InventoryHeader, useScope } from "./shared";
+import { DnsAccess, EdgeName, InventoryHeader, useControllerStatus, useScope } from "./shared";
 import { MembershipEditor } from "./memberships";
 
 type Report = ClientView | DeviceView;
@@ -31,14 +32,35 @@ export function InfrastructurePage() {
   return <Inventory infrastructure />;
 }
 
-function Connection({ device: d }: { device: Device }) {
+type Names = { hosts: Map<string, string>; networks: Map<string, string> };
+
+function useNames(edge?: string): Names {
+  const hosts = useQuery({
+    queryKey: ["unifi", "devices", edge],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/devices", { signal, params: { query: { edge } } })),
+  });
+  const networks = useQuery({
+    queryKey: ["unifi", "networks", edge],
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/networks", { signal, params: { query: { edge } } })),
+  });
+  return useMemo(() => {
+    const names: Names = { hosts: new Map(), networks: new Map() };
+    for (const h of hosts.data ?? []) if (h.mac && h.name) names.hosts.set(inventoryKey(h.site, h.mac), h.name);
+    for (const n of networks.data ?? []) if (n.id && n.name) names.networks.set(inventoryKey(n.site, n.id), n.name);
+    return names;
+  }, [hosts.data, networks.data]);
+}
+
+function Connection({ device: d, names }: { device: Device; names: Names }) {
   const loc = d.uplink;
-  const attachment = [loc?.switch_mac, loc?.port != null && `Port ${loc.port}`, loc?.ap_mac, loc?.essid].filter(Boolean);
+  const host = (mac?: string | null) => mac && (names.hosts.get(inventoryKey(d.site, mac)) || mac);
+  const attachment = [host(loc?.switch_mac), loc?.port != null && `Port ${loc.port}`, host(loc?.ap_mac), loc?.essid].filter(Boolean);
+  const net = "tags" in d ? null : d.network_id;
   return (
     <>
       {"tags" in d
         ? <div><SafeText>{[d.is_gateway && "Gateway", d.model, d.adoption ?? "Adoption unknown"].filter(Boolean).join(" · ")}</SafeText></div>
-        : <div className="text-caption text-muted-foreground"><SafeText>{d.network_id ?? "Unknown network"}</SafeText></div>}
+        : <div className="text-caption text-muted-foreground"><SafeText>{net ? names.networks.get(inventoryKey(d.site, net)) ?? net : "Unknown network"}</SafeText></div>}
       <SafeText>{attachment.join(" · ") || "Location unknown"}</SafeText>
     </>
   );
@@ -46,6 +68,8 @@ function Connection({ device: d }: { device: Device }) {
 
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const { edge, record, change } = useScope();
+  const names = useNames(edge);
+  const status = useControllerStatus();
   const title = infrastructure ? "UniFi Devices" : "Client Devices";
   const devices = useQuery({
     queryKey: ["unifi", infrastructure ? "devices" : "clients", edge],
@@ -75,8 +99,16 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
         </div>
       );
     } },
-    { id: "access", header: "Ordinary DNS", priority: "status", cell: (d) => <DnsAccess policy={d.policy} /> },
-    { id: "connection", header: infrastructure ? "Adoption" : "Connection", priority: "detail", cell: (d) => <Connection device={d} /> },
+    { id: "access", header: "Offered DNS access", priority: "status", cell: (d) => {
+      const owner = status.data?.edges.find((e) => e.edge === d.edge && e.site === d.site);
+      return <>
+        <DnsAccess policy={d.policy} />
+        {owner?.state !== "active" || owner.applied !== d.policy.assignment
+          ? <StatusText tone="attention">{owner?.state === "expired" ? "Expired" : "Activation unconfirmed"}</StatusText>
+          : <StatusText tone="ok">Applied</StatusText>}
+      </>;
+    } },
+    { id: "connection", header: infrastructure ? "Adoption" : "Connection", priority: "detail", cell: (d) => <Connection device={d} names={names} /> },
     { id: "seen", header: "Last seen", priority: "detail", from: "lg", cell: (d) => lastSeen(d) },
   ];
   return (
@@ -94,10 +126,10 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
             <Facts items={[
               ["Edge", <EdgeName edge={current.edge} />],
               ["Site", <SafeText>{current.site}</SafeText>],
-              ["MAC address", <SafeText mono>{current.mac}</SafeText>],
-              ["Addresses", <SafeText mono>{current.ips?.join(", ") || "Unknown"}</SafeText>],
+              ["Device identity ($client)", <SafeText mono>{current.mac}</SafeText>],
+              ["Reported addresses", <SafeText mono>{current.ips?.join(", ") || "Unknown"}</SafeText>],
               ["tags" in current ? "Model" : "Hostname", <SafeText>{"tags" in current ? current.model : current.hostname ?? "Unknown"}</SafeText>],
-              ["Connection", <Connection device={current} />],
+              ["Connection", <Connection device={current} names={names} />],
               ["Last seen", lastSeen(current)],
               ["Offered assignment", <SafeText mono>{current.policy.assignment}</SafeText>],
               ["Policy tags ($ctag)", <SafeText>{current.policy.ctags.join(", ") || "None"}</SafeText>],

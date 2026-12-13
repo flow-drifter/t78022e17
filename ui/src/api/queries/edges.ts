@@ -84,6 +84,7 @@ export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { remov
     // its saved values as its new start then finds them in what it reads.
     onSettled: async () => {
       const edges = qc.invalidateQueries({ queryKey: qk.edges });
+      void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
       if (opts.removes) void qc.invalidateQueries({ queryKey: qk.config("listeners") });
       else await edges;

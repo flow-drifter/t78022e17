@@ -1,6 +1,7 @@
+import { useEffect, useRef } from "react";
 import { assignmentReason } from "./reasons";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import type { EffectiveView } from "@/api/schema";
 import { PageHeader, Panel } from "@/components/patterns/page";
@@ -36,6 +37,18 @@ export function InventoryHeader({ title, description }: { title: string; descrip
   const status = useControllerStatus();
   const controller = status.data?.controller;
   const error = status.data?.last_read?.error;
+  const qc = useQueryClient();
+  const revision = status.data && JSON.stringify([
+    status.data.controller?.updated_at, status.data.last_complete_read?.read_id,
+    status.data.edges.map((e) => [e.edge, e.site, e.assignment]),
+  ]);
+  const previous = useRef(revision);
+  useEffect(() => {
+    if (!revision || previous.current === revision) return;
+    previous.current = revision;
+    // Inventory can load before status, including while the first controller read finishes.
+    void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "status" && q.queryKey[1] !== "writes" });
+  }, [qc, revision]);
   return (
     <>
       <PageHeader title={title} description={description} actions={
@@ -52,16 +65,17 @@ export function InventoryHeader({ title, description }: { title: string; descrip
           {status.data?.edges.filter((e) => e.site && (!edge || edge === e.edge)).map((e) => {
             const site = status.data.sites.find((s) => s.id === e.site);
             return (
-            <div key={e.edge} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-small">
-              <EdgeName edge={e.edge} />
-              <StatusText tone={site?.freshness === "fresh" ? "ok" : "attention"}>{site?.freshness ?? "missing"}</StatusText>
-              {site?.observed_at && <span>Observed <TimeAgo value={site.observed_at} /></span>}
-              {e.lease_expires_at && <span>Expiry {formatTime(e.lease_expires_at)}</span>}
-              <span>Offered <SafeText mono>{e.assignment ?? "—"}</SafeText></span>
-              <span>Applied <SafeText mono>{e.applied ?? "—"}</SafeText></span>
-              <StatusText tone={e.state === "active" ? "ok" : "attention"}>{e.state === "pending" ? "Awaiting activation" : e.state}</StatusText>
-            </div>
-          ); })}
+              <div key={e.edge} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-small">
+                <EdgeName edge={e.edge} />
+                <StatusText tone={site?.freshness === "fresh" ? "ok" : "attention"}>{site?.freshness ?? "missing"}</StatusText>
+                {site?.observed_at && <span>Observed <TimeAgo value={site.observed_at} /></span>}
+                {e.lease_expires_at && <span>Expiry {formatTime(e.lease_expires_at)}</span>}
+                <span className="break-all">Offered <SafeText mono>{e.assignment ?? "—"}</SafeText></span>
+                <span className="break-all">Applied <SafeText mono>{e.applied ?? "—"}</SafeText></span>
+                <StatusText tone={e.state === "active" ? "ok" : "attention"}>{e.state === "pending" ? "Awaiting activation" : e.state}</StatusText>
+              </div>
+            );
+          })}
         </Panel>
       )}
     </>
