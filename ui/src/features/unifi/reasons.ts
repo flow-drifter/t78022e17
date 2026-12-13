@@ -12,5 +12,5 @@ const REASONS: Record<string, string> = {
 };
 
 export function assignmentReason(value: string): string {
-  return Object.hasOwn(REASONS, value) ? REASONS[value] : value;
+  return Object.hasOwn(REASONS, value) ? REASONS[value] ?? value : value;
 }

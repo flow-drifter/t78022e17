@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
-import type { ClientRow, UnifiDeviceRow, WriteRequest } from "@/api/schema";
+import type { ClientView, DeviceView, WriteBody, WriteView } from "@/api/schema";
 import { errorMessage } from "@/api/errors";
 import { Field } from "@/components/patterns/field";
 import { QueryView } from "@/components/patterns/states";
@@ -18,11 +18,16 @@ export function useGroups(edge?: string) {
 }
 
 const WRITE_STATES = {
-  queued: "Queued for the designated edge", sent: "Sent to the controller", accepted: "Controller accepted, awaiting readback",
-  verified: "Controller verified, awaiting edge activation", activated: "Active on the edge", failed: "Write failed",
+  requested: "Queued for the designated edge", accepted: "Controller accepted, awaiting readback",
+  verified: "Controller verified", failed: "Write failed", expired: "Write expired",
 };
 
-export function ControllerWrite({ body, label, disabled }: { body: WriteRequest; label: string; disabled: boolean }) {
+function pendingWrite(write: WriteView) {
+  return write.state === "requested" || write.state === "accepted"
+    || (write.state === "verified" && write.activation.some((e) => !e.active));
+}
+
+export function ControllerWrite({ body, label, disabled }: { body: WriteBody; label: string; disabled: boolean }) {
   const qc = useQueryClient();
   const write = useMutation({
     mutationFn: () => unwrap(client.POST("/api/ui/v1/unifi/writes", { body })),
@@ -33,35 +38,40 @@ export function ControllerWrite({ body, label, disabled }: { body: WriteRequest;
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/writes", { signal })),
     enabled: !!write.data,
     refetchInterval: (query) => {
-      const state = query.state.data?.find((w) => w.id === write.data?.id)?.state;
-      return state === "activated" || state === "failed" ? false : 3_000;
+      const item = query.state.data?.find((w) => w.id === write.data?.id);
+      return item && !pendingWrite(item) ? false : 3_000;
     },
   });
   const status = result.data?.find((w) => w.id === write.data?.id) ?? write.data;
-  const pending = !!status && status.state !== "activated" && status.state !== "failed";
+  const pending = !!status && pendingWrite(status);
   React.useEffect(() => {
-    if (status?.state === "activated") void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "writes" });
-  }, [qc, status?.state]);
+    if (status?.state === "verified") void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "writes" });
+  }, [qc, status?.state, pending]);
   return (
     <div className="space-y-2">
       <Button disabled={disabled || pending || write.isPending} onClick={() => write.mutate()}>{label}</Button>
       {(write.error || result.error) && <p role="alert">{errorMessage(write.error ?? result.error)}</p>}
-      {status && <p role="status">{WRITE_STATES[status.state]} <SafeText>{status.error?.detail}</SafeText></p>}
+      {status && <p role="status">{WRITE_STATES[status.state]} <SafeText>{status.error?.detail ?? status.error?.code}</SafeText>
+        {status.activation.map((e) => <span className="block" key={e.edge}><SafeText>{e.edge}</SafeText> · {e.active ? "Active on the edge" : "Awaiting edge activation"}</span>)}
+      </p>}
     </div>
   );
 }
 
-export function MembershipEditor({ device: d }: { device: ClientRow | UnifiDeviceRow }) {
-  const clientDevice = "groups" in d;
-  const memberships = clientDevice ? d.groups : d.tags;
+export function MembershipEditor({ device: d }: { device: (ClientView | DeviceView) & { edge: string; mac: string } }) {
+  const clientDevice = !("tags" in d);
+  const memberships = clientDevice ? d.groups ?? [] : d.tags;
   const groups = useGroups(d.edge);
   const status = useControllerStatus();
-  const writable = status.data?.controller?.capabilities.writes && !status.error;
+  const writable = status.data?.writes_enabled && !status.error;
   const [alias, setAlias] = React.useState(d.name ?? "");
   const [edits, setEdits] = React.useState<Record<string, boolean>>({});
   const kind = clientDevice ? "client_group" : "device_tag";
-  const mapped = groups.data?.filter((g) => g.site === d.site && g.edge === d.edge && g.kind === kind && g.profile) ?? [];
-  const member = (id: string) => memberships.some((item) => item.id === id);
+  const mapped = groups.data?.flatMap((g) => {
+    const binding = g.bindings.find((b) => b.edge === d.edge && b.state === "active");
+    return g.site === d.site && g.kind === kind && binding ? [{ ...g, profile: binding.profile }] : [];
+  }) ?? [];
+  const member = (id: string) => memberships.includes(id);
   const changes = {
     mac: d.mac,
     add: mapped.filter((g) => edits[g.id] === true && !member(g.id)).map((g) => g.id),

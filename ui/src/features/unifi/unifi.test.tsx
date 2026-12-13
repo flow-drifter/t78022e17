@@ -7,31 +7,37 @@ import { renderApp } from "@/test/render";
 const T = { timeout: 5000 };
 const scope = { site: "site-a", edge: "north" };
 const seen = "2026-03-10T12:00:00Z";
-const refused = { ordinary: null, named: [], reason: "refused", refusal: "network_unassigned", alerts: [] };
-const granted = { ordinary: "kids", named: ["kids"], reason: "group_profile", refusal: null, alerts: [] };
+const refused = { ordinary: { refusal: "network_unassigned" }, named: { profiles: [], refusal: "network_unassigned" } };
+const granted = { ordinary: { profile: "kids", selected: "group_profile" }, named: { profiles: ["kids"], selected: "named_group" } };
 const network = {
-  ...scope, id: "net1", name: "Classroom", vlan: 21, subnets: ["192.0.2.1/24"], purpose: "corporate",
-  binding_id: null, profile: null, additional_profiles: [], status: "blocked", warnings: [],
+  site: scope.site, id: "net1", name: "Classroom", vlan: 21, subnets: ["192.0.2.1/24"], purpose: "corporate", enabled: true, bindings: [],
 };
-const group = { ...scope, kind: "client_group", id: "group-a", name: "Pupils", members: 1, binding_id: "b1", profile: "kids", warnings: [] };
+const binding = {
+  ...scope, id: "b1", profile: "kids", kind: "client_group", object: "group-a", name: "Pupils", name_at_bind: "Pupils",
+  additional: false, state: "active", created_at: seen, updated_at: seen, renamed: false, misleading_name: false,
+};
+const group = { site: scope.site, kind: "client_group", id: "group-a", name: "Pupils", members: [], bindings: [binding] };
 const client = {
-  ...scope, mac: "02:00:00:00:00:01", name: "Lab guest", display_name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
-  network_id: network.id, network_name: network.name, connected: true, wired: true, last_seen: seen,
-  location: { state: "observed", switch_name: "Lab switch", port: 3, port_label: "Workbench" },
-  groups: [{ id: "unmapped", name: "Other", profile: null }], oui: null, effective: refused,
+  site: scope.site, mac: "02:00:00:00:00:01", name: "Lab guest", hostname: "guest", ips: ["192.0.2.44"],
+  network_id: network.id, active: true, wired: true, last_seen: Date.parse(seen) / 1000,
+  uplink: { switch_mac: "02:00:00:00:00:02", port: 3 },
+  groups: ["unmapped"], oui: null, effective: [{ ...refused, assignment: "r2", edge: scope.edge, ctags: [] }],
 };
 function inventory(writes: boolean, extra: Route[] = []) {
+  const read = { edge: scope.edge, complete: true, observed_at: seen, read_id: "sample", received_at: seen, started_at: seen,
+    capabilities: { groups: true, tags: true, port_history: true, nat: true, role: writes ? "admin" : "readonly", writes } };
   return mockApi([
     ...extra,
     { path: "/unifi/status", body: {
-      controller: { edge: scope.edge, state: "ok", last_success: seen, last_attempt: seen, error: null,
-        capabilities: { groups: true, tags: true, port_history: true, nat: true, role: writes ? "admin" : "readonly", writes } },
-      sites: [{ site: scope.site, name: "Campus", observed_at: seen, revision: "r2" }],
-      edges: [{ ...scope, issued: "r2", applied: "r1", observed_at: seen, expires_at: "2026-03-11T12:00:00Z", age_s: 5, freshness: "current" }],
+      controller: { edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes,
+        sites: [scope.site], updated_at: seen, refresh_s: 300, max_age_s: 86400 },
+      last_read: read, last_complete_read: read, writes_enabled: writes,
+      sites: [{ id: scope.site, name: "Campus", observed_at: seen, edges: [scope.edge], freshness: "fresh" }],
+      edges: [{ ...scope, name: "North", designated: true, assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending" }],
     } },
     { path: "/unifi/clients", body: [client] },
     { path: "/unifi/networks", body: [network] },
-    { path: "/unifi/groups", body: [group, { ...group, id: "unmapped", binding_id: null, name: "Other", profile: null }] },
+    { path: "/unifi/groups", body: [group, { ...group, id: "unmapped", name: "Other", bindings: [] }] },
   ]);
 }
 
@@ -40,10 +46,10 @@ describe("UniFi assignments", () => {
     const user = userEvent.setup();
     const { calls } = inventory(false);
     renderApp("/client-devices?edge=north");
-    const open = await screen.findByRole("button", { name: client.display_name }, T);
+    const open = await screen.findByRole("button", { name: client.name }, T);
     expect(calls.find((c) => c.path === "/unifi/clients")?.query.get("edge")).toBe("north");
     expect(screen.getByText("Awaiting activation")).toBeVisible();
-    expect(screen.getByText("Lab switch · Port 3 · Workbench")).toBeVisible();
+    expect(screen.getByText("02:00:00:00:00:02 · Port 3")).toBeVisible();
     expect(screen.getByText("No network profile")).toBeVisible();
     await user.click(open);
     const sheet = within(await screen.findByRole("dialog"));
@@ -56,13 +62,13 @@ describe("UniFi assignments", () => {
   it("writes only mapped membership deltas and distinguishes accepted from activated", async () => {
     const user = userEvent.setup();
     const op = { set_client_groups: { mac: client.mac, add: [group.id], remove: [] } };
-    const accepted = { site: scope.site, id: "command1", requested_at: seen, op, state: "accepted", error: null, created_object: null, activated_edges: [] };
+    const accepted = { ...scope, id: "command1", requested_at: seen, op, state: "accepted", error: null, created: null, activation: [{ edge: scope.edge, active: false }] };
     const { calls } = inventory(true, [
       { method: "POST", path: "/unifi/writes", status: 202, body: accepted },
       { path: "/unifi/writes", body: [accepted] },
     ]);
     renderApp("/client-devices");
-    await user.click(await screen.findByRole("button", { name: client.display_name }, T));
+    await user.click(await screen.findByRole("button", { name: client.name }, T));
     await user.click(await screen.findByRole("checkbox", { name: /Pupils/ }));
     const save = screen.getByRole("button", { name: "Update membership in UniFi" });
     await user.click(save);
@@ -75,7 +81,7 @@ describe("UniFi assignments", () => {
     const user = userEvent.setup();
     const { calls } = inventory(false, [{
       path: "/unifi/preview", method: "POST",
-      body: { edges: [scope.edge], errors: [], changes: [{ edge: scope.edge, subject: "client", mac: client.mac, name: "Lab guest", before: refused, after: granted }] },
+      body: { bindings: [], edges: [{ ...scope, truncated: false, changes: [{ kind: "client", id: client.mac, name: "Lab guest", before: refused, after: granted }] }] },
     }]);
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
@@ -85,11 +91,60 @@ describe("UniFi assignments", () => {
     await user.click(await screen.findByRole("option", { name: "Default" }));
     await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
     expect(await sheet.findByText("Lab guest")).toBeVisible();
-    expect(calls.find((c) => c.path === "/unifi/preview")?.body).toMatchObject({ upsert: [{ ...scope, kind: "network", object: network.id, profile: "default" }] });
+    expect(calls.find((c) => c.path === "/unifi/preview")?.body).toMatchObject({ upsert: [{ edge: scope.edge, kind: "network", object: network.id, profile: "default" }] });
     expect(sheet.getByRole("button", { name: "Save assignment" })).toBeEnabled();
     await user.click(sheet.getByRole("combobox", { name: "DNS profile" }));
     await user.click(await screen.findByRole("option", { name: "Blocked" }));
     await waitFor(() => expect(sheet.queryByRole("button", { name: "Save assignment" })).toBeNull());
-    expect(calls.some((c) => c.path.startsWith("/unifi/bindings"))).toBe(false);
+    expect(calls.some((c) => c.method !== "GET" && c.path.startsWith("/unifi/bindings"))).toBe(false);
+  });
+});
+
+describe("UniFi configuration", () => {
+  it("does not fetch a missing controller or expose write actions during first setup", async () => {
+    const { calls } = mockApi();
+    renderApp("/networks/controller");
+    expect(await screen.findByRole("button", { name: "Save controller" }, T)).toBeDisabled();
+    expect(screen.getByRole("switch", { name: "Allow controller writes" })).not.toBeChecked();
+    expect(screen.getByLabelText("Refresh interval (seconds)")).toHaveValue(300);
+    expect(screen.getByLabelText("Maximum assignment age (seconds)")).toHaveValue(86400);
+    expect(calls.some((c) => c.path === "/unifi/controller")).toBe(false);
+  });
+
+  it("updates the protected key by name and omits read-only configuration fields", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false, [{
+      method: "PUT", path: "/unifi/controller", body: {
+        edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes: false,
+        sites: [scope.site], updated_at: seen, refresh_s: 300, max_age_s: 86400,
+      },
+    }]);
+    renderApp("/networks/controller");
+    await user.click(await screen.findByRole("button", { name: "Save controller" }, T));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
+      edge: scope.edge, url: "https://console.example", api_key_secret: "key", writes: false, refresh_s: 300, max_age_s: 86400,
+    }));
+    expect(await screen.findByText(/Configuration saved/)).toBeVisible();
+  });
+
+  it("updates a binding with the previewed tag and retains its stable ID after a rename", async () => {
+    const user = userEvent.setup();
+    const existing = { ...binding, renamed: true, name_at_bind: "Previous name", misleading_name: true };
+    const { calls } = inventory(false, [
+      { method: "GET", path: "/unifi/groups", body: [{ ...group, bindings: [existing] }] },
+      { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, changes: [], truncated: false }] } },
+      { method: "PUT", path: "/unifi/bindings/b1", body: { ...existing, ctag: "campus" } },
+    ]);
+    renderApp("/networks");
+    expect(await screen.findByText("Previous name", {}, T)).toBeVisible();
+    expect(screen.getByText(/Name conflicts/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: group.name }));
+    const sheet = within(await screen.findByRole("dialog"));
+    await user.type(sheet.getByLabelText("Policy tag ($ctag)"), "campus");
+    await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
+    await user.click(await sheet.findByRole("button", { name: "Save assignment" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
+    expect(calls.find((c) => c.method === "PUT")).toMatchObject({ path: "/unifi/bindings/b1", body: { profile: "kids", ctag: "campus" } });
+    expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({ upsert: [{ id: "b1", ctag: "campus", object: group.id }] });
   });
 });
