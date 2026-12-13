@@ -745,7 +745,7 @@ pub struct Keys {
 
 impl Keys {
     pub fn new() -> Keys {
-        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
         let pub_b64 = kp.pk.to_base64();
         Keys { kp, pub_b64 }
     }

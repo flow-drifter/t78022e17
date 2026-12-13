@@ -304,7 +304,7 @@ mod tests {
             store: dir.join("store"),
         };
         fs::create_dir(&args.store)?;
-        let keys = minisign::KeyPair::generate_unencrypted_keypair()?;
+        let keys = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)?;
         fs::write(&args.public_key, keys.pk.to_box()?.to_bytes())?;
         let sign = |path: &Path, comment: &str| -> Result<()> {
             let sig = minisign::sign(Some(&keys.pk), &keys.sk, File::open(path)?, Some(comment), None)?;

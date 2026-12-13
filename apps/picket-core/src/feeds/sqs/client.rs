@@ -52,7 +52,7 @@ pub(super) fn client(
         }
     });
     let config = aws_sdk_sqs::Config::builder()
-        .behavior_version(BehaviorVersion::v2026_11_17())
+        .behavior_version(BehaviorVersion::v2026_12_14())
         .region(Region::new(region))
         .endpoint_url(endpoint.as_str())
         .http_client(http_client_fn(move |_, _| connector.clone()))

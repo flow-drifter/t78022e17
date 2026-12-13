@@ -1401,11 +1401,11 @@ mod tests {
 
         #[test]
         fn parses_single_multi_and_pub_file_formats() {
-            let k1 = minisign::KeyPair::generate_unencrypted_keypair()
+            let k1 = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
                 .unwrap()
                 .pk
                 .to_base64();
-            let k2 = minisign::KeyPair::generate_unencrypted_keypair()
+            let k2 = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
                 .unwrap()
                 .pk
                 .to_base64();

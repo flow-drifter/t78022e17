@@ -13,6 +13,10 @@ workspace = true
 base64.workspace = true
 # edge.md §4, §7: hickory-proto decodes queries and upstream answers and encodes scrubbed answers
 hickory-proto.workspace = true
+# Only for its `std` feature: hickory-proto enables once_cell's `critical-section` feature but not
+# `std`, so a build reaching hickory-proto without another crate enabling `std` (`cargo test -p
+# picket-wire`, the fuzz workspaces) fails to link `_critical_section_1_0_acquire`.
+once_cell.workspace = true
 # names in logs and the AdGuard text form (picket_api::names), TTL clamps, block responses
 picket-api.workspace = true
 # random upstream query IDs (edge.md §6, providers.md §5 `dns`)
@@ -25,3 +29,7 @@ thiserror.workspace = true
 domain.workspace = true
 # build-and-test.md §4: allocation budgets, counted by a global allocator in tests/alloc_budget.rs
 stats_alloc.workspace = true
+
+[package.metadata.cargo-machete]
+# once_cell is declared only for its `std` feature (see above).
+ignored = ["once_cell"]

@@ -13,7 +13,8 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     static KEY: OnceLock<KeyPair> = OnceLock::new();
-    let key = KEY.get_or_init(|| KeyPair::generate_unencrypted_keypair().unwrap());
+    let key =
+        KEY.get_or_init(|| KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap());
     let sig = minisign::sign(
         None,
         &key.sk,

@@ -39,7 +39,7 @@ if ! "$zig" version >/dev/null 2>&1; then
     fail "zig is missing (looked for '$zig'); install the pinned version from https://ziglang.org/download/ and put it on PATH"
 fi
 if ! cargo zigbuild --help >/dev/null 2>&1; then
-    fail "cargo-zigbuild is missing; install it with: cargo install cargo-zigbuild --version 0.24.1 --locked"
+    fail "cargo-zigbuild is missing; install it with: cargo install cargo-zigbuild --version 0.25.0 --locked"
 fi
 if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx "$rust_target"; then
     fail "the toolchain lacks $rust_target; add it with: rustup target add $rust_target"
