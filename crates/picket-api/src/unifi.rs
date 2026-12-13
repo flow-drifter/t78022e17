@@ -177,6 +177,16 @@ pub struct Inventory {
     pub error: Option<ControllerError>,
 }
 
+/// Core's answer to `POST /v1/unifi/inventory` (`200`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct InventoryAck {
+    pub read_id: String,
+    /// The sites whose snapshot the read replaced: none for an incomplete read, a read core
+    /// already had, or sites whose snapshot is as new already.
+    pub stored: Vec<String>,
+}
+
 /// One site's lists.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -295,14 +305,14 @@ pub struct Group {
 // Assignment: core → integrated edge (`assignments/<fp>/<id>.json`, leased by the manifest)
 
 /// The complete assignment of one integrated edge, built by core from the last complete read of
-/// its site and its bindings. Its id is the BLAKE3 of its canonical bytes: a query record names
-/// it, and core keeps it for replay. It carries no freshness: the lease does.
+/// its site and its bindings. Its id is the BLAKE3 of its canonical bytes ([`Assignment::id`]): a
+/// query record names it, and core keeps it for replay. It carries no freshness, nor the read it
+/// came from: the lease does, so a later read that changes nothing renews the lease and keeps the
+/// id.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Assignment {
     pub site: String,
-    /// The read it was built from.
-    pub read_id: String,
     /// Devices report adoption ([`Capabilities::adoption`]); without it an adopted-looking
     /// device's assignment is refused.
     pub adoption_known: bool,
@@ -437,6 +447,327 @@ pub struct WriteResult {
     pub at: i64,
 }
 
+impl Assignment {
+    /// The canonical bytes an edge fetches (`assignments/<fp>/<id>.json`) and core stores.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        crate::ids::canonical_json(&serde_json::to_value(self).unwrap_or_default())
+    }
+
+    /// BLAKE3 of the canonical bytes (64 hex).
+    pub fn id(&self) -> String {
+        crate::ids::object_id(&self.canonical_bytes())
+    }
+
+    pub fn network(&self, id: &str) -> Option<&NetworkAssignment> {
+        self.networks.iter().find(|n| n.id == id)
+    }
+
+    pub fn client(&self, mac: &str) -> Option<&ClientAssignment> {
+        self.clients
+            .binary_search_by(|c| c.mac.as_str().cmp(mac))
+            .ok()
+            .map(|i| &self.clients[i])
+    }
+
+    pub fn device(&self, mac: &str) -> Option<&DeviceAssignment> {
+        self.devices
+            .binary_search_by(|d| d.mac.as_str().cmp(mac))
+            .ok()
+            .map(|i| &self.devices[i])
+    }
+
+    /// The one network whose subnets hold `addr` (a routed client's trusted mapping); `None` when
+    /// none or several do.
+    pub fn network_for_addr(&self, addr: IpAddr) -> Option<&NetworkAssignment> {
+        let mut found = self
+            .networks
+            .iter()
+            .filter(|n| n.subnets.iter().any(|s| subnet_contains(s, addr)));
+        let one = found.next()?;
+        found.next().is_none().then_some(one)
+    }
+}
+
+/// `addr/len` with the address and prefix length (`192.168.1.1/24`).
+pub fn parse_subnet(s: &str) -> Option<(IpAddr, u8)> {
+    let (a, l) = s.split_once('/')?;
+    let addr: IpAddr = a.parse().ok()?;
+    let len: u8 = l.parse().ok()?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    (len <= max).then_some((addr, len))
+}
+
+/// Whether the subnet `s` (`192.168.1.1/24`) holds `addr`. A malformed subnet holds nothing.
+pub fn subnet_contains(s: &str, addr: IpAddr) -> bool {
+    let Some((net, len)) = parse_subnet(s) else {
+        return false;
+    };
+    match (net, addr) {
+        (IpAddr::V4(n), IpAddr::V4(a)) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            u32::from(n) & mask == u32::from(a) & mask
+        }
+        (IpAddr::V6(n), IpAddr::V6(a)) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+            u128::from(n) & mask == u128::from(a) & mask
+        }
+        _ => false,
+    }
+}
+
+impl Inventory {
+    /// Checks the read against this release's bounds and formats: what the designated edge may
+    /// send and core accepts. An error names the first problem.
+    pub fn check(&self) -> Result<(), String> {
+        fn text(what: &str, s: &str) -> Result<(), String> {
+            if s.len() > MAX_TEXT || s.chars().any(char::is_control) {
+                return Err(format!(
+                    "{what}: at most {MAX_TEXT} bytes without control characters"
+                ));
+            }
+            Ok(())
+        }
+        fn id(what: &str, s: &str) -> Result<(), String> {
+            if !is_object_id(s) {
+                return Err(format!("{what}: {s:?} is not a controller id"));
+            }
+            Ok(())
+        }
+        fn mac(what: &str, s: &str) -> Result<(), String> {
+            if !is_mac(s) {
+                return Err(format!("{what}: {s:?} is not a lowercase MAC"));
+            }
+            Ok(())
+        }
+        fn bound(what: &str, n: usize, max: usize) -> Result<(), String> {
+            if n > max {
+                return Err(format!("{what}: {n} entries, over {max}"));
+            }
+            Ok(())
+        }
+        id("read_id", &self.read_id)?;
+        if self.observed_at < self.started_at {
+            return Err("observed_at: before started_at".into());
+        }
+        if let Some(v) = &self.version {
+            text("version", v)?;
+        }
+        if let Some(e) = &self.error {
+            text("error.code", &e.code)?;
+            if e.detail.len() > 1024 {
+                return Err("error.detail: over 1024 bytes".into());
+            }
+        }
+        bound("sites", self.sites.len(), MAX_SITES)?;
+        let mut sites = std::collections::BTreeSet::new();
+        for s in &self.sites {
+            id("site.id", &s.id)?;
+            if !sites.insert(s.id.as_str()) {
+                return Err(format!("site {:?} is listed twice", s.id));
+            }
+            text("site.name", &s.name)?;
+            text("site.desc", &s.desc)?;
+            bound("networks", s.networks.len(), MAX_SITE_NETWORKS)?;
+            bound("clients", s.clients.len(), MAX_SITE_CLIENTS)?;
+            bound("devices", s.devices.len(), MAX_SITE_DEVICES)?;
+            bound("groups", s.groups.len(), MAX_SITE_GROUPS)?;
+            bound("tags", s.tags.len(), MAX_SITE_GROUPS)?;
+            for n in &s.networks {
+                id("network.id", &n.id)?;
+                text("network.name", &n.name)?;
+                text("network.purpose", &n.purpose)?;
+                bound("network.subnets", n.subnets.len(), MAX_SUBNETS)?;
+                if let Some(bad) = n.subnets.iter().find(|x| parse_subnet(x).is_none()) {
+                    return Err(format!(
+                        "network.subnets: {bad:?} is not an address with its prefix"
+                    ));
+                }
+            }
+            for c in &s.clients {
+                mac("client.mac", &c.mac)?;
+                for t in [&c.name, &c.hostname, &c.oui, &c.network_id, &c.uplink.essid] {
+                    text("client text", t.as_deref().unwrap_or(""))?;
+                }
+                bound("client.ips", c.ips.len(), MAX_ADDRESSES)?;
+                bound("client.groups", c.groups.len(), MAX_SITE_GROUPS)?;
+                for g in &c.groups {
+                    id("client.groups", g)?;
+                }
+            }
+            for d in &s.devices {
+                mac("device.mac", &d.mac)?;
+                text("device.name", &d.name)?;
+                text("device.model", &d.model)?;
+                text("device.type", &d.kind)?;
+                bound("device.ips", d.ips.len(), MAX_ADDRESSES)?;
+            }
+            for g in s.groups.iter().chain(&s.tags) {
+                id("group.id", &g.id)?;
+                text("group.name", &g.name)?;
+                bound("group.members", g.members.len(), MAX_GROUP_MEMBERS)?;
+                if let Some(m) = g.members.iter().find(|m| !is_mac(m)) {
+                    return Err(format!("group.members: {m:?} is not a lowercase MAC"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Profile selection: the rules an integrated edge applies, and core previews, from an assignment
+
+/// A query's source as an integrated edge resolved it from trusted local ingress. A stale
+/// controller location or a listener address alone never resolves one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source<'a> {
+    /// No verified local identity yet (no neighbour entry on the ingress link, an address on two
+    /// links, a loopback source): refused pending verification.
+    Unresolved,
+    /// A client on a local link, with its verified link-layer address. `network`: the
+    /// assignment's network of the ingress link; `None` when the link is none of them.
+    Local { network: Option<&'a str>, mac: &'a str },
+    /// A routed (or VPN) client without a device match. `network`: the one network whose subnets
+    /// hold its address ([`Assignment::network_for_addr`]); `None` when none or several do.
+    Routed { network: Option<&'a str> },
+}
+
+/// The profile chosen and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub profile: String,
+    pub selected: crate::logs::Selected,
+}
+
+/// What a source may use: its ordinary DNS (and unnamed encrypted DNS) profile, and the profiles
+/// it may name in a DoH path or DoT name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Effective {
+    pub ordinary: Result<Choice, crate::logs::Refusal>,
+    /// Sorted; `Ok` is never empty.
+    pub named: Result<(Vec<String>, crate::logs::Selected), crate::logs::Refusal>,
+}
+
+impl Effective {
+    fn refused(r: crate::logs::Refusal) -> Self {
+        Self {
+            ordinary: Err(r),
+            named: Err(r),
+        }
+    }
+
+    fn one(profile: &str, ordinary: crate::logs::Selected, named: crate::logs::Selected) -> Self {
+        Self {
+            ordinary: Ok(Choice {
+                profile: profile.to_owned(),
+                selected: ordinary,
+            }),
+            named: Ok((vec![profile.to_owned()], named)),
+        }
+    }
+}
+
+/// The selection rules (#729):
+///
+/// | Source | Ordinary DNS | Named DoH or DoT |
+/// |---|---|---|
+/// | unresolved identity | refused | refused |
+/// | adopted UniFi device (the gateway too) | its sole tag profile, or refused | only that profile |
+/// | pending adoption, unknown adoption, conflicting tags | refused | refused |
+/// | unknown network | refused | refused |
+/// | client with one mapped group profile | that profile | only that profile |
+/// | client with several | the network's if among them, else refused | only the group profiles |
+/// | client without mapped groups, routed client | the network's, or refused | the network's and its additional ones |
+///
+/// Unresolved sources are refused before anything else, and UniFi devices are matched before
+/// client rules apply. Unrelated memberships never reach an assignment, so they can't change the
+/// result.
+pub fn effective(a: &Assignment, source: Source<'_>) -> Effective {
+    use crate::logs::{Refusal as R, Selected as S};
+    let network = |id: Option<&str>| id.and_then(|i| a.network(i));
+    let by_network = |n: &NetworkAssignment, sel: S| match &n.profile {
+        None => Effective::refused(R::NetworkUnassigned),
+        Some(p) => {
+            let mut named: Vec<String> = std::iter::once(p.clone())
+                .chain(n.additional.iter().cloned())
+                .collect();
+            named.sort();
+            named.dedup();
+            Effective {
+                ordinary: Ok(Choice {
+                    profile: p.clone(),
+                    selected: sel,
+                }),
+                named: Ok((named, S::NamedNetwork)),
+            }
+        }
+    };
+    match source {
+        Source::Unresolved => Effective::refused(R::UnresolvedIdentity),
+        Source::Routed { network: id } => match network(id) {
+            Some(n) => by_network(n, S::RoutedNetwork),
+            None => Effective::refused(R::UnknownNetwork),
+        },
+        Source::Local { network: id, mac } => {
+            if let Some(d) = a.device(mac) {
+                if !a.adoption_known || d.adoption == Adoption::Unknown {
+                    return Effective::refused(R::AdoptionUnknown);
+                }
+                if d.adoption == Adoption::Pending {
+                    return Effective::refused(R::PendingAdoption);
+                }
+                return match d.profiles.as_slice() {
+                    [] => Effective::refused(R::DeviceUntagged),
+                    [p] => Effective::one(p, S::DeviceTag, S::NamedTag),
+                    _ => Effective::refused(R::TagConflict),
+                };
+            }
+            let Some(n) = network(id) else {
+                return Effective::refused(R::UnknownNetwork);
+            };
+            match a.client(mac).map(|c| c.profiles.as_slice()) {
+                None | Some([]) => by_network(n, S::NetworkProfile),
+                Some([p]) => Effective::one(p, S::GroupProfile, S::NamedGroup),
+                Some(several) => Effective {
+                    ordinary: match &n.profile {
+                        Some(p) if several.contains(p) => Ok(Choice {
+                            profile: p.clone(),
+                            selected: S::GroupsIncludeNetwork,
+                        }),
+                        _ => Err(R::GroupConflict),
+                    },
+                    named: Ok((several.to_vec(), S::NamedGroup)),
+                },
+            }
+        }
+    }
+}
+
+/// The profile for one query: `named` is the profile a DoH path or DoT name asks for, `None` for
+/// ordinary DNS and unnamed encrypted DNS. A refusal answers REFUSED (ordinary DNS, DoT) or HTTP
+/// 403 (named DoH).
+pub fn select(
+    a: &Assignment,
+    source: Source<'_>,
+    named: Option<&str>,
+) -> Result<Choice, crate::logs::Refusal> {
+    let e = effective(a, source);
+    match named {
+        None => e.ordinary,
+        Some(want) => {
+            let (list, selected) = e.named?;
+            if list.iter().any(|p| p == want) {
+                Ok(Choice {
+                    profile: want.to_owned(),
+                    selected,
+                })
+            } else {
+                Err(crate::logs::Refusal::NamedNotPermitted)
+            }
+        }
+    }
+}
+
 /// Whether `s` is a lowercase colon MAC (`aa:bb:cc:dd:ee:ff`).
 pub fn is_mac(s: &str) -> bool {
     s.len() == 17
@@ -451,7 +782,10 @@ pub fn is_mac(s: &str) -> bool {
 
 /// Whether `s` is an id the controller could have issued: 1–64 of `A-Za-z0-9_-`.
 pub fn is_object_id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 #[cfg(test)]
@@ -474,7 +808,8 @@ mod tests {
         let back: ControllerWrite = serde_json::from_value(v).unwrap();
         assert_eq!(back, w);
         let c: WriteOp =
-            serde_json::from_str(r#"{"create_group":{"kind":"device_tag","name":"Picket:Profile:kids"}}"#).unwrap();
+            serde_json::from_str(r#"{"create_group":{"kind":"device_tag","name":"Picket:Profile:kids"}}"#)
+                .unwrap();
         assert_eq!(
             c,
             WriteOp::CreateGroup {
@@ -482,6 +817,222 @@ mod tests {
                 name: profile_object_name("kids")
             }
         );
+    }
+
+    fn assignment() -> Assignment {
+        let net = |id: &str, subnet: &str, profile: Option<&str>, additional: &[&str]| NetworkAssignment {
+            id: id.into(),
+            subnets: vec![subnet.into()],
+            routed: false,
+            profile: profile.map(Into::into),
+            additional: additional.iter().map(|s| (*s).into()).collect(),
+        };
+        let client = |mac: &str, profiles: &[&str]| ClientAssignment {
+            mac: mac.into(),
+            profiles: profiles.iter().map(|s| (*s).into()).collect(),
+            ctags: vec![],
+        };
+        let device = |mac: &str, adoption: Adoption, profiles: &[&str]| DeviceAssignment {
+            mac: mac.into(),
+            adoption,
+            is_gateway: false,
+            profiles: profiles.iter().map(|s| (*s).into()).collect(),
+            ctags: vec![],
+        };
+        Assignment {
+            site: "s1".into(),
+            adoption_known: true,
+            networks: vec![
+                net("lan", "192.168.1.1/24", Some("home"), &["kids", "home"]),
+                net("iot", "192.168.20.1/24", None, &[]),
+                net("vpn", "10.8.0.1/24", Some("adults"), &[]),
+                net("overlap", "10.8.0.1/16", Some("home"), &[]),
+            ],
+            clients: vec![
+                client("aa:00:00:00:00:01", &["kids"]),
+                client("aa:00:00:00:00:02", &["adults", "home"]),
+                client("aa:00:00:00:00:03", &["adults", "kids"]),
+            ],
+            devices: vec![
+                device("dd:00:00:00:00:01", Adoption::Adopted, &["infra"]),
+                device("dd:00:00:00:00:02", Adoption::Adopted, &["infra", "home"]),
+                device("dd:00:00:00:00:03", Adoption::Adopted, &[]),
+                device("dd:00:00:00:00:04", Adoption::Pending, &["infra"]),
+                device("dd:00:00:00:00:05", Adoption::Unknown, &["infra"]),
+            ],
+        }
+    }
+
+    #[test]
+    fn selection_follows_the_table() {
+        use crate::logs::{Refusal as R, Selected as S};
+        let a = assignment();
+        let local = |network: &'static str, mac: &'static str| Source::Local {
+            network: Some(network),
+            mac,
+        };
+        let pick = |src, named| select(&a, src, named).map(|c| (c.profile, c.selected));
+        // No mapped groups: the network's profile; named: it and its additional profiles.
+        assert_eq!(
+            pick(local("lan", "cc:00:00:00:00:09"), None),
+            Ok(("home".into(), S::NetworkProfile))
+        );
+        assert_eq!(
+            pick(local("lan", "cc:00:00:00:00:09"), Some("kids")),
+            Ok(("kids".into(), S::NamedNetwork))
+        );
+        assert_eq!(
+            pick(local("lan", "cc:00:00:00:00:09"), Some("adults")),
+            Err(R::NamedNotPermitted)
+        );
+        // An unassigned network is blocked, named requests too.
+        assert_eq!(
+            pick(local("iot", "cc:00:00:00:00:09"), None),
+            Err(R::NetworkUnassigned)
+        );
+        assert_eq!(
+            pick(local("iot", "cc:00:00:00:00:09"), Some("home")),
+            Err(R::NetworkUnassigned)
+        );
+        // One group profile, wherever the client is.
+        assert_eq!(
+            pick(local("iot", "aa:00:00:00:00:01"), None),
+            Ok(("kids".into(), S::GroupProfile))
+        );
+        assert_eq!(
+            pick(local("lan", "aa:00:00:00:00:01"), Some("home")),
+            Err(R::NamedNotPermitted)
+        );
+        assert_eq!(
+            pick(local("lan", "aa:00:00:00:00:01"), Some("kids")),
+            Ok(("kids".into(), S::NamedGroup))
+        );
+        // Several: the network's when among them, else refused; named: only the group profiles.
+        assert_eq!(
+            pick(local("lan", "aa:00:00:00:00:02"), None),
+            Ok(("home".into(), S::GroupsIncludeNetwork))
+        );
+        assert_eq!(
+            pick(local("lan", "aa:00:00:00:00:03"), None),
+            Err(R::GroupConflict)
+        );
+        assert_eq!(
+            pick(local("lan", "aa:00:00:00:00:03"), Some("adults")),
+            Ok(("adults".into(), S::NamedGroup))
+        );
+        assert_eq!(
+            pick(local("lan", "aa:00:00:00:00:02"), Some("kids")),
+            Err(R::NamedNotPermitted)
+        );
+        // UniFi devices come before client rules, on any network.
+        assert_eq!(
+            pick(local("iot", "dd:00:00:00:00:01"), None),
+            Ok(("infra".into(), S::DeviceTag))
+        );
+        assert_eq!(
+            pick(local("lan", "dd:00:00:00:00:01"), Some("home")),
+            Err(R::NamedNotPermitted)
+        );
+        assert_eq!(
+            pick(local("lan", "dd:00:00:00:00:01"), Some("infra")),
+            Ok(("infra".into(), S::NamedTag))
+        );
+        assert_eq!(pick(local("lan", "dd:00:00:00:00:02"), None), Err(R::TagConflict));
+        assert_eq!(
+            pick(local("lan", "dd:00:00:00:00:03"), None),
+            Err(R::DeviceUntagged)
+        );
+        assert_eq!(
+            pick(local("lan", "dd:00:00:00:00:04"), Some("infra")),
+            Err(R::PendingAdoption)
+        );
+        assert_eq!(
+            pick(local("lan", "dd:00:00:00:00:05"), None),
+            Err(R::AdoptionUnknown)
+        );
+        // Unknown network and unresolved identity refuse, before any group applies.
+        assert_eq!(
+            pick(local("guest", "cc:00:00:00:00:09"), None),
+            Err(R::UnknownNetwork)
+        );
+        assert_eq!(pick(Source::Unresolved, None), Err(R::UnresolvedIdentity));
+        assert_eq!(pick(Source::Unresolved, Some("home")), Err(R::UnresolvedIdentity));
+        // Routed clients: the network that alone holds the address.
+        let routed = |ip: &str| Source::Routed {
+            network: a.network_for_addr(ip.parse().unwrap()).map(|n| n.id.as_str()),
+        };
+        assert_eq!(
+            pick(routed("192.168.1.77"), None),
+            Ok(("home".into(), S::RoutedNetwork))
+        );
+        assert_eq!(
+            pick(routed("10.8.0.5"), None),
+            Err(R::UnknownNetwork),
+            "two networks hold it"
+        );
+        assert_eq!(pick(routed("172.16.0.1"), None), Err(R::UnknownNetwork));
+        // Without adoption reports, every device is refused.
+        let mut no_adoption = a.clone();
+        no_adoption.adoption_known = false;
+        assert_eq!(
+            select(&no_adoption, local("lan", "dd:00:00:00:00:01"), None),
+            Err(R::AdoptionUnknown)
+        );
+    }
+
+    #[test]
+    fn subnets() {
+        assert!(subnet_contains(
+            "192.168.1.1/24",
+            "192.168.1.200".parse().unwrap()
+        ));
+        assert!(!subnet_contains("192.168.1.1/24", "192.168.2.1".parse().unwrap()));
+        assert!(subnet_contains("fd00::1/64", "fd00::abcd".parse().unwrap()));
+        assert!(subnet_contains("0.0.0.0/0", "8.8.8.8".parse().unwrap()));
+        assert!(!subnet_contains("fd00::1/64", "192.168.1.1".parse().unwrap()));
+        assert!(parse_subnet("192.168.1.1/33").is_none());
+        assert!(parse_subnet("192.168.1.1").is_none());
+    }
+
+    #[test]
+    fn inventory_bounds() {
+        let mut i = Inventory {
+            read_id: "r1".into(),
+            complete: true,
+            sites: vec![SiteInventory {
+                id: "s1".into(),
+                networks: vec![Network {
+                    id: "n1".into(),
+                    subnets: vec!["192.168.1.1/24".into()],
+                    ..Network::default()
+                }],
+                groups: vec![Group {
+                    id: "g1".into(),
+                    name: "Picket:Profile:kids".into(),
+                    members: vec!["aa:bb:cc:dd:ee:01".into()],
+                }],
+                ..SiteInventory::default()
+            }],
+            ..Inventory::default()
+        };
+        assert_eq!(i.check(), Ok(()));
+        i.sites[0].groups[0].members.push("AA:BB:CC:DD:EE:02".into());
+        assert!(i.check().unwrap_err().contains("MAC"));
+        i.sites[0].groups[0].members.pop();
+        i.sites.push(i.sites[0].clone());
+        assert!(i.check().unwrap_err().contains("twice"));
+        i.sites.pop();
+        i.sites[0].networks[0].subnets[0] = "nope".into();
+        assert!(i.check().is_err());
+    }
+
+    #[test]
+    fn assignment_id_is_its_content() {
+        let a = assignment();
+        let mut b = a.clone();
+        assert_eq!(a.id(), b.id());
+        b.clients[0].ctags.push("school".into());
+        assert_ne!(a.id(), b.id());
     }
 
     #[test]
