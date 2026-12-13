@@ -135,6 +135,29 @@ describe("the profile the client list gives a source, in the edge's order (unit)
 });
 
 describe("the record's page", () => {
+  it("explains the recorded UniFi assignment without reselecting from current client rules", async () => {
+    const body = { ...recordDetail(2), assignment: "original-revision", network: "lab", selected: "group_profile", mac: "02:00:00:00:00:01" };
+    mockApi([{ path: `/logs/${recordId(2)}`, body }]);
+    renderApp(`/queries/${recordId(2)}`);
+    const why = await panel("DNS assignment at query time");
+    expect(why).toHaveTextContent("original-revision");
+    expect(why).toHaveTextContent("Client group");
+    expect(why).toHaveTextContent("lab");
+    expect(why).toHaveTextContent(body.mac);
+    expect(screen.queryByText("By the client list now")).toBeNull();
+  });
+
+  it("keeps a missing policy revision explicit on refusal", async () => {
+    const body = { ...recordDetail(2), assignment: null, refusal: "assignment_missing", decision: "refused", mac: null, network: null };
+    mockApi([{ path: `/logs/${recordId(2)}`, body }]);
+    renderApp(`/queries/${recordId(2)}`);
+    const why = await panel("DNS assignment at query time");
+    expect(why).toHaveTextContent("No verified assignment");
+    expect(why).toHaveTextContent("Unavailable");
+    expect(why).not.toHaveTextContent(record.profile);
+    expect(screen.queryByText("By the client list now")).toBeNull();
+  });
+
   it("says which profile the client list gives the source now, beside the one the edge applied", async () => {
     mockApi([withProfile, { method: "GET", path: "/clients", body: page([{ name: "tablet", position: 0, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: record.profile }]) }]);
     renderApp(`/queries/${recordId(2)}`);
