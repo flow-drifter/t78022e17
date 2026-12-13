@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use picket_api::edge_config::FwMode;
 use picket_api::helper::{
-    ApplyRequest, Conditions, DumpRequest, InterfaceMode, LocalDst, RedirectCheck, sets,
+    ApplyRequest, Conditions, DumpRequest, FwNetwork, InterfaceMode, LocalDst, RedirectCheck, sets,
 };
 use picket_edge_helper::backend::{Backend, RealBackend, SetOp};
 use picket_edge_helper::dump::{self, DumpStore};
@@ -511,7 +511,8 @@ fn unifi_layouts() {
     let r = e.apply(&lan).unwrap();
     assert!(r.rules_ok, "{r:?}");
     // br0 enforces, so its UniFi local-network sets are read (empty here) and reported for the
-    // edge to exempt (#47); br10 only monitors and has none. Nothing else is a condition.
+    // edge to exempt (#47); br10 only monitors and has none. Each network reports its jump in
+    // place directly above the zone's Block All, per family. Nothing else is a condition.
     let local = |family: &str, set: &str| LocalDst {
         interface: "br0".into(),
         family: family.into(),
@@ -519,12 +520,28 @@ fn unifi_layouts() {
         nets: vec![],
         unavailable: None,
     };
+    let net = |interface: &str, family: &str, mode: FwMode| FwNetwork {
+        interface: interface.into(),
+        family: family.into(),
+        mode,
+        state: "active".into(),
+        chain: Some(WAN.into()),
+        block: Some("FIREWALL_POLICY 30000 Block All".into()),
+        guards: 0,
+        reason: None,
+    };
     assert_eq!(
         r.conditions,
         Conditions {
             local_dst: vec![
                 local("ipv4", "UBIOS_local_zoned_subnets"),
                 local("ipv6", "UBIOS6_local_zoned_subnets"),
+            ],
+            fw_networks: vec![
+                net("br0", "ipv4", FwMode::Enforce),
+                net("br10", "ipv4", FwMode::Monitor),
+                net("br0", "ipv6", FwMode::Enforce),
+                net("br10", "ipv6", FwMode::Monitor),
             ],
             ..Default::default()
         }
