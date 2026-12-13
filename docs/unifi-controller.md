@@ -111,6 +111,27 @@ the payload and schedules an authenticated API read. A 202 response means
 the hint was accepted. A 429 response means the rate limit was reached.
 Neither response changes membership or confirms policy activation.
 
+## Preview and replay
+
+Use **Networks** to preview a change against the controller’s reported
+memberships. A query preview with a source address alone cannot prove
+which interface or device sent a request. On a UniFi edge it reports
+**Source identity unverified**. Use a retained query to see what the
+edge actually decided.
+
+Replay uses the MAC and policy tags from the query. A record holds up to
+16 tags. At that limit Core checks the complete set against the assignment
+revision named in the query. If that revision is unavailable, Core cannot
+verify a match that depends on the missing identity information. Renaming a
+client or changing its group today cannot supply yesterday’s identity.
+
+Temporary checks during a rule update follow the
+[transition retention policy](decisions/0043-transition-replay-without-query-records.md).
+They can include the source address and device in the temporary record.
+They have no separate verified MAC, device key or policy tags. For a UniFi
+query, a check that needs those fields stays indeterminate. A device-free
+lookup check has no address or device to locate.
+
 ## Investigating a query or a replayed alert
 
 Start with the alert’s **Device at the first matching query** panel. Use the
