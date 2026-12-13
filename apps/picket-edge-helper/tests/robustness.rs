@@ -135,6 +135,21 @@ fn iptables_text_and_everything_on_it() {
             assert_eq!(restore_bytes(&text), bytes);
             let Ok(t) = Table::parse(&text) else { continue };
             for platform in [Platform::Unifi, Platform::Debian] {
+                // The networks' subnets, and every source set the blocks name read as covering
+                // br0's: network-specific placement is walked as well as the chain catch-all.
+                let mut scopes = layout::Scopes::default();
+                scopes.subnets.insert(
+                    "br0".into(),
+                    vec!["192.168.1.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()],
+                );
+                scopes
+                    .subnets
+                    .insert("br10".into(), vec!["10.0.10.0/24".parse().unwrap()]);
+                for i in ["br0", "br10"] {
+                    for n in layout::source_sets(&t, platform, i) {
+                        scopes.sets.insert(n, Ok(vec!["192.168.0.0/16".parse().unwrap()]));
+                    }
+                }
                 for (family, d) in [(Family::V4, &[][..]), (Family::V6, &dns6[..])] {
                     let p = plan(
                         &t,
@@ -144,14 +159,23 @@ fn iptables_text_and_everything_on_it() {
                             interfaces: &ifs,
                             dns6: d,
                             disabled: false,
+                            scopes: &scopes,
                         },
                     );
                     for l in p.restore.iter().flat_map(|r| r.lines()) {
-                        // Only Picket's chains are ever declared (a declaration flushes).
-                        assert!(!l.starts_with(':') || l.starts_with(":PICKET-"), "{l}");
+                        // Only Picket's own chains are ever declared, flushed or deleted.
+                        if let Some(c) = l
+                            .strip_prefix(':')
+                            .or_else(|| l.strip_prefix("-F "))
+                            .or_else(|| l.strip_prefix("-X "))
+                        {
+                            let name = c.split(' ').next().unwrap_or_default();
+                            assert!(layout::OUR_CHAINS.contains(&name), "{l}");
+                        }
                     }
                 }
                 let _ = layout::place(&t, platform, "br0");
+                let _ = layout::place_network(&t, platform, "br0", &scopes);
             }
             for f in [Family::V4, Family::V6] {
                 let _ = redirect_present(

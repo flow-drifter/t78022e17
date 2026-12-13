@@ -17,6 +17,8 @@ use common::*;
 use picket_api::edge_config::FwMode;
 use picket_api::helper::{ApplyRequest, CatchAllFinding, RedirectCheck};
 use picket_edge_helper::engine::Mode;
+use picket_edge_helper::ipset::{SetFamily, SetType};
+use picket_edge_helper::iptables::plan::chain_rules;
 use picket_edge_helper::iptables::{Family, Platform, TableName};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
@@ -40,9 +42,12 @@ fn assert_jumps_above(rules: &[String], anchor: &str) {
 
 /// The conditions without `local_dst`, which only reports UniFi's local networks (here: no set,
 /// so unavailable) and is no finding about the layout.
+/// The conditions the edge raises, without the per-network reports.
 fn findings(c: &picket_api::helper::Conditions) -> picket_api::helper::Conditions {
     picket_api::helper::Conditions {
         local_dst: vec![],
+        fw_networks: vec![],
+        dns_coverage: vec![],
         ..c.clone()
     }
 }
@@ -141,9 +146,18 @@ fn allow_all_above_block_all() {
 #[test]
 fn object_rules_below_block_all_are_shadowed() {
     let mut g = unifi("filter-objects-below-block-all.rules");
+    g.b.put_set("GEN_BLK_FP_6741a2f0", SetType::HashNet, SetFamily::Inet, &[]);
     let r = g.apply(&lan());
     assert_eq!(r.conditions.unifi_conflict, vec!["shadowed_rules".to_string()]);
     assert_jumps_above(&g.chain(Family::V4, WAN), "[FIREWALL_POLICY-R-30000]");
+    // The deny below the Block All is re-checked before PICKET-FWD can accept: a grant never
+    // skips it. Only the enforce network gets the guard.
+    let fwd = g.chain(Family::V4, "PICKET-FWD");
+    assert_eq!(
+        fwd[0],
+        "-i br0 -m set --match-set GEN_BLK_FP_6741a2f0 src -j RETURN"
+    );
+    assert_eq!(fwd[1..], chain_rules(Family::V4, "PICKET-FWD")[..]);
 }
 
 #[test]
@@ -618,6 +632,12 @@ fn ids_shadowed_rules_and_allow_all() {
         "filter-object-rules-below-block-all.rules",
     ] {
         let mut g = ids(f);
+        g.b.put_set(
+            "GEN_BLK_FP_6731c0de0000000000000010",
+            SetType::HashNet,
+            SetFamily::Inet,
+            &[],
+        );
         let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
         assert_eq!(
             r.conditions.unifi_conflict,

@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
-use picket_api::edge_config::FwMode;
 use ipnet::IpNet;
+use picket_api::edge_config::FwMode;
 use picket_api::helper::{
     ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, DnsCoverage, FwNetwork, HelperError, LocalDst,
     MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck, RulesRepaired, SetStatus, error_code, sets,
@@ -186,7 +186,6 @@ fn internal_key(f: Family, o: &Obj, target: Option<&str>) -> String {
         Obj::Chain(c) => format!("chain{}:{c}", f.digit()),
         Obj::Jump(i) => format!("jump{}:{i}:{}", f.digit(), target.unwrap_or("")),
         Obj::Dns6(i) => format!("dns6:{i}"),
-        Obj::Guard(i) => format!("guard{}:{i}", f.digit()),
     }
 }
 
@@ -197,7 +196,6 @@ fn label(f: Family, o: &Obj, st: ObjState) -> String {
         (Obj::Jump(i), _) => format!("jump{}:{i}", f.digit()),
         (Obj::Dns6(i), ObjState::Misplaced) => format!("moved-dns6:{i}"),
         (Obj::Dns6(i), _) => format!("dns6:{i}"),
-        (Obj::Guard(i), _) => format!("guard{}:{i}", f.digit()),
     }
 }
 
@@ -370,7 +368,7 @@ impl<B: Backend> Engine<B> {
         // Jumps removed on purpose are not "seen in place" any more: re-adding them at `enable`
         // is not a repair.
         self.last_ok
-            .retain(|k, _| !(k.starts_with("jump") || k.starts_with("dns6") || k.starts_with("guard")));
+            .retain(|k, _| !(k.starts_with("jump") || k.starts_with("dns6")));
         self.last_emitted = None;
         let rep = self.pass(Mode::Apply);
         tracing::warn!("firewall disabled: Picket's jumps removed until enable");
@@ -435,12 +433,9 @@ impl<B: Backend> Engine<B> {
             for c in [FWD, MON] {
                 k.insert(internal_key(f, &Obj::Chain(c), None));
             }
-            for (i, m) in &self.desired.interfaces {
+            for (i, _) in &self.desired.interfaces {
                 if let Some(t) = self.mode_target(i) {
                     k.insert(internal_key(f, &Obj::Jump(i.clone()), Some(t)));
-                }
-                if *m == FwMode::Enforce {
-                    k.insert(internal_key(f, &Obj::Guard(i.clone()), None));
                 }
             }
         }
@@ -692,7 +687,11 @@ impl<B: Backend> Engine<B> {
 
     /// Per family checked: each redirect interface and whether its redirect is proven, by the
     /// cached addresses.
-    fn redirect_check(&self, tables: &[(Family, Table)], r: &RedirectCheck) -> BTreeMap<Family, BTreeMap<String, bool>> {
+    fn redirect_check(
+        &self,
+        tables: &[(Family, Table)],
+        r: &RedirectCheck,
+    ) -> BTreeMap<Family, BTreeMap<String, bool>> {
         let Some((_, addrs)) = &self.addrs else {
             return BTreeMap::new();
         };
@@ -721,7 +720,7 @@ impl<B: Backend> Engine<B> {
 
     /// One family's network scopes for the filter plan: each protected interface's subnets
     /// (link-local excluded) and the members of the source sets its chain's denies use.
-    fn scopes(&self, f: Family, table: &Table, cache: &mut HashMap<String, Result<Vec<IpNet>, String>>) -> Scopes {
+    fn scopes(&self, f: Family, table: &Table) -> Scopes {
         let mut sc = Scopes::default();
         let addrs = self.addrs.as_ref().map_or(&[][..], |(_, a)| a.as_slice());
         for (iface, mode) in &self.desired.interfaces {
@@ -734,17 +733,12 @@ impl<B: Backend> Engine<B> {
                 .collect();
             sc.subnets.insert(iface.clone(), subnets);
             for name in layout::source_sets(table, self.platform, iface) {
-                let r = cache
-                    .entry(name.clone())
-                    .or_insert_with(|| {
-                        self.read_local_set(f, &name).map(|v| {
-                            v.iter()
-                                .filter_map(|n| n.parse::<IpNet>().ok())
-                                .collect()
-                        })
-                    })
-                    .clone();
-                sc.sets.insert(name, r);
+                if let std::collections::hash_map::Entry::Vacant(e) = sc.sets.entry(name) {
+                    let members = self
+                        .read_local_set(f, e.key())
+                        .map(|v| v.iter().filter_map(|n| n.parse::<IpNet>().ok()).collect());
+                    e.insert(members);
+                }
             }
         }
         sc
@@ -1101,8 +1095,7 @@ impl<B: Backend> Engine<B> {
             };
             self.account_counters(f, &table);
             dnsfilter_filter |= layout::dnsfilter_active(&table);
-            let mut set_cache = HashMap::new();
-            let scopes = self.scopes(f, &table, &mut set_cache);
+            let scopes = self.scopes(f, &table);
             let want = Want {
                 family: f,
                 platform: self.platform,
