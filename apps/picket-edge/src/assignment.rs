@@ -6,9 +6,13 @@
 //!   (`assignments/<id>.json`, 0600) and its lease recorded in `state.json`, then swapped in
 //!   whole, so a start without core applies the same assignment under the same lease.
 //! - **Lease:** a later manifest naming the same assignment with a new lease renews it without a
-//!   fetch. A manifest naming another assignment stops the held one at once: what core built
-//!   since may take access away, so the edge refuses until the new one is in. A manifest with
-//!   none, or a config without a site, drops it.
+//!   fetch. A manifest naming another assignment replaces the held one once the new one is
+//!   fetched, verified and stored ([`converge`]). Meanwhile the held one, its lease still
+//!   holding, grants as it would have had the manifest come a fetch later, and only for the
+//!   site and config it was confirmed under: a changed config (or a held one loaded at start)
+//!   stops it at once. Its lease leaves `state.json` before the fetch and a failed fetch stops
+//!   it, so neither a restart nor an error brings back what core superseded. A manifest with
+//!   none, or a config without a site, drops it at once.
 //! - **Use:** only for the site of the active config, while the clock is synchronised, no
 //!   earlier than the read the lease rests on ([`MAX_SKEW_S`] aside) and before the lease's
 //!   `expires_at`. Time only moves forward for a lease: the latest synchronised time it was
@@ -67,6 +71,10 @@ pub mod refusal {
 pub struct Held {
     pub lease: AssignmentLease,
     pub assignment: Arc<Assignment>,
+    /// The active config's id (`config_version`) when the manifest last named this assignment:
+    /// `None` for one loaded at start. A replacement is fetched with this one still granting
+    /// only under that config.
+    pub config: Option<String>,
 }
 
 /// The assignment held now.
@@ -92,6 +100,7 @@ impl Assignments {
                 Ok(a) => s.held.store(Some(Arc::new(Held {
                     lease: lease.clone(),
                     assignment: Arc::new(a),
+                    config: None,
                 }))),
                 Err(e) => tracing::warn!(
                     "the stored UniFi assignment doesn't parse: {}",
@@ -218,6 +227,14 @@ async fn drop_held(edge: &Edge) -> Result<()> {
 
 /// Brings the held assignment to what the manifest names. `site`: the edge's site when it is
 /// integrated. Called on every convergence round; does nothing when they agree already.
+///
+/// Another assignment is fetched, verified and stored before it replaces the held one in a
+/// single swap, so queries see one or the other, never neither. Meanwhile the held one keeps
+/// granting only if its lease still holds for `site` under the config it was last confirmed
+/// with: one paired with an earlier config (a config that changed with the assignment may be
+/// incompatible with it) stops at once. Its lease is taken out of `state.json` before the
+/// fetch, so a restart meanwhile doesn't bring the superseded one back; a fetch that fails
+/// stops it too.
 pub async fn converge(
     edge: &Edge,
     client: &CoreClient,
@@ -233,7 +250,9 @@ pub async fn converge(
             "the manifest's assignment lease isn't one the edge can hold"
         ));
     }
-    if let Some(h) = edge.assignment.held()
+    let config = edge.active().config_version.clone();
+    let held = edge.assignment.held();
+    if let Some(h) = &held
         && h.lease.id == lease.id
         && h.assignment.site == site
     {
@@ -251,20 +270,44 @@ pub async fn converge(
                     s.unifi_clock_floor = Some(floor);
                 })
                 .await?;
+        }
+        if h.lease != *lease || h.config != config {
             edge.assignment.store(Some(Held {
                 lease: lease.clone(),
                 assignment: Arc::clone(&h.assignment),
+                config,
             }));
         }
         return Ok(());
     }
-    // Another assignment: the held one stops granting now, after a restart too.
-    if edge.assignment.held().is_some() {
+    // Another assignment. The held one bridges the fetch only for this site and config.
+    if held.is_some_and(|h| h.assignment.site != site || h.config != config) {
         edge.assignment.store(None);
     }
     if edge.state.get().unifi_assignment.is_some() {
         edge.state.update_async(|s| s.unifi_assignment = None).await?;
     }
+    match stage(edge, client, lease, site).await {
+        Ok(a) => {
+            edge.assignment.store(Some(Held {
+                lease: lease.clone(),
+                assignment: Arc::new(a),
+                config,
+            }));
+            Ok(())
+        }
+        Err(e) => {
+            if edge.assignment.held().is_some() {
+                edge.assignment.store(None);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Fetches and verifies assignment `lease.id` for `site`, then stores it with its lease: what a
+/// restart applies from then on.
+async fn stage(edge: &Edge, client: &CoreClient, lease: &AssignmentLease, site: &str) -> Result<Assignment> {
     let key = keys::assignment(&edge.identity.fp_path(), &lease.id);
     let bytes = match client.get_object(&key, None, MAX_ASSIGNMENT).await {
         Ok(ObjectReply::Body { bytes, .. }) => bytes,
@@ -292,11 +335,7 @@ pub async fn converge(
     let layout = edge.layout.clone();
     let keep = lease.id.clone();
     tokio::task::spawn_blocking(move || prune(&layout, Some(&keep))).await?;
-    edge.assignment.store(Some(Held {
-        lease: lease.clone(),
-        assignment: Arc::new(a),
-    }));
-    Ok(())
+    Ok(a)
 }
 
 /// [`converge`], then the temporary allows again when the assignment in use changed: another
@@ -466,6 +505,7 @@ mod tests {
                 site: site.into(),
                 ..Default::default()
             }),
+            config: None,
         })
     }
 

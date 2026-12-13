@@ -191,15 +191,7 @@ impl Env {
     /// Publishes `a` under a lease ending `ttl` seconds from now and waits until the edge holds
     /// it (or, for an ended lease, holds it unusable).
     async fn assign(&self, a: &Assignment, ttl: i64) -> String {
-        let bytes = serde_json::to_vec(a).unwrap();
-        let id = picket_api::ids::object_id(&bytes);
-        let fp = self.edge().identity.fp_path();
-        self.core
-            .with(|s| s.objects.insert(format!("assignments/{fp}/{id}.json"), bytes));
-        let now = jiff::Timestamp::now().as_second();
-        let lease = json!({"id": id, "observed_at": now - 10, "expires_at": now + ttl});
-        let m = self.core.set_config(&config(&self.up, Some(lease)));
-        self.core.changed(&m);
+        let (id, now, m) = self.publish(a, ttl, config(&self.up, None), None);
         let edge = Arc::clone(self.edge());
         assert!(
             wait_until(T, || edge
@@ -217,6 +209,38 @@ impl Env {
         );
         self.bundles();
         id
+    }
+
+    /// Publishes `a` under a lease ending `ttl` seconds from now with `cfg`, its fetch taking
+    /// `delay` (or failing, with `Duration::MAX`): (its id, now, the manifest).
+    fn publish(
+        &self,
+        a: &Assignment,
+        ttl: i64,
+        mut cfg: Value,
+        delay: Option<Duration>,
+    ) -> (String, i64, String) {
+        let bytes = serde_json::to_vec(a).unwrap();
+        let id = picket_api::ids::object_id(&bytes);
+        let fp = self.edge().identity.fp_path();
+        let key = format!("assignments/{fp}/{id}.json");
+        self.core.with(|s| {
+            s.objects.insert(key.clone(), bytes);
+            match delay {
+                Some(Duration::MAX) => {
+                    s.unavailable.insert(key.clone());
+                }
+                Some(d) => {
+                    s.object_delays.insert(key.clone(), d);
+                }
+                None => {}
+            }
+        });
+        let now = jiff::Timestamp::now().as_second();
+        cfg["assignment"] = json!({"id": id, "observed_at": now - 10, "expires_at": now + ttl});
+        let m = self.core.set_config(&cfg);
+        self.core.changed(&m);
+        (id, now, m)
     }
 
     /// The test's bundles: kids blocks `blocked.example`; `tags` blocks by `$ctag` and
@@ -298,7 +322,7 @@ impl Env {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Heard {
     Answered,
     Blocked,
@@ -797,5 +821,188 @@ async fn assignments_that_stop_granting_end_their_allows() {
     assert!(edge.assignment.held().is_some_and(|h| h.lease.id == ahead_id));
     assert_eq!(ask("192.168.10.8", "ahead.example").await, Answered);
     assert!(picket_edge::assignment::have(&edge).is_none());
+    env.r.shutdown().await;
+}
+
+/// A new assignment replaces the one in use in one swap: an authorised client asking without
+/// pause while an unrelated group gains a binding (its fetch slowed down) is never refused, the
+/// assignment is never reported missing, and allows the new one still authorises stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_assignment_grants_without_a_gap() {
+    use Heard::*;
+    let env = Arc::new(start().await);
+    let edge = Arc::clone(env.edge());
+    let first = env.assign(&assignment(), 3600).await;
+    edge.allows
+        .upsert(allow("own", 1, "kids", "192.168.10.5"))
+        .unwrap();
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "blocked.example")
+            .await,
+        Answered
+    );
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asker = {
+        let (env, stop) = (Arc::clone(&env), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut heard: HashMap<Heard, u32> = HashMap::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let h = env
+                    .ask("192.168.10.5", Some(LAN), Proto::Udp, None, "ok.example")
+                    .await;
+                *heard.entry(h).or_default() += 1;
+                // About 500 a second: under the device's rate limit.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            heard
+        })
+    };
+    let watcher = {
+        let (edge, stop) = (Arc::clone(&edge), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut missing = false;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                missing |= edge.conditions.is_set("unifi_assignment", Some("missing"))
+                    || edge.assignment.held().is_none();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            missing
+        })
+    };
+    let mut next = assignment();
+    next.clients.push(client(60, &["adults"], &[]));
+    let (id, _, _) = env.publish(
+        &next,
+        3600,
+        config(&env.up, None),
+        Some(Duration::from_millis(500)),
+    );
+    assert!(
+        wait_until(T, || edge.assignment.held().is_some_and(|h| h.lease.id == id)).await,
+        "the edge holds the new assignment"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let heard = asker.await.unwrap();
+    assert!(!watcher.await.unwrap(), "never missing");
+    assert_ne!(first, id);
+    assert_eq!(heard.get(&Refused), None, "{heard:?}");
+    assert!(heard.get(&Answered).copied().unwrap_or(0) > 50, "{heard:?}");
+    assert!(
+        edge.allows.list().iter().any(|a| a.allow_id == "own"),
+        "an allow the new assignment authorises stays"
+    );
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "blocked.example")
+            .await,
+        Answered
+    );
+    let env = Arc::into_inner(env).expect("the tasks are done");
+    env.r.shutdown().await;
+}
+
+/// The assignment in use bridges its replacement's fetch only under the config it was confirmed
+/// with, and never past a failed fetch or a restart: a new config with a new assignment refuses
+/// until that assignment is in, a fetch that fails refuses (and ends the allows) rather than
+/// keeping what core superseded, and a restart then finds nothing stored to grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outlives_a_failure() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    let ask = |from: &'static str, name: &'static str| {
+        let env = &env;
+        async move { env.ask(from, Some(LAN), Proto::Udp, None, name).await }
+    };
+    env.assign(&assignment(), 3600).await;
+    assert_eq!(ask("192.168.10.5", "ok.example").await, Answered);
+
+    // A config that changed with the assignment: the old one stops while the new one is fetched.
+    let mut cfg = config(&env.up, None);
+    cfg["logging"]["spool_after_s"] = 2.into();
+    let mut next = assignment();
+    next.clients.push(client(60, &["adults"], &[]));
+    let (id, _, m) = env.publish(&next, 3600, cfg, Some(Duration::from_secs(3)));
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
+            && edge.assignment.held().is_none())
+        .await,
+        "the new config runs and the old assignment stops"
+    );
+    env.bundles();
+    assert_eq!(ask("192.168.10.5", "new-config.example").await, Refused);
+    assert_eq!(
+        env.record("q", "new-config.example").await["refusal"],
+        "assignment_missing"
+    );
+    assert!(
+        wait_until(T, || edge.assignment.held().is_some_and(|h| h.lease.id == id)).await,
+        "then the new one is in"
+    );
+    assert_eq!(ask("192.168.10.5", "ok.example").await, Answered);
+
+    // A fetch that fails: nothing grants, the allow ends.
+    edge.allows
+        .upsert(allow("own", 1, "kids", "192.168.10.5"))
+        .unwrap();
+    let mut failing = next.clone();
+    failing.clients.push(client(61, &["adults"], &[]));
+    let (bad, _, _) = env.publish(&failing, 3600, config(&env.up, None), Some(Duration::MAX));
+    assert!(
+        wait_until(T, || env
+            .core
+            .with(|s| s.object_gets.keys().any(|k| k.contains(&bad)))
+            && edge.assignment.held().is_none())
+        .await,
+        "a failed fetch stops the old assignment"
+    );
+    assert_eq!(ask("192.168.10.5", "failed.example").await, Refused);
+    assert_eq!(
+        env.record("q", "failed.example").await["refusal"],
+        "assignment_missing"
+    );
+    assert!(
+        wait_until(T, || !edge.allows.list().iter().any(|a| a.allow_id == "own")).await,
+        "its allows end"
+    );
+
+    // A restart (the replacement still unavailable) finds nothing to grant.
+    let Env { core, up, _d: d, r } = env;
+    drop(edge);
+    r.shutdown().await;
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        r.edge.assignment.held().is_none(),
+        "nothing stored to grant on a restart"
+    );
+    let env = Env { core, up, _d: d, r };
+    assert!(wait_until(T, || env.edge().dns.interfaces.available()).await);
+    env.edge().neighbours.apply_on(&[(
+        Change::Upsert {
+            ip: "192.168.10.5".parse().unwrap(),
+            mac: mac(1),
+        },
+        LAN,
+    )]);
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "restarted.example")
+            .await,
+        Refused
+    );
+    assert_eq!(
+        env.record("q", "restarted.example").await["refusal"],
+        "assignment_missing"
+    );
     env.r.shutdown().await;
 }
