@@ -29,7 +29,7 @@ function inventory(writes: boolean, extra: Route[] = []) {
   return mockApi([
     ...extra,
     { path: "/unifi/status", body: {
-      controller: { edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes,
+      controller: { generation: "current", edge: scope.edge, url: "https://console.example", api_key_secret: "key", api_key_set: true, writes,
         sites: [scope.site], updated_at: seen, refresh_s: 300, max_age_s: 86400 },
       last_read: read, last_complete_read: read, writes_enabled: writes,
       sites: [{ id: scope.site, name: "Campus", observed_at: seen, edges: [scope.edge], freshness: "fresh" }],
@@ -186,6 +186,43 @@ describe("UniFi configuration", () => {
       edge: scope.edge, url: "https://console.example", api_key_secret: "key", writes: false, refresh_s: 300, max_age_s: 86400,
     }));
     expect(await screen.findByText(/Configuration saved/)).toBeVisible();
+  });
+
+  it("warns and requires explicit confirmation before replacing a controller", async () => {
+    const user = userEvent.setup();
+    const { calls } = inventory(false);
+    renderApp("/networks/controller");
+    const url = await screen.findByLabelText("Console URL", {}, T);
+    await user.clear(url);
+    await user.type(url, "https://replacement.example");
+    const confirm = screen.getByRole("checkbox", { name: /suspend existing assignments/ });
+    expect(confirm).toBeRequired();
+    await user.click(screen.getByRole("button", { name: "Save controller" }));
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+  });
+
+  it("withholds old assignments until an explicit preview and confirmation on the new controller", async () => {
+    const user = userEvent.setup();
+    const old = { ...binding, state: "controller_changed" };
+    const { calls } = inventory(false, [
+      { path: "/unifi/groups", body: [{ ...group, bindings: [old] }] },
+      { method: "POST", path: "/unifi/preview", body: { bindings: [binding], edges: [{ ...scope, before: "r2", after: "r3", changes: [], truncated: false }] } },
+      { method: "PUT", path: "/unifi/bindings/b1", body: binding },
+    ]);
+    renderApp("/networks");
+    const button = await screen.findByRole("button", { name: group.name }, T);
+    expect(button.closest("tr")).toHaveTextContent("Awaiting confirmation");
+    expect(button.closest("tr")).toHaveTextContent("Unmapped");
+    await user.click(button);
+    const sheet = within(await screen.findByRole("dialog"));
+    expect(sheet.getByRole("alert")).toHaveTextContent("different controller");
+    await user.click(sheet.getByRole("button", { name: "Preview assignment" }));
+    await waitFor(() => expect(sheet.getByRole("button", { name: "Save assignment" })).toBeEnabled());
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    await user.click(sheet.getByRole("button", { name: "Save assignment" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toMatchObject({
+      path: "/unifi/bindings/b1", body: { profile: "kids", ctag: null },
+    }));
   });
 
   it("updates a binding with the previewed tag and retains its stable ID after a rename", async () => {

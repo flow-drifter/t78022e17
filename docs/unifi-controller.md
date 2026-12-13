@@ -57,8 +57,11 @@ Changing the designated edge, console URL, API key secret, trust store or pin
 starts a new controller generation, and so does removing the controller.
 Picket discards the old generation's snapshots and reads and refuses any read
 or write made under it. Bindings remain but grant nothing until you confirm
-each one again (`PUT unifi/bindings/{id}`) against the new console's
-snapshot, even when its site and object IDs match the old ones. Changing only
+each one against the new console's snapshot, even when its site and object
+IDs match the old ones. In **Networks**, check the edge, site, object ID and
+previous name. Preview the assignment and save it to confirm. For networks,
+confirm the ordinary profile before reviewing each additional named profile.
+Remove obsolete assignments in **Inactive assignments**. Changing only
 writes, the refresh period or the maximum age keeps the generation. See the
 [capability checks](benchmarks/unifi-network-api.md) for version and permission
 limits.

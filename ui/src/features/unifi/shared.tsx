@@ -31,7 +31,7 @@ export function InventoryHeader({ title, description }: { title: string; descrip
   const error = status.data?.last_read?.error;
   const qc = useQueryClient();
   const revision = status.data && JSON.stringify([
-    status.data.controller?.updated_at, status.data.last_complete_read?.read_id,
+    status.data.controller?.generation, status.data.controller?.updated_at, status.data.last_complete_read?.read_id,
     status.data.edges.map((e) => [e.edge, e.site, e.assignment]),
   ]);
   const previous = useRef(revision);

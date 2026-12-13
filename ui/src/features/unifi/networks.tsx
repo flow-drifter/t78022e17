@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import { useControllerStatus, useEntities } from "@/api/queries";
 import type { BindingBody, NetworkView, GroupView } from "@/api/schema";
-import { errorMessage } from "@/api/errors";
+import { ApiError, errorMessage } from "@/api/errors";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { DetailSheet } from "@/components/patterns/detail-sheet";
 import { Field } from "@/components/patterns/field";
@@ -20,6 +20,7 @@ import { ControllerWrite, useGroups } from "./memberships";
 type Row = (NetworkView | GroupView) & { edge: string; id: string; name: string };
 const primary = (row: Row) => row.bindings.find((b) => !b.additional);
 const additional = (row: Row) => row.bindings.filter((b) => b.additional);
+const offered = (row: Row) => row.bindings.find((b) => !b.additional && b.state === "active");
 const keyOf = (row: Row) => inventoryKey(row.edge, row.site, "kind" in row ? row.kind : "network", row.id);
 const kindLabel = (r: Row) => "kind" in r ? r.kind === "device_tag" ? "Device tag" : "Client group" : "Network";
 
@@ -51,12 +52,13 @@ export function SiteNetworksPage() {
         <button type="button" className="font-medium underline underline-offset-2" onClick={() => change(edge, keyOf(row))}><SafeText>{row.name}</SafeText></button>
         <div className="text-caption"><EdgeName edge={row.edge} /> · <SafeText>{row.site}</SafeText></div>
         {row.bindings.map((b) => <div key={b.id} className="text-small">
+          {b.state === "controller_changed" && <span>Awaiting confirmation on this controller. </span>}
           {b.renamed && <>Renamed from <SafeText>{b.name_at_bind}</SafeText>. </>}
           {b.misleading_name && <span className="text-attention-foreground">Name conflicts with the bound profile.</span>}
         </div>)}
       </div>
     ) },
-    { id: "profile", header: "DNS profile", priority: "status", cell: (r) => <SafeText>{primary(r)?.profile ?? ("kind" in r ? "Unmapped" : "Blocked")}</SafeText> },
+    { id: "profile", header: "DNS profile", priority: "status", cell: (r) => <SafeText>{offered(r)?.profile ?? ("kind" in r ? "Unmapped" : "Blocked")}</SafeText> },
     { id: "type", header: "Scope", priority: "detail", cell: (r) => "kind" in r ? `${kindLabel(r)} · ${r.members.length} members` : <SafeText>{[r.vlan != null && `VLAN ${r.vlan}`, ...(r.subnets ?? [])].filter(Boolean).join(" · ")}</SafeText> },
   ];
   return (
@@ -65,7 +67,7 @@ export function SiteNetworksPage() {
       <Panel title="Network defaults">
         <QueryView query={networks} what="Networks">
           {() => <CollectionTable<Row> label="Network defaults" rows={networkRows} rowKey={keyOf} rowLabel={(r) => r.name}
-            columns={[...columns, { id: "extra", header: "Additional DoH / DoT", priority: "detail", cell: (r) => <SafeText>{additional(r).map((b) => b.profile).join(", ") || "None"}</SafeText> }]}
+            columns={[...columns, { id: "extra", header: "Additional DoH / DoT", priority: "detail", cell: (r) => <SafeText>{additional(r).filter((b) => b.state === "active").map((b) => b.profile).join(", ") || "None"}</SafeText> }]}
             empty={<Empty title="No networks reported" />} />}
         </QueryView>
       </Panel>
@@ -83,7 +85,7 @@ export function SiteNetworksPage() {
         </div>)}
       </Panel>}
       <DetailSheet open={!!current} title={current?.name ?? "Assignment"} onClose={() => change(edge)}>
-        {current && <BindingEditor key={JSON.stringify([keyOf(current), current.bindings])} row={current} close={() => change(edge)} />}
+        {current && <BindingEditor key={JSON.stringify([status.data?.controller?.generation, keyOf(current), current.bindings])} row={current} close={() => change(edge)} />}
       </DetailSheet>
     </div>
   );
@@ -101,6 +103,7 @@ function BindingEditor({ row, close }: { row: Row; close: () => void }) {
   const options = (profiles.data ?? []).filter((p) => !extras.some((b) => b.profile === p.id))
     .map((p) => ({ value: p.id ?? "", label: p.name || p.id }));
   const change = profile ? { upsert: { ...base, profile, ctag: tag || null, id: main?.id } } : main && { remove: main.id };
+  const reconfirm = main?.state === "controller_changed";
   const changed = profile !== (main?.profile ?? null) || tag !== (main?.ctag ?? "");
   return (
     <div className="space-y-4">
@@ -114,12 +117,17 @@ function BindingEditor({ row, close }: { row: Row; close: () => void }) {
         {(c) => <Input {...c} maxLength={64} value={tag} onChange={(e) => setTag(e.target.value)} />}
       </Field>}
       {profiles.error && <p role="alert">{errorMessage(profiles.error)}</p>}
-      {changed && change && <ChangeBinding key={JSON.stringify(change)} change={change} close={close} />}
-      {kind === "network" && main && !changed && <>
+      {reconfirm && <p role="alert">This assignment came from a different controller connection. Check the site and object ID before confirming access.</p>}
+      {(changed || reconfirm) && change && <ChangeBinding key={JSON.stringify(change)} change={change} close={close} />}
+      {kind === "network" && main?.state === "active" && !changed && <>
         <h3 className="font-medium">Additional named DoH / DoT profiles</h3>
         {!!extras.length && <p className="text-small">Remove these before blocking the network.</p>}
         {extras.map((b) => <div key={b.id}>
           <SafeText>{b.profile}</SafeText>
+          {b.state === "controller_changed" && <>
+            <p>This named profile needs confirmation on the replacement controller.</p>
+            <ChangeBinding change={{ upsert: { ...base, profile: b.profile, id: b.id, additional: true } }} close={close} />
+          </>}
           <ChangeBinding change={{ remove: b.id }} close={close} />
         </div>)}
         <Field label="Add a named profile">
@@ -150,6 +158,12 @@ function ChangeBinding({ change, close }: { change: Change; close?: () => void }
         const { id, profile, ctag } = change.upsert;
         if (id) await unwrap(client.PUT("/api/ui/v1/unifi/bindings/{id}", { params: { path: { id } }, body: { profile, ctag } }));
         else await unwrap(client.POST("/api/ui/v1/unifi/bindings", { body: change.upsert }));
+      }
+    },
+    onError: (error) => {
+      if (error instanceof ApiError && ["controller_changed", "snapshot_changed"].includes(error.code)) {
+        preview.reset();
+        void qc.invalidateQueries({ queryKey: ["unifi"] });
       }
     },
     onSuccess: async () => {
