@@ -738,27 +738,24 @@ fn retime_to(edge: &Edge, device: &str, keys: &[FwKey], end: Timestamp, now: Tim
     }
 }
 
-/// The firewall keys of a stored IP allow: a pair per device address it lists (its source
-/// address among them at creation; an address that moved to another device is dropped from the
-/// list, edge-firewall.md §1). Each names its pair on whichever interface it was granted
-/// (`ingress: None`): the firewall applies a revoke or re-time to the entries it holds for it,
-/// and a replay grants it again where the address is verified now.
+/// Stored allows follow the device. The firewall finds the actual interfaces
+/// when revoking or re-timing their keys, and verifies placement on replay.
 pub fn allow_keys(a: &StoredAllow) -> Vec<FwKey> {
-    let Ok(ip) = a.target.parse::<IpAddr>() else {
+    let Ok(dst) = a.target.parse::<IpAddr>() else {
         return vec![];
     };
-    let ip = ip.to_canonical();
-    let srcs: Vec<IpAddr> = a.addresses.iter().filter_map(|s| s.parse().ok()).collect();
-    srcs.into_iter()
-        .map(|s: IpAddr| s.to_canonical())
-        .filter(|s| s.is_ipv4() == ip.is_ipv4())
-        .map(|s| FwKey {
-            set: SetId::pair(ip.is_ipv4()),
-            src: Some(s),
-            dst: ip,
-            ingress: None,
-        })
-        .collect()
+    a.addresses.iter().filter_map(|src| allow_key(src, dst)).collect()
+}
+
+fn allow_key(src: &str, dst: IpAddr) -> Option<FwKey> {
+    let src = src.parse::<IpAddr>().ok()?.to_canonical();
+    let dst = dst.to_canonical();
+    (src.is_ipv4() == dst.is_ipv4()).then_some(FwKey {
+        set: SetId::pair(dst.is_ipv4()),
+        src: Some(src),
+        dst,
+        ingress: None,
+    })
 }
 
 fn new_allow_id() -> String {
@@ -3245,46 +3242,23 @@ impl Bypass {
     }
 }
 
-/// Drops from the IP allow `n` (of the device `m`) the addresses another device owns, and ends
-/// `n`'s device's allow on them: the move's own cleanup may not have run (its event lost), and a
-/// later revoke of the allow, which no longer lists them, would not find their entries. The
-/// revoke touches only that device's own allow (edge.md §12).
+/// The stored allow follows the device. Its firewall entries are tied to links.
+/// Check those entries even if the address is still valid on a different link.
 fn drop_others_addresses(
     edge: &Edge,
     n: &mut StoredAllow,
     m: &crate::neighbours::Mac,
     map: &crate::neighbours::NeighbourMap,
 ) {
-    let gone: Vec<String> = n
-        .addresses
-        .iter()
-        .filter(|x| !owned_by_or_unknown_in(edge, map, x, m))
-        .cloned()
-        .collect();
-    if gone.is_empty() {
-        return;
-    }
-    // The snapshot only picks the candidates: the firewall checks each again as it revokes it
-    // (under its lock, as a move's cleanup checks), and one that is the device's again by then
-    // stays listed and covered. One without a key (another family) is checked on the table now.
-    let keys = allow_keys(&StoredAllow {
-        addresses: gone.clone(),
-        ..n.clone()
+    edge.fw.revoke_moved(&n.device, &allow_keys(n));
+    let dst = n.target.parse::<IpAddr>().ok();
+    n.addresses.retain(|x| {
+        owned_by_or_unknown_in(edge, map, x, m)
+            || owned_by_or_unknown(edge, x, m)
+            || dst
+                .and_then(|ip| allow_key(x, ip))
+                .is_some_and(|k| edge.fw.holds_allow(&n.device, &k))
     });
-    let moved: Vec<IpAddr> = edge
-        .fw
-        .revoke_moved(&n.device, &keys)
-        .iter()
-        .filter_map(|k| k.src)
-        .collect();
-    let dropped: std::collections::HashSet<String> = gone
-        .into_iter()
-        .filter(|x| match x.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
-            Ok(ip) if keys.iter().any(|k| k.src == Some(ip)) => moved.contains(&ip),
-            _ => !owned_by_or_unknown(edge, x, m),
-        })
-        .collect();
-    n.addresses.retain(|x| !dropped.contains(x));
 }
 
 /// Keys, each with the device (its allow's `device`) it was granted to.

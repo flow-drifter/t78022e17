@@ -3402,30 +3402,27 @@ impl FwClient {
         self.write_allow(keys, Some(secs), Some(device), true);
     }
 
-    /// Ends `device`'s IP allow on those of `keys` whose address another device owns now where
-    /// the key is placed ([`Self::key_owner`]) and the table doesn't have as `device`'s on any
-    /// link, checked under the shadow lock with the write, as a move's cleanup checks, and
-    /// returns them: a key whose address is `device`'s again is left as it is, and so is one
-    /// whose address is [`DISPUTED`] (no proof of a move). For a caller that picked `keys` from a
-    /// snapshot of the neighbour table, which can be older.
+    /// Recheck each installed allow on its own interface under the shadow lock.
+    /// The device may still have the same address on another link. A disputed
+    /// sighting alone does not prove a move.
     pub fn revoke_moved(&self, device: &str, keys: &[FwKey]) -> Vec<FwKey> {
         let owner = owner_of(device);
-        let mac = crate::neighbours::parse_mac(device);
         let mut out = Outbox::new(self);
         let moved = {
             let mut sh = self.shadow();
             let nb = self.neighbours.snapshot();
-            // An address the table still has as the device's on a link of its own hasn't moved
-            // (overlapping networks, #729), whichever device has it on the other links.
-            let on_a_link = |ip: &IpAddr| mac.is_some_and(|m| nb.links_of(ip).iter().any(|&(_, x)| x == m));
             let moved: Vec<FwKey> = keys
                 .iter()
                 .flat_map(|k| Self::held_keys(&sh, k))
+                .filter(|k| sh.get(k).is_some_and(|entry| entry.allow_owner == Some(owner)))
                 .filter(|k| {
-                    k.src.is_some_and(|ip| !on_a_link(&ip))
-                        && self
+                    let Some(ip) = k.src else { return false };
+                    match on_link(&nb, &ip, self.key_link(k)) {
+                        Some(on) => on.is_none_or(|m| owner_of_mac(&m) != owner),
+                        None => self
                             .key_owner(k)
-                            .is_some_and(|mac| !is_disputed(&mac) && owner_of_mac(&mac) != owner)
+                            .is_some_and(|m| !is_disputed(&m) && owner_of_mac(&m) != owner),
+                    }
                 })
                 .collect();
             self.write_allow_in(&mut sh, &mut out, &moved, None, Some(device), false);
@@ -3695,7 +3692,6 @@ impl FwClient {
         }
         let ip = ip.to_canonical();
         let now = self.now_s();
-        let v4 = ip.is_ipv4();
         let mut out = Outbox::new(self);
         // The stored IP allows listing this address, found outside the shadow lock (the file can
         // hold MAX_ALLOWS records); which of them moved is decided under it, below.
@@ -3736,7 +3732,6 @@ impl FwClient {
                 return;
             }
             let owner_text = crate::neighbours::format_mac(&mac);
-            let owner = owner_of(&owner_text);
             let adopt = {
                 let mut g = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner());
                 recorded.is_none() && g.insert(ip, mac).is_none_or(|old| old == mac)
@@ -3794,29 +3789,8 @@ impl FwClient {
                 }
             }
             drop(inflight);
-            // The address follows the device's grants only on the interface it is verified on.
-            let scope = self.scope_of(&self.view.load(), ip, Some(mac), None);
-            for (set, dst, exp) in sh.grants_of(&mac, now).into_iter().filter(|_| live) {
-                let Scope::On(ingress) = scope else { break };
-                if dst.is_ipv4() != v4 {
-                    continue;
-                }
-                let k = FwKey {
-                    set,
-                    src: Some(ip),
-                    dst,
-                    ingress: Some(ingress),
-                };
-                let cur = sh.live(&k, now).copied();
-                if cur.is_some_and(|e| e.exp() >= exp) {
-                    continue;
-                }
-                if cur.is_none() && !sh.room(owner, set, 1) {
-                    continue; // over the device's share or the set's room: the next answer decides
-                }
-                sh.upsert_dns(k, exp, owner, Some(owner), now);
-                sh.unconfirm(&k);
-                out.ensure(&mut sh, k, exp, now);
+            if live {
+                self.backfill_grants(&mut sh, &mut out, ip, mac, now);
             }
             moved_allows
         };
@@ -3827,6 +3801,35 @@ impl FwClient {
         // (edge.md §12).
         if !moved_allows.is_empty() {
             self.allows.remove_address_held(&moved_allows, &ip_text);
+        }
+    }
+
+    fn backfill_grants(&self, sh: &mut Shadow, out: &mut Outbox<'_>, ip: IpAddr, mac: Mac, now: u64) {
+        let owner = owner_of_mac(&mac);
+        let v4 = ip.is_ipv4();
+        // The address follows the device's grants only on the interface it is verified on.
+        let scope = self.scope_of(&self.view.load(), ip, Some(mac), None);
+        for (set, dst, exp) in sh.grants_of(&mac, now) {
+            let Scope::On(ingress) = scope else { break };
+            if dst.is_ipv4() != v4 {
+                continue;
+            }
+            let k = FwKey {
+                set,
+                src: Some(ip),
+                dst,
+                ingress: Some(ingress),
+            };
+            let cur = sh.live(&k, now).copied();
+            if cur.is_some_and(|e| e.exp() >= exp) {
+                continue;
+            }
+            if cur.is_none() && !sh.room(owner, set, 1) {
+                continue; // over the device's share or the set's room: the next answer decides
+            }
+            sh.upsert_dns(k, exp, owner, Some(owner), now);
+            sh.unconfirm(&k);
+            out.ensure(sh, k, exp, now);
         }
     }
 

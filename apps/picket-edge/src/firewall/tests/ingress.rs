@@ -340,6 +340,22 @@ async fn ip_allows_on_a_shared_address_are_granted_and_revoked_per_link() {
     assert!(!c.holds_allow(&db, &kb[0].unscoped()));
 }
 
+/// The old holder moved to a different link and kept its address. No event reached
+/// the firewall before the stored allow was checked against the new snapshot.
+#[tokio::test]
+async fn an_allow_cannot_stay_on_a_reused_link_when_the_old_holder_roams() {
+    let (c, mut rx, _d) = two_networks();
+    let ip = "192.0.2.50".parse().unwrap();
+    let dst = "203.0.113.5".parse().unwrap();
+    let device = crate::neighbours::format_mac(&A);
+    c.neighbours.replace_on(&[(ip, A, BR0)]);
+    let old = grant(&c, &mut rx, A, ip, dst).await.unwrap()[0];
+    c.neighbours.replace_on(&[(ip, B, BR0), (ip, A, BR10)]);
+    assert_eq!(c.revoke_moved(&device, &[old.unscoped()]), vec![old]);
+    assert_eq!(drain(&c, &mut rx), vec![(OpKind::Delete, old)]);
+    assert!(!c.holds_allow(&device, &old));
+}
+
 /// Whether an answer must be confirmed, and which destinations the rules let through without an
 /// entry, are read for the interface its entries go to: the one the query arrived on, not the
 /// first network holding the client's address. br0 and br10 hold the same subnet here.
