@@ -353,6 +353,15 @@ const RULES: &[Rule] = &[
         window: |s| s.retention.query_logs.as_duration(),
     },
     Rule {
+        table: "unifi_membership",
+        phase: "Expire UniFi topology history",
+        key: "rowid",
+        condition: "at < ?1 AND EXISTS (SELECT 1 FROM unifi_membership n WHERE n.generation = unifi_membership.generation
+            AND n.site_id = unifi_membership.site_id AND n.mac = unifi_membership.mac AND n.at < ?1
+            AND (n.at_ms > unifi_membership.at_ms OR (n.at_ms = unifi_membership.at_ms AND n.id > unifi_membership.id)))",
+        window: |s| s.retention.query_logs.as_duration(),
+    },
+    Rule {
         table: "unifi_topology_ips",
         phase: "Expire UniFi topology history",
         key: "(topology_id, ip)",

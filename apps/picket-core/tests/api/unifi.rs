@@ -805,3 +805,34 @@ async fn inconsistent_reads_are_refused() {
     let (_, status) = get(&c, "/unifi/status").await;
     assert_eq!(status["sites"][0]["freshness"], "missing", "{status}");
 }
+
+/// An integrated edge that reports an assignment conflict makes core ask the designated edge for
+/// a read (`requests.controller_refresh`), so a membership change that resolves it is seen soon;
+/// a conflict on another edge moments later shares that request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_conflict_on_any_edge_asks_for_one_refresh() {
+    let (c, e1, e2) = setup(json!({})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, false, "Emma")).await;
+    assert!(e1.manifest(None).await.2["requests"]["controller_refresh"].is_null());
+    let conflict = |mac: &str| {
+        json!([{"kind": "unifi_assignment_conflict", "key": format!("group:{mac}"),
+                "since": common::logs::ts(Timestamp::now())}])
+    };
+    let (mut ws2, _) = e2.session(hello("b2")).await;
+    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
+    hb["conditions"] = conflict(MAC1);
+    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    until("a refresh request on the designated edge", || async {
+        e1.manifest(None).await.2["requests"]["controller_refresh"].is_string()
+    })
+    .await;
+    let asked = e1.manifest(None).await.2["requests"]["controller_refresh"].clone();
+    // The designated edge, reporting a conflict of its own just after, shares it.
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["conditions"] = conflict(MAC2);
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
+    assert!(e2.manifest(None).await.2["requests"]["controller_refresh"].is_null());
+}

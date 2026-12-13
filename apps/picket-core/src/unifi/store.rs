@@ -689,9 +689,11 @@ pub fn waiting_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::R
 
 /// The refresh core asks the designated edge for (`requests.controller_refresh`): the oldest
 /// write of the controller in force that the edge made, within the write lifetime, that no
-/// complete read started after it has shown yet. The edge reads once per id it is asked.
+/// complete read started after it has shown yet; else the conflict refresh
+/// ([`request_conflict_refresh`]) set within [`super::CONFLICT_REFRESH_KEEP_S`]. The edge reads
+/// once per id it is asked.
 pub fn refresh_request(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Option<String>> {
-    c.query_row(
+    let write = c.query_row(
         &format!(
             "SELECT w.write_id FROM unifi_writes w WHERE w.edge_id = ?1 AND w.state IN ('accepted', 'verified')
                AND w.verified_read_id IS NULL AND w.requested_at > ?2 AND {CURRENT}
@@ -700,6 +702,45 @@ pub fn refresh_request(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::
         params![edge, ttl_cutoff(now)],
         |r| r.get(0),
     )
+    .optional()?;
+    if write.is_some() {
+        return Ok(write);
+    }
+    let keep = now - jiff::SignedDuration::from_secs(super::CONFLICT_REFRESH_KEEP_S);
+    c.query_row(
+        "SELECT refresh_id FROM unifi_controller WHERE id = 1 AND edge_id = ?1 AND refresh_id IS NOT NULL
+           AND refresh_at > ?2",
+        params![edge, crate::util::ts(&keep)],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Asks the designated edge for a read because an integrated edge reports an assignment
+/// conflict: a new refresh id, unless one was set less than `gap_s` ago (one for every edge, so
+/// conflicts on many edges ask for one read). A time ahead of `now` (a clock set back) never
+/// holds one off. Returns the designated edge when a new id was set.
+pub fn request_conflict_refresh(
+    c: &Connection,
+    now: Timestamp,
+    gap_s: i64,
+) -> rusqlite::Result<Option<String>> {
+    let id = format!("{:016x}", rand::random::<u64>());
+    let (now_s, cutoff) = (
+        crate::util::ts(&now),
+        crate::util::ts(&(now - jiff::SignedDuration::from_secs(gap_s))),
+    );
+    let set = c.execute(
+        "UPDATE unifi_controller SET refresh_id = ?1, refresh_at = ?2
+         WHERE id = 1 AND (refresh_at IS NULL OR refresh_at <= ?3 OR refresh_at > ?2)",
+        params![id, now_s, cutoff],
+    )?;
+    if set == 0 {
+        return Ok(None);
+    }
+    c.query_row("SELECT edge_id FROM unifi_controller WHERE id = 1", [], |r| {
+        r.get(0)
+    })
     .optional()
 }
 
