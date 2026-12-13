@@ -53,12 +53,8 @@ fn protected_matches(p: &Protected, f: Family) -> Result<Option<Vec<String>>, St
         (Some(x @ ("tcp" | "udp")), _) => vec![x],
         (Some(x), _) => return Err(format!("protected destination {:?}: protocol {x:?}", p.net)),
     };
-    let why = if p.why.is_empty() {
-        "protected"
-    } else {
-        p.why.as_str()
-    };
-    let comment = format!("-m comment --comment \"picket protect {}\"", why.replace('"', ""));
+    // Only fixed text goes into restore input. Labels belong to the operator UI.
+    let comment = r#"-m comment --comment "picket protected""#;
     if protos.is_empty() {
         return Ok(Some(vec![format!("{dst}{comment}")]));
     }
@@ -221,6 +217,13 @@ mod tests {
     }
 
     #[test]
+    fn operator_labels_never_reach_the_restore_script() {
+        let destination = |label| prot("192.0.2.10/32", Some("tcp"), Some(443), label);
+        let render = |why| protected_matches(&destination(why), Family::V4).unwrap();
+        assert_eq!(render("normal"), render("line one\nline two\\"));
+    }
+
+    #[test]
     fn enforce_accepts_only_what_is_protected_or_granted() {
         let p = [
             prot("192.0.2.10", Some("tcp"), Some(8443), "core"),
@@ -232,8 +235,8 @@ mod tests {
             v4,
             vec![
                 "-m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment \"picket gateway established\" -j ACCEPT",
-                "-d 192.0.2.10/32 -p tcp -m tcp --dport 8443 -m comment --comment \"picket protect core\" -j ACCEPT",
-                "-p udp -m udp --dport 123 -m comment --comment \"picket protect time\" -j ACCEPT",
+                "-d 192.0.2.10/32 -p tcp -m tcp --dport 8443 -m comment --comment \"picket protected\" -j ACCEPT",
+                "-p udp -m udp --dport 123 -m comment --comment \"picket protected\" -j ACCEPT",
                 "-m set --match-set picket-gw4 dst -m comment --comment \"picket gateway granted\" -j ACCEPT",
                 "-m conntrack --ctstate NEW -m comment --comment \"picket gateway miss\" -j RETURN",
             ]

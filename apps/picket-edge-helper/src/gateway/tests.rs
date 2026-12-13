@@ -402,3 +402,23 @@ fn default_routes_parse() {
     assert_eq!(parse_default_routes(json).unwrap(), vec!["eth4", "ppp0"]);
     assert!(parse_default_routes(b"nope").is_err());
 }
+
+#[test]
+fn a_single_routed_family_can_pass_preflight_without_claiming_the_other() {
+    let b = backend();
+    let net = Net(AtomicBool::new(true));
+    let mut d = Driver::default();
+    let mut mode = req(GatewayMode::Enforce);
+    assert_eq!(d.pass(&b, &net, Some(&mode), false).state, state::ENFORCING);
+    b.st().uplinks.remove(&Family::V6);
+    mode.mode = GatewayMode::Monitor;
+    let s = d.pass(&b, &net, Some(&mode), false);
+    assert_eq!(s.state, state::MONITORING);
+    assert_eq!(s.families[1].state, "off");
+    assert!(no_picket(&b, Family::V6));
+    mode.mode = GatewayMode::Enforce;
+    assert_eq!(d.pass(&b, &net, Some(&mode), false).state, state::ENFORCING);
+    b.st().uplinks.clear();
+    assert_eq!(d.pass(&b, &net, Some(&mode), false).state, state::UNAVAILABLE);
+    assert!(super::parse_default_routes(br#"[{"dst":"default","nexthops":[]}]"#).is_err());
+}

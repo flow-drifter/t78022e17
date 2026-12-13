@@ -68,50 +68,55 @@ pub fn write<B: Backend + ?Sized>(b: &B, pairs: &[IfName]) -> io::Result<usize> 
                 None => write!(w, "{{\"set\":\"{set}\",\"entries\":[")?,
             }
             let kernel = kernel_set(set, ingress.as_ref());
-            let mut first = true;
-            let mut err: Option<io::Error> = None;
-            let listed = b.ipset_list(&kernel, &mut |m| {
-                if err.is_some() {
-                    return;
-                }
-                // Permanent entries (timeout 0) and wider prefixes aren't Picket's; skip them.
-                let Some(t) = m.timeout.filter(|t| *t > 0) else {
-                    return;
-                };
-                if !crate::dump::is_host_member(&m.elem) {
-                    return;
-                }
-                let (src, dst) = match m.elem.ip2 {
-                    Some(ip2) => (Some(m.elem.ip), ip2),
-                    None => (None, m.elem.ip),
-                };
-                let r = (|| {
-                    if !first {
-                        w.write_all(b",")?;
-                    }
-                    match src {
-                        Some(s) => write!(w, "[\"{s}\",\"{dst}\",{t}]"),
-                        None => write!(w, "[null,\"{dst}\",{t}]"),
-                    }
-                })();
-                first = false;
-                total += 1;
-                if let Err(e) = r {
-                    err = Some(e);
-                }
-            });
-            if let Some(e) = err {
-                return Err(e);
-            }
-            if let Err(e) = listed
-                && !e.is_no_set()
-            {
-                tracing::warn!(set = %kernel, error = %e, "snapshot: could not list set");
-            }
+            total += write_members(b, &kernel, w)?;
             w.write_all(b"]}")?;
         }
         w.write_all(b"]}\n")
     })?;
+    Ok(total)
+}
+
+fn write_members<B: Backend + ?Sized>(b: &B, kernel: &str, w: &mut dyn io::Write) -> io::Result<usize> {
+    let mut total = 0;
+    let mut err: Option<io::Error> = None;
+    let listed = b.ipset_list(kernel, &mut |m| {
+        if err.is_some() {
+            return;
+        }
+        // Permanent entries (timeout 0) and wider prefixes aren't Picket's; skip them.
+        let Some(t) = m.timeout.filter(|t| *t > 0) else {
+            return;
+        };
+        if !crate::dump::is_host_member(&m.elem) {
+            return;
+        }
+        let (src, dst) = match m.elem.ip2 {
+            Some(ip2) => (Some(m.elem.ip), ip2),
+            None => (None, m.elem.ip),
+        };
+        let r = (|| {
+            if total != 0 {
+                w.write_all(b",")?;
+            }
+            match src {
+                Some(s) => write!(w, "[\"{s}\",\"{dst}\",{t}]"),
+                None => write!(w, "[null,\"{dst}\",{t}]"),
+            }
+        })();
+
+        total += 1;
+        if let Err(e) = r {
+            err = Some(e);
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    if let Err(e) = listed
+        && !e.is_no_set()
+    {
+        tracing::warn!(set = %kernel, error = %e, "snapshot: could not list set");
+    }
     Ok(total)
 }
 

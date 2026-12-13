@@ -877,13 +877,8 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn conditions(&self) -> Conditions {
+    fn dns_conditions(&self, c: &mut Conditions) {
         static NONE_PROVEN: BTreeMap<String, bool> = BTreeMap::new();
-        let mut c = Conditions {
-            helper_disabled: self.disabled,
-            dns_bypass: self.dns_bypass,
-            ..Default::default()
-        };
         for f in Family::BOTH {
             for r in &self.desired.redirect {
                 for iface in &r.interfaces {
@@ -921,6 +916,15 @@ impl<B: Backend> Engine<B> {
                 c.redirect_missing.push(f.label().into());
             }
         }
+    }
+
+    fn conditions(&self) -> Conditions {
+        let mut c = Conditions {
+            helper_disabled: self.disabled,
+            dns_bypass: self.dns_bypass,
+            ..Default::default()
+        };
+        self.dns_conditions(&mut c);
         if self.dnsfilter_filter.values().any(|d| *d) || self.dnsfilter_nat.values().any(|d| *d) {
             c.unifi_conflict.push("dnsfilter".into());
         }

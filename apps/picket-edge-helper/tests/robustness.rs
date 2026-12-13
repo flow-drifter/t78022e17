@@ -118,6 +118,25 @@ const TABLES: [&str; 22] = [
     "id-tags/nat-redirect-present.rules",
 ];
 
+fn network_scopes(t: &Table, platform: Platform) -> layout::Scopes {
+    // The networks' subnets, and every source set the blocks name read as covering
+    // br0's: network-specific placement is walked as well as the chain catch-all.
+    let mut scopes = layout::Scopes::default();
+    scopes.subnets.insert(
+        "br0".into(),
+        vec!["192.168.1.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()],
+    );
+    scopes
+        .subnets
+        .insert("br10".into(), vec!["10.0.10.0/24".parse().unwrap()]);
+    for i in ["br0", "br10"] {
+        for n in layout::source_sets(t, platform, i) {
+            scopes.sets.insert(n, Ok(vec!["192.168.0.0/16".parse().unwrap()]));
+        }
+    }
+    scopes
+}
+
 #[test]
 fn iptables_text_and_everything_on_it() {
     let mut rng = Rng(0x5eed_0001);
@@ -136,21 +155,7 @@ fn iptables_text_and_everything_on_it() {
             assert_eq!(restore_bytes(&text), bytes);
             let Ok(t) = Table::parse(&text) else { continue };
             for platform in [Platform::Unifi, Platform::Debian] {
-                // The networks' subnets, and every source set the blocks name read as covering
-                // br0's: network-specific placement is walked as well as the chain catch-all.
-                let mut scopes = layout::Scopes::default();
-                scopes.subnets.insert(
-                    "br0".into(),
-                    vec!["192.168.1.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()],
-                );
-                scopes
-                    .subnets
-                    .insert("br10".into(), vec!["10.0.10.0/24".parse().unwrap()]);
-                for i in ["br0", "br10"] {
-                    for n in layout::source_sets(&t, platform, i) {
-                        scopes.sets.insert(n, Ok(vec!["192.168.0.0/16".parse().unwrap()]));
-                    }
-                }
+                let scopes = network_scopes(&t, platform);
                 for (family, d) in [(Family::V4, &[][..]), (Family::V6, &dns6[..])] {
                     let p = plan(
                         &t,

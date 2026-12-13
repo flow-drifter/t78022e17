@@ -60,9 +60,11 @@ pub fn parse_default_routes(json: &[u8]) -> Result<Vec<String>, ExecError> {
         if r.kind.as_deref().is_some_and(|k| k != "unicast") {
             continue;
         }
-        if let Some(d) = r.dev
-            && !out.contains(&d)
-        {
+        let d = r
+            .dev
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| ExecError::Parse("default route without an identifiable interface".into()))?;
+        if !out.contains(&d) {
             out.push(d);
         }
     }
@@ -247,6 +249,14 @@ impl Driver {
                     );
                 }
             };
+            if uplinks.is_empty() {
+                // No egress in this family. Report it off only once the old jumps are gone.
+                let mut pass = Self::off_then(b, f, &t, unavailable(st, "no default route".into()));
+                if !pass.may_be_placed {
+                    pass.status.state = "off".into();
+                }
+                return pass;
+            }
             let rules = match plan::chain_rules(mode, f, &req.protect) {
                 Ok(r) => r,
                 Err(e) => return Self::off_then(b, f, &t, unavailable(st, e)),
@@ -320,6 +330,49 @@ impl Driver {
         pass
     }
 
+    fn check_management(
+        &mut self,
+        b: &dyn Backend,
+        p: &dyn Prober,
+        req: &GatewayRequest,
+        watch: bool,
+        status: &mut GatewayStatus,
+    ) {
+        // The watchdog, while Enforce is in place.
+        if watch {
+            if !self.armed {
+                self.armed = true;
+                self.watchdog.reset();
+            }
+            if self.watchdog.due(b.mono()) {
+                let ok = watchdog::any_reachable(p, &req.management);
+                if self.watchdog.record(ok, b.wall_ms()) {
+                    let reason = format!(
+                        "management unreachable {} times in a row ({})",
+                        self.watchdog.failures,
+                        join(&req.management)
+                    );
+                    tracing::warn!("gateway: {reason}: rolling back");
+                    self.latch = Some(Latch {
+                        at_ms: b.wall_ms(),
+                        reason: reason.clone(),
+                    });
+                    self.store_latch(b);
+                    self.armed = false;
+                    status.families.clear();
+                    for f in Family::BOTH {
+                        status
+                            .families
+                            .push(Self::family(b, f, GatewayMode::Off, req, false).status);
+                    }
+                    status.reasons.push(format!("rolled back: {reason}"));
+                }
+            }
+        } else {
+            self.armed = false;
+        }
+    }
+
     /// One pass: `disabled` while the helper's emergency switch is on.
     pub fn pass(
         &mut self,
@@ -386,43 +439,19 @@ impl Driver {
                 }
             }
         }
-        // The watchdog, while Enforce is in place.
-        if mode == GatewayMode::Enforce && allow && placed_any {
-            if !self.armed {
-                self.armed = true;
-                self.watchdog.reset();
-            }
-            if self.watchdog.due(b.mono()) {
-                let ok = watchdog::any_reachable(p, &req.management);
-                if self.watchdog.record(ok, b.wall_ms()) {
-                    let reason = format!(
-                        "management unreachable {} times in a row ({})",
-                        self.watchdog.failures,
-                        join(&req.management)
-                    );
-                    tracing::warn!("gateway: {reason}: rolling back");
-                    self.latch = Some(Latch {
-                        at_ms: b.wall_ms(),
-                        reason: reason.clone(),
-                    });
-                    self.store_latch(b);
-                    self.armed = false;
-                    status.families.clear();
-                    for f in Family::BOTH {
-                        status
-                            .families
-                            .push(Self::family(b, f, GatewayMode::Off, &req, false).status);
-                    }
-                    status.reasons.push(format!("rolled back: {reason}"));
-                }
-            }
-        } else {
-            self.armed = false;
-        }
-        if self.latch.is_some()
-            && mode == GatewayMode::Monitor
-            && status.families.iter().all(|f| f.state == "verified")
-        {
+        self.check_management(
+            b,
+            p,
+            &req,
+            mode == GatewayMode::Enforce && allow && placed_any,
+            &mut status,
+        );
+        let verified = status.families.iter().any(|f| f.state == "verified")
+            && status
+                .families
+                .iter()
+                .all(|f| matches!(f.state.as_str(), "verified" | "off"));
+        if self.latch.is_some() && mode == GatewayMode::Monitor && verified {
             self.latch = None;
             self.store_latch(b);
             self.watchdog.reset();
@@ -438,9 +467,7 @@ impl Driver {
         } else {
             match req.mode {
                 GatewayMode::Off => state::OFF,
-                _ if status.families.iter().any(|f| f.state != "verified") || mode != req.mode || !allow => {
-                    state::UNAVAILABLE
-                }
+                _ if !verified || mode != req.mode || !allow => state::UNAVAILABLE,
                 GatewayMode::Monitor => state::MONITORING,
                 GatewayMode::Enforce => state::ENFORCING,
             }

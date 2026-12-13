@@ -669,15 +669,7 @@ fn kernel_role() {
     }
 }
 
-/// Two clients on separate protected interfaces hold the same additional source address (an
-/// overlapping network). The gateway forwards with an administrator exception and a final
-/// reject; Picket enforces on both interfaces. A per-device grant for one client's interface
-/// lets only that client through, in both families; a grant without an interface is refused.
-#[test]
-fn kernel_grants() {
-    if std::env::var(GRANTS).is_err() {
-        return;
-    }
+fn grant_namespaces() -> (Ns, Ns, Ns) {
     sysctl("net/ipv4/ip_forward", "1");
     sysctl("net/ipv6/conf/all/forwarding", "1");
     for c in ["all", "default"] {
@@ -748,6 +740,19 @@ fn kernel_grants() {
         sysctl(&format!("net/ipv4/conf/{i}/rp_filter"), "0");
     }
 
+    (a, b, recv)
+}
+
+/// Two clients on separate protected interfaces hold the same additional source address (an
+/// overlapping network). The gateway forwards with an administrator exception and a final
+/// reject; Picket enforces on both interfaces. A per-device grant for one client's interface
+/// lets only that client through, in both families; a grant without an interface is refused.
+#[test]
+fn kernel_grants() {
+    if std::env::var(GRANTS).is_err() {
+        return;
+    }
+    let (a, b, recv) = grant_namespaces();
     // The gateway: established traffic, the administrator's exception, then the block.
     for n in [NET4, NET6] {
         let t = format!(
