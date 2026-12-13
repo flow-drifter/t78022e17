@@ -14,12 +14,14 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use picket_api::bypass::AllowEntry;
 use picket_api::logs::{AllowKind, Proto};
 use picket_api::time::Timestamp;
 use picket_api::unifi::{Adoption, Assignment, ClientAssignment, DeviceAssignment, NetworkAssignment};
 use picket_edge::allows::StoredAllow;
 use picket_edge::dns::interfaces::Table;
 use picket_edge::dns::pipeline::{self, Admitted, Inbound};
+use picket_edge::dns::profiles::DeviceKey;
 use picket_edge::edge::Edge;
 use picket_edge::neighbours::{Change, Mac};
 use picket_edge::service::{self, Options, Running, Tuning};
@@ -162,15 +164,23 @@ fn assignment() -> Assignment {
     }
 }
 
-/// The interface table: br10 holds lan's gateway, br20 iot's.
+/// The interface table: br10 holds lan's gateway, br20 iot's, and each a link-local address.
 fn table() -> Table {
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();
     Table {
         names: HashMap::from([(LAN, "br10".into()), (IOT, "br20".into())]),
-        addrs: HashMap::from([(ip("192.168.10.1"), LAN), (ip("192.168.20.1"), IOT)]),
+        addrs: HashMap::from([
+            (ip("192.168.10.1"), LAN),
+            (ip("192.168.20.1"), IOT),
+            (ip("fe80::a"), LAN),
+            (ip("fe80::b"), IOT),
+        ]),
+        // Every link holds fe80::/64.
         nets: vec![
             ("192.168.10.1/24".parse().unwrap(), LAN),
             ("192.168.20.1/24".parse().unwrap(), IOT),
+            ("fe80::a/64".parse().unwrap(), LAN),
+            ("fe80::b/64".parse().unwrap(), IOT),
         ],
         ..Default::default()
     }
@@ -304,6 +314,71 @@ impl Env {
             assert_eq!(m.rcode, 0, "{name}");
             Heard::Answered
         }
+    }
+
+    /// The id of the block a query gets, served as [`Self::ask`] does.
+    async fn block(
+        &self,
+        from: &str,
+        ingress: Option<u32>,
+        proto: Proto,
+        named: Option<&str>,
+        name: &str,
+    ) -> String {
+        self.edge().dns.interfaces.set(table());
+        let msg = Q::new(name, 1).bytes();
+        let out = pipeline::serve(
+            self.edge(),
+            Inbound {
+                msg: &msg,
+                client: SocketAddr::new(from.parse().unwrap(), 53_000),
+                ingress,
+                listener: "lan-dns",
+                udp_payload: 1232,
+                proto,
+                named_profile: named,
+                extension: false,
+                internal: false,
+                admitted: Admitted::Here,
+            },
+        )
+        .await;
+        let m = parse(&out.reply.expect("a reply"));
+        let ede = m.ede();
+        assert_eq!(ede.first().map(|e| e.0), Some(15), "{name} blocked");
+        ede[0]
+            .1
+            .split(' ')
+            .find_map(|t| t.strip_prefix("block="))
+            .expect("block= token")
+            .to_owned()
+    }
+
+    /// Asks the edge for a DNS allow lifting `block`, as the extension's request from `src` (on
+    /// `ingress`) would, for device `mac`.
+    async fn lift(&self, mac: u8, src: &str, ingress: Option<u32>, block: &str) -> Result<String, String> {
+        let edge = self.edge();
+        let rt = edge.active().dns.clone().unwrap();
+        let entry = AllowEntry {
+            block_id: Some(block.into()),
+            ip: None,
+            allow_id: None,
+            expires_at: jiff::Timestamp::now().as_second() + 3600,
+            subdomains: None,
+        };
+        edge.bypass
+            .change(
+                edge,
+                &rt,
+                &DeviceKey::Mac(self::mac(mac)),
+                (src.parse().unwrap(), ingress),
+                vec![entry],
+                false,
+                "extension",
+            )
+            .await
+            .map(|v| v[0].allow_id.clone())
+            .map_err(|r| format!("{r:?}"))
     }
 
     fn records(&self, kind: &str) -> Vec<Value> {
@@ -1004,5 +1079,117 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
         env.record("q", "restarted.example").await["refusal"],
         "assignment_missing"
     );
+    env.r.shutdown().await;
+}
+
+/// A device's temporary allows follow it on its link: a link-local address (on every link, and
+/// another device's on another) neither ends its allows when the assignment changes nor hides
+/// it from a request that came in on its link, while the same address without its link is no
+/// device. An allow needs the device authorised for the block's profile now: one its groups no
+/// longer give it is refused, one it may only name (its groups conflict) is held to that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temporary_allows_keep_the_device_and_its_link() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    // Device 51's entry first: the table's owner of fe80::5 is the last one seen.
+    edge.neighbours.apply_on(&[
+        (
+            Change::Upsert {
+                ip: ip("fe80::5"),
+                mac: mac(51),
+            },
+            IOT,
+        ),
+        (
+            Change::Upsert {
+                ip: ip("fe80::5"),
+                mac: mac(1),
+            },
+            LAN,
+        ),
+    ]);
+    env.assign(&assignment(), 3600).await;
+    let held = |id: &str| edge.allows.list().iter().any(|a| a.allow_id == id);
+
+    // Device 1 (kids) asks from its link-local address on its link.
+    let block = env
+        .block("fe80::5", Some(LAN), Proto::Udp, None, "blocked.example")
+        .await;
+    let err = env.lift(1, "fe80::5", None, &block).await.unwrap_err();
+    assert!(err.contains("another device"), "no link, no device: {err}");
+    let own = env.lift(1, "fe80::5", Some(LAN), &block).await.unwrap();
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "blocked.example")
+            .await,
+        Answered
+    );
+    // An unrelated change keeps it: the device is itself at each address on its own link.
+    let mut next = assignment();
+    next.clients.push(client(60, &["adults"], &[]));
+    env.assign(&next, 3600).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(held(&own), "{:?}", edge.allows.list());
+
+    // Device 50 (no groups: home, may name adults) is blocked under home, then joins kids: home
+    // is no longer its to lift.
+    let block = env
+        .block("192.168.10.8", Some(LAN), Proto::Udp, None, "client.example")
+        .await;
+    let mut kids = next.clone();
+    kids.clients.push(client(50, &["kids"], &[]));
+    env.assign(&kids, 3600).await;
+    let err = env.lift(50, "192.168.10.8", None, &block).await.unwrap_err();
+    assert!(err.contains("may not use the block's profile"), "{err}");
+
+    // Device 3 (adults and kids: ordinary DNS refused) names kids: an allow under kids, held to
+    // that name.
+    assert_eq!(
+        env.ask("192.168.10.7", None, Proto::Doh, Some("kids"), "blocked.example")
+            .await,
+        Blocked
+    );
+    let block = env
+        .block("192.168.10.7", None, Proto::Doh, Some("kids"), "blocked.example")
+        .await;
+    let named = env.lift(3, "192.168.10.7", None, &block).await.unwrap();
+    assert_eq!(
+        env.ask("192.168.10.7", None, Proto::Doh, Some("kids"), "blocked.example")
+            .await,
+        Answered
+    );
+    assert_eq!(
+        env.ask(
+            "192.168.10.7",
+            None,
+            Proto::Doh,
+            Some("adults"),
+            "blocked.example"
+        )
+        .await,
+        Answered,
+        "adults blocks nothing"
+    );
+    assert_eq!(
+        env.ask("192.168.10.7", Some(LAN), Proto::Udp, None, "blocked.example")
+            .await,
+        Refused
+    );
+    // Rechecked on the next change: it stays while kids may be named, and ends once it can't.
+    let mut more = kids.clone();
+    more.clients.push(client(61, &["adults"], &[]));
+    env.assign(&more, 3600).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(held(&named) && held(&own));
+    let mut only_adults = more.clone();
+    for c in &mut only_adults.clients {
+        if c.mac == mac_text(3) {
+            c.profiles = vec!["adults".into()];
+        }
+    }
+    env.assign(&only_adults, 3600).await;
+    assert!(wait_until(T, || !held(&named)).await, "kids withdrawn ends it");
+    assert!(held(&own));
     env.r.shutdown().await;
 }
