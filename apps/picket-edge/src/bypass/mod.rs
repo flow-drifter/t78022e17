@@ -482,35 +482,74 @@ fn device_addrs(neighbours: &Neighbours, key: &DeviceKey, src: IpAddr) -> Vec<Ip
 }
 
 /// The device `src` is under `rt`: on an integrated edge (#729) only its MAC verified on its
-/// link names it, never a client entry.
-fn source_device(edge: &Edge, rt: &DnsRuntime, src: IpAddr) -> crate::dns::profiles::Device {
+/// link names it, never a client entry. `ingress`: the link the request came in on, when the
+/// transport knows it ([`crate::dns::assigned::peer_ingress`]).
+fn source_device(
+    edge: &Edge,
+    rt: &DnsRuntime,
+    src: IpAddr,
+    ingress: Option<u32>,
+) -> crate::dns::profiles::Device {
     if crate::dns::assigned::integrated(rt) {
-        crate::dns::assigned::identity(edge, src, None).1
+        crate::dns::assigned::identity(edge, src, ingress).1
     } else {
         rt.device(src, edge.neighbours.mac_of(&src))
     }
 }
 
+/// An address with the link it is the device's on, where known.
+type Scoped = (IpAddr, Option<u32>);
+
+/// The addresses a device's profiles are judged at: each its MAC holds, on every link the
+/// neighbour table holds it there (an address can be another device on another link, and a
+/// link-local one is on every link), plus the source on the link it came in on.
+fn policy_addrs(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, src: Option<Scoped>) -> Vec<Scoped> {
+    let mut v: Vec<Scoped> = Vec::new();
+    if let DeviceKey::Mac(m) = key
+        && let Some(ips) = snap.by_mac.get(m)
+    {
+        for ip in ips {
+            let before = v.len();
+            v.extend(
+                snap.links_of(ip)
+                    .iter()
+                    .filter(|(_, x)| x == m)
+                    .map(|&(l, _)| (*ip, Some(l))),
+            );
+            if v.len() == before {
+                v.push((*ip, None));
+            }
+        }
+    }
+    if let Some((ip, l)) = src {
+        let ip = ip.to_canonical();
+        if !v.iter().any(|(x, _)| *x == ip) {
+            v.push((ip, l));
+        }
+    }
+    v
+}
+
 /// The governing profiles of a device's allows: the profile each of its addresses gets without
 /// a profile in the URL (its client entry or the default profile). `None` when no profile
 /// admits one. On an integrated edge (#729) the applied UniFi assignment chooses, and only a device with a
-/// MAC verified at each address has any: an address alone never carries an allow, so none
+/// MAC verified at each address (on its link) has any: an address alone never carries an allow, so none
 /// passes to the next device to hold it.
-fn governing(edge: &Edge, rt: &DnsRuntime, key: &DeviceKey, addrs: &[IpAddr]) -> Option<Vec<Arc<ProfileRt>>> {
+fn governing(edge: &Edge, rt: &DnsRuntime, key: &DeviceKey, addrs: &[Scoped]) -> Option<Vec<Arc<ProfileRt>>> {
     let mac = match key {
         DeviceKey::Mac(m) => Some(*m),
         _ => None,
     };
     let integrated = crate::dns::assigned::integrated(rt);
     let mut out: Vec<Arc<ProfileRt>> = Vec::new();
-    for a in addrs {
+    for &(a, link) in addrs {
         let choice = if integrated {
-            match mac.and_then(|m| crate::dns::assigned::ordinary_profile(edge, rt, *a, m)) {
+            match mac.and_then(|m| crate::dns::assigned::ordinary_profile(edge, rt, a, link, m)) {
                 Some(p) => Choice::Profile(p),
                 None => Choice::Refused,
             }
         } else {
-            rt.choose(None, &rt.device(*a, mac))
+            rt.choose(None, &rt.device(a, mac))
         };
         match choice {
             Choice::Profile(p) => {
@@ -523,6 +562,49 @@ fn governing(edge: &Edge, rt: &DnsRuntime, key: &DeviceKey, addrs: &[IpAddr]) ->
         }
     }
     Some(out)
+}
+
+/// The profiles governing allow `kind` of device `key` (its ordinary profiles at `addrs`, `gov`)
+/// and, for a DNS allow, the profile whose block it lifts. On an integrated edge (#729) a DNS
+/// allow needs its device (its MAC, at one of `addrs` on its link) authorised for that profile
+/// now, as its ordinary profile or by name; one the device may only name (its groups conflict,
+/// so ordinary DNS is refused) is governed by that profile alone. `Err`: why none governs.
+fn allow_profiles(
+    edge: &Edge,
+    rt: &DnsRuntime,
+    key: &DeviceKey,
+    addrs: &[Scoped],
+    gov: Option<&[Arc<ProfileRt>]>,
+    kind: AllowKind,
+    profile: Option<&str>,
+) -> Result<Vec<Arc<ProfileRt>>, &'static str> {
+    let profile = profile.filter(|_| kind == AllowKind::Dns);
+    let lifted = match profile {
+        Some(p) => Some(rt.profile(p).ok_or("the block's profile no longer exists")?),
+        None => None,
+    };
+    let integrated = crate::dns::assigned::integrated(rt);
+    if integrated && let Some(p) = profile {
+        let ok = matches!(key, DeviceKey::Mac(m)
+            if addrs.iter().any(|&(ip, l)| crate::dns::assigned::authorised(edge, rt, ip, l, *m, p)));
+        if !ok {
+            return Err("this device may not use the block's profile");
+        }
+    }
+    let mut out: Vec<Arc<ProfileRt>> = match gov {
+        Some(g) => g.to_vec(),
+        None if integrated && lifted.is_some() => Vec::new(),
+        None => return Err("no profile admits this device"),
+    };
+    if let Some(p) = lifted
+        && !out.iter().any(|x| x.id == p.id)
+    {
+        out.push(Arc::clone(p));
+    }
+    if out.is_empty() {
+        return Err("no profile admits this device");
+    }
+    Ok(out)
 }
 
 /// The limits governing profiles allow: the smallest of each.
@@ -588,41 +670,34 @@ fn evaluate_allow_policy(
             .unwrap_or_default(),
         None => src.into_iter().collect(),
     };
-    let listed: Vec<IpAddr> = a.addresses.iter().filter_map(|x| x.parse().ok()).collect();
-    let gov_addrs: Vec<IpAddr> = if !current.is_empty() {
-        current.clone()
+    let listed: Vec<Scoped> = a
+        .addresses
+        .iter()
+        .filter_map(|x| Some((x.parse().ok()?, None)))
+        .collect();
+    let gov_addrs: Vec<Scoped> = if mac.is_some() && !current.is_empty() {
+        policy_addrs(snap, key, None)
+    } else if !current.is_empty() {
+        current.iter().map(|&ip| (ip, None)).collect()
     } else if !listed.is_empty() {
         listed
     } else {
-        src.into_iter().collect()
+        src.map(|ip| (ip, None)).into_iter().collect()
     };
     let gov = governing(edge, rt, key, &gov_addrs);
-    let mut profs: Vec<Arc<ProfileRt>> = gov.unwrap_or_default();
-    let mut ok = !profs.is_empty();
-    if a.kind == AllowKind::Dns
-        && let Some(p) = &a.profile
-    {
-        match rt.profile(p) {
-            Some(pr) => {
-                if !profs.iter().any(|x| x.id == pr.id) {
-                    profs.push(Arc::clone(pr));
-                }
-            }
-            None => ok = false,
-        }
-    }
     // On an integrated edge a DNS allow holds only while its device may still use the profile
     // it was made under, at one of its addresses (#729).
-    if ok
-        && a.kind == AllowKind::Dns
-        && crate::dns::assigned::integrated(rt)
-        && let Some(p) = &a.profile
-    {
-        ok = matches!(key, DeviceKey::Mac(m)
-            if gov_addrs.iter().any(|ip| crate::dns::assigned::authorised(edge, rt, *ip, *m, p)));
-    }
-    let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
-    let lim = if ok { limits(&refs, a.kind) } else { None };
+    let lim = allow_profiles(
+        edge,
+        rt,
+        key,
+        &gov_addrs,
+        gov.as_deref(),
+        a.kind,
+        a.profile.as_deref(),
+    )
+    .ok()
+    .and_then(|profs| limits(&profs.iter().map(|p| &**p).collect::<Vec<_>>(), a.kind));
     (current, lim)
 }
 
@@ -827,7 +902,9 @@ impl Bypass {
             ));
         };
         let src = peer.ip().to_canonical();
-        let device = source_device(edge, &rt, src);
+        // A link-local peer is only itself on the link it came in on.
+        let ingress = crate::dns::assigned::peer_ingress(&peer);
+        let device = source_device(edge, &rt, src, ingress);
         let key = rt.clients.key(&device);
         match *req.method() {
             Method::GET => {
@@ -888,7 +965,9 @@ impl Bypass {
                 // allow is recorded with its firewall entries, or neither).
                 let (me, edge2) = (Arc::clone(self), Arc::clone(edge));
                 let job = tokio::spawn(async move {
-                    let r = me.change(&edge2, &rt, &key, src, entries, put, "extension").await;
+                    let r = me
+                        .change(&edge2, &rt, &key, (src, ingress), entries, put, "extension")
+                        .await;
                     drop((place, charge, slot));
                     r
                 });
@@ -918,37 +997,25 @@ impl Bypass {
     }
 
     fn resolve_plan_limits(
+        edge: &Edge,
         live_rt: &DnsRuntime,
+        key: &DeviceKey,
+        live_addrs: &[Scoped],
         live_gov: Option<&[Arc<ProfileRt>]>,
         a: &StoredAllow,
         entry: Option<usize>,
     ) -> Result<Limits, Refusal> {
-        let gov = live_gov.ok_or_else(|| {
-            Refusal::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "no profile admits this device",
-                entry,
-            )
-        })?;
-        let mut profs: Vec<&ProfileRt> = gov.iter().map(|p| &**p).collect();
-        let stored_prof;
-        if a.kind == AllowKind::Dns
-            && let Some(bp) = &a.profile
-        {
-            stored_prof = live_rt.profile(bp).cloned();
-            let Some(pr) = &stored_prof else {
-                return Err(Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "the block's profile no longer exists",
-                    entry,
-                ));
-            };
-            if !profs.iter().any(|x| x.id == pr.id) {
-                profs.push(pr);
-            }
-        }
+        let profs = allow_profiles(
+            edge,
+            live_rt,
+            key,
+            live_addrs,
+            live_gov,
+            a.kind,
+            a.profile.as_deref(),
+        )
+        .map_err(|why| Refusal::new(StatusCode::FORBIDDEN, "forbidden", why, entry))?;
+        let profs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
         limits(&profs, a.kind).ok_or_else(|| {
             Refusal::new(
                 StatusCode::FORBIDDEN,
@@ -1096,7 +1163,7 @@ impl Bypass {
         edge: &Edge,
         key: &DeviceKey,
         text: &str,
-        src: IpAddr,
+        src: Scoped,
         plans: &mut [Plan],
         plan_entries: &[Option<usize>],
         granted: &[BatchGrant],
@@ -1121,7 +1188,7 @@ impl Bypass {
             ));
         };
         let check_now = self.now();
-        let live_addrs = device_addrs(&edge.neighbours, key, src);
+        let live_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some(src));
         let live_gov = governing(edge, &live_rt, key, &live_addrs);
         let mut live_lim_all: Option<Limits> = None;
         for (p, &entry) in plans.iter_mut().zip(plan_entries) {
@@ -1130,7 +1197,8 @@ impl Bypass {
                 Plan::Retime { old, new } => (new, Some(old)),
                 Plan::Revoke(_) => continue,
             };
-            let lim = Self::resolve_plan_limits(&live_rt, live_gov.as_deref(), a, entry)?;
+            let lim =
+                Self::resolve_plan_limits(edge, &live_rt, key, &live_addrs, live_gov.as_deref(), a, entry)?;
             live_lim_all = Some(match live_lim_all {
                 None => lim,
                 Some(l) => Limits {
@@ -1163,7 +1231,7 @@ impl Bypass {
         edge: &Edge,
         _rt: &DnsRuntime,
         key: &DeviceKey,
-        src: IpAddr,
+        (src, ingress): Scoped,
         entries: Vec<AllowEntry>,
         put: bool,
         via: &str,
@@ -1189,7 +1257,7 @@ impl Bypass {
             ));
         };
         let rt = &*active_rt;
-        let device = source_device(edge, rt, src);
+        let device = source_device(edge, rt, src, ingress);
         if rt.clients.key(&device) != *key {
             return Err(Refusal::new(
                 StatusCode::FORBIDDEN,
@@ -1207,7 +1275,8 @@ impl Bypass {
             .into_iter()
             .filter(|a| a.device == text && a.expires_at > now)
             .collect();
-        let gov = governing(edge, rt, key, &addrs);
+        let gov_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some((src, ingress)));
+        let gov = governing(edge, rt, key, &gov_addrs);
         let device_name = rt.clients.log_name(&device);
         let mut plans: Vec<Plan> = Vec::new();
         let mut plan_entries: Vec<Option<usize>> = Vec::new();
@@ -1315,40 +1384,21 @@ impl Bypass {
                 })?),
                 _ => None,
             };
-            let gov = gov.as_ref().ok_or_else(|| {
-                Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "no profile admits this device",
-                    Some(i),
-                )
-            })?;
-            let mut profs: Vec<&ProfileRt> = gov.iter().map(|p| &**p).collect();
             let block_profile = block
                 .as_ref()
                 .map(|b| b.profile.to_string())
                 .or_else(|| existing.and_then(|x| x.profile.clone()));
-            let stored_prof;
-            if kind_ == AllowKind::Dns
-                && let Some(bp) = &block_profile
-            {
-                stored_prof = rt.profile(bp).cloned();
-                match &stored_prof {
-                    Some(p) => {
-                        if !profs.iter().any(|x| x.id == p.id) {
-                            profs.push(p);
-                        }
-                    }
-                    None => {
-                        return Err(Refusal::new(
-                            StatusCode::FORBIDDEN,
-                            "forbidden",
-                            "the block's profile no longer exists",
-                            Some(i),
-                        ));
-                    }
-                }
-            }
+            let profs = allow_profiles(
+                edge,
+                rt,
+                key,
+                &gov_addrs,
+                gov.as_deref(),
+                kind_,
+                block_profile.as_deref(),
+            )
+            .map_err(|why| Refusal::new(StatusCode::FORBIDDEN, "forbidden", why, Some(i)))?;
+            let profs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
             let lim = limits(&profs, kind_).ok_or_else(|| {
                 Refusal::new(
                     StatusCode::FORBIDDEN,
@@ -1571,7 +1621,7 @@ impl Bypass {
                 edge,
                 key,
                 &text,
-                src,
+                (src, ingress),
                 &mut plans,
                 &plan_entries,
                 &granted,
@@ -1648,7 +1698,7 @@ impl Bypass {
                 edge,
                 key,
                 &text,
-                src,
+                (src, ingress),
                 &mut plans,
                 &plan_entries,
                 &granted,
@@ -1844,7 +1894,7 @@ impl Bypass {
                     continue;
                 }
             };
-            let device = source_device(edge, &rt, src);
+            let device = source_device(edge, &rt, src, None);
             let key = rt.clients.key(&device);
             let name = rt.clients.log_name(&device);
             if g.device.as_ref().is_some_and(|d| name.as_ref() != Some(d)) {
@@ -1852,22 +1902,20 @@ impl Bypass {
                 continue;
             }
             let text = key.text();
-            let addrs = device_addrs(&edge.neighbours, &key, src);
-            let Some(gov) = governing(edge, &rt, &key, &addrs) else {
+            let addrs = policy_addrs(&edge.neighbours.snapshot(), &key, Some((src, None)));
+            let gov = governing(edge, &rt, &key, &addrs);
+            let Ok(profs) = allow_profiles(
+                edge,
+                &rt,
+                &key,
+                &addrs,
+                gov.as_deref(),
+                AllowKind::Dns,
+                g.profile.as_deref(),
+            ) else {
                 out.push(refuse("bypass_off"));
                 continue;
             };
-            let mut profs: Vec<Arc<ProfileRt>> = gov;
-            if let Some(bp) = &g.profile {
-                match rt.profile(bp) {
-                    Some(p) if profs.iter().any(|x| x.id == p.id) => {}
-                    Some(p) => profs.push(Arc::clone(p)),
-                    None => {
-                        out.push(refuse("bypass_off"));
-                        continue;
-                    }
-                }
-            }
             let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
             let Some(lim) = limits(&refs, AllowKind::Dns) else {
                 out.push(refuse("bypass_off"));
@@ -3800,7 +3848,9 @@ pub(crate) mod tests {
         entries: Vec<AllowEntry>,
         put: bool,
     ) -> Result<Vec<AllowView>, Refusal> {
-        bypass.change(edge, rt, key, src, entries, put, "extension").await
+        bypass
+            .change(edge, rt, key, (src, None), entries, put, "extension")
+            .await
     }
 
     fn test_bypass_cfg(bypass_enabled: bool, enforce_br0: bool) -> picket_api::edge_config::EdgeConfig {
@@ -7506,7 +7556,7 @@ pub(crate) mod tests {
                     &e,
                     &rt,
                     &k,
-                    src1,
+                    (src1, None),
                     vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
                     false,
                     "extension",
@@ -7580,7 +7630,7 @@ pub(crate) mod tests {
                     &e,
                     &rt,
                     &k,
-                    src1,
+                    (src1, None),
                     vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
                     false,
                     "extension",
@@ -7672,7 +7722,7 @@ pub(crate) mod tests {
                     &e,
                     &rt,
                     &k,
-                    src1,
+                    (src1, None),
                     vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
                     false,
                     "extension",
@@ -7770,8 +7820,16 @@ pub(crate) mod tests {
                 key.clone(),
             );
             let req = tokio::spawn(async move {
-                b.change(&e, &rt, &k, src1, vec![ip_entry(dst1, end_s)], false, "extension")
-                    .await
+                b.change(
+                    &e,
+                    &rt,
+                    &k,
+                    (src1, None),
+                    vec![ip_entry(dst1, end_s)],
+                    false,
+                    "extension",
+                )
+                .await
             });
             let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -7880,7 +7938,10 @@ pub(crate) mod tests {
             .collect();
 
         let (b, e, rt, k) = (Arc::clone(&bypass), Arc::clone(&edge), Arc::clone(&rt_on), key);
-        let req = tokio::spawn(async move { b.change(&e, &rt, &k, src1, entries, false, "extension").await });
+        let req = tokio::spawn(async move {
+            b.change(&e, &rt, &k, (src1, None), entries, false, "extension")
+                .await
+        });
         let mut recv = async || {
             tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -8007,7 +8068,10 @@ pub(crate) mod tests {
             Arc::clone(&rt_on),
             key.clone(),
         );
-        let req = tokio::spawn(async move { b.change(&e, &rt, &k, src1, entries, false, "extension").await });
+        let req = tokio::spawn(async move {
+            b.change(&e, &rt, &k, (src1, None), entries, false, "extension")
+                .await
+        });
 
         let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
             .await
@@ -8090,10 +8154,10 @@ pub(crate) mod tests {
                 Arc::clone(&rt_on),
                 key.clone(),
             );
-            let req =
-                tokio::spawn(
-                    async move { b.change(&e, &rt, &k, src1, vec![entry], false, "extension").await },
-                );
+            let req = tokio::spawn(async move {
+                b.change(&e, &rt, &k, (src1, None), vec![entry], false, "extension")
+                    .await
+            });
 
             let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -8145,10 +8209,10 @@ pub(crate) mod tests {
                 Arc::clone(&rt_on),
                 key.clone(),
             );
-            let req =
-                tokio::spawn(
-                    async move { b.change(&e, &rt, &k, src1, vec![entry], false, "extension").await },
-                );
+            let req = tokio::spawn(async move {
+                b.change(&e, &rt, &k, (src1, None), vec![entry], false, "extension")
+                    .await
+            });
 
             let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -8376,7 +8440,7 @@ pub(crate) mod tests {
                 &edge,
                 &rt_on,
                 &DeviceKey::Mac(mac_b),
-                src_b,
+                (src_b, None),
                 vec![],
                 true,
                 "extension",
@@ -8464,7 +8528,7 @@ pub(crate) mod tests {
                 &e,
                 &rt,
                 &DeviceKey::Mac(mac),
-                src,
+                (src, None),
                 vec![entry],
                 false,
                 "extension",
@@ -8682,8 +8746,10 @@ pub(crate) mod tests {
                 Arc::clone(&rt_on),
                 key.clone(),
             );
-            let req =
-                tokio::spawn(async move { b.change(&e, &rt, &k, src1, entries, false, "extension").await });
+            let req = tokio::spawn(async move {
+                b.change(&e, &rt, &k, (src1, None), entries, false, "extension")
+                    .await
+            });
 
             let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -8800,8 +8866,10 @@ pub(crate) mod tests {
             Arc::clone(&rt_on),
             key.clone(),
         );
-        let req =
-            tokio::spawn(async move { b.change(&e, &rt, &k, src1, vec![entry], false, "extension").await });
+        let req = tokio::spawn(async move {
+            b.change(&e, &rt, &k, (src1, None), vec![entry], false, "extension")
+                .await
+        });
 
         let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
             .await
@@ -8917,7 +8985,7 @@ pub(crate) mod tests {
                 key.clone(),
             );
             async move {
-                b.change(&e, &rt, &k, src1, vec![entry1], false, "extension")
+                b.change(&e, &rt, &k, (src1, None), vec![entry1], false, "extension")
                     .await
             }
         });
@@ -8992,7 +9060,7 @@ pub(crate) mod tests {
                 key.clone(),
             );
             async move {
-                b.change(&e, &rt, &k, src1, vec![entry2], false, "extension")
+                b.change(&e, &rt, &k, (src1, None), vec![entry2], false, "extension")
                     .await
             }
         });
