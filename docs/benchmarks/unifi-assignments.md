@@ -270,6 +270,12 @@ gateway grant. After the management endpoint stopped responding, the
 watchdog removed Picket’s gateway rules. Restoring the endpoint and
 restarting the helper left both families rolled back.
 
+A separate run at `d6e7f266` followed rollback with a helper restart,
+a switch to Off and a changed set of management endpoints. The next
+Enforce request still left both families rolled back. Monitor verified both
+families and cleared the saved rollback. A subsequent Enforce request
+succeeded.
+
 A separate test mapped a profile to the gateway tag on one of two edges.
 The trusted local owner received answers on that edge alone. The test then
 opened a DNS resolver socket under the same owner. All four immediate

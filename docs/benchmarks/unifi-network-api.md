@@ -19,6 +19,11 @@ successful read.
 | Network interception | The site NAT endpoint accepted a network-scoped rule per family and supported read, in-place port change, disable, re-enable and delete. | Test the resulting rules and listener. A successful API write alone cannot establish interception. |
 | Object Manager block | The generated policy referenced the object and source network. The effective rules used source sets and a drop before the zone default in each family. | Packet-flow checks for the block were IPv4 only. Verify IPv6 independently. |
 
+The wired reader has been tested with synthetic timeline records. The earlier
+controller check did not retain a response body. Confirm the event field names,
+units and pagination on the intended firmware before relying on port history.
+An unknown entry format or a failed or short response must leave a gap.
+
 ## Packet-flow observations
 
 A temporary responder received TCP and UDP queries for both the gateway and

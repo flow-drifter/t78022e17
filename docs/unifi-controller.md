@@ -95,6 +95,28 @@ temporary permissions. A restart during the download cannot restore the
 superseded assignment. Check connectivity to Core and the applied revision
 on the affected edge before creating a new temporary permission.
 
+## Movement and inventory refreshes
+
+An integrated edge can request another inventory read when it learns a
+device address or sees the device on another link. The hint to Core carries
+a random request ID without the address or device identity. A second hint
+follows after about ten seconds if a newer assignment read has not arrived.
+New IPv6 addresses on their own and unresolved adoption or network
+decisions are paced so that a burst does not cause a read per query.
+
+The designated edge reads the wired port timeline separately from the
+client event list. It spends at most 16 timeline requests per site per
+pass, splitting large windows until they fit or reach one minute. After
+Core acknowledges a partial batch, the next read resumes at the last
+processed boundary. Complete reads overlap by ten minutes to catch late
+events. A still-full minute is marked as a gap.
+
+Port events take precedence over contradictory wired snapshot locations
+for 15 minutes. This allowance is an estimate for delayed controller
+updates. Unsupported or forbidden timelines, unrecognised replies and
+partial results leave explicit gaps. A working inventory alone cannot
+prove that a device was on a particular port at query time.
+
 ## Optional refresh hints
 
 Periodic reconciliation works without a webhook. To request an earlier read,
