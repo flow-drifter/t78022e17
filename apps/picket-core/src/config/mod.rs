@@ -11,7 +11,6 @@ pub mod layers;
 pub mod live;
 pub mod model;
 pub mod net_live;
-pub mod networks;
 pub mod presets;
 pub mod profile_live;
 pub mod refs;

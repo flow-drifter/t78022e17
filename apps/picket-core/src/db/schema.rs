@@ -77,8 +77,7 @@ pub struct Schema {
 /// Version 25 stores a lookup provider's intent (`lookup_providers.intent_json`): its typed
 /// columns hold the effective definition, refreshed at each start (#12, decision record 0220).
 /// It also stores named trust stores (`trust_stores`), which upstreams, feed providers and lookup
-/// providers reference by id (`trust_store_id`) instead of holding PEM text (#11), and the
-/// admin's networks (`networks`), which profiles, edges and settings refer to.
+/// providers reference by id (`trust_store_id`) instead of holding PEM text (#11).
 /// Version 26: a trust store records whether Mozilla's roots are trusted beside its certificates
 /// (`trust_stores.mozilla_roots`, #73), and a DNSSEC row waits for a member of the audit's group
 /// rather than an edge (`dnssec_queue.waiting_upstream`, #72).
@@ -118,9 +117,11 @@ pub struct Schema {
 /// topology rows and alert contexts keep switch port labels, and the controller keeps the
 /// refresh core asks for while an edge reports an assignment conflict
 /// (`unifi_controller.refresh_id`).
+/// Version 40 retires Network Lists (#729): `networks` is gone, and a profile's
+/// `admitted_sources` hold address ranges, addresses and MACs rather than references.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 39,
+    version: 40,
     sql: CORE_SQL,
 };
 
@@ -644,11 +645,6 @@ CREATE TABLE trust_stores (
     name TEXT NOT NULL,
     pem TEXT NOT NULL,
     mozilla_roots INTEGER NOT NULL DEFAULT 1
-) STRICT;
-
-CREATE TABLE networks (
-    id TEXT PRIMARY KEY,
-    body_json TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE upstream_groups (
@@ -2576,7 +2572,6 @@ mod tests {
         "lookup_verdicts",
         "manual_files",
         "metric_outbox",
-        "networks",
         "policy_drops",
         "preset_pending",
         "profiles",

@@ -4355,11 +4355,10 @@ enum ProfileChoice<'a> {
     Indeterminate(&'static str),
 }
 
-/// Evaluates `profile.admitted_sources` exactly like the edge's `Clients::admission` (ranges, raw
-/// MACs, and named clients expanded to their `source_ips` and `macs`). Returns `Admit::UnknownMac`
-/// when `mac` is unavailable (`None`), no IP range admitted `ip`, and at least one MAC-based
-/// admission entry exists on `profile`.
-fn profile_admits(cfg: &PublishedConfig, profile: &Profile, ip: IpAddr, mac: Option<&str>) -> Admit {
+/// Evaluates `profile.admitted_sources` exactly like the edge's `Clients::admission` (ranges and
+/// MACs). Returns `Admit::UnknownMac` when `mac` is unavailable (`None`), no IP range admitted
+/// `ip`, and at least one MAC entry exists on `profile`.
+fn profile_admits(profile: &Profile, ip: IpAddr, mac: Option<&str>) -> Admit {
     let ip = ip.to_canonical();
     let mut has_mac_entry = false;
     for entry in &profile.admitted_sources {
@@ -4370,20 +4369,6 @@ fn profile_admits(cfg: &PublishedConfig, profile: &Profile, ip: IpAddr, mac: Opt
         } else if is_mac(&entry.to_ascii_lowercase()) {
             has_mac_entry = true;
             if mac.is_some_and(|m| m.eq_ignore_ascii_case(entry)) {
-                return Admit::Yes;
-            }
-        } else if let Some(c) = cfg.clients.iter().find(|c| c.name == *entry) {
-            if !c.macs.is_empty() {
-                has_mac_entry = true;
-            }
-            if mac.is_some_and(|m| c.macs.iter().any(|cm| cm.eq_ignore_ascii_case(m))) {
-                return Admit::Yes;
-            }
-            if c.source_ips
-                .iter()
-                .filter_map(|s| parse_range(s))
-                .any(|n| net_contains(n, ip))
-            {
                 return Admit::Yes;
             }
         }
@@ -4456,7 +4441,7 @@ fn choose_profile<'a>(cfg: &'a PublishedConfig, r: &Rec, client_ip: IpAddr) -> P
         let Some((k, p)) = cfg.profiles.get_key_value(pid) else {
             return TryProfile::Rejected;
         };
-        match profile_admits(cfg, p, client_ip, dev_mac) {
+        match profile_admits(p, client_ip, dev_mac) {
             Admit::Yes => TryProfile::Admitted(k.as_str(), p),
             Admit::No => TryProfile::Rejected,
             Admit::UnknownMac => TryProfile::UnknownMac,

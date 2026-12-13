@@ -776,16 +776,8 @@ async fn references_and_impact_preview() {
     let (st, out) = send(
         &c,
         Method::POST,
-        "/networks",
-        json!({"id": "home", "name": "Home", "entries": ["192.168.1.0/24"]}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{out}");
-    let (st, out) = send(
-        &c,
-        Method::POST,
         "/profiles",
-        json!({"id": "kids", "name": "Kids", "block": ["b"], "admitted_sources": [{"network": "home"}]}),
+        json!({"id": "kids", "name": "Kids", "block": ["b"], "admitted_sources": ["192.168.1.0/24"]}),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
@@ -797,16 +789,6 @@ async fn references_and_impact_preview() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
-    let (_, r) = get(&c, "/references?kind=network&id=home").await;
-    assert!(
-        r["used_by"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|u| u["kind"] == "profile" && u["field"] == "admitted_sources" && u["role"] == "admits"),
-        "{r}"
-    );
-
     let (st, r) = get(&c, "/references?kind=bundle&id=b").await;
     assert_eq!(st, StatusCode::OK, "{r}");
     assert_eq!(r["complete"], true);
@@ -848,7 +830,6 @@ async fn references_and_impact_preview() {
     targets.extend(m.proxies.keys().map(|i| (K::Proxy, i.clone())));
     targets.extend(m.sqs_queues.keys().map(|i| (K::SqsQueue, i.clone())));
     targets.extend(m.trust_stores.keys().map(|i| (K::TrustStore, i.clone())));
-    targets.extend(m.networks.keys().map(|i| (K::Network, i.clone())));
     targets.extend(m.upstreams.keys().map(|i| (K::Upstream, i.clone())));
     targets.extend(m.upstream_groups.keys().map(|i| (K::UpstreamGroup, i.clone())));
     targets.extend(m.forward_zones.keys().map(|i| (K::ForwardZone, i.clone())));
@@ -872,7 +853,6 @@ async fn references_and_impact_preview() {
             K::Proxy => cut.proxies.remove(&id).is_some(),
             K::SqsQueue => cut.sqs_queues.remove(&id).is_some(),
             K::TrustStore => cut.trust_stores.remove(&id).is_some(),
-            K::Network => cut.networks.remove(&id).is_some(),
             K::Upstream => cut.upstreams.remove(&id).is_some(),
             K::UpstreamGroup => cut.upstream_groups.remove(&id).is_some(),
             K::ForwardZone => cut.forward_zones.remove(&id).is_some(),

@@ -528,13 +528,6 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             m.trust_stores.insert(t.id.clone(), t);
         }
     }
-    if want(EntityKind::Network) {
-        let mut st = conn.prepare("SELECT body_json FROM networks")?;
-        for row in st.query_map([], |r| r.get::<_, String>(0))? {
-            let n: NetworkDef = serde_json::from_str(&row?)?;
-            m.networks.insert(n.id.clone(), n);
-        }
-    }
     if want(EntityKind::UpstreamGroup) {
         let mut st =
             conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json, proxy_id FROM upstream_groups")?;
@@ -931,16 +924,6 @@ pub fn write_trust_store(tx: &Transaction<'_>, t: &TrustStoreDef) -> Result<()> 
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, pem = excluded.pem,
              mozilla_roots = excluded.mozilla_roots",
         params![t.id, t.name, t.pem, i64::from(t.mozilla_roots)],
-    )?;
-    Ok(())
-}
-
-/// Stores one of the admin's networks (the built-in ones are never stored).
-pub fn write_network(tx: &Transaction<'_>, n: &NetworkDef) -> Result<()> {
-    tx.execute(
-        "INSERT INTO networks(id, body_json) VALUES (?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET body_json = excluded.body_json",
-        params![n.id, to_json(n)?],
     )?;
     Ok(())
 }
@@ -1524,9 +1507,6 @@ fn entity_values(m: &Model, kind: EntityKind) -> Vec<(String, Value)> {
         EntityKind::Proxy => vals(&m.proxies),
         EntityKind::SqsQueue => vals(&m.sqs_queues),
         EntityKind::TrustStore => vals(&m.trust_stores),
-        EntityKind::Network => super::networks::all(m)
-            .filter_map(|n| serde_json::to_value(n).ok().map(|v| (n.id.clone(), v)))
-            .collect(),
         EntityKind::UpstreamGroup => vals(&m.upstream_groups),
         EntityKind::ForwardZone => vals(&m.forward_zones),
         EntityKind::FeedProvider => vals(&m.feed_providers),

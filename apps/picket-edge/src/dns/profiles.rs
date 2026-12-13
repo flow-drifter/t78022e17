@@ -12,8 +12,8 @@
 //!   client listing the device's MAC, then the clients whose `source_ips` hold the source address,
 //!   most specific first; (3) `default_profile`. In 2 and 3 a profile that doesn't admit the
 //!   client is skipped; none left → REFUSED with EDE 18.
-//! - **`admitted_sources`:** address ranges admit the source address, MACs that device, client
-//!   names that client's devices (its MACs and its source ranges).
+//! - **`admitted_sources`:** address ranges admit the source address, MACs that device. Nothing
+//!   else: an entry never names a client or another list.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -113,6 +113,22 @@ pub struct Admission {
 }
 
 impl Admission {
+    /// Compiles `admitted_sources`; an entry that is neither a range nor a MAC is skipped and
+    /// counted in `skipped`.
+    pub fn of(sources: &[String], skipped: &mut usize) -> Self {
+        let mut a = Self::default();
+        for s in sources.iter().take(picket_api::edge_limits::PROFILE_SOURCES) {
+            if let Some(n) = parse_range(s) {
+                a.ranges.insert(n);
+            } else if let Some(m) = parse_mac(s) {
+                a.macs.insert(m);
+            } else {
+                *skipped += 1;
+            }
+        }
+        a
+    }
+
     pub fn admits(&self, dev: &Device) -> bool {
         self.ranges.contains(dev.ip) || dev.mac.is_some_and(|m| self.macs.contains(&m))
     }
@@ -246,8 +262,6 @@ pub struct Clients {
     /// Prefix → the first client listing it.
     v4: PrefixMap<Ipv4Net, u32>,
     v6: PrefixMap<Ipv6Net, u32>,
-    /// Per client name: its MACs and ranges (for `admitted_sources` naming a client).
-    members: HashMap<Arc<str>, (Vec<Mac>, Vec<IpNet>)>,
 }
 
 impl std::fmt::Debug for Clients {
@@ -269,13 +283,10 @@ impl Clients {
                 profile: c.profile.as_deref().map(Into::into),
                 tags: c.tags.iter().take(MAX_TAGS).map(|t| t.as_str().into()).collect(),
             });
-            let mut macs = vec![];
-            let mut nets = vec![];
             for m in c.macs.iter().take(MAX_SOURCES) {
                 match parse_mac(m) {
                     Some(mac) => {
                         out.by_mac.entry(mac).or_insert(idx);
-                        macs.push(mac);
                     }
                     None => *skipped += 1,
                 }
@@ -286,20 +297,15 @@ impl Clients {
                         if out.v4.get(&n).is_none() {
                             out.v4.insert(n, idx);
                         }
-                        nets.push(IpNet::V4(n));
                     }
                     Some(IpNet::V6(n)) => {
                         if out.v6.get(&n).is_none() {
                             out.v6.insert(n, idx);
                         }
-                        nets.push(IpNet::V6(n));
                     }
                     None => *skipped += 1,
                 }
             }
-            let e = out.members.entry(name).or_default();
-            e.0.extend(macs);
-            e.1.extend(nets);
         }
         out
     }
@@ -345,27 +351,6 @@ impl Clients {
             return Some(c.name.to_string());
         }
         d.mac.map(|m| format_mac(&m))
-    }
-
-    /// Compiles `admitted_sources`.
-    pub fn admission(&self, sources: &[String], skipped: &mut usize) -> Admission {
-        let mut a = Admission::default();
-        for s in sources.iter().take(picket_api::edge_limits::PROFILE_SOURCES) {
-            if let Some(n) = parse_range(s) {
-                a.ranges.insert(n);
-            } else if let Some(m) = parse_mac(s) {
-                a.macs.insert(m);
-            } else if let Some((macs, nets)) = self.members.get(s.as_str()) {
-                a.macs.extend(macs.iter().copied());
-                for n in nets {
-                    a.ranges.insert(*n);
-                }
-            } else {
-                // An unknown client name admits nobody (the client may have been removed).
-                *skipped += 1;
-            }
-        }
-        a
     }
 }
 
@@ -486,7 +471,7 @@ mod tests {
                 .iter()
                 .map(|(p, src)| {
                     let s: Vec<String> = src.iter().map(|x| x.to_string()).collect();
-                    (p.to_string(), clients.admission(&s, &mut skipped))
+                    (p.to_string(), Admission::of(&s, &mut skipped))
                 })
                 .collect();
             Fixture {
@@ -525,7 +510,7 @@ mod tests {
                 client("named-only", &["aa:bb:cc:dd:ee:09"], &[], None),
             ],
             &[
-                ("adults", &["office-pc", "aa:bb:cc:dd:ee:03"]),
+                ("adults", &["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:03"]),
                 ("kids", ALL),
                 ("tv", &["10.0.0.0/8"]),
                 ("strict", ALL),
@@ -565,7 +550,7 @@ mod tests {
             Choice::NamedRefused
         );
         assert_eq!(f.choose(Some("nope"), "192.168.1.11", None), Choice::NamedRefused);
-        // By client name: office-pc's MAC is admitted to adults.
+        // By MAC: office-pc's is admitted to adults.
         assert_eq!(
             f.choose(Some("adults"), "192.168.1.12", Some("aa:bb:cc:dd:ee:01")),
             p("adults")

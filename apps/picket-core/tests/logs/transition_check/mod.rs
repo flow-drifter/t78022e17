@@ -19,7 +19,7 @@
 
 use crate::common;
 
-use common::bundles::{build, get, manual_feed, network, put_entity, save, wait};
+use common::bundles::{build, get, manual_feed, put_entity, save, wait};
 use common::edge::hello;
 use common::logs::{Setup, short, ts};
 use jiff::Timestamp;

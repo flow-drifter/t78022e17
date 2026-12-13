@@ -472,10 +472,10 @@ impl DnsRuntime {
         let mut profiles = HashMap::new();
         for (id, p) in &cfg.profiles {
             let mut sk = 0usize;
-            let admission = clients.admission(&p.admitted_sources, &mut sk);
+            let admission = super::profiles::Admission::of(&p.admitted_sources, &mut sk);
             if sk > 0 {
                 warnings.push(format!(
-                    "profile {id}: {sk} admitted_sources entr(ies) name no range, MAC or client"
+                    "profile {id}: {sk} admitted_sources entr(ies) are neither a range nor a MAC"
                 ));
             }
             let mut zones = ZoneTrie::default();
