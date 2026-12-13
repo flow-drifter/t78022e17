@@ -1165,9 +1165,14 @@ async fn network_policies_are_listed_changed_and_followed() {
             "destination": "off"}]}]);
         json!({"type": "heartbeat", "data": hb})
     };
-    send(&mut ws2, report("0000000000000000", "192.168.1.1:53", "redirect")).await;
-    send(&mut ws2, report(&g, "192.168.1.9:53", "redirect")).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    stored_heartbeat(
+        &c,
+        &e2,
+        &mut ws2,
+        report("0000000000000000", "192.168.1.1:53", "redirect"),
+    )
+    .await;
+    stored_heartbeat(&c, &e2, &mut ws2, report(&g, "192.168.1.9:53", "redirect")).await;
     assert!(nat_requests(&e1).await.0[0]["target"].is_null());
     send(&mut ws2, report(&g, "192.168.1.1:5353", "redirect")).await;
     until("the proven target", || async {
@@ -1184,7 +1189,7 @@ async fn network_policies_are_listed_changed_and_followed() {
     hb["unifi_networks"] = json!([{"network": "lan", "generation": g, "redirect": "manage", "destination": "off",
         "families": [{"family": "ipv4", "dns": "unavailable",
         "dns_reason": "the firewall helper is unreachable", "destination": "off"}]}]);
-    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    stored_heartbeat(&c, &e2, &mut ws2, json!({"type": "heartbeat", "data": hb})).await;
     until("the helper's absence shown", || async {
         row(&policies(&c, &format!("?edge={id2}")).await, &id2, "lan")["status"]["families"][0]["dns"]
             == "unavailable"
@@ -1301,8 +1306,7 @@ async fn network_policies_are_listed_changed_and_followed() {
     hb["applied"] = json!({"controller_nat_rules": {"0123456789abcdef": {"marker": "0123456789abcdef", "key": key,
         "generation": g, "edge": id2, "site": "s1", "network": "lan", "family": "ipv4",
         "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa", "state": "owned", "at": now}}});
-    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    stored_heartbeat(&c, &e2, &mut ws2, json!({"type": "heartbeat", "data": hb})).await;
     assert!(nat_requests(&e1).await.1.is_empty());
 
     // Writes off: manage is refused, check still taken.
@@ -1506,7 +1510,7 @@ async fn a_new_controller_suspends_network_policies_until_confirmed() {
     hb["unifi_networks"] = json!([{"network": "lan", "generation": g2, "redirect": "manage",
         "destination": "off", "interface": "br0", "families": [{"family": "ipv4", "dns": "redirect",
         "target": "192.168.1.1:53", "destination": "off"}]}]);
-    send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
+    stored_heartbeat(&c, &e2, &mut ws2, json!({"type": "heartbeat", "data": hb})).await;
     // An unrelated save of the edge, then its settings saved directly with a policy changed.
     let mut def = c.state.config.model().await.unwrap().edges[&id2].clone();
     for d in [def.clone(), {
@@ -1524,7 +1528,7 @@ async fn a_new_controller_suspends_network_policies_until_confirmed() {
             .await
             .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    common::wait::settled(&c).await;
     assert!(unchanged().await, "{:?}", nat_requests(&e1).await);
     assert!(all_off(&e2.config(None).await.2));
     let rows = policies(&c, &format!("?edge={id2}")).await;
@@ -1560,6 +1564,26 @@ async fn a_new_controller_suspends_network_policies_until_confirmed() {
         nat_requests(&e1).await.0.len() == 2
     })
     .await;
+
+    // Restoring a previous edge settings document must not re-authorise a removed policy.
+    let original = c.state.config.model().await.unwrap().edges[&id2].clone();
+    let mut changed = original.clone();
+    changed.settings.unifi.networks.retain(|p| p.network != "lan");
+    for def in [changed, original] {
+        c.state
+            .config
+            .apply(
+                EntityKind::Edge,
+                Op::Update(id2.clone(), serde_json::to_value(&def).unwrap()),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let rows = policies(&c, &format!("?edge={id2}")).await;
+    assert!(suspended(&rows, "lan").is_some());
+    assert!(suspended(&rows, "iot").is_none());
 }
 
 /// A policy can always be turned off: of a network gone from the read (success, not 404), one
@@ -1624,6 +1648,7 @@ async fn a_policy_is_turned_off_whatever_became_of_its_network() {
     for n in ["lan", "iot", "vpn"] {
         let r = row(&rows, &id2, n);
         assert_eq!(r["editable"], true, "{r}");
+        assert_eq!(r["off_only"], true, "{r}");
         assert!(r["reason"].as_str().unwrap().contains("turned off"), "{r}");
     }
     // Nothing but off is taken for them.
@@ -1644,7 +1669,7 @@ async fn a_policy_is_turned_off_whatever_became_of_its_network() {
         "{v}"
     );
     for n in ["iot", "lan", "vpn"] {
-        let v = put_policy(&c, &id2, &g, json!({"network": n})).await;
+        let v = put_policy(&c, &id2, &g, json!({"network": n, "ipv6": "redirect"})).await;
         assert_eq!(
             (v["network"].as_str(), v["policy"]["redirect"].as_str()),
             (Some(n), Some("off")),

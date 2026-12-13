@@ -1900,11 +1900,7 @@ fn check_policy(
             format!("no complete controller read of site {site:?} yet"),
         );
     };
-    let off = b.policy
-        == picket_api::unifi_nat::NetworkPolicy {
-            network: b.policy.network.clone(),
-            ..Default::default()
-        };
+    let off = super::nat::is_off(&b.policy);
     let Some(n) = snap.inventory.networks.iter().find(|n| n.id == b.policy.network) else {
         if off {
             return Ok(());
@@ -1964,11 +1960,7 @@ fn edge_body(
         b.extend(m);
     }
     let mut list = def.settings.unifi.networks.clone();
-    let off = *policy
-        == picket_api::unifi_nat::NetworkPolicy {
-            network: policy.network.clone(),
-            ..Default::default()
-        };
+    let off = super::nat::is_off(policy);
     match list.iter().position(|p| p.network == policy.network) {
         Some(i) if off => {
             list.remove(i);
@@ -2067,6 +2059,7 @@ async fn put_network_policy(
         nat: Vec::new(),
         generation: Some(b.generation.clone()),
         editable: false,
+        off_only: false,
         can_manage: false,
         reason: Some("the network isn't in the site's latest read".into()),
     })))

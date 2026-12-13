@@ -755,6 +755,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
 /// can't be read is kept as it is, with the last settings. `created_at` is set by the save that
 /// creates the edge.
 pub fn write_edge(tx: &Transaction<'_>, e: &EdgeDef) -> Result<()> {
+    crate::unifi::nat::retain_approvals(tx, e)?;
     tx.execute(
         "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at, intent_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, key_sha256 = excluded.key_sha256,

@@ -1,7 +1,8 @@
 # DNS redirection and destination access per UniFi network
 
 An integrated edge (one with a UniFi site) sets three things for each UniFi network, by the
-network's controller id. Each is off until set.
+network's controller id. Redirection and destination access start off. When redirection is enabled,
+IPv6 DNS defaults to rejection.
 
 | Setting | Values | Effect |
 | --- | --- | --- |
@@ -11,7 +12,25 @@ network's controller id. Each is off until set.
 
 A non-empty list replaces `firewall.interfaces` and `unifi.redirect` on that edge. Core refuses
 both at once. All integrated edges together redirect at most 256 network families (one NAT
-intent each, in the designated edge's manifest); core refuses a config over that.
+intent each in the designated edge's manifest). Core rejects larger configurations.
+
+## Before enabling a network
+
+Select the edge in **Networks**. Check the network and site, choose a DNS
+profile, then configure interception and destination access separately.
+Use Check for existing redirects. Manage requires write access. Check both
+families on the reporting edge before relying on the change. Monitor and
+Off leave UniFi blocks in effect. Moving from Enforce to either mode can
+therefore interrupt traffic.
+
+The save confirms this policy for the edge, site and controller generation.
+[Replacing the controller or its credentials](unifi-controller.md#replacing-the-controller)
+suspends it. A direct edge settings change cannot confirm a policy. Removing a
+policy and restoring the same settings does not restore its approval. During
+suspension Picket withholds the policy and retains the record of existing
+redirects. Inspect those redirects before disconnecting an edge. After a
+complete read, review and confirm each policy in Networks, including policies
+whose settings did not change.
 
 ## API
 
@@ -21,12 +40,17 @@ intent each, in the designated edge's manifest); core refuses a config over that
   edge, site or network gone. A row carries `edge`, `site`, `network`, `name`, `policy`,
   `status` (what the edge last reported under the controller generation in force, or null),
   `status_at`, `nat` (the designated edge's result per family, and a `cleanup_pending` result
-  per rule still to clean up), `generation`, `editable`, `can_manage` and `reason`.
+  per rule still to clean up), `generation`, `editable`, `can_manage`, `off_only`, `suspended` and
+  `reason`. A suspended row gives the reason for suspension. Status is shown only
+  for a report under the applicable policy and controller generation.
 - `PUT /api/ui/v1/unifi/network-policies` takes `{edge, site, generation, policy}` from a row.
   Core checks the site and generation are still those, the network is in the site's latest read,
   enabled, not routed, and for `manage` that writes are on, the key may write and the read found
   a NAT endpoint. It then saves the edge with that one policy changed, through the edge's usual
-  config checks. A policy with every field off is removed. It answers with the row.
+  config checks. Setting both redirection and destination access to Off removes
+  the policy regardless of the IPv6 choice. A missing, disabled or routed network
+  can still have its saved policy removed. An `off_only` row permits only removal.
+  The response includes the resulting row.
 - `DELETE /api/ui/v1/unifi/network-policies/cleanup/{marker}` dismisses a rule Picket can't
   prove gone (see Lifecycle), once a person removed it in UniFi.
 
@@ -87,12 +111,14 @@ same id.
 
 ## Lifecycle
 
-- **Listener change.** The new listener is a target only once the edge proves it answers: the
-  internal test query over UDP and a TCP connection, at the network's gateway address and the
-  listener's port. The old listener keeps serving its port until the helper proves the redirect
-  reaches the new one. The held ports and the listeners kept on them are in `state.json`, so a
-  restart binds the old listener again. While the helper can't be asked, nothing is proven and
-  the old port stays held.
+- **Listener change**. IPv4 and IPv6 can use different listeners. The edge
+  probes each target at its network gateway address and port with a UDP DNS
+  query and a TCP connection. It keeps the old listeners until a fresh
+  interface read, successful probes and helper checks prove that every
+  redirected family on every network reaches its current listener. Proof
+  for one family cannot release a port still used by the other. Held ports
+  and listeners are saved in `state.json` and bound again on restart.
+  The edge repeats verification after restart.
 - **Outage.** Core keeps the last target of an edge that stops reporting, so the redirect stays
   and DNS on that network fails closed. A helper that is unavailable makes coverage
   `unavailable`, never a proof.

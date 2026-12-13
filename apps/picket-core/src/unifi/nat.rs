@@ -130,10 +130,15 @@ pub struct Approval {
 pub type Approvals = BTreeMap<(String, String), Approval>;
 
 pub fn load_approvals(c: &Connection) -> rusqlite::Result<Approvals> {
+    approvals(c, None)
+}
+
+fn approvals(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Approvals> {
     let mut st = c.prepare(
-        "SELECT edge_id, network_id, site_id, generation, redirect, ipv6, destination FROM unifi_network_approvals",
+        "SELECT edge_id, network_id, site_id, generation, redirect, ipv6, destination FROM unifi_network_approvals
+        WHERE ?1 IS NULL OR edge_id = ?1",
     )?;
-    let rows = st.query_map([], |r| {
+    let rows = st.query_map([edge], |r| {
         let network: String = r.get(1)?;
         Ok((
             (r.get::<_, String>(0)?, network.clone()),
@@ -150,6 +155,23 @@ pub fn load_approvals(c: &Connection) -> rusqlite::Result<Approvals> {
         ))
     })?;
     rows.collect()
+}
+
+/// A general settings save may withdraw or change a policy. Forget the approval in
+/// the same transaction so restoring the old settings cannot silently reactivate it.
+pub fn retain_approvals(tx: &Transaction<'_>, def: &EdgeDef) -> rusqlite::Result<()> {
+    for ((edge, network), approval) in approvals(tx, Some(&def.id))? {
+        if super::edge_site(def) == Some(approval.site.as_str())
+            && def.settings.unifi.networks.contains(&approval.policy)
+        {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM unifi_network_approvals WHERE edge_id = ?1 AND network_id = ?2",
+            params![edge, network],
+        )?;
+    }
+    Ok(())
 }
 
 /// An operator confirmed `policy` on `edge` for `site` under `generation`; a policy with every
@@ -189,10 +211,8 @@ pub fn approve(
 
 /// Whether `p` asks nothing (every field off).
 pub fn is_off(p: &NetworkPolicy) -> bool {
-    *p == NetworkPolicy {
-        network: p.network.clone(),
-        ..Default::default()
-    }
+    // The IPv6 choice is inactive when there is no DNS redirect.
+    p.redirect == RedirectMode::Off && p.destination == picket_api::edge_config::FwMode::Off
 }
 
 /// Why `def`'s policy `p` doesn't apply now, if it doesn't: it applies only as an operator
@@ -675,6 +695,8 @@ pub struct PolicyRow {
     pub generation: Option<String>,
     /// Whether `PUT unifi/network-policies` takes a change of it.
     pub editable: bool,
+    /// The saved policy can only be removed because the network is missing, disabled or routed.
+    pub off_only: bool,
     /// Whether `redirect: manage` is possible: writes on, a key that may write and a NAT rule
     /// endpoint the latest read found.
     pub can_manage: bool,
@@ -850,6 +872,7 @@ fn outstanding(r: &RuleRow, keys: &BTreeSet<String>, primary: &BTreeMap<String, 
 
 /// Whether the edge, site and network can take a policy, and the reason when not.
 struct Fit {
+    off_only: bool,
     editable: bool,
     can_manage: bool,
     reason: Option<String>,
@@ -864,6 +887,7 @@ fn fit(
 ) -> Fit {
     let no = |r: &str| Fit {
         editable: false,
+        off_only: false,
         can_manage: false,
         reason: Some(r.to_owned()),
     };
@@ -876,6 +900,7 @@ fn fit(
     let Some(n) = network else {
         return Fit {
             editable: true,
+            off_only: true,
             can_manage: false,
             reason: Some(
                 "the network isn't in the site's latest read: its policy can only be turned off".into(),
@@ -884,6 +909,7 @@ fn fit(
     };
     let off_only = |r: &str| Fit {
         editable: has_policy,
+        off_only: has_policy,
         can_manage: false,
         reason: Some(if has_policy {
             format!("{r}: its policy can only be turned off")
@@ -909,6 +935,7 @@ fn fit(
     };
     Fit {
         editable: true,
+        off_only: false,
         can_manage: why_not.is_none(),
         reason: why_not.map(str::to_owned),
     }
@@ -1034,6 +1061,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                 nat,
                 generation: generation.clone(),
                 editable: f.editable,
+                off_only: f.off_only,
                 can_manage: f.can_manage,
                 reason: f.reason,
             });
@@ -1074,6 +1102,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
             nat,
             generation: generation.clone(),
             editable: false,
+            off_only: false,
             can_manage: false,
             reason: Some(
                 "outstanding cleanup: no integrated edge serves this network now; the designated edge removes the rules it can prove Picket's, and the rest need removing in UniFi and dismissing".into(),
