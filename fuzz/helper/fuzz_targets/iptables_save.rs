@@ -30,6 +30,21 @@ fuzz_target!(|data: &[u8]| {
     ];
     let dns6 = vec!["br0".to_string()];
     for platform in [Platform::Unifi, Platform::Debian] {
+        // The networks' subnets, and every source set the blocks name read as covering
+        // br0's: network-specific placement is walked as well as the chain catch-all.
+        let mut scopes = layout::Scopes::default();
+        scopes.subnets.insert(
+            "br0".into(),
+            vec!["192.168.1.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()],
+        );
+        scopes
+            .subnets
+            .insert("br10".into(), vec!["10.0.10.0/24".parse().unwrap()]);
+        for i in ["br0", "br10"] {
+            for n in layout::source_sets(&t, platform, i) {
+                scopes.sets.insert(n, Ok(vec!["192.168.0.0/16".parse().unwrap()]));
+            }
+        }
         for (family, d) in [(Family::V4, &[][..]), (Family::V6, &dns6[..])] {
             for disabled in [false, true] {
                 let p = plan(
@@ -40,17 +55,26 @@ fuzz_target!(|data: &[u8]| {
                         interfaces: &ifs,
                         dns6: d,
                         disabled,
+                        scopes: &scopes,
                     },
                 );
                 if let Some(r) = &p.restore {
-                    // The restore text only ever names Picket's chains as declared chains.
-                    for l in r.lines().filter(|l| l.starts_with(':')) {
-                        assert!(l.starts_with(":PICKET-"), "{l}");
+                    // The restore text only ever declares, flushes or deletes Picket's own chains.
+                    for l in r.lines() {
+                        if let Some(c) = l
+                            .strip_prefix(':')
+                            .or_else(|| l.strip_prefix("-F "))
+                            .or_else(|| l.strip_prefix("-X "))
+                        {
+                            let name = c.split(' ').next().unwrap_or_default();
+                            assert!(layout::OUR_CHAINS.contains(&name), "{l}");
+                        }
                     }
                 }
             }
         }
         let _ = layout::place(&t, platform, "br0");
+        let _ = layout::place_network(&t, platform, "br0", &scopes);
     }
     let addrs = vec![
         IfAddr {
