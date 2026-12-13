@@ -678,14 +678,9 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                     let trial = t.clone();
                     let client = client.clone();
                     let result = tuning.update_result.clone();
-                    let mut admin_bound = admin_bound.clone();
+                    let admin_bound = admin_bound.clone();
                     async move {
-                        if trial.bound_listeners == 0 {
-                            // The supervisor retries failed binds until the updater's deadline.
-                            admin_bound.wait_for(|bound| *bound).await?;
-                            crate::dns::listeners::publish_readiness(&edge, 0).await?;
-                        }
-                        crate::dns::spawn(&edge, client.clone(), trial.bound_listeners);
+                        start_trial_dns(&edge, client.clone(), trial.bound_listeners, admin_bound).await?;
                         trial.wait(&edge).await?;
                         edge.core.store(client.clone());
                         spawn_followers(&edge, result, tuning.import_every);
@@ -707,6 +702,22 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         shipper: shipper_handle,
         socket,
     })
+}
+
+/// With no working source listeners, the admin socket must prove readiness
+/// before a newly available DNS listener can signal it instead.
+async fn start_trial_dns(
+    edge: &Arc<Edge>,
+    client: Option<Arc<CoreClient>>,
+    required_listeners: u64,
+    mut admin_bound: watch::Receiver<bool>,
+) -> Result<()> {
+    if required_listeners == 0 {
+        admin_bound.wait_for(|bound| *bound).await?;
+        crate::dns::listeners::publish_readiness(edge, 0).await?;
+    }
+    crate::dns::spawn(edge, client, required_listeners);
+    Ok(())
 }
 
 /// Start the tasks that may replace or reclaim the previous policy.
