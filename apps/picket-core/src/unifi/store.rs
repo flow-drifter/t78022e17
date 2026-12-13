@@ -267,14 +267,28 @@ pub fn secret_in_use(tx: &Transaction<'_>, name: &str) -> rusqlite::Result<bool>
     )
 }
 
-/// Keeps `issued` as `edge`'s current assignment: its body (once), and the edge's state.
+/// Keeps `issued` as `edge`'s current assignment: its body (once), and the edge's state. One
+/// built under a controller generation no longer in force is refused (`Conflict`), in the
+/// transaction that would keep it, so an edge is never leased a replaced controller's revision.
 pub fn keep_issued(c: &mut Connection, edge: &str, issued: &Issued, now: &str) -> CoreResult<()> {
     let tx = c.transaction()?;
+    if generation(&tx)?.as_deref() != Some(issued.assignment.generation.as_str()) {
+        return Err(CoreError::Conflict(
+            "the UniFi controller changed while the assignment was built; it is built again".into(),
+        ));
+    }
     let body = String::from_utf8_lossy(&issued.bytes).into_owned();
     tx.execute(
-        "INSERT INTO unifi_assignments(edge_id, assignment_id, site_id, created_at, body_json)
-         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
-        params![edge, issued.lease.id, issued.assignment.site, now, body],
+        "INSERT INTO unifi_assignments(edge_id, assignment_id, generation, site_id, created_at, body_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+        params![
+            edge,
+            issued.lease.id,
+            issued.assignment.generation,
+            issued.assignment.site,
+            now,
+            body
+        ],
     )?;
     let observed = crate::util::ts(&issued.observed_at);
     tx.execute(

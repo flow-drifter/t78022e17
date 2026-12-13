@@ -8,6 +8,7 @@ const H: i64 = 3_600_000;
 /// The window's start: everything below is at `T0 + n * H`.
 const T0: i64 = 1_780_000_000_000;
 const SITE: &str = "s1";
+const GEN: &str = "g1";
 const EDGE: &str = "e1";
 const ASSIGNMENT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -29,8 +30,9 @@ fn db() -> Connection {
     let mut c = Connection::open_in_memory().unwrap();
     crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
     c.execute(
-        "INSERT INTO unifi_assignments(edge_id, assignment_id, site_id, created_at, body_json) VALUES (?1, ?2, ?3, ?4, '{}')",
-        params![EDGE, ASSIGNMENT, SITE, ts(T0 - 100 * H)],
+        "INSERT INTO unifi_assignments(edge_id, assignment_id, generation, site_id, created_at, body_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, '{}')",
+        params![EDGE, ASSIGNMENT, GEN, SITE, ts(T0 - 100 * H)],
     )
     .unwrap();
     c
@@ -112,6 +114,7 @@ fn device(key: &str, at: i64, mac: &str, name: &str, u: Uplink) -> TopologyEvent
 fn history(id: &str, from: i64, to: i64, events: Vec<TopologyEvent>) -> Topology {
     Topology {
         batch_id: id.into(),
+        generation: GEN.into(),
         site: SITE.into(),
         history_from_ms: Some(from),
         history_to_ms: Some(to),
@@ -123,6 +126,7 @@ fn history(id: &str, from: i64, to: i64, events: Vec<TopologyEvent>) -> Topology
 fn snapshot(id: &str, at: i64, events: Vec<TopologyEvent>) -> Topology {
     Topology {
         batch_id: id.into(),
+        generation: GEN.into(),
         site: SITE.into(),
         snapshot_read: Some(format!("r{id}")),
         snapshot_ms: Some(at),
@@ -376,13 +380,104 @@ fn missing_evidence_and_gaps_are_explicit() {
     let never = at(&c, &rec(T0 + 15 * H, Some(PHONE), "192.168.1.11"));
     assert_eq!(never.location, Location::Unknown);
 
-    // An edge that served no site then: identity only.
-    let mut standalone = rec(T0 + 15 * H, Some(PHONE), "192.168.1.11");
-    standalone.edge = "e2".into();
-    standalone.assignment = None;
-    let s = at(&c, &standalone);
-    assert_eq!((s.site.as_deref(), s.gap.as_deref()), (None, Some("no_site")));
+    // A record naming no assignment: identity only, never a site guessed from an assignment
+    // issued to its edge before its time.
+    let mut none = rec(T0 + 15 * H, Some(PHONE), "192.168.1.11");
+    none.assignment = None;
+    let s = at(&c, &none);
+    assert_eq!(
+        (s.site.as_deref(), s.gap.as_deref()),
+        (None, Some("no_assignment"))
+    );
     assert_eq!(s.location, Location::Unknown);
+    // One naming an assignment core no longer keeps, or another edge's: an explicit gap too.
+    let mut gone = rec(T0 + 15 * H, Some(LAPTOP), "192.168.1.10");
+    gone.assignment = Some("b".repeat(64));
+    let g = at(&c, &gone);
+    assert_eq!(
+        (g.site.as_deref(), g.gap.as_deref()),
+        (None, Some("assignment_unknown"))
+    );
+    let mut elsewhere = rec(T0 + 15 * H, Some(LAPTOP), "192.168.1.10");
+    elsewhere.edge = "e2".into();
+    assert_eq!(at(&c, &elsewhere).gap.as_deref(), Some("assignment_unknown"));
+}
+
+/// A replaced controller (new generation) reusing the site id and the same MACs: each record
+/// joins only the history of the controller its assignment was built under, and an alert's
+/// late enrichment stays in its own generation.
+#[test]
+fn a_new_generation_never_joins_another_generations_history() {
+    let c = db();
+    const NEW: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    c.execute(
+        "INSERT INTO unifi_assignments(edge_id, assignment_id, generation, site_id, created_at, body_json)
+         VALUES (?1, ?2, 'g2', ?3, ?4, '{}')",
+        params![EDGE, NEW, SITE, ts(T0 + 10 * H)],
+    )
+    .unwrap();
+    // The old controller saw the laptop on port 3, the new one on port 8, same site id.
+    store(
+        &c,
+        &history(
+            "b1",
+            T0,
+            T0 + 20 * H,
+            vec![connected("h:1", T0 + H, LAPTOP, port(SW1, 3))],
+        ),
+    );
+    let mut second = history(
+        "b2",
+        T0 + 10 * H,
+        T0 + 20 * H,
+        vec![
+            // The same controller event id: kept, as it is another controller's.
+            connected("h:1", T0 + 11 * H, LAPTOP, port(SW1, 8)),
+        ],
+    );
+    second.generation = "g2".into();
+    assert_eq!(store(&c, &second).stored, 1);
+
+    let old = at(&c, &rec(T0 + 12 * H, Some(LAPTOP), "192.168.1.10"));
+    assert_eq!(old.port, Some(3), "the old assignment's controller");
+    assert_eq!(old.generation.as_deref(), Some(GEN));
+    let mut r = rec(T0 + 12 * H, Some(LAPTOP), "192.168.1.10");
+    r.assignment = Some(NEW.into());
+    let new = at(&c, &r);
+    assert_eq!(new.port, Some(8), "the new controller's");
+    // Before the new controller's history starts, its own topology knows nothing: the old
+    // controller's rows never fill it.
+    let mut early = rec(T0 + 5 * H, Some(LAPTOP), "192.168.1.10");
+    early.assignment = Some(NEW.into());
+    let e = at(&c, &early);
+    assert_eq!((e.location, e.port), (Location::Unknown, None));
+
+    // An alert of the new generation is enriched only by its own generation's batches.
+    let a = alert(&c, "k1");
+    let mut late = rec(T0 + 30 * H, Some(PHONE), "192.168.1.11");
+    late.assignment = Some(NEW.into());
+    capture_in(&c, a, &late, &ts(T0 + 30 * H)).unwrap();
+    store(
+        &c,
+        &history(
+            "b3",
+            T0 + 20 * H,
+            T0 + 31 * H,
+            vec![connected("h:9", T0 + 29 * H, PHONE, ap(AP1))],
+        ),
+    );
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 31 * H).unwrap(), 0);
+    assert_eq!(load(&c, a).unwrap().unwrap().location, Location::Unknown);
+    let mut mine = history(
+        "b4",
+        T0 + 20 * H,
+        T0 + 31 * H,
+        vec![connected("h:9", T0 + 29 * H, PHONE, ap(AP2))],
+    );
+    mine.generation = "g2".into();
+    store(&c, &mine);
+    assert_eq!(enrich_in(&c, "g2", SITE, T0 + 31 * H).unwrap(), 1);
+    assert_eq!(load(&c, a).unwrap().unwrap().ap_mac.as_deref(), Some(AP2));
 }
 
 /// Resumed, overlapping and repeated batches store each change once.
@@ -511,7 +606,7 @@ fn alert_context_is_enriched_late_and_survives_purge() {
             vec![connected("h:1", T0 + H, LAPTOP, port(SW1, 3))],
         ),
     );
-    assert_eq!(enrich_in(&c, SITE, T0 + 5 * H).unwrap(), 1);
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 5 * H).unwrap(), 1);
     let filled = load(&c, a).unwrap().unwrap();
     assert_eq!((filled.location, filled.port), (Location::Observed, Some(3)));
     assert_eq!(filled.confidence, Confidence::Observed);
@@ -534,7 +629,7 @@ fn alert_context_is_enriched_late_and_survives_purge() {
             vec![connected("h:2", T0 + 9 * H, PHONE, ap(AP1))],
         ),
     );
-    assert_eq!(enrich_in(&c, SITE, T0 + 10 * H + ENRICH_MS + 1).unwrap(), 0);
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 10 * H + ENRICH_MS + 1).unwrap(), 0);
     assert_eq!(load(&c, b).unwrap().unwrap().location, Location::Unknown);
 
     // History purged: the alerts keep what they saw.

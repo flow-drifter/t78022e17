@@ -1120,7 +1120,7 @@ async fn topology_follows_each_complete_read_and_resumes() {
         wait_until(T, || core.with(|st| st.topology_fail == 0)).await,
         "the first batch was refused"
     );
-    assert!(edge.state.get().unifi_topology_cursor.is_empty());
+    assert!(edge.state.get().unifi_topology_cursor.is_none());
     assert!(
         core.with(|st| st
             .inventories
@@ -1158,8 +1158,11 @@ async fn topology_follows_each_complete_read_and_resumes() {
     );
     let to = first.history_to_ms.unwrap();
     assert!(
-        wait_until(T, || edge.state.get().unifi_topology_cursor.get("s1")
-            == Some(&to))
+        wait_until(T, || picket_edge::state::TopologyCursor::get(
+            edge.state.get().unifi_topology_cursor.as_ref(),
+            &first.generation,
+            "s1"
+        ) == Some(to))
         .await,
         "the acknowledged end is kept"
     );

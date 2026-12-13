@@ -111,9 +111,13 @@ pub struct Schema {
 /// addresses in `unifi_topology_ips`), the times they cover (`unifi_topology_spans`) and those
 /// they can't (`unifi_topology_gaps`), and each alert's device context at its event time
 /// (`alert_device_context`, `alert_device_neighbours`, `alert_device_parents`).
+/// Version 39: UniFi evidence is kept per controller generation (#729): issued assignments
+/// (`unifi_assignments.generation`), topology rows, spans and gaps, and alert device contexts
+/// name the generation they came from, so a new controller reusing site and object ids never
+/// joins another's.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 38,
+    version: 39,
     sql: CORE_SQL,
 };
 
@@ -2226,10 +2230,12 @@ CREATE INDEX unifi_bindings_profile ON unifi_bindings(profile_id);
 
 -- The assignments core issued (`assignments/<fp>/<id>.json`), as served: assignment_id is the
 -- BLAKE3 of body_json. Kept while an edge may still fetch or report one (query-log retention
--- after last use), for replay.
+-- after last use), for replay. generation: the controller's it was built under (the body names
+-- it too, so ids never repeat across controllers); a record joins topology only of that one.
 CREATE TABLE unifi_assignments (
     edge_id TEXT NOT NULL,
     assignment_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
     site_id TEXT NOT NULL,
     created_at TEXT NOT NULL,
     last_used_at TEXT,
@@ -2278,9 +2284,11 @@ CREATE INDEX unifi_writes_requested ON unifi_writes(requested_at);
 -- Where each client and UniFi device of a site was attached, and from when (#729): one row per
 -- change, from the designated edge's snapshots and the controller's history. at: at_ms as a
 -- timestamp, for retention, which keeps each MAC's last row before the query-log window (its
--- state at the window's start). event_key: the edge's key, unique per site.
+-- state at the window's start). event_key: the edge's key, unique per site. generation: the
+-- controller's the batch was read under; every join and retention pass stays within one.
 CREATE TABLE unifi_topology (
     id INTEGER PRIMARY KEY,
+    generation TEXT NOT NULL,
     site_id TEXT NOT NULL,
     event_key TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
@@ -2299,9 +2307,9 @@ CREATE TABLE unifi_topology (
     clock_ahead INTEGER NOT NULL,
     received_at TEXT NOT NULL
 ) STRICT;
-CREATE UNIQUE INDEX unifi_topology_key ON unifi_topology(site_id, event_key);
-CREATE INDEX unifi_topology_mac ON unifi_topology(site_id, mac, at_ms);
-CREATE INDEX unifi_topology_port ON unifi_topology(site_id, switch_mac, port, at_ms) WHERE switch_mac IS NOT NULL;
+CREATE UNIQUE INDEX unifi_topology_key ON unifi_topology(generation, site_id, event_key);
+CREATE INDEX unifi_topology_mac ON unifi_topology(generation, site_id, mac, at_ms);
+CREATE INDEX unifi_topology_port ON unifi_topology(generation, site_id, switch_mac, port, at_ms) WHERE switch_mac IS NOT NULL;
 CREATE INDEX unifi_topology_at ON unifi_topology(at);
 
 -- The addresses a snapshot row saw the MAC use (deleted with their row).
@@ -2316,24 +2324,26 @@ CREATE INDEX unifi_topology_ips_ip ON unifi_topology_ips(ip);
 -- at most unifi::SNAPSHOT_GAP_MS apart. to_at: to_ms as a timestamp, for retention.
 CREATE TABLE unifi_topology_spans (
     id INTEGER PRIMARY KEY,
+    generation TEXT NOT NULL,
     site_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     from_ms INTEGER NOT NULL,
     to_ms INTEGER NOT NULL,
     to_at TEXT NOT NULL
 ) STRICT;
-CREATE INDEX unifi_topology_spans_site ON unifi_topology_spans(site_id, kind, to_ms);
+CREATE INDEX unifi_topology_spans_site ON unifi_topology_spans(generation, site_id, kind, to_ms);
 
 -- Times the designated edge reported it couldn't read (truncated, unsupported, backfill_bound).
 CREATE TABLE unifi_topology_gaps (
     id INTEGER PRIMARY KEY,
+    generation TEXT NOT NULL,
     site_id TEXT NOT NULL,
     from_ms INTEGER NOT NULL,
     to_ms INTEGER NOT NULL,
     to_at TEXT NOT NULL,
     reason TEXT NOT NULL
 ) STRICT;
-CREATE INDEX unifi_topology_gaps_site ON unifi_topology_gaps(site_id, to_ms);
+CREATE INDEX unifi_topology_gaps_site ON unifi_topology_gaps(generation, site_id, to_ms);
 
 -- The device context of the record that raised an alert, worked out at the record's time and
 -- kept with the alert, so it outlives the topology history. identity: how the MAC is known
@@ -2344,6 +2354,8 @@ CREATE INDEX unifi_topology_gaps_site ON unifi_topology_gaps(site_id, to_ms);
 CREATE TABLE alert_device_context (
     alert_id INTEGER PRIMARY KEY,
     edge_id TEXT NOT NULL,
+    -- The controller generation of the assignment the record names; null with site_id.
+    generation TEXT,
     site_id TEXT,
     at TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
@@ -2372,7 +2384,7 @@ CREATE TABLE alert_device_context (
     enrich_until_ms INTEGER,
     resolved_at TEXT NOT NULL
 ) STRICT;
-CREATE INDEX alert_device_context_enrich ON alert_device_context(site_id, enrich_until_ms) WHERE enrich_until_ms IS NOT NULL;
+CREATE INDEX alert_device_context_enrich ON alert_device_context(generation, site_id, enrich_until_ms) WHERE enrich_until_ms IS NOT NULL;
 
 -- The devices that shared the alert device's port at its time, at most unifi::MAX_NEIGHBOURS.
 CREATE TABLE alert_device_neighbours (

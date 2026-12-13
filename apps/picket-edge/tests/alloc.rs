@@ -622,6 +622,7 @@ fn integrated_choice_allocates_nothing_after_decoding() {
     let data = dir.path().join("dev/edge");
     let a = Assignment {
         site: "s1".into(),
+        generation: "g1".into(),
         adoption_known: true,
         networks: vec![NetworkAssignment {
             id: "lan".into(),
