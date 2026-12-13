@@ -5,6 +5,7 @@ use super::*;
 use crate::bundlekit::{build_bundle, parse_rules, publish};
 use crate::dnsh::{Act, Ans, FakeUpstream, Q, a, plain_upstream, udp_q};
 use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules};
+use picket_edge::bundles::record::Record;
 use picket_edge::hooks::{Activation, ActivationTarget, Activator};
 use picket_edge_update::{
     release::{HANDOFF, Handoff},
@@ -230,6 +231,216 @@ async fn release_changes_while_policy_is_held_keep_dns_filtering() {
     answers(&r).await;
     assert!(up.seen().iter().all(|q| !q.msg.qname.starts_with("blocked.")));
     r.shutdown().await;
+}
+
+async fn wait_saved(source: &Running) {
+    assert!(
+        wait_until(T, || {
+            let state = source.edge.state.get();
+            !state.configs.is_empty() && state.attempt.is_none()
+        })
+        .await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_restart_selection_defers_handoff_until_repaired() {
+    use picket_edge::release::update_command;
+    use picket_edge::state::StoredConfig;
+
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let source = serving(&d, &core, &up, false).await;
+    let edge = &source.edge;
+    answers(&source).await;
+    wait_saved(&source).await;
+    let root = edge.layout.bundles_dir();
+    let record = Record::load(&root).unwrap();
+    let mut stale = record.clone();
+    stale.configs[0].bundles.remove("b").unwrap();
+    stale.save(&root).unwrap();
+    let error = update_command(edge, true).await.unwrap_err();
+    assert!(format!("{error:#}").contains("filter references"), "{error:#}");
+    assert!(!d.data.join("complete").exists());
+    answers(&source).await;
+    // Retire the failed request as the updater would after losing the stream.
+    fs::remove_file(picket_edge::release::pending_path(edge)).unwrap();
+    record.save(&root).unwrap();
+
+    // A failed promotion can leave a usable older config ahead of the running one.
+    let bytes = br#"{"edge":{"id":"e-01","name":"older","platform":"debian"},"listeners":[]}"#;
+    let hash = picket_api::ids::object_id(bytes);
+    let path = edge.layout.config_dir().join(format!("{hash}.json"));
+    fs::write(&path, bytes).unwrap();
+    edge.state
+        .update(|s| {
+            s.configs.insert(
+                0,
+                StoredConfig {
+                    hash: hash.clone(),
+                    object: hash,
+                },
+            );
+        })
+        .unwrap();
+    let error = update_command(edge, true).await.unwrap_err();
+    assert!(format!("{error:#}").contains("configuration"), "{error:#}");
+    assert!(!d.data.join("complete").exists());
+    answers(&source).await;
+    fs::remove_file(picket_edge::release::pending_path(edge)).unwrap();
+
+    // Ordinary startup skips a missing config file and reaches the working one.
+    fs::remove_file(path).unwrap();
+    assert_eq!(update_command(edge, true).await.unwrap()["handed_off"], true);
+    source.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_selection_rejects_stale_verdict_set_references() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use picket_bundle::verdict::VerdictKind;
+    use picket_edge::release::update_command;
+
+    let d = dirs();
+    let core = MockCore::start().await;
+    let (rel, sig) = release("9.9.9");
+    serve(&core, "9.9.9", &rel, &sig);
+    let offer = json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3});
+    let mut cfg = config(offer.clone());
+    core.set_config(&cfg);
+    let older = core.config_id();
+    let source = start(&d, &core, &rel.pk).await;
+    wait_saved(&source).await;
+
+    cfg["profiles"] = json!({"default":{"lookup_providers":[{"provider":"vp","timing":"before_answer"}]}});
+    cfg["lookup_providers"] =
+        json!({"vp":{"module":"dns","cache_generation":"0123456789abcdef","config":{}}});
+    let next = core.set_config(&cfg);
+    let newer = core.config_id();
+    core.changed(&next);
+    let edge = &source.edge;
+    assert!(
+        wait_until(T, || {
+            let state = edge.state.get();
+            state.configs[0].hash == newer && state.attempt.is_none()
+        })
+        .await
+    );
+    let root = edge.layout.bundles_dir();
+    let mut stale = Record::load(&root).unwrap();
+    let (set, blobs) = crate::bundlekit::verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("listed.example", VerdictKind::Block)],
+    );
+    let head = set.to_blob();
+    stale.configs[0].verdict_sets.insert("vp".into(), head.id.clone());
+    stale.save(&root).unwrap();
+    let error = update_command(edge, true).await.unwrap_err();
+    assert!(format!("{error:#}").contains("filter references"), "{error:#}");
+    assert!(!d.data.join("complete").exists());
+    source.shutdown().await;
+    fs::remove_file(d.data.join("releases/pending.json")).unwrap();
+
+    // On restart the newer config now fails to load that set. The older
+    // config works and must be eligible for an offline update.
+    core.update_only(offer, Value::Null);
+    let fallback = restart(&d, None).await;
+    assert!(wait_until(T, || fallback.edge.convergence.load().release.is_some()).await);
+    assert_eq!(fallback.edge.state.get().configs[0].hash, newer);
+    assert_eq!(fallback.edge.active().config_hash.as_ref(), Some(&older));
+    assert_eq!(
+        update_command(&fallback.edge, true).await.unwrap()["handed_off"],
+        true
+    );
+    // The test updater closes the stream before switching. Start a fresh attempt.
+    fs::remove_file(d.data.join("releases/pending.json")).unwrap();
+    fs::remove_file(d.data.join("complete")).unwrap();
+
+    // Restoring the files makes the newer config viable again, but only
+    // while the edge can read them.
+    let provider = fallback.edge.layout.verdicts_dir().join("vp");
+    fs::create_dir_all(provider.join("heads")).unwrap();
+    fs::create_dir_all(provider.join("blobs")).unwrap();
+    fs::write(provider.join(format!("heads/{}.json", head.id)), head.bytes).unwrap();
+    for (id, bytes) in blobs {
+        fs::write(provider.join("blobs").join(id), bytes).unwrap();
+    }
+    let error = update_command(&fallback.edge, true).await.unwrap_err();
+    assert!(format!("{error:#}").contains("configuration"), "{error:#}");
+    fs::remove_file(d.data.join("releases/pending.json")).unwrap();
+    let pages = provider.join("blobs").join(&set.base);
+    fs::set_permissions(&pages, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&pages).is_ok() {
+        // A privileged runner bypasses permissions. Leave a truncated file instead.
+        fs::write(&pages, []).unwrap();
+    }
+    assert_eq!(
+        update_command(&fallback.edge, true).await.unwrap()["handed_off"],
+        true
+    );
+    fallback.shutdown().await;
+    drop(core);
+    trial(&d, fs::read(d.data.join("complete")).unwrap().try_into().unwrap());
+    let candidate = restart(&d, None).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    assert_eq!(candidate.edge.active().config_hash.as_ref(), Some(&older));
+    candidate.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_selection_preserves_a_working_fallback_and_an_absent_bundle() {
+    use picket_edge::release::update_command;
+
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let initial = serving(&d, &core, &up, false).await;
+    wait_saved(&initial).await;
+    let root = initial.edge.layout.bundles_dir();
+    let offer = initial.edge.convergence.load().release.clone().unwrap();
+    initial.shutdown().await;
+    core.update_only(json!(offer), Value::Null);
+
+    // Neither desired head exists. Only b has a usable fallback.
+    let mut record = Record::load(&root).unwrap();
+    for name in ["a", "b"] {
+        record.configs[0].bundles.insert(name.into(), "0".repeat(64));
+    }
+    record.heads.remove("a").unwrap();
+    record.save(&root).unwrap();
+    let source = restart(&d, None).await;
+    assert!(
+        wait_until(T, || source.edge.convergence.load().release.is_some()
+            && !source.edge.dns.listeners.local_addrs("lan").is_empty())
+        .await
+    );
+    let active = source.edge.active();
+    assert_eq!(active.bundles.bundles.len(), 1);
+    assert_eq!(active.bundles.bundles["b"].head(), record.heads["b"].active);
+
+    let saved = Record::load(&root).unwrap();
+    let mut changed = saved.clone();
+    changed.heads.remove("b").unwrap();
+    changed.save(&root).unwrap();
+    let error = update_command(&source.edge, true).await.unwrap_err();
+    assert!(format!("{error:#}").contains("fallback"), "{error:#}");
+    fs::remove_file(picket_edge::release::pending_path(&source.edge)).unwrap();
+    saved.save(&root).unwrap();
+    assert_eq!(
+        update_command(&source.edge, true).await.unwrap()["handed_off"],
+        true
+    );
+    source.shutdown().await;
+    drop(core);
+    trial(&d, fs::read(d.data.join("complete")).unwrap().try_into().unwrap());
+    let candidate = restart(&d, None).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    candidate.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

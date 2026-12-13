@@ -14,10 +14,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use super::{
-    BundleManager, cold_files_of, hot_files,
+    BundleManager, DnsRuntime, cold_files_of, hot_files,
     store::{self, Tree},
 };
-use crate::edge::Edge;
+use crate::edge::{ActiveState, Edge};
 use crate::fsutil::read_nofollow_bounded;
 
 /// Reserved for a first enrolment with no stored policy.
@@ -66,15 +66,83 @@ impl BundleManager {
     }
 }
 
+/// Check the choice a restart would make, even if a failed write left the
+/// running policy somewhere in the history. Leave payload validation to the trial.
+fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
+    let state = crate::state::StateStore::load(&edge.layout.state_json())?.get();
+    let disk = BundleManager::disk_record(edge);
+    let Some(config) = &active.config_hash else {
+        ensure!(
+            state.configs.is_empty() && disk.configs.is_empty(),
+            "stored policy has not loaded"
+        );
+        return Ok(());
+    };
+    let selected = crate::convergence::load_stored(&edge.layout, &state)
+        .into_iter()
+        .find_map(|(sc, cfg, _)| {
+            let target = BundleManager::disk_config(&disk, &sc.hash, &cfg).ok()?;
+            // A newer entry that startup cannot build does not outrank the running one.
+            if sc.hash != *config {
+                edge.dns.lookups.check_availability(&cfg).ok()?;
+                DnsRuntime::build(Arc::clone(&target.policy)).ok()?;
+                // prepare_set skips sets without a usable store. With one,
+                // a missing required set rejects this config on offline boot.
+                if let Some(root) = store::verdicts_root(edge) {
+                    for (name, id) in &target.verdict_sets {
+                        stored_set(&root, name, id).ok()?;
+                    }
+                }
+            }
+            Some((sc.hash, target))
+        });
+    let (_, target) = selected
+        .filter(|(hash, _)| hash == config)
+        .context("offline startup would not select the active configuration")?;
+
+    // A degraded boot retains the requested maps even when a bundle is absent
+    // or serves the record's fallback head. In that case the fallback must
+    // still be the one that boot used.
+    let current = edge.bundles.lock_record();
+    ensure!(
+        target.bundles == current.bundles && target.verdict_sets == current.verdict_sets,
+        "stored filter references differ from the active configuration"
+    );
+    for (name, set) in edge.bundles.sets.load().iter() {
+        ensure!(
+            target.verdict_sets.get(name).map(String::as_str) == Some(set.head.as_ref()),
+            "stored verdict set for {name} differs from the serving head"
+        );
+    }
+    for (name, wanted) in &target.bundles {
+        let serving = active.bundles.bundles.get(name.as_str()).map(|b| b.head());
+        if serving != Some(wanted.as_str()) {
+            let saved = disk.heads.get(name).map(|h| h.active.as_str());
+            ensure!(
+                saved == current.heads.get(name).map(|h| h.active.as_str())
+                    && serving.is_none_or(|head| Some(head) == saved),
+                "stored fallback for bundle {name} changed"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Use full object IDs. The query log's short IDs are for display only.
 /// Include what actually loaded, so a previously missing bundle does not
 /// prevent an update and a newly missing one cannot pass.
 pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
     let active = edge.active();
-    let state = edge.state.get();
+    if check_disk {
+        ensure!(
+            active.bundles.bundles.is_empty() || store::hot_write_root(edge).is_some(),
+            "active bundles are in memory only"
+        );
+        check_restart(edge, &active)?;
+    }
     let Some(config) = &active.config_hash else {
         ensure!(
-            state.configs.is_empty() && edge.bundles.record().configs.is_empty(),
+            edge.state.get().configs.is_empty() && edge.bundles.record().configs.is_empty(),
             "stored policy has not loaded"
         );
         return Ok(EMPTY);
@@ -83,18 +151,6 @@ pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
         !edge.bundles.journal_pending() && !edge.bundles.has_pending_revert(),
         "policy activation is incomplete"
     );
-    if check_disk {
-        ensure!(
-            crate::convergence::load_stored(&edge.layout, &state)
-                .iter()
-                .any(|(s, _, _)| s.hash == *config),
-            "active configuration is not stored"
-        );
-        ensure!(
-            active.bundles.bundles.is_empty() || store::hot_write_root(edge).is_some(),
-            "active bundles are in memory only"
-        );
-    }
     let mut heads = BTreeMap::new();
     for (name, bundle) in &active.bundles.bundles {
         ensure!(
@@ -109,13 +165,10 @@ pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
         heads.insert(name.as_ref(), (bundle.head(), cold));
     }
     let sets = edge.bundles.sets.load();
-    if check_disk && (!heads.is_empty() || !sets.is_empty()) {
-        ensure!(
-            BundleManager::disk_record(edge).maps_for(config).is_some(),
-            "active filter references are not stored"
-        );
+    if check_disk && !sets.is_empty() {
+        let root = store::verdicts_root(edge).context("verdict store unavailable")?;
         for (name, set) in sets.iter() {
-            stored_set(edge, name, &set.head)?;
+            stored_set(&root, name, &set.head)?;
         }
     }
     let verdicts: BTreeMap<_, _> = sets.iter().map(|(name, set)| (name, set.head.as_ref())).collect();
@@ -127,19 +180,34 @@ fn stored(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
-fn stored_set(edge: &Edge, name: &str, id: &str) -> Result<()> {
-    let root = store::verdicts_root(edge).context("verdict store unavailable")?;
-    let bytes = read_nofollow_bounded(&store::head_path(&root, name, id), store::MAX_HEAD)?;
+fn stored_set(root: &Path, name: &str, id: &str) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+
+    let bytes = read_nofollow_bounded(&store::head_path(root, name, id), store::MAX_HEAD)?;
     ensure!(picket_api::ids::object_id(&bytes) == id, "wrong verdict head");
     let head = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-    for blob in [&head.base, &head.manifest.base_idx.blake3]
+    ensure!(head.provider == name, "wrong verdict provider");
+    let files = [&head.manifest.base_pages, &head.manifest.base_idx]
         .into_iter()
-        .chain(head.deltas.iter().map(|d| &d.blake3))
-    {
-        ensure!(
-            stored(&store::blob_path(&root, Tree::Verdicts, name, blob)),
-            "missing verdict file {blob}"
+        .map(|f| (&f.blake3, f.size))
+        .chain(head.deltas.iter().map(|d| (&d.blake3, d.size)));
+    // A regular file can still be inaccessible. Probe it on the opened
+    // descriptor without hashing large page files during the handoff.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    for (blob, size) in files {
+        let path = store::blob_path(root, Tree::Verdicts, name, blob);
+        let mut file = std::fs::File::from(
+            open(&path, flags, Mode::empty()).with_context(|| format!("opening verdict file {blob}"))?,
         );
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() == size,
+            "invalid verdict file {blob}"
+        );
+        if size > 0 {
+            file.read_exact(&mut [0])?;
+        }
     }
     Ok(())
 }
