@@ -102,11 +102,7 @@ pub fn max_entities(kind: EntityKind) -> usize {
     match kind {
         EntityKind::Edge => MAX_ENTITIES,
         EntityKind::Client => edge_limits::CLIENTS,
-        EntityKind::Proxy
-        | EntityKind::Network
-        | EntityKind::Listener
-        | EntityKind::Profile
-        | EntityKind::UpstreamGroup => 256,
+        EntityKind::Proxy | EntityKind::Listener | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
         EntityKind::Upstream | EntityKind::Bundle | EntityKind::Secret => 512,
         EntityKind::ForwardZone | EntityKind::Feed => 1024,
         // 256, plus one per feed (1,024): an `http` provider is one URL, so each feed of its
@@ -148,7 +144,6 @@ const ALL_KINDS: &[EntityKind] = &[
     EntityKind::Proxy,
     EntityKind::SqsQueue,
     EntityKind::TrustStore,
-    EntityKind::Network,
     EntityKind::UpstreamGroup,
     EntityKind::ForwardZone,
     EntityKind::FeedProvider,
@@ -219,7 +214,7 @@ fn size_rules(m: &Model, o: &mut Out) {
         .iter()
         .map(|(id, f)| (id, super::feed_live::stored_of_feed(f)))
         .collect();
-    let parts: [&dyn erased::Json; 20] = [
+    let parts: [&dyn erased::Json; 19] = [
         &m.settings.settings,
         &m.edges,
         &m.listeners,
@@ -228,7 +223,6 @@ fn size_rules(m: &Model, o: &mut Out) {
         &m.upstreams,
         &m.proxies,
         &m.trust_stores,
-        &m.networks,
         &m.upstream_groups,
         &m.forward_zones,
         &m.feed_providers,
@@ -338,7 +332,6 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Proxy
         | EntityKind::SqsQueue
         | EntityKind::TrustStore
-        | EntityKind::Network
         | EntityKind::ForwardZone
         | EntityKind::Feed
         | EntityKind::Bundle
@@ -382,7 +375,6 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         | EntityKind::Proxy
         | EntityKind::SqsQueue
         | EntityKind::TrustStore
-        | EntityKind::Network
         | EntityKind::UpstreamGroup
         | EntityKind::ForwardZone
         | EntityKind::Feed
@@ -418,7 +410,6 @@ pub(crate) fn model_issues(m: &Model, now: Timestamp) -> Vec<Issue> {
 pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue> {
     let shared_changed = before.clients != after.clients
         || before.profiles != after.profiles
-        || before.networks != after.networks
         || before.upstreams != after.upstreams
         || before.trust_stores != after.trust_stores
         || before.upstream_groups != after.upstream_groups
@@ -478,7 +469,6 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>, now: 
     provider_rules(m, &mut o);
     secret_rules(m, &mut o);
     trial_scope_rules(m, &mut o);
-    o.0.extend(super::networks::issues(m));
     edge_object_rules(m, edges, &mut o);
     let mut v = o.0;
     v.sort();
@@ -539,18 +529,58 @@ fn is_ifname(s: &str) -> bool {
     !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
 }
 
-/// A client name must not read as an address range or a MAC: `admitted_sources` mixes all three
-/// (core.md §2). It also has no leading or trailing whitespace.
+/// A client name must not read as an address range or a MAC: a record's `device` names a client
+/// or a MAC, and nothing could tell the two apart. It also has no leading or trailing whitespace.
 pub fn client_name_problem(name: &str) -> Option<&'static str> {
     if name.trim() != name {
         return Some("a client name can't start or end with whitespace");
     }
     if crate::net::parse_net(name).is_some() || crate::net::normalize_mac(name).is_some() {
-        return Some(
-            "a client name can't look like an address, a range or a MAC (admitted_sources would read it as one)",
-        );
+        return Some("a client name can't look like an address, a range or a MAC");
     }
     None
+}
+
+/// One `admitted_sources` entry as a standalone edge reads it: an address range (CIDR), a single
+/// address, or a MAC address written `aa:bb:cc:dd:ee:ff`. Nothing else, so no entry names
+/// another object.
+pub fn is_admitted_source(s: &str) -> bool {
+    s.trim() == s
+        && (crate::net::parse_net(s).is_some()
+            || (s.split(':').count() == 6 && crate::net::normalize_mac(s).is_some()))
+}
+
+/// A profile's `admitted_sources`: within what an edge takes, each an address range, an address
+/// or a MAC, each once.
+fn admitted_source_rules(o: &mut Out, id: &str, list: &[String]) {
+    let (e, f) = ("profile", Some("admitted_sources"));
+    if list.len() > edge_limits::PROFILE_SOURCES {
+        o.err(
+            e,
+            id,
+            f,
+            "too_many",
+            format!(
+                "admitted_sources holds more than the {} entries an edge takes",
+                edge_limits::PROFILE_SOURCES
+            ),
+        );
+    }
+    for s in list.iter().filter(|s| !is_admitted_source(s)) {
+        o.err(
+            e,
+            id,
+            f,
+            "bad_source",
+            format!(
+                "{:?} is not an address range, an address or a MAC address (aa:bb:cc:dd:ee:ff)",
+                s.chars().take(64).collect::<String>()
+            ),
+        );
+    }
+    for d in dupes(list) {
+        o.err(e, id, f, "duplicate", format!("{d:?} is listed twice"));
+    }
 }
 
 /// An operator name: 1–64 of letters, digits, `.`, `_` and `-` (`cloudflare`, `quad9`, …).
@@ -1619,8 +1649,8 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 format!("{id:?} is not a profile id: a DNS label (lowercase letters, digits, hyphens) not ending in -all"));
         }
         check_name(o, e, id, &p.name);
-        // `admitted_sources`: `config::networks`.
         let ep = &p.edge;
+        admitted_source_rules(o, id, &ep.admitted_sources);
         for (field, list, want) in [
             ("allow", &ep.allow, BundlePurpose::Allow),
             ("block", &ep.block, BundlePurpose::Block),
@@ -1928,7 +1958,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 }
             }
         }
-        if p.admitted_sources.is_empty() {
+        if ep.admitted_sources.is_empty() {
             o.warn(
                 e,
                 id,

@@ -237,7 +237,7 @@ pub struct Client {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Profile {
-    /// Address ranges, MACs and client names admitted; default everyone.
+    /// Address ranges, addresses and MACs admitted on a standalone edge; default everyone.
     pub admitted_sources: Vec<String>,
     /// Allow bundles, in order (ladder step 2).
     pub allow: Vec<String>,

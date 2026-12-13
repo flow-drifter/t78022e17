@@ -852,41 +852,36 @@ fn references_clients_and_settings() {
         ),
         "duplicate_mac",
     );
-    // admitted_sources names networks and client entries; a name of nothing is refused.
-    c.ok(
-        EntityKind::Network,
-        json!({"id": "office", "name": "Office", "entries": ["192.168.1.0/24", "AA-BB-CC-DD-EE-02"]}),
-    );
+    // admitted_sources holds address ranges, addresses and MACs, nothing that names an object.
     c.ok(
         EntityKind::Profile,
-        json!({"id": "adults", "name": "A", "admitted_sources": [{"client": "pc"}, {"network": "office"}, {"network": "private"}]}),
+        json!({"id": "adults", "name": "A", "admitted_sources": ["192.168.1.0/24", "10.0.0.7", "aa:bb:cc:dd:ee:02", "fd00::/8"]}),
     );
+    for bad in ["pc", "AA-BB-CC-DD-EE-02", " 10.0.0.1", "10.0.0.0/33"] {
+        refused(
+            c.create(
+                EntityKind::Profile,
+                json!({"id": "x", "name": "x", "admitted_sources": [bad]}),
+            ),
+            "bad_source",
+        );
+    }
     refused(
         c.create(
             EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": [{"client": "nobody"}]}),
-        ),
-        "unknown_client",
-    );
-    refused(
-        c.create(
-            EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "nowhere"}]}),
-        ),
-        "unknown_network",
-    );
-    refused(
-        c.create(
-            EntityKind::Profile,
-            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "office"}, {"network": "office"}]}),
+            json!({"id": "x", "name": "x", "admitted_sources": ["10.0.0.0/8", "10.0.0.0/8"]}),
         ),
         "duplicate",
     );
-    // Deleting a referenced client or profile is refused.
-    refused(
-        c.apply(EntityKind::Client, Op::Delete("pc".into())),
-        "unknown_client",
+    assert!(
+        c.create(
+            EntityKind::Profile,
+            json!({"id": "x", "name": "x", "admitted_sources": [{"network": "office"}]}),
+        )
+        .is_err(),
+        "a reference is no longer an entry"
     );
+    // Deleting a referenced profile is refused.
     refused(
         c.apply(EntityKind::Profile, Op::Delete("default".into())),
         "unknown_profile",
@@ -1110,20 +1105,9 @@ fn core_accepts_exactly_what_an_edge_runs() {
 
     fn at_limits() -> Model {
         let mut m = Model::default();
-        // Networks of 256 entries each, as many as the longest list an edge takes needs.
-        let per = picket_core::config::networks::MAX_ENTRIES;
-        let nets: Vec<Value> = (0..lim::PROFILE_SOURCES / per)
-            .map(|n| {
-                let id = format!("n{n:02}");
-                let entries: Vec<String> = (n * per..(n + 1) * per)
-                    .map(|i| format!("10.1.{}.{}/32", i / 256, i % 256))
-                    .collect();
-                m.networks.insert(
-                    id.clone(),
-                    serde_json::from_value(json!({"id": id, "name": id, "entries": entries})).unwrap(),
-                );
-                json!({"network": id})
-            })
+        // As many admitted sources as an edge takes.
+        let nets: Vec<String> = (0..lim::PROFILE_SOURCES)
+            .map(|i| format!("10.1.{}.{}/32", i / 256, i % 256))
             .collect();
         let fw: Vec<Value> = (0..lim::FIREWALL_INTERFACES)
             .map(|i| json!({"name": format!("eth{i}"), "mode": "enforce"}))
@@ -1218,14 +1202,6 @@ fn core_accepts_exactly_what_an_edge_runs() {
         );
         m
     }
-    /// One more network, of one address, to name past a bound.
-    fn one_more(m: &mut Model) -> String {
-        m.networks.insert(
-            "n99".into(),
-            serde_json::from_value(json!({"id": "n99", "name": "n99", "entries": ["10.3.0.2/32"]})).unwrap(),
-        );
-        "n99".into()
-    }
     /// One more client of its own, the `n`th.
     fn client(n: usize) -> picket_core::config::model::ClientDef {
         serde_json::from_value(json!({"name": format!("c{n}"),
@@ -1290,10 +1266,8 @@ fn core_accepts_exactly_what_an_edge_runs() {
             m.clients[0].source_ips.push("10.3.0.1/32".into());
         }),
         ("profile", Some("admitted_sources"), "too_many", |m| {
-            let n = one_more(m);
             let p = m.profiles.get_mut("p").unwrap();
-            p.admitted_sources
-                .push(picket_core::config::model::SourceRef::Network(n));
+            p.edge.admitted_sources.push("10.3.0.2/32".into());
         }),
         ("profile", Some("ttl"), "range", |m| {
             m.profiles.get_mut("p").unwrap().edge.ttl.max += 1
