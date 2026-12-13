@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import type { ClientView, DeviceView, WriteBody, WriteView } from "@/api/schema";
 import { errorMessage } from "@/api/errors";
+import { Confirm } from "@/components/patterns/confirm";
 import { Panel } from "@/components/patterns/page";
 import { TimeAgo } from "@/components/patterns/time";
 import { Field } from "@/components/patterns/field";
@@ -67,7 +68,11 @@ export function RecentWrites() {
   );
 }
 
-export function ControllerWrite({ body, label, disabled }: { body: WriteBody; label: string; disabled: boolean }) {
+export function ControllerWrite({ body, label, disabled, preview }: {
+  body: WriteBody; label: string; disabled: boolean; preview?: React.ReactNode;
+}) {
+  const controller = useControllerStatus();
+  const consumers = controller.data?.edges.filter((e) => e.site === body.site).map((e) => e.edge) ?? [];
   const qc = useQueryClient();
   const write = useMutation({
     mutationFn: () => unwrap(client.POST("/api/ui/v1/unifi/writes", { body })),
@@ -84,12 +89,23 @@ export function ControllerWrite({ body, label, disabled }: { body: WriteBody; la
   });
   const status = result.data?.find((w) => w.id === write.data?.id) ?? write.data;
   const pending = !!status && pendingWrite(status);
+  const blocked = disabled || pending || write.isPending || !controller.data?.writes_enabled || controller.isError;
   React.useEffect(() => {
     if (status?.state === "verified") void qc.invalidateQueries({ queryKey: ["unifi"], predicate: (q) => q.queryKey[1] !== "writes" });
   }, [qc, status?.state, pending]);
   return (
     <div className="space-y-2">
-      <Button disabled={disabled || pending || write.isPending} onClick={() => write.mutate()}>{label}</Button>
+      {blocked ? <Button disabled>{label}</Button> : (
+        <Confirm key={JSON.stringify([body, consumers, controller.data?.controller?.updated_at, controller.data?.last_complete_read?.read_id])}
+          title={label + "?"} confirmLabel="Send to UniFi" onConfirm={() => write.mutate()}
+          description={<div className="space-y-2">
+            <p>Changes apply across the UniFi site <SafeText>{body.site}</SafeText>, including other applications.</p>
+            <p>Edges using this site · <SafeText>{consumers.join(", ")}</SafeText></p>
+            {preview}
+          </div>}>
+          <Button>{label}</Button>
+        </Confirm>
+      )}
       {(write.error || result.error) && <p role="alert">{errorMessage(write.error ?? result.error)}</p>}
       {status && <WriteStatus write={status} />}
     </div>
@@ -123,7 +139,8 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
       {clientDevice && (
         <>
           <Field label="Client alias">{(control) => <Input {...control} disabled={!writable} value={alias} onChange={(e) => setAlias(e.target.value)} />}</Field>
-          <ControllerWrite disabled={!writable || alias.trim() === (d.name ?? "")} label="Rename in UniFi" body={{ site: d.site, op: { rename_client: { mac: d.mac, name: alias.trim() } } }} />
+          <ControllerWrite disabled={!writable || alias.trim() === (d.name ?? "")} label="Rename in UniFi"
+            preview={<p><SafeText>{d.name || d.mac}</SafeText> → <SafeText>{alias.trim() || "Remove alias"}</SafeText></p>} body={{ site: d.site, op: { rename_client: { mac: d.mac, name: alias.trim() } } }} />
         </>
       )}
       <QueryView query={groups} what="Memberships">
@@ -140,6 +157,12 @@ export function MembershipEditor({ device: d }: { device: (ClientView | DeviceVi
             ))}
             <p className="text-small text-muted-foreground">Unrelated memberships stay unchanged.</p>
             <ControllerWrite disabled={!changes.add.length && !changes.remove.length} label="Update membership in UniFi"
+              preview={<>
+                <p><SafeText>{d.name || d.mac}</SafeText> · <SafeText>{d.mac}</SafeText></p>
+                {mapped.filter((g) => changes.add.includes(g.id) || changes.remove.includes(g.id)).map((g) => (
+                  <p key={g.id}>{member(g.id) ? "Leave" : "Join"} <SafeText>{g.name}</SafeText> · <SafeText>{g.profile}</SafeText> on <SafeText>{d.edge}</SafeText></p>
+                ))}
+              </>}
               body={{ site: d.site, op: clientDevice ? { set_client_groups: changes } : { set_device_tags: changes } }} />
           </fieldset>
         )}
