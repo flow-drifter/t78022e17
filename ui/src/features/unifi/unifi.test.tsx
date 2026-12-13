@@ -59,6 +59,21 @@ describe("UniFi assignments", () => {
     expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
   });
 
+  it("finds a device by address beyond the first page and preserves the filter in details", async () => {
+    const user = userEvent.setup();
+    const clients = Array.from({ length: 100 }, (_, index) => ({
+      ...client, name: "Station " + String(index), ips: [], mac: "02:00:00:00:01:" + index.toString(16).padStart(2, "0"),
+    }));
+    inventory(false, [{ path: "/unifi/clients", body: [...clients, client] }]);
+    const { router } = renderApp("/client-devices?edge=north");
+    expect(await screen.findByRole("button", { name: "Load more" }, T)).toBeVisible();
+    expect(screen.queryByRole("button", { name: client.name })).toBeNull();
+    await user.type(screen.getByRole("searchbox"), "192.0.2.44{Enter}");
+    await user.click(await screen.findByRole("button", { name: client.name }, T));
+    expect(await screen.findByRole("dialog")).toBeVisible();
+    expect(router.state.location.search).toMatchObject({ edge: scope.edge, q: "192.0.2.44" });
+  });
+
   it("drops obsolete client edits when the controller reports new values", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(true);

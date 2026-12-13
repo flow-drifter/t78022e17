@@ -1,5 +1,5 @@
 import { useControllerStatus } from "@/api/queries";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { inventoryKey } from "./search";
 import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
@@ -7,6 +7,8 @@ import { MonitorSmartphoneIcon, RouterIcon, WifiIcon, NetworkIcon } from "lucide
 import { client, unwrap } from "@/api/http";
 import type { ClientView, DeviceView, EffectiveView } from "@/api/schema";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { DetailSheet } from "@/components/patterns/detail-sheet";
 import { Empty, Facts } from "@/components/patterns/page";
 import { QueryView } from "@/components/patterns/states";
@@ -68,7 +70,8 @@ function Connection({ device: d, names }: { device: Device; names: Names }) {
 }
 
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
-  const { edge, record, change } = useScope();
+  const { edge, record, q, change } = useScope();
+  const [limit, setLimit] = useState(100);
   const names = useNames(edge);
   const status = useControllerStatus();
   const title = infrastructure ? "UniFi Devices" : "Client Devices";
@@ -84,6 +87,14 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
       return report.effective.map((policy) => ({ ...report, mac, policy, edge: policy.edge }));
     }),
   });
+  const matches = useMemo(() => {
+    const query = q?.trim().toLowerCase();
+    if (!query) return devices.data ?? [];
+    return devices.data?.filter((d) => [
+      d.name, d.mac, ...d.ips ?? [], "tags" in d ? d.model : d.hostname,
+      d.uplink?.essid, d.policy.ordinary.profile, ...d.policy.named.profiles,
+    ].some((field) => field?.toLowerCase().includes(query))) ?? [];
+  }, [devices.data, q]);
   const current = devices.data?.find((d) => keyOf(d) === record);
   const columns: Column<Device>[] = [
     { id: "device", header: "Device", priority: "primary", sort: (a, b) => nameOf(a).localeCompare(nameOf(b)), cell: (d) => {
@@ -117,9 +128,21 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
       <InventoryHeader title={title} description={infrastructure ? "Gateways, switches and access points require a single mapped tag profile." : "Review client group assignments and the network profile each device can use."} />
       <p className="text-small">Access reflects the reported site and network. The edge verifies source and ingress for each request.</p>
       {!infrastructure && <Link className="text-small underline" to="/devices">Logged activity and standalone clients</Link>}
+      <form className="flex flex-wrap items-center gap-2" role="search" onSubmit={(event) => {
+        event.preventDefault();
+        setLimit(100);
+        const input = new FormData(event.currentTarget).get("q");
+        if (typeof input === "string") change(edge, undefined, input.trim());
+      }}>
+        <Input key={q ?? ""} name="q" type="search" className="max-w-sm" aria-label="Find a device" maxLength={128}
+          defaultValue={q} placeholder="Name, MAC, IP or profile" autoComplete="off" spellCheck={false} />
+        <Button variant="outline" type="submit">Search</Button>
+        {q && <Button variant="ghost" type="button" onClick={() => change(edge, undefined, "")}>Clear search</Button>}
+      </form>
       <QueryView query={devices} what={title} rows={5}>
-        {(rows) => <CollectionTable label={title} columns={columns} rows={rows} rowKey={keyOf} rowLabel={nameOf}
-          empty={<Empty title="No devices reported">Check the selected edge and controller status.</Empty>} />}
+        {(rows) => <CollectionTable label={title} columns={columns} rows={matches} rowKey={keyOf} rowLabel={nameOf}
+          more={{ limit, hasMore: matches.length > limit, loading: false, onMore: () => setLimit(limit + 100), label: "Load more" }}
+          empty={rows.length ? <Empty title="No matching devices" /> : <Empty title="No devices reported">Check the selected edge and controller status.</Empty>} />}
       </QueryView>
       <DetailSheet open={!!current} onClose={() => change(edge)} title={current ? nameOf(current) : title}>
         {current && (

@@ -14,9 +14,9 @@ import { formatTime } from "@/lib/format";
 import { errorMessage } from "@/api/errors";
 
 export function useScope() {
-  const search: { edge?: string; record?: string } = useSearch({ strict: false });
+  const search: { edge?: string; record?: string; q?: string } = useSearch({ strict: false });
   const navigate = useNavigate();
-  const change = (edge?: string, record?: string) => void navigate({ to: ".", search: { edge, record } });
+  const change = (edge?: string, record?: string, q = search.q) => void navigate({ to: ".", search: { edge, record, q: q || undefined } });
   return { ...search, change };
 }
 
