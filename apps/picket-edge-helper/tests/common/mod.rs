@@ -159,6 +159,7 @@ pub fn redirect(ipv6: bool) -> RedirectCheck {
         port: 5335,
         addr: None,
         ipv6,
+        ipv6_listener: None,
     }
 }
 

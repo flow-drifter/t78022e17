@@ -243,6 +243,7 @@ impl View {
                         .map(|a| a.ip().to_canonical())
                         .filter(|ip| !picket_api::is_unspecified(*ip)),
                     ipv6: r.ipv6,
+                    ipv6_listener: None,
                 }
             });
             let interfaces = cfg
@@ -4784,6 +4785,7 @@ mod tests {
             interface: interface.into(),
             family: family.into(),
             coverage: coverage.into(),
+            listener: None,
             reason: None,
         };
         c.apply_conditions(&HelperConditions {

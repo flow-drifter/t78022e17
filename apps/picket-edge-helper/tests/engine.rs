@@ -844,6 +844,7 @@ fn dns6_reject_stays_above_the_firewall_jump_on_debian() {
         port: 5335,
         addr: None,
         ipv6: false,
+        ipv6_listener: None,
     }];
     assert!(e.apply(&r).unwrap().rules_ok);
     let fwd = b.rules(Family::V6, "FORWARD");
@@ -1756,6 +1757,35 @@ fn each_network_has_its_own_check_and_ipv6_choice() {
             .any(|x| x.starts_with("-i br10 ") && x.ends_with("-j PICKET-DNS6"))
     );
     assert!(!fwd.iter().any(|x| x.starts_with("-i br0 ")), "{fwd:#?}");
+    // A proven redirect names the listener it reaches, so the edge never takes it for another.
+    let l = picket_api::helper::ListenerTarget {
+        port: 5335,
+        addr: None,
+    };
+    let proven = |c: &picket_api::helper::Conditions, i: &str, f: &str| {
+        c.dns_coverage
+            .iter()
+            .find(|d| d.interface == i && d.family == f)
+            .and_then(|d| d.listener)
+    };
+    assert_eq!(proven(&c, "br0", "ipv6"), Some(l));
+    assert_eq!(proven(&c, "br10", "ipv6"), None, "a reject names none");
+    // IPv6's own listener on another port: IPv6 is checked against it alone.
+    r.redirect = vec![picket_api::helper::RedirectCheck {
+        ipv6_listener: Some(picket_api::helper::ListenerTarget {
+            port: 5300,
+            addr: None,
+        }),
+        ..one("br0", true)
+    }];
+    let c = g.apply(&r).conditions;
+    assert_eq!(proven(&c, "br0", "ipv4"), Some(l));
+    assert_eq!(proven(&c, "br0", "ipv6"), None);
+    assert!(
+        c.dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "missing")
+    );
     // An interface in two checks is refused whole.
     r.redirect = vec![one("br0", true), one("br0", false)];
     assert!(g.e.apply(&r).is_err());
