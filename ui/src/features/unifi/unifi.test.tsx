@@ -72,8 +72,13 @@ describe("UniFi assignments", () => {
     await user.click(await screen.findByRole("checkbox", { name: /Pupils/ }));
     const save = screen.getByRole("button", { name: "Update membership in UniFi" });
     await user.click(save);
+    const review = within(await screen.findByRole("alertdialog"));
+    expect(review.getByText(/Edges using this site/)).toHaveTextContent(scope.edge);
+    expect(review.getByText(/Join/)).toHaveTextContent(group.name);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    await user.click(review.getByRole("button", { name: "Send to UniFi" }));
     expect(await screen.findByText(/Controller accepted, awaiting readback/)).toBeVisible();
-    expect(save).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Update membership in UniFi" })).toBeDisabled();
     expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([{ site: scope.site, op }]);
   });
 
