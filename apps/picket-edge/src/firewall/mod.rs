@@ -3590,11 +3590,20 @@ impl FwClient {
             return;
         }
         let mut cur: Vec<(String, Option<String>, Option<serde_json::Value>)> = Vec::new();
+        // Per family, which networks lack proven coverage: one network's gap never hides
+        // behind another's redirect.
         for f in c.redirect_missing.iter().take(8) {
+            let missing: Vec<serde_json::Value> = c
+                .dns_coverage
+                .iter()
+                .filter(|d| &d.family == f && d.coverage == "missing")
+                .take(64)
+                .map(|d| crate::diag::truncate(&d.interface, 32).into())
+                .collect();
             cur.push((
                 condition_kind::REDIRECT_MISSING.into(),
                 Some(crate::diag::truncate(f, 16)),
-                None,
+                (!missing.is_empty()).then(|| serde_json::json!({ "interfaces": missing })),
             ));
         }
         for f in c.unifi_conflict.iter().take(32) {
@@ -3604,11 +3613,26 @@ impl FwClient {
                 None,
             ));
         }
+        // Per interface, each family without an accepting jump and why, so one family's
+        // protection is never read as both.
         for i in c.fw_layout_unknown.iter().take(64) {
+            let families: serde_json::Map<String, serde_json::Value> = c
+                .fw_networks
+                .iter()
+                .filter(|n| &n.interface == i)
+                .filter_map(|n| {
+                    let reason = n.reason.as_deref()?;
+                    Some((
+                        crate::diag::truncate(&n.family, 8),
+                        crate::diag::truncate(reason, 160).into(),
+                    ))
+                })
+                .take(2)
+                .collect();
             cur.push((
                 condition_kind::FW_LAYOUT_UNKNOWN.into(),
                 Some(crate::diag::truncate(i, 32)),
-                None,
+                (!families.is_empty()).then_some(serde_json::Value::Object(families)),
             ));
         }
         for f in c.fw_catch_all.iter().take(64) {
@@ -4698,6 +4722,59 @@ mod tests {
 
     mod acks;
     mod confirm;
+
+    #[test]
+    fn helper_conditions_name_each_family_and_network_without_coverage() {
+        use picket_api::helper::{DnsCoverage, FwNetwork};
+        let (c, _rx, _d) = confirm::manual();
+        let fw = |family: &str, reason: Option<&str>| FwNetwork {
+            interface: "br0".into(),
+            family: family.into(),
+            state: if reason.is_some() { "unavailable" } else { "active" }.into(),
+            reason: reason.map(str::to_string),
+            ..Default::default()
+        };
+        let dns = |interface: &str, family: &str, coverage: &str| DnsCoverage {
+            interface: interface.into(),
+            family: family.into(),
+            coverage: coverage.into(),
+        };
+        c.apply_conditions(&HelperConditions {
+            redirect_missing: vec!["ipv6".into()],
+            fw_layout_unknown: vec!["br0".into()],
+            fw_networks: vec![
+                fw("ipv4", None),
+                fw("ipv6", Some("a RETURN rule below the block in X")),
+            ],
+            dns_coverage: vec![
+                dns("br0", "ipv4", "redirect"),
+                dns("br10", "ipv4", "redirect"),
+                dns("br0", "ipv6", "redirect"),
+                dns("br10", "ipv6", "missing"),
+            ],
+            ..Default::default()
+        });
+        let snap = c.conditions.snapshot();
+        let detail = |kind: &str, key: &str| {
+            snap.iter()
+                .find(|x| x.kind == kind && x.key.as_deref() == Some(key))
+                .and_then(|x| x.detail.clone())
+        };
+        // Only IPv6 lacks an accepting jump on br0: IPv4's protection is not reported as both.
+        assert_eq!(
+            detail(condition_kind::FW_LAYOUT_UNKNOWN, "br0"),
+            Some(serde_json::json!({ "ipv6": "a RETURN rule below the block in X" }))
+        );
+        // Only br10 lacks IPv6 DNS coverage, and IPv4 is not reported at all.
+        assert_eq!(
+            detail(condition_kind::REDIRECT_MISSING, "ipv6"),
+            Some(serde_json::json!({ "interfaces": ["br10"] }))
+        );
+        assert!(
+            !c.conditions
+                .is_set(condition_kind::REDIRECT_MISSING, Some("ipv4"))
+        );
+    }
 
     /// What the fake helper does and saw.
     #[derive(Default)]

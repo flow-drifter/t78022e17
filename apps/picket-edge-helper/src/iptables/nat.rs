@@ -570,7 +570,10 @@ pub fn client_subnets(addrs: &[IfAddr], family: Family, iface: &str) -> Vec<IpNe
         .filter_map(|a| IpNet::new(a.addr, a.prefix).ok().map(|n| n.trunc()))
         .collect();
     if family == Family::V6 {
-        let ll = IpNet::V6(ipnet::Ipv6Net::new_assert(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 64));
+        let ll = IpNet::V6(ipnet::Ipv6Net::new_assert(
+            std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+            64,
+        ));
         if !v.contains(&ll) {
             v.push(ll);
         }
@@ -587,21 +590,7 @@ fn fam_ok(family: Family, a: &IpAddr) -> bool {
     )
 }
 
-/// [`redirect_present`] with `steps` per walk.
-fn redirect_present_within(
-    nat: &Table,
-    family: Family,
-    interfaces: &[String],
-    port: u16,
-    bind: Option<IpAddr>,
-    addrs: &[IfAddr],
-    steps: usize,
-) -> bool {
-    redirect_coverage_within(nat, family, interfaces, port, bind, addrs, steps)
-        .iter()
-        .all(|(_, ok)| *ok)
-}
-
+/// [`redirect_coverage`] with `steps` per walk.
 fn redirect_coverage_within(
     nat: &Table,
     family: Family,
@@ -659,7 +648,14 @@ fn redirect_coverage_within(
 /// the hook accepts the query instead. The walk is the redirect check's: conservative, memoised
 /// and bounded; Picket's own jumps are skipped, an `ACCEPT` or unknown target that may match
 /// breaks the proof, and falling off the built-in chain (its policy) is not reaching the hook.
-pub fn hook_reached(t: &Table, family: Family, iface: &str, subnets: &[IpNet], from: &str, hook: &str) -> bool {
+pub fn hook_reached(
+    t: &Table,
+    family: Family,
+    iface: &str,
+    subnets: &[IpNet],
+    from: &str,
+    hook: &str,
+) -> bool {
     if from == hook {
         return t.has_chain(hook);
     }
@@ -878,25 +874,14 @@ mod tests {
         rules.push_str(OK);
         let t = nat(&rules);
         let ifs = ["br0".to_string()];
-        assert!(!redirect_present_within(
-            &t,
-            Family::V4,
-            &ifs,
-            5335,
-            None,
-            &addrs(),
-            1_000
-        ));
+        let within = |steps| {
+            redirect_coverage_within(&t, Family::V4, &ifs, 5335, None, &addrs(), steps)
+                .iter()
+                .all(|(_, ok)| *ok)
+        };
+        assert!(!within(1_000));
         // Within it, the same table is proven.
-        assert!(redirect_present_within(
-            &t,
-            Family::V4,
-            &ifs,
-            5335,
-            None,
-            &addrs(),
-            1_010
-        ));
+        assert!(within(1_010));
     }
 
     #[test]

@@ -25,11 +25,8 @@ pub const MON: &str = "PICKET-MON";
 pub const DNS6: &str = "PICKET-DNS6";
 /// Picket's chains: every rule jumping to one of them is Picket's own.
 pub const OUR_CHAINS: [&str; 3] = [FWD, MON, DNS6];
-/// Prefix of a network's guard chain (`PICKET-G-<iface>`): the administrator denies below the
-/// network's block, re-checked as `RETURN`s before `PICKET-FWD` can accept. Rules jumping to one
-/// are Picket's own too.
-pub const GUARD_PREFIX: &str = "PICKET-G-";
-/// Most denies one guard chain re-checks; more leave the network without an accepting jump.
+/// Most administrator denies below one network's block that `PICKET-FWD` re-checks
+/// ([`NetPlace::guards`]); more leave the network without an accepting jump.
 pub const MAX_GUARDS: usize = 256;
 /// UniFi's log tag on Firewall Policies.
 pub const POLICY_TAG: &str = "FIREWALL_POLICY";
@@ -86,21 +83,7 @@ pub enum CatchAll {
 
 /// Is this one of Picket's own rules (a jump to a `PICKET-*` chain)?
 pub fn is_ours(r: &Rule) -> bool {
-    r.target_name().is_some_and(is_our_chain)
-}
-
-/// One of Picket's chains, a guard chain included.
-pub fn is_our_chain(name: &str) -> bool {
-    OUR_CHAINS.contains(&name) || is_guard_chain(name)
-}
-
-pub fn is_guard_chain(name: &str) -> bool {
-    name.strip_prefix(GUARD_PREFIX).is_some_and(|i| !i.is_empty())
-}
-
-/// The guard chain of one network.
-pub fn guard_chain(iface: &str) -> String {
-    format!("{GUARD_PREFIX}{iface}")
+    r.target_name().is_some_and(|t| OUR_CHAINS.contains(&t))
 }
 
 fn is_log(s: &Spec) -> bool {
@@ -584,7 +567,7 @@ fn one_chain<'a>(t: &Table, candidates: impl Iterator<Item = (&'a Spec, bool)>) 
     let mut whole = false;
     for (s, all) in candidates {
         let Some(tg) = &s.target else { continue };
-        if !t.has_chain(&tg.name) || is_our_chain(&tg.name) {
+        if !t.has_chain(&tg.name) || OUR_CHAINS.contains(&tg.name.as_str()) {
             continue;
         }
         if !chains.contains(&tg.name.as_str()) {
@@ -628,7 +611,7 @@ pub fn unifi_external_chain(t: &Table, iface: &str) -> Result<String, String> {
             may_see(s.in_if.as_ref(), iface)
                 && only_in_if(s)
                 && s.target_name()
-                    .is_some_and(|n| t.has_chain(n) && !is_our_chain(n))
+                    .is_some_and(|n| t.has_chain(n) && !OUR_CHAINS.contains(&n))
         })
         .unwrap_or(fwd_specs.len());
     if fwd_specs[..dispatch_at]
@@ -679,7 +662,7 @@ pub fn unifi_external_chain(t: &Table, iface: &str) -> Result<String, String> {
         .position(|s| {
             whole(s)
                 && s.target_name()
-                    .is_some_and(|n| t.has_chain(n) && !is_our_chain(n))
+                    .is_some_and(|n| t.has_chain(n) && !OUR_CHAINS.contains(&n))
         })
         .map_or(specs.len(), |i| i + 1);
     // The second stage likewise: an `ACCEPT` or `RETURN` that can see external destinations above
@@ -756,13 +739,8 @@ pub fn unifi_local_set(t: &Table, iface: &str, external: &str) -> Result<String,
                     }
                     set = Some(guard);
                 }
-                Some(n)
-                    if (n == FWD || is_guard_chain(n))
-                        && c.name != external
-                        && !is_our_chain(&c.name)
-                        && may_see(s.in_if.as_ref(), iface) =>
-                {
-                    return Err(format!("a {n} jump for {iface} in {}", c.name));
+                Some(FWD) if c.name != external && may_see(s.in_if.as_ref(), iface) => {
+                    return Err(format!("a {FWD} jump for {iface} in {}", c.name));
                 }
                 _ => {}
             }
@@ -962,9 +940,10 @@ pub struct NetPlace {
     /// The block the jump sits above: its comment, or its rule text. `None` above a chain
     /// policy (Debian without a final rule) or without a place.
     pub block: Option<String>,
-    /// The block's own source matches, copied onto the jump: Picket then sees only traffic the
-    /// block would refuse (a routed client outside a subnet-scoped block never meets it).
-    pub scope: Option<String>,
+    /// The jump's matches: `-i <iface>` and, above the network's own block, the block's source
+    /// matches, so Picket sees only traffic the block would refuse (a routed client outside a
+    /// subnet-scoped block never meets it). In the order iptables-save prints them.
+    pub matches: String,
     /// The match text of every administrator deny below the block that may see the network's
     /// traffic. An accept in `PICKET-FWD` would skip them, so each is re-checked as a `RETURN`
     /// first (back to the block, which refuses).
@@ -974,12 +953,12 @@ pub struct NetPlace {
 }
 
 impl NetPlace {
-    fn plain(catch_all: CatchAll, shadowed: bool) -> Self {
+    fn plain(catch_all: CatchAll, shadowed: bool, iface: &str) -> Self {
         NetPlace {
             catch_all,
             shadowed,
             block: None,
-            scope: None,
+            matches: format!("-i {iface}"),
             guards: Vec::new(),
             unsafe_reason: None,
         }
@@ -1043,7 +1022,8 @@ fn cover(s: &Spec, iface: &str, scopes: &Scopes) -> Cover {
             .parse::<IpNet>()
             .ok()
             .or_else(|| src.val.parse::<std::net::IpAddr>().ok().map(IpNet::from));
-        let full = !src.neg && !subnets.is_empty() && net.is_some_and(|n| subnets.iter().all(|x| n.contains(x)));
+        let full =
+            !src.neg && !subnets.is_empty() && net.is_some_and(|n| subnets.iter().all(|x| n.contains(x)));
         if !full {
             c = Cover::Partial;
         }
@@ -1051,10 +1031,8 @@ fn cover(s: &Spec, iface: &str, scopes: &Scopes) -> Cover {
     for name in s.modules.iter().filter(|m| m.name == "set").filter_map(src_set) {
         match scopes.sets.get(name) {
             Some(Ok(members)) => {
-                let full = !subnets.is_empty()
-                    && subnets
-                        .iter()
-                        .all(|x| members.iter().any(|m| m.contains(x)));
+                let full =
+                    !subnets.is_empty() && subnets.iter().all(|x| members.iter().any(|m| m.contains(x)));
                 if !full && c == Cover::Full {
                     c = Cover::Partial;
                 }
@@ -1072,7 +1050,9 @@ pub fn source_sets(t: &Table, platform: Platform, iface: &str) -> Vec<String> {
     let (CatchAll::At { chain, .. }, _) = place(t, platform, iface) else {
         return Vec::new();
     };
-    let Some(c) = t.chain(&chain) else { return Vec::new() };
+    let Some(c) = t.chain(&chain) else {
+        return Vec::new();
+    };
     let mut out: Vec<String> = c
         .rules
         .iter()
@@ -1119,40 +1099,70 @@ fn block_log_start(specs: &[&Spec], i: usize) -> usize {
 }
 
 /// The block's source matches, as rule text for the jump.
-fn scope_text(s: &Spec) -> Option<String> {
+/// The block's source matches with `-i <iface>`, as rule text for the jump. iptables-save prints
+/// `-s` before `-i` and matches after both; the jump is found again by its text.
+fn scope_text(s: &Spec, iface: &str) -> String {
     let mut parts = Vec::new();
     if let Some(src) = &s.src {
         parts.push(format!("{}-s {}", if src.neg { "! " } else { "" }, src.val));
     }
+    parts.push(format!("-i {iface}"));
     for name in s.modules.iter().filter(|m| m.name == "set").filter_map(src_set) {
         parts.push(format!("-m set --match-set {name} src"));
     }
-    (!parts.is_empty()).then(|| parts.join(" "))
+    parts.join(" ")
 }
 
-/// A rule's matches without its target and comments, for a guard.
-fn match_text(r: &Rule) -> Option<String> {
+/// A deny's matches as a guard for `iface` in `PICKET-FWD`: its interface match replaced by
+/// `-i <iface>` (the deny already seen to match it), its comments and target dropped. Every
+/// network's guards share `PICKET-FWD`, so each one names its own interface.
+fn guard_text(r: &Rule, iface: &str) -> Option<String> {
     let toks = r.toks()?;
     let end = toks
         .iter()
         .position(|t| !t.quoted && (t.text == "-j" || t.text == "-g"))
         .unwrap_or(toks.len());
+    let opt = |i: usize, name: &str| i < end && !toks[i].quoted && toks[i].text == name;
     let mut kept = Vec::with_capacity(end);
     let mut i = 0;
     while i < end {
-        if i + 3 < end
-            && !toks[i].quoted
-            && toks[i].text == "-m"
-            && toks[i + 1].text == "comment"
-            && toks[i + 2].text == "--comment"
-        {
+        if opt(i, "!") && (opt(i + 1, "-i") || opt(i + 1, "--in-interface")) {
+            i += 3;
+        } else if opt(i, "-i") || opt(i, "--in-interface") {
+            i += 2;
+        } else if opt(i, "-m") && i + 3 < end && toks[i + 1].text == "comment" && opt(i + 2, "--comment") {
             i += 4;
-            continue;
+        } else {
+            kept.push(toks[i].clone());
+            i += 1;
         }
-        kept.push(toks[i].clone());
-        i += 1;
     }
-    (!kept.is_empty()).then(|| super::model::join_toks(&kept))
+    // `-i` goes after any `-s` and `-d`, where iptables-save prints it.
+    let mut at = 0;
+    loop {
+        let k = if at < kept.len() && !kept[at].quoted && kept[at].text == "!" {
+            at + 1
+        } else {
+            at
+        };
+        if k + 1 < kept.len() && !kept[k].quoted && matches!(kept[k].text.as_str(), "-s" | "-d") {
+            at = k + 2;
+        } else {
+            break;
+        }
+    }
+    let iface_toks = [
+        super::model::Tok {
+            text: "-i".into(),
+            quoted: false,
+        },
+        super::model::Tok {
+            text: iface.into(),
+            quoted: false,
+        },
+    ];
+    kept.splice(at..at, iface_toks);
+    Some(super::model::join_toks(&kept))
 }
 
 /// Targets that let a packet go on to the next rule.
@@ -1173,7 +1183,14 @@ fn label_of(r: &Rule, s: &Spec) -> String {
 /// for the whole network (another block, such as the Block All below a network's own) is what
 /// Picket stands in for and needs none. Accepts need none either: without Picket the block
 /// refuses that traffic before it gets there.
-fn guards_below(t: &Table, c: &Chain, base: &Base<'_>, block: usize, iface: &str, scopes: &Scopes) -> Result<Vec<String>, String> {
+fn guards_below(
+    t: &Table,
+    c: &Chain,
+    base: &Base<'_>,
+    block: usize,
+    iface: &str,
+    scopes: &Scopes,
+) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for j in block + 1..base.specs.len() {
         if base.opaque[j] {
@@ -1187,17 +1204,21 @@ fn guards_below(t: &Table, c: &Chain, base: &Base<'_>, block: usize, iface: &str
             Some("ACCEPT") => {}
             Some("DROP" | "REJECT") => {
                 if blanket_deny(s) && cover(s, iface, scopes) == Cover::Full {
-                    continue;
+                    // Another block for the whole network: nothing below it sees a new
+                    // connection from the network.
+                    break;
                 }
-                let Some(m) = match_text(base.rules[j]) else {
-                    // A deny with no match but a comment is a blanket.
-                    continue;
+                let Some(m) = guard_text(base.rules[j], iface) else {
+                    return Err(format!("an unparseable rule below the block in {}", c.name));
                 };
                 if !out.contains(&m) {
                     out.push(m);
                 }
                 if out.len() > MAX_GUARDS {
-                    return Err(format!("more than {MAX_GUARDS} denies below the block in {}", c.name));
+                    return Err(format!(
+                        "more than {MAX_GUARDS} denies below the block in {}",
+                        c.name
+                    ));
                 }
             }
             Some(n) if CONTINUE_TARGETS.contains(&n) => {}
@@ -1225,10 +1246,10 @@ fn guards_below(t: &Table, c: &Chain, base: &Base<'_>, block: usize, iface: &str
 pub fn place_network(t: &Table, platform: Platform, iface: &str, scopes: &Scopes) -> NetPlace {
     let (ca, shadowed) = place(t, platform, iface);
     let CatchAll::At { chain, index, .. } = &ca else {
-        return NetPlace::plain(ca, shadowed);
+        return NetPlace::plain(ca, shadowed, iface);
     };
     let Some(c) = t.chain(chain) else {
-        return NetPlace::plain(CatchAll::Unknown(format!("no chain {chain}")), shadowed);
+        return NetPlace::plain(CatchAll::Unknown(format!("no chain {chain}")), shadowed, iface);
     };
     let base = Base::of(c);
     let specs = &base.specs;
@@ -1256,6 +1277,7 @@ pub fn place_network(t: &Table, platform: Platform, iface: &str, scopes: &Scopes
                 return NetPlace::plain(
                     CatchAll::Unknown(format!("cannot verify the block for {iface} in {chain}: {why}")),
                     shadowed,
+                    iface,
                 );
             }
         }
@@ -1277,11 +1299,11 @@ pub fn place_network(t: &Table, platform: Platform, iface: &str, scopes: &Scopes
             (*index..specs.len()).find(|&i| !base.opaque[i] && !is_log(specs[i])),
         ),
     };
-    let mut p = NetPlace::plain(catch_all, shadowed);
+    let mut p = NetPlace::plain(catch_all, shadowed, iface);
     if let Some(b) = block {
         p.block = Some(label_of(base.rules[b], specs[b]));
         if own.is_some() {
-            p.scope = scope_text(specs[b]);
+            p.matches = scope_text(specs[b], iface);
         }
         match guards_below(t, c, &base, b, iface, scopes) {
             Ok(g) => p.guards = g,

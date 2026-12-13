@@ -334,6 +334,7 @@ mod tests {
             interfaces: &[],
             dns6: &[],
             disabled: false,
+            scopes: &super::super::layout::Scopes::default(),
         };
         let restore = super::super::plan::plan(&t, &w).restore.unwrap();
         let mut del = b"-D FORWARD -i lo -m comment --comment \"Bl".to_vec();
