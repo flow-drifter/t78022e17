@@ -1083,14 +1083,10 @@ impl Worker {
             supported &= history.supported;
             let places = topology::places(site);
             let held = topology::stale(&places, self.topology.ports(generation, &site.id), at_ms);
-            let snapshot = topology::snapshot_events(
-                self.topology.base(generation, &site.id),
-                &places,
-                &held,
-                &inv.read_id,
-                at_ms,
-            );
-            let b = topology::batch(
+            let base = self.topology.base(generation, &site.id);
+            let macs = topology::snapshot_macs(base, &places);
+            let snapshot = topology::snapshot_events(base, &places, &held, &inv.read_id, at_ms);
+            let mut b = topology::batch(
                 format!("{:016x}", rand::random::<u64>()),
                 generation,
                 &site.id,
@@ -1098,6 +1094,7 @@ impl Worker {
                 Some(history),
                 gap,
             );
+            b.snapshot_macs = macs;
             out.push(Batch {
                 topology: b,
                 places,

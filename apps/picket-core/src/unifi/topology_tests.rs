@@ -7,7 +7,8 @@ use super::{
 };
 use crate::logs::record::Rec;
 use picket_api::unifi::{
-    MAX_NEIGHBOURS, Topology, TopologyAck, TopologyEvent, TopologyGap, TopologyKind, TopologySource, Uplink,
+    MAX_NEIGHBOURS, PORT_LAG_MS, Topology, TopologyAck, TopologyEvent, TopologyGap, TopologyKind,
+    TopologySource, Uplink,
 };
 use rusqlite::{Connection, params};
 
@@ -968,4 +969,87 @@ fn a_truncated_candidate_lookup_cannot_establish_unique_identity() {
     store(&c, &snapshot("s1", T0, events));
     let ctx = at(&c, &rec(T0 + H, None, ip));
     assert!(ctx.mac.is_none() && ctx.flags.iter().any(|f| f == "address_reused"));
+}
+
+/// A snapshot the edge couldn't diff (after a restart) lists every MAC its read showed: one core
+/// still holds connected that the read left out departed then, so neither the address it held
+/// nor the port it shared names it afterwards. A MAC the history moved within the controller's
+/// lag before the read stays where the history put it; a resent batch stores nothing more.
+#[test]
+fn a_restart_snapshot_marks_unlisted_macs_departed() {
+    let c = db();
+    let ip = "192.168.1.50";
+    store(
+        &c,
+        &snapshot(
+            "b1",
+            T0 + H,
+            vec![
+                observed("s:1:l", T0 + H, LAPTOP, port(SW1, 3), &[ip]),
+                observed("s:1:g", T0 + H, GUEST1, port(SW1, 3), &["192.168.1.51"]),
+                observed("s:1:p", T0 + H, PHONE, ap(AP1), &["192.168.1.52"]),
+            ],
+        ),
+    );
+    let read = T0 + 10 * H;
+    // Plugged in just before the read, which doesn't show it yet.
+    store(
+        &c,
+        &history(
+            "b2",
+            T0 + H,
+            read,
+            vec![connected("p:1", read - PORT_LAG_MS / 2, HOST, port(SW1, 4))],
+        ),
+    );
+    let restart = Topology {
+        snapshot_macs: Some(vec![GUEST1.into(), PHONE.into()]),
+        ..snapshot(
+            "b3",
+            read,
+            vec![
+                observed("s:3:g", read, GUEST1, port(SW1, 3), &["192.168.1.51"]),
+                observed("s:3:p", read, PHONE, ap(AP1), &["192.168.1.52"]),
+            ],
+        )
+    };
+    let ack = store(&c, &restart);
+    assert_eq!((ack.stored, ack.duplicates), (1, 2), "only the laptop left");
+    assert_eq!(store(&c, &restart).stored, 0, "a resent batch adds nothing");
+
+    let before = at(&c, &rec(T0 + 5 * H, None, ip));
+    assert_eq!(
+        before.mac.as_deref(),
+        Some(LAPTOP),
+        "its history before the read stays"
+    );
+    let after = at(&c, &rec(read + 1, None, ip));
+    assert_eq!(after.mac, None, "the address names no one once it left");
+    let laptop = at(&c, &rec(read + 1, Some(LAPTOP), ip));
+    assert!(laptop.flags.contains(&"disconnected".to_string()));
+    assert_eq!(laptop.location, Location::Stale);
+    let guest = at(&c, &rec(read + 1, Some(GUEST1), "192.168.1.51"));
+    assert!(guest.neighbours.is_empty(), "{:?}", guest.neighbours);
+    let guest_before = at(&c, &rec(T0 + 5 * H, Some(GUEST1), "192.168.1.51"));
+    assert_eq!(guest_before.neighbours.len(), 1);
+    let host = at(&c, &rec(read + 1, Some(HOST), "192.168.1.53"));
+    assert_eq!(
+        (host.port, host.flags.contains(&"disconnected".to_string())),
+        (Some(4), false)
+    );
+    assert_eq!(
+        at(&c, &rec(read + 1, Some(PHONE), "192.168.1.52"))
+            .ap_mac
+            .as_deref(),
+        Some(AP1)
+    );
+
+    // Only with a snapshot, and only MACs.
+    let mut bad = restart.clone();
+    bad.snapshot_read = None;
+    bad.snapshot_ms = None;
+    assert!(bad.check().is_err());
+    let mut bad = restart;
+    bad.snapshot_macs = Some(vec!["AA:00:00:00:00:01".into()]);
+    assert!(bad.check().is_err());
 }

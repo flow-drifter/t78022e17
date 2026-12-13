@@ -127,9 +127,12 @@ pub struct Schema {
 /// site under the controller generation in force (`unifi_network_approvals`), and each network
 /// status row names the policy the edge reported it under (`unifi_network_status.redirect`,
 /// `ipv6`, `destination`).
+/// Version 44 tracks attempts to enrich alert context.
+/// Version 45: a membership row says whether the read listed the MAC
+/// (`unifi_membership.listed`), so retention can tell a departure from a device in no group.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 44,
+    version: 45,
     sql: CORE_SQL,
 };
 
@@ -2383,9 +2386,10 @@ CREATE INDEX unifi_writes_requested ON unifi_writes(requested_at);
 
 -- Where each client and UniFi device of a site was attached, and from when (#729): one row per
 -- change, from the designated edge's snapshots and the controller's history. at: at_ms as a
--- timestamp, for retention, which keeps each MAC's last row before the query-log window (its
--- state at the window's start). event_key: the edge's key, unique per site. generation: the
--- controller's the batch was read under; every join and retention pass stays within one.
+-- timestamp, for retention, which keeps each MAC's last row and last snapshot before the
+-- query-log window (its state at the window's start) while it is still in use there.
+-- event_key: the edge's key, unique per site. generation: the controller's the batch was read
+-- under; every join and retention pass stays within one.
 CREATE TABLE unifi_topology (
     id INTEGER PRIMARY KEY,
     generation TEXT NOT NULL,
@@ -2424,8 +2428,9 @@ CREATE INDEX unifi_topology_ips_ip ON unifi_topology_ips(ip);
 
 -- Each client's client groups and each UniFi device's tags as a site's complete reads listed
 -- them (#729), one row per change by MAC and generation, kept apart from the topology. objects:
--- the ids, sorted, space-separated; empty when in none or no longer listed. at: at_ms as a
--- timestamp, for retention, which keeps each MAC's last row before the query-log window.
+-- the ids, sorted, space-separated; empty when in none or no longer listed. listed: 0 when the
+-- read no longer listed the MAC. at: at_ms as a timestamp, for retention, which keeps each
+-- MAC's last row before the query-log window while it is still listed or changes in it.
 CREATE TABLE unifi_membership (
     id INTEGER PRIMARY KEY,
     generation TEXT NOT NULL,
@@ -2435,7 +2440,8 @@ CREATE TABLE unifi_membership (
     at TEXT NOT NULL,
     read_id TEXT NOT NULL,
     objects TEXT NOT NULL,
-    icon TEXT
+    icon TEXT,
+    listed INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX unifi_membership_mac ON unifi_membership(generation, site_id, mac, at_ms);
 CREATE INDEX unifi_membership_at ON unifi_membership(at);

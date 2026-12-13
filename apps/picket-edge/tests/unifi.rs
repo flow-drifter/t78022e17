@@ -1319,6 +1319,11 @@ async fn topology_follows_each_complete_read_and_resumes() {
         snapshot, 3,
         "the active client and both devices, again: {first:?}"
     );
+    assert_eq!(
+        first.snapshot_macs.as_ref().map(Vec::len),
+        Some(3),
+        "without a base the batch names every MAC the read showed"
+    );
     let mut history: Vec<&str> = first
         .events
         .iter()
@@ -1359,6 +1364,7 @@ async fn topology_follows_each_complete_read_and_resumes() {
         "nothing moved: {:?}",
         second.events
     );
+    assert_eq!(second.snapshot_macs, None, "a diff carries its own departures");
     assert_eq!(
         f.max_inflight.load(std::sync::atomic::Ordering::SeqCst),
         1,
