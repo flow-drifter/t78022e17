@@ -299,9 +299,12 @@ could confirm coverage. At 96 hours the three queries were outside the
 log API’s window and the alert still returned the same context. This
 checks visibility after expiry, independently of physical deletion.
 
-The regression check requires three alerts, each with a count of one and
-the corresponding edge, device and port. A device-free lookup must remain
-separate from all three.
+After grouping by device and edge, the same experiment at 24, 48 and
+71 hours produced three alerts in each run. Each had a count of one, its
+own edge and device, and evidence from only that pair. All three showed
+the original labelled port with stale confidence. At 96 hours each saved
+context was unchanged and the query API returned none of the three records.
+A separate provider test keeps device-free answers in their own alert.
 
 ## Gateway and controller recovery
 
