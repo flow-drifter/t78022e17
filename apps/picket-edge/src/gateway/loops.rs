@@ -52,35 +52,20 @@ impl Context {
     }
 }
 
-/// Picket's own listener endpoints under `cfg`: (address, port), `None` for a wildcard bind.
-fn listeners(cfg: &EdgeConfig) -> Vec<(Option<IpAddr>, u16)> {
-    cfg.listeners
-        .iter()
-        .filter_map(|l| l.bind.parse::<SocketAddr>().ok())
-        .filter(|a| a.port() != 0)
-        .map(|a| {
-            let ip = a.ip().to_canonical();
-            (Some(ip).filter(|i| !picket_api::is_unspecified(*i)), a.port())
-        })
-        .collect()
-}
-
-/// Whether `to` is one of Picket's listeners.
-fn is_picket(ctx: &Context, own: &[(Option<IpAddr>, u16)], to: SocketAddr) -> bool {
+/// A specific bind is a loop even before the first interface read. Only the IPv6
+/// wildcard is dual stack. For either wildcard the destination must also be local.
+fn is_picket(ctx: &Context, own: &[SocketAddr], to: SocketAddr) -> bool {
     let ip = to.ip().to_canonical();
-    ctx.is_local(ip)
-        && own
-            .iter()
-            .any(|(a, p)| *p == to.port() && a.is_none_or(|a| a == ip))
+    own.iter().any(|bind| {
+        let addr = bind.ip().to_canonical();
+        bind.port() != 0
+            && bind.port() == to.port()
+            && (addr == ip || (addr.is_unspecified() && (addr.is_ipv6() || ip.is_ipv4()) && ctx.is_local(ip)))
+    })
 }
 
 /// Why `to` loops back to Picket, if it does.
-fn why(
-    cfg: &EdgeConfig,
-    ctx: &Context,
-    own: &[(Option<IpAddr>, u16)],
-    to: SocketAddr,
-) -> Option<&'static str> {
+fn why(cfg: &EdgeConfig, ctx: &Context, own: &[SocketAddr], to: SocketAddr) -> Option<&'static str> {
     let ip = to.ip().to_canonical();
     if is_picket(ctx, own, to) {
         return Some("one of this edge's own listeners");
@@ -96,7 +81,7 @@ fn why(
 
 /// Every loop `cfg` would run into here, one line each; empty when there is none.
 pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
-    let own = listeners(cfg);
+    let own: Vec<SocketAddr> = cfg.listeners.iter().filter_map(|l| l.bind.parse().ok()).collect();
     let mut out = Vec::new();
     for (id, u) in &cfg.upstreams {
         let to = SocketAddr::new(u.ip, u.port);
@@ -200,6 +185,16 @@ pub fn read_dnsmasq(paths: &[&str]) -> Vec<SocketAddr> {
     out
 }
 
+/// System resolvers commonly manage /etc/resolv.conf through a symbolic link.
+/// Follow that trusted path with the same byte and regular-file limits.
+fn nameservers(path: &Path) -> Vec<IpAddr> {
+    crate::fsutil::read_bounded(path, MAX_FILE)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|text| parse_resolv_conf(&text))
+        .unwrap_or_default()
+}
+
 /// What this edge's host shows now.
 pub fn context(edge: &crate::edge::Edge) -> Context {
     let local = edge
@@ -224,9 +219,7 @@ pub fn context(edge: &crate::edge::Edge) -> Context {
                 .collect()
         })
         .unwrap_or_default();
-    let nameservers = read(Path::new(RESOLV_CONF))
-        .map(|t| parse_resolv_conf(&t))
-        .unwrap_or_default();
+    let nameservers = nameservers(Path::new(RESOLV_CONF));
     let forwarders = if edge.platform == crate::paths::HostPlatform::Unifi {
         read_dnsmasq(&crate::unifi::DNSMASQ_CONFIG)
     } else {
@@ -307,7 +300,24 @@ mod tests {
             ],
         );
         let f = find(&c, &ctx());
-        assert_eq!(f.len(), 3, "{f:?}");
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(!f.iter().any(|l| l.contains("\"v6\"")));
+        assert_eq!(
+            find(
+                &cfg(&["[::]:53"], &[("v6", "fd00::1", 53), ("v4", "127.0.0.1", 53)]),
+                &ctx()
+            )
+            .len(),
+            2
+        );
+        assert_eq!(
+            find(
+                &cfg(&["192.0.2.1:53"], &[("at_boot", "192.0.2.1", 53)]),
+                &Context::default()
+            )
+            .len(),
+            1
+        );
         assert!(f.iter().all(|l| l.contains("own listeners")), "{f:?}");
         assert!(!f.iter().any(|l| l.contains("\"out\"") || l.contains("lo-other")));
         // A specific bind loops only at its own address; port 0 matches nothing.
@@ -366,6 +376,22 @@ mod tests {
                 .any(|l| l.starts_with("forward zone \"corp\" (corp.example)")),
             "{f:?}"
         );
+    }
+
+    #[test]
+    fn the_system_nameserver_file_may_be_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        let stub = dir.path().join("stub.conf");
+        std::os::unix::fs::symlink(&stub, &path).unwrap();
+        std::fs::write(&stub, "nameserver 127.0.0.53\n").unwrap();
+        assert_eq!(nameservers(&path), [ip("127.0.0.53")]);
+        std::fs::write(
+            &stub,
+            format!("nameserver 127.0.0.53\n{}", " ".repeat(MAX_FILE as usize)),
+        )
+        .unwrap();
+        assert!(nameservers(&path).is_empty());
     }
 
     #[test]
