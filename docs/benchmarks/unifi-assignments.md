@@ -46,3 +46,32 @@ or establish the cost of refreshing assignments.
 
 See the [controller capability checks](unifi-network-api.md) for the limits
 of the network observations.
+
+## Collection overhead
+
+Two concurrent debug runs used Core at `9d104351` and the edge at `74968963`.
+Each had a standalone DNS listener and two additional edges. One enabled
+collection on the standalone edge for the two simulated sites above. The
+other left collection disabled. The load was a repeated UDP A query to the
+standalone listener over loopback, with three 30-second samples at 500
+queries/s after warm-up, followed by 15 minutes idle.
+
+| Measurement | Collection off | Collection on |
+| --- | ---: | ---: |
+| Idle CPU, Core / collector in cores | 0.0017 / 0.0005 | 0.0019 / 0.0006 |
+| Loaded CPU, Core / collector in cores, median | 0.0447 / 0.0440 | 0.0457 / 0.0453 |
+| Peak RSS sampled each second, Core / collector in MiB | 114.0 / 48.8 | 115.0 / 50.6 |
+| Loaded p99, median in µs | 169.3 | 204.0 |
+| Loaded p99, range in µs | 149.7–199.2 | 175.1–211.9 |
+| Successful replies during load | 45,000 | 45,000 |
+
+The simulator counted 14 requests at startup, zero during the load and 42
+during the three idle refreshes. At most one request was in flight. In a
+separate check, both integrated edges refused unverified local TCP and UDP
+sources without a controller request. An authenticated hint triggered a
+fresh read and left both unchanged assignment IDs intact.
+
+These observations fall within the proposed limits for collection. The
+timing samples exclude a simultaneous refresh and do not measure profile
+selection on an integrated edge or the cost of fetching port history and
+images. Repeat the comparison after integrating those paths.
