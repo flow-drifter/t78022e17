@@ -130,3 +130,25 @@ Under a separate continuous 500 queries/s load at `3d487523`, adding an
 unrelated group binding caused 68 refusals in 22,500 requests. The edge
 reported a missing assignment for 136 ms while replacing the old revision.
 Check continuity during activation separately from steady DNS latency.
+
+Repeating the same virtual Ethernet test at `a37ede3d` returned 22,500
+successful replies and zero refusals. The replacement reached the edge
+during the load without a missing-assignment warning. All 30 queries before
+and all 30 after the run succeeded. This check changes only the assignment
+while the active configuration remains the same.
+
+## Standalone network rules
+
+At `a37ede3d`, one standalone edge with a local client rule covering two
+networks selected the intended profile for four source addresses across
+two clients. All eight combinations of link, family and transport succeeded
+both before and after restarting the edge with Core unavailable. No UniFi
+controller was configured.
+
+A separate test set the per-device rate to one query per second, with the
+minimum burst of 300. The first routed source using the shared rule got
+300 successful replies and 10 refusals. The second routed source received
+eight refusals on its first eight queries. A directly connected client
+with a known MAC using the same rule received eight successful replies.
+The range correctly chose a profile but also shared a rate limit between
+routed sources whose MACs the edge could not see.

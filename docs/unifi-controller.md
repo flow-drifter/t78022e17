@@ -66,15 +66,34 @@ writes, the refresh period or the maximum age keeps the generation. See the
 [capability checks](benchmarks/unifi-network-api.md) for version and permission
 limits.
 
-The normal reconciliation interval is five minutes. The proposed default
-maximum age for a complete assignment is 24 hours. A failed read must not
-extend that lifetime, and neither does a longer maximum age: it applies from
-the next complete read. A read that loses client groups, device tags or
-adoption state that the snapshot had leaves that snapshot in force until it
-expires. Core refuses a read dated ahead of its clock, and issues nothing from
-a snapshot dated ahead of it after its clock is set back. A longer interval delays the response to access changes.
-Use a shorter lifetime when prompt revocation is more important than
-continuity during an outage. A temporary permission has its own expiry.
+## Assignment lifetime and recovery
+
+By default the controller is read every five minutes and each complete read
+can authorise access for up to 24 hours. Choose a shorter maximum age when
+prompt revocation matters more than continuity during an outage. A longer
+maximum age applies from the next complete read. Temporary permissions have
+their own expiry and still require access to the authorised profile.
+
+If a read fails, is truncated, or loses a previously available group, tag or
+adoption capability, Picket retains the last complete snapshot until its
+original deadline. Check the last successful read and the expiry shown in
+**Networks**. Core refuses future-dated reads and withholds snapshots that
+appear to come from the future after a clock correction.
+
+The edge checks both its synchronised wall clock and elapsed time since
+boot, including time suspended. A service restart in the same boot keeps
+that elapsed time. After a reboot or when the boot identity is unknown,
+the edge allows for up to 15 minutes and 15 seconds of unsaved elapsed
+time. Access can expire that much earlier. Restore time synchronisation
+and check for a new complete read before assuming a new expiry.
+
+A controller outage differs from a failed assignment download. When Core
+offers a replacement for the same site and running configuration, the edge
+can serve the unexpired assignment while it verifies the replacement. A
+failed download or verification stops access and triggers a review of
+temporary permissions. A restart during the download cannot restore the
+superseded assignment. Check connectivity to Core and the applied revision
+on the affected edge before creating a new temporary permission.
 
 ## Optional refresh hints
 
