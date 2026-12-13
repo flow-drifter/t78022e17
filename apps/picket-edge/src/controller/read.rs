@@ -17,7 +17,8 @@
 //! Group membership is read from both sides (a group's `members`, a client's
 //! `network_members_group_ids`) and joined, so each agrees with the other. A list over its bound
 //! is `truncated` and the read incomplete: a partial list is never sent as complete. Port
-//! history and NAT rules aren't read by this release (`port_history`, `nat`: false).
+//! history (`stat/event`) is read by [`super::topology`] after a complete read, and sets
+//! `port_history`; NAT rules aren't read by this release (`nat`: false).
 //!
 //! Text is cut to [`MAX_TEXT`] bytes and control characters dropped; MACs are lowercased; an
 //! object id the API couldn't have issued, or a subnet that doesn't parse, makes the read
@@ -204,7 +205,7 @@ pub struct WTag {
 }
 
 /// A number the API sends as a number or a string; anything else (or out of range) is absent.
-fn loose_u16<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+pub(crate) fn loose_u16<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
     let v = Option::<serde_json::Value>::deserialize(d)?;
     Ok(match v {
         Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|n| u16::try_from(n).ok()),

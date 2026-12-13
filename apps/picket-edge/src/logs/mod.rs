@@ -964,6 +964,8 @@ pub(crate) mod tests {
             network: None,
             assignment: None,
             refusal: None,
+            device_key: None,
+            ctags: vec![],
             qname: "example.com".into(),
             qtype: "A".into(),
             dnssec_ok: false,

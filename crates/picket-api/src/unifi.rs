@@ -447,6 +447,233 @@ pub struct WriteResult {
     pub at: i64,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Topology: designated edge → core (`POST /v1/unifi/topology`)
+
+/// Most events one topology batch carries.
+pub const MAX_TOPOLOGY_EVENTS: usize = 16_384;
+/// Most gaps one batch reports.
+pub const MAX_TOPOLOGY_GAPS: usize = 64;
+/// How far back the designated edge reads the controller's history: the usual query-log window.
+/// A longer interruption leaves an explicit gap.
+pub const TOPOLOGY_BACKFILL_MS: i64 = 72 * 3_600_000;
+/// How far each history read reaches back before the last one it delivered, so an event the
+/// controller recorded late is still read; core drops the repeats by key.
+pub const TOPOLOGY_OVERLAP_MS: i64 = 10 * 60_000;
+/// Events per history page, and most pages per site and read: past them the oldest part of the
+/// interval is left as a `truncated` gap rather than read without bound.
+pub const HISTORY_PAGE: usize = 1000;
+pub const MAX_HISTORY_PAGES: usize = 8;
+/// Two snapshots at most this far apart cover the time between them.
+pub const SNAPSHOT_GAP_MS: i64 = 15 * 60_000;
+/// Events this close to a query (either way) can't be ordered against it: clocks differ.
+pub const CLOCK_TOLERANCE_MS: i64 = 5_000;
+/// Most devices an event-time context lists as sharing a port.
+pub const MAX_NEIGHBOURS: usize = 16;
+/// Most uplink hops an event-time context follows.
+pub const MAX_PARENTS: usize = 4;
+
+/// What a topology event says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologyKind {
+    /// Seen here by a controller read.
+    #[default]
+    Observed,
+    /// The controller's history: it connected here.
+    Connected,
+    /// The controller's history: it roamed to this access point.
+    Roamed,
+    /// It left: the history says it disconnected, or a read no longer lists it as active.
+    Disconnected,
+}
+
+impl TopologyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Connected => "connected",
+            Self::Roamed => "roamed",
+            Self::Disconnected => "disconnected",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Observed, Self::Connected, Self::Roamed, Self::Disconnected]
+            .into_iter()
+            .find(|k| k.as_str() == s)
+    }
+}
+
+/// Where an event comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologySource {
+    /// A complete controller read (its active clients and devices).
+    #[default]
+    Snapshot,
+    /// The controller's event history (port and wireless connects, roams, disconnects).
+    History,
+}
+
+impl TopologySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::History => "history",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Snapshot, Self::History]
+            .into_iter()
+            .find(|k| k.as_str() == s)
+    }
+}
+
+/// One timestamped change of where a client or UniFi device is attached.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TopologyEvent {
+    /// Unique within the site: `h:<controller event id>` for history, `s:<read id>:<mac>` for a
+    /// snapshot. Core keeps an event once by key, so an overlapping or repeated read adds nothing.
+    pub key: String,
+    /// When, in Unix milliseconds: the controller's event time, or the read's `observed_at`.
+    pub at_ms: i64,
+    pub mac: String,
+    pub kind: TopologyKind,
+    pub source: TopologySource,
+    /// A UniFi device (switch, access point, gateway), whose uplink is its parent.
+    pub device: bool,
+    /// The controller's name for it (alias, else hostname, else device name) at the time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wired: Option<bool>,
+    pub uplink: Uplink,
+    /// Its addresses at the time (a snapshot's; history events carry none).
+    pub ips: Vec<IpAddr>,
+    /// The controller's time is ahead of the edge's by more than [`CLOCK_TOLERANCE_MS`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clock_ahead: bool,
+}
+
+/// A time core can't account for: no event there can be trusted to be complete.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TopologyGap {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    /// `truncated` (more history than [`MAX_HISTORY_PAGES`] pages), `unsupported` (the controller
+    /// has no readable history), `failed` (the history read failed), `backfill_bound` (the edge
+    /// was away longer than [`TOPOLOGY_BACKFILL_MS`]).
+    pub reason: String,
+}
+
+/// One site's topology since the last batch core acknowledged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Topology {
+    /// Random per batch; compares for equality only.
+    pub batch_id: String,
+    pub site: String,
+    /// The complete read whose active lists this batch's snapshot events come from, and its
+    /// time: every client and device the read listed is as its last event says. `None` for a
+    /// history-only batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_read: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_ms: Option<i64>,
+    /// The interval the history in this batch covers in full: every change the controller
+    /// recorded in it is here, or was in an earlier batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_from_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_to_ms: Option<i64>,
+    pub gaps: Vec<TopologyGap>,
+    pub events: Vec<TopologyEvent>,
+}
+
+/// Core's answer to `POST /v1/unifi/topology` (`200`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TopologyAck {
+    pub batch_id: String,
+    /// Events stored now.
+    pub stored: u32,
+    /// Events core already had (by key) or that repeat the device's state.
+    pub duplicates: u32,
+}
+
+impl Topology {
+    /// Checks the batch against this release's bounds and formats. An error names the first
+    /// problem.
+    pub fn check(&self) -> Result<(), String> {
+        if !is_object_id(&self.batch_id) {
+            return Err("batch_id: not an id".into());
+        }
+        if !is_object_id(&self.site) {
+            return Err("site: not a controller id".into());
+        }
+        if self.snapshot_read.is_some() != self.snapshot_ms.is_some() {
+            return Err("snapshot_read and snapshot_ms go together".into());
+        }
+        if let Some(r) = &self.snapshot_read
+            && !is_object_id(r)
+        {
+            return Err("snapshot_read: not an id".into());
+        }
+        match (self.history_from_ms, self.history_to_ms) {
+            (Some(f), Some(t)) if f > t => return Err("history: from after to".into()),
+            (Some(_), Some(_)) | (None, None) => {}
+            _ => return Err("history_from_ms and history_to_ms go together".into()),
+        }
+        if self.gaps.len() > MAX_TOPOLOGY_GAPS {
+            return Err(format!("gaps: over {MAX_TOPOLOGY_GAPS}"));
+        }
+        for g in &self.gaps {
+            if g.from_ms > g.to_ms || g.reason.is_empty() || !is_object_id(&g.reason) {
+                return Err("gap: an interval with a reason".into());
+            }
+        }
+        if self.events.len() > MAX_TOPOLOGY_EVENTS {
+            return Err(format!("events: over {MAX_TOPOLOGY_EVENTS}"));
+        }
+        let text = |s: &Option<String>| {
+            s.as_deref()
+                .is_none_or(|s| s.len() <= MAX_TEXT && !s.chars().any(char::is_control))
+        };
+        for e in &self.events {
+            if e.key.is_empty() || e.key.len() > 2 * MAX_TEXT || e.key.chars().any(char::is_control) {
+                return Err("event.key: 1 to 256 bytes without control characters".into());
+            }
+            if !is_mac(&e.mac) {
+                return Err(format!("event.mac: {:?} is not a lowercase MAC", e.mac));
+            }
+            if e.at_ms <= 0 {
+                return Err("event.at_ms: not a time".into());
+            }
+            if !text(&e.name) || !text(&e.uplink.essid) {
+                return Err(format!("event text: at most {MAX_TEXT} bytes"));
+            }
+            if e.network.as_deref().is_some_and(|n| !is_object_id(n)) {
+                return Err("event.network: not a controller id".into());
+            }
+            for m in [&e.uplink.switch_mac, &e.uplink.ap_mac].into_iter().flatten() {
+                if !is_mac(m) {
+                    return Err(format!("event uplink: {m:?} is not a lowercase MAC"));
+                }
+            }
+            if e.ips.len() > MAX_ADDRESSES {
+                return Err(format!("event.ips: over {MAX_ADDRESSES}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Assignment {
     /// The canonical bytes an edge fetches (`assignments/<fp>/<id>.json`) and core stores.
     pub fn canonical_bytes(&self) -> Vec<u8> {

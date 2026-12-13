@@ -271,6 +271,8 @@ impl<'a> QLog<'a> {
             network: None,
             assignment: None,
             refusal: None,
+            device_key: None,
+            ctags: vec![],
             qname: String::new(),
             qtype: String::new(),
             dnssec_ok: q.do_bit(),
