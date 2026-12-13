@@ -616,10 +616,17 @@ pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
 }
 
 /// The profile a device gets without a name in its request, on an integrated edge: for a
-/// temporary allow's governing profiles. Only a MAC verified at `ip` on its link counts (an
-/// address alone never carries an allow); `None` when it isn't, or the choice refuses.
-pub fn ordinary_profile(edge: &Edge, rt: &DnsRuntime, ip: IpAddr, mac: Mac) -> Option<Arc<str>> {
-    let r = resolve(edge, rt, ip, None, None);
+/// temporary allow's governing profiles. Only a MAC verified at `ip` on its link (`link`, the
+/// one its neighbour entry is on; else the route back's) counts (an address alone never
+/// carries an allow); `None` when it isn't, or the choice refuses.
+pub fn ordinary_profile(
+    edge: &Edge,
+    rt: &DnsRuntime,
+    ip: IpAddr,
+    link: Option<u32>,
+    mac: Mac,
+) -> Option<Arc<str>> {
+    let r = resolve(edge, rt, ip, link, None);
     if r.device.mac != Some(mac) {
         return None;
     }
@@ -629,12 +636,19 @@ pub fn ordinary_profile(edge: &Edge, rt: &DnsRuntime, ip: IpAddr, mac: Mac) -> O
     }
 }
 
-/// Whether the device `mac`, verified at `ip`, may use `profile` now: as its ordinary profile
-/// or by naming it. A temporary allow made under a profile the assignment no longer authorises
-/// for the device ends (#729).
-pub fn authorised(edge: &Edge, rt: &DnsRuntime, ip: IpAddr, mac: Mac, profile: &str) -> bool {
+/// Whether the device `mac`, verified at `ip` (on `link`, as [`ordinary_profile`]), may use
+/// `profile` now: as its ordinary profile or by naming it. A temporary allow made under a
+/// profile the assignment no longer authorises for the device ends (#729).
+pub fn authorised(
+    edge: &Edge,
+    rt: &DnsRuntime,
+    ip: IpAddr,
+    link: Option<u32>,
+    mac: Mac,
+    profile: &str,
+) -> bool {
     let ok = |named| {
-        let r = resolve(edge, rt, ip, None, named);
+        let r = resolve(edge, rt, ip, link, named);
         r.device.mac == Some(mac) && matches!(&r.choice, Choice::Profile(p) if &**p == profile)
     };
     ok(None) || ok(Some(profile))
