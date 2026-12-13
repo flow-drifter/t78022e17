@@ -431,15 +431,33 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
 /// complete read clears it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_old_snapshot_expires() {
-    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 900})).await;
+    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 86400})).await;
     let old = Timestamp::now() - jiff::SignedDuration::from_secs(1000);
     let (st, v) = post_read(&c, &e1, &read("r1", old, true, false, "Emma")).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let l = lease(&e1, None).await;
-    assert!(
-        l["expires_at"].as_i64().unwrap() < Timestamp::now().as_second(),
-        "{l}"
+    let initial = lease(&e1, None).await;
+    assert!(initial["expires_at"].as_i64().unwrap() > Timestamp::now().as_second());
+    let (_, controller) = get(&c, "/unifi/controller").await;
+    for age in [900, 86400] {
+        let body = json!({"edge": e1.id, "url": controller["url"], "api_key_secret": "unifi_key", "refresh_s": 60, "max_age_s": age});
+        let (st, v) = send_ui(&c, Method::PUT, "/unifi/controller", Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (_, status) = get(&c, "/unifi/status").await;
+        assert_eq!(status["sites"][0]["freshness"], "expired", "{status}");
+    }
+    let mut retry = common::wait::Retry::new(
+        Duration::from_secs(60),
+        Duration::from_millis(10),
+        Duration::from_millis(100),
     );
+    loop {
+        let l = lease(&e1, None).await;
+        assert_eq!(l["id"], initial["id"]);
+        if l["expires_at"].as_i64().unwrap() < Timestamp::now().as_second() {
+            break;
+        }
+        assert!(retry.again().await, "lease not shortened: {l}");
+    }
     let (_, status) = get(&c, "/unifi/status").await;
     assert_eq!(status["sites"][0]["freshness"], "expired", "{status}");
     assert!(

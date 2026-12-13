@@ -604,7 +604,12 @@ pub fn resolve_arrived(
                     }
                 }
                 Refusal::GroupConflict | Refusal::TagConflict => {
-                    if let Some(m) = s.mac {
+                    let mac = if s.local && s.origin == Verdict::Gateway {
+                        gateway(a).and_then(|d| parse_mac(&d.mac))
+                    } else {
+                        s.mac
+                    };
+                    if let Some(m) = mac {
                         raise_conflict(edge, &c, &held, sel.network, r, &m);
                     }
                 }
@@ -689,7 +694,7 @@ pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
             Some(("group", mac)) => a.client(mac).is_some_and(|x| x.profiles.len() > 1),
             Some(("tag", mac)) => a
                 .device(mac)
-                .is_some_and(|x| x.adoption == Adoption::Adopted && !x.is_gateway && x.profiles.len() > 1),
+                .is_some_and(|x| x.adoption == Adoption::Adopted && x.profiles.len() > 1),
             _ => false,
         });
         if !still {

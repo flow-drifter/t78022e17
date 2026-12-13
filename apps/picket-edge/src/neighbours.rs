@@ -325,6 +325,9 @@ impl Neighbours {
             match self.watch().await {
                 Ok(()) => {}
                 Err(e) => {
+                    // The previous dump can no longer prove who holds a reused address.
+                    // Publish departures before retrying, including to firewall subscribers.
+                    self.replace_on(&[]);
                     if self.available.swap(false, Relaxed) {
                         warned = false;
                     }

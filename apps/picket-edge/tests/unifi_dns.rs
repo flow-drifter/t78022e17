@@ -1546,6 +1546,21 @@ async fn only_a_proven_local_origin_gets_the_gateways_profile() {
         "gateway_unverified"
     );
 
+    let mut conflicting = assignment();
+    let gw = conflicting.devices.iter_mut().find(|d| d.is_gateway).unwrap();
+    gw.profiles.push("home".into());
+    let key = format!("tag:{}", gw.mac);
+    env.assign(&conflicting, 3600).await;
+    let (_sender, peer, ours) = Sender::open("127.0.0.1", Proto::Udp);
+    assert_eq!(
+        env.ask_at(peer, Some(ours), None, Proto::Udp, None, "conflict.example")
+            .await,
+        Refused
+    );
+    assert!(env.edge().conditions.is_set(CONFLICT, Some(&key)));
+    env.assign(&assignment(), 3600).await;
+    assert!(wait_until(T, || !env.edge().conditions.is_set(CONFLICT, Some(&key))).await);
+
     // The same owner starts serving DNS: from its very next query on, though the last read of
     // bound sockets is only a moment old, its queries may be someone else's.
     let (_s, peer, ours) = Sender::open("127.0.0.1", Proto::Udp);

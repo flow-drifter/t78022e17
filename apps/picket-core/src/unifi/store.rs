@@ -133,6 +133,12 @@ pub fn put_controller(c: &mut Connection, v: &Controller) -> CoreResult<Controll
             v.updated_at
         ],
     )?;
+    // Shortening the lifetime revokes the tail of every current lease. Only a
+    // fresh read can start another one, even if the operator raises the limit again.
+    tx.execute(
+        "UPDATE unifi_sites SET max_age_s = ?1 WHERE max_age_s > ?1",
+        [crate::util::sat_i64(v.max_age_s)],
+    )?;
     tx.commit()?;
     Ok(v)
 }

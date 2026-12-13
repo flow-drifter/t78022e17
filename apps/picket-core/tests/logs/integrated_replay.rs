@@ -139,6 +139,15 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
     let kids = vec!["kids".to_string()];
     let mut standalone = s.q("b-i", 7, now, "kids.example", "allow", Value::Null);
     standalone["versions"] = versions.clone();
+    // A proven local gateway has an address key and mapped tags, but no ingress MAC.
+    let mut gateway = s.q("b-i", 8, now, "kids.example", "allow", Value::Null);
+    gateway["versions"] = versions.clone();
+    gateway["assignment"] = json!(kept);
+    gateway["selected"] = json!("device_tag");
+    gateway["device_key"] = json!("addr:127.0.0.1");
+    gateway["source_addr"] = json!("127.0.0.1");
+    gateway["device"] = json!("127.0.0.1");
+    gateway["ctags"] = json!(kids);
     s.post(vec![
         // 1: tagged `kids` when it was served.
         rec(1, "kids.example", MAC1, &kept, &kids),
@@ -153,6 +162,7 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
         rec(6, "kids.example", MAC1, &gone, &sixteen()),
         // 7: a standalone edge's record still takes its client entry's tags.
         standalone,
+        gateway,
     ])
     .await;
     s.drain().await;
@@ -164,6 +174,7 @@ async fn trial_replays_each_integrated_record_with_its_own_client_and_tags() {
             (3, "mac.example".to_string()),
             (5, "kids.example".to_string()),
             (7, "kids.example".to_string()),
+            (8, "kids.example".to_string()),
         ],
         "only the records the edge itself would have matched"
     );

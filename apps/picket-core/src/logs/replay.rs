@@ -1898,17 +1898,17 @@ impl ClientCtx {
             tags: Vec::new(),
             identity_known: false,
         };
-        let mac = match (
+        let names = match (
             r.device_key.as_deref().and_then(|k| k.split_once(':')),
             r.mac.as_deref(),
         ) {
-            (Some(("mac", k)), Some(m)) if k == m => m,
-            // No MAC on ingress: no name and no tags.
-            (Some(("addr", _)), None) => return Ok(known(Vec::new(), Vec::new())),
+            (Some(("mac", k)), Some(m)) if k == m => vec![m.to_owned()],
+            // A verified local gateway carries tags but has no ingress MAC.
+            (Some(("addr", _)), None) => Vec::new(),
             _ => return Ok(unknown),
         };
         Ok(match exact_ctags(c, r)? {
-            Some(t) => known(vec![mac.to_owned()], t),
+            Some(t) => known(names, t),
             None => unknown,
         })
     }
