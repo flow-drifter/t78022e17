@@ -3,6 +3,14 @@
 `dns` and `ip` rules must decide as AdGuard Home v1.0.0 decides with urlfilter v0.23.x
 (rules.md §3; README §2 "AdGuard parity"). This crate checks that in these layers.
 
+Picket reads an adblock network rule that ends with a comment (whitespace, `#`, then the rest of
+the line) as the rule without it: `||x.example^$badfilter  # note` is `||x.example^$badfilter`, as
+uBlock Origin reads it. urlfilter strips `#` comments only from hosts lines and drops such a network
+rule (`unknown filter modifier`), so Picket keeps rules AdGuard drops there. A `#` with no
+whitespace before it stays rule text (`||x.example^#y`, `example.org##.ad`), and so does one
+before a regex rule's last `/` (`/[ #a-z]+\.example/`). The corpus group "a
+network rule may end with a comment (picket)" checks it.
+
 Picket deliberately validates literal A-labels with the same UTS 46 policy as Unicode feed text.
 Urlfilter’s eight-byte minimum misclassifies short valid labels such as `xn--9ca` (é). Picket
 classifies valid short literals as names and reports invalid literal encodings as line errors.
