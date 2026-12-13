@@ -307,3 +307,14 @@ With the same user separation and a wildcard listener, a second run
 moved the listener to a new port. The controller updated both rules by ID.
 All eight probes succeeded on each side of the move. Turning redirection
 off deleted both rules and cleared the outstanding cleanup in Core.
+
+With separate listeners for the two families, four direct probes and all
+eight redirected probes succeeded. In a second run the simulated
+controller accepted the IPv4 change but refused the IPv6 update. Eight
+rounds of eight probes all succeeded, including four rounds after restarting
+the edge while IPv6 still used the old listener. The new configuration
+did not gain verified coverage during the partial update.
+
+Replacing the controller suspended the network policy and its DNS profile
+binding. No rule was written until confirmation under the new controller.
+A policy for a network absent from the new read could still be turned off.
