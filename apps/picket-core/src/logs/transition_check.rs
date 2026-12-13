@@ -3183,10 +3183,20 @@ fn load_window_page(
                 "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.rowid > ?3 ORDER BY e.rowid LIMIT ?4",
                 params![w.edge_id, w.attempt_id, after_rowid, fetch],
             )?;
-            for r in rows {
+            for mut r in rows {
                 if out.len() >= limit {
                     has_more = true;
                     break 'hours;
+                }
+                if transition && r.assignment.is_some() {
+                    // The edge sends the verified identity once, in the key. Never look it
+                    // up by address or use current membership for this historical check.
+                    r.mac = r
+                        .device_key
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("mac:"))
+                        .filter(|m| picket_api::unifi::is_mac(m))
+                        .map(str::to_owned);
                 }
                 out.push((key.clone(), r));
             }

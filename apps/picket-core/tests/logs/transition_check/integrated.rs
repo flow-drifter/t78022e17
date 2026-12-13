@@ -1,6 +1,6 @@
 //! An integrated edge's window (#729): each record is replayed under the profile its own
 //! assignment chose, never the standalone choice of client entries or the default profile, with
-//! the `$client` and `$ctag` it was served with. A transition-only record keeps no device, so a
+//! the `$client` and `$ctag` it was served with. When a check has no verified identity, a
 //! rule that turns on it leaves that record indeterminate; others are still judged.
 
 use super::*;
@@ -84,13 +84,16 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
                 r["device_key"] = json!(format!("mac:{m}"));
                 r["ctags"] = json!(ctags);
             }
-            // A transition-only record: the query log keeps it nowhere, and it keeps no device.
+            // A transition record with no verified identity.
             None => r["t"] = json!("transition"),
         }
         r
     };
     let tag_block =
         json!({"step": 3, "bundle": "b-tag", "key": "kids.example", "kind": "subs", "stage": "query"});
+    let mut check = rec(25, "kids.example", "block", tag_block.clone(), None, &[]);
+    check["device_key"] = json!(format!("mac:{MAC1}"));
+    check["ctags"] = json!(["kids"]);
     s.post(vec![
         ev("boot-1", 20, t0, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20})),
         // Blocked for its `kids` tag: both revisions block it too.
@@ -101,15 +104,17 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
         rec(23, "kids.example", "allow", Value::Null, None, &[]),
         // Transition-only, no rule on who asked: a false allow.
         rec(24, "ads.example", "allow", Value::Null, None, &[]),
-        ev("boot-1", 25, t0, "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20, "seq_end": 25})),
+        // The temporary check carries exactly the key and tags the edge applied.
+        check,
+        ev("boot-1", 26, t0, "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20, "seq_end": 26})),
     ])
     .await;
     s.drain().await;
 
     let w = window_row(&s, aid).await;
     assert_eq!(w["status"], "checked", "{w}");
-    assert_eq!(w["checked_count"], 4, "{w}");
-    assert_eq!(w["determined_count"], 3, "{w}");
+    assert_eq!(w["checked_count"], 5, "{w}");
+    assert_eq!(w["determined_count"], 4, "{w}");
     assert_eq!(w["indeterminate_count"], 1, "{w}");
     assert_eq!(w["false_blocks"], 0, "{w}");
     assert_eq!(w["false_allows"], 1, "{w}");

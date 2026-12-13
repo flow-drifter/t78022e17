@@ -18,7 +18,7 @@ use rusqlite::{Connection, ToSql};
 pub const LOGS_DIR: &str = "logs";
 
 /// The log schema version of partitions this release creates (`PRAGMA user_version`).
-pub const LOG_SCHEMA_VERSION: u32 = 8;
+pub const LOG_SCHEMA_VERSION: u32 = 9;
 
 /// The table of `q` records only core's transition replay takes (decision record 0043): the
 /// profile's `query_log` doesn't keep them. Nothing but the replay reads it; its rows go once
@@ -41,8 +41,8 @@ pub const TRANSITION_ONLY: &str = "transition_only";
 /// dedupe, and `transition_only_totals`, its counts per attempt, for the window's; decision record
 /// 0043), and the UniFi evidence of an integrated edge's record (v8, #729): `events.mac`,
 /// `events.network`, `events.assignment`, `events.refusal`, `events.device_key` and
-/// `events.ctags` (space-separated). Only `events` has them: the transition replay doesn't read
-/// them. Core's progress through a
+/// `events.ctags` (space-separated). Temporary transition checks (v9) use the assignment,
+/// refusal, device key and tags for policy replay. Core's progress through a
 /// partition (the analysis, retro-match) is kept in core.db, never here, so it works on
 /// partitions of every version. Later versions only add tables and nullable or defaulted columns.
 pub const LOG_SCHEMA: &str = r#"
@@ -198,6 +198,10 @@ CREATE TABLE IF NOT EXISTS transition_only (
     timings_json TEXT,
     reason_json TEXT,
     edns_json TEXT,
+    assignment TEXT,
+    refusal TEXT,
+    device_key TEXT,
+    ctags TEXT,
     selected TEXT,
     attempt_id TEXT NOT NULL,
     publication_id INTEGER,

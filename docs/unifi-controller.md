@@ -152,12 +152,25 @@ revision named in the query. If that revision is unavailable, Core cannot
 verify a match that depends on the missing identity information. Renaming a
 client or changing its group today cannot supply yesterday’s identity.
 
-Temporary checks during a rule update follow the
-[transition retention policy](decisions/0043-transition-replay-without-query-records.md).
-They can include the source address and device in the temporary record.
-They have no separate verified MAC, device key or policy tags. For a UniFi
-query, a check that needs those fields stays indeterminate. A device-free
-lookup check has no address or device to locate.
+### What logging changes
+
+**Query log** limits internal traffic, processing and storage. Choosing
+**None** stops ordinary query records for that profile. Configured checks
+still run. A lookup check sends Core the name, type and profile without
+identifying the device.
+
+During a rule update, Core also checks queries that the log skips. An
+integrated edge sends the device key once, along with the applied policy
+tags, assignment revision and DNS decision. This lets Core evaluate
+`$client` and `$ctag` without a second MAC field or a topology lookup.
+These records follow the [temporary replay retention rules](decisions/0043-transition-replay-without-query-records.md).
+A replay alert can keep a copy as evidence.
+
+**External privacy** applies independently of logging. An upstream resolver
+or lookup service may learn a queried name even when the log is off.
+Review the configured destinations and lookup scopes before enabling them.
+Picket keeps UniFi device identity and topology out of those requests.
+See [what leaves Picket](decisions/0042-checks-without-query-records.md#internal-processing-and-external-privacy).
 
 ## Investigating a query or a replayed alert
 

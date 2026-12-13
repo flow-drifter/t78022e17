@@ -1134,8 +1134,8 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
     // record keeps no waterfall: nothing shows it (decision record 0043).
     let trace = q.us.trace.take();
     let trace_json = if transition_only { None } else { json_opt(&trace) };
-    // A transition-only record serves core's replay alone: it never carries the device's MAC,
-    // network, key or tags, whatever the edge sent.
+    // Integrated replay needs the key and tags. The network and duplicate MAC are only
+    // for the query log. Standalone replay uses the original device name.
     let who = asker_of(&q);
     let device = |v: Option<String>| v.filter(|_| !transition_only);
     let integrated = q.assignment.is_some()
@@ -1192,8 +1192,8 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         network: device(who.network),
         assignment: who.assignment,
         refusal: who.refusal,
-        device_key: device(who.device_key),
-        ctags: device(who.ctags),
+        device_key: who.device_key,
+        ctags: who.ctags,
         transition_only,
     }
 }

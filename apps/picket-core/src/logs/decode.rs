@@ -1001,10 +1001,9 @@ mod tests {
         assert!(!q.transition_only);
     }
 
-    /// #729: a transition record never stores the device's MAC, network, key or tags, even when
-    /// an edge sends them; a kept query record keeps them.
+    /// A UniFi transition check only needs one identity and the applied tags.
     #[test]
-    fn transition_records_store_no_device_evidence() {
+    fn transition_records_keep_only_the_identity_inputs_for_replay() {
         let c = ctx();
         let evidence = r#""mac":"aa:00:00:00:00:01","network":"n1","device_key":"addr:192.0.2.7","ctags":["kid"],"answers""#;
         let kept = Q.replace(r#""answers""#, evidence);
@@ -1024,9 +1023,8 @@ mod tests {
             panic!()
         };
         let row = crate::logs::ingest::event_row("e1", q);
-        assert_eq!(
-            (row.device, row.mac, row.network, row.device_key, row.ctags),
-            (None, None, None, None, None)
-        );
+        assert_eq!((row.device, row.mac, row.network), (None, None, None));
+        assert_eq!(row.device_key.as_deref(), Some("addr:192.0.2.7"));
+        assert_eq!(row.ctags.as_deref(), Some("kid"));
     }
 }

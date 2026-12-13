@@ -154,7 +154,7 @@ fn assignment() -> Assignment {
             client(1, &["kids"], &["kid"]),
             client(2, &["home", "kids"], &[]),
             client(3, &["adults", "kids"], &[]),
-            client(4, &["quiet"], &[]),
+            client(4, &["quiet"], &["school"]),
         ],
         devices: vec![
             device(10, Adoption::Adopted, &["infra"]),
@@ -761,8 +761,8 @@ async fn the_assignment_matrix_decides_every_source() {
     );
     assert_eq!(udp("192.168.10.5", LAN, "blocked.example").await, Blocked);
 
-    // Privacy: a profile that logs nothing keeps nothing, and a transition record kept only for
-    // core's replay names the assignment but neither the MAC nor the network.
+    // During an update the check still gets the identity inputs for replay once. Neither
+    // query gets an ordinary log record.
     assert_eq!(udp("192.168.10.4", LAN, "quiet.example").await, Answered);
     set_attempt(&edge, Some("attempt-1"));
     assert_eq!(udp("192.168.10.4", LAN, "replay.example").await, Answered);
@@ -771,12 +771,9 @@ async fn the_assignment_matrix_decides_every_source() {
     assert_eq!(t["assignment"], id.as_str());
     assert_eq!(t["profile"], "quiet");
     assert!(t["device"].is_null(), "{t}");
-    assert!(
-        ["mac", "network", "device_key", "ctags"]
-            .iter()
-            .all(|k| t.get(*k).is_none()),
-        "{t}"
-    );
+    assert_eq!(t["device_key"], format!("mac:{}", mac_text(4)));
+    assert_eq!(t["ctags"], json!(["school"]));
+    assert!(["mac", "network"].iter().all(|k| t.get(*k).is_none()), "{t}");
     assert!(
         env.records("q")
             .iter()
@@ -1764,15 +1761,11 @@ async fn the_gateways_own_answers_are_its_only_grants() {
     assert!(chain.iter().any(|r| r == "-j PICKET-GW"), "{chain:#?}");
     let gw = h.b.rules(Family::V4, "PICKET-GW");
     let core = env.core.url();
-    let core_ip = core
-        .trim_start_matches("https://")
-        .rsplit_once(':')
-        .unwrap()
-        .0
-        .to_owned();
+    let (core_ip, core_port) = core.trim_start_matches("https://").rsplit_once(':').unwrap();
+    let endpoint = format!("-d {core_ip}/32 -p tcp -m tcp --dport {core_port} ");
     assert!(
         gw.iter()
-            .any(|r| r.contains(&format!("{core_ip}/32")) && r.contains("picket protect core")),
+            .any(|r| r.starts_with(&endpoint) && r.ends_with("-j ACCEPT")),
         "{gw:#?}"
     );
 

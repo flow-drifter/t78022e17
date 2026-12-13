@@ -408,10 +408,8 @@ impl<'a> QLog<'a> {
     }
 
     /// Fills the fields every kept record carries. The record names the versions of the active
-    /// state the query loaded. On an integrated edge it names the
-    /// assignment the choice was made under and why it refused; the MAC, the network, the
-    /// device's key and its `$ctag` values only on a record its profile's `query_log` keeps
-    /// (`kept`), never on a transition record kept only for core's replay.
+    /// state the query loaded. A UniFi transition check needs the assignment, device key
+    /// and tags for replay. The query log also shows the network and separate MAC.
     fn fill(&mut self, kept: bool) {
         let r = &mut self.rec;
         r.listener = self.inb.listener.to_owned();
@@ -425,8 +423,7 @@ impl<'a> QLog<'a> {
         if let Some(rc) = self.rcode {
             r.rcode = picket_wire::types::RcodeText(rc).to_string();
         }
-        // On integrated edges the display name is the MAC too. Transition replay uses the
-        // recorded choice and must not recover a device hidden by the logging policy.
+        // The integrated device key already names the MAC. Only the log needs a display name.
         if (kept || self.assigned.is_none())
             && let Some((rt, d)) = self.device
         {
@@ -438,10 +435,10 @@ impl<'a> QLog<'a> {
             if kept {
                 r.mac = a.device.mac.map(|m| crate::neighbours::format_mac(&m));
                 r.network = a.network().map(str::to_owned);
-                r.ctags = a.ctags().to_vec();
             }
+            r.ctags = a.ctags().to_vec();
         }
-        if kept {
+        if kept || self.assigned.is_some() {
             r.device_key = self.dkey.map(record_key);
         }
         r.profile = self.profile.as_deref().map(str::to_owned);

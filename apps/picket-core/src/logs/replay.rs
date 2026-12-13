@@ -1882,7 +1882,7 @@ impl ClientCtx {
     /// ingress (none for a source without one), `$ctag` the tags the assignment the record names
     /// maps to that MAC. The tags are the record's own, or, where it may have cut them
     /// ([`MAX_RECORD_CTAGS`]), that exact assignment's while core keeps it. Unknown for a record
-    /// that keeps no device (a transition-only record) or whose tags can't be told: never
+    /// that lacks a verified key or whose tags cannot be established: never
     /// another assignment's, a client entry's or the topology's.
     pub fn integrated(c: &Connection, r: &Rec) -> Result<ClientCtx> {
         let ip = r.client_ip.parse().ok();
@@ -1903,7 +1903,7 @@ impl ClientCtx {
             r.mac.as_deref(),
         ) {
             (Some(("mac", k)), Some(m)) if k == m => vec![m.to_owned()],
-            // A verified local gateway carries tags but has no ingress MAC.
+            // A routed source can have a verified address without a MAC.
             (Some(("addr", _)), None) => Vec::new(),
             _ => return Ok(unknown),
         };

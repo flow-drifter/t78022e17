@@ -562,6 +562,10 @@ fn insert_transition_row(
         ("attempt_id", &row.attempt_id),
         ("publication_id", &row.publication_id),
         ("temp_allowed", &temp_allowed),
+        ("assignment", &row.assignment),
+        ("refusal", &row.refusal),
+        ("device_key", &row.device_key),
+        ("ctags", &row.ctags),
     ];
     p.insert(TRANSITION_ONLY, &values, false)?;
     Ok(RowOutcome::Inserted {
