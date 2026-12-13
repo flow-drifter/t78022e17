@@ -1,7 +1,11 @@
-//! Webhook hints (#729), when `edge.json` enables them (`unifi_webhook`): the controller's alarm
-//! webhook POSTs to `/unifi/hint/<token>` (or with `Authorization: Bearer <token>`), and the
-//! edge reads the controller soon. A hint carries nothing the edge believes: its body is read
-//! (bounded) and dropped, and only the API read that follows says what changed.
+//! Webhook hints (#729), when `edge.json` enables them (`unifi_webhook`): a sender POSTs to
+//! `/unifi/hint` with `Authorization: Bearer <token>`, and the edge reads the controller soon. A
+//! hint carries nothing the edge believes: its body is read (bounded) and dropped, and only the
+//! API read that follows says what changed.
+//!
+//! The listener binds a loopback address only (`edge.json` refuses another): a remote sender
+//! reaches it through a local reverse proxy terminating HTTPS. The token travels only in the
+//! header, never in a URL, where proxies and access logs keep it.
 //!
 //! Bounded: [`MAX_CONNECTIONS`] connections at once, headers within [`HEADER_TIMEOUT`], bodies of
 //! at most [`MAX_BODY`] bytes, and accepted hints at most one per [`HINT_EVERY`] with a burst of
@@ -32,8 +36,8 @@ pub const MAX_BODY: usize = 64 << 10;
 /// One hint per this long, after a burst.
 pub const HINT_EVERY: Duration = Duration::from_secs(10);
 pub const BURST: u32 = 3;
-/// The path a hint is posted to, before the token.
-pub const PATH: &str = "/unifi/hint/";
+/// The path a hint is posted to.
+pub const PATH: &str = "/unifi/hint";
 
 /// `unifi_webhook` in `edge.json`.
 #[derive(Clone, PartialEq, Eq)]
@@ -51,6 +55,11 @@ impl std::fmt::Debug for WebhookConfig {
 }
 
 impl WebhookConfig {
+    /// The listener must be on loopback: the hint speaks plain HTTP.
+    pub fn listen_ok(a: &SocketAddr) -> bool {
+        a.ip().is_loopback()
+    }
+
     /// A token is 32–128 of `A-Za-z0-9_-`.
     pub fn token_ok(t: &str) -> bool {
         (32..=128).contains(&t.len())
@@ -102,25 +111,19 @@ fn reply(s: StatusCode) -> Response<Full<Bytes>> {
 }
 
 impl Hook {
-    /// The token a request presents, by path or bearer header.
+    /// The token a request presents in its bearer header.
     fn presented(req: &Request<Incoming>) -> Option<String> {
-        if let Some(t) = req.uri().path().strip_prefix(PATH) {
-            return Some(t.to_owned());
-        }
-        if req.uri().path().trim_end_matches('/') == PATH.trim_end_matches('/') {
-            return req
-                .headers()
-                .get(header::AUTHORIZATION)?
-                .to_str()
-                .ok()?
-                .strip_prefix("Bearer ")
-                .map(str::to_owned);
-        }
-        None
+        req.headers()
+            .get(header::AUTHORIZATION)?
+            .to_str()
+            .ok()?
+            .strip_prefix("Bearer ")
+            .map(str::to_owned)
     }
 
     async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
-        if !req.uri().path().starts_with(PATH.trim_end_matches('/')) {
+        // The path alone: a query (or a token appended to the path) isn't this route.
+        if req.uri().path() != PATH || req.uri().query().is_some() {
             return reply(StatusCode::NOT_FOUND);
         }
         if req.method() != Method::POST {
@@ -149,6 +152,10 @@ impl Hook {
 
 /// Serves hints on `cfg.listen` until the task is dropped.
 pub async fn run(controller: Arc<Controller>, cfg: WebhookConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        WebhookConfig::listen_ok(&cfg.listen),
+        "the UniFi hint listener binds loopback only"
+    );
     let listener = TcpListener::bind(cfg.listen).await?;
     serve(listener, controller, &cfg.token).await
 }
@@ -217,6 +224,10 @@ mod tests {
             token: "s3cr3t".repeat(8),
         };
         assert!(!format!("{c:?}").contains("s3cr3t"));
+        assert!(WebhookConfig::listen_ok(&"127.0.0.1:9".parse().unwrap()));
+        assert!(WebhookConfig::listen_ok(&"[::1]:9".parse().unwrap()));
+        assert!(!WebhookConfig::listen_ok(&"0.0.0.0:9".parse().unwrap()));
+        assert!(!WebhookConfig::listen_ok(&"192.168.1.2:9".parse().unwrap()));
     }
 
     async fn post(addr: SocketAddr, path: &str, bearer: Option<&str>) -> u16 {
@@ -248,18 +259,19 @@ mod tests {
         let c = Arc::clone(&controller);
         let t = token.clone();
         let task = tokio::spawn(async move { serve(listener, c, &t).await });
-        assert_eq!(post(addr, &format!("{PATH}{}", "x".repeat(40)), None).await, 401);
+        assert_eq!(post(addr, PATH, Some(&"x".repeat(40))).await, 401);
+        assert_eq!(post(addr, PATH, None).await, 401);
         assert!(!controller.hinted.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(post(addr, "/other", None).await, 404);
-        assert_eq!(post(addr, &format!("{PATH}{token}"), None).await, 202);
+        assert_eq!(post(addr, "/other", Some(&token)).await, 404);
+        // A token in the URL is never taken.
+        assert_eq!(post(addr, &format!("{PATH}/{token}"), None).await, 404);
+        assert_eq!(post(addr, &format!("{PATH}?token={token}"), None).await, 404);
+        assert!(!controller.hinted.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(post(addr, PATH, Some(&token)).await, 202);
         assert!(controller.hinted.swap(false, std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(post(addr, "/unifi/hint", Some(&token)).await, 202);
-        assert_eq!(post(addr, &format!("{PATH}{token}"), None).await, 202);
-        assert_eq!(
-            post(addr, &format!("{PATH}{token}"), None).await,
-            429,
-            "over the burst"
-        );
+        assert_eq!(post(addr, PATH, Some(&token)).await, 202);
+        assert_eq!(post(addr, PATH, Some(&token)).await, 202);
+        assert_eq!(post(addr, PATH, Some(&token)).await, 429, "over the burst");
         task.abort();
     }
 }

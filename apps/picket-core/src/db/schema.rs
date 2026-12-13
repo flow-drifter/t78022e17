@@ -2145,9 +2145,12 @@ CREATE TABLE preset_pending (
 
 -- UniFi (#729) ---------------------------------------------------------------------------
 -- The controller the designated edge (edge_id) reads and writes; one row at most. The API key
--- is the secret api_key_secret names: never stored here.
+-- is the secret api_key_secret names: never stored here. generation: random, new whenever the
+-- console, key, trust or designated edge changes (compared for equality only); snapshots and
+-- reads go with the old one, and bindings and writes of another generation don't apply.
 CREATE TABLE unifi_controller (
     id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation TEXT NOT NULL,
     edge_id TEXT NOT NULL,
     url TEXT NOT NULL,
     api_key_secret TEXT NOT NULL,
@@ -2189,14 +2192,19 @@ CREATE TABLE unifi_sites (
     descr TEXT NOT NULL,
     read_id TEXT NOT NULL,
     observed_at TEXT NOT NULL,
+    -- The controller's max_age_s when the read was stored: a later, longer one never revives it.
+    max_age_s INTEGER NOT NULL,
     body_json TEXT NOT NULL
 ) STRICT;
 
 -- A network, client group or device tag of an edge's site mapped to a profile, by the object's
 -- controller id (a rename keeps it). name_at_bind: the object's name when bound. A network has
 -- one profile (additional = 0) and any number of additional ones; a group or tag one profile.
+-- generation: the controller's when the binding was made or last confirmed; under another
+-- controller it doesn't apply until an operator confirms it again.
 CREATE TABLE unifi_bindings (
     id TEXT PRIMARY KEY,
+    generation TEXT NOT NULL,
     edge_id TEXT NOT NULL,
     site_id TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -2242,6 +2250,8 @@ CREATE TABLE unifi_edge_state (
 -- the edge reports, and `verified` once a complete read shows it. op_json: the `unifi::WriteOp`.
 CREATE TABLE unifi_writes (
     write_id TEXT PRIMARY KEY,
+    -- The controller generation it was asked under: listed and verified only under that one.
+    generation TEXT NOT NULL,
     site_id TEXT NOT NULL,
     edge_id TEXT NOT NULL,
     op_kind TEXT NOT NULL,
@@ -2253,7 +2263,9 @@ CREATE TABLE unifi_writes (
     error_detail TEXT,
     created_object TEXT,
     reported_at TEXT,
-    -- The complete read that first showed the write's effect.
+    -- When the edge made it, by the edge's clock (the clock its reads are dated by), Unix seconds.
+    written_at INTEGER,
+    -- The complete read that first showed the write's effect, started after it was made.
     verified_read_id TEXT,
     verified_observed_at TEXT
 ) STRICT;

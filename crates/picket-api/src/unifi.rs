@@ -70,6 +70,11 @@ pub const RETRY_S: u32 = 10;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ControllerConfig {
+    /// The controller's generation: a new one each time the console, its key, its trust or the
+    /// designated edge changes. Opaque, compared for equality only. A read carries the generation
+    /// it was made under ([`Inventory::generation`]) and a write the one it was asked under
+    /// ([`ControllerWrite::generation`]): neither crosses into another.
+    pub generation: String,
     /// `https://<host>[:port]`: the UniFi OS console; the Network application is under
     /// `/proxy/network`. HTTPS only.
     pub url: String,
@@ -157,6 +162,9 @@ impl ControllerError {
 pub struct Inventory {
     /// Random per read; compares for equality only.
     pub read_id: String,
+    /// The controller generation the read was made under ([`ControllerConfig::generation`]).
+    /// Core stores a read only under the generation in force when it arrives.
+    pub generation: String,
     #[serde(with = "crate::time::micros")]
     #[schemars(with = "String")]
     pub started_at: Timestamp,
@@ -416,6 +424,9 @@ pub enum WriteOp {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ControllerWrite {
     pub id: String,
+    /// The controller generation it was asked under ([`ControllerConfig::generation`]): the edge
+    /// makes it only with that controller.
+    pub generation: String,
     /// The site's `_id`.
     pub site: String,
     pub op: WriteOp,
@@ -539,6 +550,15 @@ impl Inventory {
             }
             Ok(())
         }
+        fn unique<'a>(what: &str, ids: impl Iterator<Item = &'a str>) -> Result<(), String> {
+            let mut seen = std::collections::BTreeSet::new();
+            for i in ids {
+                if !seen.insert(i) {
+                    return Err(format!("{what} {i:?} is listed twice"));
+                }
+            }
+            Ok(())
+        }
         fn bound(what: &str, n: usize, max: usize) -> Result<(), String> {
             if n > max {
                 return Err(format!("{what}: {n} entries, over {max}"));
@@ -546,6 +566,7 @@ impl Inventory {
             Ok(())
         }
         id("read_id", &self.read_id)?;
+        id("generation", &self.generation)?;
         if self.observed_at < self.started_at {
             return Err("observed_at: before started_at".into());
         }
@@ -559,6 +580,9 @@ impl Inventory {
             }
         }
         bound("sites", self.sites.len(), MAX_SITES)?;
+        if !self.complete && self.error.is_none() {
+            return Err("error: an incomplete read says why".into());
+        }
         let mut sites = std::collections::BTreeSet::new();
         for s in &self.sites {
             id("site.id", &s.id)?;
@@ -572,6 +596,23 @@ impl Inventory {
             bound("devices", s.devices.len(), MAX_SITE_DEVICES)?;
             bound("groups", s.groups.len(), MAX_SITE_GROUPS)?;
             bound("tags", s.tags.len(), MAX_SITE_GROUPS)?;
+            // In a complete read, a list read without its capability must be empty: an absent
+            // list is never read as one without members. (An incomplete read's capabilities
+            // weren't all found; core keeps only its status.)
+            if self.complete
+                && !self.capabilities.groups
+                && (!s.groups.is_empty() || s.clients.iter().any(|c| !c.groups.is_empty()))
+            {
+                return Err("groups: listed without the groups capability".into());
+            }
+            if self.complete && !self.capabilities.tags && !s.tags.is_empty() {
+                return Err("tags: listed without the tags capability".into());
+            }
+            unique("network", s.networks.iter().map(|n| n.id.as_str()))?;
+            unique("client", s.clients.iter().map(|c| c.mac.as_str()))?;
+            unique("device", s.devices.iter().map(|d| d.mac.as_str()))?;
+            unique("group", s.groups.iter().map(|g| g.id.as_str()))?;
+            unique("tag", s.tags.iter().map(|g| g.id.as_str()))?;
             for n in &s.networks {
                 id("network.id", &n.id)?;
                 text("network.name", &n.name)?;
@@ -593,6 +634,9 @@ impl Inventory {
                 for g in &c.groups {
                     id("client.groups", g)?;
                 }
+                if let Some(n) = &c.network_id {
+                    id("client.network_id", n)?;
+                }
             }
             for d in &s.devices {
                 mac("device.mac", &d.mac)?;
@@ -608,6 +652,34 @@ impl Inventory {
                 if let Some(m) = g.members.iter().find(|m| !is_mac(m)) {
                     return Err(format!("group.members: {m:?} is not a lowercase MAC"));
                 }
+                unique("group member", g.members.iter().map(String::as_str))?;
+            }
+            // A client's groups are exactly the groups that list it, and every member is a
+            // client: the two sides of a membership agree, so neither can grant what the other
+            // took away.
+            let mut by_member: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
+                std::collections::BTreeMap::new();
+            for g in &s.groups {
+                for m in &g.members {
+                    by_member.entry(m.as_str()).or_default().insert(g.id.as_str());
+                }
+            }
+            let empty = std::collections::BTreeSet::new();
+            for c in &s.clients {
+                let listed: std::collections::BTreeSet<&str> = c.groups.iter().map(String::as_str).collect();
+                if listed.len() != c.groups.len()
+                    || &listed != by_member.get(c.mac.as_str()).unwrap_or(&empty)
+                {
+                    return Err(format!(
+                        "client {:?}: its groups and the groups' members disagree",
+                        c.mac
+                    ));
+                }
+            }
+            let clients: std::collections::BTreeSet<&str> =
+                s.clients.iter().map(|c| c.mac.as_str()).collect();
+            if let Some(m) = by_member.keys().find(|m| !clients.contains(*m)) {
+                return Err(format!("group member {m:?} is not a client of the site"));
             }
         }
         Ok(())
@@ -796,6 +868,7 @@ mod tests {
     fn write_ops_round_trip() {
         let w = ControllerWrite {
             id: "w-0123456789ab".into(),
+            generation: "g1".into(),
             site: "5f00aa".into(),
             op: WriteOp::SetClientGroups {
                 mac: "aa:bb:cc:dd:ee:01".into(),
@@ -998,13 +1071,23 @@ mod tests {
     fn inventory_bounds() {
         let mut i = Inventory {
             read_id: "r1".into(),
+            generation: "gen1".into(),
             complete: true,
+            capabilities: Capabilities {
+                groups: true,
+                ..Capabilities::default()
+            },
             sites: vec![SiteInventory {
                 id: "s1".into(),
                 networks: vec![Network {
                     id: "n1".into(),
                     subnets: vec!["192.168.1.1/24".into()],
                     ..Network::default()
+                }],
+                clients: vec![ClientInfo {
+                    mac: "aa:bb:cc:dd:ee:01".into(),
+                    groups: vec!["g1".into()],
+                    ..ClientInfo::default()
                 }],
                 groups: vec![Group {
                     id: "g1".into(),
@@ -1016,6 +1099,38 @@ mod tests {
             ..Inventory::default()
         };
         assert_eq!(i.check(), Ok(()));
+        // Both sides of a membership agree, or the read is refused: a stale side never adds
+        // a membership the other removed.
+        let mut stale = i.clone();
+        stale.sites[0].groups[0].members.clear();
+        assert!(
+            stale.check().unwrap_err().contains("disagree"),
+            "{:?}",
+            stale.check()
+        );
+        let mut stale = i.clone();
+        stale.sites[0].clients[0].groups.clear();
+        assert!(stale.check().unwrap_err().contains("disagree"));
+        let mut orphan = i.clone();
+        orphan.sites[0].groups[0].members.push("aa:bb:cc:dd:ee:09".into());
+        assert!(orphan.check().is_err(), "a member that isn't a client");
+        let mut dup = i.clone();
+        let n = dup.sites[0].networks[0].clone();
+        dup.sites[0].networks.push(n);
+        assert!(dup.check().unwrap_err().contains("twice"));
+        let mut dup = i.clone();
+        let c = dup.sites[0].clients[0].clone();
+        dup.sites[0].clients.push(c);
+        assert!(dup.check().unwrap_err().contains("twice"));
+        let mut no_groups = i.clone();
+        no_groups.capabilities.groups = false;
+        assert!(no_groups.check().unwrap_err().contains("capability"));
+        let mut no_generation = i.clone();
+        no_generation.generation.clear();
+        assert!(no_generation.check().is_err());
+        let mut silent = i.clone();
+        silent.complete = false;
+        assert!(silent.check().is_err(), "an incomplete read says why");
         i.sites[0].groups[0].members.push("AA:BB:CC:DD:EE:02".into());
         assert!(i.check().unwrap_err().contains("MAC"));
         i.sites[0].groups[0].members.pop();

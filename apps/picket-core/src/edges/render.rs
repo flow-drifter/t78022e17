@@ -70,6 +70,8 @@ pub struct Requests {
     pub assignment: Option<picket_api::unifi::AssignmentLease>,
     /// Controller writes for the designated edge (`crate::unifi::listed_writes`).
     pub controller_writes: Vec<picket_api::unifi::ControllerWrite>,
+    /// A read core asks the designated edge for (`crate::unifi::store::refresh_request`).
+    pub controller_refresh: Option<String>,
 }
 
 /// Whether an edge may run a synchronous lookup provider of `module`: only once the edge has
@@ -779,7 +781,7 @@ fn finish(
                 .filter(|r| !r.allows.is_empty()),
             granted_allows: state.requests.granted_allows.clone(),
             controller_writes: state.requests.controller_writes.clone(),
-            controller_refresh: None,
+            controller_refresh: state.requests.controller_refresh.clone(),
         },
         assignment: state.requests.assignment.clone(),
     };

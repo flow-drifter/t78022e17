@@ -40,6 +40,10 @@ pub mod code {
     pub const NOT_FOUND: &str = "not_found";
     pub const INCOMPATIBLE: &str = "incompatible";
     pub const TRUNCATED: &str = "truncated";
+    /// Two lists of one read disagree (a change landed between them): read again.
+    pub const INCONSISTENT: &str = "inconsistent";
+    /// The controller lacks what the write needs (client groups, device tags).
+    pub const UNSUPPORTED: &str = "unsupported";
     pub const NO_SECRET: &str = "no_secret";
     pub const WRITES_DISABLED: &str = "writes_disabled";
     pub const READ_ONLY: &str = "read_only";

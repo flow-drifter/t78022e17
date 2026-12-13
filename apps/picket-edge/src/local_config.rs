@@ -282,6 +282,11 @@ pub fn parse(text: &[u8]) -> Result<LocalConfig> {
             .listen
             .parse::<SocketAddr>()
             .map_err(|_| anyhow!("edge.json: unifi_webhook.listen isn't ip:port"))?;
+        if !crate::controller::webhook::WebhookConfig::listen_ok(&listen) {
+            bail!(
+                "edge.json: unifi_webhook.listen must be a loopback address (front it with a local HTTPS proxy)"
+            );
+        }
         if !crate::controller::webhook::WebhookConfig::token_ok(&w.token) {
             bail!("edge.json: unifi_webhook.token must be 32–128 of A-Z, a-z, 0-9, - and _");
         }
@@ -461,6 +466,23 @@ mod tests {
         }
         let e = parse(br#"{"core_url": "https://core.lan:7443"}"#).unwrap_err();
         assert!(e.to_string().contains("IP literal"), "{e}");
+    }
+
+    #[test]
+    fn the_unifi_hint_listener_is_loopback_only() {
+        let token = "t".repeat(40);
+        let c = parse(
+            format!(r#"{{"unifi_webhook": {{"listen": "127.0.0.1:8099", "token": "{token}"}}}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(c.unifi_webhook.unwrap().listen, "127.0.0.1:8099".parse().unwrap());
+        for listen in ["0.0.0.0:8099", "192.168.1.2:8099", "[::]:8099"] {
+            let e = parse(
+                format!(r#"{{"unifi_webhook": {{"listen": "{listen}", "token": "{token}"}}}}"#).as_bytes(),
+            )
+            .unwrap_err();
+            assert!(e.to_string().contains("loopback"), "{listen}: {e}");
+        }
     }
 
     #[test]
